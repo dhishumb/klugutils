@@ -114,7 +114,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=3.14.3
+VERSION=3.15.0
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -136,7 +136,7 @@ real plyterm flame. Drag it onto the Dock once to pin. Skip either with
 `PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-ply --version   # → ply 3.14.3
+ply --version   # → ply 3.15.0
 ply             # or: open -a Plyterm
 ```
 
@@ -157,7 +157,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v3.14.3
+git checkout v3.15.0
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```
@@ -191,7 +191,7 @@ cargo run --release -p ply-gui
    `ollama pull llama3.2` for a starter model). Ask it "what key does
    X?" — it has your bindings. See [AI sidecar](#ai-sidecar) for
    aalpaca / Anthropic / OpenAI / Copilot.
-6. Press **Cmd+o** to open the sessions sidebar down the left edge,
+6. Press **Cmd+o** to open the sessions sidebar at the top left,
    already searching: type part of a session or tab name, `Enter`
    goes there. `new <name>` in the Cmd+: palette makes a new session.
 
@@ -298,6 +298,13 @@ chords still work.
 | `r` `y`        | Rename tab / sync input                  |
 | `H` `L`        | Move the tab left / right                |
 
+While the sidebar is up, `x`, `r` and `H` `L` act on the highlighted
+tab, not the one you are in: `x` (or Backspace) closes it, in any
+session (a tab with a program running asks first, and only `y`
+closes it), `r` renames it in its row, `H` `L` move it within this
+window's session. Command+t then `x` at speed still closes the current
+tab: the highlight starts there.
+
 **`⌘s` — sessions**
 
 | Key     | Action                                    |
@@ -305,8 +312,10 @@ chords still work.
 | `m`     | Move pane to… (same as `⌘p m`)            |
 | `!`     | Wipe **all** sessions                     |
 
-Pause on Cmd+s and the sidebar lists every session and its tabs (`j`
-`k`, `/` to search, Enter goes there). Cmd+o opens it already
+Pause on Cmd+s and the sidebar lists every session and its tabs, each
+tab with the program in it (`j` `k`, `/` to search, Enter goes there,
+`r` renames the highlighted row in place, `x` or Backspace on a
+session deletes it after you answer `y`). Cmd+o opens it already
 searching.
 
 **`⌘g` — go / find**
@@ -349,9 +358,10 @@ size), `sync` (type into every pane of the tab at once), `break pane`
 `r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). There is no
 tab bar by default, so the window is all terminal: switching tabs or
 sessions brings up a popup at the bottom naming the session and its
-tabs, and pausing on `⌘t` / `⌘s` opens a sidebar down the left edge
-with every session and its tabs — `j` / `k` (or the arrows) and Enter
-jump to one, `/` searches, and the group's letters still act.
+tabs, and pausing on `⌘t` / `⌘s` opens a panel at the top left with
+every session and its tabs — `j` / `k` (or the arrows) and Enter
+jump to one, `/` searches, and the tab keys act on the highlighted
+row.
 `[window] tab_bar = "hidden"` puts the popup there instead of the
 sidebar, `"bottom"` keeps a clickable strip on the bottom edge, and
 `"top"` puts it where it was before 3.8.
@@ -407,10 +417,14 @@ with.
 | -------- | ------------------------------------------------------- |
 | Cmd+o    | Sessions sidebar, searching: type a session or tab name, Enter goes there, Esc closes |
 | Cmd+: `new <name>` | New session                                   |
+| Cmd+s, a row, `r` | Rename that session (or tab) in place     |
 | Cmd+: `rename session <name>` | Rename this session                |
 | `⌘s !`    | Wipe **all** sessions on the daemon (with confirmation) |
 
-`ply delete <name>` deletes one session (its shells and saved state).
+Command+s, a session's row, `x` or Backspace, then `y` deletes one session
+(its shells and saved state); any other key keeps it. Not this
+window's session, nor one another window is on. From a shell:
+`ply delete <name>`.
 
 ### Finders & palette
 
@@ -456,7 +470,7 @@ the pane (`/run` runs it).
 | Chord  | Action                                                          |
 | ------ | --------------------------------------------------------------- |
 | `⌘u`    | Toggle maximised window                                         |
-| `⌃⌘f`   | Toggle fullscreen                                               |
+| `⌃⌘f`   | Toggle fullscreen (`[window] fullscreen = "overlay"` keeps the desktop showing) |
 | `⌘b`   | Toggle window decorations                                       |
 | `⌘.`   | Open the which-key sheet for this level and hold it (Esc closes) |
 | `⌘?`   | Open the full help overlay                                      |
@@ -704,6 +718,8 @@ titlebar    = "transparent"    # with decorations: traffic lights float over ply
 tab_bar     = "sidebar"        # ⌘t / ⌘s open a searchable list on the left;
                                # "hidden" for the bottom popup instead,
                                # "bottom" or "top" for an always-on strip
+fullscreen  = "native"         # Control+Command+f: a Space of its own; "overlay"
+                               # covers the screen in this Space, desktop showing through
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between the window's sides and the grid

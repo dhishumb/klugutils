@@ -6,6 +6,102 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.15.0] — 2026-11-25
+
+The sidebar acts on the row you highlighted, and a session can be
+deleted from it.
+
+### Fixed
+
+- **The sidebar's keys act on the highlighted row, not the tab you are
+  in.** The sidebar let you move a highlight over any tab, but its keys
+  ignored it: `x` closed the tab the window was on, and `r` renamed that
+  tab in an editor in the middle of the window. A running Claude session
+  was closed this way while its user was closing a different tab from
+  the list. Now, while the sidebar is up, the `close tab`, `rename tab`
+  and `move tab` actions apply to the highlighted row, whichever key
+  the keymap gives them (the zellij preset's `tab` mode included).
+  Command+t opens with the highlight on the current tab, so Command+t
+  then `x` at speed still closes the current tab; Command+x and
+  Command+w outside the sidebar are unchanged.
+
+### Added
+
+- **Close, rename and move from the sidebar, any session.** `x` and
+  Backspace both close the highlighted row: a tab closes, in this
+  session or another one, running or only saved; on a session's row
+  they delete the session (below). A tab with a program running asks
+  first at the foot, `Close tab 3 klugutils? claude is running · y
+  close · any other key cancels`, and only `y` closes it; a tab at a
+  prompt closes at once, so the everyday close of an empty tab stays
+  one key. Another session's only tab is refused ("that is its only
+  tab; delete the session instead"), so a close never removes a
+  session by the back door. `r` renames the highlighted tab or session
+  in its own row: the old name seeded, Enter saves, Esc cancels, and a
+  refusal (a session name already taken) shows at the foot with the
+  field still open. No editor opens in the middle of the window from
+  the sidebar any more; renaming a pane (Command+r) still uses it, a
+  pane having no row. `H` / `L` move the highlighted tab within this
+  window's session. Reaching another session's tabs takes two new
+  messages, `RenameWindowIn` and `CloseWindowIn`, so the protocol is
+  now 27; installing hot-swaps plyd in place and shells keep running.
+- **Each tab row says what runs in it.** The focused pane's program
+  (`claude`, `ssh`, `zsh`) sits dim at the right of every tab row, and
+  a session that is only saved says `saved`. An unnamed tab used to be a
+  bare number, which is how one tab got taken for another. The names
+  and the busy state stay live while the sidebar is up.
+- **`[window] fullscreen = "overlay"`.** Control+Command+f made a
+  Space of its own, with only black behind a see-through window.
+  `"overlay"` covers the whole screen, menu bar included, in the Space
+  you are in, so the desktop still shows through; it has no slide
+  animation and no Space to swipe to. `"native"`, the default, is the
+  old behaviour, and Linux ignores the key.
+
+### Changed
+
+- **The foot says what will happen, to what.** It listed the whole key
+  group, seventeen lines for tabs, none naming a target. It is now at
+  most three lines about the highlighted row: what it is (`tab 3
+  klugutils · claude`), the keys that work on it (`Enter go · r rename
+  · x close · H L move`; another session's tab has no move, a session
+  says `x delete`), and the keys that don't depend on it (`/ search ·
+  n new tab · 1-9 go to tab`). While a question or an edit field is up
+  the foot is that one prompt. The other letters keep working and stay
+  in the help overlay.
+- **A quieter highlight, and "current" looks different from
+  "selected".** The highlighted row was a full accent bar and the
+  current tab a full accent pill, so on one row they merged and on two
+  rows they competed. The highlight is now the accent mixed a fifth
+  into the panel with the row's normal text and a thin accent bar at
+  its left edge; the current tab is accent bold text with a `●`. Only
+  the sidebar changed; the finder, palette and help keep their bar.
+- **The sidebar floats.** It was a full-height column down the left
+  edge, a second, differently coloured layer over the window that read
+  as nearly opaque. It is now a panel inset a cell from the top left,
+  with rounded corners and a hairline edge, as tall and as wide as what
+  it lists (24 to 40 columns; past the window's height the list
+  scrolls and the foot stays). It is the terminal's own glass: its
+  background colour at the window's opacity, with the window's own
+  background left out from under it so the two don't add up.
+
+- **Backspace in the sessions sidebar deletes a session.** Closing a
+  session took `ply delete <name>` from a shell; the window had no way
+  to do it. Now Command+s, highlight the session's row and press
+  Backspace (or forward Delete): the foot of the sidebar asks
+  `Delete work? 2 shells will be killed · y delete · any other key
+  cancel`, and only `y` deletes. Enter does not, because Enter is the
+  jump key and gets pressed by reflex; Esc and every other key keep the
+  session. A session that is only saved, not running, goes the same
+  way, and the question says its saved layout will be removed. The row
+  leaves the list and the highlight moves to the next session. It is
+  the same delete `ply delete` does. The sidebar refuses this window's
+  own session ("that is this window's session; switch away first") and
+  a session another window is on, because deleting one kills the shells
+  under every window on it and leaves those windows on a session that
+  no longer exists. `x` asks the same question (on a tab row both keys
+  close that tab instead), and while searching Backspace still edits
+  the search.
+
 ## [3.14.3] — 2026-11-25
 
 A window that died while attaching no longer keeps the session small.

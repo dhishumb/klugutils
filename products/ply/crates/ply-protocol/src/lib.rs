@@ -26,8 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `PaneSummary::floating`. 23 = `RunSplit` (before / size) and
 /// `RunPlace::Tab`'s tiling. 24 = `QueryHistory` / `History` (shell
 /// history and directory frecency), `ClearHistory`. 25 =
-/// `PaneSummary::started`. 26 = `SessionInfo::cols` / `rows`.
-pub const PROTOCOL_VERSION: u32 = 26;
+/// `PaneSummary::started`. 26 = `SessionInfo::cols` / `rows`. 27 =
+/// `RenameWindowIn` / `CloseWindowIn` (a tab of any session).
+pub const PROTOCOL_VERSION: u32 = 27;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -584,6 +585,24 @@ pub enum ClientMsg {
     /// Forget the shell history, on disk and not yet flushed (`clear
     /// history` in the palette). Sessions are untouched. Replies `Ack`.
     ClearHistory,
+    /// Rename tab `index` (0-based) of `session`, which need not be the
+    /// one this client is attached to, nor running: a saved session's
+    /// layout is edited on disk without starting its shells. Clients
+    /// attached to `session` get the new `Layout`. Replies `Ack` or
+    /// `Error`; a refusal changes nothing.
+    RenameWindowIn {
+        session: String,
+        index: usize,
+        name: String,
+    },
+    /// Close tab `index` (0-based) of `session`, attached to or not,
+    /// running or saved; its shells end as `CloseWindow`'s do. A
+    /// session's only tab is refused (delete the session instead).
+    /// Replies `Ack` or `Error`; a refusal changes nothing.
+    CloseWindowIn {
+        session: String,
+        index: usize,
+    },
 }
 
 /// What `ClientMsg::QueryHistory` asks for.

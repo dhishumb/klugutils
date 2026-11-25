@@ -1058,6 +1058,14 @@ struct State {
     sidebar_pinned: bool,
     /// Start the sidebar's search when `sync_sidebar` next has one up.
     sidebar_search: bool,
+    /// A tab action asked the sidebar a question or opened its edit
+    /// field: the rest of the key's binding (its "normal") waits.
+    sidebar_hold: bool,
+    /// When the open sidebar last asked for the session list: it polls,
+    /// so a tab's program and busy state are live while it is up.
+    sidebar_polled: Option<Instant>,
+    /// `[window] fullscreen`: what the fullscreen action does on macOS.
+    fullscreen: ply_config::Fullscreen,
     /// The last key press, so a layout change can tell whether you
     /// caused it (and gets the popup) or something else did.
     last_key_at: Option<Instant>,
@@ -1439,6 +1447,9 @@ impl ApplicationHandler<UserEvent> for App {
             sidebar: None,
             sidebar_pinned: false,
             sidebar_search: false,
+            sidebar_hold: false,
+            sidebar_polled: None,
+            fullscreen: self.config.window.fullscreen,
             last_key_at: None,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
@@ -1872,12 +1883,35 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 state.sync_sidebar();
+                if let Some(sb) = state.sidebar.as_mut() {
+                    sb.settled();
+                }
+                state.window.request_redraw();
+            }
+            // The sidebar's Backspace, answered: drop the row now rather
+            // than wait for the list, and ask for the list anyway.
+            UserEvent::Server(ServerMsg::SessionDeleted { name }) => {
+                state.sessions.retain(|s| s.name != name);
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                state.sync_sidebar();
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::Error(e)) => {
                 tracing::error!(error = %e, "server error");
-                state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
+                // A refusal of what the sidebar just sent shows at its
+                // foot (a rename's field reopens with it), where the eyes
+                // are; anything else on the title strip.
+                if state.sidebar.as_mut().is_some_and(|sb| sb.refused(&e)) {
+                    state.which_key.pin();
+                } else {
+                    state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
+                }
                 state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::Ack) => {
+                if let Some(sb) = state.sidebar.as_mut() {
+                    sb.settled();
+                }
             }
             // `ply run` started something here for the user to watch. A
             // `PLY_NO_FOCUS` scratch window never takes the keyboard.
@@ -2362,6 +2396,21 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(due) = state.tab_flash.due() {
             want(due, &mut wake);
         }
+        // The open sidebar shows each tab's program and asks before
+        // closing a busy one: ask for the list again while it is up, so
+        // neither is stale.
+        if state.sidebar.is_some() {
+            let due = state.sidebar_polled.map_or(now, |t| t + SIDEBAR_POLL);
+            if now >= due {
+                let _ = state.commands.send(ClientMsg::ListSessions);
+                state.sidebar_polled = Some(now);
+                want(now + SIDEBAR_POLL, &mut wake);
+            } else {
+                want(due, &mut wake);
+            }
+        } else {
+            state.sidebar_polled = None;
+        }
         if let Some((_, Some(gone))) = state.notice {
             if now >= gone {
                 state.notice = None;
@@ -2782,8 +2831,7 @@ impl State {
             .filter(|_| self.which_key.visible() && matches!(self.mode, Mode::Terminal));
         let sb_title: String;
         let sb_items: Vec<crate::render::SidebarItem>;
-        let sb_keys: Vec<crate::keymap::WhichKeyEntry>;
-        let sb_key_items: Vec<WhichKeyItem>;
+        let sb_foot: Vec<crate::sidebar::FootLine>;
         let sidebar_overlay = match (sidebar_up, self.key_mode.as_deref()) {
             (Some(sb), Some(m)) => {
                 let path = self.keymap.mode_path(m).join(" ");
@@ -2792,35 +2840,27 @@ impl State {
                 } else {
                     format!("{path}  {m}")
                 };
+                let selected = sb.selected();
+                let edit = sb.edit_field();
                 sb_items = sb
                     .shown()
-                    .map(|r| crate::render::SidebarItem {
+                    .enumerate()
+                    .map(|(i, r)| crate::render::SidebarItem {
                         tab: r.tab,
                         name: &r.name,
                         current: r.current,
+                        process: &r.process,
+                        running: r.running,
+                        edit: edit.filter(|_| i == selected),
                     })
                     .collect();
-                sb_keys = crate::sidebar::footer(
-                    sb.query().is_some(),
-                    self.keymap.which_key(Some(m)),
-                    !self.group_binds("j") && !self.group_binds("k"),
-                    !self.group_binds("up") && !self.group_binds("down"),
-                    !self.group_binds("/"),
-                );
-                sb_key_items = sb_keys
-                    .iter()
-                    .map(|e| WhichKeyItem {
-                        key: &e.key,
-                        desc: &e.desc,
-                        prefix: e.prefix,
-                    })
-                    .collect();
+                sb_foot = sb.foot(&self.sidebar_foot_keys(m));
                 Some(crate::render::SidebarOverlay {
                     title: &sb_title,
                     query: sb.query(),
                     items: &sb_items,
-                    selected: sb.selected(),
-                    keys: &sb_key_items,
+                    selected,
+                    foot: &sb_foot,
                 })
             }
             _ => None,
@@ -3504,12 +3544,46 @@ impl State {
                 let now_maxed = !self.window.is_maximized();
                 self.window.set_maximized(now_maxed);
             }
-            // On macOS this is the green button's fullscreen: a Space of
-            // its own, menu bar and Dock out of the way.
+            // `fullscreen = "native"`: the green button's fullscreen, a
+            // Space of its own with only black behind a see-through
+            // window. `"overlay"` (macOS): the whole screen, menu bar
+            // included, in the current Space, the desktop still showing
+            // through.
             Action::ToggleFullscreen => {
-                let full = self.window.fullscreen().is_some();
-                self.window
-                    .set_fullscreen((!full).then_some(winit::window::Fullscreen::Borderless(None)));
+                let native_on = self.window.fullscreen().is_some();
+                #[cfg(target_os = "macos")]
+                let simple_on = {
+                    use winit::platform::macos::WindowExtMacOS;
+                    self.window.simple_fullscreen()
+                };
+                #[cfg(not(target_os = "macos"))]
+                let simple_on = false;
+                let step = fullscreen_step(
+                    self.fullscreen,
+                    cfg!(target_os = "macos"),
+                    native_on,
+                    simple_on,
+                );
+                match step {
+                    FullscreenStep::EnterNative => self
+                        .window
+                        .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
+                    FullscreenStep::ExitNative => self.window.set_fullscreen(None),
+                    FullscreenStep::EnterOverlay | FullscreenStep::ExitOverlay => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            use winit::platform::macos::WindowExtMacOS;
+                            self.window
+                                .set_simple_fullscreen(step == FullscreenStep::EnterOverlay);
+                        }
+                    }
+                }
+                // As for the decorations: the frame changed, and macOS
+                // doesn't always say so. Re-sync the renderer and the grid.
+                let size = self.window.inner_size();
+                self.renderer.resize(size);
+                let (cols, rows) = self.renderer.grid_size();
+                let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
             }
             Action::ClearAllSessions => {
                 self.mode = Mode::Confirm(ConfirmAction::ClearAllSessions);
@@ -3615,8 +3689,20 @@ impl State {
             Action::NewTab => {
                 let _ = self.commands.send(ClientMsg::NewWindow);
             }
+            // The sidebar is up: the highlighted row, not the active tab.
+            Action::CloseTab | Action::RenameTab | Action::MoveTab(_) if self.sidebar.is_some() => {
+                if let Some(o) = sidebar_tab_action(&action, self.sidebar.as_mut()) {
+                    // A question, an edit field or a refusal keeps the
+                    // group (and so the sidebar) up: the rest of the
+                    // binding, its "normal", waits (`dispatch_keymap`).
+                    self.sidebar_hold = self.sidebar.as_ref().is_some_and(|sb| sb.holds());
+                    self.apply_sidebar_outcome(o);
+                }
+            }
             Action::CloseTab => {
-                let _ = self.commands.send(ClientMsg::CloseWindow { index: None });
+                if let Some(msg) = active_tab_msg(&action) {
+                    let _ = self.commands.send(msg);
+                }
             }
             Action::NextTab => {
                 let _ = self.commands.send(ClientMsg::CycleWindow { delta: 1 });
@@ -3669,14 +3755,10 @@ impl State {
                 };
                 let _ = self.commands.send(ClientMsg::BreakPane { pane: p });
             }
-            Action::MoveTab(dir) => {
-                let delta = match dir {
-                    PDir::Left | PDir::Up => -1,
-                    PDir::Right | PDir::Down => 1,
-                };
-                let _ = self
-                    .commands
-                    .send(ClientMsg::MoveWindow { index: None, delta });
+            Action::MoveTab(_) => {
+                if let Some(msg) = active_tab_msg(&action) {
+                    let _ = self.commands.send(msg);
+                }
             }
             Action::MovePane(dir) => {
                 let p = match need_pane(pane) {
@@ -4403,6 +4485,12 @@ impl State {
                     if let Some(err) = self.run_action(a) {
                         tracing::info!(%err, "action");
                     }
+                    // The sidebar asked a question or opened an edit
+                    // field: the group stays for the answer, so the
+                    // binding's trailing "normal" doesn't run.
+                    if std::mem::take(&mut self.sidebar_hold) {
+                        break;
+                    }
                 }
                 true
             }
@@ -4595,40 +4683,86 @@ impl State {
     /// a key it passes goes to the keymap as before. A key it takes puts
     /// the sidebar on screen at once, without the which-key delay.
     fn sidebar_key(&mut self, event: &winit::event::KeyEvent) -> bool {
-        use crate::sidebar::{Key, Outcome};
+        use crate::sidebar::Key;
         use winit::keyboard::{Key as WKey, NamedKey};
-        if self.sidebar.is_none() || !matches!(self.mode, Mode::Terminal) {
+        let Some(confirming) = self.sidebar.as_ref().map(|sb| sb.confirming()) else {
             return false;
-        }
-        // A chord with ⌘ or Ctrl is never the sidebar's.
-        if self.mods.super_key() || self.mods.control_key() {
-            return false;
-        }
-        let key = match &event.logical_key {
-            WKey::Named(NamedKey::ArrowUp) => Key::Up,
-            WKey::Named(NamedKey::ArrowDown) => Key::Down,
-            WKey::Named(NamedKey::Enter) => Key::Enter,
-            WKey::Named(NamedKey::Escape) => Key::Esc,
-            WKey::Named(NamedKey::Backspace) => Key::Backspace,
-            WKey::Named(NamedKey::Space) => Key::Char(' '),
-            WKey::Character(s) => match s.chars().next() {
-                Some(c) if !c.is_control() && s.chars().count() == 1 => Key::Char(c),
-                _ => return false,
-            },
-            _ => return false,
         };
+        if !matches!(self.mode, Mode::Terminal) {
+            return false;
+        }
+        // A modifier on its own is no key: the one held for the next
+        // key must not answer the delete question.
+        if let WKey::Named(
+            NamedKey::Shift
+            | NamedKey::Control
+            | NamedKey::Alt
+            | NamedKey::AltGraph
+            | NamedKey::Super
+            | NamedKey::Meta
+            | NamedKey::Hyper
+            | NamedKey::Fn
+            | NamedKey::CapsLock,
+        ) = &event.logical_key
+        {
+            return false;
+        }
+        // A chord with ⌘ or Ctrl is never the sidebar's, except as the
+        // "no" to the delete question, which any other key is.
+        let key = if self.mods.super_key() || self.mods.control_key() {
+            Key::Other
+        } else {
+            match &event.logical_key {
+                WKey::Named(NamedKey::ArrowUp) => Key::Up,
+                WKey::Named(NamedKey::ArrowDown) => Key::Down,
+                WKey::Named(NamedKey::Enter) => Key::Enter,
+                WKey::Named(NamedKey::Escape) => Key::Esc,
+                WKey::Named(NamedKey::Backspace) => Key::Backspace,
+                WKey::Named(NamedKey::Delete) => Key::Delete,
+                WKey::Named(NamedKey::Space) => Key::Char(' '),
+                WKey::Character(s) => match s.chars().next() {
+                    Some(c) if !c.is_control() && s.chars().count() == 1 => Key::Char(c),
+                    _ => Key::Other,
+                },
+                _ => Key::Other,
+            }
+        };
+        // The edit field takes every key: Enter and Esc are the sidebar's,
+        // the rest edit as every one-line field does (`edit_line`).
+        if self.sidebar.as_ref().is_some_and(|sb| sb.renaming())
+            && !matches!(key, Key::Enter | Key::Esc)
+        {
+            let mods = self.mods;
+            if let Some(sb) = self.sidebar.as_mut() {
+                sb.edit_with(|text, cursor| {
+                    edit_line(text, cursor, &event.logical_key, mods) == LineEdit::Changed
+                });
+            }
+            self.which_key.pin();
+            self.window.request_redraw();
+            return true;
+        }
+        if key == Key::Other && !confirming {
+            return false;
+        }
         let bound = KeyChord::from_event(event, self.mods)
             .is_some_and(|c| self.keymap.lookup(self.key_mode.as_deref(), &c).is_some());
         let Some(sb) = self.sidebar.as_mut() else {
             return false;
         };
-        match sb.key(key, bound, &mut self.finder_matcher) {
+        let outcome = sb.key(key, bound, &mut self.finder_matcher);
+        self.apply_sidebar_outcome(outcome)
+    }
+
+    /// Carry out what the sidebar decided. Returns whether the key was
+    /// taken (anything but `Pass`).
+    fn apply_sidebar_outcome(&mut self, outcome: crate::sidebar::Outcome) -> bool {
+        use crate::sidebar::Outcome;
+        if let Some(msg) = sidebar_msg(&outcome) {
+            let _ = self.commands.send(msg);
+        }
+        match outcome {
             Outcome::Pass => false,
-            Outcome::Handled => {
-                self.which_key.pin();
-                self.window.request_redraw();
-                true
-            }
             Outcome::Jump(t) => {
                 // The window's own session needs only the tab (and none
                 // when it is the one you are on: ⌘t Enter at speed);
@@ -4649,6 +4783,46 @@ impl State {
                 self.window.request_redraw();
                 true
             }
+            // Sent above. The sidebar stays up (a deleted session's row
+            // goes with plyd's `SessionDeleted`, a closed tab's with the
+            // new layout or list), on screen at once.
+            Outcome::Handled
+            | Outcome::Delete(_)
+            | Outcome::Close(_)
+            | Outcome::RenameTab(..)
+            | Outcome::RenameSession { .. }
+            | Outcome::Move { .. } => {
+                if !matches!(outcome, Outcome::Handled) {
+                    // Another session's tabs live in the list, not the
+                    // layout: ask for it now rather than at the next poll.
+                    let _ = self.commands.send(ClientMsg::ListSessions);
+                }
+                self.which_key.pin();
+                self.window.request_redraw();
+                true
+            }
+        }
+    }
+
+    /// The keys the sidebar's foot names, as this group binds them: the
+    /// group's own key for each tab action, else the sidebar's letter
+    /// where the group leaves it free.
+    fn sidebar_foot_keys(&self, mode: &str) -> crate::sidebar::FootKeys {
+        let km = &self.keymap;
+        let bound = |a: &dyn Fn(&Action) -> bool| km.key_for(Some(mode), a);
+        let free = |c: &str| (!self.group_binds(c)).then(|| c.to_string());
+        let moves = bound(&|a| *a == Action::MoveTab(PDir::Left))
+            .zip(bound(&|a| *a == Action::MoveTab(PDir::Right)))
+            .map(|(l, r)| format!("{l} {r}"));
+        crate::sidebar::FootKeys {
+            close: bound(&|a| *a == Action::CloseTab)
+                .or_else(|| free("x"))
+                .unwrap_or_else(|| "Backspace".to_string()),
+            rename: bound(&|a| *a == Action::RenameTab).or_else(|| free("r")),
+            moves,
+            new_tab: bound(&|a| *a == Action::NewTab),
+            go_tab: bound(&|a| *a == Action::GoToTab(1)).map(|_| "1-9".to_string()),
+            search: !self.group_binds("/"),
         }
     }
 
@@ -5942,6 +6116,7 @@ impl State {
             self.decorations_on = cfg.window.decorations;
         }
         self.titlebar = cfg.window.titlebar;
+        self.fullscreen = cfg.window.fullscreen;
         if chrome_changed {
             self.apply_titlebar();
         }
@@ -6353,6 +6528,112 @@ fn sessions_group_mode(keymap: &Keymap, current: Option<&str>) -> Option<String>
         .into_iter()
         .find(|m| keymap.has_mode(m))
         .map(str::to_string)
+}
+
+/// A tab action while the sidebar is up acts on its highlighted row, not
+/// on the tab the window is in: `close tab` closes it (or asks first),
+/// `rename tab` opens its edit field, `move tab` moves it. `None` for
+/// any other action, or with the sidebar down, where the action does
+/// what it always did. Retargeting the action rather than a key holds
+/// in every preset and for any key it is bound to.
+fn sidebar_tab_action(
+    action: &Action,
+    sb: Option<&mut Sidebar>,
+) -> Option<crate::sidebar::Outcome> {
+    let sb = sb?;
+    Some(match action {
+        Action::CloseTab => sb.close(),
+        Action::RenameTab => sb.rename(),
+        Action::MoveTab(dir) => sb.move_tab(tab_delta(*dir) as isize),
+        _ => return None,
+    })
+}
+
+/// Places a `move tab` action moves the tab.
+fn tab_delta(dir: PDir) -> i32 {
+    match dir {
+        PDir::Left | PDir::Up => -1,
+        PDir::Right | PDir::Down => 1,
+    }
+}
+
+/// What the sidebar's decision sends plyd. This window's own tabs take
+/// the indexed messages it always had; another session's go through the
+/// `…In` messages, which name the session.
+fn sidebar_msg(outcome: &crate::sidebar::Outcome) -> Option<ClientMsg> {
+    use crate::sidebar::Outcome;
+    Some(match outcome.clone() {
+        Outcome::Delete(name) => ClientMsg::DeleteSession { name },
+        Outcome::Close(t) if t.mine => ClientMsg::CloseWindow {
+            index: Some(t.index),
+        },
+        Outcome::Close(t) => ClientMsg::CloseWindowIn {
+            session: t.session,
+            index: t.index,
+        },
+        Outcome::RenameTab(t, name) if t.mine => ClientMsg::RenameWindow {
+            index: Some(t.index),
+            name,
+        },
+        Outcome::RenameTab(t, name) => ClientMsg::RenameWindowIn {
+            session: t.session,
+            index: t.index,
+            name,
+        },
+        Outcome::RenameSession { old, new } => ClientMsg::RenameSession { old, new },
+        Outcome::Move { index, delta } => ClientMsg::MoveWindow {
+            index: Some(index),
+            delta: delta as i32,
+        },
+        Outcome::Pass | Outcome::Handled | Outcome::Jump(_) => return None,
+    })
+}
+
+/// What `close tab` and `move tab` send with the sidebar down: the tab
+/// the window is in (`index: None`), as they always did.
+fn active_tab_msg(action: &Action) -> Option<ClientMsg> {
+    match action {
+        Action::CloseTab => Some(ClientMsg::CloseWindow { index: None }),
+        Action::MoveTab(dir) => Some(ClientMsg::MoveWindow {
+            index: None,
+            delta: tab_delta(*dir),
+        }),
+        _ => None,
+    }
+}
+
+/// How often the open sidebar asks for the session list.
+const SIDEBAR_POLL: Duration = Duration::from_secs(1);
+
+/// What the fullscreen action does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenStep {
+    EnterNative,
+    ExitNative,
+    /// macOS's simple fullscreen: the whole screen in this Space.
+    EnterOverlay,
+    ExitOverlay,
+}
+
+/// The fullscreen action: out of whichever fullscreen the window is in
+/// (the config may have changed since it went in), else into the one
+/// `[window] fullscreen` names. Overlay is macOS's; elsewhere it is the
+/// native call.
+fn fullscreen_step(
+    mode: ply_config::Fullscreen,
+    macos: bool,
+    native_on: bool,
+    overlay_on: bool,
+) -> FullscreenStep {
+    if native_on {
+        FullscreenStep::ExitNative
+    } else if overlay_on {
+        FullscreenStep::ExitOverlay
+    } else if macos && mode == ply_config::Fullscreen::Overlay {
+        FullscreenStep::EnterOverlay
+    } else {
+        FullscreenStep::EnterNative
+    }
 }
 
 /// Which group's sidebar should be up: the ⌘t / ⌘s group being in, at
@@ -6923,7 +7204,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Find a tab or session",
-            desc: "⌘t or ⌘s, pause  — the sidebar lists every session ▸ tab; j k / ↑↓ then Enter to jump, / to search, the letters still act (tab_bar = \"sidebar\")",
+            desc: "⌘t or ⌘s, pause  — a panel lists every session and its tabs, each tab with what runs in it; j k or Up and Down then Enter to go, / to search. While it is up, the tab keys act on the highlighted row (tab_bar = \"sidebar\")",
         },
         HintChip {
             key: "Jump to tab 1-9",
@@ -6931,11 +7212,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Close the tab",
-            desc: "⌘x  · ⌘t x",
+            desc: "⌘x  · ⌘t x  — with the sidebar up, x or Backspace closes the highlighted tab, any session's; one with a program running asks first, and only y closes it",
         },
         HintChip {
             key: "Rename the tab",
-            desc: "⌘t r  — or `rename tab <name>` in the palette",
+            desc: "⌘t r  — renames the highlighted tab in its row, any session's: type, Enter saves, Esc cancels. Or `rename tab <name>` in the palette",
         },
         HintChip {
             key: "Break the pane out into its own tab",
@@ -6951,7 +7232,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Move the tab left / right",
-            desc: "`move tab left|right` in the palette",
+            desc: "⌘t H  ⌘t L  — moves the highlighted tab of this window's session; or `move tab left|right` in the palette",
         },
     ];
     static SESSIONS: &[HintChip] = &[
@@ -6965,11 +7246,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Rename the session",
-            desc: "Cmd+: then `rename session <name>`",
+            desc: "Command+s, highlight its row, r: the name edits in place, Enter saves, Esc cancels. Or Command+: then `rename session <name>`",
         },
         HintChip {
             key: "Delete a session",
-            desc: "`ply delete <name>` — kills its shells and its saved state",
+            desc: "Command+s, highlight the session's row, x or Backspace, then y (any other key keeps it) — kills its shells and its saved state. Not this window's session, nor one another window is on. From a shell: `ply delete <name>`",
         },
         HintChip {
             key: "Make a session from the shell",
@@ -7052,6 +7333,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Toggle maximize",
             desc: "⌘u  — ⌘m stays as macOS minimize-to-Dock",
+        },
+        HintChip {
+            key: "Full screen",
+            desc: "Control+Command+f  — `[window] fullscreen = \"overlay\"` keeps it in this Space with the desktop showing through; \"native\" (the default) is a Space of its own",
         },
         HintChip {
             key: "Open the which-key sheet and hold it",
@@ -7698,6 +7983,210 @@ mod tests {
         fs.rerank(&mut finder);
         assert_eq!(shown(&fs), ["claude-dev", "▸ kludge"]);
         assert!(matches!(picked(&fs), Some(SessionRowKind::Tab(0, 0))));
+    }
+
+    /// `main` (this window's, tabs 1-3, tab 1 current; tab 3 runs
+    /// `claude`) and `work` (two idle tabs).
+    fn sidebar_with_tabs(f: &mut Finder) -> Sidebar {
+        let pane = |process: &str, idle: bool| ply_protocol::PaneSummary {
+            id: PaneId(0),
+            title: String::new(),
+            index: 1,
+            cwd: String::new(),
+            process: process.into(),
+            idle,
+            focused: false,
+            name: String::new(),
+            floating: false,
+            started: 0,
+        };
+        let info = |name: &str, tabs: &[(&str, bool)]| ply_protocol::SessionInfo {
+            name: name.into(),
+            pane_count: tabs.len() as u32,
+            attached: true,
+            panes: Vec::new(),
+            windows: tabs
+                .iter()
+                .enumerate()
+                .map(|(i, (p, idle))| ply_protocol::WindowSummary {
+                    index: i as u32,
+                    name: (i + 1).to_string(),
+                    active: i == 0,
+                    panes: vec![pane(p, *idle)],
+                })
+                .collect(),
+            clients: 0,
+            last_used: 0,
+            cols: 0,
+            rows: 0,
+        };
+        let list = [
+            info("main", &[("zsh", true), ("zsh", true), ("claude", false)]),
+            info("work", &[("zsh", true), ("zsh", true)]),
+        ];
+        let names: Vec<String> = ["1", "2", "3"].iter().map(|s| s.to_string()).collect();
+        let rows = crate::sidebar::build_rows(&list, Some("main"), &names, 0);
+        Sidebar::new(Group::Tabs, rows, f)
+    }
+
+    /// The tab actions `chord` runs in `mode`, the trailing "normal" left
+    /// out: what the keymap really binds there.
+    fn tab_actions(km: &Keymap, mode: &str, chord: &str) -> Action {
+        let acts = km
+            .lookup(Some(mode), &KeyChord::parse(chord).unwrap())
+            .unwrap_or_else(|| panic!("{mode} {chord}"));
+        acts.iter()
+            .find(|a| !matches!(a, Action::Mode(_)))
+            .unwrap()
+            .clone()
+    }
+
+    /// The accident: ⌘t, the highlight moved off the tab you are in, `x`.
+    /// With the sidebar up the tab actions reach the highlighted tab, in
+    /// both presets; with it down they reach the active one as ever.
+    #[test]
+    fn with_the_sidebar_up_tab_actions_act_on_the_highlighted_tab() {
+        use crate::sidebar::{Key, Outcome};
+        let want = |m: ClientMsg| format!("{:?}", Some(m));
+        let mut f = Finder::new();
+        for (preset, mode) in [("ply", "tabs"), ("zellij", "tab")] {
+            let km = Keymap::preset(preset);
+            let close = tab_actions(&km, mode, "x");
+            let rename = tab_actions(&km, mode, "r");
+            assert_eq!((&close, &rename), (&Action::CloseTab, &Action::RenameTab));
+            let mut sb = sidebar_with_tabs(&mut f);
+            assert_eq!(
+                sb.selected_row().unwrap().tab,
+                Some(0),
+                "on the current tab"
+            );
+            sb.key(Key::Down, false, &mut f);
+            let msg = |o: Option<Outcome>| format!("{:?}", o.as_ref().and_then(sidebar_msg));
+            assert_eq!(
+                msg(sidebar_tab_action(&close, Some(&mut sb))),
+                want(ClientMsg::CloseWindow { index: Some(1) }),
+                "{preset}: the highlighted tab, not the current one"
+            );
+            // Rename opens the row's field; Enter sends the indexed rename.
+            assert_eq!(
+                sidebar_tab_action(&rename, Some(&mut sb)),
+                Some(Outcome::Handled)
+            );
+            assert!(sb.renaming() && sb.holds(), "{preset}: the group waits");
+            sb.edit_with(|t, c| {
+                *t = "web".into();
+                *c = 3;
+                true
+            });
+            assert_eq!(
+                format!("{:?}", sidebar_msg(&sb.key(Key::Enter, true, &mut f))),
+                want(ClientMsg::RenameWindow {
+                    index: Some(1),
+                    name: "web".into()
+                })
+            );
+            // Another session's tab goes through the `…In` messages.
+            for _ in 0..3 {
+                sb.key(Key::Down, false, &mut f);
+            }
+            assert_eq!(sb.selected_row().unwrap().session, "work");
+            assert_eq!(
+                msg(sidebar_tab_action(&close, Some(&mut sb))),
+                want(ClientMsg::CloseWindowIn {
+                    session: "work".into(),
+                    index: 0
+                })
+            );
+            // The sidebar down: the active tab, `index: None`.
+            assert_eq!(sidebar_tab_action(&close, None), None);
+            assert_eq!(
+                format!("{:?}", active_tab_msg(&close)),
+                want(ClientMsg::CloseWindow { index: None })
+            );
+            assert_eq!(sidebar_tab_action(&rename, None), None, "the centre editor");
+        }
+        // ply's ⌘t H / L move the highlighted tab.
+        let km = Keymap::preset("ply");
+        let left = tab_actions(&km, "tabs", "shift+h");
+        let right = tab_actions(&km, "tabs", "shift+l");
+        let mut sb = sidebar_with_tabs(&mut f);
+        sb.key(Key::Down, false, &mut f);
+        let msg = |o: Option<Outcome>| format!("{:?}", o.as_ref().and_then(sidebar_msg));
+        assert_eq!(
+            msg(sidebar_tab_action(&right, Some(&mut sb))),
+            want(ClientMsg::MoveWindow {
+                index: Some(1),
+                delta: 1
+            })
+        );
+        assert_eq!(
+            msg(sidebar_tab_action(&left, Some(&mut sb))),
+            want(ClientMsg::MoveWindow {
+                index: Some(2),
+                delta: -1
+            }),
+            "the highlight went with the tab"
+        );
+        assert_eq!(
+            format!("{:?}", active_tab_msg(&left)),
+            want(ClientMsg::MoveWindow {
+                index: None,
+                delta: -1
+            })
+        );
+        // A busy tab asks: nothing is sent until `y`, and the group waits.
+        sb.key(Key::Down, false, &mut f);
+        let close = tab_actions(&km, "tabs", "x");
+        assert_eq!(msg(sidebar_tab_action(&close, Some(&mut sb))), "None");
+        assert!(sb.confirming() && sb.holds());
+        assert_eq!(
+            format!("{:?}", sidebar_msg(&sb.key(Key::Char('y'), true, &mut f))),
+            want(ClientMsg::CloseWindow { index: Some(2) })
+        );
+    }
+
+    #[test]
+    fn the_foot_names_the_keys_the_group_binds() {
+        let km = Keymap::preset("ply");
+        let key = |mode: &str, a: Action| km.key_for(Some(mode), |x| *x == a);
+        assert_eq!(key("tabs", Action::CloseTab).as_deref(), Some("x"));
+        assert_eq!(key("tabs", Action::RenameTab).as_deref(), Some("r"));
+        assert_eq!(
+            key("tabs", Action::MoveTab(PDir::Left)).as_deref(),
+            Some("H")
+        );
+        assert_eq!(key("tabs", Action::NewTab).as_deref(), Some("n"));
+        assert_eq!(key("sessions", Action::CloseTab), None);
+        let z = Keymap::preset("zellij");
+        assert_eq!(
+            z.key_for(Some("tab"), |a| *a == Action::CloseTab)
+                .as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            z.key_for(Some("tab"), |a| matches!(a, Action::MoveTab(_))),
+            None
+        );
+        assert_eq!(KeyChord::parse("cmd+t").unwrap().spell(), "Command+t");
+        assert_eq!(KeyChord::parse("backspace").unwrap().spell(), "Backspace");
+    }
+
+    #[test]
+    fn the_fullscreen_setting_picks_the_call() {
+        use FullscreenStep::*;
+        use ply_config::Fullscreen::{Native, Overlay};
+        assert_eq!(fullscreen_step(Native, true, false, false), EnterNative);
+        assert_eq!(fullscreen_step(Overlay, true, false, false), EnterOverlay);
+        assert_eq!(
+            fullscreen_step(Overlay, false, false, false),
+            EnterNative,
+            "Linux"
+        );
+        assert_eq!(fullscreen_step(Overlay, true, false, true), ExitOverlay);
+        assert_eq!(fullscreen_step(Overlay, true, true, false), ExitNative);
+        // The setting changed while full: out of the one it is in.
+        assert_eq!(fullscreen_step(Native, true, false, true), ExitOverlay);
+        assert_eq!(fullscreen_step(Overlay, true, true, false), ExitNative);
     }
 
     /// The `sessions` action (Cmd+o, the palette's `sessions`, zellij's

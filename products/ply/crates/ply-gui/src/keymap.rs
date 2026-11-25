@@ -191,6 +191,44 @@ impl KeyChord {
         })
     }
 
+    /// Spelled out for prose and the sidebar's foot, no glyphs: `x`,
+    /// `H` (a shifted letter is its capital), `Backspace`, `Command+t`.
+    pub fn spell(&self) -> String {
+        let mut s = String::new();
+        if self.cmd {
+            s.push_str("Command+");
+        }
+        if self.ctrl {
+            s.push_str("Control+");
+        }
+        if self.alt {
+            s.push_str("Option+");
+        }
+        let k = match self.key {
+            KeyName::Char(c) if self.shift => return format!("{s}{}", c.to_uppercase()),
+            KeyName::Char(c) => c.to_string(),
+            KeyName::Enter => "Enter".into(),
+            KeyName::Tab => "Tab".into(),
+            KeyName::Escape => "Esc".into(),
+            KeyName::Space => "Space".into(),
+            KeyName::Backspace => "Backspace".into(),
+            KeyName::Up => "Up".into(),
+            KeyName::Down => "Down".into(),
+            KeyName::Left => "Left".into(),
+            KeyName::Right => "Right".into(),
+            KeyName::PageUp => "Page Up".into(),
+            KeyName::PageDown => "Page Down".into(),
+            KeyName::Home => "Home".into(),
+            KeyName::End => "End".into(),
+            KeyName::F(n) => format!("F{n}"),
+        };
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        s.push_str(&k);
+        s
+    }
+
     /// Compact display for the which-key sheet and help: `⌘⇧D`, `Ctrl+G`, `Alt+←`.
     pub fn display(&self) -> String {
         let mut s = String::new();
@@ -342,6 +380,31 @@ impl Keymap {
             Some(m) => self.modes.get(m)?,
         };
         map.binds.get(chord).map(|v| v.as_slice())
+    }
+
+    /// The first key in `mode` that does `want` (and at most leaves the
+    /// mode after it), spelled out: the sidebar's foot names the keys
+    /// the group really has, rebound ones included.
+    pub fn key_for(&self, mode: Option<&str>, want: impl Fn(&Action) -> bool) -> Option<String> {
+        let map = match mode {
+            None => &self.direct,
+            Some(m) => self.modes.get(m)?,
+        };
+        map.order
+            .iter()
+            .find(|c| {
+                let acts: Vec<&Action> = map
+                    .binds
+                    .get(c)
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| {
+                        !matches!(a, Action::Mode(m) if m == "normal" || Some(m.as_str()) == mode)
+                    })
+                    .collect();
+                matches!(acts.as_slice(), [a] if want(a))
+            })
+            .map(|c| c.spell())
     }
 
     /// Sections for the help overlay: every direct chord, then each key

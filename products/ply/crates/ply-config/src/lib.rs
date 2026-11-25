@@ -354,6 +354,33 @@ impl TabBar {
     }
 }
 
+/// What the fullscreen action (Control+Command+f) does on macOS.
+/// `Native` (the default) is the green button's: a Space of its own,
+/// which has only black behind a see-through window. `Overlay` covers
+/// the whole screen, menu bar included, in the current Space, so the
+/// desktop still shows through; it gives up the slide animation and the
+/// Space to swipe to. Linux has only the one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fullscreen {
+    #[default]
+    Native,
+    Overlay,
+}
+
+impl Fullscreen {
+    /// The config spelling, case-insensitively; anything else is refused
+    /// with the two choices named.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "native" => Ok(Fullscreen::Native),
+            "overlay" => Ok(Fullscreen::Overlay),
+            _ => Err(format!(
+                "unknown window.fullscreen \"{s}\": use \"native\" or \"overlay\""
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Window {
     /// Show the OS-level window decorations (title bar, traffic lights).
@@ -364,6 +391,8 @@ pub struct Window {
     pub titlebar: Titlebar,
     /// `[window] tab_bar`: sidebar (default), hidden, bottom or top.
     pub tab_bar: TabBar,
+    /// `[window] fullscreen`: native (default) or overlay.
+    pub fullscreen: Fullscreen,
     /// Open the window maximized (fills the available screen rect).
     pub maximized: bool,
     /// macOS background blur radius behind a translucent window
@@ -449,6 +478,7 @@ impl Default for Config {
                 decorations: false,
                 titlebar: Titlebar::Transparent,
                 tab_bar: TabBar::Sidebar,
+                fullscreen: Fullscreen::Native,
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
@@ -604,6 +634,7 @@ struct RawWindow {
     decorations: Option<bool>,
     titlebar: Option<String>,
     tab_bar: Option<String>,
+    fullscreen: Option<String>,
     maximized: Option<bool>,
     blur: Option<u32>,
     padding: Option<f32>,
@@ -904,6 +935,13 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
         match TabBar::parse(t) {
             Some(b) => cfg.window.tab_bar = b,
             None => tracing::warn!(tab_bar = t, "unknown window.tab_bar; keeping sidebar"),
+        }
+    }
+    if let Some(f) = raw.window.fullscreen.as_deref() {
+        match Fullscreen::parse(f) {
+            Ok(f) => cfg.window.fullscreen = f,
+            // Refused, and the rest of the file still loads.
+            Err(e) => tracing::warn!("{e}; keeping native"),
         }
     }
     if let Some(m) = raw.window.maximized {
@@ -1605,6 +1643,36 @@ preset = "zellij"
         let cfg = load(&path);
         assert_eq!(cfg.window.tab_bar, TabBar::Sidebar);
         assert_eq!(cfg.window.padding, 9.0, "the rest of the file still loads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullscreen_option_parses_and_defaults_to_native() {
+        let dir = std::env::temp_dir().join(format!("ply-fullscreen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(Config::default().window.fullscreen, Fullscreen::Native);
+        std::fs::write(&path, "[window]\ndecorations = true\n").unwrap();
+        assert_eq!(load(&path).window.fullscreen, Fullscreen::Native);
+        for (v, want) in [
+            ("native", Fullscreen::Native),
+            ("overlay", Fullscreen::Overlay),
+            ("Overlay", Fullscreen::Overlay),
+        ] {
+            std::fs::write(&path, format!("[window]\nfullscreen = \"{v}\"\n")).unwrap();
+            assert_eq!(load(&path).window.fullscreen, want, "{v}");
+        }
+        // Anything else is refused with the two choices named, and the
+        // rest of the file still loads.
+        let err = Fullscreen::parse("simple").unwrap_err();
+        assert!(
+            err.contains("\"native\"") && err.contains("\"overlay\""),
+            "{err}"
+        );
+        std::fs::write(&path, "[window]\nfullscreen = \"simple\"\npadding = 9.0\n").unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.window.fullscreen, Fullscreen::Native);
+        assert_eq!(cfg.window.padding, 9.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

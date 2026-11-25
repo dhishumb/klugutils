@@ -118,7 +118,11 @@ Per frame, in order:
    must not resize because ⌘ paused), so pane text is clipped out from
    under them: the sheet by the rows' bottom bound, the popup and the
    sidebar by splitting each row they cross into the stretches either
-   side.
+   side. The sidebar is the terminal's own glass (its background at
+   `bg_opacity`), so while it is up the frame clears to nothing and the
+   window's background is drawn as rects round the panel
+   (`window_bg_around`); two layers of it would add up to a near-opaque
+   panel.
 
    `Chrome` takes the side padding (`[window] padding`) and the
    top / bottom padding (`padding_y`, 0 by default) separately, so with

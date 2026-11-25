@@ -553,6 +553,9 @@ pub struct Renderer {
     /// The tab sidebar, reshaped only when its text or size changes.
     sidebar_buffer: Buffer,
     sidebar_last: String,
+    /// This frame draws the window's background as rects round the
+    /// sidebar's panel and clears to nothing (`window_bg_around`).
+    bg_cut: bool,
     /// `[window] tab_bar`.
     tab_bar: TabBar,
 
@@ -784,10 +787,17 @@ pub struct SidebarItem<'a> {
     pub name: &'a str,
     /// This window's session or active tab.
     pub current: bool,
+    /// A tab's program, dim at the row's right.
+    pub process: &'a str,
+    /// The session is running; a session row that isn't says "saved".
+    pub running: bool,
+    /// The row's name being edited in place: the field's text and its
+    /// cursor (a byte offset).
+    pub edit: Option<(&'a str, usize)>,
 }
 
-/// The tab sidebar (`sidebar.rs`): a panel docked on the left edge over
-/// the grid, like the which-key sheet never taking rows from it.
+/// The tab sidebar (`sidebar.rs`): a panel floating over the grid's top
+/// left corner, like the which-key sheet never taking rows from it.
 pub struct SidebarOverlay<'a> {
     /// The group, as the which-key sheet would title it: `⌘T  tabs`.
     pub title: &'a str,
@@ -797,8 +807,9 @@ pub struct SidebarOverlay<'a> {
     pub items: &'a [SidebarItem<'a>],
     /// Index into `items` of the highlighted row.
     pub selected: usize,
-    /// The keys listed at its foot.
-    pub keys: &'a [WhichKeyItem<'a>],
+    /// Its foot: what the highlighted row is and the keys that work on
+    /// it, or the one prompt the next key answers.
+    pub foot: &'a [crate::sidebar::FootLine],
 }
 
 /// Optional palette overlay drawn at the bottom of the window.
@@ -1169,6 +1180,7 @@ impl Renderer {
             badge_last: String::new(),
             sidebar_buffer,
             sidebar_last: String::new(),
+            bg_cut: false,
             tab_bar: TabBar::default(),
             surface_dirty: false,
             help_scroll_max: 0,
@@ -1691,14 +1703,18 @@ impl Renderer {
             (None, true) => Some(self.config.height as f32 - chrome.bottom_reserve() - palette_h),
             (None, false) => None,
         };
-        // The tab sidebar, docked left over the grid while a ⌘t / ⌘s
-        // group is open. Like the popup, a hole the grid's text is cut
-        // around, and the popup centres in what it leaves of the width.
+        // The tab sidebar, floating top left over the grid while a ⌘t /
+        // ⌘s group is open, sized to what it holds. Like the popup, a
+        // hole the grid's text is cut around, and the popup centres in
+        // what it leaves of the width.
         let sidebar = win
             .sidebar
             .as_ref()
             .filter(|_| !modal_covers_screen && !dial_back())
-            .map(|sb| (sb, chrome.sidebar()));
+            .map(|sb| {
+                let (cols, lines) = sidebar_want(sb);
+                (sb, chrome.sidebar(cols, lines))
+            });
         let sidebar_rect = sidebar.as_ref().map(|(_, g)| g.rect);
         let left_edge = sidebar_rect.map_or(0.0, |r| r[0] + r[2]);
         let popup_rect = popup.as_ref().map(|p| {
@@ -2639,49 +2655,36 @@ impl Renderer {
             });
         }
 
-        // ---- The tab sidebar, in the which-key sheet's dress: its fill
-        // and accent on the edge facing the grid, the finder's highlight
-        // bar, and the current tab on the popup card's accent pill.
+        let mut panel_bg_cut: Option<SidebarGeom> = None;
+        // ---- The tab sidebar: a floating panel of the terminal's own
+        // glass (its background, as see-through as the window; the
+        // window's background is left out from under it below), rounded,
+        // with a hairline edge. The highlighted row is a quiet tint with
+        // an accent bar at its left; the current tab is accent text.
         if let Some((sb, g)) = sidebar.as_ref() {
             let [x, y, w, h] = g.rect;
-            let accent = self.scale_factor.max(1.0).round();
-            self.rects.push(Rect {
-                x,
-                y,
-                w,
-                h,
-                color: self.theme.palette_bg,
-                alpha: self.theme.bg_opacity,
-            });
-            self.rects.push(Rect {
-                x: x + w - accent,
-                y,
-                w: accent,
-                h,
-                color: self.theme.border_active,
-                ..Default::default()
-            });
+            let hair = self.scale_factor.max(1.0).round();
+            self.rects.extend(sidebar_panel(g, hair, &self.theme));
+            panel_bg_cut = Some(*g);
             let st = compose_sidebar(sb, g.cols, g.lines);
             if let Some(line) = st.select_line {
+                let row_y = g.text_top + line as f32 * self.line_height;
                 self.rects.push(Rect {
-                    x,
-                    y: g.text_top + line as f32 * self.line_height,
-                    w: w - accent,
+                    x: x + hair,
+                    y: row_y,
+                    w: (w - hair * 2.0).max(0.0),
                     h: self.line_height,
-                    color: self.theme.finder_select_bg,
+                    color: sidebar_highlight(&self.theme),
                     ..Default::default()
                 });
-            }
-            if let Some((line, col, len)) = st.pill {
-                push_pill(
-                    &mut self.rects,
-                    g.text_left + (col as f32 - 1.0) * self.cell_width,
-                    g.text_top + line as f32 * self.line_height,
-                    (len + 2) as f32 * self.cell_width,
-                    self.line_height,
-                    (accent * 3.0).min(self.line_height * 0.5),
-                    self.theme.border_active,
-                );
+                self.rects.push(Rect {
+                    x: x + hair,
+                    y: row_y,
+                    w: hair * 2.0,
+                    h: self.line_height,
+                    color: self.theme.border_active,
+                    ..Default::default()
+                });
             }
             // Reshape only when the text or the panel's size changes:
             // moving the highlight is a rect, not new text.
@@ -2697,11 +2700,10 @@ impl Renderer {
                     base.color(Color::rgba(fg[0], fg[1], fg[2], 0x80)),
                     base.color(rgb(fg)),
                     base.color(rgb(self.theme.ansi[2])).weight(Weight::BOLD),
-                    base.color(rgb(self.theme.bg)).weight(Weight::BOLD),
                 ];
                 self.sidebar_buffer.set_size(
                     &mut self.font_system,
-                    Some((w - g.text_left - x).max(0.0)),
+                    Some((x + w - g.text_left).max(0.0)),
                     Some(h),
                 );
                 self.sidebar_buffer
@@ -2709,7 +2711,7 @@ impl Renderer {
                 let spans_iter = st
                     .spans
                     .iter()
-                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(4)]));
+                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(3)]));
                 self.sidebar_buffer.set_rich_text(
                     &mut self.font_system,
                     spans_iter,
@@ -2720,14 +2722,15 @@ impl Renderer {
                     .shape_until_scroll(&mut self.font_system, false);
                 self.sidebar_last = key;
             }
-            // The caret ends the search line, where the shaped text does.
-            if let Some(line) = st.caret_line
-                && let Some(cx) = caret_x(&self.sidebar_buffer, line, usize::MAX)
+            // The caret: the search line's end, or the edit field's
+            // cursor, where the shaped text puts it.
+            if let Some((line, byte)) = st.caret
+                && let Some(cx) = caret_x(&self.sidebar_buffer, line, byte)
             {
                 self.rects.push(Rect {
                     x: g.text_left + cx,
                     y: g.text_top + line as f32 * self.line_height,
-                    w: accent * 2.0,
+                    w: hair * 2.0,
                     h: self.line_height,
                     color: self.theme.border_active,
                     ..Default::default()
@@ -2741,7 +2744,7 @@ impl Renderer {
                 bounds: TextBounds {
                     left: x as i32,
                     top: y as i32,
-                    right: (x + w - accent) as i32,
+                    right: (x + w - hair) as i32,
                     bottom: (y + h) as i32,
                 },
                 default_color: Color::rgb(
@@ -3472,6 +3475,16 @@ impl Renderer {
             },
         );
 
+        // Under the sidebar's panel the window's background is not drawn:
+        // the frame clears to nothing and the background goes round the
+        // panel as the first rects, so the panel is the one layer of
+        // glass there, as see-through as the terminal beside it.
+        self.bg_cut = panel_bg_cut.is_some();
+        if let Some(g) = panel_bg_cut {
+            let win = (self.config.width as f32, self.config.height as f32);
+            let around = window_bg_around(win, &g, &self.theme);
+            self.rects.splice(0..0, around);
+        }
         self.quads.update(
             &self.device,
             &self.queue,
@@ -3666,7 +3679,13 @@ impl Renderer {
                             // surface, no conversion happens; pass values
                             // straight through. Premultiplied alpha applies
                             // when the surface is transparent.
-                            let a = self.theme.bg_opacity.clamp(0.0, 1.0) as f64;
+                            // With the sidebar up the background is rects
+                            // round its panel instead, over nothing.
+                            let a = if self.bg_cut {
+                                0.0
+                            } else {
+                                self.theme.bg_opacity.clamp(0.0, 1.0) as f64
+                            };
                             let to_linear = |c: u8| -> f64 {
                                 let s = c as f64 / 255.0;
                                 if s <= 0.04045 {
@@ -4726,18 +4745,26 @@ fn compose_badge(win: &WindowRender, tab_bar: TabBar) -> Option<Badge> {
     Some((text, chips))
 }
 
-/// Columns of text the tab sidebar wants: a session or tab name with
-/// room to spare, without crowding the terminal it lies over.
-const SIDEBAR_COLS: usize = 32;
+/// Columns of text the tab sidebar takes: as wide as its longest row,
+/// within these, so it fits what it holds without crowding the terminal
+/// it floats over.
+const SIDEBAR_MIN_COLS: usize = 24;
+const SIDEBAR_MAX_COLS: usize = 40;
 /// The most of the window's width it takes on a narrow window.
 const SIDEBAR_MAX_FRACTION: f32 = 0.4;
+/// The accent's share of the highlighted row's fill: enough to find the
+/// row, not so much that it shouts over the current tab's accent text.
+const SIDEBAR_HIGHLIGHT: f32 = 0.2;
 
-/// Where the tab sidebar goes: docked on the left edge, from under the
-/// traffic lights' band to the bottom, and how much text fits in it.
+/// Where the tab sidebar goes: a panel floating one cell in from the
+/// window's top left corner (under the traffic lights' band), as big as
+/// its content, and how much text fits in it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SidebarGeom {
     /// `[x, y, w, h]` of the panel.
     rect: [f32; 4],
+    /// Corner radius.
+    radius: f32,
     /// Where its text starts.
     text_left: f32,
     text_top: f32,
@@ -4749,28 +4776,222 @@ struct SidebarGeom {
 #[derive(Debug)]
 struct SidebarText {
     text: String,
-    /// `(range, kind)`: 0 accent bold, 1 dim, 2 text, 3 session, 4 on
-    /// the accent pill.
+    /// `(range, kind)`: 0 accent bold, 1 dim, 2 text, 3 session.
     spans: Vec<(std::ops::Range<usize>, u8)>,
     /// The highlighted row's line.
     select_line: Option<usize>,
-    /// The current tab's pill as `(line, first column, columns)`.
-    pill: Option<(usize, usize, usize)>,
-    /// The search line, whose end the caret sits at.
-    caret_line: Option<usize>,
+    /// Where the caret goes: `(line, byte in that line)`, the search
+    /// line's end (`usize::MAX`) or the edit field's cursor.
+    caret: Option<(usize, usize)>,
+}
+
+/// `s` in lines of at most `cols` cells, broken between words (a word
+/// longer than a line is cut to fit). The sidebar is narrower than its
+/// delete question.
+fn wrap_words(s: &str, cols: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let word = truncate_chars(word, cols);
+        let have = cur.chars().count();
+        if have > 0 && have + 1 + word.chars().count() > cols {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+type SidebarLine = Vec<(String, u8)>;
+
+/// The foot's lines at `cols`: the row's name cut to fit, a question
+/// wrapped between words, key chips wrapped between chips.
+fn sidebar_foot(foot: &[crate::sidebar::FootLine], cols: usize) -> Vec<SidebarLine> {
+    use crate::sidebar::FootLine;
+    let mut out = Vec::new();
+    for line in foot {
+        match line {
+            FootLine::Text(s) => out.push(vec![(truncate_chars(s, cols).into_owned(), 2)]),
+            FootLine::Prompt(s) => {
+                out.extend(wrap_words(s, cols).into_iter().map(|l| vec![(l, 0)]))
+            }
+            FootLine::Keys(chips) => {
+                let mut cur: SidebarLine = Vec::new();
+                let mut used = 0;
+                for (key, what) in chips {
+                    let w = key.chars().count() + 1 + what.chars().count();
+                    if used > 0 && used + 3 + w > cols {
+                        out.push(std::mem::take(&mut cur));
+                        used = 0;
+                    }
+                    if used > 0 {
+                        cur.push((" · ".to_string(), 1));
+                        used += 3;
+                    }
+                    cur.push((key.clone(), 0));
+                    cur.push((format!(" {what}"), 1));
+                    used += w;
+                }
+                if !cur.is_empty() {
+                    out.push(cur);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A tab's label: its number, and its name when it has one.
+fn sidebar_tab_label(tab: usize, name: &str) -> String {
+    if name.is_empty() {
+        (tab + 1).to_string()
+    } else {
+        format!("{} {name}", tab + 1)
+    }
+}
+
+/// Cells before a tab row's label: a space, the current tab's `●`, a
+/// space.
+const SIDEBAR_GUTTER: usize = 3;
+
+/// Columns a row wants: its name, and its program or "saved" two cells
+/// off to the right.
+fn sidebar_item_cols(it: &SidebarItem) -> usize {
+    let right = |s: &str| {
+        if s.is_empty() {
+            0
+        } else {
+            2 + s.chars().count()
+        }
+    };
+    match it.tab {
+        None => it.name.chars().count() + right(if it.running { "" } else { "saved" }),
+        Some(t) => {
+            SIDEBAR_GUTTER + sidebar_tab_label(t, it.name).chars().count() + right(it.process)
+        }
+    }
+}
+
+/// The text size the sidebar wants: as wide as its longest row (24 to
+/// 40 columns), as tall as its title, rows and foot.
+fn sidebar_want(sb: &SidebarOverlay) -> (usize, usize) {
+    let cols = sb
+        .items
+        .iter()
+        .map(sidebar_item_cols)
+        .chain([sb.title.chars().count()])
+        .max()
+        .unwrap_or(0)
+        .clamp(SIDEBAR_MIN_COLS, SIDEBAR_MAX_COLS);
+    let head = 2 + usize::from(sb.query.is_some());
+    let foot = sidebar_foot(sb.foot, cols).len();
+    (
+        cols,
+        head + sb.items.len().max(1) + usize::from(foot > 0) + foot,
+    )
+}
+
+/// The edit field's text in `room` cells, scrolled so the cursor (a
+/// byte offset) shows: what to draw, and the cursor's byte in it.
+fn edit_window(text: &str, cursor: usize, room: usize) -> (String, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let at = text[..cursor.min(text.len())].chars().count();
+    // The caret after the last char needs a cell of its own.
+    let room = room.max(1);
+    let start = (at + 1).saturating_sub(room);
+    let shown: String = chars.iter().skip(start).take(room).collect();
+    let byte = shown
+        .char_indices()
+        .nth(at - start)
+        .map_or(shown.len(), |(i, _)| i);
+    (shown, byte)
+}
+
+/// One row of the tree at `cols`. A tab: the gutter (`●` on the current
+/// tab), its number and name, and its program right-aligned and dim; the
+/// name is cut before the program is. A session: its name, and "saved"
+/// at the right when it isn't running. An edit field replaces the name.
+/// Returns the line and, for an edit field, the cursor's byte in it.
+fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
+    let fit = |s: &str, n: usize| truncate_chars(s, n).into_owned();
+    let bytes = |l: &SidebarLine| l.iter().map(|(s, _)| s.len()).sum::<usize>();
+    let mut line: SidebarLine = Vec::new();
+    let mut avail = cols;
+    if let Some(t) = it.tab {
+        let dot = if it.current { "●" } else { " " };
+        line.push((" ".to_string(), 1));
+        line.push((dot.to_string(), 0));
+        line.push((" ".to_string(), 1));
+        avail = cols.saturating_sub(SIDEBAR_GUTTER);
+        if let Some((text, cursor)) = it.edit {
+            let num = format!("{} ", t + 1);
+            line.push((num.clone(), 1));
+            let (shown, byte) = edit_window(text, cursor, avail.saturating_sub(num.len()));
+            let at = bytes(&line) + byte;
+            line.push((shown, 2));
+            return (line, Some(at));
+        }
+    } else if let Some((text, cursor)) = it.edit {
+        let (shown, byte) = edit_window(text, cursor, cols);
+        line.push((shown, 2));
+        return (line, Some(byte));
+    }
+    let (label, right) = match it.tab {
+        Some(t) => (sidebar_tab_label(t, it.name), it.process),
+        None => (it.name.to_string(), if it.running { "" } else { "saved" }),
+    };
+    let label_n = label.chars().count();
+    // The program keeps what the label doesn't need, down to a cell or
+    // two of name; past that the program is cut too, then dropped.
+    let keep = label_n.min(match it.tab {
+        Some(t) => (t + 1).to_string().len() + 2,
+        None => 3,
+    });
+    let right_room = avail.saturating_sub(keep + 1);
+    let right = if right.is_empty() || right_room == 0 {
+        String::new()
+    } else {
+        fit(right, right_room)
+    };
+    let right_n = right.chars().count();
+    let label = fit(
+        &label,
+        avail.saturating_sub(right_n + usize::from(right_n > 0)),
+    );
+    match it.tab {
+        Some(t) => {
+            let num_len = (t + 1).to_string().len().min(label.len());
+            let (num, rest) = label.split_at(num_len);
+            let (nk, rk) = if it.current { (0, 0) } else { (1, 2) };
+            line.push((num.to_string(), nk));
+            line.push((rest.to_string(), rk));
+        }
+        None => line.push((label.clone(), if it.current { 0 } else { 3 })),
+    }
+    if right_n > 0 {
+        let pad = avail.saturating_sub(label.chars().count() + right_n);
+        line.push((" ".repeat(pad), 1));
+        line.push((right, 1));
+    }
+    (line, None)
 }
 
 /// Lay the sidebar out in `cols` × `lines`: the title (and the search
 /// line while searching), the tree scrolled to keep the highlight in
-/// view, and the keys pinned to the foot. A short window keeps three
-/// rows of tree and lets the key list go first.
+/// view, and the foot pinned to the bottom. A short window keeps three
+/// rows of tree and lets the foot go first.
 fn compose_sidebar(sb: &SidebarOverlay, cols: usize, lines: usize) -> SidebarText {
-    type Line = Vec<(String, u8)>;
     let fit = |s: &str, n: usize| truncate_chars(s, n).into_owned();
-    let mut ls: Vec<Line> = Vec::new();
-    let mut caret_line = None;
+    let mut ls: Vec<SidebarLine> = Vec::new();
+    let mut caret = None;
     let mut select_line = None;
-    let mut pill = None;
+    let foot_lines = sidebar_foot(sb.foot, cols);
     if cols > 0 && lines > 0 {
         ls.push(vec![(fit(sb.title, cols), 0)]);
         if let Some(q) = sb.query {
@@ -4778,12 +4999,12 @@ fn compose_sidebar(sb: &SidebarOverlay, cols: usize, lines: usize) -> SidebarTex
             let room = cols.saturating_sub(2);
             let n = q.chars().count();
             let tail: String = q.chars().skip(n.saturating_sub(room)).collect();
-            caret_line = Some(ls.len());
+            caret = Some((ls.len(), usize::MAX));
             ls.push(vec![("/".to_string(), 0), (tail, 2)]);
         }
         ls.push(Vec::new());
         let room = lines.saturating_sub(ls.len());
-        let foot = sb.keys.len().min(room.saturating_sub(room.min(3) + 1));
+        let foot = foot_lines.len().min(room.saturating_sub(room.min(3) + 1));
         let cap = room - foot - usize::from(foot > 0);
         if sb.items.is_empty() {
             if cap > 0 {
@@ -4800,48 +5021,17 @@ fn compose_sidebar(sb: &SidebarOverlay, cols: usize, lines: usize) -> SidebarTex
                 if i == sb.selected {
                     select_line = Some(ls.len());
                 }
-                let line = match it.tab {
-                    None => vec![(fit(it.name, cols), if it.current { 0 } else { 3 })],
-                    Some(t) => {
-                        // Three cells in: the current tab's pill reaches
-                        // one cell past its label each side.
-                        let num = (t + 1).to_string();
-                        let label = if it.name.is_empty() {
-                            num.clone()
-                        } else {
-                            format!("{num} {}", it.name)
-                        };
-                        let label = fit(&label, cols.saturating_sub(4));
-                        if it.current {
-                            pill = Some((ls.len(), 3, label.chars().count()));
-                            vec![("   ".to_string(), 1), (label, 4)]
-                        } else {
-                            let rest = label.get(num.len()..).unwrap_or("").to_string();
-                            vec![("   ".to_string(), 1), (num, 0), (rest, 2)]
-                        }
-                    }
-                };
+                let (line, cursor) = sidebar_row(it, cols);
+                if let Some(b) = cursor {
+                    caret = Some((ls.len(), b));
+                }
                 ls.push(line);
             }
         }
         while ls.len() + foot < lines {
             ls.push(Vec::new());
         }
-        let key_w = sb
-            .keys
-            .iter()
-            .take(foot)
-            .map(|k| k.key.chars().count())
-            .max()
-            .unwrap_or(0);
-        for k in sb.keys.iter().take(foot) {
-            let pad = " ".repeat(key_w.saturating_sub(k.key.chars().count()));
-            let desc = fit(k.desc, cols.saturating_sub(key_w + 2));
-            ls.push(vec![
-                (format!("{pad}{}", k.key), 0),
-                (format!("  {desc}"), 2),
-            ]);
-        }
+        ls.extend(foot_lines.into_iter().take(foot));
         ls.truncate(lines);
     }
     // One span per segment and per line break: glyphon drops bytes no
@@ -4863,9 +5053,119 @@ fn compose_sidebar(sb: &SidebarOverlay, cols: usize, lines: usize) -> SidebarTex
         text,
         spans,
         select_line,
-        pill,
-        caret_line,
+        caret,
     }
+}
+
+/// The highlighted row's fill: the accent mixed a fifth into the panel's
+/// own colour, under the row's normal text.
+fn sidebar_highlight(theme: &ThemeColors) -> [u8; 3] {
+    mix(theme.border_active, theme.bg, SIDEBAR_HIGHLIGHT)
+}
+
+/// The rows of a rounded rect `[x, y, w, h]` with corner radius `r`, as
+/// `(top, height, inset)` bands: one pixel row each through the corners,
+/// one band for the straight middle. The quad pipeline has no corner
+/// radius; a stack of rects is how the corners get drawn.
+fn rounded_bands(rect: [f32; 4], r: f32) -> Vec<(f32, f32, f32)> {
+    let [_, y, _, h] = rect;
+    let r = r.min(h / 2.0).max(0.0).floor();
+    let inset = |j: f32| {
+        let d = r - j - 0.5;
+        (r - (r * r - d * d).max(0.0).sqrt()).round()
+    };
+    let mut out = Vec::new();
+    let n = r as usize;
+    for j in 0..n {
+        out.push((y + j as f32, 1.0, inset(j as f32)));
+    }
+    if h > 2.0 * r {
+        out.push((y + r, h - 2.0 * r, 0.0));
+    }
+    for j in (0..n).rev() {
+        out.push((y + h - 1.0 - j as f32, 1.0, inset(j as f32)));
+    }
+    out
+}
+
+/// The sidebar's panel: its fill, the terminal's own background at the
+/// window's opacity (the same glass as the terminal beside it), and a
+/// `t`-thick hairline round the rounded edge.
+fn sidebar_panel(g: &SidebarGeom, t: f32, theme: &ThemeColors) -> Vec<Rect> {
+    let [x, y, w, h] = g.rect;
+    let mut out = Vec::new();
+    for (by, bh, inset) in rounded_bands(g.rect, g.radius) {
+        out.push(Rect {
+            x: x + inset,
+            y: by,
+            w: (w - 2.0 * inset).max(0.0),
+            h: bh,
+            color: theme.bg,
+            alpha: theme.bg_opacity,
+        });
+    }
+    // The hairline is the outer shape less the inner one, a `t` in.
+    let inner = [x + t, y + t, (w - 2.0 * t).max(0.0), (h - 2.0 * t).max(0.0)];
+    let inner_bands = rounded_bands(inner, (g.radius - t).max(0.0));
+    let inner_at = |py: f32| {
+        inner_bands
+            .iter()
+            .find(|(by, bh, _)| py >= *by && py < by + bh)
+            .map(|b| b.2)
+    };
+    let edge = |x: f32, y: f32, w: f32, h: f32| Rect {
+        x,
+        y,
+        w,
+        h,
+        color: theme.border_inactive,
+        ..Default::default()
+    };
+    for (by, bh, inset) in rounded_bands(g.rect, g.radius) {
+        let (l, r) = (x + inset, x + w - inset);
+        if bh > 1.0 {
+            // The straight sides.
+            out.push(edge(l, by, t, bh));
+            out.push(edge(r - t, by, t, bh));
+            continue;
+        }
+        match inner_at(by) {
+            None => out.push(edge(l, by, r - l, 1.0)),
+            Some(i) => {
+                let (il, ir) = (inner[0] + i, inner[0] + inner[2] - i);
+                out.push(edge(l, by, (il - l).max(t), 1.0));
+                out.push(edge((ir).min(r - t), by, (r - ir).max(t), 1.0));
+            }
+        }
+    }
+    out
+}
+
+/// The window's own background, everywhere but under the sidebar's
+/// panel: the panel is the same glass, and the two layered would add up
+/// to a near-opaque panel. Drawn first, over a transparent clear.
+fn window_bg_around(win: (f32, f32), g: &SidebarGeom, theme: &ThemeColors) -> Vec<Rect> {
+    let [x, y, w, h] = g.rect;
+    let (ww, wh) = win;
+    let bg = |x: f32, y: f32, w: f32, h: f32| Rect {
+        x,
+        y,
+        w,
+        h,
+        color: theme.bg,
+        alpha: theme.bg_opacity,
+    };
+    let mut out = vec![
+        bg(0.0, 0.0, ww, y),
+        bg(0.0, y + h, ww, (wh - y - h).max(0.0)),
+    ];
+    for (by, bh, inset) in rounded_bands(g.rect, g.radius) {
+        out.push(bg(0.0, by, x + inset, bh));
+        let r = x + w - inset;
+        out.push(bg(r, by, (ww - r).max(0.0), bh));
+    }
+    out.retain(|r| r.w > 0.0 && r.h > 0.0);
+    out
 }
 
 /// The stretches of `[0, right)` a grid row spanning `top..bottom` may
@@ -4989,21 +5289,39 @@ impl Chrome {
         (col, row)
     }
 
-    /// The tab sidebar's panel and its text area. Its width is
-    /// `SIDEBAR_COLS` of text, or a fraction of a narrow window.
-    fn sidebar(&self) -> SidebarGeom {
-        let margin = self.cell.0 + self.padding;
-        let top = self.top_reserve();
-        let h = (self.height - top - self.bottom_reserve()).max(0.0);
-        let w = (SIDEBAR_COLS as f32 * self.cell.0 + margin * 2.0)
-            .min(self.width * SIDEBAR_MAX_FRACTION)
-            .max(0.0);
+    /// The tab sidebar's panel and its text area, for `want_cols` ×
+    /// `want_lines` of text (`sidebar_want`): one cell in from the top
+    /// left (below the lights' band), as big as that, and no bigger than
+    /// what is left of the window, where the list scrolls. On a narrow
+    /// window it takes a share of the width, not its columns.
+    fn sidebar(&self, want_cols: usize, want_lines: usize) -> SidebarGeom {
+        let inset = self.cell.0;
+        let margin = self.cell.0;
+        let pad = (self.cell.1 * 0.5).round();
+        let (x, y) = (inset, self.top_reserve() + inset);
+        let max_w = (self.width * SIDEBAR_MAX_FRACTION).min(self.width - inset * 2.0);
+        let max_cols = ((max_w - margin * 2.0) / self.cell.0).floor().max(0.0) as usize;
+        let cols = want_cols.min(max_cols);
+        let max_h = (self.height - y - inset - self.bottom_reserve()).max(0.0);
+        let max_lines = ((max_h - pad * 2.0) / self.cell.1).floor().max(0.0) as usize;
+        let lines = want_lines.min(max_lines);
+        let w = if cols == 0 {
+            0.0
+        } else {
+            cols as f32 * self.cell.0 + margin * 2.0
+        };
+        let h = if lines == 0 {
+            0.0
+        } else {
+            lines as f32 * self.cell.1 + pad * 2.0
+        };
         SidebarGeom {
-            rect: [0.0, top, w, h],
-            text_left: margin,
-            text_top: top + self.padding,
-            cols: ((w - margin * 2.0) / self.cell.0).floor().max(0.0) as usize,
-            lines: ((h - self.padding * 2.0) / self.cell.1).floor().max(0.0) as usize,
+            rect: [x, y, w, h],
+            radius: pad.min(w / 2.0),
+            text_left: x + margin,
+            text_top: y + pad,
+            cols,
+            lines,
         }
     }
 
@@ -5155,9 +5473,9 @@ mod tab_bar_tests {
                 c.grid_size().0,
                 ((1000.0 - PAD * 2.0) / CELL.0).floor() as u16
             );
-            // The sidebar runs the window's full height.
-            let g = c.sidebar();
-            assert_eq!((g.rect[1], g.rect[3]), (0.0, 700.0));
+            // The sidebar floats a cell in from the top.
+            let g = c.sidebar(30, 10);
+            assert_eq!(g.rect[1], CELL.0);
         }
     }
 
@@ -5180,7 +5498,11 @@ mod tab_bar_tests {
             ..bare(TabBar::Sidebar)
         };
         assert_eq!(c.grid_size().1, ((700.0 - LIGHTS) / CELL.1).floor() as u16);
-        assert_eq!(c.sidebar().rect[1], LIGHTS, "the sidebar sits under them");
+        assert_eq!(
+            c.sidebar(30, 10).rect[1],
+            LIGHTS + CELL.0,
+            "the sidebar sits under them"
+        );
     }
 
     #[test]
@@ -5446,144 +5768,416 @@ mod tab_bar_tests {
         assert_eq!(&g[..n], &[(300, 1000)]);
     }
 
+    use crate::sidebar::FootLine;
+
+    fn item(
+        tab: Option<usize>,
+        name: &'static str,
+        current: bool,
+        process: &'static str,
+        running: bool,
+    ) -> SidebarItem<'static> {
+        SidebarItem {
+            tab,
+            name,
+            current,
+            process,
+            running,
+            edit: None,
+        }
+    }
+
+    /// `main` (this window's: tab 1 `zsh`, tab 2 `vim` current running
+    /// `nvim`), `work` (tab 1 `logs` running `tail`), `old` (saved).
+    fn sidebar_items() -> Vec<SidebarItem<'static>> {
+        vec![
+            item(None, "main", true, "", true),
+            item(Some(0), "", false, "zsh", true),
+            item(Some(1), "vim", true, "nvim", true),
+            item(None, "work", false, "", true),
+            item(Some(0), "logs", false, "tail", true),
+            item(None, "old", false, "", false),
+        ]
+    }
+
+    fn foot_lines() -> Vec<FootLine> {
+        let chip = |k: &str, d: &str| (k.to_string(), d.to_string());
+        vec![
+            FootLine::Text("work tab 1 logs · tail".into()),
+            FootLine::Keys(vec![
+                chip("Enter", "go"),
+                chip("r", "rename"),
+                chip("x", "close"),
+            ]),
+            FootLine::Keys(vec![chip("/", "search"), chip("n", "new tab")]),
+        ]
+    }
+
+    fn overlay<'a>(
+        items: &'a [SidebarItem<'a>],
+        foot: &'a [FootLine],
+        selected: usize,
+    ) -> SidebarOverlay<'a> {
+        SidebarOverlay {
+            title: "⌘T  tabs",
+            query: None,
+            items,
+            selected,
+            foot,
+        }
+    }
+
+    fn kind_at(st: &SidebarText, needle: &str) -> u8 {
+        let at = st.text.find(needle).unwrap();
+        st.spans.iter().find(|(r, _)| r.contains(&at)).unwrap().1
+    }
+
     #[test]
-    fn the_sidebar_is_docked_left_and_takes_no_grid_rows() {
+    fn the_sidebar_lists_the_tree_with_each_tabs_program_at_the_right() {
+        let items = sidebar_items();
+        let foot = foot_lines();
+        let sb = overlay(&items, &foot, 4);
+        let st = compose_sidebar(&sb, 24, 14);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        let row =
+            |l: &str, r: &str| format!("{l}{}{r}", " ".repeat(24 - l.chars().count() - r.len()));
+        assert_eq!(
+            lines,
+            [
+                "⌘T  tabs".to_string(),
+                String::new(),
+                "main".into(),
+                row("   1", "zsh"),
+                row(" ● 2 vim", "nvim"),
+                "work".into(),
+                row("   1 logs", "tail"),
+                row("old", "saved"),
+                String::new(),
+                String::new(),
+                "work tab 1 logs · tail".into(),
+                // The chips wrap between chips, never inside one.
+                "Enter go · r rename".into(),
+                "x close".into(),
+                "/ search · n new tab".into(),
+            ]
+        );
+        assert_eq!(st.select_line, Some(6));
+        assert_eq!(st.caret, None);
+        // Spans partition the text (glyphon drops bytes outside them).
+        let covered: usize = st.spans.iter().map(|(r, _)| r.len()).sum();
+        assert_eq!(covered, st.text.len());
+        // The current tab: `●` and accent text, no pill. Others: a dim
+        // number and plain text. Programs and "saved" are dim.
+        assert_eq!(st.text.matches('●').count(), 1);
+        assert_eq!(kind_at(&st, "●"), 0);
+        assert_eq!(kind_at(&st, " vim"), 0);
+        assert_eq!(kind_at(&st, " logs"), 2);
+        assert_eq!(kind_at(&st, "nvim"), 1);
+        assert_eq!(kind_at(&st, "saved"), 1);
+        // The current session in the accent, another in the session green.
+        assert_eq!(kind_at(&st, "main"), 0);
+        assert_eq!(kind_at(&st, "work\n"), 3);
+    }
+
+    #[test]
+    fn the_foot_wraps_its_chips_between_chips() {
+        let chip = |k: &str, d: &str| (k.to_string(), d.to_string());
+        let foot = [FootLine::Keys(vec![
+            chip("Enter", "go"),
+            chip("r", "rename"),
+            chip("x", "close"),
+            chip("H L", "move"),
+        ])];
+        let lines: Vec<String> = sidebar_foot(&foot, 24)
+            .into_iter()
+            .map(|l| l.into_iter().map(|(s, _)| s).collect())
+            .collect();
+        assert_eq!(lines, ["Enter go · r rename", "x close · H L move"]);
+        let lines = sidebar_foot(&foot, 40);
+        assert_eq!(lines.len(), 1, "one line where it fits");
+        // A key is accent, what it does dim.
+        assert_eq!(lines[0][0], ("Enter".to_string(), 0));
+        assert_eq!(lines[0][1], (" go".to_string(), 1));
+    }
+
+    #[test]
+    fn a_narrow_sidebar_cuts_the_name_before_the_program() {
+        let items = sidebar_items();
+        let foot = foot_lines();
+        let sb = overlay(&items, &foot, 0);
+        let st = compose_sidebar(&sb, 12, 20);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines[6], "   1 l… tail", "the name gives way first");
+        assert_eq!(lines[4], " ● 2 v… nvim");
+        assert_eq!(lines[7], "old    saved");
+        // Narrower still: the program is cut too, the number stays.
+        let st = compose_sidebar(&sb, 9, 20);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert!(
+            lines[6].starts_with("   1") && lines[6].ends_with("t…"),
+            "{}",
+            lines[6]
+        );
+        assert!(lines.iter().all(|l| l.chars().count() <= 9), "{lines:?}");
+    }
+
+    #[test]
+    fn the_highlight_is_a_quiet_tint_of_the_accent() {
+        let theme = ThemeColors::default();
+        let h = sidebar_highlight(&theme);
+        // A fifth of the accent (#ff9e64) into the panel (#21222c).
+        assert_eq!(h, [77, 59, 55]);
+        assert_eq!(h, mix(theme.border_active, theme.bg, 0.2));
+        assert_ne!(h, theme.border_active);
+        assert_ne!(h, theme.finder_select_bg, "not the finder's full bar");
+    }
+
+    #[test]
+    fn the_edit_field_replaces_the_name_with_the_caret_at_the_cursor() {
+        let mut items = sidebar_items();
+        items[4].edit = Some(("signals", 3));
+        let foot = [FootLine::Prompt("Enter save · Esc cancel".into())];
+        let sb = overlay(&items, &foot, 4);
+        let st = compose_sidebar(&sb, 24, 12);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines[6], "   1 signals", "no program while editing");
+        assert_eq!(st.caret, Some((6, "   1 sig".len())));
+        assert_eq!(lines[11], "Enter save · Esc cancel", "the one prompt");
+        // Longer than the row: it scrolls to keep the cursor in view.
+        items[4].edit = Some(("abcdefghijklmnopqrstuvwxyz", 26));
+        let sb = overlay(&items, &foot, 4);
+        let st = compose_sidebar(&sb, 12, 12);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines[6], "   1 uvwxyz");
+        assert_eq!(st.caret, Some((6, lines[6].len())));
+        // A session row's name, and the current tab's (its `●` stays).
+        let mut items = sidebar_items();
+        items[3].edit = Some(("work", 2));
+        let sb = overlay(&items, &foot, 3);
+        assert_eq!(compose_sidebar(&sb, 24, 12).caret, Some((5, 2)));
+        let mut items = sidebar_items();
+        items[2].edit = Some(("vim", 0));
+        let sb = overlay(&items, &foot, 2);
+        let st = compose_sidebar(&sb, 24, 12);
+        assert_eq!(st.text.split('\n').nth(4), Some(" ● 2 vim"));
+        assert_eq!(st.caret, Some((4, " ● 2 ".len())));
+    }
+
+    #[test]
+    fn a_short_sidebar_scrolls_and_gives_up_its_foot_before_its_rows() {
+        let items = sidebar_items();
+        let foot = foot_lines();
+        let sb = SidebarOverlay {
+            query: Some("a-rather-long-query"),
+            ..overlay(&items, &foot, 4)
+        };
+        // Eight lines: title, search and a blank, then the tree keeps
+        // three rows and the foot gets what is left after a blank.
+        let st = compose_sidebar(&sb, 12, 8);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[1], "/long-query", "the query's end, where you type");
+        assert_eq!(st.caret, Some((1, usize::MAX)));
+        assert_eq!(lines[3], "work");
+        assert_eq!(st.select_line, Some(4), "scrolled to the highlight");
+        assert_eq!(&lines[6..], ["", "work tab 1 …"]);
+        // Nothing matches: it says so.
+        let none = SidebarOverlay { items: &[], ..sb };
+        let st = compose_sidebar(&none, 20, 10);
+        assert!(st.text.contains("no matches"));
+        assert_eq!(st.select_line, None);
+    }
+
+    /// The delete question takes the foot, wrapped to the panel, the
+    /// tree still showing which row it is about.
+    #[test]
+    fn the_question_is_the_whole_foot() {
+        let items = sidebar_items();
+        let foot = [FootLine::Prompt(
+            "Delete work? 1 shell will be killed · y delete · any other key cancel".into(),
+        )];
+        let sb = SidebarOverlay {
+            title: "⌘S  sessions",
+            ..overlay(&items, &foot, 3)
+        };
+        let st = compose_sidebar(&sb, 32, 12);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines.len(), 12);
+        assert_eq!(
+            &lines[8..],
+            [
+                "",
+                "Delete work? 1 shell will be",
+                "killed · y delete · any other",
+                "key cancel",
+            ]
+        );
+        assert_eq!(st.select_line, Some(5), "on the session it asks about");
+        let covered: usize = st.spans.iter().map(|(r, _)| r.len()).sum();
+        assert_eq!(covered, st.text.len());
+        // A short panel keeps three rows of tree and cuts the question.
+        let st = compose_sidebar(&sb, 32, 7);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines.len(), 7);
+        assert_eq!(&lines[5..], ["", "Delete work? 1 shell will be"]);
+        // Wrapping: between words, a word too long for a line cut to it.
+        assert_eq!(wrap_words("ab cd ef", 5), ["ab cd", "ef"]);
+        assert_eq!(wrap_words("abcdefgh x", 4), ["abc…", "x"]);
+        assert!(wrap_words("", 4).is_empty());
+    }
+
+    /// `n` session rows of `name`, for sizing.
+    fn rows_of(n: usize, name: &'static str) -> Vec<SidebarItem<'static>> {
+        (0..n).map(|_| item(None, name, false, "", true)).collect()
+    }
+
+    #[test]
+    fn the_panel_floats_and_fits_what_it_holds() {
         let side = chrome(TabBar::Sidebar, LIGHTS);
         assert_eq!(side.grid_size(), chrome(TabBar::Hidden, LIGHTS).grid_size());
         assert_eq!(side.strip_y(), None);
-        let g = side.sidebar();
-        // Under the traffic lights, down to the bottom edge.
-        assert_eq!((g.rect[0], g.rect[1]), (0.0, LIGHTS));
-        assert_eq!(g.rect[1] + g.rect[3], 700.0);
-        assert_eq!(g.cols, SIDEBAR_COLS);
+        let foot = foot_lines();
+        let geom = |items: &[SidebarItem]| {
+            let sb = overlay(items, &foot, 0);
+            let (cols, lines) = sidebar_want(&sb);
+            (side.sidebar(cols, lines), lines)
+        };
+        // Three rows: inset a cell from the top (under the lights) and
+        // the left, shorter than the window, every line it wants.
+        let three = rows_of(3, "main");
+        let (g3, want) = geom(&three);
+        assert_eq!((g3.rect[0], g3.rect[1]), (CELL.0, LIGHTS + CELL.0));
+        assert_eq!(g3.lines, want);
+        assert!(g3.rect[3] < 700.0 / 3.0, "{:?}", g3.rect);
         assert_eq!(
-            g.lines,
-            ((700.0 - LIGHTS - PAD * 2.0) / CELL.1).floor() as usize
+            (g3.text_left, g3.text_top),
+            (CELL.0 * 2.0, LIGHTS + CELL.0 + 9.0)
         );
-        // A narrow window gives it a share of its width, not 32 columns.
+        // More rows: taller by exactly them.
+        let (g5, _) = geom(&rows_of(5, "main"));
+        assert_eq!(g5.rect[3], g3.rect[3] + 2.0 * CELL.1);
+        // More than fit: it stops at the window's height less the insets
+        // and lets the list scroll, the foot still at its bottom.
+        let many = rows_of(100, "main");
+        let (gm, want) = geom(&many);
+        assert!(want > gm.lines);
+        let bottom = gm.rect[1] + gm.rect[3];
+        assert!(
+            bottom <= 700.0 - CELL.0 && bottom > 700.0 - CELL.0 - CELL.1,
+            "{bottom}"
+        );
+        let st = compose_sidebar(&overlay(&many, &foot, 50), gm.cols, gm.lines);
+        let lines: Vec<&str> = st.text.split('\n').collect();
+        assert_eq!(lines.len(), gm.lines);
+        assert_eq!(lines[lines.len() - 4], "work tab 1 logs · tail");
+        assert!(st.select_line.is_some());
+        // As wide as its longest row, within 24 to 40 columns.
+        assert_eq!(g3.cols, 24, "short names: the least");
+        let long: &'static str = "a-session-name-of-thirty-one-ch";
+        let (gl, _) = geom(&rows_of(1, long));
+        assert_eq!(gl.cols, 31);
+        assert_eq!(gl.rect[2], 31.0 * CELL.0 + 2.0 * CELL.0);
+        let (gx, _) = geom(&rows_of(
+            1,
+            "a-session-name-far-longer-than-forty-columns-wide",
+        ));
+        assert_eq!(gx.cols, 40);
+        let mut tabs = rows_of(1, "s");
+        tabs.push(item(
+            Some(8),
+            "twenty-two-characters",
+            false,
+            "claude",
+            true,
+        ));
+        // Three of gutter, "9 " and the name, two of gap and the program.
+        assert_eq!(geom(&tabs).0.cols, 3 + 2 + 21 + 2 + 6);
+        // A narrow window gives it a share of its width.
         let n = Chrome {
             width: 300.0,
             ..side
         }
-        .sidebar();
-        assert_eq!(n.rect[2], 120.0);
-        assert!(n.cols < SIDEBAR_COLS && n.cols > 0);
+        .sidebar(30, 10);
+        assert!(n.rect[2] <= 120.0 && n.cols > 0, "{n:?}");
         // A sliver of a window: nothing fits, and nothing breaks.
         let s = Chrome {
             width: 10.0,
             height: 10.0,
             ..side
         }
-        .sidebar();
+        .sidebar(30, 10);
         assert_eq!((s.cols, s.lines), (0, 0));
         let items = sidebar_items();
-        let sb = SidebarOverlay {
-            title: "⌘T  tabs",
-            query: None,
-            items: &items,
-            selected: 0,
-            keys: &[],
-        };
-        assert!(compose_sidebar(&sb, s.cols, s.lines).text.is_empty());
-    }
-
-    fn sidebar_items() -> Vec<SidebarItem<'static>> {
-        [
-            (None, "main", true),
-            (Some(0), "", false),
-            (Some(1), "vim", true),
-            (None, "work", false),
-            (Some(0), "logs", false),
-        ]
-        .into_iter()
-        .map(|(tab, name, current)| SidebarItem { tab, name, current })
-        .collect()
-    }
-
-    fn sidebar_keys() -> Vec<WhichKeyItem<'static>> {
-        [("/", "search"), ("Enter", "jump"), ("N", "new tab")]
-            .into_iter()
-            .map(|(key, desc)| WhichKeyItem {
-                key,
-                desc,
-                prefix: false,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn the_sidebar_lists_the_tree_with_its_keys_at_the_foot() {
-        let items = sidebar_items();
-        let keys = sidebar_keys();
-        let sb = SidebarOverlay {
-            title: "⌘T  tabs",
-            query: None,
-            items: &items,
-            selected: 4,
-            keys: &keys,
-        };
-        let st = compose_sidebar(&sb, 20, 12);
-        let lines: Vec<&str> = st.text.split('\n').collect();
-        assert_eq!(
-            lines,
-            [
-                "⌘T  tabs",
-                "",
-                "main",
-                "   1",
-                "   2 vim",
-                "work",
-                "   1 logs",
-                "",
-                "",
-                "    /  search",
-                "Enter  jump",
-                "    N  new tab",
-            ]
+        assert!(
+            compose_sidebar(&overlay(&items, &foot, 0), s.cols, s.lines)
+                .text
+                .is_empty()
         );
-        assert_eq!(st.select_line, Some(6));
-        // The current tab sits on the pill: "2 vim", from column 3.
-        assert_eq!(st.pill, Some((4, 3, 5)));
-        assert_eq!(st.caret_line, None);
-        // Spans partition the text (glyphon drops bytes outside them).
-        let covered: usize = st.spans.iter().map(|(r, _)| r.len()).sum();
-        assert_eq!(covered, st.text.len());
-        // The current session in the accent, another in the session green.
-        let kind_of = |needle: &str| {
-            let at = st.text.find(needle).unwrap();
-            st.spans.iter().find(|(r, _)| r.start == at).unwrap().1
-        };
-        assert_eq!(kind_of("main"), 0);
-        assert_eq!(kind_of("work"), 3);
-        assert_eq!(kind_of("2 vim"), 4);
     }
 
+    /// The panel is the terminal's own glass: its background colour at
+    /// the window's opacity, with nothing of the window's background
+    /// under it, so the two don't add up to a near-opaque panel.
     #[test]
-    fn a_short_sidebar_scrolls_and_gives_up_its_keys_before_its_rows() {
-        let items = sidebar_items();
-        let keys = sidebar_keys();
-        let sb = SidebarOverlay {
-            title: "⌘T  tabs",
-            query: Some("a-rather-long-query"),
-            items: &items,
-            selected: 4,
-            keys: &keys,
+    fn the_panel_is_the_terminals_glass_with_no_background_under_it() {
+        let theme = ThemeColors {
+            bg_opacity: 0.85,
+            ..ThemeColors::default()
         };
-        // Eight lines: title, search and a blank, then the tree keeps
-        // three rows and the keys get what is left after a blank.
-        let st = compose_sidebar(&sb, 12, 8);
-        let lines: Vec<&str> = st.text.split('\n').collect();
-        assert_eq!(lines.len(), 8);
-        assert_eq!(lines[1], "/long-query", "the query's end, where you type");
-        assert_eq!(st.caret_line, Some(1));
-        assert_eq!(&lines[3..6], ["   2 vim", "work", "   1 logs"]);
-        assert_eq!(st.select_line, Some(5), "scrolled to the highlight");
-        assert_eq!(&lines[6..], ["", "/  search"]);
-        // Nothing matches: it says so.
-        let none = SidebarOverlay { items: &[], ..sb };
-        let st = compose_sidebar(&none, 20, 10);
-        assert!(st.text.contains("no matches"));
-        assert_eq!(st.select_line, None);
+        let win = (1000.0, 700.0);
+        let g = chrome(TabBar::Sidebar, LIGHTS).sidebar(30, 12);
+        assert!(g.radius >= 4.0, "rounded: {}", g.radius);
+        let panel = sidebar_panel(&g, 2.0, &theme);
+        let fill: Vec<&Rect> = panel.iter().filter(|r| r.alpha < 1.0).collect();
+        assert!(!fill.is_empty());
+        for r in &fill {
+            assert_eq!((r.color, r.alpha), (theme.bg, 0.85));
+        }
+        // The hairline is opaque `border_inactive`, inside the panel.
+        let [x, y, w, h] = g.rect;
+        for r in panel.iter().filter(|r| r.alpha == 1.0) {
+            assert_eq!(r.color, theme.border_inactive);
+            assert!(r.x >= x && r.y >= y && r.x + r.w <= x + w + 0.01 && r.y + r.h <= y + h);
+        }
+        let around = window_bg_around(win, &g, &theme);
+        for r in &around {
+            assert_eq!((r.color, r.alpha), (theme.bg, 0.85));
+        }
+        // Every pixel of the window is the background or the panel's
+        // fill, exactly once: no background under the panel, and no gap
+        // round its rounded corners.
+        let hits = |rs: &[&Rect], px: f32, py: f32| {
+            rs.iter()
+                .filter(|r| px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h)
+                .count()
+        };
+        let around: Vec<&Rect> = around.iter().collect();
+        let mut inside = 0;
+        let mut py = 0.5;
+        while py < win.1 {
+            let mut px = 0.5;
+            while px < win.0 {
+                let (b, f) = (hits(&around, px, py), hits(&fill, px, py));
+                assert_eq!(b + f, 1, "({px}, {py}): background {b}, panel {f}");
+                inside += f;
+                px += if (x - 2.0..x + 20.0).contains(&px) {
+                    1.0
+                } else {
+                    7.0
+                };
+            }
+            py += if (y - 2.0..y + 20.0).contains(&py) || (y + h - 20.0..y + h + 2.0).contains(&py)
+            {
+                1.0
+            } else {
+                5.0
+            };
+        }
+        assert!(inside > 0);
+        // The corners are cut: the panel's own corner pixel is background.
+        assert_eq!(hits(&fill, x + 0.5, y + 0.5), 0);
+        assert_eq!(hits(&around, x + 0.5, y + 0.5), 1);
+        assert_eq!(hits(&fill, x + w / 2.0, y + 0.5), 1);
     }
 }
 

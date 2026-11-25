@@ -3761,6 +3761,19 @@ pub async fn close_window(
     let storage = mux.lock().await.storage();
     let mut s = session.lock().await;
     let wi = index.unwrap_or(s.active_for(conn));
+    remove_window(mux, &storage, &mut s, wi, conn).await
+}
+
+/// `close_window`'s work, on a session the caller has locked, so a caller
+/// can validate and close under the one lock. Takes the mux lock inside
+/// (session, then mux: the allowed order).
+async fn remove_window(
+    mux: &Arc<Mutex<Mux>>,
+    storage: &Storage,
+    s: &mut Session,
+    wi: usize,
+    conn: u64,
+) -> Result<()> {
     if wi >= s.windows.len() {
         anyhow::bail!("no window {wi}");
     }
@@ -3781,11 +3794,7 @@ pub async fn close_window(
         s.set_active(conn, 0);
     } else {
         s.windows.remove(wi);
-        if s.active >= s.windows.len() {
-            s.active = s.windows.len() - 1;
-        } else if s.active > wi {
-            s.active -= 1;
-        }
+        s.active = active_after_removing(s.active, wi, s.windows.len());
         if was_viewing {
             let ni = wi.min(s.windows.len() - 1);
             s.set_active(conn, ni);
@@ -3797,8 +3806,20 @@ pub async fn close_window(
         }
         s.pane_names.remove(&id);
     }
-    layout_changed(&mut s, &storage).await;
+    layout_changed(s, storage).await;
     Ok(())
+}
+
+/// The active tab once tab `removed` is gone and `left` remain: it stays
+/// on the same tab, or on the one that took the removed one's place.
+fn active_after_removing(active: usize, removed: usize, left: usize) -> usize {
+    if active >= left {
+        left - 1
+    } else if active > removed {
+        active - 1
+    } else {
+        active
+    }
 }
 
 pub async fn focus_window(
@@ -3842,14 +3863,139 @@ pub async fn rename_window(
     if wi >= s.windows.len() {
         anyhow::bail!("no window {wi}");
     }
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        anyhow::bail!("window name cannot be empty");
-    }
-    s.windows[wi].name = name;
+    s.windows[wi].name = tab_name(&name)?;
     persist(storage, &s);
     let _ = s.events_tx.send(SessionEvent::Layout);
     Ok(())
+}
+
+/// A tab name as the user typed it, or why it can't be one.
+fn tab_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("window name cannot be empty");
+    }
+    Ok(name.to_string())
+}
+
+/// Closing this would leave a session with no tabs; `close_window` would
+/// put a fresh shell there instead, which is not what closing a tab of a
+/// session you are not in asks for.
+const ONLY_TAB: &str = "that is its only tab; delete the session instead";
+
+/// Rename tab `index` of `session`, whichever session the asking client
+/// is in. A running session goes through `rename_window`, so its clients
+/// see the change; a saved one is edited on disk and stays unstarted.
+pub async fn rename_window_in(
+    mux: &Arc<Mutex<Mux>>,
+    session: &str,
+    index: usize,
+    name: String,
+) -> Result<()> {
+    let (live, storage) = {
+        let m = mux.lock().await;
+        let storage = m.storage();
+        match m.sessions.get(session) {
+            Some(s) => (s.clone(), storage),
+            // Under the mux lock, so it can't come up from disk halfway
+            // through: `get_or_create` reads the layout under it too.
+            None => {
+                return edit_saved(&storage, session, |snap| {
+                    let name = tab_name(&name)?;
+                    let w = snap
+                        .windows
+                        .get_mut(index)
+                        .with_context(|| format!("no window {index}"))?;
+                    w.name = name;
+                    Ok(())
+                });
+            }
+        }
+    };
+    // The index is explicit, so the connection id is never read.
+    rename_window(&live, &storage, Some(index), name, 0).await
+}
+
+/// Close tab `index` of `session`, whichever session the asking client is
+/// in: a running session's shells end as `close_window`'s do; a saved
+/// session loses the tab on disk. A session's only tab is refused.
+pub async fn close_window_in(
+    mux: &Arc<Mutex<Mux>>,
+    session: &str,
+    index: usize,
+    conn: u64,
+) -> Result<()> {
+    let (live, storage) = {
+        let m = mux.lock().await;
+        let storage = m.storage();
+        match m.sessions.get(session) {
+            Some(s) => (s.clone(), storage),
+            None => {
+                return edit_saved(&storage, session, |snap| {
+                    let n = snap.windows.len();
+                    if index >= n {
+                        anyhow::bail!("no window {index}");
+                    }
+                    if n == 1 {
+                        anyhow::bail!(ONLY_TAB);
+                    }
+                    let w = snap.windows.remove(index);
+                    for id in window_snapshot_panes(&w) {
+                        snap.pane_names.remove(&id);
+                        snap.cwds.remove(&id);
+                    }
+                    snap.active = active_after_removing(snap.active, index, n - 1);
+                    // `tree` / `focused` mirror the active tab.
+                    let a = &snap.windows[snap.active];
+                    snap.tree = a.tree.clone();
+                    snap.focused = a.focused;
+                    Ok(())
+                });
+            }
+        }
+    };
+    // Mux released before the session lock (lock order); checked and
+    // closed under that one lock, so no other client can make this the
+    // only tab in between.
+    let mut s = live.lock().await;
+    if index >= s.windows.len() {
+        anyhow::bail!("no window {index}");
+    }
+    if s.windows.len() == 1 {
+        anyhow::bail!(ONLY_TAB);
+    }
+    // A client not attached here has no view of this session to keep.
+    let had_view = s.client_focus.contains_key(&conn);
+    let r = remove_window(mux, &storage, &mut s, index, conn).await;
+    if !had_view {
+        s.client_focus.remove(&conn);
+    }
+    r
+}
+
+/// Change a saved session's layout on disk, or refuse and change nothing.
+/// Called under the mux lock with no session of that name running.
+fn edit_saved(
+    storage: &Storage,
+    session: &str,
+    edit: impl FnOnce(&mut LayoutSnapshot) -> Result<()>,
+) -> Result<()> {
+    if !storage.is_open() {
+        // `save_layout` would quietly write nothing.
+        anyhow::bail!("the state is locked; unlock it first");
+    }
+    let mut snap = storage
+        .load_layout(session)?
+        .with_context(|| format!("no such session: {session}"))?;
+    edit(&mut snap)?;
+    storage.save_layout(session, &snap)
+}
+
+/// Every pane a saved tab holds: its tree's leaves and its floats.
+pub fn window_snapshot_panes(w: &ply_protocol::WindowSnapshot) -> Vec<PaneId> {
+    let mut v = leaves(&ply_mux::from_wire(&w.tree));
+    v.extend(w.floating.iter().map(|f| f.pane));
+    v
 }
 
 pub async fn move_window(

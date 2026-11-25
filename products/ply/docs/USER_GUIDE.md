@@ -263,7 +263,8 @@ close, `⌘p z` zoom, `⌘t n` new tab, `⌘g [` copy mode, `⌘g /` search,
 …). There is no separate leader key. Pause after a group chord and a
 which-key sheet (the doom-emacs popup) lists the letters over the
 bottom of the grid, prefixes spelled `+resize` (`⌘t` and `⌘s` list
-theirs at the foot of the tab sidebar instead; see [Tabs](#tabs));
+the keys that work on the highlighted row at the foot of the tab
+sidebar instead; see [Tabs](#tabs));
 hold ⌘ by itself and it lists the direct chords. A chord typed at speed never sees it.
 `Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes. Alt
 is untouched. `⌘.` (`keys` in the palette) opens the sheet for the
@@ -339,19 +340,56 @@ highlighted, for a second and a half. Daemon refusals show in the same
 popup, and a mode that keeps the keys until Esc (resize, move) gets a
 badge in the bottom-right corner.
 
-Pause after `⌘t` or `⌘s` and a sidebar opens down the left edge in
-place of the which-key sheet: every session and its tabs, with this
-window's session and tab in the accent. It is plyterm's one session
-picker: Cmd+o opens it too (see [Working with sessions](#working-with-sessions)).
-The letters act as they always did (`⌘t n`, `⌘t 3`, `⌘s m`); on top of
-them `j` / `k` or `↓` / `↑` move a highlight (it starts on the current
-tab for `⌘t`, the current session for `⌘s`) and Enter jumps there.
+Pause after `⌘t` or `⌘s` and a sidebar opens in place of the
+which-key sheet: a panel floating at the top left of the window, every
+session and its tabs, as big as what it lists (24 to 40 columns wide;
+past the window's height the list scrolls). It is the same glass as
+the terminal, its background at the window's opacity, with a thin edge
+and rounded corners. Each tab row shows, dim at its right, the program
+in it (`claude`, `ssh`, `zsh`); a session that is not running, only
+saved, says `saved`. This window's tab is in accent bold with a `●`
+before it. It is plyterm's one session picker: Cmd+o opens it too (see
+[Working with sessions](#working-with-sessions)).
+
+`j` / `k` or Down / Up move a highlight (a quiet tint with an accent
+bar at its left edge; it starts on the current tab for `⌘t`, the
+current session for `⌘s`) and Enter jumps there. While the sidebar is
+up the tab keys act on the **highlighted row**, not on the tab you are
+in:
+
+- `x` (or Backspace) closes the highlighted tab, in any session,
+  running or saved. A tab where a program is running asks first, at the
+  foot: `Close tab 3 klugutils? claude is running · y close · any other
+  key cancels`; only `y` closes it, and Enter, Esc or any other key
+  keeps it. A tab at a prompt closes at once. Another session's only
+  tab is refused (`that is its only tab; delete the session instead`).
+  On a session's row the same keys delete the session, after its own
+  question (see [Working with sessions](#working-with-sessions)).
+- `r` renames the highlighted row in place, a tab or a session, any
+  session, running or saved: the name becomes an edit field, Enter
+  saves, Esc cancels, and a refusal (a session name already taken)
+  shows at the foot with the field still open.
+- `H` / `L` move the highlighted tab left or right, within this
+  window's session.
+- `n` opens a new tab and `1`-`9` go to a tab, as always.
+
+Command+t then `x` typed at speed still closes the current tab: the
+highlight starts there. Command+x outside the sidebar is unchanged.
+The foot names the highlighted row and lists only what works on it:
+
+```
+tab 3 klugutils · claude
+Enter go · r rename · x close · H L move
+/ search · n new tab · 1-9 go to tab
+```
+
 `/` searches: type to filter the tree (fuzzy, and two letters swapped
 still match), Backspace to edit, Enter to jump to the highlighted
 match, `Esc` to stop searching, and a second `Esc` to close the
-sidebar. The sidebar lays over the terminal; nothing resizes. In the zellij preset's tab mode
-`j` / `k` and the arrows already switch tabs, and the highlight
-follows the tab you land on. `[window] tab_bar = "hidden"` keeps the
+sidebar. The sidebar lays over the terminal; nothing resizes. In the
+zellij preset's tab mode `j` / `k` and the arrows already switch tabs,
+and the highlight follows the tab you land on; `x` and `r` there act
+on the highlighted row too. `[window] tab_bar = "hidden"` keeps the
 popup over the which-key sheet instead, `"bottom"` keeps a clickable
 strip on the bottom edge, and `"top"` puts it back where it was before
 3.8 (see [Tab bar](#tab-bar)).
@@ -451,7 +489,7 @@ masters = 1           # master panes a tab starts with
 ## Working with sessions
 
 Cmd+o (zellij: Ctrl+o then `w`, palette: `sessions`) opens the
-sessions sidebar down the left edge with the search already started.
+sessions sidebar at the top left with the search already started.
 It is the same sidebar Cmd+s shows (see [Tabs](#tabs)), and it opens
 whatever `[window] tab_bar` says.
 
@@ -462,9 +500,30 @@ whatever `[window] tab_bar` says.
 - **↑ ↓** move through the rows; **Enter** on a session goes to it, on
   a tab switches to that tab; **Esc** closes the sidebar.
 - **New session**: `new <name>` in the Cmd+: palette.
-- **Rename**: `rename session <name>` in the palette; `⌘t r` renames
-  the tab, `⌘r` the focused pane.
-- **Delete**: `ply delete <name>` (not from the window).
+- **Rename**: Command+s, highlight the session's row, `r`: the name
+  turns into an edit field in the row; Enter saves, Esc cancels. Or
+  `rename session <name>` in the palette. `⌘t r` renames the
+  highlighted tab the same way, `⌘r` the focused pane (in the centre
+  editor: a pane has no row in the sidebar).
+- **Delete**: Command+s, highlight the session's row (`j` / `k`), and
+  press `x` or Backspace (or forward Delete). The foot of the sidebar asks
+  first: `Delete work? 2 shells will be killed · y delete · any other
+  key cancel`. Only `y` deletes; Enter, Esc and every other key keep the
+  session (Enter is the jump key, and too easy to press by reflex). A
+  session that is not running, only saved, is deleted the same way; the
+  question then says its saved layout will be removed. The row goes and
+  the highlight moves to the next session. It is the same delete as
+  `ply delete <name>` from a shell. (With a `tab_bar` other than
+  `"sidebar"`, Command+s shows the letters instead: open the sidebar
+  with Cmd+o, and Backspace on the empty search leaves it first.)
+  - Not this window's session: Backspace on it says `that is this
+    window's session; switch away first`. Nor a session another window
+    is on. Deleting a session kills the shells under every window on it
+    and leaves those windows on a session that no longer exists, which
+    is what `ply delete` still does to them.
+  - On a tab row `x` and Backspace close that tab instead (see
+    [Tabs](#tabs)).
+  - While searching (`/`), Backspace edits the search as before.
 - **Move the focused pane to another session**: `⌘s m` (or `⌘p m`)
   opens a picker of every session and its tabs; Enter sends the pane
   there, still running.
@@ -948,11 +1007,26 @@ style, for a moment after you switch tab or session; daemon refusals
 and a staged diff file show there too, and a sticky mode (resize,
 move) or SYNC gets a badge in the bottom-right corner. They differ in
 what `⌘t` / `⌘s` show: `"sidebar"` opens the searchable sessions ▸
-tabs list down the left edge (see [Tabs](#tabs)), `"hidden"` the
+tabs panel at the top left (see [Tabs](#tabs)), `"hidden"` the
 popup on top of the group's which-key sheet.
 `"bottom"` draws the strip along the bottom edge, with the which-key
 sheet and the `:` palette opening above it; `"top"` is the strip where
 it used to be, always on. A change applies when you save the file.
+
+### Full screen
+
+```toml
+[window]
+fullscreen = "overlay"   # or "native", the default
+```
+
+Control+Command+f toggles full screen. `"native"` is the green
+button's: the window gets a Space of its own, which has only black
+behind it, so a see-through window loses the desktop. `"overlay"`
+covers the whole screen, menu bar included, in the Space you are in,
+so the desktop still shows through. It has no slide animation and no
+separate Space to swipe to. Linux ignores the key. Any other value is
+refused with a warning naming the two, and the window keeps `"native"`.
 
 ### Title bar
 

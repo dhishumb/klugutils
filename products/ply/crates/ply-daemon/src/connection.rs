@@ -813,6 +813,32 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            // A tab of any session, attached to or not, running or saved
+            // (the sidebar acts on the highlighted row). Unlike the
+            // attached-session forms these always answer, so the sender
+            // can tell a refusal from success.
+            ClientMsg::RenameWindowIn {
+                session: name,
+                index,
+                name: tab,
+            } => {
+                let reply = match crate::mux::rename_window_in(&mux, &name, index, tab).await {
+                    Ok(()) => ServerMsg::Ack,
+                    Err(e) => ServerMsg::Error(e.to_string()),
+                };
+                send(&writer, &reply).await?;
+            }
+            ClientMsg::CloseWindowIn {
+                session: name,
+                index,
+            } => {
+                let reply = match crate::mux::close_window_in(&mux, &name, index, conn_id).await {
+                    Ok(()) => ServerMsg::Ack,
+                    Err(e) => ServerMsg::Error(e.to_string()),
+                };
+                send(&writer, &reply).await?;
+            }
+
             ClientMsg::Detach => break,
 
             ClientMsg::Hello(_) => {
@@ -1118,11 +1144,7 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
             })
             .collect()
     };
-    let window_panes = |w: &ply_protocol::WindowSnapshot| -> Vec<PaneId> {
-        let mut v = ply_mux::leaves(&ply_mux::from_wire(&w.tree));
-        v.extend(w.floating.iter().map(|f| f.pane));
-        v
-    };
+    let window_panes = crate::mux::window_snapshot_panes;
     let windows: Vec<ply_protocol::WindowSummary> = snap
         .windows
         .iter()

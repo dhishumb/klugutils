@@ -1,6 +1,6 @@
 //! The tab sidebar, and plyterm's one session picker. With `[window]
 //! tab_bar = "sidebar"` the ⌘t / ⌘s groups open a sessions ▸ tabs tree
-//! down the left edge, in place of the hidden bar's bottom card and the
+//! in a panel at the top left, in place of the hidden bar's bottom card and the
 //! group's which-key sheet: the card lists the tabs on one line, which is
 //! no help for finding one among many, and says nothing about other
 //! sessions. The `sessions` action (Cmd+o) opens it on the sessions
@@ -8,7 +8,7 @@
 //! replaced a second, centred picker that listed the same tree.
 //!
 //! Letters act, `/` searches. The group's own bindings keep working
-//! exactly as they did (⌘t n, ⌘t 3, ⌘s m); on top of them j / k and the
+//! (⌘t n, ⌘t 3, ⌘s m); on top of them j / k and the
 //! arrows move a highlight and Enter jumps to it. `/` starts a search:
 //! typed keys filter the tree (fuzzy, forgiving two letters swapped),
 //! Enter jumps to the highlighted match, Esc leaves the search and a
@@ -18,13 +18,35 @@
 //! mode moves the active tab with j / k and the arrows, and the highlight
 //! follows it there.
 //!
+//! While it is up, the tab actions act on the highlighted row, not on
+//! the tab the window is in: `close tab`, `rename tab` and the two
+//! `move tab` actions, whichever key the keymap gave them. A user closed
+//! a running session from here when `x` on a highlighted tab closed the
+//! tab they were standing in. ⌘t opens with the highlight on the current
+//! tab, so ⌘t `x` at speed still closes that one.
+//!
+//! `x` and Backspace (or forward Delete) close the highlighted row. On a
+//! tab row that closes the tab, at once when nothing runs in it, and
+//! after `y` answers a question when a program does. On a session's row
+//! it deletes the session, as `ply delete` does, once `y` answers the
+//! question it puts at the foot. Every other key, Enter included (it is
+//! the jump key, pressed by reflex), says no. It refuses the window's own
+//! session, and one another window is on: plyd kills the shells under an
+//! attached window and leaves it on a session that no longer exists, and
+//! it is not the sidebar's place to decide where that window goes
+//! instead. Another session's only tab is refused too: closing it would
+//! delete the session by the back door.
+//!
+//! `r` (or `rename tab`) renames the highlighted row in place, any
+//! session or tab, running or only saved: the row becomes an edit field,
+//! Enter saves, Esc cancels, and a refusal leaves the field open.
+//!
 //! This is only the list and its state machine; the app feeds it the
 //! session list and the live layout, and the renderer draws what it says.
 
 use ply_finder::{Finder, RankedMatch};
 
 use crate::app::{SessionRowKind, session_matches, tab_label};
-use crate::keymap::WhichKeyEntry;
 
 /// Which group opened the sidebar: it decides where the highlight starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +80,33 @@ pub struct Row {
     pub name: String,
     /// This window's session, or its active tab: marked with the accent.
     pub current: bool,
+    /// The session's shells (its panes), for the delete question.
+    pub shells: u32,
+    /// The session is running in plyd; `false` when it is only a layout
+    /// on disk, which deleting removes and nothing more.
+    pub running: bool,
+    /// GUI windows attached to the session, this one included.
+    pub clients: u32,
+    /// The row is this window's session or one of its tabs: the only
+    /// tabs a move reaches.
+    pub mine: bool,
+    /// A tab's program (its focused pane's, else a busy pane's), shown
+    /// dim at the row's right; empty on a session row and when unknown.
+    pub process: String,
+    /// A tab with a pane that is not its shell at a prompt: what runs
+    /// there, for the close question. `None` when every pane is idle.
+    pub busy: Option<String>,
+}
+
+/// A tab of some session, for the actions that reach it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabRef {
+    pub session: String,
+    /// 0-based.
+    pub index: usize,
+    /// This window's session: the plain indexed messages reach it; any
+    /// other goes through `RenameWindowIn` / `CloseWindowIn`.
+    pub mine: bool,
 }
 
 /// Where Enter goes.
@@ -76,7 +125,12 @@ pub enum Key {
     Enter,
     Esc,
     Backspace,
+    /// Forward Delete (Fn+Backspace on a Mac).
+    Delete,
     Char(char),
+    /// Any other key, a ⌘ or Ctrl chord included: it only answers the
+    /// delete question (no), and otherwise is never the sidebar's.
+    Other,
 }
 
 /// What a key did.
@@ -88,6 +142,83 @@ pub enum Outcome {
     Handled,
     /// Enter on a row: go there, and leave the group.
     Jump(Target),
+    /// `y` to the delete question: delete this session (`DeleteSession`,
+    /// what `ply delete` sends). The sidebar stays up.
+    Delete(String),
+    /// Close this tab: an idle one at once, a busy one after `y`.
+    Close(TabRef),
+    /// Enter in a tab row's edit field: give the tab this name.
+    RenameTab(TabRef, String),
+    /// Enter in a session row's edit field.
+    RenameSession { old: String, new: String },
+    /// Move this window's tab `index` by `delta` places.
+    Move { index: usize, delta: isize },
+}
+
+/// What a sidebar action is waiting on from plyd: a refusal (an `Error`
+/// reply) comes back to it rather than to the title strip's notice.
+#[derive(Debug, Clone)]
+enum Pending {
+    /// The rename sent from this field; a refusal reopens it.
+    Rename(Edit),
+    Close,
+}
+
+/// The question at the foot, waiting on `y`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ask {
+    /// Delete this session.
+    Delete(String),
+    /// Close this tab, a program running in it; `name` is the tab's name
+    /// when asked, so a tab that moved under the question isn't the one
+    /// that goes.
+    Close { tab: TabRef, name: String },
+}
+
+/// A row's name being edited in place.
+#[derive(Debug, Clone)]
+struct Edit {
+    session: String,
+    tab: Option<usize>,
+    mine: bool,
+    /// The name it had: Enter on it unchanged sends nothing.
+    old: String,
+    text: String,
+    /// Byte offset into `text`.
+    cursor: usize,
+    /// Why the last Enter was refused, until the text changes.
+    error: Option<String>,
+}
+
+/// The keys the foot names, as this group's keymap binds them (`x`,
+/// `H L`): the app resolves them so a rebound key reads right.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FootKeys {
+    /// Closes the highlighted row: the key bound to `close tab`, else
+    /// the sidebar's own `x`, else Backspace.
+    pub close: String,
+    /// Renames it: the key bound to `rename tab`, else `r` where the
+    /// group leaves it free.
+    pub rename: Option<String>,
+    /// The `move tab left` and `move tab right` keys, `H L`.
+    pub moves: Option<String>,
+    pub new_tab: Option<String>,
+    /// `1-9` when the digits go to tabs.
+    pub go_tab: Option<String>,
+    /// `/` starts a search (the group leaves it free).
+    pub search: bool,
+}
+
+/// One line of the foot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FootLine {
+    /// What the highlighted row is.
+    Text(String),
+    /// `(key, what it does)` chips, `·` between them.
+    Keys(Vec<(String, String)>),
+    /// The one thing the next key answers (a question, the rename field's
+    /// keys, a refusal), wrapped to the panel.
+    Prompt(String),
 }
 
 /// The tree for this moment. Sessions in the daemon's order, each with
@@ -101,16 +232,41 @@ pub fn build_rows(
     live_tabs: &[String],
     active: usize,
 ) -> Vec<Row> {
-    // `(name, this window's active tab)` for each tab of a session.
-    fn push(rows: &mut Vec<Row>, name: &str, mine: bool, tabs: Vec<(&str, bool)>) {
+    // `(name, this window's active tab)` for each tab of a session; the
+    // list's entry for it, when it has one.
+    fn push(
+        rows: &mut Vec<Row>,
+        name: &str,
+        mine: bool,
+        tabs: Vec<(&str, bool)>,
+        info: Option<&ply_protocol::SessionInfo>,
+    ) {
+        // A session too new for the list is running, with this window on it.
+        // `attached` is the list's word for loaded in plyd, not for a
+        // window being on it (that is `clients`).
+        let (shells, running, clients) =
+            info.map_or((0, true, 1), |s| (s.pane_count, s.attached, s.clients));
         rows.push(Row {
             session: name.to_string(),
             tab: None,
             name: name.to_string(),
             current: mine,
+            shells,
+            running,
+            clients,
+            mine,
+            process: String::new(),
+            busy: None,
         });
         for (i, (tab, on)) in tabs.into_iter().enumerate() {
             let unnamed = tab.is_empty() || tab == (i + 1).to_string();
+            // By position: the attached session's tabs come from the
+            // live layout, its panes from the last list.
+            let (process, busy) = if running {
+                tab_programs(info.and_then(|s| s.windows.get(i)))
+            } else {
+                (String::new(), None)
+            };
             rows.push(Row {
                 session: name.to_string(),
                 tab: Some(i),
@@ -120,6 +276,12 @@ pub fn build_rows(
                     tab.to_string()
                 },
                 current: mine && on,
+                shells,
+                running,
+                clients,
+                mine,
+                process,
+                busy,
             });
         }
     }
@@ -132,17 +294,38 @@ pub fn build_rows(
     if let Some(cur) = current
         && !sessions.iter().any(|s| s.name == cur)
     {
-        push(&mut rows, cur, true, live.clone());
+        push(&mut rows, cur, true, live.clone(), None);
     }
     for s in sessions {
         if Some(s.name.as_str()) == current {
-            push(&mut rows, &s.name, true, live.clone());
+            push(&mut rows, &s.name, true, live.clone(), Some(s));
         } else {
             let tabs = s.windows.iter().map(|w| (w.name.as_str(), false)).collect();
-            push(&mut rows, &s.name, false, tabs);
+            push(&mut rows, &s.name, false, tabs, Some(s));
         }
     }
     rows
+}
+
+/// What a tab's row says runs in it, and what is running if anything:
+/// the focused pane's program (the list marks only the active tab's), or
+/// else a busy pane's, or else the first pane's. An unnamed tab is a bare
+/// number, and that is how one tab gets taken for another.
+fn tab_programs(w: Option<&ply_protocol::WindowSummary>) -> (String, Option<String>) {
+    let Some(w) = w else {
+        return (String::new(), None);
+    };
+    let busy = w.panes.iter().find(|p| !p.idle);
+    let shown = w
+        .panes
+        .iter()
+        .find(|p| p.focused)
+        .or(busy)
+        .or(w.panes.first());
+    (
+        shown.map(|p| p.process.clone()).unwrap_or_default(),
+        busy.map(|p| p.process.clone()),
+    )
 }
 
 /// The sidebar's state while a ⌘t / ⌘s group is open.
@@ -163,6 +346,15 @@ pub struct Sidebar {
     /// Opened searching (Cmd+o): Esc closes it rather than going back to
     /// the tree.
     esc_closes: bool,
+    /// The question at the foot, waiting on `y`.
+    confirm: Option<Ask>,
+    /// The highlighted row's name, being edited.
+    edit: Option<Edit>,
+    /// Sent to plyd from here, until the next key: its refusal is ours.
+    pending: Option<Pending>,
+    /// Why the last key did nothing (Backspace on this window's session),
+    /// until the next one.
+    note: Option<String>,
 }
 
 impl Sidebar {
@@ -178,6 +370,10 @@ impl Sidebar {
             matches: Vec::new(),
             selected: 0,
             esc_closes: false,
+            confirm: None,
+            edit: None,
+            pending: None,
+            note: None,
         };
         sb.load(rows);
         sb.refilter(finder);
@@ -218,36 +414,250 @@ impl Sidebar {
         self.matches.get(self.selected).map(|m| &self.rows[m.index])
     }
 
+    /// What the foot says in place of the keys: the question while it
+    /// waits on its answer, the edit field's keys (or why Enter was
+    /// refused), or why the last key did nothing.
+    pub fn message(&self) -> Option<String> {
+        match &self.confirm {
+            Some(Ask::Delete(name)) => {
+                let row = self.session_row(name)?;
+                let what = if !row.running {
+                    "its saved layout will be removed".to_string()
+                } else if row.shells == 1 {
+                    "1 shell will be killed".to_string()
+                } else {
+                    format!("{} shells will be killed", row.shells)
+                };
+                return Some(format!(
+                    "Delete {name}? {what} · y delete · any other key cancel"
+                ));
+            }
+            Some(Ask::Close { tab, .. }) => {
+                let row = self.tab_row(tab)?;
+                let what = match row.busy.as_deref() {
+                    Some(p) if !p.is_empty() => format!("{p} is running"),
+                    _ => "a program is running".to_string(),
+                };
+                return Some(format!(
+                    "Close {}? {what} · y close · any other key cancels",
+                    tab_title(row)
+                ));
+            }
+            None => {}
+        }
+        if let Some(e) = &self.edit {
+            return Some(match &e.error {
+                Some(why) => format!("{why} · Esc cancel"),
+                None => "Enter save · Esc cancel".to_string(),
+            });
+        }
+        self.note.clone()
+    }
+
+    /// A question is up: the next key answers it.
+    pub fn confirming(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// A row's name is being edited: every key is the field's.
+    pub fn renaming(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// The edit field's text and its cursor (a byte offset). It is in
+    /// the highlighted row: the highlight doesn't move while it is open.
+    pub fn edit_field(&self) -> Option<(&str, usize)> {
+        self.edit.as_ref().map(|e| (e.text.as_str(), e.cursor))
+    }
+
+    /// Hand the edit field to a line editor (the app's `edit_line`, so
+    /// the keys match every other one-line field). `f` says whether it
+    /// changed the text; a change clears a refusal.
+    pub fn edit_with(&mut self, f: impl FnOnce(&mut String, &mut usize) -> bool) {
+        if let Some(e) = self.edit.as_mut()
+            && f(&mut e.text, &mut e.cursor)
+        {
+            e.error = None;
+        }
+    }
+
+    /// The sidebar wants to stay up for its next key: a question or an
+    /// edit field is open, or a refusal is showing. The rest of a binding
+    /// that would leave the group (`["close tab", "normal"]`) waits.
+    pub fn holds(&self) -> bool {
+        self.confirm.is_some() || self.edit.is_some() || self.note.is_some()
+    }
+
+    /// plyd refused what this sidebar last sent. A rename reopens its
+    /// field with the reason; a close shows it. `false`: nothing of ours
+    /// was waiting, and the refusal is someone else's.
+    pub fn refused(&mut self, why: &str) -> bool {
+        match self.pending.take() {
+            Some(Pending::Rename(mut e)) => {
+                e.error = Some(why.to_string());
+                self.edit = Some(e);
+                true
+            }
+            Some(Pending::Close) => {
+                self.note = Some(why.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// plyd said yes (`Ack`, `SessionRenamed`): nothing is waiting.
+    pub fn settled(&mut self) {
+        self.pending = None;
+    }
+
+    /// The foot: at most three lines about the highlighted row (what it
+    /// is, what works on it, the keys that don't depend on it), or the
+    /// one prompt while a question, an edit field or a refusal is up.
+    pub fn foot(&self, k: &FootKeys) -> Vec<FootLine> {
+        let chip = |key: &str, what: &str| (key.to_string(), what.to_string());
+        if let Some(m) = self.message() {
+            return vec![FootLine::Prompt(m)];
+        }
+        let row = self.selected_row();
+        let mut out = Vec::new();
+        if let Some(r) = row {
+            out.push(FootLine::Text(describe(r)));
+        }
+        if self.query.is_some() {
+            out.push(FootLine::Keys(vec![
+                chip("Enter", "go"),
+                chip("Up Down", "move"),
+                chip("Esc", "stop search"),
+            ]));
+            return out;
+        }
+        if let Some(r) = row {
+            let mut keys = vec![chip("Enter", "go")];
+            if let Some(rn) = &k.rename {
+                keys.push(chip(rn, "rename"));
+            }
+            match r.tab {
+                None => keys.push(chip(&k.close, "delete")),
+                Some(_) => {
+                    keys.push(chip(&k.close, "close"));
+                    if r.mine
+                        && let Some(m) = &k.moves
+                    {
+                        keys.push(chip(m, "move"));
+                    }
+                }
+            }
+            out.push(FootLine::Keys(keys));
+        }
+        let mut rest = Vec::new();
+        if k.search {
+            rest.push(chip("/", "search"));
+        }
+        if let Some(n) = &k.new_tab {
+            rest.push(chip(n, "new tab"));
+        }
+        if let Some(g) = &k.go_tab {
+            rest.push(chip(g, "go to tab"));
+        }
+        if !rest.is_empty() {
+            out.push(FootLine::Keys(rest));
+        }
+        out
+    }
+
     /// New data (a session list arrived, the layout changed). The
     /// highlight stays on the same session or tab; one that sat on the
     /// current tab follows it, so a tab switched under the open sidebar
     /// (zellij's `tab` mode, ⌘] from a binding) carries the highlight.
+    /// A row that went (its session was deleted) hands the highlight to
+    /// the next row of its kind still here, else the one before it.
     pub fn set_rows(&mut self, rows: Vec<Row>, finder: &mut Finder) {
         if rows == self.rows {
             return;
         }
-        let prev = self.selected_row().cloned();
+        let mut prev = self.selected_row().cloned();
+        let at = self.selected;
+        let old: Vec<Row> = self.shown().cloned().collect();
         self.load(rows);
         self.refilter(finder);
+        // A question about a row that went (or a tab that moved under
+        // it) is dropped, and so is an edit field on a row that went.
+        let stale = match &self.confirm {
+            Some(Ask::Delete(name)) => self.session_row(name).is_none(),
+            Some(Ask::Close { tab, name }) => self.tab_row(tab).is_none_or(|r| r.name != *name),
+            None => false,
+        };
+        if stale {
+            self.confirm = None;
+        }
+        if let Some(e) = &self.edit
+            && !self
+                .rows
+                .iter()
+                .any(|r| r.session == e.session && r.tab == e.tab)
+        {
+            self.edit = None;
+        }
+        // A session renamed from here keeps the highlight under its new
+        // name.
+        if let (Some(p), Some(Pending::Rename(e))) = (prev.as_mut(), &self.pending)
+            && e.tab.is_none()
+            && p.session == e.session
+        {
+            p.session = e.text.trim().to_string();
+        }
         if let Some(prev) = prev {
             let found = if prev.current {
                 self.position(|r| r.current && r.tab.is_some() == prev.tab.is_some())
             } else {
                 None
             };
-            if let Some(i) =
-                found.or_else(|| self.position(|r| r.session == prev.session && r.tab == prev.tab))
-            {
+            let neighbour = || {
+                let kind = |o: &&Row| o.tab.is_some() == prev.tab.is_some();
+                let after = old.iter().skip(at + 1).filter(kind);
+                let before = old.iter().take(at).rev().filter(kind);
+                after.chain(before).find_map(|o| self.position_of(o))
+            };
+            if let Some(i) = found.or_else(|| self.position_of(&prev)).or_else(neighbour) {
                 self.selected = i;
             }
         }
     }
 
     /// One key. `bound` says whether the group's keymap binds it, in
-    /// which case j / k / the arrows / `/` leave it to the binding.
-    /// Enter is always ours: `[modes."*"]` binds it to leave the group,
-    /// which is what it does when there is nothing to jump to.
+    /// which case j / k / the arrows / `/` / Backspace leave it to the
+    /// binding. Enter is always ours: `[modes."*"]` binds it to leave the
+    /// group, which is what it does when there is nothing to jump to.
+    /// While a question is up, every key is its answer; while an edit
+    /// field is, every key is the field's.
     pub fn key(&mut self, key: Key, bound: bool, finder: &mut Finder) -> Outcome {
+        self.note = None;
+        self.pending = None;
+        if self.edit.is_some() {
+            return self.edit_key(key);
+        }
+        if let Some(ask) = self.confirm.take() {
+            // Only `y`: Enter is the jump key, and pressed by reflex.
+            if key != Key::Char('y') {
+                return Outcome::Handled;
+            }
+            return match ask {
+                // Asked again: a window may have come onto it meanwhile.
+                Ask::Delete(name) => match self.session_row(&name).map(refusal) {
+                    Some(None) => Outcome::Delete(name),
+                    Some(Some(why)) => {
+                        self.note = Some(why);
+                        Outcome::Handled
+                    }
+                    None => Outcome::Handled,
+                },
+                Ask::Close { tab, .. } => {
+                    self.pending = Some(Pending::Close);
+                    Outcome::Close(tab)
+                }
+            };
+        }
         if let Some(q) = self.query.as_mut() {
             match key {
                 Key::Char(c) => {
@@ -268,6 +678,9 @@ impl Sidebar {
                 }
                 Key::Esc if self.esc_closes => return Outcome::Pass,
                 Key::Esc => self.stop_search(finder),
+                // Never the search's: they went past it before there was
+                // a delete key, and still do.
+                Key::Delete | Key::Other => return Outcome::Pass,
             }
             return Outcome::Handled;
         }
@@ -275,10 +688,201 @@ impl Sidebar {
             Key::Down | Key::Char('j') if !bound => self.step(1),
             Key::Up | Key::Char('k') if !bound => self.step(-1),
             Key::Char('/') if !bound => self.query = Some(String::new()),
+            Key::Backspace | Key::Delete | Key::Char('x') if !bound => return self.close(),
+            Key::Char('r') if !bound => return self.rename(),
             Key::Enter => return self.target().map_or(Outcome::Pass, Outcome::Jump),
             _ => return Outcome::Pass,
         }
         Outcome::Handled
+    }
+
+    /// A key in the edit field. Enter saves, Esc cancels, the rest edit;
+    /// nothing reaches the tree or the keymap. The app hands the field's
+    /// own keys to `edit_line` through `edit_with` instead of here, so
+    /// this is the plain set: text, Backspace and forward Delete.
+    fn edit_key(&mut self, key: Key) -> Outcome {
+        let Some(e) = self.edit.as_mut() else {
+            return Outcome::Pass;
+        };
+        let at = e.cursor.min(e.text.len());
+        let changed = match key {
+            Key::Enter => return self.commit(),
+            Key::Esc => {
+                self.edit = None;
+                return Outcome::Handled;
+            }
+            Key::Char(c) => {
+                e.text.insert(at, c);
+                e.cursor = at + c.len_utf8();
+                true
+            }
+            Key::Backspace => match e.text[..at].chars().next_back() {
+                Some(c) => {
+                    e.text.replace_range(at - c.len_utf8()..at, "");
+                    e.cursor = at - c.len_utf8();
+                    true
+                }
+                None => false,
+            },
+            Key::Delete => match e.text[at..].chars().next() {
+                Some(c) => {
+                    e.text.replace_range(at..at + c.len_utf8(), "");
+                    true
+                }
+                None => false,
+            },
+            Key::Up | Key::Down | Key::Other => false,
+        };
+        if changed {
+            e.error = None;
+        }
+        Outcome::Handled
+    }
+
+    /// Enter in the edit field: the rename to send, or why not (the
+    /// field stays open). The name unchanged sends nothing.
+    fn commit(&mut self) -> Outcome {
+        let Some(mut e) = self.edit.take() else {
+            return Outcome::Pass;
+        };
+        let name = e.text.trim().to_string();
+        if name == e.old.trim() {
+            return Outcome::Handled;
+        }
+        let why = match e.tab {
+            _ if name.is_empty() => Some(if e.tab.is_some() {
+                "a tab name cannot be empty".to_string()
+            } else {
+                "a session name cannot be empty".to_string()
+            }),
+            None if self.session_row(&name).is_some() => {
+                Some(format!("there is already a session named {name}"))
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            e.error = Some(why);
+            self.edit = Some(e);
+            return Outcome::Handled;
+        }
+        let out = match e.tab {
+            Some(index) => Outcome::RenameTab(
+                TabRef {
+                    session: e.session.clone(),
+                    index,
+                    mine: e.mine,
+                },
+                name,
+            ),
+            None => Outcome::RenameSession {
+                old: e.session.clone(),
+                new: name,
+            },
+        };
+        self.pending = Some(Pending::Rename(e));
+        out
+    }
+
+    /// Close the highlighted row: a tab at once, or after a question
+    /// when a program runs in it; a session after the delete question.
+    /// Or say why not. Bound to `x` and Backspace in the sidebar, and to
+    /// whatever key the keymap gives `close tab` while it is up.
+    pub fn close(&mut self) -> Outcome {
+        self.note = None;
+        self.pending = None;
+        let Some(row) = self.selected_row().cloned() else {
+            return Outcome::Pass;
+        };
+        let Some(index) = row.tab else {
+            match refusal(&row) {
+                Some(why) => self.note = Some(why),
+                None => self.confirm = Some(Ask::Delete(row.session)),
+            }
+            return Outcome::Handled;
+        };
+        // This window's last tab closes as it always did (and the window
+        // with it); another session's is refused, as plyd would refuse it.
+        if !row.mine && self.tab_count(&row.session) <= 1 {
+            self.note = Some("that is its only tab; delete the session instead".to_string());
+            return Outcome::Handled;
+        }
+        let tab = TabRef {
+            session: row.session.clone(),
+            index,
+            mine: row.mine,
+        };
+        if row.busy.is_some() {
+            self.confirm = Some(Ask::Close {
+                tab,
+                name: row.name,
+            });
+            return Outcome::Handled;
+        }
+        self.pending = Some(Pending::Close);
+        Outcome::Close(tab)
+    }
+
+    /// Open the edit field on the highlighted row, seeded with its name.
+    /// `r` in the sidebar, and `rename tab` while it is up.
+    pub fn rename(&mut self) -> Outcome {
+        self.note = None;
+        self.pending = None;
+        let Some(row) = self.selected_row().cloned() else {
+            return Outcome::Pass;
+        };
+        self.confirm = None;
+        self.edit = Some(Edit {
+            session: row.session.clone(),
+            tab: row.tab,
+            mine: row.mine,
+            old: row.name.clone(),
+            cursor: row.name.len(),
+            text: row.name,
+            error: None,
+        });
+        Outcome::Handled
+    }
+
+    /// Move the highlighted tab `delta` places, when it is one of this
+    /// window's: another session's tabs and session rows don't move
+    /// from here. The highlight goes with it.
+    pub fn move_tab(&mut self, delta: isize) -> Outcome {
+        self.note = None;
+        self.pending = None;
+        let Some((session, index)) = self
+            .selected_row()
+            .filter(|r| r.mine)
+            .and_then(|r| Some((r.session.clone(), r.tab?)))
+        else {
+            return Outcome::Handled;
+        };
+        let to = index
+            .saturating_add_signed(delta)
+            .min(self.tab_count(&session).saturating_sub(1));
+        if let Some(i) = self.position(|r| r.session == session && r.tab == Some(to)) {
+            self.selected = i;
+        }
+        Outcome::Move { index, delta }
+    }
+
+    /// The session's own row.
+    fn session_row(&self, name: &str) -> Option<&Row> {
+        self.rows
+            .iter()
+            .find(|r| r.tab.is_none() && r.session == name)
+    }
+
+    fn tab_row(&self, t: &TabRef) -> Option<&Row> {
+        self.rows
+            .iter()
+            .find(|r| r.session == t.session && r.tab == Some(t.index))
+    }
+
+    fn tab_count(&self, session: &str) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.session == session && r.tab.is_some())
+            .count()
     }
 
     fn target(&self) -> Option<Target> {
@@ -317,6 +921,11 @@ impl Sidebar {
         self.matches.iter().position(|m| f(&self.rows[m.index]))
     }
 
+    /// Where `row`'s session or tab is shown now, whatever else changed.
+    fn position_of(&self, row: &Row) -> Option<usize> {
+        self.position(|r| r.session == row.session && r.tab == row.tab)
+    }
+
     fn load(&mut self, rows: Vec<Row>) {
         self.kinds.clear();
         self.keys.clear();
@@ -346,6 +955,24 @@ impl Sidebar {
     }
 }
 
+/// Why a session's row can't be deleted from here, if it can't. plyd
+/// kills the shells under any window on the session and leaves that
+/// window where it was, on a session that no longer exists: no shells,
+/// no keys going anywhere, until it is closed. So not this window's
+/// session, and not one another window is on.
+fn refusal(row: &Row) -> Option<String> {
+    if row.current {
+        Some("that is this window's session; switch away first".to_string())
+    } else if row.clients > 0 {
+        Some(format!(
+            "{} is open in another window; switch that window away first",
+            row.session
+        ))
+    } else {
+        None
+    }
+}
+
 /// The first row of `len` to show in `cap` lines so `selected` is on
 /// screen, centred where the list allows.
 pub fn scroll_start(len: usize, selected: usize, cap: usize) -> usize {
@@ -355,37 +982,38 @@ pub fn scroll_start(len: usize, selected: usize, cap: usize) -> usize {
     selected.saturating_sub(cap / 2).min(len - cap)
 }
 
-/// The keys listed at the sidebar's foot. Searching: how to finish.
-/// Otherwise `/`, the highlight's keys where the group leaves them free,
-/// Enter, then the group's own letters (its which-key sheet, which the
-/// sidebar replaces).
-pub fn footer(
-    searching: bool,
-    letters: Vec<WhichKeyEntry>,
-    jk_free: bool,
-    arrows_free: bool,
-    slash_free: bool,
-) -> Vec<WhichKeyEntry> {
-    let e = |k: &str, d: &str| WhichKeyEntry {
-        key: k.to_string(),
-        desc: d.to_string(),
-        prefix: false,
+/// The foot's first line: `tab 3 klugutils · claude`, `work tab 2 ·
+/// ssh` for another session's tab, `session editor · saved`.
+fn describe(r: &Row) -> String {
+    match r.tab {
+        None => {
+            let state = if !r.running {
+                "saved".to_string()
+            } else if r.shells == 1 {
+                "1 shell".to_string()
+            } else {
+                format!("{} shells", r.shells)
+            };
+            format!("session {} · {state}", r.session)
+        }
+        Some(_) if r.process.is_empty() => tab_title(r),
+        Some(_) => format!("{} · {}", tab_title(r), r.process),
+    }
+}
+
+/// `tab 3 klugutils`, or `work tab 2` for another session's tab.
+fn tab_title(r: &Row) -> String {
+    let n = r.tab.map_or(0, |t| t + 1);
+    let mut s = if r.mine {
+        format!("tab {n}")
+    } else {
+        format!("{} tab {n}", r.session)
     };
-    if searching {
-        return vec![e("Enter", "jump"), e("↑↓", "move"), e("Esc", "stop search")];
+    if !r.name.is_empty() {
+        s.push(' ');
+        s.push_str(&r.name);
     }
-    let mut out = Vec::new();
-    if slash_free {
-        out.push(e("/", "search"));
-    }
-    match (jk_free, arrows_free) {
-        (true, _) => out.push(e("J K", "move")),
-        (false, true) => out.push(e("↑↓", "move")),
-        (false, false) => {}
-    }
-    out.push(e("Enter", "jump"));
-    out.extend(letters);
-    out
+    s
 }
 
 #[cfg(test)]
@@ -684,7 +1312,7 @@ mod tests {
         let ply = Keymap::preset("ply");
         let zellij = Keymap::preset("zellij");
         for (km, mode) in [(&ply, "tabs"), (&ply, "sessions"), (&zellij, "session")] {
-            for chord in ["j", "k", "up", "down", "/"] {
+            for chord in ["j", "k", "up", "down", "/", "backspace"] {
                 assert!(!binds(km, mode, chord), "{mode} {chord}");
             }
             // `[modes."*"]` binds Enter to leave; the sidebar takes it.
@@ -696,6 +1324,7 @@ mod tests {
             assert!(binds(&zellij, "tab", chord), "tab {chord}");
         }
         assert!(!binds(&zellij, "tab", "/"));
+        assert!(!binds(&zellij, "tab", "backspace"));
     }
 
     #[test]
@@ -707,31 +1336,703 @@ mod tests {
         assert_eq!(scroll_start(30, 3, 0), 0);
     }
 
+    /// A session plyd is running, with `shells` panes and `clients`
+    /// windows on it.
+    fn running(name: &str, tabs: &[&str], shells: u32, clients: u32) -> SessionInfo {
+        SessionInfo {
+            pane_count: shells,
+            attached: true,
+            clients,
+            ..session(name, tabs)
+        }
+    }
+
+    /// `main` (this window's), `idle` (running, no window: two shells),
+    /// `shown` (running, open in another window), `saved` (on disk only).
+    fn delete_rows() -> Vec<Row> {
+        let list = [
+            running("main", &["1"], 1, 1),
+            running("idle", &["1", "logs"], 2, 0),
+            running("shown", &["1"], 1, 1),
+            session("saved", &["1"]),
+        ];
+        build_rows(&list, Some("main"), &names(&["1"]), 0)
+    }
+
+    /// Put the highlight on `session`'s own row.
+    fn highlight(sb: &mut Sidebar, session: &str, f: &mut Finder) {
+        while sb.selected() > 0 {
+            sb.key(Key::Up, false, f);
+        }
+        for _ in 0..20 {
+            let r = sb.selected_row().unwrap();
+            if r.session == session && r.tab.is_none() {
+                return;
+            }
+            sb.key(Key::Down, false, f);
+        }
+        panic!("no row for {session}");
+    }
+
     #[test]
-    fn the_footer_lists_search_the_free_moves_and_the_letters() {
-        let letters = vec![WhichKeyEntry {
-            key: "n".into(),
-            desc: "new tab".into(),
-            prefix: false,
-        }];
-        let keys = |v: Vec<WhichKeyEntry>| v.into_iter().map(|e| e.key).collect::<Vec<_>>();
+    fn backspace_asks_about_the_highlighted_session_and_only_y_deletes() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "idle", &mut f);
+        assert_eq!(sb.key(Key::Backspace, false, &mut f), Outcome::Handled);
+        assert!(sb.confirming());
         assert_eq!(
-            keys(footer(false, letters.clone(), true, true, true)),
-            ["/", "J K", "Enter", "n"]
-        );
-        // zellij's tab mode: j / k / arrows are its own.
-        assert_eq!(
-            keys(footer(false, letters.clone(), false, false, true)),
-            ["/", "Enter", "n"]
+            sb.message().as_deref(),
+            Some("Delete idle? 2 shells will be killed · y delete · any other key cancel")
         );
         assert_eq!(
-            keys(footer(false, letters.clone(), false, true, false)),
-            ["↑↓", "Enter", "n"]
+            sb.key(Key::Char('y'), true, &mut f),
+            Outcome::Delete("idle".into()),
+            "y deletes even where the group binds it"
         );
-        // Searching, the letters are text: they aren't listed.
+        assert!(!sb.confirming());
+        assert_eq!(sb.message(), None);
+        // Forward Delete asks the same question.
+        assert_eq!(sb.key(Key::Delete, false, &mut f), Outcome::Handled);
+        assert!(sb.confirming());
         assert_eq!(
-            keys(footer(true, letters, true, true, true)),
-            ["Enter", "↑↓", "Esc"]
+            sb.key(Key::Char('y'), false, &mut f),
+            Outcome::Delete("idle".into())
         );
+    }
+
+    #[test]
+    fn enter_esc_and_any_other_key_cancel_the_question() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "idle", &mut f);
+        let at = sb.selected();
+        for key in [
+            Key::Enter,
+            Key::Esc,
+            Key::Char('n'),
+            Key::Char('Y'),
+            Key::Char('j'),
+            Key::Down,
+            Key::Backspace,
+            Key::Delete,
+            Key::Other,
+        ] {
+            sb.key(Key::Backspace, false, &mut f);
+            assert!(sb.confirming(), "{key:?}");
+            // Taken, so Enter neither jumps nor leaves the group, and Esc
+            // doesn't leave it either.
+            assert_eq!(sb.key(key, false, &mut f), Outcome::Handled, "{key:?}");
+            assert!(!sb.confirming(), "{key:?}");
+            assert_eq!(sb.message(), None, "{key:?}");
+            assert_eq!(sb.selected(), at, "{key:?} moved nothing");
+            assert_eq!(sb.query(), None, "{key:?}");
+            // And a `y` after it is only a `y` again: the group's.
+            assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
+        }
+    }
+
+    #[test]
+    fn the_question_names_what_goes() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "saved", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert_eq!(
+            sb.message().as_deref(),
+            Some(
+                "Delete saved? its saved layout will be removed · y delete · any other key cancel"
+            ),
+            "on disk only: no shells to kill"
+        );
+        assert_eq!(
+            sb.key(Key::Char('y'), false, &mut f),
+            Outcome::Delete("saved".into())
+        );
+        let list = [running("main", &["1"], 1, 1), running("one", &["1"], 1, 0)];
+        let mut sb = Sidebar::new(
+            Group::Sessions,
+            build_rows(&list, Some("main"), &names(&["1"]), 0),
+            &mut f,
+        );
+        highlight(&mut sb, "one", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("Delete one? 1 shell will be killed · y delete · any other key cancel")
+        );
+    }
+
+    #[test]
+    fn backspace_while_searching_still_edits_the_query() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        sb.key(Key::Char('/'), false, &mut f);
+        for c in "idle".chars() {
+            sb.key(Key::Char(c), true, &mut f);
+        }
+        assert_eq!(sb.key(Key::Backspace, false, &mut f), Outcome::Handled);
+        assert_eq!(sb.query(), Some("idl"));
+        assert!(!sb.confirming());
+        // Forward Delete was never the search's, and still isn't.
+        assert_eq!(sb.key(Key::Delete, false, &mut f), Outcome::Pass);
+        assert_eq!(sb.query(), Some("idl"));
+        assert!(!sb.confirming());
+        // Opened by Cmd+o, the same.
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        sb.search(&mut f);
+        assert_eq!(sb.key(Key::Backspace, false, &mut f), Outcome::Handled);
+        assert_eq!(sb.query(), None, "an empty query leaves the search");
+        assert!(!sb.confirming());
+    }
+
+    fn pane(process: &str, idle: bool, focused: bool) -> ply_protocol::PaneSummary {
+        ply_protocol::PaneSummary {
+            id: ply_protocol::PaneId(0),
+            title: String::new(),
+            index: 1,
+            cwd: String::new(),
+            process: process.to_string(),
+            idle,
+            focused,
+            name: String::new(),
+            floating: false,
+            started: 0,
+        }
+    }
+
+    /// `main` (this window's): tab 1 `zsh` idle and current, tab 2
+    /// `signals` idle (`ssh` at a prompt), tab 3 `klugutils` running
+    /// `claude`. `work` (running, no window): tab 1 `zsh`, tab 2 `logs`
+    /// running `tail`. `one` (running): a single tab. `saved` (on disk
+    /// only): two tabs.
+    fn tab_rows() -> Vec<Row> {
+        let mut main = running("main", &["1", "signals", "klugutils"], 3, 1);
+        main.windows[0].panes = vec![pane("zsh", true, true)];
+        main.windows[1].panes = vec![pane("ssh", true, false)];
+        main.windows[2].panes = vec![pane("zsh", true, false), pane("claude", false, false)];
+        let mut work = running("work", &["1", "logs"], 2, 0);
+        work.windows[0].panes = vec![pane("zsh", true, false)];
+        work.windows[1].panes = vec![pane("tail", false, false)];
+        let list = [
+            main,
+            work,
+            running("one", &["1"], 1, 0),
+            session("saved", &["1", "notes"]),
+        ];
+        build_rows(
+            &list,
+            Some("main"),
+            &names(&["1", "signals", "klugutils"]),
+            0,
+        )
+    }
+
+    /// Put the highlight on `session`'s tab `n` (1-based).
+    fn highlight_tab(sb: &mut Sidebar, session: &str, n: usize, f: &mut Finder) {
+        highlight(sb, session, f);
+        for _ in 0..n {
+            sb.key(Key::Down, false, f);
+        }
+        let r = sb.selected_row().unwrap();
+        assert_eq!((r.session.as_str(), r.tab), (session, Some(n - 1)));
+    }
+
+    fn keys() -> FootKeys {
+        FootKeys {
+            close: "x".into(),
+            rename: Some("r".into()),
+            moves: Some("H L".into()),
+            new_tab: Some("n".into()),
+            go_tab: Some("1-9".into()),
+            search: true,
+        }
+    }
+
+    fn tab(session: &str, index: usize, mine: bool) -> TabRef {
+        TabRef {
+            session: session.into(),
+            index,
+            mine,
+        }
+    }
+
+    #[test]
+    fn rows_say_what_runs_in_each_tab() {
+        let r = tab_rows();
+        let at = |s: &str, t: Option<usize>| {
+            r.iter()
+                .find(|r| r.session == s && r.tab == t)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(at("main", Some(0)).process, "zsh", "the focused pane's");
+        assert_eq!(at("main", Some(0)).busy, None);
+        assert_eq!(at("main", Some(2)).process, "claude", "else a busy one");
+        assert_eq!(at("main", Some(2)).busy.as_deref(), Some("claude"));
+        assert_eq!(at("main", Some(1)).process, "ssh", "else the first");
+        assert!(at("main", Some(1)).mine && !at("work", Some(1)).mine);
+        assert_eq!(at("saved", Some(1)).process, "", "nothing runs");
+        assert_eq!(at("saved", Some(1)).busy, None);
+        assert_eq!(at("main", None).process, "");
+    }
+
+    /// The accident: ⌘t, highlight another tab, `x`. It closes the
+    /// highlighted tab, not the one the window is in.
+    #[test]
+    fn close_acts_on_the_highlighted_tab_not_the_current_one() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        assert_eq!(
+            sb.selected_row().unwrap().tab,
+            Some(0),
+            "on the current tab"
+        );
+        sb.key(Key::Down, false, &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 1, true)));
+        assert!(!sb.holds(), "idle: no question");
+        // Backspace, and `x` where the group leaves it free, the same.
+        assert_eq!(
+            sb.key(Key::Backspace, false, &mut f),
+            Outcome::Close(tab("main", 1, true))
+        );
+        assert_eq!(
+            sb.key(Key::Char('x'), false, &mut f),
+            Outcome::Close(tab("main", 1, true))
+        );
+        // ⌘t then `x` at speed: the current tab, as ever.
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)));
+    }
+
+    #[test]
+    fn a_busy_tab_asks_first_and_only_y_closes_it() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "main", 3, &mut f);
+        assert_eq!(sb.close(), Outcome::Handled);
+        assert!(sb.confirming() && sb.holds());
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("Close tab 3 klugutils? claude is running · y close · any other key cancels")
+        );
+        assert_eq!(
+            sb.foot(&keys()),
+            [FootLine::Prompt(sb.message().unwrap())],
+            "one prompt"
+        );
+        assert_eq!(
+            sb.key(Key::Char('y'), true, &mut f),
+            Outcome::Close(tab("main", 2, true))
+        );
+        assert!(!sb.confirming());
+        let at = sb.selected();
+        for key in [
+            Key::Enter,
+            Key::Esc,
+            Key::Char('n'),
+            Key::Char('x'),
+            Key::Char('j'),
+            Key::Char('/'),
+            Key::Backspace,
+            Key::Other,
+        ] {
+            sb.key(Key::Char('x'), false, &mut f);
+            assert!(sb.confirming(), "{key:?}");
+            assert_eq!(sb.key(key, false, &mut f), Outcome::Handled, "{key:?}");
+            assert!(!sb.confirming(), "{key:?}");
+            assert_eq!(sb.selected(), at, "{key:?} moved nothing");
+            assert_eq!(sb.query(), None, "{key:?}");
+        }
+        // Another session's busy tab names its session.
+        highlight_tab(&mut sb, "work", 2, &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("Close work tab 2 logs? tail is running · y close · any other key cancels")
+        );
+    }
+
+    #[test]
+    fn a_question_about_a_tab_that_moved_is_dropped() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "work", 2, &mut f);
+        sb.close();
+        assert!(sb.confirming());
+        // `logs` went; tab 2 is another tab now.
+        let mut work = running("work", &["1", "other"], 2, 0);
+        work.windows[1].panes = vec![pane("tail", false, false)];
+        let list = [running("main", &["1"], 1, 1), work];
+        sb.set_rows(build_rows(&list, Some("main"), &names(&["1"]), 0), &mut f);
+        assert!(!sb.confirming());
+        assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
+    }
+
+    #[test]
+    fn another_sessions_tab_closes_and_renames_by_name_but_does_not_move() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "work", 1, &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("work", 0, false)));
+        assert_eq!(sb.move_tab(-1), Outcome::Handled, "moves nothing");
+        assert_eq!(sb.move_tab(1), Outcome::Handled);
+        assert_eq!(sb.selected_row().unwrap().tab, Some(0), "nor the highlight");
+        assert_eq!(sb.rename(), Outcome::Handled);
+        for c in "web".chars() {
+            sb.key(Key::Char(c), true, &mut f);
+        }
+        assert_eq!(
+            sb.key(Key::Enter, true, &mut f),
+            Outcome::RenameTab(tab("work", 0, false), "web".into())
+        );
+        // A saved session's tab too.
+        highlight_tab(&mut sb, "saved", 2, &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("saved", 1, false)));
+        // Its only tab: refused, as plyd would.
+        highlight_tab(&mut sb, "one", 1, &mut f);
+        assert_eq!(sb.close(), Outcome::Handled);
+        assert!(!sb.confirming() && sb.holds());
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("that is its only tab; delete the session instead")
+        );
+        // The foot doesn't offer the move there.
+        highlight_tab(&mut sb, "work", 2, &mut f);
+        let foot = sb.foot(&keys());
+        assert_eq!(
+            foot,
+            [
+                FootLine::Text("work tab 2 logs · tail".into()),
+                FootLine::Keys(vec![
+                    ("Enter".into(), "go".into()),
+                    ("r".into(), "rename".into()),
+                    ("x".into(), "close".into()),
+                ]),
+                FootLine::Keys(vec![
+                    ("/".into(), "search".into()),
+                    ("n".into(), "new tab".into()),
+                    ("1-9".into(), "go to tab".into()),
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn this_windows_tab_moves_and_the_highlight_goes_with_it() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "main", 2, &mut f);
+        assert_eq!(sb.move_tab(1), Outcome::Move { index: 1, delta: 1 });
+        assert_eq!(sb.selected_row().unwrap().tab, Some(2));
+        assert_eq!(
+            sb.move_tab(-1),
+            Outcome::Move {
+                index: 2,
+                delta: -1
+            }
+        );
+        assert_eq!(sb.selected_row().unwrap().tab, Some(1));
+        // A session row moves nothing.
+        highlight(&mut sb, "main", &mut f);
+        assert_eq!(sb.move_tab(1), Outcome::Handled);
+    }
+
+    #[test]
+    fn the_foot_names_the_row_and_what_works_on_it() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "main", 3, &mut f);
+        let chips = |v: &[(&str, &str)]| {
+            FootLine::Keys(
+                v.iter()
+                    .map(|(k, d)| (k.to_string(), d.to_string()))
+                    .collect(),
+            )
+        };
+        let rest = chips(&[("/", "search"), ("n", "new tab"), ("1-9", "go to tab")]);
+        assert_eq!(
+            sb.foot(&keys()),
+            [
+                FootLine::Text("tab 3 klugutils · claude".into()),
+                chips(&[
+                    ("Enter", "go"),
+                    ("r", "rename"),
+                    ("x", "close"),
+                    ("H L", "move")
+                ]),
+                rest.clone(),
+            ]
+        );
+        highlight(&mut sb, "saved", &mut f);
+        assert_eq!(
+            sb.foot(&keys()),
+            [
+                FootLine::Text("session saved · saved".into()),
+                chips(&[("Enter", "go"), ("r", "rename"), ("x", "delete")]),
+                rest,
+            ]
+        );
+        highlight(&mut sb, "work", &mut f);
+        assert_eq!(
+            sb.foot(&keys())[0],
+            FootLine::Text("session work · 2 shells".into())
+        );
+        // The sessions group binds no tab keys: what is left.
+        let bare = FootKeys {
+            close: "x".into(),
+            rename: Some("r".into()),
+            search: true,
+            ..FootKeys::default()
+        };
+        assert_eq!(sb.foot(&bare)[2], chips(&[("/", "search")]));
+        // Searching: how to finish.
+        sb.key(Key::Char('/'), false, &mut f);
+        assert_eq!(
+            sb.foot(&keys())[1],
+            chips(&[("Enter", "go"), ("Up Down", "move"), ("Esc", "stop search")])
+        );
+        // A session's question: the one prompt.
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "idle", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert_eq!(
+            sb.foot(&keys()),
+            [FootLine::Prompt(
+                "Delete idle? 2 shells will be killed · y delete · any other key cancel".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn rename_edits_a_tab_row_in_place() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "main", 2, &mut f);
+        assert_eq!(sb.rename(), Outcome::Handled);
+        assert!(sb.renaming() && sb.holds());
+        assert_eq!(
+            sb.edit_field(),
+            Some(("signals", 7)),
+            "seeded, caret at the end"
+        );
+        assert_eq!(
+            sb.foot(&keys()),
+            [FootLine::Prompt("Enter save · Esc cancel".into())]
+        );
+        // Every key is the field's: j, k, `/`, the group's letters.
+        for c in ['j', 'k', '/', 'x', 'r', 'n'] {
+            assert_eq!(sb.key(Key::Char(c), true, &mut f), Outcome::Handled, "{c}");
+        }
+        assert_eq!(sb.edit_field(), Some(("signalsjk/xrn", 13)));
+        for _ in 0..6 {
+            sb.key(Key::Backspace, true, &mut f);
+        }
+        sb.key(Key::Char('2'), true, &mut f);
+        assert_eq!(sb.key(Key::Down, true, &mut f), Outcome::Handled);
+        assert_eq!(
+            sb.selected_row().unwrap().tab,
+            Some(1),
+            "the highlight stays"
+        );
+        assert_eq!(
+            sb.key(Key::Enter, true, &mut f),
+            Outcome::RenameTab(tab("main", 1, true), "signals2".into())
+        );
+        assert!(!sb.renaming());
+        // Esc: nothing sent, the old name kept.
+        sb.rename();
+        sb.key(Key::Char('z'), true, &mut f);
+        assert_eq!(sb.key(Key::Esc, true, &mut f), Outcome::Handled);
+        assert!(!sb.renaming());
+        assert_eq!(sb.selected_row().unwrap().name, "signals");
+        // An unnamed tab starts empty; Enter on nothing sends nothing.
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        sb.rename();
+        assert_eq!(sb.edit_field(), Some(("", 0)));
+        assert_eq!(sb.key(Key::Enter, true, &mut f), Outcome::Handled);
+        assert!(!sb.renaming());
+    }
+
+    #[test]
+    fn rename_on_a_session_row_names_old_and_new() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, tab_rows(), &mut f);
+        highlight(&mut sb, "work", &mut f);
+        // `r` where the group leaves it free.
+        assert_eq!(sb.key(Key::Char('r'), false, &mut f), Outcome::Handled);
+        assert_eq!(sb.edit_field(), Some(("work", 4)));
+        sb.key(Key::Char('2'), false, &mut f);
+        assert_eq!(
+            sb.key(Key::Enter, false, &mut f),
+            Outcome::RenameSession {
+                old: "work".into(),
+                new: "work2".into()
+            }
+        );
+        // The list comes back with the new name: the highlight follows it.
+        let mut work = running("work2", &["1", "logs"], 2, 0);
+        work.windows[0].panes = vec![pane("zsh", true, false)];
+        let list = [running("main", &["1"], 1, 1), work];
+        sb.set_rows(build_rows(&list, Some("main"), &names(&["1"]), 0), &mut f);
+        assert_eq!(sb.selected_row().unwrap().session, "work2");
+    }
+
+    #[test]
+    fn a_refused_rename_keeps_the_field_open_with_the_reason() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, tab_rows(), &mut f);
+        highlight(&mut sb, "work", &mut f);
+        sb.rename();
+        // Taken, or empty: refused here, the field still open.
+        sb.edit_with(|t, c| {
+            *t = "main".into();
+            *c = 4;
+            true
+        });
+        assert_eq!(sb.key(Key::Enter, false, &mut f), Outcome::Handled);
+        assert!(sb.renaming());
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("there is already a session named main · Esc cancel")
+        );
+        sb.edit_with(|t, c| {
+            t.clear();
+            *c = 0;
+            true
+        });
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("Enter save · Esc cancel"),
+            "an edit clears it"
+        );
+        assert_eq!(sb.key(Key::Enter, false, &mut f), Outcome::Handled);
+        assert!(
+            sb.message()
+                .unwrap()
+                .starts_with("a session name cannot be empty")
+        );
+        // plyd's refusal: the field comes back with it.
+        sb.key(Key::Char('w'), false, &mut f);
+        assert!(matches!(
+            sb.key(Key::Enter, false, &mut f),
+            Outcome::RenameSession { .. }
+        ));
+        assert!(!sb.renaming());
+        assert!(sb.refused("rename: invalid name"));
+        assert!(sb.renaming());
+        assert_eq!(sb.edit_field(), Some(("w", 1)));
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("rename: invalid name · Esc cancel")
+        );
+        // Nothing of ours waiting: not ours.
+        sb.key(Key::Esc, false, &mut f);
+        assert!(!sb.refused("something else"));
+        // A close plyd refuses shows why.
+        highlight_tab(&mut sb, "work", 1, &mut f);
+        assert!(matches!(sb.close(), Outcome::Close(_)));
+        assert!(sb.refused("that is its only tab; delete the session instead"));
+        assert!(sb.holds());
+        // And a yes leaves nothing waiting.
+        highlight_tab(&mut sb, "work", 1, &mut f);
+        sb.close();
+        sb.settled();
+        assert!(!sb.refused("late"));
+    }
+
+    /// plyd would kill the shells under the window and leave it on a
+    /// session that is gone: the sidebar refuses, for this window and for
+    /// another one.
+    #[test]
+    fn a_session_a_window_is_on_is_refused() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        assert_eq!(sb.selected_row().unwrap().session, "main");
+        assert_eq!(sb.key(Key::Backspace, false, &mut f), Outcome::Handled);
+        assert!(!sb.confirming());
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("that is this window's session; switch away first")
+        );
+        assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
+        highlight(&mut sb, "shown", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert!(!sb.confirming());
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("shown is open in another window; switch that window away first")
+        );
+        // A window that comes onto it while the question is up: `y` is
+        // refused too.
+        highlight(&mut sb, "idle", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        let list = [
+            running("main", &["1"], 1, 1),
+            running("idle", &["1", "logs"], 2, 1),
+            running("shown", &["1"], 1, 1),
+            session("saved", &["1"]),
+        ];
+        sb.set_rows(build_rows(&list, Some("main"), &names(&["1"]), 0), &mut f);
+        assert_eq!(sb.key(Key::Char('y'), false, &mut f), Outcome::Handled);
+        assert!(sb.message().unwrap().starts_with("idle is open"));
+    }
+
+    #[test]
+    fn a_group_that_binds_backspace_keeps_it() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "idle", &mut f);
+        assert_eq!(sb.key(Key::Backspace, true, &mut f), Outcome::Pass);
+        assert!(!sb.confirming());
+        // Nothing on show: nothing to ask about.
+        let mut empty = Sidebar::new(Group::Sessions, Vec::new(), &mut f);
+        assert_eq!(empty.key(Key::Backspace, false, &mut f), Outcome::Pass);
+    }
+
+    #[test]
+    fn after_a_delete_the_highlight_lands_on_a_neighbour() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "idle", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert_eq!(
+            sb.key(Key::Char('y'), false, &mut f),
+            Outcome::Delete("idle".into())
+        );
+        // The list without it: the next session takes the highlight.
+        let list = [
+            running("main", &["1"], 1, 1),
+            running("shown", &["1"], 1, 1),
+            session("saved", &["1"]),
+        ];
+        sb.set_rows(build_rows(&list, Some("main"), &names(&["1"]), 0), &mut f);
+        assert_eq!(
+            view(&sb),
+            ["main", "main/1", "[shown]", "shown/1", "saved", "saved/1"]
+        );
+        // The last one: the one before it does.
+        highlight(&mut sb, "saved", &mut f);
+        let list = [
+            running("main", &["1"], 1, 1),
+            running("shown", &["1"], 1, 1),
+        ];
+        sb.set_rows(build_rows(&list, Some("main"), &names(&["1"]), 0), &mut f);
+        assert_eq!(view(&sb), ["main", "main/1", "[shown]", "shown/1"]);
+    }
+
+    #[test]
+    fn a_question_about_a_session_that_went_is_dropped() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, delete_rows(), &mut f);
+        highlight(&mut sb, "saved", &mut f);
+        sb.key(Key::Backspace, false, &mut f);
+        assert!(sb.confirming());
+        // `ply delete saved` from a shell, meanwhile.
+        let list = [running("main", &["1"], 1, 1), running("idle", &["1"], 2, 0)];
+        sb.set_rows(build_rows(&list, Some("main"), &names(&["1"]), 0), &mut f);
+        assert!(!sb.confirming());
+        assert_eq!(sb.message(), None);
+        assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
     }
 }
