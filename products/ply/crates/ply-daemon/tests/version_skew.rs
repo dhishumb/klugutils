@@ -118,4 +118,10 @@ async fn protocol_mismatch_is_refused() {
         matches!(reply, ServerMsg::Error(ref e) if e.contains("incompatible protocol")),
         "got {reply:?}"
     );
+    // The release it runs, for a window that wants to follow it.
+    let want = format!("(plyd {})", env!("CARGO_PKG_VERSION"));
+    assert!(
+        matches!(reply, ServerMsg::Error(ref e) if e.ends_with(&want)),
+        "got {reply:?}"
+    );
 }

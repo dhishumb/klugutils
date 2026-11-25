@@ -7,6 +7,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 mod app;
 mod cli;
 mod client;
+mod follow;
 mod image_pipeline;
 mod input_map;
 mod keymap;
@@ -25,6 +26,8 @@ use app::{App, INITIAL_COLS, INITIAL_ROWS, UserEvent};
 use std::sync::Arc;
 
 fn main() -> Result<()> {
+    // Before anything else, while there is one thread.
+    follow::note_startup();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             // Silence wgpu/winit lifecycle chatter by default; opt in with
@@ -792,6 +795,11 @@ pub enum StartupMode {
 
 fn run_gui_with_mode(session: String, _mode: StartupMode) -> Result<()> {
     let config = Arc::new(ply_config::load(&ply_config::default_path()));
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        followed = follow::inherited().is_follow(),
+        "window"
+    );
 
     let mut event_loop = EventLoop::<UserEvent>::with_user_event();
     // `PLY_NO_FOCUS=1`: a window that does not take focus or a Dock
@@ -803,6 +811,11 @@ fn run_gui_with_mode(session: String, _mode: StartupMode) -> Result<()> {
         event_loop
             .with_activation_policy(ActivationPolicy::Accessory)
             .with_activate_ignoring_other_apps(false);
+    } else if follow::inherited().active == Some(false) {
+        // Following the daemon from a window that didn't have the
+        // keyboard: don't take it now.
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        event_loop.with_activate_ignoring_other_apps(false);
     }
     let event_loop = event_loop.build()?;
     // Wait by default — the app re-schedules WaitUntil(next_blink) inside

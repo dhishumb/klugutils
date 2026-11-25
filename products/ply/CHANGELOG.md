@@ -6,6 +6,45 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.14.1] — 2026-11-24
+
+A window never stays on an older build than its daemon.
+
+### Changed
+
+- **Windows follow the daemon.** plyd switches builds in place (same
+  pid, every shell kept), but the window is a process of its own and
+  stayed on the build it was started from: fine while the protocol
+  matched, and "lost plyd — quit and reopen plyterm" the first time it
+  didn't. From this release, a window that reconnects to its daemon and
+  finds another build (a different release, or a new `ply` installed
+  where the window was started from) re-executes itself in place on the
+  installed `ply`: same pid, same session, the same size and place on
+  the screen, the focused pane and keyboard focus kept, and a notice
+  saying it followed. It asks the new binary `--version` first and only
+  goes if that is the daemon's release; a missing, broken or mismatched
+  binary leaves the window up, attached, saying why. It tries each
+  daemon build at most once, carried across the exec, so it can't loop.
+  A daemon that refuses a window's protocol now names its release in the
+  refusal (`incompatible protocol: … (plyd 3.14.1)`), so a later window
+  can follow a daemon it can no longer talk to.
+- **The installer relaunches the windows too old to follow (Linux).**
+  After plyd switches in place, each window still running the replaced
+  `ply` (it shows as `(deleted)` in `/proc`) that is older than 3.14.1
+  gets a replacement: started on that window's own display and
+  `XAUTHORITY` (its environment, read from `/proc/<pid>/environ`),
+  attached to its session (`ply -f`, as the desktop entry runs it),
+  detached from the installer (`setsid`). Only once the new window is
+  attached is the old one asked to quit (SIGTERM; plyd is never
+  signalled), so the installer's output, in a shell of that window, is
+  never cut off. A 3.14.1 window is given a few seconds to follow by
+  itself first. With no display to start one on, the installer says
+  which windows to reopen, as before. `PLY_NO_RELAUNCH=1` skips it.
+- **No double relaunch (macOS).** When the daemon switched and the
+  `ply` installed before was 3.14.1 or later, the installer leaves the
+  window to follow by itself instead of quitting it and opening the app
+  again. An older window is relaunched as before.
+
 ## [3.14.0] — 2026-11-24
 
 Linux, so plyterm runs on the klugutils Linux box as it does on the Mac.

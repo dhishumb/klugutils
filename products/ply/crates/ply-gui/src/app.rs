@@ -147,6 +147,13 @@ pub enum UserEvent {
     Reconnecting,
     /// The client gave up reconnecting to the daemon.
     Disconnected(String),
+    /// The daemon answered a reconnect as release `version` (after a
+    /// hot-swap, most often). `lost`: it wouldn't serve this window, and
+    /// why. Either way the window may follow it (`follow`).
+    DaemonBuild {
+        version: String,
+        lost: Option<String>,
+    },
     /// Background file-walker result. Wakes the picker so it can swap in the
     /// real file list. `cwd` identifies which walk this is for; if the user
     /// has moved on (closed the picker, opened a different dir) we discard.
@@ -893,6 +900,9 @@ pub struct App {
     /// Event proxy for waking the main thread from background workers
     /// (currently: the file-walker scanning ⌘P file lists).
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    /// This process re-executed itself to follow the daemon: on the first
+    /// attach, focus the pane the old image had focused (if it said).
+    follow_restore: Option<Option<PaneId>>,
 }
 
 struct State {
@@ -1120,12 +1130,66 @@ impl App {
         config: Arc<ply_config::Config>,
         proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     ) -> Self {
+        let inherited = crate::follow::inherited();
         Self {
             state: None,
             commands,
             config,
             proxy,
+            follow_restore: inherited.is_follow().then(|| inherited.pane.map(PaneId)),
         }
+    }
+
+    /// Re-execute on the build the daemon switched to, with this window's
+    /// session, geometry and focus; or say why not. Returns only if the
+    /// window stays.
+    fn follow_daemon(&mut self, version: &str, lost: Option<String>) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        let why_not = match crate::follow::plan(version) {
+            crate::follow::Plan::Stay => None,
+            crate::follow::Plan::Behind(why) => Some(why),
+            crate::follow::Plan::Go { path, key } => {
+                let w = &state.window;
+                let size = w.inner_size();
+                let geometry = crate::follow::Geometry {
+                    width: size.width,
+                    height: size.height,
+                    maximized: w.is_maximized(),
+                    position: w.outer_position().ok().map(|p| (p.x, p.y)),
+                };
+                tracing::info!(%version, ?path, "following plyd onto its new build");
+                let err = crate::follow::exec(
+                    &path,
+                    &key,
+                    state.current_session.as_deref(),
+                    Some(geometry),
+                    state.focused_pane.map(|p| p.0),
+                    w.has_focus(),
+                );
+                tracing::error!(error = %err, ?path, "re-executing the window failed");
+                Some(format!(
+                    "couldn't switch this window to ply {version} ({err})"
+                ))
+            }
+        };
+        match (lost, why_not) {
+            (Some(lost), why) => {
+                tracing::error!(%lost, "daemon disconnected");
+                let why = why.map(|w| format!("; {w}")).unwrap_or_default();
+                state.notice = Some((
+                    format!("lost plyd ({lost}){why} — quit and reopen plyterm"),
+                    None,
+                ));
+            }
+            (None, Some(why)) => {
+                tracing::warn!(%why, "window stays on its build");
+                state.notice = Some((format!("{why} — reopen plyterm to match"), None));
+            }
+            (None, None) => return,
+        }
+        state.window.request_redraw();
     }
 }
 
@@ -1181,6 +1245,13 @@ impl ApplicationHandler<UserEvent> for App {
             .with_decorations(self.config.window.decorations)
             .with_maximized(self.config.window.maximized)
             .with_visible(false);
+        // Following the daemon: the window the old image had, where it
+        // was, keyboard focus included or not.
+        let inherited = crate::follow::inherited();
+        let follow_geometry = inherited.geometry;
+        if let Some(active) = inherited.active {
+            attrs = attrs.with_active(active);
+        }
         // Bake the ply icon into the binary so the window has its own
         // identity in the OS title bar / taskbar / Cmd-Tab switcher.
         // On macOS this doesn't change the dock icon (that needs a
@@ -1195,7 +1266,15 @@ impl ApplicationHandler<UserEvent> for App {
         // can leave the window logically large but the inner_size stuck at
         // the small value, which then propagates as the PTY size and pins
         // neovim/emacs into a narrow corner band of the screen.
-        if !self.config.window.maximized {
+        if let Some(g) = follow_geometry {
+            attrs = attrs.with_maximized(g.maximized);
+            if !g.maximized {
+                attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(g.width, g.height));
+            }
+            if let Some((x, y)) = g.position {
+                attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+            }
+        } else if !self.config.window.maximized {
             attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(
                 self.config.window.cols as f32 * (font_size * 0.6),
                 self.config.window.rows as f32 * line_height,
@@ -1406,6 +1485,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        if let UserEvent::DaemonBuild { version, lost } = event {
+            self.follow_daemon(&version, lost);
+            return;
+        }
         let Some(state) = self.state.as_mut() else {
             return;
         };
@@ -1439,6 +1522,21 @@ impl ApplicationHandler<UserEvent> for App {
                 let (cols, rows) = state.renderer.grid_size();
                 if cols != state.layout_cols || rows != state.layout_rows {
                     let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
+                }
+                // The first attach after following the daemon: the pane
+                // the old image had focused, if it is still there.
+                if let Some(pane) = self.follow_restore.take() {
+                    // A pane that has gone since is refused, changing nothing.
+                    if let Some(pane) = pane {
+                        let _ = state.commands.send(ClientMsg::FocusPane { pane });
+                    }
+                    state.notice = Some((
+                        format!(
+                            "plyd switched builds: this window followed it to ply {} — every shell kept",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                        Some(Instant::now() + NOTICE_TTL),
+                    ));
                 }
                 state.window.request_redraw();
             }
@@ -1771,7 +1869,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 state.window.request_redraw();
             }
-            UserEvent::Server(_) => {}
+            UserEvent::Server(_) | UserEvent::DaemonBuild { .. } => {}
             UserEvent::Reconnecting => {
                 // Usually a daemon upgrade: the same plyd answers again
                 // in a moment, every shell still running.

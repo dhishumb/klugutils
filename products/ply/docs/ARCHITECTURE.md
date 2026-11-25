@@ -294,7 +294,22 @@ If anything fails before the exec returns, it is all undone (CLOEXEC
 restored, manifest removed, `failed <why>` in `swap-status`) and the
 old image keeps serving. Clients see EOF and reconnect (`client.rs`,
 connect-only with backoff); a window of the release the daemon was
-swapped *from* is served rather than stepped aside for. Known gap: a
+swapped *from* is served rather than stepped aside for.
+
+The window then follows (`ply-gui::follow`, since 3.14.1). The
+reconnect's `Hello` carries the daemon's release (a refusal over another
+protocol names it too: `… (plyd X)`); if that differs from the window's,
+or the `ply` at the path the window started from is no longer the file
+it runs (dev, inode, size, mtime noted at startup), the window asks that
+binary `--version` and, if it is the daemon's release, `execv`s it in
+place: same pid, `-f attach <session>`, every other fd close-on-exec,
+and its geometry, focused pane and keyboard focus in `PLY_FOLLOW_*`. The
+daemon build (`<release> <file id>`) goes along as `PLY_FOLLOWED`, and
+one already tried is never tried again, so a binary that can't serve the
+daemon leaves the window up, saying so, rather than looping. Windows
+from before 3.14.1 can't; the installer relaunches them (on Linux from
+`/proc`: the window's environment and session, `setsid`, then SIGTERM to
+the old one once the new one is attached). Known gap: a
 chunk the old reader had already `read()` but not fed when the terms
 were locked is lost from the daemon's screen — at most one per pane,
 healed by the program's next repaint.

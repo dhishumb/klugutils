@@ -48,8 +48,11 @@ last time and then:
 - **daemon changed, running daemon can hot-swap** — tells it to
   switch (SIGUSR1). The daemon execs the new `plyd` over itself: same
   pid, every shell and every program in a pane keeps running, with its
-  screen and scrollback. Then the window is relaunched as above. The
-  installer prints `daemon is now plyd …, same pid`.
+  screen and scrollback. The installer prints `daemon is now plyd …,
+  same pid`. Then the window follows: one from 3.14.1 on re-executes
+  itself on the new `ply` (same place, session and focused pane); an
+  older one is relaunched as above (on Linux too: a new window on the
+  old one's display, attached to its session, then the old one closed).
 - **daemon changed, running daemon too old to hot-swap** — restarts
   nothing, and says so. Your shells keep running on the old daemon
   until you choose: open the palette (`⌘;`) and type `restart now`.

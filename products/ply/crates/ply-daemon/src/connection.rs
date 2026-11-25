@@ -79,9 +79,14 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             }
             send(
                 &writer,
+                // The release at the end: a window can't read our `Hello`,
+                // but this tells it which build to follow (`ply-gui`'s
+                // `follow::daemon_in_refusal`).
                 &ServerMsg::Error(format!(
-                    "incompatible protocol: server={} client={}",
-                    PROTOCOL_VERSION, h.protocol_version
+                    "incompatible protocol: server={} client={} (plyd {})",
+                    PROTOCOL_VERSION,
+                    h.protocol_version,
+                    env!("CARGO_PKG_VERSION")
                 )),
             )
             .await?;

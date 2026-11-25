@@ -63,8 +63,8 @@ The installer never ends a running shell (run it from inside plyterm
 if you like). If the daemon is unchanged it relaunches just the window
 and every shell keeps running. If the daemon changed, the running
 daemon switches to the new build in place — same process, every shell
-and program in a pane still running — and then the window is
-relaunched. `upgrade` in the palette (`⌘;`) does the same switch by
+and program in a pane still running — and the window follows it (below).
+`upgrade` in the palette (`⌘;`) does the same switch by
 hand. A daemon from before hot-swap can't do that, so the installer
 restarts nothing and leaves the moment to you: `restart now` in the
 palette quits the window, restarts the daemon and opens plyterm again,
@@ -73,6 +73,16 @@ pane's saved directory. `restart` on its own only explains.
 `PLY_NO_RELAUNCH=1` leaves a running plyterm alone. If nothing was
 running, just launch plyterm. [UPGRADING.md](UPGRADING.md) has a
 verify-and-fix checklist for the machine you upgraded.
+
+**Windows follow the daemon.** A window never stays on an older build
+than its daemon. When the daemon switches builds, the window loses it
+for a moment, reconnects, finds another build, and re-executes itself
+on the installed `ply`: the same size and place on the screen, the same
+session and tabs, the focused pane kept, and a notice that it followed.
+It goes only if the installed `ply` says it is the daemon's release; a
+missing or broken one leaves the window where it is, still attached,
+saying why (reinstall, then reopen it). Windows from before 3.14.1
+can't do this, so the installer relaunches those instead.
 
 ### On Linux
 
@@ -84,10 +94,12 @@ The same installer, with these differences:
   waiting on its unlock prompt) fails the write and leaves no file.
 - **The daemon switches in place** as on macOS, from any plyd since
   2.0.0 (a 2.1.0 daemon's plaintext `state.redb` becomes the encrypted
-  `state.db`). The windows are not relaunched: the installer says which
-  are open, and you close and reopen them when convenient; shells and
-  sessions stay. A window too old for the new daemon's protocol shows
-  "lost plyd — quit and reopen plyterm".
+  `state.db`). Windows from 3.14.1 on follow the daemon by themselves.
+  An older window is relaunched by the installer: a new one opens on
+  the old one's display, attached to its session (`ply -f`), and once
+  it is attached the old one is closed. Shells and sessions stay, and
+  so does the installer's own output. With no display to open one on,
+  it says which windows to close and reopen.
 - **A daemon that can't switch** (older than 2.0.0, or still running a
   build older than the last install) makes `--upgrade` and `--migrate`
   install nothing and exit 75, saying how many shells it holds. Restart

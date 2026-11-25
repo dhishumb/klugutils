@@ -40,11 +40,13 @@
 # owns every shell, so if plyd is unchanged only the plyterm window is
 # relaunched on the new build and every shell keeps running. If plyd
 # changed and the running one can hot-swap, it is told to (SIGUSR1): it
-# execs the new plyd in place, keeping every shell, and then the window
-# is relaunched. A daemon too old for that is left alone and keeps
-# serving until you type `restart now` in plyterm's palette (⌘;), at a
-# moment you choose. PLY_NO_RELAUNCH=1 leaves a running plyterm alone
-# entirely.
+# execs the new plyd in place, keeping every shell, and the window
+# follows: one from 3.14.1 on re-executes itself on the new ply, and an
+# older one is relaunched by the installer (on Linux, on the old window's
+# own display, attached to its session). A daemon too old for that is
+# left alone and keeps serving until you type `restart now` in plyterm's
+# palette (⌘;), at a moment you choose. PLY_NO_RELAUNCH=1 leaves a
+# running plyterm alone entirely.
 #
 # Sources for the binaries (checked in order):
 #
@@ -144,6 +146,16 @@ warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 # its own: it is what a daemon started since then is running.
 PLYD_VERSION_FILE="$BIN_DIR/.plyd.version"
 PREV_PLYD_VERSION="$(cat "$PLYD_VERSION_FILE" 2>/dev/null || true)"
+
+# The ply installed before this one: what the running windows run (unless
+# one is older still). From 3.14.1 a window follows its daemon onto a new
+# build by itself: when plyd answers a reconnect as another build, the
+# window re-executes in place on the installed ply (same session, place
+# and focus). `--version` touches nothing in HOME, in any release.
+PREV_PLY_VERSION="$("$BIN_DIR/ply" --version 2>/dev/null | head -1 | awk '{print $2}' || true)"
+FOLLOW_SINCE="3.14.1"
+# Linux: the windows on the old build when plyd was told to switch.
+PRE_SWAP_WINDOWS=""
 
 # Daemons that were running when a different plyd was installed
 # (`note_stale_daemons`).
@@ -457,6 +469,11 @@ hot_swap_daemon() {
     dir="$(ply_runtime_dir)"
     rm -f "$dir/swap-status"
     keep_legacy_state
+    # The windows on the build being left, before any of them follows the
+    # switch (linux_follow_windows).
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        PRE_SWAP_WINDOWS="$(old_build_windows)"
+    fi
     info "switching the running daemon (pid $pid) to the new build in place…"
     kill -USR1 "$pid" 2>/dev/null || { drop_legacy_state; return 1; }
     # The new image writes `ok <version>` once every pane is adopted; the
@@ -1181,6 +1198,163 @@ maybe_install_desktop_entry() {
     ok "installed $data/applications/plyterm.desktop (app launchers list Plyterm)"
 }
 
+# Linux, after plyd switched builds: the windows still on the build it
+# left. A window from 3.14.1 on follows the daemon by itself (it
+# re-executes in place when it reconnects to another build), so it is
+# given a moment. One older can't: the installer starts its replacement
+# on the old window's own display (its environment, read from /proc),
+# attached to its session (`ply -f`, as the desktop entry runs it) and
+# detached from this script (setsid), and only once that one is attached
+# asks the old one to quit (SIGTERM; plyd is never signalled). Every
+# shell is plyd's, so nothing ends, this script's own output included
+# when it runs in one of that window's panes.
+
+# The windows running the installed ply as it was before this install:
+# the file has been replaced since, so /proc says `(deleted)`. A scratch
+# install's $BIN_DIR is its own, so it only ever finds its own windows.
+old_build_windows() {
+    local pid exe want
+    want="$(cd -P "$BIN_DIR" && pwd)/ply"
+    for pid in $(ply_pids); do
+        exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+        [[ "$exe" == "$want (deleted)" ]] && printf '%s\n' "$pid"
+    done
+    return 0
+}
+
+# The release window $1 runs: its own binary, still readable through
+# /proc after the install replaced the file, asked `--version` (which
+# reads nothing else, in every release). Empty when it won't say.
+window_version() {
+    run_with_timeout 5 "/proc/$1/exe" --version 2>/dev/null | head -1 | awk '$1 == "ply" {print $2}'
+}
+
+# Windows attached to plyd right now, over every session.
+windows_attached() {
+    "$BIN_DIR/ply" ls --json 2>/dev/null | grep -o '"windows_open":[0-9]*' \
+        | awk -F: '{n += $2} END {print n + 0}'
+}
+
+# Start window $1's replacement and, once it is attached, quit $1.
+# Returns 1, leaving $1 alone, when there is no display to start one on
+# or the new one didn't attach.
+relaunch_window() {
+    local pid="$1" e display="" log=/dev/null before new i
+    local -a envs=() argv=() run=(-f)
+    mapfile -d '' argv <"/proc/$pid/environ" 2>/dev/null || return 1
+    # Its environment, but the runtime folder this script reached plyd
+    # through: a window that looked elsewhere for the socket would start a
+    # second daemon.
+    for e in "${argv[@]}"; do
+        case "$e" in
+            XDG_RUNTIME_DIR=*) continue ;;
+            DISPLAY=?* | WAYLAND_DISPLAY=?*) display="${e#*=}" ;;
+        esac
+        envs+=("$e")
+    done
+    [[ -z "${XDG_RUNTIME_DIR:-}" ]] || envs+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+    [[ -n "$display" ]] || return 1
+    argv=()
+    # Its session, when it was started with one; else what a bare window
+    # opens (the last session), as the desktop entry does.
+    mapfile -d '' argv <"/proc/$pid/cmdline" 2>/dev/null || true
+    for ((i = 1; i + 1 < ${#argv[@]}; i++)); do
+        if [[ "${argv[i]}" == attach ]]; then
+            run+=(attach "${argv[i + 1]}")
+            break
+        fi
+    done
+    # Its log, when it had one: a file on stderr.
+    e="$(readlink "/proc/$pid/fd/2" 2>/dev/null || true)"
+    [[ -f "$e" && -w "$e" ]] && log="$e"
+    before="$(windows_attached)"
+    # No job control in a script, so the background job isn't a process
+    # group leader and setsid execs in place: $! is the new window.
+    setsid env -i "${envs[@]}" "$BIN_DIR/ply" "${run[@]}" </dev/null >>"$log" 2>&1 &
+    new=$!
+    i=0
+    until (( $(windows_attached) > before )); do
+        if ! kill -0 "$new" 2>/dev/null || (( i >= 300 )); then
+            kill -TERM "$new" 2>/dev/null || true
+            warn "the new window for $pid didn't attach (display $display); the old one is left open"
+            return 1
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    # Still the window it was (a pid is reused only once it has gone).
+    if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" == *"/ply (deleted)" ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    i=0
+    while kill -0 "$pid" 2>/dev/null && (( i < 100 )); do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        warn "window $pid didn't quit; its replacement (pid $new) is attached — close the old one by hand"
+    else
+        ok "window $pid → pid $new on display $display, attached (${run[*]}); the old window quit"
+    fi
+    return 0
+}
+
+linux_follow_windows() {
+    local pids pid v e left followers=() others=() i=0 failed=0
+    # Those on the old build when plyd was told to switch, and any since.
+    pids="$(printf '%s\n%s\n' "$PRE_SWAP_WINDOWS" "$(old_build_windows)" | awk 'NF && !seen[$0]++')"
+    [[ -n "$pids" ]] || return 0
+    for pid in $pids; do
+        kill -0 "$pid" 2>/dev/null || continue
+        if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" != *" (deleted)" ]]; then
+            ok "window $pid followed the daemon onto the new build by itself (same pid)"
+            continue
+        fi
+        v="$(window_version "$pid")"
+        if [[ -n "$v" ]] && version_ge "$v" "$FOLLOW_SINCE"; then
+            followers+=("$pid")
+        else
+            others+=("$pid:${v:-unknown}")
+        fi
+    done
+    if (( ${#followers[@]} > 0 )); then
+        info "waiting for ${#followers[@]} window(s) to follow the daemon onto the new build…"
+        while (( i < 150 )); do
+            left=""
+            for pid in "${followers[@]}"; do
+                if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" == *" (deleted)" ]]; then
+                    left+="$pid "
+                fi
+            done
+            [[ -n "$left" ]] || break
+            sleep 0.1
+            i=$((i + 1))
+        done
+        for pid in "${followers[@]}"; do
+            if [[ " $left " == *" $pid "* ]]; then
+                others+=("$pid:${FOLLOW_SINCE}+")
+            elif kill -0 "$pid" 2>/dev/null; then
+                ok "window $pid followed the daemon onto the new build by itself (same pid)"
+            fi
+        done
+    fi
+    (( ${#others[@]} > 0 )) || return 0
+    echo
+    bold "Relaunching the windows still on the old build…"
+    echo "  The daemon switched to the new build in place, so every shell keeps running."
+    echo "  (PLY_NO_RELAUNCH=1 skips this.)"
+    for e in "${others[@]}"; do
+        pid="${e%%:*}"
+        info "window $pid (ply ${e#*:}) can't follow by itself; starting its replacement…"
+        relaunch_window "$pid" || failed=1
+    done
+    if [[ "$failed" == "1" ]]; then
+        echo "  Close each window left on the old build and open plyterm again when"
+        echo "  convenient: the new window reattaches to the same sessions."
+        echo "  (Windows: pid $(old_build_windows | tr '\n' ' ' | sed 's/ $//').)"
+    fi
+}
+
 # Put a running plyterm on the new build without ending a shell. plyd
 # owns every PTY, so restarting it ends every shell; the window (`ply`)
 # can restart freely, and the new one reattaches to the same daemon.
@@ -1209,8 +1383,15 @@ relaunch_running_app() {
         # The windows on this Mac are the user's whatever HOME says: a
         # scratch install never ends or opens one. Its own daemon (one
         # running $BIN_DIR/plyd) still switches builds, as --upgrade's.
-        if [[ "$MODE" != "migrate" && -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
-            hot_swap_daemon || true
+        # On Linux its own windows (running $BIN_DIR/ply) follow too.
+        local scratch_swapped=0
+        if [[ "$MODE" == "migrate" ]]; then
+            [[ "$SWAPPED" == "1" ]] && scratch_swapped=1
+        elif [[ -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
+            hot_swap_daemon && scratch_swapped=1 || true
+        fi
+        if [[ "$scratch_swapped" == "1" && "$(uname -s)" == "Linux" ]]; then
+            linux_follow_windows
         fi
         return
     fi
@@ -1231,6 +1412,10 @@ relaunch_running_app() {
         swapped=1   # from here on, as if plyd were unchanged
     elif [[ "$rc" == "2" ]]; then
         return   # rolled back: the window is already on the build it had
+    fi
+    if [[ "$swapped" == "1" && "$(uname -s)" == "Linux" ]]; then
+        linux_follow_windows
+        return
     fi
     if [[ -s "$STALE_DAEMONS" && "$(uname -s)" != "Darwin" ]]; then
         echo
@@ -1267,19 +1452,23 @@ relaunch_running_app() {
         return   # only the daemon is running; the next window is the new one
     fi
     if [[ "$(uname -s)" != "Darwin" ]]; then
-        # No app to reopen: however the user starts plyterm (a launcher, a
-        # window manager's key, a script of their own) is theirs. The
-        # windows are left as they are and say so themselves if they lost
-        # the daemon (one from another protocol can't reattach).
+        # The daemon is unchanged (a switch went to linux_follow_windows),
+        # so no window is behind it: they keep working, and are left as
+        # they are.
         echo
         bold "plyterm's open windows are still on the old build."
-        if [[ "$swapped" == "1" ]]; then
-            echo "  The daemon switched to the new build in place, so every shell keeps running."
-        else
-            echo "  The daemon is unchanged, so every shell keeps running."
-        fi
+        echo "  The daemon is unchanged, so every shell keeps running."
         echo "  Close each window and open plyterm again when convenient: the new window"
         echo "  reattaches to the same sessions. (Windows: pid $(ply_pids | tr '\n' ' ' | sed 's/ $//').)"
+        return
+    fi
+    # Windows from 3.14.1 on follow the switched daemon by themselves:
+    # relaunching them too would open the window twice.
+    if [[ "$swapped" == "1" ]] && version_ge "${PREV_PLY_VERSION:-0}" "$FOLLOW_SINCE"; then
+        echo
+        bold "The window follows the daemon onto the new build by itself."
+        echo "  The daemon switched to the new build in place, so every shell keeps running,"
+        echo "  and the window (ply ${PREV_PLY_VERSION}) reopens itself on the new ply, where it was."
         return
     fi
     local app=""

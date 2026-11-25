@@ -13,11 +13,14 @@
 #   A. --upgrade with this tree's release build, its state key in a
 #      scratch Secret Service (its own D-Bus session and gnome-keyring):
 #      the old plyd switches in place, same pid, the shell lives, the old
-#      plaintext state is migrated, and the new window attaches.
+#      plaintext state is migrated, and the installer replaces the old
+#      window (too old to follow the daemon by itself) with a new one on
+#      the same display, attached to the same session.
 #   B. --migrate with the debug build, failing on purpose after the
 #      install (KLUG_MIGRATE_FAIL_AFTER=install): swapped to the new build
 #      and back to the old one in place, the folder back, the shell alive.
-#   C. --migrate with the debug build for real: moved, swapped, checked.
+#   C. --migrate with the debug build for real: moved, swapped, checked,
+#      and the old window replaced as in A.
 #   D. a plyd too old to switch (its version file says 1.9.0): --upgrade
 #      installs nothing, stops nothing, and exits 75 saying so.
 #
@@ -178,6 +181,31 @@ shell_answers() {   # shell_answers <label> <marker>
     wait_until 15 "the shell to answer after $1" has_line "$W/o-$2" "PLY$2"
 }
 
+# After the switch: the installer started the old window's replacement
+# on the same display, attached to the same session, and the old one
+# quit. plyd and the shell untouched.
+window_replaced() {   # window_replaced <label> <install log>
+    local line new st
+    line="$(sed 's/\x1b\[[0-9;]*m//g' "$2" | grep "window $WINDOW_PID → pid " || true)"
+    [[ -n "$line" ]] || { cat "$2"; fail "$1: the installer didn't relaunch window $WINDOW_PID"; }
+    new="$(sed -E 's/.*→ pid ([0-9]+) .*/\1/' <<<"$line")"
+    STARTED+=("$new")
+    ! kill -0 "$WINDOW_PID" 2>/dev/null || fail "$1: the old window $WINDOW_PID is still running"
+    sleep 2
+    kill -0 "$new" 2>/dev/null || fail "$1: the new window $new exited"
+    [[ "$(exe_of "$new")" == "$BIN/ply" ]] || fail "$1: window $new runs $(exe_of "$new")"
+    [[ "$("/proc/$new/exe" --version)" == "ply $NEW_VERSION" ]] || fail "$1: window $new isn't ply $NEW_VERSION"
+    tr '\0' '\n' <"/proc/$new/environ" | grep -qx "DISPLAY=$DISPLAY" || fail "$1: window $new isn't on $DISPLAY"
+    [[ "$(tr '\0' ' ' <"/proc/$new/cmdline")" == "$BIN/ply -f attach live " ]] \
+        || fail "$1: window $new runs $(tr '\0' ' ' <"/proc/$new/cmdline")"
+    st="$("$BIN/ply" ls --json)"
+    [[ "$st" == *'"name":"live"'* && "$st" == *'"windows_open":1'* ]] || fail "$1: no window on live: $st"
+    kill -0 "$PLYD_PID" || fail "$1: the new window ended plyd"
+    [[ "$(ppid_of "$SHELL_PID")" == "$PLYD_PID" ]] || fail "$1: zsh $SHELL_PID is gone"
+    pass "$1: window $WINDOW_PID ($OLD_VERSION) replaced by $new (ply $NEW_VERSION) on $DISPLAY, attached to live; plyd $PLYD_PID and zsh $SHELL_PID untouched"
+    WINDOW_PID="$new"
+}
+
 stop_world() {
     "$BIN/ply" daemon stop --force >/dev/null 2>&1 || kill -TERM "$PLYD_PID" 2>/dev/null || true
     kill -TERM "$WINDOW_PID" 2>/dev/null || true
@@ -209,18 +237,8 @@ secret-tool lookup service dev.dhishumb.ply username "$account" | grep -Eq '^[0-
     || fail "A: no key under $account in the scratch Secret Service"
 pass "A: state.redb migrated into state.db, its key in the scratch Secret Service ($account)"
 [[ "$("$BIN/ply" ls --json)" == *'"name":"live"'* ]] || fail "A: session live isn't listed"
-kill -0 "$WINDOW_PID" 2>/dev/null && pass "A: the old window (pid $WINDOW_PID) is still open; it can't reattach across protocols and says so"
-nohup "$BIN/ply" -f attach live >"$W/window3.log" 2>&1 &
-NEW_WINDOW=$!
-STARTED+=("$NEW_WINDOW")
-LOGS+=("$W/window3.log")
-wait_until 20 "the new window to attach" grep -q 'renderer' "$W/window3.log"
-sleep 2
-kill -0 "$NEW_WINDOW" || fail "A: the new window exited"
-kill -0 "$PLYD_PID" || fail "A: the new window ended plyd"
-[[ "$(ppid_of "$SHELL_PID")" == "$PLYD_PID" ]] || fail "A: the new window ended zsh $SHELL_PID"
-pass "A: a new window ($(sed 's/\x1b\[[0-9;]*m//g' "$W/window3.log" | grep -o 'backend=[A-Za-z]*' | head -1)) attaches; plyd and zsh untouched"
-kill -TERM "$NEW_WINDOW"
+window_replaced A "$W/install.log"
+shell_answers A2 AFTER
 stop_world
 unset PLY_STATE_DIR
 
@@ -261,6 +279,7 @@ shell_answers C MIGRATED
 st="$("$BIN/ply" store status --json)"
 [[ "$st" == *'"state":"open"'* && "$st" == *"\"db\":\"$NEW/state.db\""* ]] || fail "C: the state isn't open from $NEW: $st"
 pass "C: ~/.ply → $NEW, plyd $PLYD_PID $NEW_VERSION in place, zsh $SHELL_PID answers, state open from $NEW"
+window_replaced C "$W/m2.log"
 echo "    what --migrate printed:"
 sed 's/\x1b\[[0-9;]*m//g; s/^/      /' "$W/m2.log"
 stop_world

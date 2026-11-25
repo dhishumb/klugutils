@@ -203,11 +203,26 @@ fn reconnect_delays() -> impl Iterator<Item = Duration> {
 }
 
 enum Attempt {
-    Attached(UnixStream),
+    /// Attached; with it, the release the daemon said it is.
+    Attached(UnixStream, String),
     /// Not there yet (refused, hung up, slow): try again after a pause.
     Retry(anyhow::Error),
     /// The daemon answered and won't have us; it won't change its mind.
-    GiveUp(anyhow::Error),
+    GiveUp(Lost),
+}
+
+/// Why the daemon couldn't be found again, and its release when it said:
+/// a window can still follow a daemon that won't serve it.
+#[derive(Debug)]
+pub(crate) struct Lost {
+    pub why: anyhow::Error,
+    pub daemon: Option<String>,
+}
+
+impl Lost {
+    fn plain(why: anyhow::Error) -> Self {
+        Self { why, daemon: None }
+    }
 }
 
 /// Find the daemon again after it dropped us, and re-attach. Connect
@@ -215,7 +230,11 @@ enum Attempt {
 /// listening fd, so the connect lands in its backlog and is answered by
 /// the new image — and a second daemon on the same state file is the one
 /// outcome worse than a lost connection.
-async fn reconnect(path: &std::path::Path, target: &Reattach) -> Result<UnixStream> {
+/// On success, the daemon's release comes back with the stream.
+async fn reconnect(
+    path: &std::path::Path,
+    target: &Reattach,
+) -> std::result::Result<(UnixStream, String), Lost> {
     let mut last = anyhow::anyhow!("no attempt made");
     for delay in reconnect_delays() {
         tokio::time::sleep(delay).await;
@@ -225,12 +244,12 @@ async fn reconnect(path: &std::path::Path, target: &Reattach) -> Result<UnixStre
                 Err(_) => Attempt::Retry(anyhow::anyhow!("plyd did not answer")),
             };
         match attempt {
-            Attempt::Attached(stream) => return Ok(stream),
-            Attempt::GiveUp(e) => return Err(e),
+            Attempt::Attached(stream, daemon) => return Ok((stream, daemon)),
+            Attempt::GiveUp(lost) => return Err(lost),
             Attempt::Retry(e) => last = e,
         }
     }
-    Err(last)
+    Err(Lost::plain(last))
 }
 
 async fn try_reattach(path: &std::path::Path, target: &Reattach) -> Attempt {
@@ -239,20 +258,27 @@ async fn try_reattach(path: &std::path::Path, target: &Reattach) -> Attempt {
         Err(e) => return Attempt::Retry(e.into()),
     };
     match hello(stream).await {
-        Ok((mut stream, ServerMsg::Hello(_))) => {
+        Ok((mut stream, ServerMsg::Hello(h))) => {
             match write_frame(&mut stream, &target.first_msg()).await {
-                Ok(()) => Attempt::Attached(stream),
+                Ok(()) => Attempt::Attached(stream, h.version),
                 Err(e) => Attempt::Retry(e.into()),
             }
         }
         // Don't knock again: a daemon that says this is already stepping
-        // aside, and asking twice changes nothing. The window gets
-        // relaunched on a matching build (the installer does it).
-        Ok((_, ServerMsg::VersionMismatch { daemon, .. })) => {
-            Attempt::GiveUp(anyhow::anyhow!("plyd is now {daemon}"))
-        }
-        Ok((_, ServerMsg::Error(e))) => Attempt::GiveUp(anyhow::anyhow!("plyd refused: {e}")),
-        Ok(_) => Attempt::GiveUp(anyhow::anyhow!("unexpected first frame from plyd")),
+        // aside, and asking twice changes nothing. The window follows it
+        // onto the installed build (`follow`), or the installer relaunches
+        // it.
+        Ok((_, ServerMsg::VersionMismatch { daemon, .. })) => Attempt::GiveUp(Lost {
+            why: anyhow::anyhow!("plyd is now {daemon}"),
+            daemon: Some(daemon),
+        }),
+        Ok((_, ServerMsg::Error(e))) => Attempt::GiveUp(Lost {
+            daemon: crate::follow::daemon_in_refusal(&e).map(String::from),
+            why: anyhow::anyhow!("plyd refused: {e}"),
+        }),
+        Ok(_) => Attempt::GiveUp(Lost::plain(anyhow::anyhow!(
+            "unexpected first frame from plyd"
+        ))),
         Err(e) => Attempt::Retry(e),
     }
 }
@@ -331,12 +357,32 @@ pub async fn run(
         tracing::info!(%lost, "lost plyd; reconnecting");
         let snapshot = target.lock().map(|t| t.clone()).unwrap_or_default();
         match reconnect(&daemon_socket_path(), &snapshot).await {
-            Ok(s) => {
-                tracing::info!(session = ?snapshot.session, "reconnected to plyd");
+            Ok((s, daemon)) => {
+                tracing::info!(session = ?snapshot.session, %daemon, "reconnected to plyd");
                 stream = s;
+                // A swap onto another build: the window follows it.
+                if proxy
+                    .send_event(UserEvent::DaemonBuild {
+                        version: daemon,
+                        lost: None,
+                    })
+                    .is_err()
+                {
+                    return Ok(());
+                }
             }
-            Err(e) => {
-                let _ = proxy.send_event(UserEvent::Disconnected(format!("{lost}; {e}")));
+            Err(Lost {
+                why,
+                daemon: Some(daemon),
+            }) => {
+                let _ = proxy.send_event(UserEvent::DaemonBuild {
+                    version: daemon,
+                    lost: Some(format!("{lost}; {why}")),
+                });
+                return Ok(());
+            }
+            Err(Lost { why, daemon: None }) => {
+                let _ = proxy.send_event(UserEvent::Disconnected(format!("{lost}; {why}")));
                 return Ok(());
             }
         }
@@ -395,7 +441,8 @@ mod tests {
                 rows: 24,
             };
             // First contact goes through the same path.
-            let stream = reconnect(&sock, &target).await.unwrap();
+            let (stream, daemon) = reconnect(&sock, &target).await.unwrap();
+            assert_eq!(daemon, env!("CARGO_PKG_VERSION"));
             let (mut r, mut w) = stream.into_split();
             let mut out: Vec<u8> = Vec::new();
             let pane = loop {
@@ -435,7 +482,7 @@ mod tests {
             assert!(sent.success());
             while read_frame::<_, ServerMsg>(&mut r).await.is_ok() {}
 
-            let stream = reconnect(&sock, &target).await.expect("reconnects");
+            let (stream, _) = reconnect(&sock, &target).await.expect("reconnects");
             let (mut r, mut w) = stream.into_split();
             let again = loop {
                 if let ServerMsg::Attached { layout, .. } = read_frame(&mut r).await.unwrap() {
