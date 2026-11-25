@@ -6,6 +6,18 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-11-25
+
+### Changed
+
+- **The installer no longer says "the Accessibility grant will
+  persist".** It said so without checking, and on 2026-11-24 the grant
+  was gone after the install. It now points at `tatami ping`, which says
+  whether Accessibility is granted, and under klug it says nothing:
+  `klug update` checks the grant itself at the end of the run
+  (`klug privacy status`, klug 0.6.0) and walks through the repair when
+  it is missing.
+
 ## [1.6.2] - 2026-11-24
 
 ### Fixed

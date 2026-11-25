@@ -564,7 +564,14 @@ sign_for_tcc() {
             return
         fi
     fi
-    info "signing binaries with '$cert' (the Accessibility grant will persist)…"
+    # Whether macOS still grants Accessibility is measured, not promised:
+    # verify_daemon below asks tatamid (`tatami ping`), and a klug run
+    # checks it after its installers (`klug privacy status`).
+    if [[ -n "${KLUG:-}" ]]; then
+        info "signing binaries with '${cert}'…"
+    else
+        info "signing binaries with '${cert}' (\`tatami ping\` below says whether Accessibility is granted)…"
+    fi
     for b in "${BINS[@]}"; do
         if ! codesign --force --sign "$cert" --identifier "$LABEL" "$BIN_DIR/$b" 2>/dev/null; then
             warn "codesign failed for $BIN_DIR/$b"; failed=1
