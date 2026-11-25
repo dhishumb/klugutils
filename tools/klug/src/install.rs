@@ -483,7 +483,11 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
     if let Some(g) = &grants {
         env.extend(g.env());
     }
-    execute(ctx, out, &m, &reg, &plan, &command, &env, grants.as_ref())
+    let code = execute(ctx, out, &m, &reg, &plan, &command, &env, grants.as_ref());
+    drop(grants);
+    // An install that ends untrusted is not finished (grant-once.md).
+    crate::privacy::after_run(ctx, out);
+    code
 }
 
 /// Runs `plan`'s steps through each tenant's installer (`install` or

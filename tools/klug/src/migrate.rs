@@ -904,6 +904,8 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
         }
     };
     reg.finish_run(run, &how)?;
+    // Whatever the migrate did, the grants are checked (grant-once.md).
+    crate::privacy::after_run(ctx, out);
     Ok(code)
 }
 

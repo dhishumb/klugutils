@@ -75,6 +75,183 @@ pub trait Probe {
     fn secret_service(&self, _env: &[(String, String)]) -> Option<SecretService> {
         None
     }
+
+    // ------------------------------------------------ privacy and doctor
+    // (docs/plans/grant-once.md). Every default asks nothing and changes
+    // nothing: a probe that doesn't know says None, Err or Unchanged.
+
+    /// A product's own read-only answer (`tatami ping`, `pluck status`):
+    /// its output when it exited 0 within a few seconds, else None.
+    fn ask(&self, _argv: &[String], _env: &[(String, String)]) -> Option<String> {
+        None
+    }
+
+    /// launchd's job `label` in this user's GUI domain (`launchctl print
+    /// gui/<uid>/<label>`); None when launchd has no such job loaded.
+    fn launchd_job(&self, _label: &str) -> Option<Job> {
+        None
+    }
+
+    /// Restarts job `label` through launchd (`launchctl kickstart -k`), so
+    /// the daemon is launchd's child, not a terminal's.
+    fn kickstart(&self, _label: &str) -> Result<()> {
+        Err("no launchd here".to_string())
+    }
+
+    /// Loads a LaunchAgent plist into the GUI domain (`launchctl
+    /// bootstrap`).
+    fn launchd_load(&self, _plist: &Path) -> Result<()> {
+        Err("no launchd here".to_string())
+    }
+
+    /// Unloads job `label` (`launchctl bootout`).
+    fn launchd_unload(&self, _label: &str) -> Result<()> {
+        Err("no launchd here".to_string())
+    }
+
+    /// `tccutil reset <service> <id>`: drops macOS's row for one client.
+    /// Only ever with a tenant's own identifier ([`tcc_reset_args`] refuses
+    /// a bare or empty one, which would reset every app's grant).
+    fn tcc_reset(&self, _service: &str, _id: &str) -> Reset {
+        Reset::Unchanged("no tccutil here".to_string())
+    }
+
+    /// Opens System Settings on Privacy & Security → Accessibility.
+    fn open_accessibility_settings(&self) -> Result<()> {
+        Err("no System Settings here".to_string())
+    }
+
+    /// One notification (`osascript -e 'display notification …'`).
+    fn notify(&self, _title: &str, _text: &str) -> Result<()> {
+        Err("no notifications here".to_string())
+    }
+
+    /// Each Ply session and how many windows show it (`ply ls --json`,
+    /// `windows_open`); None when ply gives no answer.
+    fn ply_sessions(&self, _ply: &Path, _env: &[(String, String)]) -> Option<Vec<(String, u64)>> {
+        None
+    }
+
+    /// When this Mac booted (unix seconds; `sysctl -n kern.boottime`).
+    fn boot_time(&self) -> Option<i64> {
+        None
+    }
+
+    /// Waits (the privacy fix's polling). Tests count instead of waiting.
+    fn sleep(&self, d: std::time::Duration) {
+        std::thread::sleep(d)
+    }
+}
+
+/// A launchd job as `launchctl print` shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Job {
+    /// `state = running`.
+    pub running: bool,
+    /// `pid = N`, while it runs.
+    pub pid: Option<u32>,
+}
+
+/// What `tccutil reset` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reset {
+    /// macOS dropped the client's row ("Successfully reset").
+    Done,
+    /// Nothing changed (a bare binary's row, which tccutil can't find by
+    /// identifier; a refusal; no tccutil): why.
+    Unchanged(String),
+}
+
+/// The privacy services klug knows, as `tccutil` names them.
+pub const TCC_SERVICES: [&str; 1] = ["Accessibility"];
+
+/// `tccutil reset`'s arguments for one client, or why not: the service
+/// must be one klug knows and the identifier a reverse-DNS name of its
+/// own (never empty, never bare: `tccutil reset Accessibility` alone
+/// wipes every app's grant).
+pub fn tcc_reset_args(service: &str, id: &str) -> Result<[String; 3]> {
+    if !TCC_SERVICES.contains(&service) {
+        return Err(format!("tccutil reset: unknown service {service:?}"));
+    }
+    let ok = !id.is_empty()
+        && !id.starts_with(['-', '.'])
+        && !id.ends_with('.')
+        && id.contains('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !ok {
+        return Err(format!(
+            "tccutil reset: refused: {id:?} is not one product's identifier (a bare reset would drop every app's grant)"
+        ));
+    }
+    Ok(["reset".to_string(), service.to_string(), id.to_string()])
+}
+
+/// `launchctl print gui/<uid>/<label>` to a job: `state = running` and
+/// `pid = N` at the job's own level (one tab), not a nested block's.
+pub fn parse_launchctl_print(text: &str) -> Job {
+    let mut job = Job::default();
+    for line in text.lines() {
+        // The job's own keys are indented by exactly one tab.
+        let Some(rest) = line.strip_prefix('\t') else {
+            continue;
+        };
+        if rest.starts_with('\t') {
+            continue;
+        }
+        if let Some(v) = rest.strip_prefix("state = ") {
+            job.running = v.trim() == "running";
+        } else if let Some(v) = rest.strip_prefix("pid = ") {
+            job.pid = v.trim().parse().ok();
+        }
+    }
+    if !job.running {
+        job.pid = None;
+    }
+    job
+}
+
+/// `ply ls --json` to (session, windows_open). None when it isn't that.
+pub fn parse_ply_ls(text: &str) -> Option<Vec<(String, u64)>> {
+    let start = text.find('[')?;
+    let v: serde_json::Value = serde_json::from_str(text[start..].trim()).ok()?;
+    let mut out = Vec::new();
+    for s in v.as_array()? {
+        let name = s.get("name")?.as_str()?.to_string();
+        let windows = s.get("windows_open").and_then(|w| w.as_u64()).unwrap_or(0);
+        out.push((name, windows));
+    }
+    Some(out)
+}
+
+/// `sysctl -n kern.boottime` (`{ sec = 1795579782, usec = 972503 } …`) to
+/// unix seconds.
+pub fn parse_boottime(text: &str) -> Option<i64> {
+    let rest = &text[text.find("sec = ")? + 6..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// AppleScript's string literal for `s`: quotes and backslashes escaped,
+/// line breaks made spaces.
+pub fn applescript_string(s: &str) -> String {
+    let mut q = String::with_capacity(s.len() + 2);
+    q.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                q.push('\\');
+                q.push(c);
+            }
+            '\n' | '\r' => q.push(' '),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
 }
 
 /// Where the Secret Service stands on a session bus.
@@ -301,6 +478,155 @@ impl Probe for System {
             SecretService::Absent
         })
     }
+
+    fn ask(&self, argv: &[String], env: &[(String, String)]) -> Option<String> {
+        let (prog, args) = argv.split_first()?;
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        match crate::util::capture(cmd, std::time::Duration::from_secs(10)) {
+            Ok((true, text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn launchd_job(&self, label: &str) -> Option<Job> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        // Read-only.
+        let out = Command::new("/bin/launchctl")
+            .arg("print")
+            .arg(format!("{}/{label}", gui_domain()))
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(parse_launchctl_print(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    fn kickstart(&self, label: &str) -> Result<()> {
+        Self::launchd_allowed()?;
+        Self::launchctl(&["kickstart", "-k", &format!("{}/{label}", gui_domain())])
+    }
+
+    fn launchd_load(&self, plist: &Path) -> Result<()> {
+        Self::launchd_allowed()?;
+        let plist = plist.to_string_lossy();
+        Self::launchctl(&["bootstrap", &gui_domain(), &plist])
+    }
+
+    fn launchd_unload(&self, label: &str) -> Result<()> {
+        Self::launchd_allowed()?;
+        Self::launchctl(&["bootout", &format!("{}/{label}", gui_domain())])
+    }
+
+    fn tcc_reset(&self, service: &str, id: &str) -> Reset {
+        let args = match tcc_reset_args(service, id) {
+            Ok(a) => a,
+            Err(e) => return Reset::Unchanged(e),
+        };
+        if let Err(e) = Self::launchd_allowed() {
+            return Reset::Unchanged(e);
+        }
+        let mut cmd = Command::new("/usr/bin/tccutil");
+        cmd.args(&args);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(20)) {
+            Ok((ok, text)) => tccutil_result(ok, &text),
+            Err(e) => Reset::Unchanged(format!("tccutil: {e}")),
+        }
+    }
+
+    fn open_accessibility_settings(&self) -> Result<()> {
+        Self::launchd_allowed()?;
+        let status = Command::new("/usr/bin/open")
+            .arg(ACCESSIBILITY_PANE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("open: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("open could not show System Settings".to_string())
+        }
+    }
+
+    fn notify(&self, title: &str, text: &str) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Err("no notifications on this platform".to_string());
+        }
+        if std::env::var("KLUG_SCRATCH").as_deref() == Ok("1") {
+            return Err("KLUG_SCRATCH=1: no notification".to_string());
+        }
+        let script = format!(
+            "display notification {} with title {}",
+            applescript_string(text),
+            applescript_string(title)
+        );
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.args(["-e", &script]);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(10)) {
+            Ok((true, _)) => Ok(()),
+            Ok((false, t)) => Err(format!("osascript: {}", t.trim())),
+            Err(e) => Err(format!("osascript: {e}")),
+        }
+    }
+
+    fn ply_sessions(&self, ply: &Path, env: &[(String, String)]) -> Option<Vec<(String, u64)>> {
+        // Read-only: lists sessions, never starts plyd.
+        let mut cmd = Command::new(ply);
+        cmd.args(["ls", "--json"]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        match crate::util::capture(cmd, std::time::Duration::from_secs(20)) {
+            Ok((true, text)) => parse_ply_ls(&text),
+            _ => None,
+        }
+    }
+
+    fn boot_time(&self) -> Option<i64> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let out = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.boottime"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        parse_boottime(&String::from_utf8_lossy(&out.stdout))
+    }
+}
+
+/// System Settings' Accessibility pane.
+pub const ACCESSIBILITY_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+/// This user's launchd GUI domain, `gui/<uid>`.
+pub fn gui_domain() -> String {
+    // SAFETY: a plain call.
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+/// tccutil's exit and output to what it did: only "Successfully reset" is
+/// a reset (a bare binary's row gets `No such bundle identifier`).
+pub fn tccutil_result(ok: bool, text: &str) -> Reset {
+    if ok && text.contains("Successfully reset") {
+        Reset::Done
+    } else {
+        let t = text.trim();
+        Reset::Unchanged(if t.is_empty() {
+            "tccutil said nothing".to_string()
+        } else {
+            t.to_string()
+        })
+    }
 }
 
 /// Linux: the pids whose executable is `exe` (`/proc/<pid>/exe`; a binary
@@ -348,6 +674,28 @@ impl System {
             return Err("no code signing on this platform".to_string());
         }
         Ok(())
+    }
+
+    /// Refuses a launchd, TCC or Settings change from a scratch run
+    /// (KLUG_SCRATCH=1) or off macOS.
+    fn launchd_allowed() -> Result<()> {
+        if std::env::var("KLUG_SCRATCH").as_deref() == Ok("1") {
+            return Err("KLUG_SCRATCH=1: launchd, TCC and Settings are left alone".to_string());
+        }
+        if !cfg!(target_os = "macos") {
+            return Err("no launchd on this platform".to_string());
+        }
+        Ok(())
+    }
+
+    fn launchctl(args: &[&str]) -> Result<()> {
+        let mut cmd = Command::new("/bin/launchctl");
+        cmd.args(args);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(30)) {
+            Ok((true, _)) => Ok(()),
+            Ok((false, t)) => Err(format!("launchctl {}: {}", args.join(" "), t.trim())),
+            Err(e) => Err(format!("launchctl {}: {e}", args.join(" "))),
+        }
     }
 }
 
@@ -487,8 +835,77 @@ pub fn parse_codesign(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Proc, identity_hash, parse_codesign, parse_identities, parse_ply_shells, parse_ps,
+        Job, Proc, Reset, applescript_string, identity_hash, parse_boottime, parse_codesign,
+        parse_identities, parse_launchctl_print, parse_ply_ls, parse_ply_shells, parse_ps,
+        tcc_reset_args, tccutil_result,
     };
+
+    /// `launchctl print gui/501/com.vgupta.tatami` on the home Mac
+    /// (2026-11-24), trimmed: nested blocks have their own `state =`.
+    const PRINT: &str = "gui/501/com.vgupta.tatami = {\n\tactive count = 4\n\tpath = /Users/u/Library/LaunchAgents/com.vgupta.tatami.plist\n\ttype = LaunchAgent\n\tstate = running\n\n\tprogram = /Users/u/.local/bin/tatamid\n\tpid = 7905\n\tendpoints = {\n\t\tstate = active\n\t\tpid = 1\n\t}\n\tjob state = running\n}\n";
+
+    #[test]
+    fn launchctl_prints() {
+        assert_eq!(
+            parse_launchctl_print(PRINT),
+            Job {
+                running: true,
+                pid: Some(7905)
+            }
+        );
+        let stopped = PRINT
+            .replace("\tstate = running", "\tstate = not running")
+            .replace("\tpid = 7905\n", "");
+        assert_eq!(parse_launchctl_print(&stopped), Job::default());
+    }
+
+    #[test]
+    fn ply_ls_windows() {
+        let text = r#"[{"last_used":1,"live":true,"name":"claude-dev","tabs":[],"windows_open":2},{"live":false,"name":"editor","tabs":[],"windows_open":0},{"name":"old"}]"#;
+        assert_eq!(
+            parse_ply_ls(text),
+            Some(vec![
+                ("claude-dev".to_string(), 2),
+                ("editor".to_string(), 0),
+                ("old".to_string(), 0)
+            ])
+        );
+        assert_eq!(parse_ply_ls("plyd is not running"), None);
+    }
+
+    #[test]
+    fn boottimes_tccutil_and_applescript() {
+        assert_eq!(
+            parse_boottime("{ sec = 1795579782, usec = 972503 } Tue Nov 24 23:09:42 2026\n"),
+            Some(1_795_579_782)
+        );
+        assert_eq!(parse_boottime("nothing"), None);
+        assert_eq!(
+            tccutil_result(
+                true,
+                "Successfully reset Accessibility approval status for com.dhishumb.pluck\n"
+            ),
+            Reset::Done
+        );
+        assert!(matches!(
+            tccutil_result(false, "tccutil: No such bundle identifier \"com.vgupta.tatami\"\n"),
+            Reset::Unchanged(why) if why.contains("No such bundle identifier")
+        ));
+        assert!(matches!(tccutil_result(true, ""), Reset::Unchanged(_)));
+        assert_eq!(
+            applescript_string("a \"b\" \\ c\nd"),
+            "\"a \\\"b\\\" \\\\ c d\""
+        );
+    }
+
+    #[test]
+    fn a_bare_reset_is_refused() {
+        assert!(tcc_reset_args("Accessibility", "").is_err());
+        assert!(tcc_reset_args("Accessibility", "nodots").is_err());
+        assert!(tcc_reset_args("Accessibility", "-h").is_err());
+        assert!(tcc_reset_args("All", "com.vgupta.tatami").is_err());
+        assert!(tcc_reset_args("Accessibility", "com.vgupta.tatami").is_ok());
+    }
 
     #[test]
     fn process_listings() {

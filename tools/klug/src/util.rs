@@ -178,6 +178,40 @@ pub fn timestamp(secs: i64) -> String {
     )
 }
 
+/// `2026-11-25T04:09:42` (UTC): how tracing's log lines start.
+pub fn iso_utc(secs: i64) -> String {
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}",
+        date(secs),
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+/// `2026-11-24 23:09:42` (local time, else UTC): how Pluck's log lines
+/// start.
+pub fn local_stamp(secs: i64) -> String {
+    let t: libc::time_t = secs as libc::time_t;
+    // SAFETY: localtime_r fills the zeroed struct from a valid time_t.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return iso_utc(secs).replace('T', " ");
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
 /// The local date of `secs` (`2026-11-10`), else the UTC one.
 pub fn local_day(secs: i64) -> String {
     let t: libc::time_t = secs as libc::time_t;

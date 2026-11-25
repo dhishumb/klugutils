@@ -36,7 +36,19 @@
 #              (Ermine's logins). With `keychain`, these are the items klug
 #              grants each new build on macOS (docs/plans/klug-one-password.md);
 #              scratch accounts (`<base>-<12 hex>`) never are
-#   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist)
+#   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist); the
+#              first is the daemon's job, which `klug privacy` restarts
+#   privacy    macOS grants its daemon needs ("accessibility"): `klug privacy
+#              status | fix` and the end of update, install and migrate
+#              check them (docs/plans/grant-once.md). With it:
+#   privacy_id the client macOS keeps the grant under (its code-signing
+#              identifier, an app's bundle id); `tccutil reset` only ever
+#              names it
+#   privacy_ask the product's read-only question to its daemon; the answer
+#              names "Accessibility granted" or "NOT granted" (and may give
+#              "pid N")
+#   daemon     the daemon's executable (its pid; what Settings lists)
+#   logs       its log files: `klug doctor --login` reports errors since boot
 #   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
 #   sockets    socket paths: on macOS the ones in the product's folder; on
 #              Linux Ply, Kludge and Tatami use $XDG_RUNTIME_DIR/<t>/
@@ -67,7 +79,7 @@ old_identities = ["hoarder-codesign", "pyre-codesign"]
 
 [tenant.ply]
 upstream = "https://github.com/dhishumb/plyterm.git"
-tag = "v3.14.1"
+tag = "v3.14.2"
 # scripts/install.sh: BIN_DIR=$PREFIX/bin (~/.local/bin); installs ply, plyd, ply-ai.
 binaries = ["~/.local/bin/ply", "~/.local/bin/plyd", "~/.local/bin/ply-ai"]
 version = ["~/.local/bin/ply", "--version"]
@@ -123,7 +135,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.6.2"
+tag = "v1.6.3"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
 # On Linux the same two binaries in ~/.local/bin; ~/.xinitrc starts tatamid,
 # so there is no agent or unit. A running one is swapped in place (exec);
@@ -136,6 +148,11 @@ upgrade = ["scripts/install.sh", "--upgrade"]
 build = ["cargo", "build", "--release", "--locked", "-p", "tatamid", "-p", "tatami"]
 old_identity = "tatami-codesign"
 agents = ["com.vgupta.tatami"]
+privacy = ["accessibility"]
+privacy_id = "com.vgupta.tatami"                 # codesign --identifier "$LABEL" (scripts/install.sh)
+privacy_ask = ["~/.local/bin/tatami", "ping"]    # "pong: tatamid …, Accessibility granted, …"
+daemon = "~/.local/bin/tatamid"                  # a bare binary: tccutil may not reset its row (grant-once.md design 7)
+logs = ["~/.local/state/tatami/log/tatamid.log", "$KLUG_HOME/data/tatami/state/log/tatamid.log"]
 # Its three old folders become data/tatami/{config,state,run}.
 sockets = ["~/.tatami/run/sock", "$KLUG_HOME/data/tatami/run/sock", "$XDG_RUNTIME_DIR/tatami/sock"]   # crates/tatami-protocol/src/sock.rs
 config = [
@@ -195,7 +212,7 @@ platforms = ["macos", "linux"]                   # linux: the Secret Service, el
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.38.0"
+tag = "v3.38.1"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]
@@ -210,6 +227,11 @@ old_identity = "pluck-codesign"                  # and hoarder-codesign, which i
 keychain = [["dev.dhishumb.pluck", "db-key"]]
 keychain_services = ["Pluck"]
 agents = ["com.dhishumb.pluck"]
+privacy = ["accessibility"]
+privacy_id = "com.dhishumb.pluck"                # Pluck.app's CFBundleIdentifier
+privacy_ask = ["~/.local/bin/pluck", "status"]   # 3.38.1 on: "accessibility granted" / "NOT granted", "pid N"
+daemon = "$APP_DIR/Pluck.app/Contents/MacOS/pluck"
+logs = ["~/.pluck/pluck.log", "$KLUG_HOME/data/pluck/pluck.log"]
 systemd = ["pluck.service"]                      # Linux: scripts/install-linux.sh
 sockets = ["~/.pluck/pluck.sock", "$KLUG_HOME/data/pluck/pluck.sock"]
 config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json", "$KLUG_HOME/data/pluck"]

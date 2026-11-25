@@ -15,7 +15,7 @@ use crate::manifest::Manifest;
 use crate::plan;
 use crate::registry::Registry;
 use crate::util::Result;
-use crate::{Ctx, flags, migrate};
+use crate::{Ctx, flags, migrate, privacy};
 
 fn w(e: std::io::Error) -> String {
     e.to_string()
@@ -99,6 +99,7 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     if dry || p.steps.is_empty() {
         if !dry {
             migrate::ply_link_retry(ctx, out, &m, &reg)?;
+            privacy::after_run(ctx, out);
         }
         return Ok(0);
     }
@@ -111,5 +112,7 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     let code = execute(ctx, out, &m, &reg, &p, "update", &env, grants.as_ref())?;
     drop(grants);
     migrate::ply_link_retry(ctx, out, &m, &reg)?;
+    // An install that ends untrusted is not finished (grant-once.md).
+    privacy::after_run(ctx, out);
     Ok(code)
 }

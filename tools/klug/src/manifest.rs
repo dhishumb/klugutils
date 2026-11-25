@@ -7,6 +7,9 @@ use serde::Deserialize;
 
 use crate::util::{Result, tag_version};
 
+/// The privacy grants `klug privacy` knows.
+pub const PRIVACY: [&str; 1] = ["accessibility"];
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -84,6 +87,26 @@ pub struct Tenant {
     pub keychain_internet_creators: Vec<String>,
     #[serde(default)]
     pub agents: Vec<String>,
+    /// macOS privacy grants its daemon needs (`accessibility`): `klug
+    /// privacy` checks and repairs them (docs/plans/grant-once.md). Needs
+    /// `privacy_id`, `privacy_ask`, `daemon` and an agent.
+    #[serde(default)]
+    pub privacy: Vec<String>,
+    /// The client macOS keeps the grant under: the code-signing identifier
+    /// (a bundle id for an app). `tccutil reset` is only ever run with it.
+    pub privacy_id: Option<String>,
+    /// The product's own read-only question to its running daemon; its
+    /// output names `Accessibility granted` or `NOT granted` (`trusted`
+    /// counts too) and may give `pid N`.
+    #[serde(default)]
+    pub privacy_ask: Vec<String>,
+    /// The daemon's executable: its pid (`ps`), and what Settings lists.
+    pub daemon: Option<String>,
+    /// Its log files: `klug doctor` counts the errors since boot; for a
+    /// `privacy` product whose answer names no grant, the last line about
+    /// it is shown as a hint.
+    #[serde(default)]
+    pub logs: Vec<String>,
     #[serde(default)]
     pub systemd: Vec<String>,
     #[serde(default)]
@@ -177,6 +200,21 @@ impl Manifest {
                 return Err(format!(
                     "klug.toml: {name} keychain_internet_creators entry {c:?} must be four ASCII characters"
                 ));
+            }
+            if let Some(p) = t.privacy.iter().find(|p| !PRIVACY.contains(&p.as_str())) {
+                return Err(format!(
+                    "klug.toml: {name} privacy entry {p:?} is not one of {PRIVACY:?}"
+                ));
+            }
+            if !t.privacy.is_empty() {
+                let id = t.privacy_id.as_deref().unwrap_or("");
+                crate::probe::tcc_reset_args("Accessibility", id)
+                    .map_err(|e| format!("klug.toml: {name} privacy_id: {e}"))?;
+                if t.privacy_ask.is_empty() || t.daemon.is_none() || t.agents.is_empty() {
+                    return Err(format!(
+                        "klug.toml: {name} has `privacy` but no `privacy_ask`, `daemon` or `agents`"
+                    ));
+                }
             }
             for dep in t.requires.keys() {
                 if !self.tenant.contains_key(dep) {
@@ -350,6 +388,18 @@ mod tests {
             assert!(m.get(n).unwrap().allowed_on("linux"), "{n}");
         }
         assert!(m.get("ply").unwrap().has_keychain_items());
+        // The two products macOS asks Accessibility of (grant-once.md).
+        let private: Vec<String> = m
+            .names()
+            .into_iter()
+            .filter(|n| !m.get(n).unwrap().privacy.is_empty())
+            .collect();
+        assert_eq!(private, ["tatami", "pluck"]);
+        assert_eq!(tatami.privacy_id.as_deref(), Some("com.vgupta.tatami"));
+        assert_eq!(
+            m.get("pluck").unwrap().privacy_id.as_deref(),
+            Some("com.dhishumb.pluck")
+        );
     }
 
     #[test]
@@ -361,6 +411,34 @@ mod tests {
         assert!(Manifest::parse(&format!("{base}requires={{b='>=1.0.0'}}\n")).is_err());
         assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['ErMn']\n")).is_ok());
         assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['Er']\n")).is_err());
+    }
+
+    #[test]
+    fn privacy_needs_its_own_identifier_a_question_a_daemon_and_an_agent() {
+        let base = "[klug]\n[tenant.a]\nupstream='u'\ntag='v1.0.0'\nversion=['a']\ninstall=['x']\n";
+        let full = "privacy=['accessibility']\nprivacy_id='dev.test.a'\nprivacy_ask=['a','ping']\ndaemon='~/bin/ad'\nagents=['dev.test.a']\n";
+        assert!(Manifest::parse(&format!("{base}{full}")).is_ok());
+        assert!(
+            Manifest::parse(&format!(
+                "{base}{}",
+                full.replace("'accessibility'", "'camera'")
+            ))
+            .is_err()
+        );
+        // A reset is only ever for one product: no bare or empty identifier.
+        for bad in ["''", "'a'", "'-all'", "'dev test.a'"] {
+            let text = format!(
+                "{base}{}",
+                full.replace("privacy_id='dev.test.a'", &format!("privacy_id={bad}"))
+            );
+            assert!(Manifest::parse(&text).is_err(), "{bad}");
+        }
+        let no_id = full.replace("privacy_id='dev.test.a'\n", "");
+        assert!(Manifest::parse(&format!("{base}{no_id}")).is_err());
+        let no_ask = full.replace("privacy_ask=['a','ping']\n", "");
+        assert!(Manifest::parse(&format!("{base}{no_ask}")).is_err());
+        let no_agent = full.replace("agents=['dev.test.a']\n", "");
+        assert!(Manifest::parse(&format!("{base}{no_agent}")).is_err());
     }
 
     #[test]

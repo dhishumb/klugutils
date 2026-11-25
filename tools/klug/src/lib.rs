@@ -4,6 +4,7 @@
 
 pub mod backups;
 pub mod cleanup;
+pub mod doctor;
 pub mod grant;
 pub mod identity;
 pub mod install;
@@ -13,6 +14,7 @@ pub mod live;
 pub mod manifest;
 pub mod migrate;
 pub mod plan;
+pub mod privacy;
 pub mod probe;
 pub mod registry;
 pub mod snapshot;
@@ -219,6 +221,25 @@ usage: klug <command> [args]
                            never db-key), and the old-folder links (~/.ply) once no process
                            of the product from before its move runs. Linux: backups and
                            links. status, update and migrate say when it is due
+  privacy status [--json]  macOS: each product that needs Accessibility (privacy in
+                           klug.toml): whether its daemon says it is trusted, whether
+                           launchd started it, what it is signed with. Exit 1 when one
+                           installed is not trusted
+  privacy fix [t...]       restarts an untrusted daemon through launchd when launchd
+                           didn't start it; if still untrusted (and you are at the
+                           terminal), drops macOS's old row for that product alone
+                           (tccutil reset Accessibility <its id>), lets it ask, opens
+                           Settings, says what to click and waits up to 3 minutes.
+                           update, install and migrate run status at the end, and fix
+                           when something is untrusted
+  doctor [--login [--after <s>]]
+                           what breaks at a restart: privacy grants, every agent started
+                           by launchd, a Ply session in more than one window, errors
+                           products logged since boot. --login notifies each problem and
+                           writes it to <root>/logs/login.log; quiet when all is well
+  doctor --install-agent | --remove-agent | --agent-plist
+                           the LaunchAgent dev.dhishumb.klug.login: `doctor --login`
+                           60 s after each login (--agent-plist prints it, installs nothing)
   history                  the runs and their steps
   snapshot [name]          record the visible surface (default name before-<date>)
   verify [name]            compare the surface with a snapshot (default the newest)
@@ -343,6 +364,8 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             remind(ctx, out, r)
         }
         "cleanup" => cleanup::command(ctx, out, rest),
+        "privacy" => privacy::command(ctx, out, rest),
+        "doctor" => doctor::command(ctx, out, rest),
         "identity" => identity::command(ctx, out, rest),
         "grant" => grant::command(ctx, out, rest),
         "backups" => backups::command(ctx, out, rest),

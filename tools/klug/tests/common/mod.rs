@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,13 +16,20 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use klug::keychain::Deleted;
-use klug::probe::{Probe, Proc};
+use klug::probe::{Job, Probe, Proc, Reset};
 use klug::util::Result;
 use klug::{Answers, Ctx, run};
 
 static N: AtomicUsize = AtomicUsize::new(0);
 
 pub type Items = Rc<RefCell<BTreeSet<(String, String)>>>;
+
+/// What a test makes happen when klug acts (a restart, a reset, time
+/// passing): it changes the fake's state.
+pub type Hook = Rc<dyn Fn(&FakeState)>;
+
+/// Ply's sessions: (name, windows_open).
+pub type Sessions = Vec<(String, u64)>;
 
 /// What the fake keychain, signer and plyd hold; shared with the test.
 #[derive(Clone, Default)]
@@ -45,6 +52,76 @@ pub struct FakeState {
     pub refuse: Rc<RefCell<BTreeSet<String>>>,
     /// Every Keychain delete asked for, in order.
     pub delete_calls: Rc<RefCell<Vec<String>>>,
+    /// launchd's jobs, by label (absent: not loaded).
+    pub jobs: Rc<RefCell<BTreeMap<String, Job>>>,
+    /// What each product answers its privacy question, by the program's
+    /// file name (`tat`); absent: no answer.
+    pub asks: Rc<RefCell<BTreeMap<String, String>>>,
+    /// Every launchd, TCC, Settings and notification action, in order:
+    /// `kickstart <label>`, `tccutil reset <service> <id>`, `open
+    /// accessibility`, `notify <title>: <text>`, `load <plist>`, `unload
+    /// <label>`.
+    pub actions: Rc<RefCell<Vec<String>>>,
+    /// What `tccutil reset` does (default: it resets).
+    pub reset: Rc<RefCell<Option<Reset>>>,
+    pub on_kick: Rc<RefCell<Option<Hook>>>,
+    pub on_reset: Rc<RefCell<Option<Hook>>>,
+    /// Called after each wait, with `slept` already counted.
+    pub on_sleep: Rc<RefCell<Option<Hook>>>,
+    /// Seconds klug waited (nothing really waits).
+    pub slept: Rc<Cell<u64>>,
+    /// `ply ls --json`: (session, windows_open); None: no answer.
+    pub ply: Rc<RefCell<Option<Sessions>>>,
+    /// When the Mac booted.
+    pub boot: Rc<Cell<Option<i64>>>,
+}
+
+impl FakeState {
+    fn act(&self, a: String) {
+        self.actions.borrow_mut().push(a);
+    }
+
+    fn hook(&self, h: &Rc<RefCell<Option<Hook>>>) {
+        let f = h.borrow().clone();
+        if let Some(f) = f {
+            f(self);
+        }
+    }
+
+    /// The product `name` answers `text`.
+    pub fn answer(&self, name: &str, text: &str) {
+        self.asks
+            .borrow_mut()
+            .insert(name.to_string(), text.to_string());
+    }
+
+    /// launchd's job `label` runs `pid` (None: loaded, not running).
+    pub fn job(&self, label: &str, pid: Option<u32>) {
+        self.jobs.borrow_mut().insert(
+            label.to_string(),
+            Job {
+                running: pid.is_some(),
+                pid,
+            },
+        );
+    }
+
+    /// The running processes: (pid, executable).
+    pub fn procs(&self, ps: &[(u32, &Path)]) {
+        *self.processes.borrow_mut() = Some(
+            ps.iter()
+                .map(|(pid, exe)| Proc {
+                    pid: *pid,
+                    started: 0,
+                    exe: exe.display().to_string(),
+                })
+                .collect(),
+        );
+    }
+
+    pub fn actions(&self) -> Vec<String> {
+        self.actions.borrow().clone()
+    }
 }
 
 /// A fake Keychain, code signer and plyd.
@@ -123,15 +200,76 @@ impl Probe for Fake {
             .push((ply.to_path_buf(), before));
         self.0.ply_shells.get()
     }
+    fn ask(&self, argv: &[String], _env: &[(String, String)]) -> Option<String> {
+        let name = Path::new(argv.first()?).file_name()?.to_string_lossy();
+        self.0.asks.borrow().get(name.as_ref()).cloned()
+    }
+    fn launchd_job(&self, label: &str) -> Option<Job> {
+        self.0.jobs.borrow().get(label).cloned()
+    }
+    fn kickstart(&self, label: &str) -> Result<()> {
+        self.0.act(format!("kickstart {label}"));
+        if !self.0.jobs.borrow().contains_key(label) {
+            return Err(format!("no job {label} (fake)"));
+        }
+        self.0.hook(&self.0.on_kick);
+        Ok(())
+    }
+    fn launchd_load(&self, plist: &Path) -> Result<()> {
+        self.0.act(format!("load {}", plist.display()));
+        Ok(())
+    }
+    fn launchd_unload(&self, label: &str) -> Result<()> {
+        self.0.act(format!("unload {label}"));
+        self.0.jobs.borrow_mut().remove(label);
+        Ok(())
+    }
+    fn tcc_reset(&self, service: &str, id: &str) -> Reset {
+        // As the real probe: a bare or empty identifier never reaches tccutil.
+        if let Err(e) = klug::probe::tcc_reset_args(service, id) {
+            self.0
+                .act(format!("refused tccutil reset {service} {id:?}"));
+            return Reset::Unchanged(e);
+        }
+        self.0.act(format!("tccutil reset {service} {id}"));
+        let r = self.0.reset.borrow().clone().unwrap_or(Reset::Done);
+        if r == Reset::Done {
+            self.0.hook(&self.0.on_reset);
+        }
+        r
+    }
+    fn open_accessibility_settings(&self) -> Result<()> {
+        self.0.act("open accessibility".to_string());
+        Ok(())
+    }
+    fn notify(&self, title: &str, text: &str) -> Result<()> {
+        self.0.act(format!("notify {title}: {text}"));
+        Ok(())
+    }
+    fn ply_sessions(&self, _ply: &Path, _env: &[(String, String)]) -> Option<Vec<(String, u64)>> {
+        self.0.ply.borrow().clone()
+    }
+    fn boot_time(&self) -> Option<i64> {
+        self.0.boot.get()
+    }
+    fn sleep(&self, d: std::time::Duration) {
+        self.0.slept.set(self.0.slept.get() + d.as_secs());
+        self.0.hook(&self.0.on_sleep);
+    }
 }
 
-/// Scripted answers; past the end each one is Enter (an empty line).
+/// Scripted answers; past the end each one is Enter (an empty line). The
+/// flag says whether a person is at the terminal (default not: with one,
+/// a tenant with Keychain items would ask the real login keychain).
 #[derive(Clone, Default)]
-pub struct Script(pub Rc<RefCell<VecDeque<String>>>);
+pub struct Script(pub Rc<RefCell<VecDeque<String>>>, pub Rc<Cell<bool>>);
 
 impl Answers for Script {
     fn line(&self) -> Option<String> {
         Some(self.0.borrow_mut().pop_front().unwrap_or_default())
+    }
+    fn terminal(&self) -> bool {
+        self.1.get()
     }
 }
 
@@ -389,6 +527,12 @@ impl Fixture {
                 Some(rest.split_whitespace().next()?.to_string())
             })
             .collect()
+    }
+
+    /// Whether a person is at the terminal. Only for manifests whose
+    /// tenants keep no Keychain items (else the real keychain is asked).
+    pub fn terminal(&self, on: bool) {
+        self.answers.1.set(on);
     }
 
     /// Queues answers to klug's next questions.
