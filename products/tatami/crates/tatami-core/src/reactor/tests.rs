@@ -4488,6 +4488,182 @@ fn an_app_that_resizes_its_window_without_an_event_is_put_back() {
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
 }
 
+// ---- an app's own full screen ------------------------------------------------
+
+const FULL: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: W,
+    h: H,
+};
+
+/// Two tiles on a monitor with a menu bar, the first one's app about to
+/// make it cover the whole monitor itself, as Ply's full screen does
+/// (Control-Command-F): no `AXFullScreen`, the desktop's Space, and its
+/// writes fail while it is so.
+fn ply_and_b() -> (T, Vec<WindowHandle>) {
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.ply", "ply", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[0]);
+    assert_eq!(t.frame(h[0]), r(0.0, 25.0, 500.0, H - 25.0));
+    assert_eq!(t.frame(h[1]), r(500.0, 25.0, 500.0, H - 25.0));
+    (t, h)
+}
+
+fn enter_app_full_screen(t: &mut T, h: WindowHandle) {
+    t.fake().app_set_frame(h, FULL);
+    t.fake().set_behaviour(
+        h,
+        Behaviour {
+            error_writes: u8::MAX,
+            ..Behaviour::default()
+        },
+    );
+    t.settle();
+}
+
+fn app_full(t: &T, h: WindowHandle) -> bool {
+    t.r.wins[t.r.by_handle[&h]].app_full
+}
+
+#[test]
+fn an_app_s_own_full_screen_is_left_alone() {
+    // 2026-11-25: Ply's full screen looked right until the next key;
+    // then the tile was "out of its slot", its position write landed
+    // (the outer gap) and its size write failed, every 9 s for good.
+    let (mut t, h) = ply_and_b();
+    let b = t.frame(h[1]);
+    t.calls();
+    enter_app_full_screen(&mut t, h[0]);
+    // Keys, focus, rescans.
+    t.key(RawKeyEvent::Flags { mods: alt() });
+    t.key(down(K_H, alt()));
+    t.drain();
+    t.focus(h[1]);
+    t.focus(h[0]);
+    // A command that lays the workspace out again, slots unchanged.
+    t.ok("balance-sizes");
+    for _ in 0..4 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    let calls = t.calls();
+    assert_eq!(set_frames(&calls, h[0]), vec![], "no write to ply");
+    assert_eq!(set_frames(&calls, h[1]), vec![], "b is not moved");
+    assert_eq!(t.frame(h[0]), FULL);
+    assert_eq!(t.frame(h[1]), b);
+    assert!(!t.r.tx_pending());
+    let id = t.r.by_handle[&h[0]];
+    assert!(!t.r.wins[id].relay && t.r.wins[id].missed == 0);
+    assert_eq!(t.order(), ["ply", "b"], "its slot is kept");
+    assert!(app_full(&t, h[0]));
+    let rows = t.run("list-windows --json").data.expect("json data");
+    assert_eq!(rows[0]["kind"], "app-fullscreen");
+    assert_eq!(rows[1]["kind"], "tiled");
+}
+
+#[test]
+fn an_app_s_own_full_screen_missed_by_its_event_is_left_alone_too() {
+    let (mut t, h) = ply_and_b();
+    t.fake().move_silently(h[0], FULL);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(app_full(&t, h[0]));
+    assert_eq!(set_frames(&t.calls(), h[0]), vec![]);
+    assert_eq!(t.frame(h[0]), FULL);
+}
+
+#[test]
+fn leaving_an_app_s_own_full_screen_lays_the_tile_out_in_its_slot() {
+    let (mut t, h) = ply_and_b();
+    let (a, b) = (t.frame(h[0]), t.frame(h[1]));
+    enter_app_full_screen(&mut t, h[0]);
+    t.fake().set_behaviour(h[0], Behaviour::default());
+    t.calls();
+    // Ply puts back the frame it had before, give or take.
+    t.fake().app_set_frame(h[0], r(2.0, 30.0, 490.0, 760.0));
+    t.settle();
+    assert!(!app_full(&t, h[0]));
+    assert_eq!(
+        set_frames(&t.calls(), h[0]).len(),
+        1,
+        "laid out on that event"
+    );
+    assert_eq!(t.frame(h[0]), a);
+    assert_eq!(t.frame(h[1]), b);
+    let rows = t.run("list-windows --json").data.expect("json data");
+    assert_eq!(rows[0]["kind"], "tiled");
+}
+
+#[test]
+fn an_app_s_own_full_screen_survives_a_trip_to_another_workspace() {
+    let (mut t, h) = ply_and_b();
+    enter_app_full_screen(&mut t, h[0]);
+    t.fake().set_behaviour(h[0], Behaviour::default());
+    t.ok("workspace 2");
+    let mons = [FULL];
+    assert!(is_parked(&t.frame(h[0]), &mons));
+    t.ok("workspace 1");
+    assert_eq!(t.frame(h[0]), FULL, "back on the whole monitor");
+    assert!(app_full(&t, h[0]));
+}
+
+#[test]
+fn a_tile_filling_the_visible_frame_is_not_full_screen_and_is_put_back() {
+    // The menu bar shows: the app zoomed its window, which is a tile
+    // out of its slot like any other.
+    let (mut t, h) = ply_and_b();
+    let a = t.frame(h[0]);
+    t.fake().app_set_frame(h[0], r(0.0, 25.0, W, H - 25.0));
+    t.settle();
+    assert!(!app_full(&t, h[0]));
+    assert_eq!(t.frame(h[0]), a);
+}
+
+#[test]
+fn a_tile_the_layout_gave_a_whole_monitor_is_laid_out_as_ever() {
+    // No menu bar, no gaps: one tile is the whole monitor by our own
+    // doing, and so is our `fullscreen`. Neither is the app's.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    assert_eq!(t.frame(h[0]), FULL);
+    t.fake().app_set_frame(h[0], FULL);
+    t.settle();
+    assert!(!app_full(&t, h[0]));
+    let pid = t.fake().add_app("com.b", "b");
+    t.pump();
+    let n = t.fake().add_window(pid, "b", r(10.0, 10.0, 100.0, 100.0));
+    t.settle();
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(n), r(500.0, 0.0, 500.0, H));
+    t.focus(h[0]);
+    t.ok("fullscreen");
+    assert_eq!(t.frame(h[0]), FULL);
+    t.fake().app_set_frame(h[0], FULL);
+    t.settle();
+    assert!(!app_full(&t, h[0]));
+    t.ok("fullscreen off");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn a_tile_the_user_drags_over_the_whole_monitor_is_a_drag() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.fake().user_set_frame(h[0], FULL);
+    t.pump();
+    t.fake().set_mouse_down(false);
+    t.settle();
+    assert!(!app_full(&t, h[0]));
+    // Dropped with its centre on b's edge: the two swap, as a drag does.
+    assert_eq!(t.frame(h[0]), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, 500.0, H));
+}
+
 #[test]
 fn an_app_resizing_its_tile_over_a_neighbour_does_not_swap_but_a_drag_does() {
     let (mut t, h) = setup(

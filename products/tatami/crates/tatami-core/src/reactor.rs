@@ -216,6 +216,10 @@ struct Managed {
     /// Asked to leave native fullscreen: the tries left
     /// (`LEAVE_FULLSCREEN_TRIES`).
     unfull: u8,
+    /// Its app made this tile cover its whole monitor itself, on the
+    /// desktop's Space (`app_fullscreen`): it keeps its leaf, and no
+    /// frame is written to it until it stops covering the monitor.
+    app_full: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3023,6 +3027,13 @@ impl<P: Platform> Reactor<P> {
             {
                 continue;
             }
+            // Its app's own full screen, on the way in, still, or out:
+            // never "out of its slot". The event that says so can be
+            // missed, or swallowed by a write in flight.
+            if self.app_fullscreen(id, at) {
+                continue;
+            }
+            let m = &self.wins[id];
             let shown = self.model.is_visible(m.ws);
             if parking::is_parked(&at, &mons) != shown {
                 // Hidden and parked, or shown and in view. A tile on show
@@ -3137,6 +3148,56 @@ impl<P: Platform> Reactor<P> {
         self.monitors
             .values()
             .any(|m| m.info.frame.approx_eq(r, MATCH_EPS))
+    }
+
+    /// A tile its app has made cover a whole monitor itself, menu bar
+    /// and all, without macOS's fullscreen: Ply's own full screen
+    /// (Control-Command-F) is a borderless window the size of the
+    /// monitor on the desktop's Space, with `AXFullScreen` false. Laid
+    /// out again, its position write landed and its size write failed:
+    /// the window sat one outer gap off the corner, and the write was
+    /// retried for as long as it stayed so. Such a tile keeps its leaf,
+    /// and the layout around it, but is written no frame until its
+    /// frame leaves the monitor; then it is laid out in its slot at
+    /// once. Only the app's doing counts: a slot of ours can be a whole
+    /// monitor (no menu bar or Dock, no outer gap), and the user's own
+    /// drag is a drag. Returns whether `at` was dealt with here: the
+    /// tile went into its app's full screen, is still in it, or has
+    /// just left it and was laid out again.
+    fn app_fullscreen(&mut self, id: WindowId, at: Rect) -> bool {
+        let m = &self.wins[id];
+        let ws = m.ws;
+        if !m.w.kind.in_tree() || m.w.away() || !self.model.is_visible(ws) {
+            return false;
+        }
+        let covers = self.covers_monitor(&at);
+        if m.app_full {
+            let m = &mut self.wins[id];
+            m.w.frame = at;
+            m.w.expected = None;
+            if !covers {
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, ?at, "window left its app's full screen; tiling it again");
+                m.app_full = false;
+                self.relayout(ws);
+            }
+            return true;
+        }
+        if !covers
+            || m.slot.is_none_or(|s| s.approx_eq(&at, MATCH_EPS))
+            || self.p.mouse_down()
+            || self.p.window_fullscreen(m.w.handle) != Some(false)
+        {
+            return false;
+        }
+        tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, ?at, "its app made the window cover its monitor; leaving it there until it stops");
+        let m = &mut self.wins[id];
+        m.app_full = true;
+        m.w.frame = at;
+        m.w.expected = None;
+        m.relay = false;
+        m.missed = 0;
+        self.txs.retain(|t| t.win != id);
+        true
     }
 
     /// Windows floated on their own word are asked again; one that no
@@ -3357,6 +3418,7 @@ impl<P: Platform> Reactor<P> {
             missed: 0,
             relay: false,
             unfull: 0,
+            app_full: false,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
@@ -3844,7 +3906,7 @@ impl<P: Platform> Reactor<P> {
             return;
         }
         let (root, focus_leaf, fs) = (w.root, w.focused, w.fullscreen);
-        let area = mon.info.visible;
+        let (area, whole) = (mon.info.visible, mon.info.frame);
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
         // A window that has refused a size, or whose platform declared a
@@ -3880,14 +3942,32 @@ impl<P: Platform> Reactor<P> {
                 p.rect
             };
             overlapping |= p.z > 0;
+            let mut target = rect;
             if let Some(m) = self.wins.get_mut(p.window) {
                 if m.slot != Some(rect) {
                     m.slot = Some(rect);
                     m.missed = 0;
                 }
                 m.relay = false;
+                if m.app_full {
+                    // Its app's full screen: the slot is kept for later,
+                    // and the window stays on the whole monitor. Written
+                    // only when it is parked, back from a hidden
+                    // workspace; anywhere else it has left it.
+                    let cur = m.w.expected.unwrap_or(m.w.frame);
+                    if cur.approx_eq(&whole, MATCH_EPS) {
+                        continue;
+                    }
+                    let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
+                    if parking::is_parked(&cur, &mons) {
+                        target = whole;
+                    } else {
+                        tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "window no longer covers its monitor; tiling it again");
+                        m.app_full = false;
+                    }
+                }
             }
-            changed |= self.request_frame(p.window, rect);
+            changed |= self.request_frame(p.window, target);
         }
         let mut i = 0;
         while let Some(&id) = self.workspaces[ws].floating.get(i) {
@@ -4254,6 +4334,12 @@ impl<P: Platform> Reactor<P> {
         if kind.in_tree() && self.covers_monitor(&r) && self.check_native_fullscreen(id) {
             return;
         }
+        // Into or out of its app's own full screen: before the in-flight
+        // check for the same reason, and the error retries of a write
+        // the app refuses would otherwise run on.
+        if kind.in_tree() && self.app_fullscreen(id, r) {
+            return;
+        }
         let m = &mut self.wins[id];
         if in_flight || (unchanged && m.w.expected.is_none()) {
             return;
@@ -4311,6 +4397,7 @@ impl<P: Platform> Reactor<P> {
             self.detach(id);
             let m = &mut self.wins[id];
             m.w.kind = WindowKind::NativeFullscreen;
+            m.app_full = false;
             m.w.expected = None;
             self.txs.retain(|t| t.win != id);
             // Fullscreen on the window in use: the workspace's front now.

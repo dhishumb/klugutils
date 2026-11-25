@@ -983,12 +983,19 @@ impl<P: Platform> Reactor<P> {
             }
             for id in ids {
                 let w = &self.wins[id].w;
+                // A tile in its app's own full screen is a tile to the
+                // tree, but not where the layout would put it.
+                let kind = if self.wins[id].app_full {
+                    "app-fullscreen"
+                } else {
+                    kind_str(w.kind)
+                };
                 if as_json {
                     rows.push(json!({
                         "handle": w.handle.0, "app": w.app_name, "bundle_id": w.bundle_id,
                         "title": w.title, "workspace": name,
                         "monitor": self.mon_uuid(self.ws_monitor(ws)),
-                        "frame": w.frame, "kind": kind_str(w.kind),
+                        "frame": w.frame, "kind": kind,
                         "focused": self.focused == Some(id), "minimized": w.minimized,
                         "hidden": w.hidden,
                     }));

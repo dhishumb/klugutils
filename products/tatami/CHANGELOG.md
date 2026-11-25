@@ -6,6 +6,31 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-11-25
+
+### Fixed
+
+- **An app's own full screen is left alone.** Ply 3.15.0 has a full
+  screen of its own (Control-Command-F): the window loses its border
+  and grows to the whole monitor, menu bar included, on the desktop's
+  Space. That is not macOS's fullscreen, so tatami still took the
+  window for an ordinary tile. It looked right until the next key;
+  then tatami found the tile "out of its slot" and laid it out again,
+  the position landed and the size was refused, and the full screen
+  window sat 8 points off the corner while tatami retried the write
+  every 9 seconds ("app errors on every frame write"). Now a tile
+  whose app makes it cover its whole monitor (the monitor's full
+  frame, not the area below the menu bar) is written nothing until it
+  stops covering it: it keeps its place in the layout, the other tiles
+  stay where they are, and the moment the app gives the window back
+  its old size it is laid out in its slot again. A window tatami
+  itself made the size of a monitor (one tile alone on a monitor with
+  no menu bar and no gaps, or tatami's own `fullscreen` there) is not
+  taken for one, and neither is a window the user drags. `tatami
+  list-windows --json` reports such a window as `"kind":
+  "app-fullscreen"`, and the log says so once when it goes in and once
+  when it comes out.
+
 ## [1.6.3] - 2026-11-25
 
 ### Changed

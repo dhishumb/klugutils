@@ -381,7 +381,18 @@ is its app's own doing and the workspace is laid out again.
   siblings pay evenly; nobody drops below 10% of the parent.
 
 Our `fullscreen` keeps the leaf and fills the visible area inside the
-outer gaps. A tile dragged by hand is left alone until 200 ms after its
+outer gaps. An app's own full screen (Ply's: a borderless window the
+monitor's full frame on the desktop's Space, `AXFullScreen` false) is
+`Managed::app_full`, set by `app_fullscreen` from a frame event or
+`sweep_misplaced` when a visible tile's frame covers a monitor, its
+slot is elsewhere (a slot of ours can be a whole monitor with no menu
+bar and no gaps), no button is held, and the window says it is not in
+native fullscreen. It keeps its leaf and slot; `relayout` writes it
+nothing while it is on the whole monitor (only back from parking does
+it get the monitor's frame again), so the other tiles keep their
+slots. A frame off the monitor clears it and lays the workspace out at
+once. X11 never sets it: a placed tile's frame changes only by our
+writes or the leader drag, and `live_windows` is empty there. A tile dragged by hand is left alone until 200 ms after its
 last move event (`settle_drag`): dropped on another monitor it moves to
 that monitor's visible workspace; over a sibling tile the two swap;
 otherwise it snaps back. Hand resizes snap back too. A floating window
