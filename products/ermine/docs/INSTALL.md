@@ -29,6 +29,14 @@ most of them.
 For headless or GPU-less machines add `vulkan-swrast` (see
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#linux-the-window-stays-black-or-does-not-open)).
 
+Ermine keeps its store key, saved logins and (since 3.6.0, on any desktop) Chromium's
+cookie key in the Secret Service: install `libsecret` (for `secret-tool`) and run one,
+unlocked at login, such as GNOME Keyring (`gnome-keyring`, unlocked by PAM through your
+display manager, or started from `~/.xinitrc`). Without one the store stays closed (no
+history, no sessions) and cookies fall back to Chromium's fixed key
+([SECURITY.md](SECURITY.md#your-data-on-disk)). Under dwm or another window manager that keeps
+Alt for itself, Ermine's pane chords are Ctrl+Alt ([GUIDE.md](GUIDE.md#tabs-and-panes)).
+
 ### Debian and Ubuntu (untested)
 
 Derived from the Arch list, with Ubuntu 24.04 package names:

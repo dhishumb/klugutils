@@ -369,6 +369,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 
 ## Hard-won rules
 
+- On X11, CEF reports Ctrl+Alt+key with no character, so `from_cef` must read the key from its
+  code (`vk_char`, US layout) when the character is empty; before 3.6.0 no `<Ctrl-Alt-…>` binding
+  ever fired on Linux. Linux pane chords are Ctrl+Alt because dwm and Tatami own Alt, and
+  Ctrl+Alt+1..9 stay unbound (dwm's toggleview).
 - Keys are routed synchronously inside CEF's `on_pre_key_event` (main thread): the `Shell` is a
   `thread_local` so callbacks can run the mode manager and execute commands immediately. Never
   round-trip a mode change through the event queue; fast key sequences get a stale mode. CEF's pump

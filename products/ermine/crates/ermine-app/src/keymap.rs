@@ -86,6 +86,38 @@ fn printable(c: u32) -> Option<char> {
     char::from_u32(c).filter(|c| !c.is_control() && *c != '\0')
 }
 
+/// The character of a letter, digit or punctuation key from its Windows virtual key code,
+/// on a US layout (`shift`: the shifted symbol, `?` for `/`). Only for an event that
+/// carries no character: on X11 CEF reports none for Ctrl+Alt+key (Chromium treats
+/// Ctrl+Alt as AltGr and finds no character), so without this the Linux pane chords
+/// (`<Ctrl-Alt-d>`, 3.6.0) never reached the key parser (seen on megabox with xdotool).
+fn vk_char(vk: i32, shift: bool) -> Option<char> {
+    const DIGITS_SHIFTED: &[u8; 10] = b")!@#$%^&*(";
+    let pair = match vk {
+        0x30..=0x39 => {
+            let d = (vk - 0x30) as usize;
+            ((b'0' + d as u8) as char, DIGITS_SHIFTED[d] as char)
+        }
+        0x41..=0x5a => {
+            let c = (vk as u8 as char).to_ascii_lowercase();
+            (c, c.to_ascii_uppercase())
+        }
+        0xba => (';', ':'),
+        0xbb => ('=', '+'),
+        0xbc => (',', '<'),
+        0xbd => ('-', '_'),
+        0xbe => ('.', '>'),
+        0xbf => ('/', '?'),
+        0xc0 => ('`', '~'),
+        0xdb => ('[', '{'),
+        0xdc => ('\\', '|'),
+        0xdd => (']', '}'),
+        0xde => ('\'', '"'),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
+}
+
 /// Core key event for a CEF RAWKEYDOWN/KEYDOWN/KEYUP event.
 pub fn from_cef(ev: &CefKeyEvent) -> Option<KeyEvent> {
     let modifiers = cef_modifiers(ev.modifiers);
@@ -94,7 +126,11 @@ pub fn from_cef(ev: &CefKeyEvent) -> Option<KeyEvent> {
         (Some(k), _) if k != Key::SPACE || ch.is_none() => (k, named_text(k)),
         (_, Some(c)) => (Key::from_char(c), c.to_string()),
         (Some(k), None) => (k, named_text(k)),
-        (None, None) => return None,
+        // No character (Ctrl+Alt on X11): the key from its code, and no text to type.
+        (None, None) => {
+            let c = vk_char(ev.windows_key_code, modifiers.contains(Modifiers::SHIFT))?;
+            (Key::from_char(c), String::new())
+        }
     };
     let key = if key == Key::RETURN && modifiers.contains(Modifiers::KEYPAD) {
         Key::ENTER
@@ -265,4 +301,79 @@ pub fn cef_to_egui(ev: &CefKeyEvent) -> Vec<egui::Event> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cef(vk: i32, modifiers: u32, character: u16) -> CefKeyEvent {
+        CefKeyEvent {
+            type_: cef::KeyEventType::RAWKEYDOWN,
+            modifiers,
+            windows_key_code: vk,
+            character,
+            unmodified_character: character,
+            ..Default::default()
+        }
+    }
+
+    fn key(ev: &CefKeyEvent) -> Option<(Key, Modifiers)> {
+        from_cef(ev).map(|k| (k.key, k.modifiers))
+    }
+
+    const CA: u32 = CEF_CTRL | CEF_ALT;
+    const CTRL_ALT: Modifiers = Modifiers(Modifiers::CTRL.0 | Modifiers::ALT.0);
+
+    /// X11 reports Ctrl+Alt+key with no character (3.6.0, megabox): the key comes from its
+    /// code, so the Linux pane chords parse as their bindings say.
+    #[test]
+    fn ctrl_alt_without_a_character() {
+        let shifted = CTRL_ALT | Modifiers::SHIFT;
+        for (vk, flags, c, m) in [
+            (0x44, CA, 'd', CTRL_ALT),
+            (0x50, CA | CEF_SHIFT, 'P', shifted),
+            (0x31, CA, '1', CTRL_ALT),
+            (0xbc, CA, ',', CTRL_ALT),
+            (0xdb, CA, '[', CTRL_ALT),
+            // Shift+/ is `?`, Shift+; is `:` (the shifted symbol, as with a character).
+            (0xbf, CA | CEF_SHIFT, '?', shifted),
+            (0xba, CA | CEF_SHIFT, ':', shifted),
+        ] {
+            assert_eq!(
+                key(&cef(vk, flags, 0)),
+                Some((Key::from_char(c), m)),
+                "{vk:#x}"
+            );
+        }
+        // The key itself types nothing.
+        assert_eq!(from_cef(&cef(0x44, CA, 0)).unwrap().text, "");
+        // A key with neither a character nor a known code is still no event.
+        assert!(from_cef(&cef(0xe5, CA, 0)).is_none());
+    }
+
+    /// Events that carry a character are read from it, as before.
+    #[test]
+    fn characters_win_over_codes() {
+        let meta_d = from_cef(&cef(0x44, CEF_COMMAND, 'd' as u16)).unwrap();
+        assert_eq!(
+            (meta_d.key, meta_d.modifiers),
+            (Key::from_char('d'), Modifiers::META)
+        );
+        assert_eq!(meta_d.text, "d");
+        let j = from_cef(&cef(0x4a, CEF_SHIFT, 'J' as u16)).unwrap();
+        assert_eq!((j.key, j.text.as_str()), (Key::from_char('J'), "J"));
+    }
+
+    #[test]
+    fn vk_chars() {
+        assert_eq!(vk_char(0x30, false), Some('0'));
+        assert_eq!(vk_char(0x30, true), Some(')'));
+        assert_eq!(vk_char(0x39, true), Some('('));
+        assert_eq!(vk_char(0x41, false), Some('a'));
+        assert_eq!(vk_char(0x5a, true), Some('Z'));
+        assert_eq!(vk_char(0xdd, false), Some(']'));
+        assert_eq!(vk_char(0xde, true), Some('"'));
+        assert_eq!(vk_char(0x20, false), None);
+    }
 }

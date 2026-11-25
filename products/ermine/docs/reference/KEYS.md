@@ -397,76 +397,76 @@ Default command aliases (the `aliases` setting): typing the alias on the command
 
 ## Pane and tab chords
 
-Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with the standalone ones at the end: help, the command line, settings and Chrome's find keys (⌘f opens the `/` search line, ⌘g and ⌘⇧g go to the next and previous match). Each is bound in normal mode twice, with ⌘ (`<Meta-...>`) and with Alt (`<Alt-...>`), so the Alt form is the one to use on Linux. In insert and passthrough mode they are bound with the platform's modifier only (⌘ on macOS, Alt on Linux), except the chords a text field needs, which stay with the page (last column).
+Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with the standalone ones at the end: help, the command line, settings and Chrome's find keys (⌘f opens the `/` search line, ⌘g and ⌘⇧g go to the next and previous match). On macOS each is bound in normal mode twice, with ⌘ (`<Meta-...>`) and with Alt (`<Alt-...>`), and in insert and passthrough mode with ⌘ only. On Linux the chord is Ctrl+Alt (`<Ctrl-Alt-...>`, Alt until 3.5.0, which dwm and other tiling window managers keep for themselves) in every mode, and normal mode also takes Super (`<Meta-...>`). The chords a text field needs stay with the page in insert mode (last column). Linux leaves Ctrl+Alt+1..9 to the window manager (dwm's toggleview): ⌘t then a digit (`<Ctrl-Alt-t>1`) goes to a tab there, and `<Ctrl-Alt-p>` is the panes group instead of `print`.
 
 `<Meta-p>` and `<Meta-t>` start two-key groups: ⌘p then a letter for panes, ⌘t then a letter for tabs.
 
 | macOS | Linux | Command | Insert mode |
 |---|---|---|---|
-| `<Meta-d>` | `<Alt-d>` | `pane-new` | yes |
-| `<Meta-p>n` | `<Alt-p>n` | `pane-new` | yes |
-| `<Meta-Shift-p>` | `<Alt-Shift-p>` | `pane-new` | yes |
-| `<Meta-p>s` | `<Alt-p>s` | `pane-new` | yes |
-| `<Meta-p>d` | `<Alt-p>d` | `pane-new` | yes |
-| `<Meta-w>` | `<Alt-w>` | `pane-close` | yes |
-| `<Meta-p>x` | `<Alt-p>x` | `pane-close` | yes |
-| `<Meta-h>` | `<Alt-h>` | `pane-focus left` | yes |
-| `<Meta-j>` | `<Alt-j>` | `pane-focus down` | yes |
-| `<Meta-k>` | `<Alt-k>` | `pane-focus up` | yes |
-| `<Meta-l>` | `<Alt-l>` | `pane-focus right` | yes |
-| `<Meta-Shift-Left>` | `<Alt-Shift-Left>` | `pane-focus left` | no (text field) |
-| `<Meta-Shift-Down>` | `<Alt-Shift-Down>` | `pane-focus down` | no (text field) |
-| `<Meta-Shift-Up>` | `<Alt-Shift-Up>` | `pane-focus up` | no (text field) |
-| `<Meta-Shift-Right>` | `<Alt-Shift-Right>` | `pane-focus right` | no (text field) |
-| `<Meta-n>` | `<Alt-n>` | `pane-focus next` | yes |
-| `<Meta-Left>` | `<Alt-Left>` | `pane-ratio -` | no (text field) |
-| `<Meta-Right>` | `<Alt-Right>` | `pane-ratio +` | no (text field) |
-| `<Meta-z>` | `<Alt-z>` | `pane-zoom` | no (text field) |
-| `<Meta-p>z` | `<Alt-p>z` | `pane-zoom` | yes |
-| `<Meta-p>f` | `<Alt-p>f` | `pane-fullscreen` | yes |
-| `<Meta-p>0` | `<Alt-p>0` | `pane-reset` | yes |
-| `<Meta-Return>` | `<Alt-Return>` | `pane-promote` | no (text field) |
-| `<Meta-p>p` | `<Alt-p>p` | `pane-promote` | yes |
-| `<Meta-p>=` | `<Alt-p>=` | `pane-masters +` | yes |
-| `<Meta-p>-` | `<Alt-p>-` | `pane-masters -` | yes |
-| `<Meta-p>b` | `<Alt-p>b` | `pane-break` | yes |
-| `<Meta-p>m` | `<Alt-p>m` | `pane-move` | yes |
-| `<Meta-p>M` | `<Alt-p>M` | `tab-merge` | yes |
-| `<Meta-p>t` | `<Alt-p>t` | `pane-layout toggle` | yes |
-| `<Meta-r>` | `<Alt-r>` | `pane-rename` | yes |
-| `<Meta-p>c` | `<Alt-p>c` | `pane-rename` | yes |
-| `<Meta-t>n` | `<Alt-t>n` | `open -t` | yes |
-| `<Meta-t>x` | `<Alt-t>x` | `tab-close` | yes |
-| `<Meta-x>` | `<Alt-x>` | `tab-close` | no (text field) |
-| `<Meta-t>h` | `<Alt-t>h` | `tab-prev` | yes |
-| `<Meta-t>l` | `<Alt-t>l` | `tab-next` | yes |
-| `<Meta-[>` | `<Alt-[>` | `tab-prev` | yes |
-| `<Meta-]>` | `<Alt-]>` | `tab-next` | yes |
-| `<Meta-t>r` | `<Alt-t>r` | `tab-rename` | yes |
-| `<Meta-t>H` | `<Alt-t>H` | `tab-move -` | yes |
-| `<Meta-t>L` | `<Alt-t>L` | `tab-move +` | yes |
-| `<Meta-t>1` | `<Alt-t>1` | `tab-focus 1` | yes |
-| `<Meta-t>2` | `<Alt-t>2` | `tab-focus 2` | yes |
-| `<Meta-t>3` | `<Alt-t>3` | `tab-focus 3` | yes |
-| `<Meta-t>4` | `<Alt-t>4` | `tab-focus 4` | yes |
-| `<Meta-t>5` | `<Alt-t>5` | `tab-focus 5` | yes |
-| `<Meta-t>6` | `<Alt-t>6` | `tab-focus 6` | yes |
-| `<Meta-t>7` | `<Alt-t>7` | `tab-focus 7` | yes |
-| `<Meta-t>8` | `<Alt-t>8` | `tab-focus 8` | yes |
-| `<Meta-t>9` | `<Alt-t>9` | `tab-focus -1` | yes |
-| `<Meta-1>` | `<Alt-1>` | `tab-focus 1` | yes |
-| `<Meta-2>` | `<Alt-2>` | `tab-focus 2` | yes |
-| `<Meta-3>` | `<Alt-3>` | `tab-focus 3` | yes |
-| `<Meta-4>` | `<Alt-4>` | `tab-focus 4` | yes |
-| `<Meta-5>` | `<Alt-5>` | `tab-focus 5` | yes |
-| `<Meta-6>` | `<Alt-6>` | `tab-focus 6` | yes |
-| `<Meta-7>` | `<Alt-7>` | `tab-focus 7` | yes |
-| `<Meta-8>` | `<Alt-8>` | `tab-focus 8` | yes |
-| `<Meta-9>` | `<Alt-9>` | `tab-focus -1` | yes |
-| `<Meta-?>` | `<Alt-?>` | `keys` | yes |
-| `<Meta-/>` | `<Alt-/>` | `keys` | yes |
-| `<Meta-:>` | `<Alt-:>` | `cmd-set-text :` | yes |
-| `<Meta-,>` | `<Alt-,>` | `config-edit` | yes |
-| `<Meta-f>` | `<Alt-f>` | `cmd-set-text /` | yes |
-| `<Meta-g>` | `<Alt-g>` | `search-next` | yes |
-| `<Meta-Shift-g>` | `<Alt-Shift-g>` | `search-prev` | yes |
+| `<Meta-d>` | `<Ctrl-Alt-d>` | `pane-new` | yes |
+| `<Meta-p>n` | `<Ctrl-Alt-p>n` | `pane-new` | yes |
+| `<Meta-Shift-p>` | `<Ctrl-Alt-Shift-p>` | `pane-new` | yes |
+| `<Meta-p>s` | `<Ctrl-Alt-p>s` | `pane-new` | yes |
+| `<Meta-p>d` | `<Ctrl-Alt-p>d` | `pane-new` | yes |
+| `<Meta-w>` | `<Ctrl-Alt-w>` | `pane-close` | yes |
+| `<Meta-p>x` | `<Ctrl-Alt-p>x` | `pane-close` | yes |
+| `<Meta-h>` | `<Ctrl-Alt-h>` | `pane-focus left` | yes |
+| `<Meta-j>` | `<Ctrl-Alt-j>` | `pane-focus down` | yes |
+| `<Meta-k>` | `<Ctrl-Alt-k>` | `pane-focus up` | yes |
+| `<Meta-l>` | `<Ctrl-Alt-l>` | `pane-focus right` | yes |
+| `<Meta-Shift-Left>` | `<Ctrl-Alt-Shift-Left>` | `pane-focus left` | no (text field) |
+| `<Meta-Shift-Down>` | `<Ctrl-Alt-Shift-Down>` | `pane-focus down` | no (text field) |
+| `<Meta-Shift-Up>` | `<Ctrl-Alt-Shift-Up>` | `pane-focus up` | no (text field) |
+| `<Meta-Shift-Right>` | `<Ctrl-Alt-Shift-Right>` | `pane-focus right` | no (text field) |
+| `<Meta-n>` | `<Ctrl-Alt-n>` | `pane-focus next` | yes |
+| `<Meta-Left>` | `<Ctrl-Alt-Left>` | `pane-ratio -` | no (text field) |
+| `<Meta-Right>` | `<Ctrl-Alt-Right>` | `pane-ratio +` | no (text field) |
+| `<Meta-z>` | `<Ctrl-Alt-z>` | `pane-zoom` | no (text field) |
+| `<Meta-p>z` | `<Ctrl-Alt-p>z` | `pane-zoom` | yes |
+| `<Meta-p>f` | `<Ctrl-Alt-p>f` | `pane-fullscreen` | yes |
+| `<Meta-p>0` | `<Ctrl-Alt-p>0` | `pane-reset` | yes |
+| `<Meta-Return>` | `<Ctrl-Alt-Return>` | `pane-promote` | no (text field) |
+| `<Meta-p>p` | `<Ctrl-Alt-p>p` | `pane-promote` | yes |
+| `<Meta-p>=` | `<Ctrl-Alt-p>=` | `pane-masters +` | yes |
+| `<Meta-p>-` | `<Ctrl-Alt-p>-` | `pane-masters -` | yes |
+| `<Meta-p>b` | `<Ctrl-Alt-p>b` | `pane-break` | yes |
+| `<Meta-p>m` | `<Ctrl-Alt-p>m` | `pane-move` | yes |
+| `<Meta-p>M` | `<Ctrl-Alt-p>M` | `tab-merge` | yes |
+| `<Meta-p>t` | `<Ctrl-Alt-p>t` | `pane-layout toggle` | yes |
+| `<Meta-r>` | `<Ctrl-Alt-r>` | `pane-rename` | yes |
+| `<Meta-p>c` | `<Ctrl-Alt-p>c` | `pane-rename` | yes |
+| `<Meta-t>n` | `<Ctrl-Alt-t>n` | `open -t` | yes |
+| `<Meta-t>x` | `<Ctrl-Alt-t>x` | `tab-close` | yes |
+| `<Meta-x>` | `<Ctrl-Alt-x>` | `tab-close` | no (text field) |
+| `<Meta-t>h` | `<Ctrl-Alt-t>h` | `tab-prev` | yes |
+| `<Meta-t>l` | `<Ctrl-Alt-t>l` | `tab-next` | yes |
+| `<Meta-[>` | `<Ctrl-Alt-[>` | `tab-prev` | yes |
+| `<Meta-]>` | `<Ctrl-Alt-]>` | `tab-next` | yes |
+| `<Meta-t>r` | `<Ctrl-Alt-t>r` | `tab-rename` | yes |
+| `<Meta-t>H` | `<Ctrl-Alt-t>H` | `tab-move -` | yes |
+| `<Meta-t>L` | `<Ctrl-Alt-t>L` | `tab-move +` | yes |
+| `<Meta-t>1` | `<Ctrl-Alt-t>1` | `tab-focus 1` | yes |
+| `<Meta-t>2` | `<Ctrl-Alt-t>2` | `tab-focus 2` | yes |
+| `<Meta-t>3` | `<Ctrl-Alt-t>3` | `tab-focus 3` | yes |
+| `<Meta-t>4` | `<Ctrl-Alt-t>4` | `tab-focus 4` | yes |
+| `<Meta-t>5` | `<Ctrl-Alt-t>5` | `tab-focus 5` | yes |
+| `<Meta-t>6` | `<Ctrl-Alt-t>6` | `tab-focus 6` | yes |
+| `<Meta-t>7` | `<Ctrl-Alt-t>7` | `tab-focus 7` | yes |
+| `<Meta-t>8` | `<Ctrl-Alt-t>8` | `tab-focus 8` | yes |
+| `<Meta-t>9` | `<Ctrl-Alt-t>9` | `tab-focus -1` | yes |
+| `<Meta-1>` | (the window manager's) | `tab-focus 1` | yes |
+| `<Meta-2>` | (the window manager's) | `tab-focus 2` | yes |
+| `<Meta-3>` | (the window manager's) | `tab-focus 3` | yes |
+| `<Meta-4>` | (the window manager's) | `tab-focus 4` | yes |
+| `<Meta-5>` | (the window manager's) | `tab-focus 5` | yes |
+| `<Meta-6>` | (the window manager's) | `tab-focus 6` | yes |
+| `<Meta-7>` | (the window manager's) | `tab-focus 7` | yes |
+| `<Meta-8>` | (the window manager's) | `tab-focus 8` | yes |
+| `<Meta-9>` | (the window manager's) | `tab-focus -1` | yes |
+| `<Meta-?>` | `<Ctrl-Alt-?>` | `keys` | yes |
+| `<Meta-/>` | `<Ctrl-Alt-/>` | `keys` | yes |
+| `<Meta-:>` | `<Ctrl-Alt-:>` | `cmd-set-text :` | yes |
+| `<Meta-,>` | `<Ctrl-Alt-,>` | `config-edit` | yes |
+| `<Meta-f>` | `<Ctrl-Alt-f>` | `cmd-set-text /` | yes |
+| `<Meta-g>` | `<Ctrl-Alt-g>` | `search-next` | yes |
+| `<Meta-Shift-g>` | `<Ctrl-Alt-Shift-g>` | `search-prev` | yes |

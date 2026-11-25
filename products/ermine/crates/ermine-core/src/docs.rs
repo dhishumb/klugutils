@@ -6,7 +6,7 @@
 
 use crate::command::{ArgKind, ArgSpec, CommandRegistry, CommandSpec, VARIABLES};
 use crate::config::{UNSUPPORTED_VALUES, Value, to_toml};
-use crate::defaults::{DEFAULT_BINDINGS, PANE_CHORDS, TEXT_FIELD_CHORDS};
+use crate::defaults::{DEFAULT_BINDINGS, LINUX_WM_CHORDS, PANE_CHORDS, TEXT_FIELD_CHORDS};
 use crate::markdown::slug;
 use crate::settings::{SETTINGS, SettingSpec, default_value};
 use std::collections::BTreeSet;
@@ -576,17 +576,24 @@ pub fn keys_md() -> String {
          Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with \
          the standalone ones at the end: help, the command line, settings and Chrome's \
          find keys (⌘f opens the `/` search line, ⌘g and ⌘⇧g go to the next and previous \
-         match). Each \
-         is bound in normal mode twice, with ⌘ (`<Meta-...>`) and with Alt (`<Alt-...>`), \
-         so the Alt form is the one to use on Linux. In insert and passthrough mode they are \
-         bound with the platform's modifier only (⌘ on macOS, Alt on Linux), except the \
-         chords a text field needs, which stay with the page (last column).\n\n\
+         match). On macOS each is bound in normal mode twice, with ⌘ (`<Meta-...>`) and \
+         with Alt (`<Alt-...>`), and in insert and passthrough mode with ⌘ only. On Linux \
+         the chord is Ctrl+Alt (`<Ctrl-Alt-...>`, Alt until 3.5.0, which dwm and other \
+         tiling window managers keep for themselves) in every mode, and normal mode also \
+         takes Super (`<Meta-...>`). The chords a text field needs stay with the page in \
+         insert mode (last column). Linux leaves Ctrl+Alt+1..9 to the window manager \
+         (dwm's toggleview): ⌘t then a digit (`<Ctrl-Alt-t>1`) goes to a tab there, and \
+         `<Ctrl-Alt-p>` is the panes group instead of `print`.\n\n\
          `<Meta-p>` and `<Meta-t>` start two-key groups: ⌘p then a letter for panes, ⌘t \
          then a letter for tabs.\n\n\
          | macOS | Linux | Command | Insert mode |\n|---|---|---|---|\n",
     );
     for (keys, cmdline) in PANE_CHORDS {
-        let alt = keys.replace("<Meta-", "<Alt-");
+        let linux = if LINUX_WM_CHORDS.contains(keys) {
+            "(the window manager's)".to_string()
+        } else {
+            code(&crate::defaults::linux(keys), true)
+        };
         let insert = if TEXT_FIELD_CHORDS.contains(keys) {
             "no (text field)"
         } else {
@@ -594,9 +601,8 @@ pub fn keys_md() -> String {
         };
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {insert} |",
+            "| {} | {linux} | {} | {insert} |",
             code(keys, true),
-            code(&alt, true),
             code(cmdline, true)
         );
     }

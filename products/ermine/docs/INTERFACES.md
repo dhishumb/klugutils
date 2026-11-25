@@ -337,7 +337,8 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests;
 never for `~/.ermine`'s store key), `ERMINE_TEST_KEY` (a fixed store key for scratch home
 directories, debug builds only), `ERMINE_TEST_MOCK_KEYCHAIN` (Chromium's mock cookie key
-instead of a login Keychain item, macOS tests; `ERMINE_TEST_BACKGROUND` implies it),
+instead of a login Keychain item on macOS, its fixed key instead of a Secret Service item
+on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
 `ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused)
 (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),

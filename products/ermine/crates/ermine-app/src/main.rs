@@ -183,7 +183,9 @@ fn write_config_template() {
 /// Test instances (`ERMINE_TEST_BACKGROUND=1`, or `ERMINE_TEST_MOCK_KEYCHAIN=1`) encrypt
 /// the profile's cookies with Chromium's mock key (`--use-mock-keychain`, macOS) instead
 /// of a key in the login Keychain: a scratch home directory would otherwise add a
-/// Keychain item per run, and a test must not touch the user's Keychain.
+/// Keychain item per run, and a test must not touch the user's Keychain. On Linux the
+/// same test instances take `--password-store=basic` (`early::password_store`), so they
+/// add no item to the Secret Service of the session they run in.
 pub fn test_mock_keychain() -> bool {
     test_background() || std::env::var_os("ERMINE_TEST_MOCK_KEYCHAIN").is_some()
 }
@@ -331,6 +333,14 @@ wrap_app! {
                 switches.push(("disable-features", Some(early::QUIET_FEATURES.into())));
                 switches.extend(early::LEAN_SWITCHES.iter().map(|s| (*s, None)));
                 switches.extend(early::QUIET_SWITCHES.iter().map(|s| (*s, None)));
+                // Linux: the cookie key in the Secret Service (`early::password_store`),
+                // unless Ermine was started with a `--password-store` of its own.
+                let store = early::password_store(cfg!(target_os = "linux"), test_mock_keychain());
+                if let Some(store) = store
+                    && cmd.has_switch(Some(&CefString::from("password-store"))) == 0
+                {
+                    switches.push(("password-store", Some(store.into())));
+                }
                 if cfg!(target_os = "macos") {
                     switches.push(("disable-features", Some(early::MAC_DISABLED_FEATURES.into())));
                 }

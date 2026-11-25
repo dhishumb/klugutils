@@ -154,7 +154,12 @@ if new_home clean; then
     check "clean: the new bundle is installed" test -f "$MARKER"
     check "clean: no previous bundle is left" test ! -e "$PREV"
     check "clean: data/ermine is private (0700)" test "$(ls -ld "$NEW" | cut -c1-10)" = "drwx------"
-    check "clean: signed ad hoc, no identity" grep -q "signed ad hoc" "$LOG/migrate.log"
+    if [[ $os == Darwin ]]; then
+        check "clean: signed ad hoc, no identity" grep -q "signed ad hoc" "$LOG/migrate.log"
+    else
+        # Linux signs nothing (3.6.0: this case had only been run on macOS).
+        check "clean: nothing signed (Linux)" bash -c "! grep -qi 'sign' '$LOG/migrate.log'"
+    fi
     if grep -q "db-key[^-]" "$LOG/migrate.log" && ! grep -q "account db-key-" "$LOG/migrate.log"; then
         fail "clean: the scratch run named the real account"
     else

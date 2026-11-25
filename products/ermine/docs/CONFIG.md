@@ -15,7 +15,7 @@ them; `:help NAME` shows one in the browser).
 
 `ERMINE_DIR` moves the whole directory. A value is looked up in this order: `:set -t`
 (this run only), `autoconfig.toml`, `config.toml`, the default. So a `:set` wins over
-`config.toml` until you `:config-unset` it. `:config-edit` (`<Meta-,>`, Linux `<Alt-,>`)
+`config.toml` until you `:config-unset` it. `:config-edit` (`<Meta-,>`, Linux `<Ctrl-Alt-,>`)
 opens `config.toml` in your editor and reloads it when you save; `:config-source` reloads
 by hand.
 

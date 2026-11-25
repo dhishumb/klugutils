@@ -2,7 +2,8 @@
 
 The keys and commands you use most, by task. Keys are written as in `config.toml`:
 `<Ctrl-x>` is Ctrl+x, `<Meta-x>` is ⌘x, `gg` is `g` then `g`. A ⌘ chord is the same chord
-with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
+with Ctrl+Alt on Linux (`<Ctrl-Alt-d>` for `<Meta-d>`; Ctrl+Alt+1..9 are the window
+manager's, so tab N is `<Ctrl-Alt-t>` N there). Every binding is in
 [KEYS.md](reference/KEYS.md); in the browser, `<Space>?` or `F1` lists them.
 
 ## Moving around

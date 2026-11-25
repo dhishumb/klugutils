@@ -105,17 +105,26 @@ profile under `cache/cef/` (cookies, site storage, the HTTP cache).
   digits as the store key's account for another `ERMINE_DIR`), made by Chromium on the
   first start of 2.0.0. Until 1.18.2 Ermine ran
   Chromium with `--use-mock-keychain`, whose key is a fixed, public one: the cookies were
-  encrypted in name only. On Linux the key comes from the Secret Service (GNOME Keyring,
-  KWallet, KeePassXC) when one runs (`v11`); without one Chromium falls back to its
-  fixed key (`v10`, the word `peanuts`), which protects nothing, and Ermine has no way to
-  do better: CEF takes no key of its own, and a key in a file next to the profile would
-  be no safer than the profile's 0600 mode, which is then what protects the cookies.
-  Ermine never passes `--password-store=basic`.
+  encrypted in name only. On Linux the key is in the Secret Service (GNOME Keyring,
+  KeePassXC), as the item "Chromium Safe Storage" (`application` = `chromium`, the item a
+  Chromium of yours would share; the Secret Service gives its items to any program of
+  your session anyway), and cookies are written as `v11`. Since 3.6.0 Ermine asks for it
+  by name (`--password-store=gnome-libsecret`): Chromium chooses by desktop, and on any
+  desktop that is not GNOME-like (dwm, i3, openbox) it took its fixed key instead (`v10`,
+  the word `peanuts`), which protects nothing; that was every Linux install under a tiling
+  window manager until 3.5.0. Cookies written under the fixed key still read after the
+  switch and are rewritten under the new key as they change (verified on megabox). Without
+  a Secret Service at a start, Chromium falls back to the fixed key for that run, and the
+  cookies written under the Secret Service's key cannot be read then: Chromium drops them
+  and you sign in again. A key in a file next to the profile would be no safer than the
+  profile's 0600 mode, and CEF takes no key of its own, so there is nothing better to fall
+  back to. A `--password-store` you pass to `ermine` yourself wins.
 - **Not moved to a new Mac.** The cookie key lives in this Mac's Keychain. Copying
   `~/.ermine` to another Mac carries the config, bookmarks and sessions, but the copied
   profile's cookies cannot be decrypted there: Chromium drops them and you sign in again.
 - **Test instances** (`ERMINE_TEST_BACKGROUND=1` or `ERMINE_TEST_MOCK_KEYCHAIN=1`) use
-  the mock key, so a test never reads or adds a Keychain item.
+  the mock key (macOS) or the fixed key (Linux, `--password-store=basic`), so a test
+  never reads or adds a Keychain or Secret Service item.
 
 ## Logs
 
@@ -221,7 +230,8 @@ What keeps Chromium's own services from calling out (`crates/ermine-app/src/earl
   `url_keyed_anonymized_data_collection.enabled`, `translate.enabled`,
   `media_router.enable_media_router`, `credentials_enable_service` (Chromium's password
   manager), `autofill.profile_enabled`, `autofill.credit_card_enabled`, all off.
-- Not set: `--use-mock-keychain` (tests only) and `--password-store=basic` (never).
+- Not set: `--use-mock-keychain` and `--password-store=basic` (tests only). Linux passes
+  `--password-store=gnome-libsecret` (the cookie key in the Secret Service, above).
 
 What turning the component updater off costs: Widevine is not downloaded, so DRM video
 does not play, and the certificate revocation list (CRLSet), Certificate Transparency's
@@ -317,14 +327,21 @@ the store) the store stays closed: history and sessions are off for the run, the
 statusbar and `ermine://history` say why and how to restore it, and Ermine never writes a
 plain-text history instead or makes a new key over an existing store.
 
-**macOS asks once per new build, at install time.** Ermine has no Apple team ID, so the
-Keychain ties its items to each build's code hash: the first read by a new version shows
-"ermine wants to use your confidential information stored in dev.dhishumb.ermine" ("Always
-Allow" asks for your login password). Two items are read: the store key (`db-key`) and
-Chromium's cookie key (`cookies`). `install.sh` reads both with the new build, in the
-foreground (`ermine store unlock`), before it touches a running Ermine, so the dialogs
-come then: up to two per upgrade, none on the upgrade from 1.x (2.0 makes both items, and
-the maker needs no dialog). The browser itself never shows the store's dialog: its first
+**macOS asks once per new build, at install time, when installed by hand.** Ermine has no
+Apple team ID, so the Keychain ties its items to each build's code hash: the first read by
+a new version shows "ermine wants to use your confidential information stored in
+dev.dhishumb.ermine" ("Always Allow" asks for your login password), per build when
+installed by hand. `klug update` (klugutils' klug 0.4) asks your login password once per
+update and, when `install.sh` has signed the bundle (`"${KLUG_GRANT:-:}"`), adds the new
+build's code hash to the store key, the cookie key and every saved login (creator `ErMn`)
+whose access list trusts it, so the update shows no dialog. An item that trusts only the
+old `ermine-codesign` certificate (one made by a build it signed) needs one Always Allow
+from a `klugutils-codesign` build first; klug names it, and grants it from then on. Two
+items are read: the store
+key (`db-key`) and Chromium's cookie key (`cookies`). `install.sh` reads both with the new
+build, in the foreground (`ermine store unlock`), before it touches a running Ermine, so
+the dialogs, if any, come then: up to two per upgrade, none on the upgrade from 1.x (2.0
+makes both items, and the maker needs no dialog). The browser itself never shows the store's dialog: its first
 read, before Chromium starts, has dialogs turned off and bounded to 3 s, so a build the
 Keychain does not trust yet opens with its store closed and the statusbar says `run in a
 terminal: ermine store unlock`. An `ermine store` command run without a terminal (another

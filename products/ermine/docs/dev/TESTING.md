@@ -210,6 +210,16 @@ keychain file in `ERMINE_TEST_KEYCHAIN` (`security create-keychain`, then put th
 list back as it was). The real `~/.ermine` takes neither: with one set its store stays
 closed.
 
+On Linux, since 3.6.0, Ermine keeps Chromium's cookie key in the Secret Service of the
+session it runs in (`--password-store=gnome-libsecret`), and a test instance
+(`ERMINE_TEST_BACKGROUND=1` or `ERMINE_TEST_MOCK_KEYCHAIN=1`, which `tests/smoke.sh`
+sets) takes Chromium's fixed key instead, so it adds no item there. Over `ssh` the session
+bus is the user's (`$XDG_RUNTIME_DIR/bus`), and so is its keyring: run anything that may
+reach the Secret Service (a release build's `store unlock`, `install.sh`, a non-test
+instance) under `dbus-run-session` with a keyring of its own, started before anything asks
+for it (`printf pw | gnome-keyring-daemon --unlock --components=secrets --foreground &`,
+then wait until it owns `org.freedesktop.secrets`), and in a scratch `HOME`.
+
 Always end a session with a scheduled `quit` (the smoke test keeps `:later 90000 quit` as
 a safety net). Then read the log: `definitive match for ...` for keys, `command line:
 ...` for commands, `entered ...`/`left ...` for modes.

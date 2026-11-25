@@ -434,9 +434,10 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
 
 /// Ermine: plyterm's pane and tab chords (its README, "Groups", "Splits & panes", "Tabs"),
 /// written with `<Meta-...>` (⌘). [`default_bindings`] binds each in normal mode with Meta
-/// and with Alt (Linux has no ⌘ for applications), and in insert and passthrough mode with
-/// the platform's modifier, except [`TEXT_FIELD_CHORDS`]. Two keys, never three: a ⌘ chord
-/// and one letter for the `⌘p` (panes) and `⌘t` (tabs) groups.
+/// and with the platform's second modifier (macOS Alt, Linux Ctrl+Alt: [`linux`]), and in
+/// insert and passthrough mode with the platform's modifier (macOS ⌘, Linux Ctrl+Alt),
+/// except [`TEXT_FIELD_CHORDS`] and, on Linux, [`LINUX_WM_CHORDS`]. Two keys, never three:
+/// a ⌘ chord and one letter for the `⌘p` (panes) and `⌘t` (tabs) groups.
 pub const PANE_CHORDS: &[(&str, &str)] = &[
     // New pane: plyterm's split right, new pane, split down, new stacked pane. Under dwm
     // every pane but the masters is in the stack, so they all mean `pane-new`.
@@ -534,32 +535,73 @@ pub const TEXT_FIELD_CHORDS: &[&str] = &[
     "<Meta-Return>",
 ];
 
-/// A `PANE_CHORDS` key with Alt in place of Meta (the Linux form).
+/// A `PANE_CHORDS` key with Alt in place of Meta (macOS's second form, Option).
 fn alt(keys: &str) -> String {
     keys.replace("<Meta-", "<Alt-")
 }
 
-/// Every default binding as `(mode, keys, command)`: [`DEFAULT_BINDINGS`], then
-/// [`PANE_CHORDS`] in normal mode with Meta and Alt, and in insert and passthrough mode
-/// with Meta on macOS (`mac`) and Alt elsewhere, without [`TEXT_FIELD_CHORDS`]. Without the
-/// insert-mode chords the pane keys would be dead whenever a field has focus, which on
-/// work sites is most of the time.
+/// A `PANE_CHORDS` key in its Linux form (3.6.0): Ctrl+Alt in place of ⌘. Until 3.5.0 it
+/// was Alt, which tiling window managers take for themselves (dwm's `MODKEY`: Alt+h/j/k/l,
+/// Alt+d, Alt+p, Alt+Return, Alt+1..9 never reached Ermine). Super stays Meta and is bound
+/// in normal mode as on macOS, but it is the global hotkeys' modifier (Pluck's Super+v,
+/// Super+Space), so it is not the one insert mode relies on.
+pub fn linux(keys: &str) -> String {
+    keys.replace("<Meta-", "<Ctrl-Alt-")
+}
+
+/// [`PANE_CHORDS`] whose Linux form a window manager keeps: dwm's default config binds
+/// `MODKEY|ControlMask` + 1..9 (toggleview), so with Alt as `MODKEY` Ctrl+Alt+1..9 never
+/// reach a window. Linux leaves them unbound; `⌘t` then a digit (Ctrl+Alt+t, 1) and
+/// Super+1..9 in normal mode go to a tab.
+pub const LINUX_WM_CHORDS: &[&str] = &[
+    "<Meta-1>", "<Meta-2>", "<Meta-3>", "<Meta-4>", "<Meta-5>", "<Meta-6>", "<Meta-7>", "<Meta-8>",
+    "<Meta-9>",
+];
+
+/// [`DEFAULT_BINDINGS`] that Linux gives up to a Linux pane chord: qutebrowser's
+/// `<Ctrl-Alt-p>` (print) is the `⌘p` group's Linux form. `:print` still prints.
+pub const LINUX_YIELDED: &[(&str, &str)] = &[("normal", "<Ctrl-Alt-p>")];
+
+/// Every default binding as `(mode, keys, command)`: [`DEFAULT_BINDINGS`] (on Linux without
+/// [`LINUX_YIELDED`]), then [`PANE_CHORDS`] in normal mode with Meta and with Alt (macOS,
+/// `mac`) or Ctrl+Alt (elsewhere), and in insert and passthrough mode with Meta (macOS) or
+/// Ctrl+Alt, without [`TEXT_FIELD_CHORDS`]; Linux's Ctrl+Alt forms leave out
+/// [`LINUX_WM_CHORDS`]. Without the insert-mode chords the pane keys would be dead whenever
+/// a field has focus, which on work sites is most of the time.
 pub fn default_bindings(mac: bool) -> Vec<(&'static str, String, &'static str)> {
     let mut out: Vec<(&'static str, String, &'static str)> = DEFAULT_BINDINGS
         .iter()
         .flat_map(|(mode, bindings)| bindings.iter().map(|(k, c)| (*mode, k.to_string(), *c)))
+        .filter(|(mode, keys, _)| mac || !LINUX_YIELDED.contains(&(mode, keys.as_str())))
         .collect();
+    let second = |keys: &str| -> Option<String> {
+        if mac {
+            Some(alt(keys))
+        } else if LINUX_WM_CHORDS.contains(&keys) {
+            None
+        } else {
+            Some(linux(keys))
+        }
+    };
     for (keys, command) in PANE_CHORDS {
         out.push(("normal", keys.to_string(), command));
-        out.push(("normal", alt(keys), command));
+        if let Some(k) = second(keys) {
+            out.push(("normal", k, command));
+        }
     }
     for mode in ["insert", "passthrough"] {
         for (keys, command) in PANE_CHORDS {
             if TEXT_FIELD_CHORDS.contains(keys) {
                 continue;
             }
-            let keys = if mac { keys.to_string() } else { alt(keys) };
-            out.push((mode, keys, command));
+            let keys = if mac {
+                Some(keys.to_string())
+            } else {
+                second(keys)
+            };
+            if let Some(keys) = keys {
+                out.push((mode, keys, command));
+            }
         }
     }
     out
@@ -577,28 +619,84 @@ mod tests {
             .map(|(_, _, c)| *c)
     }
 
+    /// The platform's second form of a `PANE_CHORDS` key: Alt on macOS, Ctrl+Alt on Linux.
+    fn second(mac: bool, keys: &str) -> String {
+        if mac { alt(keys) } else { linux(keys) }
+    }
+
     #[test]
     fn plyterm_keys_in_normal_mode_on_both_modifiers() {
-        let all = default_bindings(true);
-        for (keys, command) in [
-            ("<Meta-d>", "pane-new"),
-            ("<Meta-p>n", "pane-new"),
-            ("<Meta-Shift-p>", "pane-new"),
-            ("<Meta-w>", "pane-close"),
-            ("<Meta-l>", "pane-focus right"),
-            ("<Meta-z>", "pane-zoom"),
-            ("<Meta-p>b", "pane-break"),
-            ("<Meta-p>m", "pane-move"),
-            ("<Meta-x>", "tab-close"),
-            ("<Meta-t>n", "open -t"),
-            ("<Meta-9>", "tab-focus -1"),
-        ] {
-            assert_eq!(find(&all, "normal", keys), Some(command), "{keys}");
-            assert_eq!(find(&all, "normal", &alt(keys)), Some(command), "{keys}");
+        for mac in [true, false] {
+            let all = default_bindings(mac);
+            for (keys, command) in [
+                ("<Meta-d>", "pane-new"),
+                ("<Meta-p>n", "pane-new"),
+                ("<Meta-Shift-p>", "pane-new"),
+                ("<Meta-w>", "pane-close"),
+                ("<Meta-l>", "pane-focus right"),
+                ("<Meta-z>", "pane-zoom"),
+                ("<Meta-p>b", "pane-break"),
+                ("<Meta-p>m", "pane-move"),
+                ("<Meta-x>", "tab-close"),
+                ("<Meta-t>n", "open -t"),
+                ("<Meta-t>9", "tab-focus -1"),
+            ] {
+                assert_eq!(find(&all, "normal", keys), Some(command), "{keys}");
+                let k = second(mac, keys);
+                assert_eq!(find(&all, "normal", &k), Some(command), "{k}");
+            }
+            assert_eq!(find(&all, "normal", "<Meta-9>"), Some("tab-focus -1"));
+            // dwm has no per-row size: the vertical resize chords stay unbound.
+            assert_eq!(find(&all, "normal", "<Meta-Up>"), None);
+            assert_eq!(find(&all, "normal", "<Meta-Down>"), None);
         }
-        // dwm has no per-row size: the vertical resize chords stay unbound.
-        assert_eq!(find(&all, "normal", "<Meta-Up>"), None);
-        assert_eq!(find(&all, "normal", "<Meta-Down>"), None);
+    }
+
+    /// 3.6.0: Linux's pane chords are Ctrl+Alt, not Alt (dwm's `MODKEY`), in every mode;
+    /// Ctrl+Alt+1..9 are left to the window manager, and `<Ctrl-Alt-p>` is the panes group,
+    /// not qutebrowser's print. macOS keeps ⌘ and Alt.
+    #[test]
+    fn linux_pane_chords_are_ctrl_alt() {
+        let all = default_bindings(false);
+        // qutebrowser's own Alt keys (`<Alt-1>`..`<Alt-9>`, tab-focus) stay as they are.
+        let qutebrowser = |mode: &str, keys: &str| {
+            DEFAULT_BINDINGS
+                .iter()
+                .any(|(m, b)| *m == mode && b.iter().any(|(k, _)| *k == keys))
+        };
+        for (keys, _) in PANE_CHORDS {
+            for mode in ["normal", "insert", "passthrough"] {
+                let a = alt(keys);
+                if !qutebrowser(mode, &a) {
+                    assert_eq!(find(&all, mode, &a), None, "{mode} {a}");
+                }
+            }
+        }
+        for mode in ["normal", "insert", "passthrough"] {
+            assert_eq!(find(&all, mode, "<Ctrl-Alt-d>"), Some("pane-new"), "{mode}");
+            assert_eq!(find(&all, mode, "<Ctrl-Alt-h>"), Some("pane-focus left"));
+            assert_eq!(find(&all, mode, "<Ctrl-Alt-p>b"), Some("pane-break"));
+            assert_eq!(find(&all, mode, "<Ctrl-Alt-t>3"), Some("tab-focus 3"));
+            assert_eq!(find(&all, mode, "<Ctrl-Alt-Shift-p>"), Some("pane-new"));
+            for keys in LINUX_WM_CHORDS {
+                assert_eq!(find(&all, mode, &linux(keys)), None, "{mode} {keys}");
+            }
+        }
+        assert_eq!(find(&all, "normal", "<Ctrl-Alt-p>"), None);
+        // The same keys on macOS: print, Alt chords, ⌘ in a text field.
+        let mac = default_bindings(true);
+        assert_eq!(find(&mac, "normal", "<Ctrl-Alt-p>"), Some("print"));
+        assert_eq!(find(&mac, "normal", "<Alt-d>"), Some("pane-new"));
+        assert_eq!(find(&mac, "normal", "<Alt-1>"), Some("tab-focus 1"));
+        assert_eq!(find(&mac, "insert", "<Meta-d>"), Some("pane-new"));
+        assert_eq!(find(&mac, "insert", "<Ctrl-Alt-d>"), None);
+        // No Linux pane chord (every Ctrl+Alt binding on Linux) shadows, or waits for,
+        // another binding of its mode.
+        let bad: Vec<String> = collisions(&all)
+            .into_iter()
+            .filter(|c| c.contains("Ctrl-Alt"))
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// `(mode, keys, command)` pairs whose key sequences collide in one mode: equal, or one
@@ -623,10 +721,11 @@ mod tests {
 
     #[test]
     fn tab_merge_chord() {
-        for (mac, m) in [(true, "<Meta-"), (false, "<Alt-")] {
+        for (mac, m) in [(true, "<Meta-"), (false, "<Ctrl-Alt-")] {
             let all = default_bindings(mac);
             assert_eq!(find(&all, "normal", "<Meta-p>M"), Some("tab-merge"));
-            assert_eq!(find(&all, "normal", "<Alt-p>M"), Some("tab-merge"));
+            let k = second(mac, "<Meta-p>M");
+            assert_eq!(find(&all, "normal", &k), Some("tab-merge"), "{k}");
             let k = format!("{m}p>M");
             for mode in ["insert", "passthrough"] {
                 assert_eq!(find(&all, mode, &k), Some("tab-merge"), "{mode} {k}");
@@ -725,7 +824,7 @@ mod tests {
 
     #[test]
     fn chrome_find_chords() {
-        for (mac, m) in [(true, "<Meta-"), (false, "<Alt-")] {
+        for (mac, m) in [(true, "<Meta-"), (false, "<Ctrl-Alt-")] {
             let all = default_bindings(mac);
             for (keys, command) in [
                 ("<Meta-f>", "cmd-set-text /"),
@@ -733,14 +832,15 @@ mod tests {
                 ("<Meta-Shift-g>", "search-prev"),
             ] {
                 assert_eq!(find(&all, "normal", keys), Some(command), "{keys}");
-                assert_eq!(find(&all, "normal", &alt(keys)), Some(command), "{keys}");
+                let k2 = second(mac, keys);
+                assert_eq!(find(&all, "normal", &k2), Some(command), "{k2}");
                 let k = keys.replace("<Meta-", m);
                 for mode in ["insert", "passthrough"] {
                     assert_eq!(find(&all, mode, &k), Some(command), "{mode} {k}");
                 }
                 // Neither form is a prefix of, or prefixed by, another binding in the
                 // modes it is bound in.
-                for form in [keys.to_string(), alt(keys)] {
+                for form in [keys.to_string(), k2] {
                     let seq = KeySequence::parse(&form).unwrap();
                     for (mode, other, cmd) in &all {
                         if !["normal", "insert", "passthrough"].contains(mode) {
@@ -823,7 +923,7 @@ mod tests {
 
     #[test]
     fn insert_mode_keeps_text_field_chords() {
-        for (mac, m) in [(true, "<Meta-"), (false, "<Alt-")] {
+        for (mac, m) in [(true, "<Meta-"), (false, "<Ctrl-Alt-")] {
             let all = default_bindings(mac);
             for mode in ["insert", "passthrough"] {
                 let k = |s: &str| s.replace("<Meta-", m);
@@ -832,9 +932,16 @@ mod tests {
                 for keys in TEXT_FIELD_CHORDS {
                     assert_eq!(find(&all, mode, &k(keys)), None, "{mode} {keys}");
                 }
-                // Only the platform's modifier: Option types characters on macOS.
-                let other = if mac { "<Alt-l>" } else { "<Meta-l>" };
-                assert_eq!(find(&all, mode, other), None, "{mode} {other}");
+                // Only the platform's modifier: Option types characters on macOS; on
+                // Linux Super is the global hotkeys' and Alt the window manager's.
+                let others: &[&str] = if mac {
+                    &["<Alt-l>", "<Ctrl-Alt-l>"]
+                } else {
+                    &["<Meta-l>", "<Alt-l>"]
+                };
+                for other in others {
+                    assert_eq!(find(&all, mode, other), None, "{mode} {other}");
+                }
             }
         }
     }

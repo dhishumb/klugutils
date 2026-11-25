@@ -109,6 +109,9 @@
 # program to the Keychain (no Apple team ID, so items are tied to each build's code hash):
 # `ermine store unlock` reads the store key and Chromium's cookie key once each, so macOS
 # shows up to two dialogs per upgrade, here; choose Always Allow and Ermine's start never asks.
+# Under `klug update` (klug 0.4) the signed bundle goes to klug's grant hook
+# (`$KLUG_GRANT`), which adds it to those items with the password klug asked once for
+# the whole run, so no dialog appears; outside klug the hook does nothing.
 #
 # Inside a release tarball:
 #   tar xzf ermine-0.1.0-aarch64-apple-darwin.tar.gz
@@ -733,6 +736,13 @@ sign_bundle() {
     # --deep signs the Chromium framework, its libraries and the five helper apps too.
     if codesign --force --deep --keychain "$kc" --sign "$cert" "$app" 2>/dev/null; then
         ok "signed with '$cert' (privacy grants persist across upgrades)"
+        # klug's grant hook (klugutils docs/plans/klug-one-password.md, Design 8): in a
+        # `klug update` that has your login password, the new build is added to Ermine's
+        # Keychain items (db-key, cookies, the ErMn logins), so `store unlock` below and
+        # Ermine's start show no dialog. For a bundle klug takes the main executable's
+        # cdhash, which is the one reader: ermine-cli has no Keychain code, and Chromium's
+        # browser process reads the cookie key and hands it to its helpers. Outside klug, `:`.
+        "${KLUG_GRANT:-:}" "$app" || true
     else
         warn "codesign failed; the bundle is installed unsigned"
     fi
@@ -757,6 +767,10 @@ prove_key() {
         info "information stored in dev.dhishumb.ermine\": one for the store key (db-key), one for"
         info "the cookie key (cookies). Choose Always Allow (it asks for your login password) so"
         info "that Ermine's own start never asks…"
+        if [[ -n "${KLUG_GRANT:-}" ]]; then
+            info "(klug: when you gave it your login password, it has just added this build to"
+            info "those items, and no dialog appears.)"
+        fi
     else
         info "the new build reads the store key now (the Secret Service may ask to unlock)…"
     fi

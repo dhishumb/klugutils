@@ -9,6 +9,55 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.6.0] — 2026-11-24
+
+Ermine on Linux under a tiling window manager (megabox: Arch, X11, dwm), and no Keychain
+dialogs during a `klug update` on the Mac.
+
+### Changed
+
+- **Linux: the pane and tab chords are Ctrl+Alt.** They were Alt, which dwm takes as its
+  `MODKEY` (Alt+h/j/k/l, Alt+d, Alt+p, Alt+t, Alt+Return and Alt+1..9 never reached
+  Ermine), as do most tiling window managers. Every `⌘` chord of the pane table is now
+  `<Ctrl-Alt-...>` on Linux, in normal, insert and passthrough mode (`<Ctrl-Alt-d>` new
+  pane, `<Ctrl-Alt-h>` focus left, `<Ctrl-Alt-p>` then a letter for panes, `<Ctrl-Alt-t>`
+  then a letter for tabs, `<Ctrl-Alt-,>` the config); Super (`<Meta-...>`) still works in
+  normal mode. Ctrl+Alt+1..9 are left to the window manager (dwm's toggleview), so tab N is
+  `<Ctrl-Alt-t>` then N, or Super+N in normal mode. Ctrl+Alt was checked against dwm's
+  config on megabox, Pluck's Linux hotkeys (Super+v, y, a, c, Space; Super+Shift+n, k,
+  1..9) and Ply's (Super and Ctrl+Shift). macOS is unchanged (⌘ and Alt).
+- **Linux: Chromium's cookie key is in the Secret Service on every desktop.** Ermine passes
+  `--password-store=gnome-libsecret`. Chromium chooses the store by desktop, and on one that
+  is not GNOME-like (dwm, i3, openbox) it used its fixed key (`peanuts`), which protects
+  nothing. Cookies written under the fixed key still read and move to the new key as they
+  change; the key is the Secret Service item "Chromium Safe Storage". A `--password-store`
+  given to `ermine` wins, and test instances (`ERMINE_TEST_BACKGROUND`,
+  `ERMINE_TEST_MOCK_KEYCHAIN`) take `basic`, so a test adds nothing to the session's Secret
+  Service. `tests/smoke.sh` sets `ERMINE_TEST_MOCK_KEYCHAIN=1` for that reason.
+- **macOS: `install.sh` calls klug's grant hook** after it signs the bundle
+  (`"${KLUG_GRANT:-:}" <bundle>`): in a `klug update` that has your login password, klug adds
+  the new build to Ermine's Keychain items (`db-key`, `cookies`, the `ErMn` logins), so
+  `ermine store unlock` and the first start ask nothing. Outside klug the hook does nothing,
+  and an install by hand asks as before (docs/SECURITY.md).
+
+### Fixed
+
+- **Linux: Ctrl+Alt+letter keys reach the key parser.** On X11 CEF reports Ctrl+Alt+key with
+  no character (Chromium reads Ctrl+Alt as AltGr), and Ermine dropped such an event, so no
+  `<Ctrl-Alt-...>` binding ever fired on Linux (qutebrowser's `<Ctrl-Alt-p>` print among
+  them; seen with xdotool on megabox). A key without a character is now read from its key
+  code (letters, digits and punctuation, the shifted symbol with Shift, on a US layout).
+
+### Upgrading
+
+- **Linux: the Alt pane chords are gone** (Ctrl+Alt above), and `<Ctrl-Alt-p>` starts the
+  panes group instead of `:print`, which has no key on Linux now. To keep an old key, bind
+  it in `config.toml` (`[bindings.normal]` `"<Alt-d>" = "pane-new"`). qutebrowser's own Alt
+  keys (`<Alt-1>`..`<Alt-9>`, `<Alt-m>`) are unchanged.
+- **Linux: the first start writes the item "Chromium Safe Storage" into your Secret Service.**
+  Cookies written after that need it at every start: a start without a Secret Service
+  running cannot read them, and Chromium drops them (you sign in again).
+
 ## [3.5.0] — 2026-11-21
 
 Ermine's files move to `~/.klugutils/data/ermine`, next to the other klugutils products,

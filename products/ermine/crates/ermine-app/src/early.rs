@@ -107,6 +107,25 @@ AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,PreconnectToSearch,
 OptimizationHints,OptimizationTargetPrediction,Translate,MediaRouter,DialMediaRouteProvider,\
 CastMediaRouteProvider,AutofillServerCommunication";
 
+/// Linux (3.6.0): where Chromium keeps the cookie key (OSCrypt), as `--password-store`.
+/// Chromium picks the store by desktop: GNOME-like desktops get the Secret Service, any
+/// other (dwm, i3, openbox, a bare X session) the fixed key `peanuts` (`v10`), which
+/// protects nothing. Ermine asks for the Secret Service by name (`gnome-libsecret`: any
+/// Secret Service: GNOME Keyring, KeePassXC), where its own store key and saved logins
+/// already are. Without one running Chromium falls back to the fixed key as before, and
+/// cookies written under that key still decrypt after the switch. Test
+/// instances (`main::test_mock_keychain`) take `basic`, the counterpart of macOS's mock
+/// Keychain: a test never adds an item to the Secret Service of the session it runs in.
+/// A `--password-store` on Ermine's own command line wins (`main.rs` checks for one).
+/// `None` on macOS, whose key is in the Keychain item `keychain_account_name` names.
+pub fn password_store(linux: bool, test: bool) -> Option<&'static str> {
+    match (linux, test) {
+        (false, _) => None,
+        (true, true) => Some("basic"),
+        (true, false) => Some("gnome-libsecret"),
+    }
+}
+
 pub fn load() -> &'static Early {
     EARLY.get_or_init(|| {
         let dir = crate::ermine_dir();
@@ -349,6 +368,16 @@ mod tests {
         );
         let defaults = Config::new();
         assert!(!defaults.get_bool("chromium.components.enabled"));
+    }
+
+    #[test]
+    fn cookie_key_store() {
+        // Linux: the Secret Service, whatever the desktop; tests: the fixed key, never
+        // an item in the session's Secret Service; macOS: the Keychain, no switch.
+        assert_eq!(password_store(true, false), Some("gnome-libsecret"));
+        assert_eq!(password_store(true, true), Some("basic"));
+        assert_eq!(password_store(false, false), None);
+        assert_eq!(password_store(false, true), None);
     }
 
     #[test]

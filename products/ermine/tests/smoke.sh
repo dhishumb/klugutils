@@ -104,10 +104,15 @@ persist_session = ["*://*.okta.com/*"]
 ",z" = "tile-zoom"
 TOML
 unset ERMINE_RPC_SOCKET
-# The encrypted store (store.db) needs a key, and megabox and CI have no Secret Service: the
-# debug build's scratch override supplies one (never honoured for ~/.ermine, nor by a
-# release build). A plain history.sqlite as 1.x left it, fake visits, is moved in at start.
+# The encrypted store (store.db) needs a key, and CI has no Secret Service (megabox's is the
+# user's): the debug build's scratch override supplies one (never honoured for ~/.ermine,
+# nor by a release build). A plain history.sqlite as 1.x left it, fake visits, is moved in
+# at start.
 export ERMINE_TEST_KEY=${ERMINE_TEST_KEY:-$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')}
+# Since 3.6.0 Ermine keeps Chromium's cookie key in the Secret Service on Linux
+# (--password-store=gnome-libsecret); the test instances take Chromium's fixed key instead
+# (--password-store=basic), so a smoke run adds no item to the session's Secret Service.
+export ERMINE_TEST_MOCK_KEYCHAIN=1
 python3 -I -c 'import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.executescript("CREATE TABLE History (url TEXT NOT NULL, title TEXT NOT NULL, atime INTEGER NOT NULL, redirect BOOLEAN NOT NULL);"
@@ -565,11 +570,36 @@ kill "$events_pid" 2>/dev/null
 wait "$events_pid" 2>/dev/null
 events_pid=
 
-out=$(cli :bind '<Alt-h>' 2>&1)
-if [[ $out == *"'pane-focus left'"* ]]; then
-    pass ":bind <Alt-h>: $out"
+# --- 3.6.0: the Linux pane chords are Ctrl+Alt (Alt is dwm's MODKEY); Ctrl+Alt+1..9 are
+# left to the window manager; Ctrl+Alt+p is the panes group, not print.
+out=$(cli :bind '<Ctrl-Alt-h>' 2>&1)
+alt_out=$(cli :bind '<Alt-h>' 2>&1)
+digit_out=$(cli :bind '<Ctrl-Alt-1>' 2>&1)
+if [[ $out == *"'pane-focus left'"* && $alt_out != *pane-focus* && $digit_out != *tab-focus* ]]; then
+    pass ":bind <Ctrl-Alt-h>: $out; <Alt-h> and <Ctrl-Alt-1> unbound"
 else
-    fail ":bind <Alt-h>: expected pane-focus left, got: $out"
+    fail ":bind <Ctrl-Alt-h>: expected pane-focus left, got: $out; <Alt-h>: $alt_out; <Ctrl-Alt-1>: $digit_out"
+fi
+pane_count_is() { [[ $(jcli panes | pyj 'len(v)') == "$1" ]]; }
+if command -v xdotool >/dev/null; then
+    xdotool key --delay 80 ctrl+alt+d
+    if retry 10 pane_count_is 2; then
+        xdotool key --delay 80 ctrl+alt+p x
+        if retry 10 pane_count_is 1; then
+            pass "keys: Ctrl+Alt+d opened a pane, Ctrl+Alt+p x closed it"
+        else
+            fail "keys: Ctrl+Alt+p x left $(jcli panes | pyj 'len(v)') panes"
+        fi
+    else
+        fail "keys: Ctrl+Alt+d: $(jcli panes | pyj 'len(v)') panes; $(grep -a 'definitive match\|Ctrl' "$log" | tail -n 3)"
+    fi
+else
+    fail "keys: no xdotool to press Ctrl+Alt+d with"
+fi
+if sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -q 'switch: --password-store=basic'; then
+    pass "a test instance keeps cookies under Chromium's fixed key (--password-store=basic)"
+else
+    fail "--password-store: $(grep -a 'password-store' "$log" | head -n 2)"
 fi
 
 # --- prompt.ask kind text with items (the Python SDK's pick): the answer is the text typed

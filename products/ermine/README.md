@@ -9,8 +9,9 @@ qutebrowser's keys, modes, commands and settings, plus:
 - **Corporate sign-in that works**: Kerberos/NTLM, client certificates, proxies and PAC,
   Entra ID device sign-in on macOS, sign-ins that survive restarts.
 
-Status: 3.5.0, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`). Runs on macOS (Apple
-silicon) and Linux (X11; Wayland through XWayland). `CHANGELOG.md` lists what changed in
+Status: 3.6.0, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`). Runs on macOS (Apple
+silicon) and Linux (X11; Wayland through XWayland; a Secret Service such as GNOME Keyring
+keeps its keys, and the ⌘ chords are Ctrl+Alt there). `CHANGELOG.md` lists what changed in
 each release.
 
 ## Features
@@ -31,9 +32,9 @@ each release.
 
 ```sh
 git clone https://github.com/dhishumb/ermine.git && cd ermine
-git checkout v3.5.0
+git checkout v3.6.0
 ./scripts/install.sh          # builds the release bundle, installs it
-ermine --version              # -> ermine 3.5.0
+ermine --version              # -> ermine 3.6.0
 ```
 
 Prerequisites (Rust, CMake, Ninja; libraries on Linux), upgrading, signing on macOS and
@@ -41,7 +42,7 @@ uninstalling are in [docs/INSTALL.md](docs/INSTALL.md). On macOS, from the relea
 `gh auth login`; Linux builds from source as above):
 
 ```sh
-VERSION=3.5.0
+VERSION=3.6.0
 TRIPLE=aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 tar xzf ermine-${VERSION}-${TRIPLE}.tar.gz && cd ermine-${VERSION}-${TRIPLE}
@@ -66,7 +67,7 @@ o  O                  open a URL or search, here or in a new tab
 j k  gg G  H L        scroll, top and bottom, back and forward
 f  F  ;p              follow a link, in a new tab, in a new pane
 J K  d u              next and previous tab, close and undo
-⌘d  ⌘hjkl  ⌘w         new pane, move between panes, close a pane (Linux: Alt)
+⌘d  ⌘hjkl  ⌘w         new pane, move between panes, close a pane (Linux: Ctrl+Alt)
 /  n N                find on the page
 i  Esc                type into the page, back to normal mode
 m  M  gM  gb          quickmark, bookmark, bookmark into a folder, open a bookmark

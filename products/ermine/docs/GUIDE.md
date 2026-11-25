@@ -216,7 +216,7 @@ A tab is a container with one or more **panes**, each a page of its own, tiled t
 dwm tiles windows: a master column on the left, a stack on the right. "The page" always
 means the focused pane of the current tab; `tab-*` commands act on whole tabs.
 
-| Key (Linux: Alt for ⌘) | Command | Does |
+| Key (Linux: Ctrl+Alt for ⌘) | Command | Does |
 |---|---|---|
 | `<Meta-d>`, `<Meta-p>n` | `:pane-new [URL]` | new pane (bottom of the stack; `panes.new_position`) |
 | `<Meta-w>`, `<Meta-p>x` | `:pane-close` | close the pane; the last pane closes the tab |
@@ -238,6 +238,13 @@ means the focused pane of the current tab; `tab-*` commands act on whole tabs.
 `<Space>` followed by `h` `j` `k` `l`, `m` (master), `t` (zoom), `<Return>` (promote),
 `,` `.` (resize), `i` `d` (masters) does the same without ⌘. New tabs start with
 `panes.layout`, `panes.ratio` and `panes.masters`.
+
+On Linux the ⌘ of this table is Ctrl+Alt (`<Ctrl-Alt-d>`, `<Ctrl-Alt-p>n`), in normal and
+insert mode alike; Super works too in normal mode. Until 3.5.0 it was Alt, which dwm
+(`MODKEY`) and other tiling window managers keep for themselves. Ctrl+Alt+1..9 stay
+with the window manager (dwm's toggleview): `<Ctrl-Alt-t>` then a digit, or Super+digit
+in normal mode, goes to a tab. `<Ctrl-Alt-p>` starts the panes group there, so `:print`
+has no key on Linux.
 
 Tabs work as in qutebrowser: `J`/`K`, `d`, `u`, `gm`, `T`, and the `<Meta-t>` group
 (`n` new, `x` close, `h`/`l` previous/next, `r` rename, `H`/`L` move, `1`–`9`). Panes count
@@ -466,7 +473,7 @@ last one, `:download-retry` retries a failed one.
 
 `:edit-text` (`<Ctrl-e>` in insert mode) opens the focused text field in an editor and
 writes it back each time you save. `:edit-url` edits the URL, `:config-edit` (`<Meta-,>`,
-Linux `<Alt-,>`) edits `config.toml` and reloads it.
+Linux `<Ctrl-Alt-,>`) edits `config.toml` and reloads it.
 
 The editor is `editor.command`. While it is still qutebrowser's default (gvim), Ermine
 picks one:
