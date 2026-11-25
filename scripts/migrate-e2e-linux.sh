@@ -194,7 +194,7 @@ if [[ -z "${E2E_INNER:-}" ]]; then
         CARGO_HOME="$REAL_CARGO_HOME" RUSTUP_HOME="$REAL_RUSTUP_HOME" CEF_PATH="$CACHE/cef" \
         E2E_INNER=1 E2E_T="$T" E2E_WT="$WT" E2E_LOGS="$LOGS" E2E_SCENARIO="$SCENARIO" \
         E2E_NO_ERMINE="$NO_ERMINE" E2E_OLD_PLY="$OLD_PLY" E2E_OLD_KLUDGE="$OLD_KLUDGE" E2E_OLD_YOINK="$OLD_YOINK" \
-        E2E_REAL_HOME="$REAL_HOME" E2E_OLD_TATAMI="$OLD_TATAMI" \
+        E2E_REAL_HOME="$REAL_HOME" E2E_OLD_TATAMI="$OLD_TATAMI" E2E_CACHE="$CACHE" \
         dbus-run-session -- bash "$SELF"
     rc=$?
     # The inner run's counts.
@@ -256,6 +256,8 @@ fi
 # =============================================================================
 T="$E2E_T"
 LOGS="$E2E_LOGS"
+CACHE="$E2E_CACHE"
+WT="$E2E_WT"
 P="$E2E_WT/products"
 START=$(date +%s)
 STARTED=()   # pids this run started directly (Xvfb, keyring, windows)
