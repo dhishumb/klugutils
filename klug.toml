@@ -4,9 +4,11 @@
 # moves it. `requires` are hard minimums klug orders and checks installs by.
 #
 # Paths may start with `~/` (the user's home), `$KLUG_HOME/` (klug's root:
-# $KLUG_HOME when set, else ~/.klugutils) or `$APP_DIR/` (the app folder:
+# $KLUG_HOME when set, else ~/.klugutils), `$APP_DIR/` (the app folder:
 # APP_DIR when set, else the one this machine recorded, else the first
-# writable of `app_dirs`). Sockets and config name both layouts, the old
+# writable of `app_dirs`) or `$XDG_RUNTIME_DIR/` (Linux only: the session's
+# runtime folder, XDG_RUNTIME_DIR else /run/user/<uid>; on macOS such a path
+# names nothing and is left out). Sockets and config name both layouts, the old
 # folder and `$KLUG_HOME/data/<t>` (docs/plans/klug-migrate.md), so snapshot
 # and verify work before and after `klug migrate`; verify treats a path that
 # moved from the old folder to the new one as expected. Per tenant:
@@ -26,6 +28,8 @@
 #              .<bin>.prev, <app>.prev and .<app>.prev (migrate's cleanup)
 #   backup_exclude  what `klug migrate`'s backup leaves out, relative to each
 #              old folder (it still moves with the folder)
+#   converted  [old, new] files in its folder its installer converts: verify
+#              expects the old one gone once the new one is there
 #   keychain   [service, account] items it owns; only their existence is checked
 #   keychain_services  services whose every account it owns (Pluck's Secrets)
 #   keychain_internet_creators  creator codes of internet passwords it saves
@@ -34,8 +38,9 @@
 #              scratch accounts (`<base>-<12 hex>`) never are
 #   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist)
 #   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
-#   sockets    socket paths (XDG_RUNTIME_DIR is unset on macOS, so the
-#              tenants use these)
+#   sockets    socket paths: on macOS the ones in the product's folder; on
+#              Linux Ply, Kludge and Tatami use $XDG_RUNTIME_DIR/<t>/
+#              instead (klug_paths::run_dir), so both are listed
 #   config     files are recorded by mode and sha256; directories by a listing
 #              of their top-level names, modes and sizes (contents never read)
 #   apps       .app bundles (CFBundleShortVersionString, signature)
@@ -74,8 +79,11 @@ build = ["cargo", "build", "--release", "--locked", "--workspace"]
 # older cert exists (scripts/install.sh step "Default identity"), as on the home Mac.
 old_identity = "ply-codesign"
 keychain = [["dev.dhishumb.ply", "db-key"]]      # crates/ply-daemon/src/keystore.rs
-sockets = ["~/.ply/run/sock", "$KLUG_HOME/data/ply/run/sock"]   # crates/ply-daemon/src/sock.rs
+sockets = ["~/.ply/run/sock", "$KLUG_HOME/data/ply/run/sock", "$XDG_RUNTIME_DIR/ply/sock"]   # crates/ply-daemon/src/sock.rs
 config = ["~/.ply/config.toml", "~/.ply", "$KLUG_HOME/data/ply/config.toml", "$KLUG_HOME/data/ply"]
+# 3.x turns 2.x's plaintext session state into the encrypted state.db (Linux:
+# megabox's 2.1.0); the migrate backup keeps the old one.
+converted = [["state.redb", "state.db"]]
 apps = ["$APP_DIR/Plyterm.app"]
 platforms = ["macos", "linux"]                   # linux: works (Secret Service, else a 0600 key file); docs/linux.md
 
@@ -96,7 +104,7 @@ build = ["cargo", "build", "--release", "--locked"]
 backup_exclude = ["models", "slm/out", "slm/base", "slm/venv"]   # ~92 GB of model-building output; it moves with the folder, untouched
 old_identity = "kludge-codesign"
 keychain = [["dev.dhishumb.kludge", "db-key"]]   # crates/kludge-storage/src/key.rs
-sockets = ["~/.kludge/run/server.sock", "$KLUG_HOME/data/kludge/run/server.sock"]   # crates/kludge-core/src/paths.rs
+sockets = ["~/.kludge/run/server.sock", "$KLUG_HOME/data/kludge/run/server.sock", "$XDG_RUNTIME_DIR/kludge/server.sock"]   # crates/kludge-core/src/paths.rs
 config = ["~/.kludge", "$KLUG_HOME/data/kludge"] # its config lives in kludge.db
 platforms = ["macos", "linux"]                   # linux: store key in the Secret Service (gnome-keyring); build needs pkg-config + D-Bus headers
 
@@ -125,7 +133,7 @@ build = ["cargo", "build", "--release", "--locked", "-p", "tatamid", "-p", "tata
 old_identity = "tatami-codesign"
 agents = ["com.vgupta.tatami"]
 # Its three old folders become data/tatami/{config,state,run}.
-sockets = ["~/.tatami/run/sock", "$KLUG_HOME/data/tatami/run/sock"]   # crates/tatami-protocol/src/sock.rs
+sockets = ["~/.tatami/run/sock", "$KLUG_HOME/data/tatami/run/sock", "$XDG_RUNTIME_DIR/tatami/sock"]   # crates/tatami-protocol/src/sock.rs
 config = [
     "~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami",
     "$KLUG_HOME/data/tatami/config/config.toml", "$KLUG_HOME/data/tatami/config/keymaps", "$KLUG_HOME/data/tatami/state",
@@ -198,6 +206,7 @@ old_identity = "pluck-codesign"                  # and hoarder-codesign, which i
 keychain = [["dev.dhishumb.pluck", "db-key"]]
 keychain_services = ["Pluck"]
 agents = ["com.dhishumb.pluck"]
+systemd = ["pluck.service"]                      # Linux: scripts/install-linux.sh
 sockets = ["~/.pluck/pluck.sock", "$KLUG_HOME/data/pluck/pluck.sock"]
 config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json", "$KLUG_HOME/data/pluck"]
 apps = ["$APP_DIR/Pluck.app"]

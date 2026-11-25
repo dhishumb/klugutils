@@ -40,3 +40,10 @@ Run from this checkout (`./klug help` lists everything):
   before the move runs). It lists everything, then asks once. `status`,
   `update` and `migrate` say when it is due.
 - `./klug status`, `plan`, `history`, `snapshot`, `verify`.
+
+On Linux there is no certificate and no password: each installer gets the
+session's `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and `DISPLAY` (run klug
+from a terminal in your X session, so a locked keyring can ask), and the store
+keys go to the Secret Service. An installer that exits 75 changed nothing and
+asks to wait (Ply, while a plyd that can't switch to the new build holds
+shells): klug says so, goes on with the others, and tries it again next run.

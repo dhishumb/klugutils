@@ -68,6 +68,24 @@ pub trait Probe {
     /// seconds), asked with `<ply> daemon shells --before <before> --json`
     /// and `env` over klug's environment; None when it can't say.
     fn ply_shells_before(&self, ply: &Path, before: i64, env: &[(String, String)]) -> Option<bool>;
+
+    /// Linux: whether a Secret Service is on the session bus that `env`
+    /// names (the bus daemon is asked; the keyring itself never is). None
+    /// when it can't tell, and everywhere but Linux.
+    fn secret_service(&self, _env: &[(String, String)]) -> Option<SecretService> {
+        None
+    }
+}
+
+/// Where the Secret Service stands on a session bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretService {
+    /// Something owns `org.freedesktop.secrets` (gnome-keyring, KeePassXC).
+    Running,
+    /// Nobody does, but the bus starts one when asked (D-Bus activation).
+    Activatable,
+    /// Neither.
+    Absent,
 }
 
 /// The real machine.
@@ -245,6 +263,65 @@ impl Probe for System {
             _ => None,
         }
     }
+
+    fn secret_service(&self, env: &[(String, String)]) -> Option<SecretService> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        // Two questions to the bus daemon (org.freedesktop.DBus); nothing
+        // is sent to org.freedesktop.secrets, so no keyring is started,
+        // unlocked or read.
+        let ask = |method: &str, args: &[&str]| -> Option<String> {
+            let mut cmd = Command::new("busctl");
+            cmd.args([
+                "--user",
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                method,
+            ])
+            .args(args);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            match crate::util::capture(cmd, std::time::Duration::from_secs(10)) {
+                Ok((true, text)) => Some(text),
+                _ => None,
+            }
+        };
+        let owned = ask("NameHasOwner", &["s", "org.freedesktop.secrets"])?;
+        if owned.trim() == "b true" {
+            return Some(SecretService::Running);
+        }
+        let names = ask("ListActivatableNames", &[])?;
+        Some(if names.contains("\"org.freedesktop.secrets\"") {
+            SecretService::Activatable
+        } else {
+            SecretService::Absent
+        })
+    }
+}
+
+/// Linux: the pids whose executable is `exe` (`/proc/<pid>/exe`; a binary
+/// replaced since it started counts too). Empty where there is no /proc.
+pub fn running_from(exe: &Path) -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let want = exe.as_os_str().to_string_lossy().into_owned();
+    let mut pids: Vec<u32> = dir
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let link = std::fs::read_link(e.path().join("exe")).ok()?;
+            let link = link.to_string_lossy();
+            let link = link.strip_suffix(" (deleted)").unwrap_or(&link);
+            (link == want).then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
 }
 
 impl System {

@@ -27,10 +27,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::grant;
-use crate::install::{clean, installer_env, kept, record_ok, run_installer};
+use crate::install::{
+    Exit, WAITING, clean, installer_env, kept, record_ok, run_installer, run_installer_exit,
+    say_waiting, session_env,
+};
 use crate::layout::{self, Layout, MIGRATE_ORDER};
 use crate::live::{self, Info, git};
 use crate::manifest::Manifest;
+use crate::probe::SecretService;
 use crate::registry::{Registry, Step};
 use crate::snapshot;
 use crate::util::{
@@ -395,12 +399,101 @@ fn show_items(out: &mut dyn Write, ctx: &Ctx, items: &[Item]) -> Result<()> {
 
 /// The command line an installer runs with, as printed.
 fn shown_command(t: &crate::manifest::Tenant, env: &[(String, String)]) -> String {
-    let vars: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    format!(
-        "{} KLUG=1 {}",
-        vars.join(" "),
-        t.migrate_command().join(" ")
+    let mut vars: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    vars.push("KLUG=1".to_string());
+    format!("{} {}", vars.join(" "), t.migrate_command().join(" "))
+}
+
+/// A regular file someone may run.
+fn is_program(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Linux, `plan migrate`'s preflight: the session every installer gets,
+/// whether a Secret Service is on its bus, and whether a keyring prompt
+/// could show.
+fn plan_session(ctx: &Ctx, out: &mut dyn Write) -> Result<()> {
+    let env = session_env(ctx);
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let shown: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    writeln!(
+        out,
+        "  session: each installer gets {}",
+        if shown.is_empty() {
+            "nothing (no XDG_RUNTIME_DIR, no session bus, no DISPLAY)".to_string()
+        } else {
+            shown.join(" ")
+        }
     )
+    .map_err(w)?;
+    if get("XDG_RUNTIME_DIR").is_none() {
+        writeln!(
+            out,
+            "  session: no XDG_RUNTIME_DIR: Ply's installer can't find a running plyd's socket; run klug from a login session"
+        )
+        .map_err(w)?;
+    }
+    let mut probe_env = ctx.env.clone();
+    probe_env.extend(env.iter().cloned());
+    let ss = if get("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        ctx.probe.secret_service(&probe_env)
+    } else {
+        None
+    };
+    let line = match (get("DBUS_SESSION_BUS_ADDRESS"), ss) {
+        (None, _) => "no session bus: the products that keep a store key (Kludge, Issei, Ply, Yoink, Ermine, Pluck) can't reach the Secret Service; run klug from your X session".to_string(),
+        (Some(_), Some(SecretService::Running)) => {
+            "org.freedesktop.secrets is on the session bus (each store key goes there)".to_string()
+        }
+        (Some(_), Some(SecretService::Activatable)) => {
+            "the session bus starts org.freedesktop.secrets when a product asks (D-Bus activation)".to_string()
+        }
+        (Some(_), Some(SecretService::Absent)) => {
+            "nothing provides org.freedesktop.secrets on the session bus: start gnome-keyring first, else Kludge, Issei and Pluck refuse to make a store key and their installs fail (and roll back)".to_string()
+        }
+        (Some(_), None) => "could not ask the session bus (busctl)".to_string(),
+    };
+    writeln!(out, "  secret service: {line}").map_err(w)?;
+    if get("DISPLAY").is_none() {
+        writeln!(
+            out,
+            "  display: none (DISPLAY is unset, as over ssh): if the login keyring is locked, its unlock prompt can't show and a product waiting for its key gives up and rolls back; run klug migrate from a terminal in your X session"
+        )
+        .map_err(w)?;
+    }
+    Ok(())
+}
+
+/// Linux, `plan migrate`'s step 5: which of the product's programs run
+/// now, and for Ply what its installer does with a running plyd.
+fn plan_running(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    name: &str,
+    t: &crate::manifest::Tenant,
+) -> Result<()> {
+    let mut running = Vec::new();
+    for b in &t.binaries {
+        let path = crate::util::expand(b, &ctx.home);
+        for pid in crate::probe::running_from(&path) {
+            let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
+            running.push(format!("{} (pid {pid})", file.unwrap_or_default()));
+        }
+    }
+    if running.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "     running now: {}", running.join(", ")).map_err(w)?;
+    if name == "ply" {
+        writeln!(
+            out,
+            "     its --migrate switches a running plyd to the new build in place (the shells live). If it finds one that can't switch, it installs nothing, stops nothing and exits {WAITING}: Ply waits, the others go on, and once you restart plyd `klug migrate` again moves it"
+        )
+        .map_err(w)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- plan
@@ -513,6 +606,9 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
             Err(e) => writeln!(out, "  identity: could not look ({e})").map_err(w)?,
         }
     }
+    if ctx.os == "linux" {
+        plan_session(ctx, out)?;
+    }
     let (snap, taken) = snapshot_name(ctx, &reg)?;
     if taken {
         writeln!(
@@ -597,14 +693,30 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
     }
 
     let (app_dir, why) = layout::app_dir(ctx, &m, &reg);
-    let mut env = vec![("SIGN_IDENTITY".to_string(), id.clone())];
-    env.push(("APP_DIR".to_string(), app_dir.display().to_string()));
-    writeln!(
-        out,
-        "5. per product, in order, stopping at the first failure (app folder {} : {why}):",
-        tilde(&app_dir, &ctx.home)
-    )
-    .map_err(w)?;
+    let linux = ctx.os == "linux";
+    if linux {
+        // What the installers get is on the session line above.
+        writeln!(
+            out,
+            "5. per product, in order, stopping at the first failure; one whose installer asks to wait (exit {WAITING}) is reported and the rest go on:"
+        )
+        .map_err(w)?;
+    } else {
+        writeln!(
+            out,
+            "5. per product, in order, stopping at the first failure (app folder {} : {why}):",
+            tilde(&app_dir, &ctx.home)
+        )
+        .map_err(w)?;
+    }
+    let env = if linux {
+        Vec::new()
+    } else {
+        vec![
+            ("SIGN_IDENTITY".to_string(), id.clone()),
+            ("APP_DIR".to_string(), app_dir.display().to_string()),
+        ]
+    };
     let mut n = 0;
     for it in &items {
         if it.work() {
@@ -619,6 +731,9 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
                 shown_command(t, &env)
             )
             .map_err(w)?;
+            if linux {
+                plan_running(ctx, out, &it.name, t)?;
+            }
         } else if it.state == State::Migrated {
             writeln!(out, "  -  {:<7} skipped: already migrated", it.name).map_err(w)?;
         }
@@ -676,7 +791,24 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
         }
     }
     for p in leftovers(ctx, &m, &app_dir)? {
-        writeln!(out, "  remove the leftover {}", tilde(&p, &ctx.home)).map_err(w)?;
+        // A work product's own leftover that is a program: most likely what
+        // runs today (Yoink 1.x's ~/.cargo/bin/yoink), which its installer
+        // removes once the new build runs.
+        let owner = work.iter().find(|it| {
+            m.tenant.get(&it.name).is_some_and(|t| {
+                t.leftovers
+                    .iter()
+                    .any(|l| layout::path(ctx, l, &app_dir) == p)
+            })
+        });
+        let note = match owner {
+            Some(it) if is_program(&p) => format!(
+                " if it is still there ({}'s install from before: its --migrate removes it once the new build runs)",
+                it.name
+            ),
+            _ => String::new(),
+        };
+        writeln!(out, "  remove the leftover {}{note}", tilde(&p, &ctx.home)).map_err(w)?;
     }
     if let (Some(old), _) = layout::recovery_pub(ctx)
         && old.is_file()
@@ -701,6 +833,23 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
         "8. record the run in {root}/registry.db; logs in {root}/logs/<run>/"
     )
     .map_err(w)?;
+    // Products for this machine with nothing here: migrate leaves them,
+    // `klug install` starts them in the new layout.
+    let absent: Vec<&str> = items
+        .iter()
+        .filter(|i| i.installed.is_none() && i.state == State::Skip("not installed".to_string()))
+        .map(|i| i.name.as_str())
+        .collect();
+    if !absent.is_empty() {
+        writeln!(
+            out,
+            "then: {} not installed here; `klug install {}` installs {} (each starts in {root}/data/<t>)",
+            absent.join(" "),
+            absent.join(" "),
+            if absent.len() == 1 { "it" } else { "them" }
+        )
+        .map_err(w)?;
+    }
     if blocked.is_empty() {
         writeln!(out, "klug plan migrate: ready").map_err(w)?;
     } else {
@@ -951,6 +1100,7 @@ fn migrate(
     }
     let total = work.len();
     let mut moved: Vec<String> = Vec::new();
+    let mut waiting: Vec<String> = Vec::new();
     for (i, it) in work.iter().enumerate() {
         let t = m.get(&it.name)?;
         let dir = ctx.repo.join("products").join(&it.name);
@@ -980,18 +1130,26 @@ fn migrate(
             g.enter(ctx, &it.name, t);
         }
         let started = Instant::now();
-        let ran = run_installer(ctx, &dir, &t.migrate_command(), &log, &env);
+        let ran = run_installer_exit(ctx, &dir, &t.migrate_command(), &log, &env);
         let seconds = started.elapsed().as_secs() as i64;
         if let Some(g) = &grants {
             g.leave(out);
         }
         let after = live::installed_version(ctx, t);
         let now = layout::layout(ctx, &it.name).unwrap_or_else(|| it.layout.clone());
+        let waits = matches!(ran, Ok(Exit::Waiting));
         let failure = match (&ran, &after) {
             (Err(e), _) => Some(e.clone()),
-            (Ok(false), _) => Some("its installer failed (it rolls itself back)".to_string()),
-            (Ok(true), None) => Some(format!("{} printed no version", t.version.join(" "))),
-            (Ok(true), Some(_)) if !now.migrated() => Some(format!(
+            // It changed nothing: its folder must be where it was.
+            (Ok(Exit::Waiting), _) if now.present() != it.layout.present() => Some(format!(
+                "its installer asked to wait (exit {WAITING}) but its folder changed"
+            )),
+            (Ok(Exit::Waiting), _) => None,
+            (Ok(Exit::Failed), _) => {
+                Some("its installer failed (it rolls itself back)".to_string())
+            }
+            (Ok(Exit::Ok), None) => Some(format!("{} printed no version", t.version.join(" "))),
+            (Ok(Exit::Ok), Some(_)) if !now.migrated() => Some(format!(
                 "its installer exited 0 but {} is not in {}",
                 it.name,
                 tilde(&now.new, &ctx.home)
@@ -1010,11 +1168,25 @@ fn migrate(
             to_version: after.clone(),
             from_tree: info.row.as_ref().and_then(|r| r.installed_tree.clone()),
             to_tree: Some(info.tree.clone()),
-            result: if failure.is_some() { "failed" } else { "ok" }.to_string(),
+            result: if failure.is_some() {
+                "failed"
+            } else if waits {
+                "waiting"
+            } else {
+                "ok"
+            }
+            .to_string(),
             backup_path,
             log_path: Some(log.display().to_string()),
             seconds,
         })?;
+        if failure.is_none() && waits {
+            say_waiting(ctx, out, &it.name, &log, "migrate")?;
+            kept(out, &it.name, t, &dir);
+            reg.set_state(&it.name, "waiting")?;
+            waiting.push(it.name.clone());
+            continue;
+        }
         if let Some(why) = failure {
             kept(out, &it.name, t, &dir);
             reg.set_state(&it.name, "failed")?;
@@ -1034,6 +1206,9 @@ fn migrate(
             }
             if !moved.is_empty() {
                 writeln!(out, "  migrated and working: {}", moved.join(" ")).map_err(w)?;
+            }
+            if !waiting.is_empty() {
+                writeln!(out, "  waiting: {}", waiting.join(" ")).map_err(w)?;
             }
             let rest: Vec<String> = work_names[i + 1..].to_vec();
             if !rest.is_empty() {
@@ -1085,14 +1260,28 @@ fn migrate(
     }
 
     // 7. cleanup
-    let waiting = unmigrated(ctx, m)?;
-    if !waiting.is_empty() {
+    let left = unmigrated(ctx, m)?;
+    if !left.is_empty() {
         writeln!(
             out,
             "cleanup waits: {} still in the old layout (they read the old folders and recovery.pub); `klug migrate` moves them",
-            waiting.join(" ")
+            left.join(" ")
         )
         .map_err(w)?;
+        if !waiting.is_empty() {
+            writeln!(
+                out,
+                "klug migrate: moved {}; waiting: {} (its installer said why above). Once it is ready, `klug migrate` again moves it (the moved ones are skipped)",
+                if moved.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    moved.join(" ")
+                },
+                waiting.join(" ")
+            )
+            .map_err(w)?;
+            return Ok((0, format!("ok, waiting: {}", waiting.join(" "))));
+        }
         return Ok((0, "ok, cleanup waiting".to_string()));
     }
     cleanup(ctx, out, m, reg)?;
@@ -1287,7 +1476,13 @@ pub fn ply_link(ctx: &Ctx, out: &mut dyn Write, m: &Manifest, reg: &Registry) ->
         .and_then(|t| t.binaries.first())
         .map(|b| crate::util::expand(b, &ctx.home));
     let answer = match (moved_at, ply) {
-        (Some(t), Some(ply)) if ply.exists() => ctx.probe.ply_shells_before(&ply, t + 1, &ctx.env),
+        (Some(t), Some(ply)) if ply.exists() => {
+            // Linux: the session plyd runs in (its socket is under
+            // XDG_RUNTIME_DIR), as the installers get it.
+            let mut env = ctx.env.clone();
+            env.extend(session_env(ctx));
+            ctx.probe.ply_shells_before(&ply, t + 1, &env)
+        }
         _ => None,
     };
     match answer {

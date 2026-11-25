@@ -122,11 +122,17 @@ impl Info {
         }
     }
 
-    /// ok | failed | outside | never. A failed install stays `failed`
-    /// until an install or an adoption succeeds.
+    /// ok | failed | waiting | outside | never | not here. A failed install
+    /// stays `failed`, and one whose installer asked to wait (exit 75)
+    /// `waiting`, until an install or an adoption succeeds. `not here`: not
+    /// for this platform (klug.toml `platforms`), whatever is installed.
     pub fn state(&self) -> String {
-        if self.row.as_ref().is_some_and(|r| r.state == "failed") {
+        if !self.allowed {
+            "not here"
+        } else if self.row.as_ref().is_some_and(|r| r.state == "failed") {
             "failed"
+        } else if self.row.as_ref().is_some_and(|r| r.state == "waiting") {
+            "waiting"
         } else if self.installed.is_none() {
             "never"
         } else if !self.recorded() {

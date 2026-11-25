@@ -166,6 +166,118 @@ fn a_failing_installer_stops_the_run_and_the_next_run_resumes() {
 }
 
 #[test]
+fn a_waiting_installer_is_reported_the_run_goes_on_and_the_next_run_retries_it() {
+    let mut f = Fixture::new();
+    f.set_env("FAKE_WAIT", "b");
+    let (code, out) = f.klug(&["install"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(
+            "waiting: b: its installer changed nothing and asks to be run again later (exit 75"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("run 1 ok, 2 installed; waiting: b (`klug install` again once it is ready)"),
+        "{out}"
+    );
+    assert!(f.ran("a") && !f.ran("b") && f.ran("c"));
+    assert_eq!(f.state("b").0, "waiting");
+    let reg = Registry::open_read(&f.ctx.klug_home).unwrap();
+    assert_eq!(
+        reg.runs().unwrap()[0].result.as_deref(),
+        Some("ok, waiting: b")
+    );
+    let steps = reg.steps(1).unwrap();
+    assert_eq!(
+        steps.iter().find(|s| s.tenant == "b").unwrap().result,
+        "waiting"
+    );
+    drop(reg);
+
+    // The next run tries it again, and says why.
+    f.clear_env("FAKE_WAIT");
+    assert_eq!(f.planned(&[]), ["b"]);
+    let out = f.ok(&["install"]);
+    assert!(out.contains("not installed"), "{out}");
+    assert!(out.contains("run 2 ok, 1 installed"), "{out}");
+    assert_eq!(f.state("b").0, "ok");
+
+    // update: a changed product that waits is retried by the next update,
+    // with the reason.
+    write(&f.product("b").join("README"), "changed\n");
+    f.commit("change b");
+    f.set_env("FAKE_WAIT", "b");
+    let out = f.ok(&["update"]);
+    assert!(out.contains("waiting: b"), "{out}");
+    assert!(
+        out.contains("0 updated; waiting: b (`klug update` again"),
+        "{out}"
+    );
+    f.clear_env("FAKE_WAIT");
+    let out = f.ok(&["update"]);
+    assert!(
+        out.contains("its installer asked to wait last time (installed 2.0.0); trying again"),
+        "{out}"
+    );
+    assert!(out.contains("1 updated"), "{out}");
+    assert_eq!(f.state("b").0, "ok");
+}
+
+#[test]
+fn a_tenant_not_for_this_platform_shows_as_not_here() {
+    let m = MANIFEST.replace("[tenant.b]\n", "[tenant.b]\nplatforms = [\"linux\"]\n");
+    let f = Fixture::with(&m, &[("a", "1.0.0"), ("b", "2.0.0"), ("c", "1.0.0")]);
+    f.outside("b", "2.0.0");
+    assert_eq!(f.state("b").0, "not here");
+    assert_eq!(f.state("a").0, "never");
+}
+
+#[test]
+fn a_runtime_dir_socket_is_in_the_surface_on_linux_only() {
+    let m = MANIFEST.replace(
+        "sockets = [\"~/a.sock\"]",
+        "sockets = [\"~/a.sock\", \"$XDG_RUNTIME_DIR/a/sock\"]",
+    );
+    let mut f = Fixture::with(&m, &[("a", "1.0.0"), ("b", "2.0.0"), ("c", "1.0.0")]);
+    let run = f.root.join("run");
+    std::fs::create_dir_all(run.join("a")).unwrap();
+    let _l = std::os::unix::net::UnixListener::bind(run.join("a/sock")).unwrap();
+    let sockets = |f: &Fixture, name: &str| -> Vec<(String, bool)> {
+        f.ok(&["snapshot", name]);
+        let text = std::fs::read_to_string(f.ctx.klug_home.join(format!("snapshots/{name}.json")))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "socket")
+            .map(|e| {
+                (
+                    e["path"].as_str().unwrap().to_string(),
+                    e["exists"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    // macOS: no runtime folder, so the entry names nothing and is left out.
+    assert_eq!(sockets(&f, "mac"), [("~/a.sock".to_string(), false)]);
+    f.ctx.os = "linux".to_string();
+    assert_eq!(
+        sockets(&f, "linux"),
+        [
+            ("~/a.sock".to_string(), false),
+            ("$XDG_RUNTIME_DIR/a/sock".to_string(), true)
+        ]
+    );
+    // Linux with no XDG_RUNTIME_DIR in a test's isolated context: none is
+    // made up (never the real /run/user/<uid>).
+    f.clear_env("XDG_RUNTIME_DIR");
+    assert_eq!(sockets(&f, "linux2"), [("~/a.sock".to_string(), false)]);
+}
+
+#[test]
 fn a_wrong_version_after_install_is_a_failure() {
     let f = Fixture::new();
     write(&f.product("b").join("VERSION"), "1.9.0");

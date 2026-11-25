@@ -44,6 +44,11 @@ fn reason(info: &Info, pin: &str) -> std::result::Result<String, String> {
     if row.is_some_and(|r| r.state == "failed") {
         return Ok(format!("its last install failed (installed {installed})"));
     }
+    if row.is_some_and(|r| r.state == "waiting") {
+        return Ok(format!(
+            "its installer asked to wait last time (installed {installed}); trying again"
+        ));
+    }
     if !info.recorded() {
         let by_klug = row.is_some_and(|r| r.installed_version.is_some());
         let what = if by_klug {

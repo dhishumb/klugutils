@@ -17,10 +17,11 @@ use crate::registry::{Registry, Step, TenantRow};
 use crate::util::{Result, expand, hostname, now_secs, private_dir, tilde};
 
 /// The environment every installer klug runs gets, besides `KLUG=1`:
-/// - `SIGN_IDENTITY`: the one certificate, when it exists (`always_sign`
-///   for migrate: its preflight made sure it does, or KLUG_SCRATCH=1 makes
-///   the installers sign ad hoc anyway);
-/// - `APP_DIR`: the app folder ([`layout::app_dir`]), recorded on the way.
+/// - macOS: `SIGN_IDENTITY`, the one certificate, when it exists
+///   (`always_sign` for migrate: its preflight made sure it does, or
+///   KLUG_SCRATCH=1 makes the installers sign ad hoc anyway), and
+///   `APP_DIR`, the app folder ([`layout::app_dir`]), recorded on the way;
+/// - Linux: [`session_env`] (no code signing, no .app).
 ///
 /// `KLUG_HOME` is never added: a child inherits it when klug was given one
 /// (a scratch run). Setting it for a real run would make every product
@@ -33,6 +34,9 @@ pub fn installer_env(
     reg: &Registry,
     always_sign: bool,
 ) -> Result<Vec<(String, String)>> {
+    if ctx.os == "linux" {
+        return Ok(session_env(ctx));
+    }
     let mut env = Vec::new();
     let identity = m.identity();
     let sign = always_sign
@@ -49,6 +53,60 @@ pub fn installer_env(
     reg.set_machine("app_dir", &app_dir.display().to_string())?;
     env.push(("APP_DIR".to_string(), app_dir.display().to_string()));
     Ok(env)
+}
+
+/// Linux: the user session the products' daemons run in, set explicitly
+/// for every installer (and for `ply daemon shells`), so an installer finds
+/// the running plyd's socket and swap-status (`$XDG_RUNTIME_DIR/ply`), the
+/// Secret Service on the session bus, and a display for the keyring's
+/// unlock prompt, whatever shell klug was started from:
+/// - `XDG_RUNTIME_DIR`: [`layout::runtime_dir`];
+/// - `DBUS_SESSION_BUS_ADDRESS`: klug's, else `unix:path=<runtime>/bus`
+///   when that socket is there;
+/// - `DISPLAY`: klug's, when set (none is made up).
+///
+/// Empty on macOS.
+pub fn session_env(ctx: &Ctx) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if ctx.os != "linux" {
+        return env;
+    }
+    let runtime = layout::runtime_dir(ctx);
+    if let Some(r) = &runtime {
+        env.push(("XDG_RUNTIME_DIR".to_string(), r.display().to_string()));
+    }
+    let bus = ctx
+        .var("DBUS_SESSION_BUS_ADDRESS")
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            use std::os::unix::fs::FileTypeExt;
+            let sock = runtime.as_ref()?.join("bus");
+            sock.symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket())
+                .then(|| format!("unix:path={}", sock.display()))
+        });
+    if let Some(b) = bus {
+        env.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), b));
+    }
+    if let Some(d) = ctx.var("DISPLAY").filter(|d| !d.is_empty()) {
+        env.push(("DISPLAY".to_string(), d));
+    }
+    env
+}
+
+/// The exit code with which an installer says it changed nothing and asks
+/// to be run again later (EX_TEMPFAIL): Ply on Linux while a plyd that
+/// can't switch builds in place holds shells. klug reports the product as
+/// waiting, goes on with the others, and tries it again on the next run.
+pub const WAITING: i32 = 75;
+
+/// How an installer run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Ok,
+    /// Exit [`WAITING`].
+    Waiting,
+    Failed,
 }
 
 /// Creates `data/<t>` for a product about to be installed for the first
@@ -165,6 +223,17 @@ pub fn run_installer(
     log: &Path,
     extra: &[(String, String)],
 ) -> Result<bool> {
+    run_installer_exit(ctx, dir, cmd, log, extra).map(|e| e == Exit::Ok)
+}
+
+/// [`run_installer`], telling a [`WAITING`] exit from a failure.
+pub fn run_installer_exit(
+    ctx: &Ctx,
+    dir: &Path,
+    cmd: &[String],
+    log: &Path,
+    extra: &[(String, String)],
+) -> Result<Exit> {
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -207,7 +276,11 @@ pub fn run_installer(
     let status = child.wait().map_err(|e| e.to_string())?;
     let _ = t1.join();
     let _ = t2.join();
-    Ok(status.success())
+    Ok(match status.code() {
+        Some(0) => Exit::Ok,
+        Some(WAITING) => Exit::Waiting,
+        _ => Exit::Failed,
+    })
 }
 
 /// After a failed install: its build stays for a retry (the next
@@ -436,6 +509,7 @@ pub fn execute(
     writeln!(out, "run {run}: logs in {}", tilde(&logs, &ctx.home)).map_err(w)?;
 
     let total = plan.steps.len();
+    let mut waiting: Vec<String> = Vec::new();
     for (i, s) in plan.steps.iter().enumerate() {
         let t = m.get(&s.tenant)?;
         let dir = ctx.repo.join("products").join(&s.tenant);
@@ -466,20 +540,29 @@ pub fn execute(
             g.enter(ctx, &s.tenant, t);
         }
         let started = Instant::now();
-        let ran = run_installer(ctx, &dir, t.command(s.upgrade), &log, env);
+        let ran = run_installer_exit(ctx, &dir, t.command(s.upgrade), &log, env);
         let seconds = started.elapsed().as_secs() as i64;
         if let Some(g) = grants {
             g.leave(out);
         }
         let after = live::installed_version(ctx, t);
+        let waits = matches!(ran, Ok(Exit::Waiting));
         let failure = match (&ran, &after) {
             (Err(e), _) => Some(e.clone()),
-            (Ok(false), _) => Some("its installer failed".to_string()),
-            (Ok(true), None) => Some(format!("{} printed no version", t.version.join(" "))),
-            (Ok(true), Some(v)) if v != t.pin() => {
+            (Ok(Exit::Waiting), _) => None,
+            (Ok(Exit::Failed), _) => Some("its installer failed".to_string()),
+            (Ok(Exit::Ok), None) => Some(format!("{} printed no version", t.version.join(" "))),
+            (Ok(Exit::Ok), Some(v)) if v != t.pin() => {
                 Some(format!("installed version is {v}, expected {}", t.pin()))
             }
             _ => None,
+        };
+        let result = if failure.is_some() {
+            "failed"
+        } else if waits {
+            "waiting"
+        } else {
+            "ok"
         };
         reg.add_step(&Step {
             run_id: run,
@@ -488,11 +571,18 @@ pub fn execute(
             to_version: after.clone(),
             from_tree: info.row.as_ref().and_then(|r| r.installed_tree.clone()),
             to_tree: Some(info.tree.clone()),
-            result: if failure.is_some() { "failed" } else { "ok" }.to_string(),
+            result: result.to_string(),
             backup_path: None,
             log_path: Some(log.display().to_string()),
             seconds,
         })?;
+        if waits {
+            say_waiting(ctx, out, &s.tenant, &log, verb)?;
+            kept(out, &s.tenant, t, &dir);
+            reg.set_state(&s.tenant, "waiting")?;
+            waiting.push(s.tenant.clone());
+            continue;
+        }
         if let Some(why) = failure {
             kept(out, &s.tenant, t, &dir);
             reg.set_state(&s.tenant, "failed")?;
@@ -518,14 +608,42 @@ pub fn execute(
         record_ok(ctx, reg, &s.tenant, t, t.pin())?;
         writeln!(out, "  ok: {} {} ({seconds}s)", s.tenant, t.pin()).map_err(w)?;
     }
-    reg.finish_run(run, "ok")?;
     let done = if verb == "update" {
         "updated"
     } else {
         "installed"
     };
-    writeln!(out, "klug: run {run} ok, {total} {done}").map_err(w)?;
+    if waiting.is_empty() {
+        reg.finish_run(run, "ok")?;
+        writeln!(out, "klug: run {run} ok, {total} {done}").map_err(w)?;
+    } else {
+        reg.finish_run(run, &format!("ok, waiting: {}", waiting.join(" ")))?;
+        writeln!(
+            out,
+            "klug: run {run} ok, {} {done}; waiting: {} (`klug {verb}` again once it is ready)",
+            total - waiting.len(),
+            waiting.join(" ")
+        )
+        .map_err(w)?;
+    }
     Ok(0)
+}
+
+/// The line for a product whose installer exited [`WAITING`]; its own
+/// reason was on the terminal and is in its log.
+pub fn say_waiting(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    name: &str,
+    log: &Path,
+    verb: &str,
+) -> Result<()> {
+    writeln!(
+        out,
+        "  waiting: {name}: its installer changed nothing and asks to be run again later (exit {WAITING}; why is above and in {}). The others go on; `klug {verb}` again tries it",
+        tilde(log, &ctx.home)
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// `klug adopt`: records what is installed when it is the pinned version.
@@ -556,9 +674,22 @@ pub fn adopt(ctx: &Ctx, out: &mut dyn Write, only: &[String]) -> Result<i32> {
             None => writeln!(out, "  {n}: not installed, nothing to adopt").map_err(w)?,
             Some(v) if v != t.pin() => {
                 refused = true;
+                // Still in its old folder: migrate's --migrate upgrades it
+                // and moves the folder in one step.
+                let how = match layout::layout(ctx, n).map(|l| (l.present(), l.new)) {
+                    Some((olds, new)) if !olds.is_empty() => format!(
+                        "`klug migrate` upgrades it and moves {} into {}",
+                        olds.iter()
+                            .map(|p| tilde(p, &ctx.home))
+                            .collect::<Vec<_>>()
+                            .join(" + "),
+                        tilde(&new, &ctx.home)
+                    ),
+                    _ => format!("`klug install {n}` installs the pin"),
+                };
                 writeln!(
                     out,
-                    "  {n}: installed {v} is not the pin {}; not adopted (`klug install {n}` installs the pin)",
+                    "  {n}: installed {v} is not the pin {}; not adopted ({how})",
                     t.tag
                 )
                 .map_err(w)?;

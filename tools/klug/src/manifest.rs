@@ -65,6 +65,12 @@ pub struct Tenant {
     /// again).
     #[serde(default)]
     pub backup_exclude: Vec<String>,
+    /// Files its installer converts into another, as [old, new] names in
+    /// its folder (Ply 3.x turns 2.x's plaintext `state.redb` into the
+    /// encrypted `state.db`): verify expects the old one gone once the new
+    /// one is there, after klug ran the installer.
+    #[serde(default)]
+    pub converted: Vec<(String, String)>,
     pub old_identity: Option<String>,
     #[serde(default)]
     pub keychain: Vec<(String, String)>,
@@ -323,6 +329,24 @@ mod tests {
             ["ErMn"]
         );
         assert!(!m.get("tatami").unwrap().has_keychain_items());
+        // Linux: Ply's and Kludge's sockets are in the session's runtime
+        // folder; Pluck runs as a systemd user unit.
+        assert!(ply.sockets.iter().any(|s| s == "$XDG_RUNTIME_DIR/ply/sock"));
+        assert!(
+            m.get("kludge")
+                .unwrap()
+                .sockets
+                .iter()
+                .any(|s| s == "$XDG_RUNTIME_DIR/kludge/server.sock")
+        );
+        assert_eq!(m.get("pluck").unwrap().systemd, ["pluck.service"]);
+        assert_eq!(
+            ply.converted,
+            [("state.redb".to_string(), "state.db".to_string())]
+        );
+        for n in ["ply", "kludge", "issei", "ermine", "yoink", "pluck"] {
+            assert!(m.get(n).unwrap().allowed_on("linux"), "{n}");
+        }
         assert!(m.get("ply").unwrap().has_keychain_items());
     }
 

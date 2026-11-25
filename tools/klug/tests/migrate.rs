@@ -51,7 +51,9 @@ new="$KLUG_HOME/data/$name"
 if [ -d "$new" ]; then echo "$mode" >> "$HOME/saw-new-$name"; fi
 echo "SIGN_IDENTITY=${SIGN_IDENTITY:-} APP_DIR=${APP_DIR:-}" > "$HOME/env-$name"
 echo "${KLUG_HOME-unset}" > "$HOME/klughome-$name"
+echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-} DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-} DISPLAY=${DISPLAY:-}" > "$HOME/session-$name"
 if [ "${FAKE_FAIL:-}" = "$name" ]; then echo "failing on purpose" >&2; exit 3; fi
+if [ "${FAKE_WAIT:-}" = "$name" ]; then echo "plyd holds 2 shells; waiting" >&2; exit 75; fi
 moved=""
 undo() {
   for e in $moved; do
@@ -643,6 +645,150 @@ fn tree(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     }
     v.sort();
     v
+}
+
+#[test]
+fn a_waiting_product_is_reported_the_others_move_and_the_next_run_moves_it() {
+    let mut f = fixture();
+    seed(&f);
+    let h = f.home().to_path_buf();
+    f.set_env("FAKE_WAIT", "ply");
+    let (code, out) = f.klug(&["migrate", "--allow-untagged"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(
+            "waiting: ply: its installer changed nothing and asks to be run again later (exit 75"
+        ),
+        "{out}"
+    );
+    // Its installer ran (and waited); the one after it still ran.
+    assert_eq!(migrated_order(&f), ORDER, "{out}");
+    assert!(data(&f, "pluck").join("config.json").is_file());
+    assert!(h.join(".ply").is_dir() && !is_link(&h.join(".ply")));
+    assert!(!data(&f, "ply").exists());
+    assert!(
+        out.contains("cleanup waits: ply still in the old layout"),
+        "{out}"
+    );
+    assert!(
+        out.contains("klug migrate: moved issei kludge ermine yoink tatami pluck; waiting: ply"),
+        "{out}"
+    );
+    // Nothing a product not yet moved reads was removed.
+    assert!(h.join(".config/dhishumb/recovery.pub").is_file());
+    let reg = Registry::open_read(root(&f)).unwrap();
+    let run = reg.runs().unwrap()[0].clone();
+    assert_eq!(run.result.as_deref(), Some("ok, waiting: ply"));
+    let steps = reg.steps(run.id).unwrap();
+    assert_eq!(
+        steps.iter().find(|s| s.tenant == "ply").unwrap().result,
+        "waiting"
+    );
+    drop(reg);
+    assert_eq!(f.state("ply").0, "waiting");
+
+    // Ready: the next run moves it, skips the moved ones, and cleans up.
+    f.clear_env("FAKE_WAIT");
+    let out = f.ok(&["migrate", "--allow-untagged"]);
+    assert!(data(&f, "ply").join("config.toml").is_file(), "{out}");
+    assert!(is_link(&h.join(".ply")));
+    let mut again = ORDER.to_vec();
+    again.push("ply");
+    assert_eq!(migrated_order(&f), again, "{out}");
+    assert!(out.contains("cleanup:"), "{out}");
+    assert!(!h.join(".config/dhishumb/recovery.pub").exists(), "{out}");
+    assert_eq!(f.state("ply").0, "ok");
+}
+
+#[test]
+fn on_linux_installers_get_the_session_and_no_signing() {
+    let mut f = fixture();
+    seed(&f);
+    f.ctx.os = "linux".to_string();
+    let run = f.root.join("run").display().to_string();
+    f.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
+    f.set_env("DISPLAY", ":77");
+    let out = f.ok(&["plan", "migrate"]);
+    for want in [
+        format!(
+            "session: each installer gets XDG_RUNTIME_DIR={run} DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus DISPLAY=:77"
+        ),
+        "secret service: could not ask the session bus".to_string(),
+        "identity: skipped (KLUG_SCRATCH=1".to_string(),
+        "one whose installer asks to wait (exit 75) is reported and the rest go on".to_string(),
+        "(cd products/ply && KLUG=1 scripts/install.sh --migrate)".to_string(),
+    ] {
+        assert!(out.contains(&want), "missing {want:?} in:\n{out}");
+    }
+    assert!(
+        !out.contains("SIGN_IDENTITY") && !out.contains("APP_DIR"),
+        "{out}"
+    );
+    assert!(!out.contains("display: none"), "{out}");
+    assert!(!out.contains("not installed here"), "{out}");
+
+    let out = f.ok(&["migrate", "--allow-untagged"]);
+    for n in ORDER {
+        assert_eq!(
+            std::fs::read_to_string(f.home().join(format!("env-{n}")))
+                .unwrap()
+                .trim(),
+            "SIGN_IDENTITY= APP_DIR=",
+            "{n}: {out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.home().join(format!("session-{n}")))
+                .unwrap()
+                .trim(),
+            format!(
+                "XDG_RUNTIME_DIR={run} DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus DISPLAY=:77"
+            ),
+            "{n}"
+        );
+    }
+    // No .app folder is recorded on Linux.
+    let reg = Registry::open_read(root(&f)).unwrap();
+    assert_eq!(reg.machine("app_dir").unwrap(), None);
+    drop(reg);
+
+    // No DISPLAY: the plan says what that means for a locked keyring.
+    f.clear_env("DISPLAY");
+    let out = f.ok(&["plan", "migrate"]);
+    assert!(out.contains("display: none (DISPLAY is unset"), "{out}");
+}
+
+#[test]
+fn adopt_points_an_old_layout_product_below_its_pin_at_migrate() {
+    let f = fixture();
+    seed(&f);
+    f.outside("ply", "2.1.0");
+    let (code, out) = f.klug(&["adopt", "ply"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(&format!(
+            "ply: installed 2.1.0 is not the pin v3.12.0; not adopted (`klug migrate` upgrades it and moves ~/.ply into {})",
+            klug::util::tilde(&data(&f, "ply"), f.home())
+        )),
+        "{out}"
+    );
+    // At the pin it is adopted; with no old folder the hint is install.
+    // plan migrate names what isn't installed and how to install it.
+    std::fs::remove_file(f.home().join("bin/pluck")).unwrap();
+    std::fs::remove_dir_all(f.home().join(".pluck")).unwrap();
+    let out = f.ok(&["plan", "migrate"]);
+    assert!(
+        out.contains("then: pluck not installed here; `klug install pluck` installs it"),
+        "{out}"
+    );
+    let out = f.ok(&["adopt", "kludge"]);
+    assert!(out.contains("kludge: adopted 8.8.0"), "{out}");
+    std::fs::remove_dir_all(f.home().join(".config/issei")).unwrap();
+    f.outside("issei", "3.0.0");
+    let (_, out) = f.klug(&["adopt", "issei"]);
+    assert!(
+        out.contains("not adopted (`klug install issei` installs the pin)"),
+        "{out}"
+    );
 }
 
 #[test]

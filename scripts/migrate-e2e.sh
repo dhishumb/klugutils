@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # migrate-e2e.sh: `klug migrate` end to end in a scratch HOME, on the real
 # installers and real (debug) binaries (docs/plans/klug-migrate.md, wave 4).
+# This is the macOS rehearsal; on Linux it hands over to
+# scripts/migrate-e2e-linux.sh (its own options: see its --help).
 #
 #   scripts/migrate-e2e.sh [--products issei,kludge,...] [--scenario a|b|both]
 #                          [--log-dir DIR] [--keep-build]
@@ -54,6 +56,8 @@
 set -uo pipefail
 
 WT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# Linux has its own rehearsal (docs/plans/linux-wave-1.md, Design 9).
+if [[ "$(uname -s)" == Linux ]]; then exec "$WT/scripts/migrate-e2e-linux.sh" "$@"; fi
 ORDER=(issei kludge ermine yoink tatami ply pluck)
 START=$(date +%s)
 

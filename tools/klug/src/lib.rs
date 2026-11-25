@@ -224,6 +224,12 @@ usage: klug <command> [args]
   verify [name]            compare the surface with a snapshot (default the newest)
   sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
 
+An installer that exits 75 changed nothing and asks to wait (Ply on Linux, while
+a plyd that can't switch to the new build in place holds shells): install,
+update and migrate report that product as waiting, go on with the others, and
+try it again on the next run. On Linux each installer gets the session's
+XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS and DISPLAY.
+
 On macOS, update, install and migrate ask your login keychain password (usually
 your Mac login password) once, at the terminal, when a product they install keeps
 Keychain items: each new build is then added to its items' access, so no Keychain

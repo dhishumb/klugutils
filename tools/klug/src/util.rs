@@ -208,6 +208,8 @@ pub fn local_date() -> String {
         .unwrap_or_else(|| date(now_secs()))
 }
 
+/// `hostname -s`; else (Arch has no hostname(1) by default) the kernel's
+/// name up to its first dot; else `unknown`.
 pub fn hostname() -> String {
     Command::new("hostname")
         .arg("-s")
@@ -216,6 +218,12 @@ pub fn hostname() -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|h| !h.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().split('.').next().unwrap_or("").to_string())
+                .filter(|h| !h.is_empty())
+        })
         .unwrap_or_else(|| "unknown".to_string())
 }
 

@@ -14,4 +14,6 @@ From the freeze (2026-11-20), each product is developed in `products/<t>` and re
 
 A product's signing helper calls `"${KLUG_GRANT:-:}" <signed path> || true` right after each successful codesign (a no-op outside klug), and klug.toml names the product's Keychain items (`keychain`, `keychain_services`, `keychain_internet_creators`). A new product with Keychain items does both, or each of its builds asks the Keychain once per item.
 
+**The rehearsals are the gate for a change that touches klug, klug.toml or a product's `--migrate`:** `scripts/migrate-e2e.sh` on the Mac, and the same command on megabox (Linux), where it hands over to `scripts/migrate-e2e-linux.sh`: megabox's versions (Ply 2.1.0, Kludge 5.5.0, Ermine 3.5.0, Yoink 1.2.0) migrated and updated to this checkout in a scratch HOME, on a D-Bus session and gnome-keyring of its own and Xvfb, with Issei and Pluck as fresh installs, plus a run where Ply waits (exit 75). Both must pass before a tag.
+
 `klug sync` is retired for a product once it's in `klug.toml`'s `moved`; the mirror guard lets commits to `products/<t>` through.

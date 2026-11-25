@@ -183,15 +183,52 @@ pub fn moves(ctx: &Ctx, m: &Manifest) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// A klug.toml path: `$KLUG_HOME/x` (the root), `$APP_DIR/x` (the app
-/// folder), `~/x` (the home), else as given.
+/// folder), `$XDG_RUNTIME_DIR/x` ([`runtime_dir`]), `~/x` (the home), else as
+/// given. A `$XDG_RUNTIME_DIR/` path with no runtime folder here (macOS, or
+/// none on Linux) is returned as written, a relative path nothing is at:
+/// [`path_here`] says None for it.
 pub fn path(ctx: &Ctx, s: &str, app_dir: &Path) -> PathBuf {
-    if let Some(rest) = s.strip_prefix("$KLUG_HOME/") {
+    path_here(ctx, s, app_dir).unwrap_or_else(|| PathBuf::from(s))
+}
+
+/// [`path`], or None for a `$XDG_RUNTIME_DIR/` path on a machine without
+/// one (it names nothing here: snapshot leaves it out).
+pub fn path_here(ctx: &Ctx, s: &str, app_dir: &Path) -> Option<PathBuf> {
+    Some(if let Some(rest) = s.strip_prefix("$KLUG_HOME/") {
         ctx.klug_home.join(rest)
     } else if let Some(rest) = s.strip_prefix("$APP_DIR/") {
         app_dir.join(rest)
+    } else if let Some(rest) = s.strip_prefix("$XDG_RUNTIME_DIR/") {
+        runtime_dir(ctx)?.join(rest)
     } else {
         expand(s, &ctx.home)
+    })
+}
+
+/// Linux: the session's runtime folder, where Ply and Kludge keep their
+/// sockets (klug_paths::run_dir). `XDG_RUNTIME_DIR` when set; else, for a
+/// real run (not KLUG_SCRATCH=1, not a test's isolated context),
+/// `/run/user/<uid>` when that is this user's folder: what the user's
+/// daemons were started with, even when klug runs from a shell that lost
+/// the variable (su, cron, `env -i`). None on macOS, where no product
+/// keeps a socket there.
+pub fn runtime_dir(ctx: &Ctx) -> Option<PathBuf> {
+    if ctx.os != "linux" {
+        return None;
     }
+    if let Some(d) = ctx.var("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    if ctx.isolated || scratch(ctx) {
+        return None;
+    }
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let d = PathBuf::from(format!("/run/user/{uid}"));
+    use std::os::unix::fs::MetadataExt;
+    d.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid)
+        .then_some(d)
 }
 
 /// Whether this process may write in `dir` (access(2): nothing is written).

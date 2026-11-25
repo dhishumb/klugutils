@@ -137,13 +137,14 @@ impl Answers for Script {
 
 /// The fake installer: builds into target/, installs $HOME/bin/<name>
 /// printing the version in VERSION, notes that it ran. FAKE_FAIL=<name>
-/// makes it fail.
+/// makes it fail; FAKE_WAIT=<name> makes it ask to wait (exit 75).
 pub const INSTALLER: &str = r#"#!/bin/sh
 set -e
 name=$(basename "$(pwd)")
 v=$(cat VERSION)
 echo "fake installer: $name $v $*"
 if [ "${FAKE_FAIL:-}" = "$name" ]; then echo "failing on purpose" >&2; exit 3; fi
+if [ "${FAKE_WAIT:-}" = "$name" ]; then echo "waiting on purpose" >&2; exit 75; fi
 mkdir -p target/release "$HOME/bin"
 echo built > "target/release/$name"
 printf '#!/bin/sh\necho "%s %s"\n' "$name" "$v" > "$HOME/bin/$name"

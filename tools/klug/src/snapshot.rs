@@ -401,7 +401,11 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
             }
         }
         for s in &t.sockets {
-            entries.push(socket_entry(tenant, s, &expand(s)));
+            // `$XDG_RUNTIME_DIR/...` names nothing where there is no
+            // runtime folder (macOS): left out, as if not listed.
+            if let Some(p) = layout::path_here(ctx, s, &app_dir) {
+                entries.push(socket_entry(tenant, s, &p));
+            }
         }
         for c in &t.config {
             entries.push(config_entry(tenant, c, &expand(c)));
@@ -529,9 +533,14 @@ fn short(h: &Option<String>) -> String {
 /// Compares one entry. Gone is a failure; appeared is noted. `relaxed`:
 /// klug itself installed this tenant since the snapshot, so a new version
 /// and a rewritten LaunchAgent are expected.
-fn compare(before: &Entry, now: &Entry, relaxed: bool, moved: bool, d: &mut Diff) {
+fn compare(before: &Entry, now: &Entry, relaxed: bool, moved: bool, x: &Expect, d: &mut Diff) {
     let key = before.key();
-    let (fails, expect) = changes(before, now, relaxed, moved);
+    let converted = x
+        .converted
+        .get(before.tenant())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let (fails, expect) = changes_with(before, now, relaxed, moved, converted);
     d.failures
         .extend(fails.into_iter().map(|f| format!("{key}: {f}")));
     d.expected
@@ -597,7 +606,20 @@ fn kept_aside<'a>(
 /// ran this tenant's installer since the snapshot, so a folder or file it
 /// tightened (0755 -> 0700, 0644 -> 0600: no permission added) and a file
 /// it kept aside as `<name>.pre-<version>` are expected too.
+#[cfg(test)]
 fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<String>, Vec<String>) {
+    changes_with(before, now, relaxed, moved, &[])
+}
+
+/// [`changes`], with the tenant's klug.toml `converted` pairs: an old file
+/// gone where its installer wrote the new one is expected when relaxed.
+fn changes_with(
+    before: &Entry,
+    now: &Entry,
+    relaxed: bool,
+    moved: bool,
+    converted: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
     let mut fails: Vec<String> = Vec::new();
     let mut expect: Vec<String> = Vec::new();
     if before.kind() != now.kind() && !(before.exists() && now.exists()) {
@@ -817,6 +839,14 @@ fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<Stri
                         (None, Some(kept)) if relaxed => expect.push(format!(
                             "{n} is gone (its installer kept it as {kept})"
                         )),
+                        (None, None)
+                            if relaxed
+                                && let Some((_, new)) = converted
+                                    .iter()
+                                    .find(|(old, new)| old == n && now.contains_key(new.as_str())) =>
+                        {
+                            expect.push(format!("{n} is gone (its installer converted it into {new})"))
+                        }
                         _ => fails.push(format!("{n} is gone")),
                     },
                     Some(b) => {
@@ -860,6 +890,9 @@ pub struct Expect {
     /// Tenants klug installed since the snapshot: version changes and
     /// rewritten LaunchAgents are expected.
     pub upgraded: BTreeSet<String>,
+    /// Per tenant, klug.toml's `converted` (old file, the file its
+    /// installer converts it into).
+    pub converted: BTreeMap<String, Vec<(String, String)>>,
 }
 
 /// Diffs two surfaces: failures and expected differences.
@@ -880,11 +913,11 @@ fn diff(before: &[Entry], now: &[Entry], x: &Expect) -> Diff {
                 "{key}: moved to {}",
                 mv.moveable_path().unwrap_or("?")
             ));
-            compare(b, mv, relaxed, true, &mut d);
+            compare(b, mv, relaxed, true, x, &mut d);
             continue;
         }
         match here {
-            Some(n) => compare(b, n, relaxed, false, &mut d),
+            Some(n) => compare(b, n, relaxed, false, x, &mut d),
             None => d.failures.push(format!(
                 "{key}: no longer checked (klug.toml or selection changed)"
             )),
@@ -958,6 +991,12 @@ pub fn verify(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32>
             Some(r) => reg.installed_since(r)?,
             None => BTreeSet::new(),
         },
+        converted: m
+            .tenant
+            .iter()
+            .filter(|(_, t)| !t.converted.is_empty())
+            .map(|(n, t)| (n.clone(), t.converted.clone()))
+            .collect(),
     };
     let d = diff(&snap.entries, &now, &x);
     for e in &d.expected {
@@ -1041,6 +1080,35 @@ mod tests {
             mode: Some(mode.to_string()),
             items,
         }
+    }
+
+    /// Ply 2.1.0 -> 3.x on Linux: 2.x's plaintext state.redb becomes the
+    /// encrypted state.db and is gone. Expected only for a `converted` pair
+    /// whose new file is there, after klug ran the installer.
+    #[test]
+    fn a_converted_file_is_expected_only_with_its_successor_and_the_installer() {
+        let before = dir(
+            "0700",
+            vec![file("state.redb", "644"), file("notes", "600")],
+        );
+        let after = dir("0700", vec![file("state.db", "600"), file("notes", "600")]);
+        let conv = [("state.redb".to_string(), "state.db".to_string())];
+        let (fails, expect) = changes_with(&before, &after, true, false, &conv);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert!(
+            expect.contains(
+                &"state.redb is gone (its installer converted it into state.db)".to_string()
+            ),
+            "{expect:?}"
+        );
+        // Not run by klug, no pair, or no successor: a loss.
+        let (fails, _) = changes_with(&before, &after, false, false, &conv);
+        assert_eq!(fails, ["state.redb is gone"]);
+        let (fails, _) = changes_with(&before, &after, true, false, &[]);
+        assert_eq!(fails, ["state.redb is gone"]);
+        let lost = dir("0700", vec![file("notes", "600")]);
+        let (fails, _) = changes_with(&before, &lost, true, false, &conv);
+        assert_eq!(fails, ["state.redb is gone"]);
     }
 
     /// Yoink 2.0.0 through `klug update`: 1.x's vault.yoink kept as
