@@ -138,6 +138,18 @@ pub enum RawKeyEvent {
     },
 }
 
+/// Which keys the reactor wants to see next. macOS taps every key and
+/// asks per key; a backend that must grab keys ahead of time (X11) grabs
+/// exactly these, and is told whenever the answer changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyScope {
+    /// Only these chords; every other key belongs to the focused app.
+    Chords(Vec<tatami_keymap::KeyChord>),
+    /// Every key: a mode, the overview, a prompt or a pinned sheet has
+    /// the keyboard.
+    All,
+}
+
 /// Answered synchronously inside the event tap callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyDisposition {
@@ -341,6 +353,17 @@ pub trait Platform {
     ) -> Result<(), PlatformError>;
     /// Activate the owning app, raise the window, make it main.
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError>;
+    /// Whether a `raise` is answered by a `WindowFocused` for the
+    /// window. macOS reports the focus it was asked for; an X window
+    /// manager moves the focus itself and has nothing to hear back.
+    fn raise_echoes(&self) -> bool {
+        true
+    }
+    /// Bring the window above the others without meaning to focus it
+    /// (an accordion's z-order). The default can only `raise`.
+    fn lift(&self, w: WindowHandle) -> Result<(), PlatformError> {
+        self.raise(w)
+    }
     fn set_minimized(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
     /// Enter or leave macOS native fullscreen (`AXFullScreen`). The app
     /// animates to or from its Space; the frame events follow.
@@ -379,4 +402,14 @@ pub trait Platform {
     /// monitor brings the pointer along, so "act where the pointer is" and
     /// the keys agree.
     fn warp_mouse(&self, p: tatami_protocol::Point);
+    /// The keys the reactor wants from now on; see `KeyScope`. `leader`
+    /// comes along for a backend that also owns the mouse: leader+drag
+    /// moves and resizes a window there.
+    fn set_key_scope(&mut self, _scope: &KeyScope, _leader: tatami_keymap::Mods) {}
+    /// The key a hardware keycode names. Keycodes are the platform's own
+    /// (`kVK_*` on macOS, X keycodes on X11); the default is the macOS
+    /// table, which is also what the fake speaks.
+    fn keyname(&self, keycode: u16) -> Option<tatami_keymap::KeyName> {
+        tatami_keymap::keycode::mac::keyname_from_keycode(keycode)
+    }
 }

@@ -5,7 +5,8 @@ version.workspace = true
 license.workspace = true
 authors.workspace = true
 
-[dependencies]
+# macOS only: elsewhere the crate is empty (see `tatami-x11`).
+[target.'cfg(target_os = "macos")'.dependencies]
 nix = { workspace = true }
 tatami-core = { workspace = true }
 tatami-protocol = { workspace = true }

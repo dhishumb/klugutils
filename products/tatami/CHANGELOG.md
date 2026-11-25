@@ -6,6 +6,74 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Linux, on X11.** tatami was macOS only: every crate but one was
+  already free of macOS types, and that one could not build anywhere
+  else. A new backend crate, `tatami-x11`, implements the same
+  `Platform` trait on x11rb (pure Rust, no Xlib, no `unsafe`), so the
+  same reactor, commands, config, keymap, sheet, overview, profiles and
+  hot swap run as a non-reparenting X window manager in dwm's place
+  (`exec tatamid` from `~/.xinitrc`). Bound chords are passive key grabs,
+  the leader held alone is read from XKB, and a mode, the overview or a
+  prompt grabs the keyboard; the reactor says which through a new
+  `Platform::set_key_scope`. A hidden workspace's windows are unmapped
+  rather than parked in a corner. Clicks focus, `_NET_ACTIVE_WINDOW` is
+  honoured (a launcher can raise a window on a hidden workspace), an
+  app's own fullscreen fills the monitor without gaps or border, dialogs
+  and fixed-size windows float, and monitors are known by their EDID.
+  With the leader held, the left button drags a window and the right
+  button resizes it; a float stays where it is put and a tile swaps or
+  snaps back, as on macOS (`set_key_scope` passes the leader along).
+  The sheet is drawn with fontdue into an ARGB window. With no menu bar,
+  the status text goes to the root window's name and to a pill at the
+  bottom of the monitor that is up only during a sticky mode (or a
+  failure message) and for a moment after a workspace switch. A hot swap
+  is an `exec` there, since two window managers cannot hold one display.
+  `scripts/smoke-x11.sh` checks all of it in a headless server. Not
+  there yet: `[border]` and font
+  options, `tatami service` and `scripts/install.sh` for Linux.
+- **An X server crash costs one login.** When the server dies it takes
+  every window with it, and the saved layout used to be all that was
+  left. The X11 backend now keeps the command line of every process
+  that has a window (`x11-commands` in the state directory), so the
+  restore tatami already does after a restart can start them again: by
+  window class, one command per process, each window back on its
+  workspace as it appears. `tatami quit` ends the session on purpose
+  and leaves a mark, so the next start brings nothing back.
+  `restore.ignore` and `restore.launch_apps` apply as on macOS.
+- **`info` (`alt+i`): something to read, then gone.** A desk with no
+  bar and no panel has nowhere to show the time, the load or the
+  network, and a panel that is always there is exactly what was not
+  wanted. `info` runs the command under `[info] command` and shows its
+  output on the sheet, one `label<TAB>value` line per row, again every
+  `refresh_ms` while it is open; any key closes it. tatami collects no
+  statistics itself: `scripts/sysinfo.sh` is a starting point for Linux.
+
+### Fixed
+
+- **Programs started with `exec-and-forget` no longer leave a zombie
+  behind.** The daemon started them and never waited; under launchd
+  that went unnoticed, but as a session's window manager it would have
+  collected one per program ever launched. The shell now backgrounds
+  the command and exits, so the command belongs to init.
+- **`quit` is answered before the daemon goes.** The reply was written
+  by a connection thread the exiting process could overtake, and the
+  CLI then reported a closed connection for a quit that had worked.
+- **X11: an accordion no longer trades the focus back and forth for
+  ever.** Every raise the core asked for came back as a focus event, and
+  two of those in one batch had each answer the other without end: the
+  daemon and the X server spun, and nothing else got a turn. A focus the
+  core asked for is no longer reported back to it, and an accordion's
+  stacking order is set without moving the focus at all.
+- **Linux: reloading the config no longer sets off another reload.**
+  inotify reports a file being read, so one reload caused the next every
+  150 ms. The watcher now reloads only when the files changed.
+- **A binding's `exec-and-forget` keeps its quotes.** The shell text of a
+  config binding lost its quotes on the way to the shell, so
+  `open -a "Google Chrome"` asked for an app named `Google`, and a quoted
+  `'#222222'` became a comment. It now reaches the shell as written.
+
 ## [1.5.0] - 2026-11-24
 
 ### Changed

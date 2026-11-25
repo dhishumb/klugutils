@@ -35,6 +35,7 @@
 
 "alt+/" = "help"
 "alt+o" = "overview"                             # the desk: every monitor, workspace and window
+"alt+i" = "info"                                 # the `[info] command`'s output (system stats) on the sheet
 # Next / previous tile in tree order, wrapping: the "just give me the other
 # window" keys when you don't want to think about direction.
 "alt+n" = "focus dfs-next"

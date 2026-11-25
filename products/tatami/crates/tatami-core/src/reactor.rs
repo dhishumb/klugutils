@@ -21,9 +21,7 @@ use std::time::{Duration, Instant};
 
 use slotmap::SlotMap;
 use tatami_config::Config;
-use tatami_keymap::{
-    KeyChord, KeyInput, KeyName, KeyState, Keymap, Level, OverlayChange, keyname_from_keycode,
-};
+use tatami_keymap::{KeyChord, KeyInput, KeyName, KeyState, Keymap, Level, OverlayChange};
 use tatami_protocol::{Action, IpcEvent, Layout, MonitorTarget, Rect, Response, WindowHandle};
 use tatami_state::SavedState;
 
@@ -31,8 +29,9 @@ use crate::ids::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::{self, Gaps, Insets, Placement};
 use crate::parking::{self, Corner};
 use crate::platform::{
-    AppInfo, KeyDisposition, LiveWindow, MenuItem, Mods, MonitorInfo, OverlayContent, OverlayRow,
-    Platform, PlatformError, PlatformEvent, RawKeyEvent, SetOrder, WindowInfo, distinct_screens,
+    AppInfo, KeyDisposition, KeyScope, LiveWindow, MenuItem, Mods, MonitorInfo, OverlayContent,
+    OverlayRow, Platform, PlatformError, PlatformEvent, RawKeyEvent, SetOrder, WindowInfo,
+    distinct_screens,
 };
 use crate::tree::Tree;
 use crate::window::{Window, WindowKind};
@@ -73,6 +72,18 @@ pub enum Outcome {
         saved: Option<Box<SavedState>>,
         to: String,
     },
+    /// `info`: run this command (off the main thread) and hand its
+    /// output back with `set_info_text`.
+    Info(String),
+}
+
+/// The `info` sheet while it is open.
+struct InfoSheet {
+    /// `(label, value)` per line of the command's output so far.
+    rows: Vec<(String, String)>,
+    /// When to run the command again; `None` while a run is out, or
+    /// when it runs only once.
+    next: Option<Instant>,
 }
 
 /// Frame-transaction verify delays after attempt 1, 2 and 3.
@@ -288,6 +299,9 @@ pub struct Reactor<P: Platform> {
     key_queue: Vec<Action>,
     overlay_pending: Option<OverlayChange>,
     reported_mode: Option<String>,
+    /// What the platform was last told to grab: (every key, the mode).
+    /// `None` after a keymap change, so the next `finish` tells it again.
+    key_scope: Option<(bool, Option<String>)>,
     status: String,
     menu: Vec<MenuItem>,
     status_dirty: bool,
@@ -328,6 +342,7 @@ pub struct Reactor<P: Platform> {
     overview_help: bool,
     /// A line of text being asked for on the sheet (a profile's name).
     prompt: Option<Prompt>,
+    info: Option<InfoSheet>,
     /// A window moved without our asking, when to act on it, and whether
     /// a mouse button was down at any of its moves (the user's hand, not
     /// the app resizing itself).
@@ -593,6 +608,7 @@ impl<P: Platform> Reactor<P> {
             key_queue: Vec::new(),
             overlay_pending: None,
             reported_mode: None,
+            key_scope: None,
             status: String::new(),
             menu: Vec::new(),
             status_dirty: true,
@@ -615,6 +631,7 @@ impl<P: Platform> Reactor<P> {
             overview_keep: None,
             overview_help: false,
             prompt: None,
+            info: None,
             start_at_login: false,
             desks: Vec::new(),
             desk_since: now,
@@ -822,6 +839,14 @@ impl<P: Platform> Reactor<P> {
     /// Runs only the KeyState; queues resulting actions. Called from inside
     /// the event tap: never touches the platform.
     pub fn on_key(&mut self, raw: RawKeyEvent, now: Instant) -> KeyDisposition {
+        // The info sheet is something to read: any key puts it away.
+        if self.info.is_some()
+            && let RawKeyEvent::Down { .. } = raw
+        {
+            let ch = self.keys.enter_mode(None, now);
+            self.set_overlay(ch);
+            return KeyDisposition::Swallow;
+        }
         if self.prompt.is_some()
             && let RawKeyEvent::Down { keycode, mods, .. } = raw
             && !mods.ctrl
@@ -841,14 +866,14 @@ impl<P: Platform> Reactor<P> {
                 keycode,
                 mods,
                 repeat,
-            } => match keyname_from_keycode(keycode) {
+            } => match self.p.keyname(keycode) {
                 Some(k) => KeyInput::Down {
                     chord: KeyChord::new(k, key_mods(mods)),
                     repeat,
                 },
                 None => return KeyDisposition::Pass,
             },
-            RawKeyEvent::Up { keycode, mods } => match keyname_from_keycode(keycode) {
+            RawKeyEvent::Up { keycode, mods } => match self.p.keyname(keycode) {
                 Some(k) => KeyInput::Up(KeyChord::new(k, key_mods(mods))),
                 None => return KeyDisposition::Pass,
             },
@@ -970,7 +995,82 @@ impl<P: Platform> Reactor<P> {
             self.flash = None;
             self.status_dirty = true;
         }
+        if let Some(i) = self.info.as_mut()
+            && i.next.is_some_and(|t| t <= now)
+        {
+            i.next = None;
+            self.out.push(Outcome::Info(self.cfg.info.command.clone()));
+        }
         self.finish()
+    }
+
+    /// `info`: open the sheet and ask the daemon to run the command, or
+    /// close it if it is open.
+    pub(super) fn info_toggle(&mut self) -> Result<(), String> {
+        if self.info.is_some() {
+            let ch = self.keys.enter_mode(None, self.now);
+            self.set_overlay(ch);
+            return Ok(());
+        }
+        let command = self.cfg.info.command.trim();
+        if command.is_empty() {
+            return Err("info: no command; set `command` under [info] in the config".to_string());
+        }
+        self.out.push(Outcome::Info(command.to_string()));
+        self.overview = false;
+        self.prompt = None;
+        self.info = Some(InfoSheet {
+            rows: Vec::new(),
+            next: None,
+        });
+        let ch = self.keys.pin();
+        self.set_overlay(ch);
+        self.set_overlay(OverlayChange::Show(Level::Top));
+        Ok(())
+    }
+
+    /// The info command's output: one row per line, `label<TAB>value`.
+    /// Ignored when the sheet was closed in the meantime.
+    pub fn set_info_text(&mut self, text: &str, now: Instant) -> Vec<Outcome> {
+        self.now = now;
+        let every = self.cfg.info.refresh_ms;
+        if let Some(i) = self.info.as_mut() {
+            i.rows = text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| match l.split_once('\t') {
+                    Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
+                    None => (String::new(), l.trim_end().to_string()),
+                })
+                .collect();
+            i.next = (every > 0).then(|| now + Duration::from_millis(every));
+            self.set_overlay(OverlayChange::Show(Level::Top));
+        }
+        self.finish()
+    }
+
+    fn info_content(&self, info: &InfoSheet) -> OverlayContent {
+        let rows = if info.rows.is_empty() {
+            vec![(String::new(), "…".to_string())]
+        } else {
+            info.rows.clone()
+        };
+        OverlayContent {
+            title: "info".into(),
+            exit_hint: "any key  close".into(),
+            rows: rows
+                .into_iter()
+                .map(|(key, desc)| OverlayRow {
+                    key,
+                    desc,
+                    prefix: false,
+                    command: Vec::new(),
+                })
+                .collect(),
+            columns: Some(1),
+            max_desc: Some(100),
+            list: true,
+        }
     }
 
     /// Whether a frame transaction is still being verified.
@@ -990,6 +1090,7 @@ impl<P: Platform> Reactor<P> {
         let fl = self.flash.as_ref().map(|(_, t)| *t);
         let dr = self.drag.map(|(_, t, _)| t);
         let pk = self.overview_peek_at;
+        let info = self.info.as_ref().and_then(|i| i.next);
         [
             self.keys.due(),
             tx,
@@ -997,6 +1098,7 @@ impl<P: Platform> Reactor<P> {
             fl,
             dr,
             pk,
+            info,
             self.screens_at,
             self.wins.values().filter_map(|m| m.stubborn_until).min(),
             Some(self.next_app_scan),
@@ -1011,6 +1113,7 @@ impl<P: Platform> Reactor<P> {
         self.now = now;
         let (km, _warnings) = config.keymap();
         self.keymap = km;
+        self.key_scope = None;
         self.keys
             .reconfigure(config.general.which_key_delay(), config.general.leader);
         if let Some(m) = self.keys.mode()
@@ -1114,10 +1217,60 @@ impl<P: Platform> Reactor<P> {
                 self.menu = menu;
             }
         }
+        self.sync_key_scope();
         if std::mem::take(&mut self.dirty) {
             self.out.push(Outcome::Dirty);
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// Tell the platform which keys to deliver, when that changed: every
+    /// key while something has the keyboard (a swallowing mode, the
+    /// overview, a prompt, a pinned sheet), otherwise only bound chords.
+    fn sync_key_scope(&mut self) {
+        let mode = self.keys.mode();
+        let passthrough = mode.is_some_and(|m| self.keymap.is_passthrough(m));
+        let all = self.prompt.is_some()
+            || self.overview
+            || (mode.is_some() && !passthrough)
+            || (mode.is_none() && self.keys.pinned());
+        if self
+            .key_scope
+            .as_ref()
+            .is_some_and(|(a, m)| *a == all && m.as_deref() == mode)
+        {
+            return;
+        }
+        let leader = self.keys.leader();
+        let scope = if all {
+            KeyScope::All
+        } else if let Some(mm) = mode.and_then(|m| self.keymap.mode(m)) {
+            // A mode key answers with or without the leader still held.
+            let mut chords = Vec::with_capacity(2 * mm.len());
+            for (c, _) in mm.iter() {
+                chords.push(*c);
+                chords.push(KeyChord::new(
+                    c.key,
+                    if c.mods.contains(leader) {
+                        c.mods.without(leader)
+                    } else {
+                        c.mods.union(leader)
+                    },
+                ));
+            }
+            KeyScope::Chords(chords)
+        } else {
+            KeyScope::Chords(
+                self.keymap
+                    .direct()
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .filter(|c| c.mods.contains(leader))
+                    .collect(),
+            )
+        };
+        self.key_scope = Some((all, mode.map(str::to_string)));
+        self.p.set_key_scope(&scope, leader);
     }
 
     /// The status item's menu: every monitor's workspaces (the visible one
@@ -1253,7 +1406,7 @@ impl<P: Platform> Reactor<P> {
     /// filters, Backspace edits, Enter on a key row runs that binding. Esc
     /// closes; any other key closes it and goes on as a normal key.
     fn overview_key(&mut self, keycode: u16, mods: Mods, now: Instant) -> KeyDisposition {
-        let key = keyname_from_keycode(keycode);
+        let key = self.p.keyname(keycode);
         let close = |r: &mut Self| {
             let ch = r.keys.enter_mode(None, now);
             r.set_overlay(ch);
@@ -1564,7 +1717,7 @@ impl<P: Platform> Reactor<P> {
             self.apply_switch(sw, false);
         }
         if self.focused != Some(w) && !minimized && self.raise_h(h) {
-            self.raise_echo.push(h);
+            self.expect_echo(h);
             self.last_raise = Some((pid, w, self.now));
             self.overview_peek_raised = true;
         }
@@ -1599,7 +1752,7 @@ impl<P: Platform> Reactor<P> {
         {
             let h = m.w.handle;
             if self.raise_h(h) {
-                self.raise_echo.push(h);
+                self.expect_echo(h);
             }
         }
     }
@@ -1687,7 +1840,7 @@ impl<P: Platform> Reactor<P> {
             let ch = r.keys.enter_mode(None, now);
             r.set_overlay(ch);
         };
-        match keyname_from_keycode(keycode) {
+        match self.p.keyname(keycode) {
             Some(KeyName::Escape) => close(self),
             Some(KeyName::Enter) => {
                 let Some(p) = self.prompt.as_ref() else {
@@ -2095,7 +2248,11 @@ impl<P: Platform> Reactor<P> {
                 self.overview_peek_at = None;
                 self.overview_keep = None;
                 self.prompt = None;
+                self.info = None;
                 None
+            }
+            OverlayChange::Show(_) if self.info.is_some() => {
+                self.info.as_ref().map(|i| self.info_content(i))
             }
             OverlayChange::Show(_) if self.prompt.is_some() => {
                 self.prompt.as_ref().map(|p| self.prompt_content(p))
@@ -3571,7 +3728,7 @@ impl<P: Platform> Reactor<P> {
                 tracing::debug!(app = %w.w.app_label(), "ignoring a parked window's focus echo after our raise");
                 let h = w.w.handle;
                 if self.raise_h(h) {
-                    self.raise_echo.push(h);
+                    self.expect_echo(h);
                 }
                 return;
             }
@@ -3744,8 +3901,9 @@ impl<P: Platform> Reactor<P> {
                 out.sort_by_key(|p| std::cmp::Reverse(p.z));
                 for p in out.iter().filter(|p| p.z > 0 && p.window != f) {
                     let h = self.wins[p.window].w.handle;
-                    if self.raise_h(h) {
-                        self.raise_echo.push(h);
+                    match self.p.lift(h) {
+                        Ok(()) => self.expect_echo(h),
+                        Err(e) => tracing::debug!(window = ?h, "lift failed: {e}"),
                     }
                 }
             }
@@ -3834,6 +3992,14 @@ impl<P: Platform> Reactor<P> {
     /// no windows opens a new one), and the window is kept: the element
     /// of a live window is invalid around a lock too, and only a destroy
     /// event, a dead process or a close the user asked for says gone.
+    /// A raise of ours will come back as a `WindowFocused`, where the
+    /// platform reports those: that one is not the user's doing.
+    fn expect_echo(&mut self, h: WindowHandle) {
+        if self.p.raise_echoes() {
+            self.raise_echo.push(h);
+        }
+    }
+
     fn raise_h(&mut self, h: WindowHandle) -> bool {
         match self.p.raise(h) {
             Ok(()) => true,

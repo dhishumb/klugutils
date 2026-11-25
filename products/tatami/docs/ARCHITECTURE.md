@@ -590,6 +590,64 @@ client) is accepted.
   write (Chromium animates while it is on). The AX timeout is 1 s, not
   6, so a hung app cannot stall the loop long enough to lose the tap.
 
+## The X11 backend
+
+`tatami-x11` is the same `Platform` on X11 (x11rb's pure-Rust
+connection), a non-reparenting window manager: it holds the root
+window's substructure redirect and manages each client's own top-level.
+
+- **Loop.** One `poll` over the X socket and a wake pipe, the daemon's
+  timer as its timeout. The connection buffers events while it waits
+  for a reply, so the loop drains it before every sleep.
+- **Windows.** `MapRequest` reads the window's properties, emits
+  `AppLaunched` or `WindowCreated`, lets the reactor place it and only
+  then maps it, so a window appears already tiled. The core groups by
+  pid (`_NET_WM_PID`, or a stand-in per X client); the app id is the
+  `WM_CLASS` class. Dialog, utility, splash and transient windows and
+  ones with equal minimum and maximum size are reported as not
+  resizable, which floats them. A tile's own `ConfigureRequest` is
+  answered with where it is (ICCCM 4.1.5), not obeyed.
+- **Hiding.** The core parks a hidden workspace's windows in a corner;
+  the backend sees a parked rectangle in `set_window_frame`, unmaps the
+  window (`WM_STATE` Iconic) and reports the parking spot as its frame.
+  Windows found unmapped but Iconic at start are adopted, so a hot swap
+  or a crash loses none.
+- **Focus.** `raise` stacks, sets the input focus (and sends
+  `WM_TAKE_FOCUS`), publishes `_NET_ACTIVE_WINDOW` and recolours the
+  borders. Every window carries a synchronous button grab that focuses
+  and replays the click. With nothing focused the root has the focus,
+  or the server would discard keys and the grabs with them.
+- **Keys.** See `KeyScope`: passive grabs for the bound chords (with
+  every CapsLock and NumLock combination), XKB state notifications for
+  the leader held alone, an active keyboard grab while a mode, the
+  overview, a prompt or a pinned sheet has the keyboard. A grabbed key
+  cannot be passed on, so the key that dismisses a pinned sheet is
+  consumed. Not seen at all: an unbound leader chord, which goes to the
+  app without resolving a pending sheet.
+- **Fullscreen.** `_NET_WM_STATE_FULLSCREEN` runs the core's own
+  `fullscreen`, and while the core's frame (all but) fills a monitor the
+  window gets the whole monitor with no border. A frame that no longer
+  does means the core left fullscreen, and the property is removed.
+- **Sheet, outline, pill.** One override-redirect ARGB window, the text
+  laid out by `core::sheet::compose` and rasterised with fontdue from
+  the file `fc-match monospace` names (a second lookup per character
+  the font lacks); the image is sent with `PutImage`. The outline is
+  four strips. The status text is the root's `WM_NAME` and a pill shown
+  only during a sticky mode or for 700 ms after a workspace switch.
+- **Monitors.** RandR `GetMonitors`; the id is the EDID's vendor,
+  product and serial, else the output's name.
+- **Hot swap.** An `exec` over the running process: the close-on-exec
+  X connection hands the display back at that instant.
+- **Crash restore.** The core's restore asks the platform to launch a
+  bundle id; here that is a window class, which is not a command. So
+  `launch.rs` keeps the command line (`/proc/<pid>/cmdline`) of every
+  process with a managed window in `x11-commands`, rewritten as windows
+  come and go, and a launch runs last session's commands for the class,
+  one per process. A lost connection exits at once without saving, so
+  the files describe the session as it was. A requested quit ends the
+  session too, and leaves a `clean-quit` mark: the next start keeps the
+  layout for whatever is running and starts nothing.
+
 ## Testing
 
 `cargo test --workspace --features tatami-core/fake` runs about 200

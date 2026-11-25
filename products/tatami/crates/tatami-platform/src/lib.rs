@@ -2,6 +2,8 @@
 //! built on the public Accessibility API plus `_AXUIElementGetWindow` for
 //! window identity. Everything runs on the main thread.
 
+#![cfg(target_os = "macos")]
+
 pub mod apps;
 pub mod ax;
 pub mod event_tap;

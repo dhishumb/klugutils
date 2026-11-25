@@ -12,10 +12,15 @@ wrong; the design is in `docs/` and the plan that started it.
 ```sh
 cargo fmt --all --check && cargo clippy --workspace --all-targets --features tatami-core/fake   # silent
 cargo test --workspace --features tatami-core/fake                                            # all green
+scripts/check-other-os.sh                                                                      # the other OS still compiles
 scripts/install.sh --upgrade                                                                   # install, sign, restart the daemon
 ```
 
 - Never fix clippy with `#[allow]`; restructure.
+- One core, two backends (macOS, X11): `scripts/check-other-os.sh` lints
+  the target this machine is not. It is a type-check, so a change to
+  shared code or to the other backend still needs `cargo test` and a
+  short session on that OS before it is merged.
 - Quit Rectangle (and any other WM) before manual tests; two managers fight
   over every frame.
 - `tatamid` must be signed with the same identity across builds
@@ -33,6 +38,47 @@ scripts/install.sh --upgrade                                                    
 - `crates/tatami-config/config.toml` is the user's starter config and is
   tested to parse to `Config::default()`: a new option goes there, with
   its default and a comment, in the same commit.
+
+## Linux (X11)
+
+```sh
+scripts/smoke-x11.sh          # headless: Xvfb + tatamid + st, driven by the CLI, xdotool and the probe
+scripts/smoke-x11.sh --keep   # same, then left running to poke at
+scripts/soak-x11.py 120       # random commands, keys and window deaths for 2 min; a failure prints its seed
+scripts/nested-x11.sh         # a session in a Xephyr window, to try by hand
+```
+
+- `tatami-platform` is empty off macOS and `tatami-x11` is empty off
+  Linux (`#![cfg(target_os = …)]`, target-specific dependencies);
+  `tatamid/src/os/` is the only place the daemon picks one. A change to
+  a macOS-only file cannot be compiled here: say so, and have it built
+  on a Mac before it is trusted.
+- `tatami-x11` is `#![forbid(unsafe_code)]`. Handlers queue
+  `PlatformEvent`s and `deliver` hands them over after the window table's
+  borrow ends; never call the sink with `st` borrowed.
+- The connection buffers events while it waits for a reply, so the main
+  loop pumps before every sleep, not only when the socket is readable.
+- X has no tap: a key we receive is a key we grabbed, and the reactor's
+  `Pass` cannot be honoured. Which keys are grabbed is `KeyScope`,
+  recomputed in `finish()`; a new thing that takes the keyboard must be
+  added to `sync_key_scope`.
+- Hiding is unmapping. The backend recognises the core's parking spot
+  (`parking::is_parked`) in `set_window_frame` and answers with it from
+  `window_frame`; every `UnmapNotify` we cause is counted, any other
+  means the client withdrew the window.
+- The role strings the backend reports (`AXWindow`, `AXStandardWindow`)
+  and `resizable = false` for dialogs are how the core's `classify`
+  learns "ordinary window" and "float this"; don't add an X-specific
+  branch to core for it.
+- A hot swap is an `exec` on X11 (one display, one window manager); the
+  macOS rule below is about macOS.
+- A lost X connection is `exit(1)` at once, with nothing saved on the
+  way out: the last `state.json` and `x11-commands` are what the next
+  session restores from. Only `shutdown` (quit, a signal) leaves the
+  `clean-quit` mark that turns the relaunch off. `launch` gets a window
+  class; `launch.rs` maps it to last session's command lines.
+- A test client must make a round trip before it exits (the probe
+  does): a server may drop what was written just before a hang-up.
 
 ## Crates and the dependency direction
 
@@ -52,7 +98,11 @@ scripts/install.sh --upgrade                                                    
   `// SAFETY:` each; the only exceptions are three libc calls for uids in
   `tatamid/src/ipc.rs` and `tatami/src/service.rs`. Everything in platform
   runs on the main thread's run loop.
-- **keymap** is generic over the action type and has no OS deps.
+- **keymap** is generic over the action type and has no OS deps. It
+  holds both keycode tables (`keycode/mac.rs`, `keycode/evdev.rs`),
+  always compiled; a backend picks its own through `Platform::keyname`.
+- **x11** is the Linux `Platform` (see above); `core/src/sheet.rs` is the
+  sheet's text layout, shared by both backends.
 
 ## Rules learned from real behaviour
 

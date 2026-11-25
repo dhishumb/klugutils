@@ -88,6 +88,7 @@ struct State {
     mouse_down: bool,
     /// The fake's clock, for `Behaviour::size_after`.
     now: Option<std::time::Instant>,
+    key_scope: Option<crate::KeyScope>,
     observed: Vec<i32>,
     focused: Option<WindowHandle>,
     /// What an app says its focused window is, where it differs from
@@ -385,6 +386,11 @@ impl FakePlatform {
             .map(|x| x.info.frame)
     }
 
+    /// The keys the reactor last asked for.
+    pub fn key_scope(&self) -> Option<crate::KeyScope> {
+        self.st.borrow().key_scope.clone()
+    }
+
     pub fn calls(&self) -> Vec<FakeCall> {
         self.st.borrow().calls.clone()
     }
@@ -660,6 +666,10 @@ impl Platform for FakePlatform {
 
     fn warp_mouse(&self, p: tatami_protocol::Point) {
         self.st.borrow_mut().mouse = Some(p);
+    }
+
+    fn set_key_scope(&mut self, scope: &crate::KeyScope, _leader: tatami_keymap::Mods) {
+        self.st.get_mut().key_scope = Some(scope.clone());
     }
 }
 
