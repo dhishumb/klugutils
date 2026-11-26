@@ -223,6 +223,18 @@ for (( i=${#AGENTS[@]}-1 ; i>=0 ; i-- )); do
     IFS='|' read -r t label plist <<< "${AGENTS[$i]}"
     run launchctl bootout "$GUI/$label" || info "$t: $label was not loaded"
 done
+# bootout returns before launchd has let go of the job, and a bootstrap
+# of a label that is still on its way out fails with "5: Input/output
+# error". A real login has no such race, so wait it out here.
+if [[ "$DRY" != "1" ]]; then
+    for a in "${AGENTS[@]}"; do
+        IFS='|' read -r t label plist <<< "$a"
+        for (( n=0 ; n<100 ; n++ )); do
+            launchctl print "$GUI/$label" >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+    done
+fi
 
 step "every agent in (login order), as launchd does at login"
 for a in "${AGENTS[@]}"; do
