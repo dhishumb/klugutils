@@ -237,10 +237,24 @@ if [[ "$DRY" != "1" ]]; then
 fi
 
 step "every agent in (login order), as launchd does at login"
+# Every agent that was taken out goes back in, whatever happens to the
+# one before it: a rehearsal that stops at the first failure leaves the
+# rest of the desktop's agents unloaded (it did, 2026-11-25: Tatami
+# failed to load and Pluck stayed out with it). One retry each, then the
+# failures are named and the rehearsal fails after the last agent.
+NOT_LOADED=()
 for a in "${AGENTS[@]}"; do
     IFS='|' read -r t label plist <<< "$a"
-    run launchctl bootstrap "$GUI" "$plist" || die "$t: launchctl could not load $plist"
+    if ! run launchctl bootstrap "$GUI" "$plist"; then
+        sleep 2
+        run launchctl bootstrap "$GUI" "$plist" || NOT_LOADED+=("$t: launchctl bootstrap $GUI $plist")
+    fi
 done
+if [[ ${#NOT_LOADED[@]} -gt 0 ]]; then
+    printf '\nrehearse-login: these agents are NOT loaded; load each by hand:\n' >&2
+    printf '  %s\n' "${NOT_LOADED[@]}" >&2
+    exit 1
+fi
 
 step "every app that was open, as LaunchServices does at login"
 for a in "${OPEN_APPS[@]}"; do
