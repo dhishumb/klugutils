@@ -90,7 +90,7 @@ only - `~/.kludge` or `~/.klugutils/data/kludge` (`real_home()`:
 default), and never while `$KLUDGE_DB_PATH` or `$KLUG_HOME` is set - else
 `db-key-<first 12 hex of sha256(canonical data dir)>`
 (`keychain_account`, the same hash as before 8.8.0; `account_for_in`
-takes an injected environment for tests). `mint(provider, account)`: the item if there is one,
+takes an injected environment for tests). `mint(provider, account)` (`mint_reporting` also says whether it minted, so no caller reads twice to find out): the item if there is one,
 else 32 random bytes (`SecRandomCopyBytes`; `/dev/urandom` elsewhere)
 `set`, read back and compared. Providers: `Keychain` (macOS, service
 `dev.dhishumb.kludge`, the item 64 hex digits; first the
@@ -107,9 +107,20 @@ refused before any Security call), `FixedKey` (the test key,
 (8.10.0, Linux) `SecretService`: `keyring` 3 over D-Bus
 (`sync-secret-service`, no crypto feature - the plain session, as Ply
 and Yoink), service `dev.dhishumb.kludge`, the same account, the value
-64 hex digits in the default collection; every call on a
-`kludge-keyring` thread bounded by `HEADLESS_BOUND` (prompts off: a
-locked collection or no answer is `NEEDS_PROMPT`) or `INTERACTIVE_BOUND`
+64 hex digits in the default collection; every call through the
+process's `secret_gate::Gate` (`secret_gate.rs`): the default
+collection's `Locked` property is read first over D-Bus (`dbus` 0.9,
+already linked by keyring; never prompts; `probe` -> `classify` ->
+`State::{Unlocked, Locked, NoKeyring, NoService, NoAnswer}`), a locked
+or missing keyring is refused with no request (`KEYRING_LOCKED_WHY` /
+`NO_KEYRING_WHY` / `NO_ANSWER_WHY`, `blocked_reason`) - only `kludge db
+unlock` at a terminal (`set_unlock_prompt`) may ask one, since gnome-keyring's
+unlock dialog grabs the whole keyboard and pointer - and after one
+request that failed or ran out the gate refuses every later one with
+that request's reason (one dialog, one parked thread at most per
+process). The request runs on a
+`kludge-keyring` thread bounded by `HEADLESS_BOUND` (prompts off: no
+answer is `NEEDS_PROMPT`) or `INTERACTIVE_BOUND`
 (120 s, a terminal caller may answer the unlock prompt); refused inside
 a test binary like the Keychain; `keyring`'s D-Bus text goes through
 `secret_service_reason` (pure, tested everywhere): nothing answering
@@ -236,7 +247,10 @@ provider when its parent passed the key over `--key-fd` (that account
 from the handed key, the rest from `inner`). Tests: `key::tests::
 {a_locked_item_is_its_own_pinned_line, prompts_only_for_a_caller_at_a_terminal,
 a_handed_key_answers_its_account_only, a_key_needing_a_prompt_never_mints,
-with_the_ui_off_a_locked_item_needs_a_prompt}`.
+with_the_ui_off_a_locked_item_needs_a_prompt, a_refused_keyring_request_names_the_fix}`,
+`secret_gate::tests` (never asked while locked, only the unlock command
+asks, nothing more after a failed or unanswered request); Linux end to
+end: `scripts/keyring-locked.sh`.
 
 **The recovery blob (7.1, `recovery.rs`, Pluck section 2c).** The
 store's 32 raw key bytes, `age::encrypt`ed to an X25519 recipient

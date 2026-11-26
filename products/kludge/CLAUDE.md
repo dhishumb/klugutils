@@ -451,6 +451,11 @@ on the view.
   with `KEY_NEEDS_PROMPT` (`kludge db unlock` answers it), and the
   process that starts the daemon hands it the key over `--key-fd`
   (`key_handoff.rs`). Never mint a key because a read was refused.
+  On Linux nothing but `kludge db unlock` at a terminal asks a locked or
+  missing keyring (`kludge_storage::secret_gate`: the `Locked` property
+  is read first; gnome-keyring's unlock dialog grabs the whole keyboard
+  and pointer), and a process asks nothing more after one failed or
+  unanswered request (`scripts/keyring-locked.sh`).
 - **Every log line is dated; logs keep an hour, errors a day** (7.1,
   `kludge-log`). A new log file is written through `kludge_log::append`
   / `kludge_log::line` (stamped, `0600`, under the writers' lock), is

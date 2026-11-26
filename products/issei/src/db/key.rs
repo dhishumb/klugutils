@@ -36,9 +36,16 @@
 //! the same service and account, as 64 hex digits (Ply's and Yoink's
 //! form), through `keyring` 3 as they do. There is no code signing and
 //! no per-binary access list there, so a rebuild reads it with no
-//! prompt. A program's (`--json`) read waits at most
-//! [`BACKGROUND_TIMEOUT`] and is then [`Refused::Timeout`]; a locked
-//! keyring is [`Refused::SecretServiceLocked`].
+//! prompt. Every request is preceded by a read of the default
+//! collection's `Locked` property, which never prompts
+//! (`db::secret_gate`): a locked keyring is [`Refused::SecretServiceLocked`]
+//! and no default keyring [`Refused::NoKeyring`], with nothing asked -
+//! only `issei store unlock` at a terminal asks a locked keyring, whose
+//! unlock dialog grabs the whole keyboard and pointer. A call with
+//! neither stdin nor stderr on a terminal, or with `--json`, waits at
+//! most [`BACKGROUND_TIMEOUT`] ([`Refused::Timeout`]), a terminal's
+//! [`INTERACTIVE_TIMEOUT`]; after one request that failed or ran out,
+//! the process asks nothing more.
 //!
 //! Without a reachable Keychain or Secret Service the store is not
 //! opened ([`NO_SECRET_SERVICE`] on Linux) and no key is made. There is
@@ -78,6 +85,9 @@ pub const NO_SECRET_SERVICE: &str =
 /// answers in milliseconds; this bounds a wedged one or an unlock prompt
 /// nobody is there to answer.
 pub const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Linux: how long a call made at a terminal waits (`issei store unlock`
+/// may be waiting on a person typing the keyring's password).
+pub const INTERACTIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The Keychain holds the key but did not hand it over. Each is one
 /// line naming the account and what to do; a program (Pluck) matches
@@ -98,11 +108,17 @@ pub enum Refused {
     )]
     Locked { account: String },
     /// Linux: the Secret Service's keyring is locked (or its unlock
-    /// prompt was dismissed).
+    /// prompt was dismissed). Nothing was asked.
     #[error(
-        "the Secret Service is locked, so the store key cannot be read (account {account}); unlock the login keyring and run issei again"
+        "the Secret Service is locked, so the store key cannot be read (account {account}); unlock the login keyring, or run in a terminal: issei store unlock"
     )]
     SecretServiceLocked { account: String },
+    /// Linux: the Secret Service has no default keyring; keeping a key
+    /// would raise the dialog that makes one. Nothing was asked.
+    #[error(
+        "the Secret Service has no default keyring, so the store key cannot be kept (account {account}); to make one run in a terminal: issei store unlock"
+    )]
+    NoKeyring { account: String },
     /// Linux: a program's call, and the Secret Service did not answer in
     /// [`BACKGROUND_TIMEOUT`].
     #[error(
@@ -123,11 +139,36 @@ where
         .any(|a| a.as_ref() == "--json")
 }
 
+/// Whether this process's keystore calls are a person's: on macOS, no
+/// `--json` (unchanged: a program's call reads with dialogs off); on
+/// Linux also stdin or stderr on a terminal, so a headless call without
+/// `--json` (a script, a service) is bounded like a program's.
+pub fn interactive_for<I, S>(args: I, stdin_tty: bool, stderr_tty: bool) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let person = !non_interactive(args);
+    if cfg!(target_os = "linux") {
+        person && (stdin_tty || stderr_tty)
+    } else {
+        person
+    }
+}
+
 /// Whether the Keychain may put up a dialog for this process (a
 /// locked keychain's password, a new build's "Always Allow"). Off, a
 /// read the item's access list does not allow fails at once.
 pub fn set_interactive(allowed: bool) {
     keychain::set_interactive(allowed);
+}
+
+/// Linux: whether this process may ask a locked (or missing) keyring, so
+/// that the Secret Service raises its unlock dialog: only `issei store
+/// unlock` run at a terminal. Off until set; everything else refuses a
+/// locked keyring without asking. (No effect on macOS.)
+pub fn allow_unlock_prompt(allowed: bool) {
+    keychain::allow_unlock_prompt(allowed);
 }
 
 /// A 32-byte raw key, as SQLCipher takes it: `x'<64 hex>'`.
@@ -350,6 +391,8 @@ mod keychain {
         }
     }
 
+    pub fn allow_unlock_prompt(_allowed: bool) {}
+
     pub fn set_interactive(allowed: bool) {
         // SAFETY: a plain per-process flag in the Security framework;
         // no pointers cross.
@@ -389,6 +432,33 @@ mod keychain {
     }
 }
 
+/// The error for a Secret Service request the gate did not make, or that
+/// had no answer in `bound`: a [`Refused`] line naming the fix, or the
+/// earlier failure's line again. (Linux; pure, so pinned everywhere.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn asked_error<E>(account: &str, a: &crate::db::secret_gate::Asked<E>) -> anyhow::Error {
+    use crate::db::secret_gate::{Asked, Blocked, State};
+    let account = account.to_string();
+    match a {
+        Asked::Blocked(Blocked::Earlier(why)) => anyhow::anyhow!("{why}"),
+        Asked::Blocked(Blocked::Now(State::Locked)) => {
+            Refused::SecretServiceLocked { account }.into()
+        }
+        Asked::Blocked(Blocked::Now(State::NoKeyring)) => Refused::NoKeyring { account }.into(),
+        Asked::Blocked(Blocked::Now(_)) => Refused::Timeout {
+            account,
+            secs: crate::db::secret_gate::PROBE_TIMEOUT.as_secs(),
+        }
+        .into(),
+        Asked::NoAnswer(bound) => Refused::Timeout {
+            account,
+            secs: bound.as_secs(),
+        }
+        .into(),
+        Asked::Failed(..) => anyhow::anyhow!("the Secret Service request failed"),
+    }
+}
+
 /// The [`Refused`] an OSStatus from a read means, if it is one:
 /// `errSecAuthFailed` (-25293) and `errSecUserCanceled` (-128) are a
 /// binary the item does not allow, `errSecInteractionNotAllowed`
@@ -413,37 +483,56 @@ mod keychain {
 
     use anyhow::Context;
 
-    use super::{BACKGROUND_TIMEOUT, Key, NO_SECRET_SERVICE, Refused, SERVICE};
+    use super::{
+        BACKGROUND_TIMEOUT, INTERACTIVE_TIMEOUT, Key, NO_SECRET_SERVICE, Refused, SERVICE,
+    };
+    use crate::db::secret_gate::{Asked, Gate};
 
-    /// Off for a program's call (`--json`): every call is then bounded
-    /// by [`BACKGROUND_TIMEOUT`].
+    /// Off for a program's call (`--json`, or no terminal on stdin or
+    /// stderr): every call is then bounded by [`BACKGROUND_TIMEOUT`].
     static INTERACTIVE: AtomicBool = AtomicBool::new(true);
+    /// `issei store unlock` at a terminal: may ask a locked keyring.
+    static UNLOCK: AtomicBool = AtomicBool::new(false);
+    /// This process's gate (`db::secret_gate`).
+    static GATE: Gate = Gate::new();
 
     pub fn set_interactive(allowed: bool) {
         INTERACTIVE.store(allowed, Ordering::Relaxed);
     }
 
-    /// Run `f` against the Secret Service: at once for a person at a
-    /// terminal (an unlock prompt may take them a while), within
+    pub fn allow_unlock_prompt(allowed: bool) {
+        UNLOCK.store(allowed, Ordering::Relaxed);
+    }
+
+    /// Run `f` against the Secret Service through the gate: only while
+    /// the default collection reads unlocked (or there is no Secret
+    /// Service, where `f` fails at once), on a thread of its own, at most
+    /// [`INTERACTIVE_TIMEOUT`] for a person at a terminal and
     /// [`BACKGROUND_TIMEOUT`] for a program. A call that times out is
-    /// left to finish on its own thread; the process does not wait.
+    /// left to finish on its thread, and the gate asks nothing more.
     fn call<T: Send + 'static>(
         account: &str,
         f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        if INTERACTIVE.load(Ordering::Relaxed) {
-            return f();
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        rx.recv_timeout(BACKGROUND_TIMEOUT).unwrap_or_else(|_| {
-            Err(Refused::Timeout {
-                account: account.to_string(),
-                secs: BACKGROUND_TIMEOUT.as_secs(),
-            }
-            .into())
+        let bound = if INTERACTIVE.load(Ordering::Relaxed) {
+            INTERACTIVE_TIMEOUT
+        } else {
+            BACKGROUND_TIMEOUT
+        };
+        let out = GATE.ask(
+            "issei-keyring",
+            UNLOCK.load(Ordering::Relaxed),
+            bound,
+            crate::db::secret_gate::probe,
+            f,
+            |a| match a {
+                Asked::Failed(e, _) => format!("{e:#}"),
+                other => super::asked_error(account, other).to_string(),
+            },
+        );
+        out.map_err(|a| match a {
+            Asked::Failed(e, _) => e,
+            other => super::asked_error(account, &other),
         })
     }
 
@@ -536,6 +625,8 @@ mod keychain {
     }
 
     pub fn set_interactive(_allowed: bool) {}
+
+    pub fn allow_unlock_prompt(_allowed: bool) {}
 
     pub fn load(_account: &str) -> anyhow::Result<Option<Key>> {
         none()
@@ -706,7 +797,11 @@ mod tests {
         );
         assert_eq!(
             Refused::SecretServiceLocked { account: a.into() }.to_string(),
-            "the Secret Service is locked, so the store key cannot be read (account db-key-0123456789ab); unlock the login keyring and run issei again"
+            "the Secret Service is locked, so the store key cannot be read (account db-key-0123456789ab); unlock the login keyring, or run in a terminal: issei store unlock"
+        );
+        assert_eq!(
+            Refused::NoKeyring { account: a.into() }.to_string(),
+            "the Secret Service has no default keyring, so the store key cannot be kept (account db-key-0123456789ab); to make one run in a terminal: issei store unlock"
         );
         assert_eq!(
             Refused::Timeout {
@@ -721,6 +816,52 @@ mod tests {
         } else {
             assert_eq!(HERE, "this Mac's Keychain", "Pluck matches these words");
         }
+    }
+
+    /// Linux: a call with no terminal on stdin or stderr is a program's,
+    /// `--json` or not (its requests are bounded); macOS keeps `--json`
+    /// as the only rule.
+    #[test]
+    fn a_headless_call_is_a_program_s_on_linux() {
+        assert!(interactive_for(["issei", "list"], true, true));
+        assert!(interactive_for(["issei", "list"], false, true));
+        assert!(interactive_for(["issei", "list"], true, false));
+        assert!(!interactive_for(["issei", "list", "--json"], true, true));
+        assert_eq!(
+            interactive_for(["issei", "list"], false, false),
+            !cfg!(target_os = "linux"),
+            "headless without --json"
+        );
+    }
+
+    /// A request the gate did not make is the line naming the fix; an
+    /// earlier failure's line is repeated as it was.
+    #[test]
+    fn a_refused_keyring_request_names_the_fix() {
+        use crate::db::secret_gate::{Asked, Blocked, State};
+        let a = "db-key-0123456789ab";
+        let line = |x: Asked<()>| format!("{:#}", asked_error(a, &x));
+        assert!(
+            line(Asked::Blocked(Blocked::Now(State::Locked)))
+                .starts_with("the Secret Service is locked"),
+            "Pluck matches this start"
+        );
+        assert!(
+            line(Asked::Blocked(Blocked::Now(State::NoKeyring)))
+                .starts_with("the Secret Service has no default keyring")
+        );
+        assert_eq!(
+            line(Asked::Blocked(Blocked::Now(State::NoAnswer))),
+            "the Secret Service did not answer within 2s (account db-key-0123456789ab); run once in a terminal: issei store unlock"
+        );
+        assert_eq!(
+            line(Asked::NoAnswer(BACKGROUND_TIMEOUT)),
+            "the Secret Service did not answer within 5s (account db-key-0123456789ab); run once in a terminal: issei store unlock"
+        );
+        assert_eq!(
+            line(Asked::Blocked(Blocked::Earlier("an earlier line".into()))),
+            "an earlier line"
+        );
     }
 
     /// The real keystore (the login keychain, or on Linux the Secret

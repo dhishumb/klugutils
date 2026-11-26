@@ -2808,6 +2808,7 @@ name = "kludge-storage"
 version = "8.10.0"
 dependencies = [
  "age",
+ "dbus",
  "keyring",
  "kludge-profiles",
  "klug-paths",

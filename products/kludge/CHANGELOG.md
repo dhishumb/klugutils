@@ -6,6 +6,15 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Upgrading: nothing to run (`./scripts/install.sh --upgrade && kludge server restart`). macOS behaves as before.
+
+### Fixed
+
+- **Linux: kludge never raises the keyring's unlock dialog by itself.** A locked login keyring made the Secret Service show its unlock dialog (gcr-prompter), which grabs the whole keyboard and pointer. The server and headless calls (Pluck) still made the request, so a dialog came up that nobody was there to answer, and each timed-out request left a thread waiting on it (2026-11-25). Now every Secret Service request first reads the default collection's `Locked` property, which never prompts. While the keyring is locked, or there is no default keyring, nothing is asked: the call fails at once with `kludge: the store key is in the Secret Service, which is unavailable here (the login keyring is locked; unlock it, or run in a terminal: kludge db unlock); the store stays closed` (or `there is no default keyring; to make one run in a terminal: kludge db unlock`). `kludge db unlock` run at a terminal is the one call that may ask. After one request that fails or runs out of time, the process asks nothing more and repeats that line. With no Secret Service at all, the line is the same as before.
+- `kludge db unlock --no-migrate` reads the key once instead of twice (each read could raise the dialog).
+- The server's accept loop no longer spins when `accept` keeps failing (for example, out of file descriptors). It waits longer after each failure in a row, 10 ms doubling to 1 s, and logs at most one line a minute with a count of the failures it left out.
+- `scripts/keyring-locked.sh` (Linux) proves this on a D-Bus bus, gnome-keyring and Xvfb of its own. With no default keyring, and with a locked one (headless and at a terminal), calls refuse in milliseconds and no dialog appears, while the server stays up. `db unlock` at a terminal raises the dialog, and the password typed into it unlocks the keyring. An unlocked keyring and no Secret Service behave as before.
+
 ## [8.10.0] — 2026-11-24
 
 Upgrading: no protocol or data format change on macOS, where nothing behaves differently: `./scripts/install.sh --upgrade && kludge server restart`. On Linux this is the first release that opens its store: the key lives in the Secret Service. A Linux box on a release before 7.0 (such as 5.5.0, whose store is plain SQLite with no key anywhere) upgrades with `./scripts/install.sh --upgrade` or `--migrate` (what `klug migrate` runs), which takes the safe upgrade's first-upgrade path. Plan: klugutils `docs/plans/linux-wave-1.md`, Design 1 and 2.

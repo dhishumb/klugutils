@@ -21,6 +21,7 @@ pub mod key;
 mod mask;
 mod opening;
 pub mod recovery;
+pub mod secret_gate;
 mod sqlite_store;
 mod traits;
 pub mod transfer;

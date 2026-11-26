@@ -397,7 +397,16 @@ pub fn main() -> anyhow::Result<()> {
     // A program's call (`--json`) never waits on a Keychain dialog: a
     // read the item does not allow fails at once with the line that
     // names `issei store unlock` (`db::key::Refused`).
-    crate::db::key::set_interactive(!crate::db::key::non_interactive(std::env::args_os()));
+    // Linux: a call with no terminal on stdin or stderr is a program's
+    // too, `--json` or not (`db::key::interactive_for`).
+    {
+        use std::io::IsTerminal;
+        crate::db::key::set_interactive(crate::db::key::interactive_for(
+            std::env::args_os(),
+            std::io::stdin().is_terminal(),
+            std::io::stderr().is_terminal(),
+        ));
+    }
     // A CLI call writes no log of its own, but keeps the retention
     // rule for the file the TUI writes (the TUI sweeps as it runs).
     if cli.command.is_some()
@@ -1237,7 +1246,15 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
         }
         StoreCmd::Unlock => {
             // No `--json` here, so the Keychain may ask; a refusal is the
-            // `key::Refused` line, exit 1.
+            // `key::Refused` line, exit 1. On Linux the one command that
+            // may ask a locked keyring (its unlock dialog), and only for a
+            // person at a terminal.
+            {
+                use std::io::IsTerminal;
+                crate::db::key::allow_unlock_prompt(
+                    std::io::stdin().is_terminal() || std::io::stderr().is_terminal(),
+                );
+            }
             let db = Db::open(&root)?;
             println!(
                 "unlocked: this build of issei reads the store key (account {})",

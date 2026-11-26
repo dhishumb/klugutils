@@ -7,6 +7,13 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+*Upgrading:* nothing to run. macOS is unchanged.
+
+### Fixed
+- **Linux: issei never raises the keyring's unlock dialog by itself.** A locked login keyring made the Secret Service show its unlock dialog (gcr-prompter), which grabs the whole keyboard and pointer. Before this, a call without `--json` asked whether or not a person was there, and waited for an answer with no time limit (2026-11-25). Now every Secret Service request first reads the default collection's `Locked` property, which never prompts. While the keyring is locked, or there is no default keyring, nothing is asked: the call fails at once with `issei: the Secret Service is locked, so the store key cannot be read (account …); unlock the login keyring, or run in a terminal: issei store unlock`, or `issei: the Secret Service has no default keyring, …; to make one run in a terminal: issei store unlock`. `issei store unlock` run at a terminal is the one call that may ask. After one request that fails or runs out of time, the process asks nothing more.
+- **Linux: a call with neither stdin nor stderr on a terminal is a program's call**, `--json` or not, so it waits at most 5 s. A call at a terminal waits up to 120 s, long enough to type the keyring's password.
+- `scripts/keyring-locked.sh` (Linux) proves this on a D-Bus bus, gnome-keyring and Xvfb of its own. With no default keyring, and with a locked one (headless with or without `--json`, and at a terminal), calls refuse in milliseconds and no dialog appears. `store unlock` at a terminal raises the dialog, and the password typed into it unlocks the keyring. An unlocked keyring and no Secret Service behave as before.
+
 ## [3.4.0] — 2026-11-24
 
 **3.4.0** (minor: issei runs on Linux). The store key lives in the

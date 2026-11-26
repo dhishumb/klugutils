@@ -16,6 +16,7 @@
 //! under `catch_unwind`, so one tab panicking takes down that client's
 //! session rather than everybody else's.
 
+mod accept_backoff;
 pub mod session;
 
 use std::collections::HashMap;
@@ -1256,16 +1257,27 @@ pub fn serve() -> color_eyre::Result<()> {
     install_shutdown_handler();
     spawn_shutdown_waker(sock_path.clone());
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut backoff = accept_backoff::AcceptBackoff::new();
     for stream in listener.incoming() {
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             break;
         }
         let stream = match stream {
-            Ok(s) => s,
+            Ok(s) => {
+                backoff.succeeded();
+                s
+            }
             // A signal landing while we were parked in `accept`.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // A failure that repeats (no file descriptors left) must not
+            // spin a core or fill the log: wait, longer each time in a
+            // row, and log at most once a minute.
             Err(e) => {
-                eprintln!("kludge server: accept failed: {e}");
+                let (wait, line) = backoff.failed(&e.to_string(), std::time::Instant::now());
+                if let Some(line) = line {
+                    eprintln!("{line}");
+                }
+                std::thread::sleep(wait);
                 continue;
             }
         };

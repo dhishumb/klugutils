@@ -14,6 +14,7 @@ pub mod key;
 mod profiles;
 mod projects;
 pub mod recovery;
+pub mod secret_gate;
 mod settings;
 mod stories;
 mod tokens;

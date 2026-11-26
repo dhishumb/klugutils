@@ -62,3 +62,8 @@ rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl",
 # release build there refuses to open a store.
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
+# The default collection's `Locked` property is read before any request
+# (`secret_gate.rs`): one property read through libdbus, which `keyring`
+# already links (`dbus` 0.9 is in Cargo.lock through dbus-secret-service;
+# no new package).
+dbus = "0.9"

@@ -253,12 +253,12 @@ fn unlock(env: &Env, mode: UnlockMode, json: bool) -> Out {
         // written and read back now (Linux's installer: a Secret Service
         // that cannot keep it fails the install, not the first start).
         Ok(FileState::Missing) if mode == UnlockMode::NoMigrate => {
-            let p = &*env.provider;
-            let had = matches!(p.get(&account), Ok(Some(_)));
-            return match kludge_storage::key::mint(p, &account) {
-                Ok(_) => Out::data(
+            // One read (and, minting, one write and its read-back): never
+            // a read just to learn whether the item was there.
+            return match kludge_storage::key::mint_reporting(&*env.provider, &account) {
+                Ok((_, minted)) => Out::data(
                     json,
-                    serde_json::json!({"account": account, "changed": !had}),
+                    serde_json::json!({"account": account, "changed": minted}),
                     format!("{KEY_READY_NEW} (account {account})\n"),
                 ),
                 Err(e) => Out::failure(kludge_storage::key::refusal_line(&e, &account)),
@@ -282,12 +282,9 @@ fn unlock(env: &Env, mode: UnlockMode, json: bool) -> Out {
         let out = match state {
             // The key minted (written, read back) for the migration the
             // new server runs; an older server may still hold the store.
-            FileState::Plaintext => {
-                let had = matches!(p.get(&account), Ok(Some(_)));
-                kludge_storage::key::mint(p, &account)
-                    .map(|_| (KEY_READY.to_string(), !had))
-                    .map_err(|e| kludge_storage::key::refusal_line(&e, &account))
-            }
+            FileState::Plaintext => kludge_storage::key::mint_reporting(p, &account)
+                .map(|(_, minted)| (KEY_READY.to_string(), minted))
+                .map_err(|e| kludge_storage::key::refusal_line(&e, &account)),
             _ => existing(&env.db, p, &account)
                 .map(|_| {
                     (
@@ -437,6 +434,13 @@ pub(crate) fn run(verb: &str, args: &[String]) -> i32 {
         // The one opener that always may prompt: it is how a new build
         // gets the user's "Always Allow".
         kludge_storage::key::set_interaction(true);
+        // Linux: and the one that may ask a locked keyring, so that the
+        // Secret Service raises its unlock dialog - only for a person at
+        // a terminal, never for a headless caller.
+        use std::io::IsTerminal;
+        kludge_storage::key::set_unlock_prompt(
+            std::io::stdin().is_terminal() || std::io::stderr().is_terminal(),
+        );
     }
     let db = kludge_storage::default_db_path();
     let key_db = db.clone();

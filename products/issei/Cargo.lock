@@ -1695,6 +1695,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "crossterm",
+ "dbus",
  "directories",
  "jiff",
  "keyring",

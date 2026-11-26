@@ -154,6 +154,49 @@ pub fn interaction_allowed() -> bool {
     UI_ALLOWED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+static UNLOCK_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Linux: whether this process may ask a locked (or missing) keyring, so
+/// that the Secret Service raises its unlock dialog: only `kludge db
+/// unlock` run at a terminal. Off until set; every other process refuses
+/// a locked keyring without asking ([`crate::secret_gate`]).
+pub fn set_unlock_prompt(allowed: bool) {
+    UNLOCK_PROMPT.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// See [`set_unlock_prompt`].
+pub fn unlock_prompt_allowed() -> bool {
+    UNLOCK_PROMPT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Linux: the `<why>` of [`KEYCHAIN_UNAVAILABLE`] when the login keyring
+/// is locked; nothing was asked.
+pub const KEYRING_LOCKED_WHY: &str =
+    "the login keyring is locked; unlock it, or run in a terminal: kludge db unlock";
+
+/// Linux: the `<why>` when the Secret Service has no default keyring
+/// (writing the key would raise the dialog that makes one).
+pub const NO_KEYRING_WHY: &str =
+    "there is no default keyring; to make one run in a terminal: kludge db unlock";
+
+/// Linux: the `<why>` when the Secret Service did not answer the probe.
+pub const NO_ANSWER_WHY: &str =
+    "the Secret Service did not answer; run in a terminal: kludge db unlock";
+
+/// The [`KeyError`] reason for a request the gate did not make (pure, so
+/// it is tested on every platform).
+pub fn blocked_reason(b: &crate::secret_gate::Blocked) -> String {
+    use crate::secret_gate::{Blocked, State};
+    match b {
+        Blocked::Earlier(why) => why.clone(),
+        Blocked::Now(State::Locked) => KEYRING_LOCKED_WHY.into(),
+        Blocked::Now(State::NoKeyring) => NO_KEYRING_WHY.into(),
+        Blocked::Now(State::NoAnswer) => NO_ANSWER_WHY.into(),
+        // Never refused: these may ask.
+        Blocked::Now(State::Unlocked | State::NoService(_)) => NO_ANSWER_WHY.into(),
+    }
+}
+
 /// A key handed over by the process that started this one (the daemon's
 /// `--key-fd`): answered for its account, everything else asked of
 /// `inner`.
@@ -423,13 +466,22 @@ impl KeyProvider for Unavailable {
 /// missing store or a plaintext one about to be encrypted - never for an
 /// encrypted store (the item would then not open it).
 pub fn mint(provider: &dyn KeyProvider, account: &str) -> Result<DbKey, KeyError> {
+    mint_reporting(provider, account).map(|(k, _)| k)
+}
+
+/// [`mint`], also saying whether the key was minted now (`true`) or was
+/// already there - without a second read to find out.
+pub fn mint_reporting(
+    provider: &dyn KeyProvider,
+    account: &str,
+) -> Result<(DbKey, bool), KeyError> {
     if let Some(k) = provider.get(account)? {
-        return Ok(k);
+        return Ok((k, false));
     }
     let fresh = DbKey::generate()?;
     provider.set(account, &fresh)?;
     match provider.get(account)? {
-        Some(back) if back.same_as(&fresh) => Ok(back),
+        Some(back) if back.same_as(&fresh) => Ok((back, true)),
         Some(_) => Err(KeyError(
             "the key read back differs from the one written".into(),
         )),
@@ -840,14 +892,25 @@ mod secret_service {
     //! `login`, unlocked at login by PAM). No Secret Service is
     //! [`super::NO_SECRET_SERVICE`] and a closed store - never a key file.
     //!
-    //! Every call runs on a `kludge-keyring` thread, bounded: a locked
-    //! collection makes the service show an unlock prompt and wait on it
-    //! (`dbus-secret-service` waits up to a year). With prompts off (the
-    //! server, a headless CLI caller) the bound is [`super::HEADLESS_BOUND`]
-    //! and running out, or a locked collection, is [`super::NEEDS_PROMPT`]
-    //! (`kludge db unlock` in a terminal answers it); with prompts on it is
-    //! [`super::INTERACTIVE_BOUND`].
+    //! Every call goes through the process's [`crate::secret_gate`]: the
+    //! default collection's `Locked` property is read first (that never
+    //! prompts), and a locked or missing keyring is refused without a
+    //! request ([`super::KEYRING_LOCKED_WHY`], [`super::NO_KEYRING_WHY`]) -
+    //! except for `kludge db unlock` at a terminal
+    //! ([`super::set_unlock_prompt`]), the one caller that asks on purpose.
+    //! A locked collection makes the service raise an unlock dialog that
+    //! grabs the keyboard and pointer, and wait on it
+    //! (`dbus-secret-service` waits up to a year). The request runs on a
+    //! `kludge-keyring` thread, bounded: [`super::HEADLESS_BOUND`] with
+    //! prompts off (the server, a headless CLI caller; running out is
+    //! [`super::NEEDS_PROMPT`]), [`super::INTERACTIVE_BOUND`] with them on.
+    //! After one request that failed or ran out, the gate refuses every
+    //! later one with the same reason.
     use super::{DbKey, KEYCHAIN_SERVICE, KeyError, KeyProvider};
+    use crate::secret_gate::{Asked, Gate};
+
+    /// This process's gate.
+    static GATE: Gate = Gate::new();
 
     pub struct SecretService;
 
@@ -865,7 +928,7 @@ mod secret_service {
     /// [`super::NO_SECRET_SERVICE_WHY`]; locked or a dismissed prompt ->
     /// [`super::NEEDS_PROMPT`] when this process may not prompt, else
     /// `Secret Service locked`.
-    fn reason(e: keyring::Error, interactive: bool) -> KeyError {
+    fn reason(e: &keyring::Error, interactive: bool) -> KeyError {
         match e {
             keyring::Error::NoStorageAccess(_) if !interactive => {
                 KeyError(super::NEEDS_PROMPT.into())
@@ -891,20 +954,34 @@ mod secret_service {
         } else {
             super::HEADLESS_BOUND
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("kludge-keyring".into())
-            .spawn(move || {
-                let _ = tx.send(f());
-            })
-            .map_err(|e| KeyError(format!("no Secret Service thread: {e}")))?;
-        match rx.recv_timeout(bound) {
-            Ok(r) => r.map_err(|e| reason(e, interactive)),
-            Err(_) if interactive => Err(KeyError(format!(
-                "Secret Service: no answer within {} s (is its collection locked?)",
-                bound.as_secs()
-            ))),
-            Err(_) => Err(KeyError(super::NEEDS_PROMPT.into())),
+        let no_answer = move || {
+            if interactive {
+                KeyError(format!(
+                    "Secret Service: no answer within {} s (is its collection locked?)",
+                    bound.as_secs()
+                ))
+            } else {
+                KeyError(super::NEEDS_PROMPT.into())
+            }
+        };
+        let out = GATE.ask(
+            "kludge-keyring",
+            super::unlock_prompt_allowed(),
+            bound,
+            crate::secret_gate::probe,
+            f,
+            // What the gate repeats once it closes.
+            |a| match a {
+                Asked::Failed(e, _) => reason(e, interactive).0,
+                Asked::NoAnswer(_) => no_answer().0,
+                Asked::Blocked(b) => super::blocked_reason(b),
+            },
+        );
+        match out {
+            Ok(v) => Ok(v),
+            Err(Asked::Blocked(b)) => Err(KeyError(super::blocked_reason(&b))),
+            Err(Asked::Failed(e, _)) => Err(reason(&e, interactive)),
+            Err(Asked::NoAnswer(_)) => Err(no_answer()),
         }
     }
 
@@ -1127,6 +1204,57 @@ pub(crate) mod tests {
             p.sets.lock().unwrap().len(),
             1,
             "an item is reused, never rewritten"
+        );
+    }
+
+    #[test]
+    fn mint_reporting_says_whether_it_minted_with_no_extra_read() {
+        let p = FakeKeys::default();
+        let (k, minted) = mint_reporting(&p, "db-key-x").unwrap();
+        assert!(minted);
+        let (again, minted) = mint_reporting(&p, "db-key-x").unwrap();
+        assert!(!minted);
+        assert!(again.same_as(&k));
+        assert_eq!(p.sets.lock().unwrap().len(), 1);
+    }
+
+    /// Linux: a request the gate refused (a locked keyring, none, no
+    /// answer, an earlier failure) is one plain line naming the fix, and
+    /// never the prompt line of a macOS rebuild.
+    #[test]
+    fn a_refused_keyring_request_names_the_fix() {
+        use crate::secret_gate::{Blocked, State};
+        assert_eq!(
+            blocked_reason(&Blocked::Now(State::Locked)),
+            "the login keyring is locked; unlock it, or run in a terminal: kludge db unlock"
+        );
+        assert_eq!(
+            blocked_reason(&Blocked::Now(State::NoKeyring)),
+            "there is no default keyring; to make one run in a terminal: kludge db unlock"
+        );
+        assert_eq!(
+            blocked_reason(&Blocked::Now(State::NoAnswer)),
+            "the Secret Service did not answer; run in a terminal: kludge db unlock"
+        );
+        // An earlier failure's reason is repeated as it was: the pinned
+        // line it made stays the same line.
+        assert_eq!(
+            refusal_line(
+                &KeyError(blocked_reason(&Blocked::Earlier(NEEDS_PROMPT.into()))),
+                "db-key"
+            ),
+            key_needs_prompt_line("db-key")
+        );
+        assert_eq!(
+            keychain_unavailable_line(&blocked_reason(&Blocked::Earlier(
+                NO_SECRET_SERVICE_WHY.into()
+            ))),
+            NO_SECRET_SERVICE
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            keychain_unavailable_line(KEYRING_LOCKED_WHY),
+            "kludge: the store key is in the Secret Service, which is unavailable here (the login keyring is locked; unlock it, or run in a terminal: kludge db unlock); the store stays closed"
         );
     }
 

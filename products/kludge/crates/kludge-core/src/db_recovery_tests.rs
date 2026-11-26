@@ -19,10 +19,13 @@ use std::sync::Mutex;
 struct Mac {
     items: Mutex<HashMap<String, DbKey>>,
     sets: Mutex<usize>,
+    /// Every read: each one is a request that could raise a dialog.
+    gets: Mutex<usize>,
 }
 
 impl KeyProvider for Mac {
     fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError> {
+        *self.gets.lock().unwrap() += 1;
         Ok(self.items.lock().unwrap().get(account).cloned())
     }
     fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError> {
@@ -650,9 +653,13 @@ fn no_migrate_mints_the_key_and_leaves_the_store_plaintext() {
     let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(v, serde_json::json!({"account": account, "changed": true}));
     assert_eq!(*mac.sets.lock().unwrap(), 1);
+    // One read, the write, its read-back: no extra read to learn whether
+    // the item was there (each read could raise a keyring dialog).
+    assert_eq!(*mac.gets.lock().unwrap(), 2);
     let out = run(&older, "unlock", &["--no-migrate"], &mut Script::piped(""));
     assert_eq!(out.stdout, format!("{KEY_READY}\n"));
     assert_eq!(*mac.sets.lock().unwrap(), 1, "the item is reused");
+    assert_eq!(*mac.gets.lock().unwrap(), 3, "one read for a kept item");
     assert_eq!(
         state(&db),
         kludge_storage::encrypt_migration::FileState::Plaintext
@@ -709,6 +716,11 @@ fn no_migrate_without_a_store_mints_the_key_and_makes_no_file() {
     let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(v, serde_json::json!({"account": account, "changed": true}));
     assert_eq!(*mac.sets.lock().unwrap(), 1);
+    assert_eq!(
+        *mac.gets.lock().unwrap(),
+        2,
+        "a read, the write, its read-back"
+    );
     assert!(mac.items.lock().unwrap().contains_key(&account));
     let out = run(
         &env(&db, mac.clone(), None),
