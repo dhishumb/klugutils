@@ -118,11 +118,19 @@ CastMediaRouteProvider,AutofillServerCommunication";
 /// Keychain: a test never adds an item to the Secret Service of the session it runs in.
 /// A `--password-store` on Ermine's own command line wins (`main.rs` checks for one).
 /// `None` on macOS, whose key is in the Keychain item `keychain_account_name` names.
-pub fn password_store(linux: bool, test: bool) -> Option<&'static str> {
-    match (linux, test) {
-        (false, _) => None,
-        (true, true) => Some("basic"),
-        (true, false) => Some("gnome-libsecret"),
+///
+/// `in_memory` (the login keyring is locked or missing at start,
+/// `secret_service::State::keep_chromium_away`): the run has a throwaway profile in the
+/// runtime directory (`main::throwaway_profile`), removed at quit, and
+/// `basic` keeps Chromium from asking the Secret Service, which would raise its unlock
+/// dialog. `basic` on the real profile instead would cost every cookie saved under the
+/// keyring's key: Chromium drops the ones it cannot decrypt (measured on CEF 156: a cookie
+/// set under `gnome-libsecret` was gone after one `basic` run).
+pub fn password_store(linux: bool, test: bool, in_memory: bool) -> Option<&'static str> {
+    match (linux, test, in_memory) {
+        (false, _, _) => None,
+        (true, true, _) | (true, false, true) => Some("basic"),
+        (true, false, false) => Some("gnome-libsecret"),
     }
 }
 
@@ -374,10 +382,13 @@ mod tests {
     fn cookie_key_store() {
         // Linux: the Secret Service, whatever the desktop; tests: the fixed key, never
         // an item in the session's Secret Service; macOS: the Keychain, no switch.
-        assert_eq!(password_store(true, false), Some("gnome-libsecret"));
-        assert_eq!(password_store(true, true), Some("basic"));
-        assert_eq!(password_store(false, false), None);
-        assert_eq!(password_store(false, true), None);
+        assert_eq!(password_store(true, false, false), Some("gnome-libsecret"));
+        assert_eq!(password_store(true, true, false), Some("basic"));
+        assert_eq!(password_store(false, false, false), None);
+        assert_eq!(password_store(false, true, false), None);
+        // A locked keyring at start: a throwaway profile, and Chromium never asks.
+        assert_eq!(password_store(true, false, true), Some("basic"));
+        assert_eq!(password_store(false, false, true), None);
     }
 
     #[test]

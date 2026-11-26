@@ -1436,8 +1436,13 @@ impl Shell {
             WindowEvent::ScaleFactorChanged { .. } => self.relayout(),
             // When the window manager activates us, keyboard focus lands on the top-level
             // window; hand it to the web view unless the command line owns the keyboard.
+            // Only while X still has the focus in this window: a stale FocusIn, after the
+            // window manager gave the focus to another window, must not take it back
+            // (`platform::holds_focus`: that was a focus fight with dwm and a keyring dialog).
             WindowEvent::Focused(true) => {
-                if self.core.modeman.mode != KeyMode::Command && !windows::focus_bounce(self.win_id)
+                if self.core.modeman.mode != KeyMode::Command
+                    && !windows::focus_bounce(self.win_id)
+                    && platform::holds_focus(&window)
                 {
                     self.focus_page();
                 }
@@ -1590,7 +1595,13 @@ impl Shell {
                 });
         // A closed store (no key, a key that does not open it) is never replaced by a
         // plain-text one: say so, with the way out.
-        if let Err(e) = crate::store::key() {
+        // A locked login keyring (Linux) says it all in one line: nothing asked it, so no
+        // unlock dialog came up (`secret_service`).
+        if crate::in_memory_profile()
+            && let Some(line) = crate::secret_service::at_start().line()
+        {
+            self.core.config_warnings.push(line.to_string());
+        } else if let Err(e) = crate::store::key() {
             self.core
                 .config_warnings
                 .push(format!("History and sessions are off: {e}"));
@@ -6305,6 +6316,11 @@ mod platform {
     /// `BrowserHost::set_focus(1)` already makes the CEF view first responder.
     pub fn focus_child(_handle: cef_window_handle_t) {}
 
+    /// AppKit reports focus truthfully; only X11 needs the check (see the Linux one).
+    pub fn holds_focus(_window: &Window) -> bool {
+        true
+    }
+
     pub fn set_child_visible(handle: cef_window_handle_t, visible: bool) {
         let view: *mut NSView = handle.cast();
         if let Some(view) = unsafe { view.as_ref() } {
@@ -6403,6 +6419,49 @@ mod platform {
 
     /// CEF destroys its own X window when a browser closes; nothing to do here.
     pub fn destroy_child(_handle: cef_window_handle_t) {}
+
+    /// Whether X's input focus is on `window` or inside it right now. A `Focused(true)`
+    /// from winit may be stale: when Ermine moves focus into its page (`focus_child`, CEF's
+    /// own `CefWindowX11::Focus`), X reports a FocusIn on the top-level; a window manager
+    /// that keeps focus on another window (dwm re-focuses its selected client on every
+    /// FocusIn elsewhere, e.g. a keyring dialog) has taken it back by the time that event
+    /// is read. Answering such an event with `focus_page` again was an endless loop: each
+    /// round queued more focus events and replies on Chromium's X connection (heaptrack:
+    /// libxcb replies from `CefWindowX11::Focus`), the browser grew by ~25 MB/s, and the
+    /// event loop never got to CEF's work (SIGTERM was not acted on). Unknown (no X
+    /// connection, an error) counts as yes.
+    pub fn holds_focus(window: &Window) -> bool {
+        let top = parent_handle(window) as u32;
+        with_x11(|conn| {
+            let Some(mut w) = conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.focus)
+            else {
+                return true;
+            };
+            // Up from the focus window to the root: ours if it passes the top-level.
+            for _ in 0..16 {
+                if w == top {
+                    return true;
+                }
+                // 0 = None, 1 = PointerRoot: nobody's window.
+                if w <= 1 {
+                    return false;
+                }
+                let Some(tree) = conn.query_tree(w).ok().and_then(|c| c.reply().ok()) else {
+                    return true;
+                };
+                if tree.parent == 0 || tree.parent == tree.root {
+                    return false;
+                }
+                w = tree.parent;
+            }
+            true
+        })
+        .unwrap_or(true)
+    }
 
     /// CEF's `set_focus(1)` is a no-op when it believes it already has focus, which is wrong
     /// after the window manager re-focused our top-level on a click. Do what CefWindowX11

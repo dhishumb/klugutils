@@ -9,6 +9,43 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: Ermine no longer fights the window manager for the focus.** Under dwm, when
+  another window held the focus (a keyring unlock dialog, any dialog) and Ermine moved
+  the keyboard into its page, dwm gave the focus back to its window, Ermine read the
+  FocusIn its own move had caused as "the window manager focused us" and moved the focus
+  again, forever: the main thread spun, Chromium's X connection queued replies and events
+  it never got to (heaptrack: libxcb allocations under `CefWindowX11::Focus`), and the
+  browser grew 14-30 MB a second until the desktop ran out of memory (8.3 GB after 12
+  minutes on megabox). A FocusIn now moves the focus into the page only while X still has
+  the focus inside Ermine's window. `tests/keyring-locked.sh` reproduces it with any
+  window holding the focus: 3.5.0 took 488 ticks of CPU and grew 319 MB in 10 s, this
+  build 1 tick and 0 MB.
+- **Linux: SIGTERM, SIGINT and SIGHUP quit Ermine.** They were Chromium's, whose quit is a
+  task for a main thread that, in the focus fight above or while waiting for the store,
+  never ran it: Ermine ignored SIGTERM until SIGKILL. Ermine now quits as `:quit` does
+  (session saved) and ends the process 5 s later if that has not finished, or at once on a
+  second signal.
+- **Linux: a locked login keyring raises no dialog.** Ermine's store asked `secret-tool`
+  for its key, Chromium asked for its cookie key, and a dismissed or unanswered dialog came
+  back: a lookup whose dialog was dismissed reads as "no key", so Ermine asked again to
+  store a new one, and every caller waited up to 2 minutes behind a dialog that grabs the
+  whole keyboard and pointer; the window itself stayed frozen for 30 s at every start.
+  Ermine now reads the default collection's `Locked` property over D-Bus first (a read
+  never prompts). Locked, or no default keyring: the store stays closed, saved logins are
+  off, Chromium runs with `--password-store=basic` on a throwaway profile in
+  `$XDG_RUNTIME_DIR`, removed at quit (the real profile is not opened, so the cookies
+  saved under the keyring's key stay for the next unlocked start; `basic` on the real
+  profile would have dropped them all), and the statusbar says, once: "The login keyring is
+  locked, so this run keeps no history, sessions, saved logins or cookies; to unlock it run
+  `ermine store unlock` in a terminal (it asks for the keyring password), then restart
+  Ermine." While the browser runs, no `secret-tool` call is made while the keyring is
+  locked, and after one that failed or took a second or more nothing more is asked until
+  a restart: at most one dialog per start. `ermine store unlock` still asks (in the
+  terminal you started it from), and no longer asks a second time to store a new key after
+  its first dialog was dismissed.
+
 ## [3.6.0] — 2026-11-24
 
 Ermine on Linux under a tiling window manager (megabox: Arch, X11, dwm), and no Keychain

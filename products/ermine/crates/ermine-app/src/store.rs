@@ -367,7 +367,10 @@ fn kr_get(kr: &Keyring, account: &str) -> Result<Option<Key>, String> {
             args.extend(secret_tool_attrs(account));
             let (ok, out, err) = crate::passwords::secret_tool::run(tool, &args, None)?;
             if !ok {
-                return if err.is_empty() {
+                // A dismissed unlock dialog ends the lookup like "no item", only slowly.
+                return if err.is_empty() && crate::secret_service::last_call_slow() {
+                    Err(DISMISSED.into())
+                } else if err.is_empty() {
                     Ok(None)
                 } else {
                     Err(format!("secret-tool lookup: {err}"))
@@ -380,6 +383,11 @@ fn kr_get(kr: &Keyring, account: &str) -> Result<Option<Key>, String> {
         Keyring::Missing(why) => Err(why.clone()),
     }
 }
+
+/// A lookup that failed slowly with nothing on stderr: its unlock dialog was dismissed.
+#[cfg(not(target_os = "macos"))]
+const DISMISSED: &str = "the keyring stayed locked (its unlock dialog was dismissed or not \
+     answered)";
 
 fn kr_set(kr: &Keyring, account: &str, k: &Key) -> Result<(), String> {
     match kr {
@@ -494,6 +502,22 @@ fn needs_unlock(account: &str) -> String {
 fn create_key(dir: &Path) -> Result<Key, String> {
     let account = account_for(dir);
     let kr = keyring(&account);
+    // A locked keyring: a lookup whose unlock dialog was dismissed answers like "no item",
+    // so a store after it would ask a second time. `ermine store unlock` stores (and so
+    // asks, once) only when the lookup was quick: no dialog came up, the keyring has no
+    // item of ours. The browser's gate refuses both before they run.
+    #[cfg(not(target_os = "macos"))]
+    if matches!(kr, Keyring::SecretTool(_)) {
+        use crate::secret_service::{State, last_call_slow, probe};
+        let s = probe();
+        if s == State::NoAnswer || (s == State::Locked && (!cli() || last_call_slow())) {
+            return Err(format!(
+                "{} is locked (or does not answer), so no key was made; unlock it and try \
+                 again",
+                keyring_name()
+            ));
+        }
+    }
     let k = match &kr {
         Keyring::Fixed(fixed) => fixed.clone(),
         _ => Key::generate()?,
@@ -889,6 +913,24 @@ static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// migration overlap CEF's start instead of delaying it. [`key`] waits for the answer.
 pub fn init_in_background() {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
+    // Linux: the login keyring is locked or missing (`secret_service::at_start`, probed
+    // before this): reading the key would raise the unlock dialog, so the store stays
+    // closed at once with the line the statusbar shows. A key handed across an exec needs
+    // no keyring.
+    #[cfg(target_os = "linux")]
+    {
+        let dir = crate::ermine_dir();
+        let account = account_for(&dir);
+        if !crate::test_mock_keychain()
+            && handed_for(&dir).is_none()
+            && matches!(keyring(&account), Keyring::SecretTool(_))
+            && let Some(line) = crate::secret_service::at_start().line()
+        {
+            tracing::warn!("store: closed: {line}");
+            let _ = STATE.set(Err(line.to_string()));
+            return;
+        }
+    }
     if let Err(e) = probe_key(&crate::ermine_dir()) {
         tracing::error!("store: {e}");
         let _ = STATE.set(Err(e));
@@ -1175,6 +1217,11 @@ pub fn prepare(dir: &Path) -> Result<Key, String> {
 
 /// `ermine store` runs (its lines go to stderr; the browser's to the log).
 static CLI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process is `ermine store …` on the command line (not the browser).
+pub fn cli() -> bool {
+    CLI.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// `ErmineMeta` key of the last plain history moved in: its [`fingerprint`].
 const MIGRATED: &str = "migrated_history";

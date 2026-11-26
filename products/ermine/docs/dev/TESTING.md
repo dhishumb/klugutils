@@ -220,6 +220,17 @@ instance) under `dbus-run-session` with a keyring of its own, started before any
 for it (`printf pw | gnome-keyring-daemon --unlock --components=secrets --foreground &`,
 then wait until it owns `org.freedesktop.secrets`), and in a scratch `HOME`.
 
+`tests/keyring-locked.sh [BUNDLE]` starts Ermine the way a user does (no test overrides)
+with the login keyring locked, under dwm, each in its own Xvfb, `dbus-run-session`, GNOME
+Keyring and scratch home, and checks: no unlock dialog; the store closed with the keyring
+line; Chromium on `--password-store=basic` with no cookie database on disk; no focus fight
+when another window holds the focus and Ermine moves the focus into its page (CPU ticks and
+RSS over 10 s); SIGTERM ends it. `KEYRING_TEST_FOCUS_ONLY=1` leaves the keyring unlocked
+and runs only the last two, which also show the fight in builds before the fix. Run it in
+a throwaway container, never on the desktop's own session: on megabox, a rootless
+`podman run --network none --cpus 6 --memory 12g` with the source tree as its only
+mount, as a non-root user inside (Chromium refuses root).
+
 Always end a session with a scheduled `quit` (the smoke test keeps `:later 90000 quit` as
 a safety net). Then read the log: `definitive match for ...` for keys, `command line:
 ...` for commands, `entered ...`/`left ...` for modes.

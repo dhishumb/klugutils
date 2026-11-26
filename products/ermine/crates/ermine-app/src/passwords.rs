@@ -95,6 +95,13 @@ pub fn store() -> &'static Store {
             }
             Store::Keychain(test)
         }
+        // A login keyring locked at start stays unasked for the run (`secret_service`).
+        #[cfg(target_os = "linux")]
+        if crate::in_memory_profile()
+            && let Some(line) = crate::secret_service::at_start().line()
+        {
+            return Store::Missing(line.to_string());
+        }
         #[cfg(not(target_os = "macos"))]
         match crate::process::which("secret-tool") {
             Some(path) => Store::SecretTool(path),
@@ -304,8 +311,37 @@ pub(crate) mod secret_tool {
         ]
     }
 
-    /// Run `tool args`, `input` on its stdin: (exit success, stdout, stderr).
+    /// Run `tool args`, `input` on its stdin: (exit success, stdout, stderr). In the browser
+    /// every call goes through `secret_service::gate` first (never while the keyring is
+    /// locked, nothing more after a failed or slow call); `ermine store` in a terminal may
+    /// ask, since its user is there to answer.
     pub(crate) fn run(
+        tool: &str,
+        args: &[String],
+        input: Option<&str>,
+    ) -> Result<(bool, Secret, String), String> {
+        let gated = !cfg!(test) && !crate::store::cli();
+        if gated {
+            crate::secret_service::gate()?;
+        } else if !cfg!(test) && crate::secret_service::last_call_slow() {
+            // `ermine store`: the user dismissed a dialog already; never a second one.
+            return Err("the keyring stayed locked; nothing more is asked".into());
+        }
+        let started = Instant::now();
+        let what = format!("secret-tool {}", args.first().map_or("", String::as_str));
+        let out = run_ungated(tool, args, input);
+        crate::secret_service::record_call(matches!(&out, Ok((true, _, _))), started.elapsed());
+        if gated {
+            let (ok, not_found) = match &out {
+                Ok((ok, _, err)) => (*ok, !*ok && err.is_empty()),
+                Err(_) => (false, false),
+            };
+            crate::secret_service::after_call(ok, not_found, started.elapsed(), &what);
+        }
+        out
+    }
+
+    fn run_ungated(
         tool: &str,
         args: &[String],
         input: Option<&str>,

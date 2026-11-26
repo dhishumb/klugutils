@@ -34,7 +34,9 @@ cookie key in the Secret Service: install `libsecret` (for `secret-tool`) and ru
 unlocked at login, such as GNOME Keyring (`gnome-keyring`, unlocked by PAM through your
 display manager, or started from `~/.xinitrc`). Without one the store stays closed (no
 history, no sessions) and cookies fall back to Chromium's fixed key
-([SECURITY.md](SECURITY.md#your-data-on-disk)). Under dwm or another window manager that keeps
+([SECURITY.md](SECURITY.md#your-data-on-disk)). A keyring that is locked when Ermine starts
+is not asked (no unlock dialog): that run keeps no history, sessions, saved logins or
+cookies, and the statusbar says so; `ermine store unlock` in a terminal unlocks it. Under dwm or another window manager that keeps
 Alt for itself, Ermine's pane chords are Ctrl+Alt ([GUIDE.md](GUIDE.md#tabs-and-panes)).
 
 ### Debian and Ubuntu (untested)

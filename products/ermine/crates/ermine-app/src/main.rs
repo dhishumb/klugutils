@@ -36,6 +36,7 @@ mod qos;
 mod rpc;
 mod safety;
 mod scheme;
+mod secret_service;
 mod session;
 mod shell;
 mod site_settings;
@@ -197,6 +198,17 @@ pub fn test_background() -> bool {
     std::env::var_os("ERMINE_TEST_BACKGROUND").is_some()
 }
 
+/// Linux: the login keyring was locked (or missing, or silent) when the browser started
+/// (`secret_service::at_start`). Asking it anything would raise its unlock dialog, so this
+/// run's Chromium profile is a throwaway one (`throwaway_profile`: cookies, site data and
+/// the HTTP cache are not kept), Chromium takes `--password-store=basic`, and the store
+/// stays closed; the statusbar says so in one line. Test instances never look.
+pub fn in_memory_profile() -> bool {
+    cfg!(target_os = "linux")
+        && !test_mock_keychain()
+        && secret_service::at_start().keep_chromium_away()
+}
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The Chromium version CEF was built from, in full (`156.0.8078.88`). The user agent keeps
@@ -335,7 +347,13 @@ wrap_app! {
                 switches.extend(early::QUIET_SWITCHES.iter().map(|s| (*s, None)));
                 // Linux: the cookie key in the Secret Service (`early::password_store`),
                 // unless Ermine was started with a `--password-store` of its own.
-                let store = early::password_store(cfg!(target_os = "linux"), test_mock_keychain());
+                // A locked keyring: a throwaway profile and `basic`, so Chromium raises
+                // no unlock dialog (`in_memory_profile`).
+                let store = early::password_store(
+                    cfg!(target_os = "linux"),
+                    test_mock_keychain(),
+                    in_memory_profile(),
+                );
                 if let Some(store) = store
                     && cmd.has_switch(Some(&CefString::from("password-store"))) == 0
                 {
@@ -611,6 +629,12 @@ fn main() {
     // directory above (only `cache/` is walked on a thread), so the migration's files
     // (`store.db.migrating`, the backup) never meet a walk of their directory; they are
     // made 0600 themselves.
+    // Linux: whether the login keyring is locked, read before anything asks it (a read
+    // never prompts); a locked one closes the store and keeps Chromium away from it.
+    #[cfg(target_os = "linux")]
+    if !test_mock_keychain() {
+        secret_service::at_start();
+    }
     store::init_in_background();
     let forgot =
         store::forget_chromium_history(&ermine_dir().join("cache").join("cef").join("default"));
@@ -659,6 +683,12 @@ fn main() {
     );
     let cache = ermine_dir().join("cache").join("cef");
     std::fs::create_dir_all(&cache).ok();
+    // Chromium's profile: `cache/cef`, or for a run with a locked keyring a throwaway one.
+    let profile = if in_memory_profile() {
+        throwaway_profile()
+    } else {
+        cache.clone()
+    };
     #[allow(unused_mut)]
     let mut settings = Settings {
         external_message_pump: 1,
@@ -666,8 +696,9 @@ fn main() {
         // some site is allowed to keep them; `cookies::prune` removes the others.
         persist_session_cookies: early::load().store_cookies as _,
         no_sandbox: !cfg!(feature = "sandbox") as _,
-        root_cache_path: CefString::from(cache.to_str().unwrap()),
-        cache_path: CefString::from(cache.join("default").to_str().unwrap()),
+        root_cache_path: CefString::from(profile.to_str().unwrap()),
+        cache_path: CefString::from(profile.join("default").to_str().unwrap()),
+        // The log stays in the data directory, also for a throwaway profile.
         log_file: CefString::from(cache.join("cef.log").to_str().unwrap()),
         log_severity: LogSeverity::WARNING,
         // macOS: the Keychain item of the cookie key, Ermine's own rather than Chromium's
@@ -707,6 +738,8 @@ fn main() {
     );
 
     // 6. Run the shell; winit owns the main thread until quit.
+    #[cfg(target_os = "linux")]
+    quit_on_signals();
     shell::install(shell::Shell::new());
     event_loop
         .run_app(&mut shell::App)
@@ -726,7 +759,121 @@ fn main() {
     tracing::debug!("cef shutdown");
     qos::quitting();
     shutdown();
+    if in_memory_profile() {
+        let _ = std::fs::remove_dir_all(throwaway_profile());
+    }
     tracing::info!(elapsed = ?quit_started.elapsed(), "shut down");
+}
+
+/// The Chromium profile of a run with a locked keyring (`in_memory_profile`): a fresh
+/// directory in the runtime directory (`$XDG_RUNTIME_DIR`, a tmpfs, beside the RPC socket;
+/// 0700), one per data directory, emptied at start (a crashed run's) and removed at quit.
+/// What Chromium writes there (cookies under its fixed key, the HTTP cache) is gone with
+/// the run, and the real profile in `cache/cef` is not opened, so the cookies kept there
+/// under the keyring's key stay for the next unlocked start. `cache_path` cannot do this:
+/// CEF 156 (Chrome bootstrap) keeps the global profile in `<root_cache_path>/Default`
+/// whatever `cache_path` says (verified: an empty `cache_path` still wrote and dropped
+/// cookies there).
+fn throwaway_profile() -> std::path::PathBuf {
+    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let hash = ermine_rpc::fnv1a64(ermine_dir().as_os_str().as_encoded_bytes());
+        let dir = ermine_rpc::socket_dir().join(format!("profile-{hash:016x}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = make_private_dir(&dir) {
+            tracing::warn!("profile: {}: {e}", dir.display());
+        }
+        tracing::info!(path = %dir.display(), "profile: a throwaway one for this run");
+        dir
+    })
+    .clone()
+}
+
+/// How long a quit asked for by a signal may take before the process ends anyway.
+#[cfg(target_os = "linux")]
+const SIGNAL_QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Linux: SIGTERM, SIGINT and SIGHUP quit Ermine as `:quit` does (session saved, browsers
+/// closed), and end the process [`SIGNAL_QUIT_GRACE`] later if that has not finished, or at
+/// once on a second signal. Installed after `cef::initialize`, so it replaces Chromium's
+/// handlers, whose quit is a task for the UI thread: a main thread that does not get to
+/// CEF's work (a focus fight with the window manager, a wait for the store) never ran it,
+/// and Ermine ignored SIGTERM until SIGKILL. The handler only writes the signal's number
+/// to a pipe; a thread acts on it.
+#[cfg(target_os = "linux")]
+fn quit_on_signals() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static PIPE: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn on_signal(sig: libc::c_int) {
+        let b = sig as u8;
+        // SAFETY: write(2) is async-signal-safe; a full pipe drops the byte, which only
+        // matters for a signal that is already being handled.
+        unsafe { libc::write(PIPE.load(Ordering::Relaxed), (&b as *const u8).cast(), 1) };
+    }
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe2 fills two descriptors this process owns from here on.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        tracing::warn!(
+            "signals: no pipe ({}); Chromium's handlers stay",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    PIPE.store(fds[1], Ordering::Relaxed);
+    let read_end = fds[0];
+    let spawned = std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let mut first = true;
+            loop {
+                let mut b = 0u8;
+                // SAFETY: a read into one byte we own, from our pipe.
+                let n = unsafe { libc::read(read_end, (&mut b as *mut u8).cast(), 1) };
+                if n != 1 {
+                    if n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    return;
+                }
+                let code = 128 + i32::from(b);
+                if !first {
+                    tracing::warn!(signal = b, "signals: a second signal; exiting now");
+                    // SAFETY: _exit ends the process without running anything else.
+                    unsafe { libc::_exit(code) };
+                }
+                first = false;
+                tracing::info!(signal = b, "signals: quitting");
+                request_quit();
+                let _ = std::thread::Builder::new()
+                    .name("signal-quit".into())
+                    .spawn(move || {
+                        std::thread::sleep(SIGNAL_QUIT_GRACE);
+                        tracing::warn!(
+                            signal = b,
+                            "signals: the quit took longer than {} s; exiting now",
+                            SIGNAL_QUIT_GRACE.as_secs()
+                        );
+                        // SAFETY: as above.
+                        unsafe { libc::_exit(code) };
+                    });
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("signals: no thread ({e}); Chromium's handlers stay");
+        return;
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a zeroed sigaction with our handler and an empty mask is valid.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
 }
 
 #[cfg(test)]

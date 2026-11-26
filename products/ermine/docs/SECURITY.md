@@ -119,6 +119,22 @@ profile under `cache/cef/` (cookies, site storage, the HTTP cache).
   and you sign in again. A key in a file next to the profile would be no safer than the
   profile's 0600 mode, and CEF takes no key of its own, so there is nothing better to fall
   back to. A `--password-store` you pass to `ermine` yourself wins.
+- **A locked keyring is never asked.** Asking a locked Secret Service for an item raises
+  its unlock dialog, which grabs the keyboard and pointer. Before anything asks, Ermine
+  reads the default collection's `Locked` property over D-Bus (a read never prompts). When
+  it is locked, or there is no default keyring, the run keeps nothing: the store stays
+  closed, saving logins is off, and Chromium gets a throwaway profile with
+  `--password-store=basic`, so it asks nothing either: a fresh directory in
+  `$XDG_RUNTIME_DIR` (a tmpfs, 0700), removed at quit, and the real profile is not opened;
+  the statusbar says so in one line and names `ermine store unlock`, which asks for
+  the password in the terminal. Chromium's fixed key on the real profile is not an option:
+  it drops every cookie it cannot decrypt (verified on CEF 156: a cookie set under the
+  keyring's key was gone after one `basic` run), while the throwaway run leaves them for
+  the next unlocked start (verified the same way). CEF's empty `cache_path` (its
+  "incognito" profile) does not do this: CEF 156 keeps the profile in
+  `<root_cache_path>/Default` whatever `cache_path` says. While the browser runs, a `secret-tool` call is made only while
+  the collection reads unlocked, and after one that failed or took a second or more,
+  none until a restart: at most one dialog per start.
 - **Not moved to a new Mac.** The cookie key lives in this Mac's Keychain. Copying
   `~/.ermine` to another Mac carries the config, bookmarks and sessions, but the copied
   profile's cookies cannot be decrypted there: Chromium drops them and you sign in again.
