@@ -448,6 +448,11 @@ fn store_cmd(cmd: StoreCmd, password_stdin: bool) -> Result<()> {
     match cmd {
         StoreCmd::Unlock => {
             let fail = migrate_fail_at();
+            // The one command that may put up the keystore's unlock dialog
+            // on Linux, and only with someone at the terminal.
+            if io::stdin().is_terminal() {
+                yoink_core::key::allow_unlock_dialog(true);
+            }
             let mut ask = |p: &str| read_secret(p);
             match ops::unlock(
                 &l,

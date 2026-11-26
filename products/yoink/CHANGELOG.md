@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+- **Linux: yoink never puts up the keyring's unlock dialog by itself.** A
+  read of the vault key from a locked login keyring made GNOME Keyring
+  raise gcr-prompter (it grabs the whole keyboard and pointer), even for
+  a program's call such as Pluck's (`interactive` was ignored on Linux),
+  and after a refused write `init` and `adopt` read the keyring again
+  with no time limit. Every Secret Service call now first reads whether
+  the default collection is locked, which never prompts, and asks
+  nothing while it is locked, missing or not answering: a program gets
+  one line naming `yoink store unlock`, and at a terminal the transfer
+  password stands in (said in one line). Each call is bounded, and after
+  one that failed or did not answer yoink asks nothing more. Only `yoink
+  store unlock`, typed in a terminal, asks.
+
 ## v2.1.0 (2026-11-24)
 
 Linux (X11) gets a copy that lasts. macOS is unchanged.

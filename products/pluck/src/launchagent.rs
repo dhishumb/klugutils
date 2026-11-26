@@ -43,8 +43,12 @@
 //! **Linux (3.38.0, plan `docs/plans/linux-wave-1.md`, Design 6):** the
 //! same controls drive a systemd user unit, `pluck.service` in
 //! `$XDG_CONFIG_HOME/systemd/user` (`pluck-scratch-<hash>.service` under a
-//! `$PLUCK_HOME`), written by `unit_text`: `Restart=always` after 5 s
-//! (KeepAlive), `KillMode=process` (what the daemon started, a Ply window,
+//! `$PLUCK_HOME`), written by `unit_text`: `Restart=on-failure` after 5 s,
+//! backing off to 2 min, and at most 5 starts in 10 min, then systemd
+//! leaves it stopped (before, `Restart=always` with no start limit
+//! restarted a daemon that crashed at start every 5 s forever, each start
+//! reading the Secret Service again). A clean exit (Quit) stays down.
+//! `KillMode=process` (what the daemon started, a Ply window,
 //! an app from the launcher, outlives a restart, as a detached process
 //! does under launchd), stderr appended to `systemd.log` in the data
 //! folder, stdout dropped (clipboard-rs prints on every clipboard change),
@@ -299,14 +303,17 @@ pub fn unit_text(label: &str, exe: &str, stderr_path: &str, env: &[(String, Stri
          [Unit]\n\
          Description={app}: clipboard history and the launcher\n\
          After=graphical-session.target\n\
-         StartLimitIntervalSec=0\n\
+         StartLimitIntervalSec=600\n\
+         StartLimitBurst=5\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={exe} daemon\n\
          {envs}\n\
-         Restart=always\n\
+         Restart=on-failure\n\
          RestartSec=5\n\
+         RestartSteps=5\n\
+         RestartMaxDelaySec=120\n\
          KillMode=process\n\
          StandardOutput=null\n\
          StandardError=append:{stderr}\n\
@@ -1141,16 +1148,30 @@ mod tests {
         for line in [
             "ExecStart=/home/x/.local/bin/pluck daemon",
             "Environment=PLUCK_UNIT=com.dhishumb.pluck",
-            "Restart=always",
+            "Restart=on-failure",
             "RestartSec=5",
+            "RestartSteps=5",
+            "RestartMaxDelaySec=120",
             "KillMode=process",
-            "StartLimitIntervalSec=0",
+            "StartLimitIntervalSec=600",
+            "StartLimitBurst=5",
             "StandardOutput=null",
             "StandardError=append:/home/x/.klugutils/data/pluck/systemd.log",
             "WantedBy=default.target",
         ] {
             assert!(t.lines().any(|l| l == line), "{line} missing in:\n{t}");
         }
+        // A daemon that crashes at start is not restarted forever: the
+        // start limit is a [Unit] setting (systemd ignores it elsewhere).
+        for gone in ["Restart=always", "StartLimitIntervalSec=0"] {
+            assert!(!t.lines().any(|l| l == gone), "{gone} in:\n{t}");
+        }
+        let service = t.find("[Service]").unwrap();
+        assert!(t.find("StartLimitBurst=5").unwrap() < service, "{t}");
+        assert!(
+            t.find("StartLimitIntervalSec=600").unwrap() < service,
+            "{t}"
+        );
         // A scratch unit runs against its folder; awkward words quoted.
         let t = unit_text(
             "com.dhishumb.pluck.scratch-0011aabb",

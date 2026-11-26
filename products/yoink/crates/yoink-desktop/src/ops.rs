@@ -68,9 +68,12 @@ pub fn init(layout: &Layout, password: &str) -> Result<Session> {
     let k = layout.keyring.fixed_key().unwrap_or_else(Key::generate);
     let via = match layout.keyring.write(&k) {
         Ok(()) => Via::Keystore,
-        Err(Error::Locked(why)) if matches!(layout.keyring.read(true), Found::Unavailable(_)) => {
+        // Asked once: whether there is a keystore at all is decided
+        // without asking it again (`no_keystore_here`).
+        Err(Error::Locked(why)) if layout.keyring.no_keystore_here() => {
             announce(&format!(
-                "yoink: no keystore here ({why}); the transfer password unlocks the vault each run"
+                "yoink: the vault key is not kept in a keystore here ({why}); the transfer \
+                 password unlocks the vault each run"
             ));
             Via::Password
         }
@@ -196,9 +199,12 @@ pub fn adopt(layout: &Layout, src: &Path, in_place: bool, password: &str) -> Res
 fn keep_in_keystore(layout: &Layout, k: &Key) -> Result<Via> {
     match layout.keyring.write(k) {
         Ok(()) => Ok(Via::Keystore),
-        Err(Error::Locked(why)) if matches!(layout.keyring.read(true), Found::Unavailable(_)) => {
+        // Asked once: whether there is a keystore at all is decided
+        // without asking it again (`no_keystore_here`).
+        Err(Error::Locked(why)) if layout.keyring.no_keystore_here() => {
             announce(&format!(
-                "yoink: no keystore here ({why}); the transfer password unlocks the vault each run"
+                "yoink: the vault key is not kept in a keystore here ({why}); the transfer \
+                 password unlocks the vault each run"
             ));
             Ok(Via::Password)
         }

@@ -2930,6 +2930,7 @@ version = "3.15.0"
 dependencies = [
  "age",
  "anyhow",
+ "dbus",
  "getrandom 0.4.3",
  "keyring",
  "klug-paths",

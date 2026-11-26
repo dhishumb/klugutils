@@ -503,7 +503,7 @@ impl Storage {
         let key = match found {
             // An earlier start stored a key and stopped short of the db.
             Found::Key(k) => k,
-            Found::Missing => self.new_key()?,
+            Found::Missing => self.new_key(interactive)?,
             Found::Unavailable(why) => bail!("{why} (run: ply store unlock)"),
         };
         if legacy.exists() {
@@ -557,11 +557,15 @@ impl Storage {
 
     /// A new key, stored and read back before anything is encrypted with
     /// it: a key the keychain didn't keep would lock the state for good.
-    fn new_key(&self) -> Result<Key> {
+    fn new_key(&self, interactive: bool) -> Result<Key> {
         let key = Key::generate()?;
-        self.keystore
-            .write(&self.account, &key)
-            .context("store the new state key")?;
+        if interactive {
+            // `ply store unlock`: the one write that may ask.
+            self.keystore.write_on_purpose(&self.account, &key)
+        } else {
+            self.keystore.write(&self.account, &key)
+        }
+        .context("store the new state key")?;
         match self.keystore.read(&self.account, false) {
             Found::Key(k) if k == key => Ok(key),
             _ => bail!("the {} didn't keep the new state key", self.keystore.noun()),
@@ -921,7 +925,7 @@ impl Storage {
                 self.keystore.noun()
             ),
             Found::Missing => {
-                self.keystore.write(&self.account, &key)?;
+                self.keystore.write_on_purpose(&self.account, &key)?;
                 Ok(format!(
                     "the state is open; its key is back in the {}",
                     self.keystore.noun()

@@ -41,3 +41,7 @@ security-framework = "3.7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
+# One property read before every Secret Service call (`secret_service`):
+# whether the default collection is locked, which never prompts. libdbus,
+# already in the build under `keyring`.
+dbus = "0.9"

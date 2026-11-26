@@ -22,6 +22,7 @@ mod platform;
 mod ply;
 mod recovery;
 mod secret_input;
+mod secret_service;
 mod secrets;
 mod settings;
 mod settings_app;

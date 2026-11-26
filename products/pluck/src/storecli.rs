@@ -361,8 +361,13 @@ struct Unlocked {
 }
 
 /// The line `store unlock` prints before the Keychain may ask.
+#[cfg(not(target_os = "linux"))]
 pub const UNLOCK_ASKS: &str = "macOS may ask once whether this build of Pluck may use its store \
      key: choose Always Allow (it asks for your login password)";
+/// Linux: the one place Pluck lets the keyring's unlock dialog come up.
+#[cfg(target_os = "linux")]
+pub const UNLOCK_ASKS: &str = "the keyring may ask for its password (only this command lets it \
+     ask; the daemon never does)";
 
 fn unlock(json: bool) -> Result<(), Fail> {
     let dir = data_dir()?;
@@ -404,8 +409,8 @@ fn unlock(json: bool) -> Result<(), Fail> {
     match asked.source {
         Source::Closed if asked.is_locked() && cfg!(target_os = "linux") => {
             return fail(format!(
-                "store unlock: {} (account {account}; {})",
-                crypto::LOCKED_LINE,
+                "store unlock: the Secret Service did not hand over the store key \
+                 (account {account}): {}",
                 asked.why.as_deref().unwrap_or("refused")
             ));
         }

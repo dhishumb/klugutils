@@ -21,6 +21,8 @@ pub mod migrate;
 pub mod model;
 #[cfg(feature = "store")]
 pub mod recovery;
+#[cfg(feature = "store")]
+pub mod secret_service;
 pub mod storage;
 #[cfg(feature = "store")]
 pub mod store;

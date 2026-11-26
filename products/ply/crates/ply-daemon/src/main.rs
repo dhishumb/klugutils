@@ -12,6 +12,7 @@ mod handoff;
 mod keystore;
 mod mux;
 mod pty_adopt;
+mod secret_service;
 mod shell_integration;
 mod sock;
 mod storage;
@@ -49,6 +50,61 @@ async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     tracing::info!("plyd: shutting down, saving every session");
     mux.lock().await.persist_all().await;
     let _ = fs::remove_file(sock);
+}
+
+/// How long SIGTERM or SIGINT may take to end plyd, counted to the
+/// process's exit. The clean-shutdown save normally takes well under a
+/// second; one stuck behind a lock or a wedged disk, or a `ply store` call
+/// waiting on a keychain dialog (a blocking task, which holds the
+/// runtime's own exit), must not keep alive a daemon that was asked to go
+/// (a logout, a reboot, `kill`). Before, nothing bounded it.
+const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Call `expire` on a thread of its own once `after` has passed, unless
+/// the returned sender is dropped first. A thread, not a task: blocking
+/// work on the runtime can't hold it up.
+fn deadline(
+    after: std::time::Duration,
+    expire: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("shutdown-deadline".into())
+        .spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(after) {
+                expire();
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "plyd: no thread for the shutdown deadline");
+    }
+    tx
+}
+
+/// SIGTERM / SIGINT: the clean-shutdown save, and the process gone within
+/// [`SHUTDOWN_DEADLINE`] either way. No new signal handler: this runs on
+/// the ones `main` installs (`mux::lifecycle_sigset`).
+async fn stop(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let saved = Arc::new(AtomicBool::new(false));
+    let (done, sock_path) = (saved.clone(), sock.to_path_buf());
+    let armed = deadline(SHUTDOWN_DEADLINE, move || {
+        let secs = SHUTDOWN_DEADLINE.as_secs();
+        if done.load(Ordering::SeqCst) {
+            tracing::warn!("plyd: saved, but still running {secs}s after the signal; exiting");
+            // SAFETY: ends the process; nothing after it runs.
+            unsafe { libc::_exit(0) };
+        }
+        tracing::warn!("plyd: the shutdown save took over {secs}s; exiting without it");
+        let _ = fs::remove_file(&sock_path);
+        // SAFETY: as above.
+        unsafe { libc::_exit(1) };
+    });
+    // Armed until the process exits: the runtime's exit after `main`
+    // returns is covered too.
+    std::mem::forget(armed);
+    shutdown(mux, sock).await;
+    saved.store(true, Ordering::SeqCst);
 }
 
 /// The AI sidecar's hand-offs in `run/` in ply's folder (`~/.ply/run`
@@ -279,11 +335,11 @@ async fn main() -> Result<()> {
         let stream = tokio::select! {
             accepted = listener.accept() => accepted?.0,
             _ = sigterm.recv() => {
-                shutdown(&mux, &path).await;
+                stop(&mux, &path).await;
                 return Ok(());
             }
             _ = sigint.recv() => {
-                shutdown(&mux, &path).await;
+                stop(&mux, &path).await;
                 return Ok(());
             }
             _ = sigusr1.recv() => {
@@ -318,6 +374,40 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shutdown deadline fires once its time is up, even while the
+    /// caller is blocked, and never when it is dropped first.
+    #[test]
+    fn the_shutdown_deadline_fires_unless_dropped_first() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = fired.clone();
+        let t = Instant::now();
+        let armed = deadline(Duration::from_millis(100), move || {
+            f.store(true, Ordering::SeqCst)
+        });
+        // A save stuck in blocking work.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "not fired after {:?}",
+            t.elapsed()
+        );
+        drop(armed);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = fired.clone();
+        let armed = deadline(Duration::from_millis(200), move || {
+            f.store(true, Ordering::SeqCst)
+        });
+        drop(armed);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "fired after a clean shutdown"
+        );
+    }
 
     #[test]
     fn ai_scratch_older_than_an_hour_goes_and_nothing_else_does() {

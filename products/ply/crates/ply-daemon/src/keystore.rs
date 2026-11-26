@@ -4,6 +4,18 @@
 //! the installer's identity. Linux uses the Secret Service, or, when there
 //! is none, a 0600 file beside the state (announced in `ply store status`).
 //!
+//! On Linux every call goes through `secret_service::GATE` first: it reads
+//! whether the default collection is locked, which never prompts, and a
+//! locked (or missing, or silent) keyring is never asked, so GNOME
+//! Keyring's unlock dialog (gcr-prompter, which grabs the keyboard and
+//! pointer) never comes up from plyd. A locked keyring: a read takes the
+//! 0600 file when there is one, else runs without persistence and says
+//! `ply store unlock`; a write stores nothing. No default keyring (making
+//! one is a dialog too): the 0600 file, as with no Secret Service at all,
+//! which is what plyd always did there. After one call that failed or did not
+//! answer, plyd asks nothing more until `ply store unlock`, the one call
+//! that may put up the dialog (`interactive`).
+//!
 //! plyd is the only process that ever reads it: every `ply store` verb is
 //! carried out by the daemon, so there is one binary in the item's ACL and
 //! nothing else for macOS to prompt about.
@@ -32,6 +44,11 @@ const NON_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// every adopted shell waits behind it.
 #[cfg(target_os = "linux")]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `ply store unlock`'s write may wait on the dialog it puts up
+/// on purpose (typing a keyring password).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ON_PURPOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `f`'s answer, or `None` when it takes longer than `limit`. It runs on a
 /// thread of its own, which is left to finish (or not) on its own: a
@@ -215,6 +232,11 @@ impl Keystore {
     /// Read the key. Without `interactive` nothing may prompt: plyd calls
     /// this at start and on every hot-swap, with every shell waiting.
     pub fn read(&self, account: &str, interactive: bool) -> Found {
+        // Gated and bounded call by call (`read_gated`).
+        #[cfg(target_os = "linux")]
+        if let Keystore::SecretService { fallback } = self {
+            return linux::read(account, fallback, interactive);
+        }
         let (store, account) = (self.clone(), account.to_string());
         let call = move || store.read_now(&account, interactive);
         if interactive {
@@ -229,7 +251,7 @@ impl Keystore {
             #[cfg(target_os = "macos")]
             Keystore::Keychain => mac::read(account, interactive),
             #[cfg(target_os = "linux")]
-            Keystore::SecretService { fallback } => linux::read(account, fallback),
+            Keystore::SecretService { fallback } => linux::read(account, fallback, interactive),
             Keystore::Dir(dir) => {
                 let _ = interactive;
                 match std::fs::read_to_string(dir.join(account)) {
@@ -247,11 +269,26 @@ impl Keystore {
     /// Store `key` under `account`, replacing what is there. Callers read
     /// it back before trusting it.
     pub fn write(&self, account: &str, key: &Key) -> Result<()> {
+        self.write_as(account, key, false)
+    }
+
+    /// [`Keystore::write`] for `ply store unlock`, typed in a terminal: on
+    /// Linux the one write that may put up the Secret Service's dialog (a
+    /// locked keyring's, or the one that makes a missing default keyring),
+    /// given [`ON_PURPOSE_TIMEOUT`] to be answered. Elsewhere the same.
+    pub fn write_on_purpose(&self, account: &str, key: &Key) -> Result<()> {
+        self.write_as(account, key, true)
+    }
+
+    fn write_as(&self, account: &str, key: &Key, on_purpose: bool) -> Result<()> {
+        let _ = on_purpose;
         match self {
             #[cfg(target_os = "macos")]
             Keystore::Keychain => mac::write(account, key),
             #[cfg(target_os = "linux")]
-            Keystore::SecretService { fallback } => linux::write(account, key, fallback),
+            Keystore::SecretService { fallback } => {
+                linux::write(account, key, fallback, on_purpose)
+            }
             Keystore::Dir(dir) => {
                 // Tests make it unwritable to stand in for a refusing
                 // keychain, so don't create what isn't there.
@@ -303,59 +340,181 @@ mod mac {
     }
 }
 
+/// What one Secret Service call answered (Linux; here so the rules below
+/// are tested everywhere).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Answer {
+    /// A read's value (the key in hex), or a write's success.
+    Done(String),
+    /// No such item.
+    NoEntry,
+    /// Any other failure (no Secret Service running, most often).
+    Failed(String),
+}
+
+/// The 0600 key file used when there is no Secret Service.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_key_file(file: &Path) -> Found {
+    match std::fs::read_to_string(file) {
+        Ok(s) => Key::from_hex(&s)
+            .map(Found::Key)
+            .unwrap_or_else(|| Found::Unavailable("db-key file is malformed".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Missing,
+        Err(e) => Found::Unavailable(e.to_string()),
+    }
+}
+
+/// Linux's read. Not `interactive` (plyd's start, every cold restart):
+/// `get` only through the gate (`secret_service`), so a locked, missing or
+/// silent keyring is never asked. A locked or silent one: the 0600 key
+/// file when there is one, else [`Found::Unavailable`] (no persistence
+/// this run, and the line names `ply store unlock`), never
+/// [`Found::Missing`], which would make a new key while the real one may
+/// sit in the locked keyring. No default keyring: as with no Secret
+/// Service, the file or [`Found::Missing`] (a new key goes to the file,
+/// as it always did). `interactive` (`ply store unlock`, typed in a
+/// terminal) calls straight through and may put up the unlock dialog; an
+/// answer opens the gate again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_gated(
+    gate: &crate::secret_service::Gate,
+    probe: impl FnOnce() -> crate::secret_service::State,
+    interactive: bool,
+    fallback: &Path,
+    get: impl FnOnce() -> Answer + Send + 'static,
+) -> Found {
+    let answered = |a: &Answer| matches!(a, Answer::Done(_) | Answer::NoEntry);
+    let answer = if interactive {
+        let a = get();
+        if answered(&a) {
+            gate.reopen();
+        }
+        a
+    } else {
+        match gate.run(
+            probe,
+            "reading the state key",
+            NON_INTERACTIVE_TIMEOUT,
+            answered,
+            get,
+        ) {
+            Ok(a) => a,
+            Err(r) if fallback.exists() || r == crate::secret_service::Refusal::NoKeyring => {
+                tracing::info!(reason = %r, "state key: the Secret Service is not asked; using the 0600 key file");
+                return read_key_file(fallback);
+            }
+            Err(r) => return Found::Unavailable(r.to_string()),
+        }
+    };
+    match answer {
+        Answer::Done(s) => match Key::from_hex(&s) {
+            Some(k) => Found::Key(k),
+            None => Found::Unavailable("the keyring entry isn't a ply key".into()),
+        },
+        Answer::NoEntry if !fallback.exists() => Found::Missing,
+        Answer::NoEntry | Answer::Failed(_) => read_key_file(fallback),
+    }
+}
+
+/// Linux's write: the Secret Service, else (none running, or no default
+/// keyring, which is not asked: making one puts up a dialog) the 0600
+/// file. A keyring that is locked or silent is not asked and gets nothing
+/// (`ply store unlock` first), and one that doesn't answer within `limit`
+/// is an error, not a reason for the file: it is most likely waiting on
+/// its unlock prompt, and the key belongs in it once that is answered.
+/// `on_purpose` (`ply store unlock`) skips the gate: the one write that may
+/// put up the dialog; a success opens the gate again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn write_gated(
+    gate: &crate::secret_service::Gate,
+    probe: impl FnOnce() -> crate::secret_service::State,
+    on_purpose: bool,
+    key: &Key,
+    fallback: &Path,
+    limit: Duration,
+    set: impl FnOnce() -> Answer + Send + 'static,
+) -> Result<()> {
+    use crate::secret_service::Refusal;
+    let stored = |a: &Answer| matches!(a, Answer::Done(_));
+    let answer = if on_purpose {
+        let a = bounded(limit, set).ok_or(Refusal::Timeout(limit));
+        if a.as_ref().is_ok_and(stored) {
+            gate.reopen();
+        }
+        a
+    } else {
+        gate.run(probe, "storing the state key", limit, stored, set)
+    };
+    match answer {
+        Ok(Answer::Done(_)) => Ok(()),
+        Ok(Answer::NoEntry) => {
+            tracing::warn!("no Secret Service; keeping the state key in a 0600 file");
+            ply_config::private::write(fallback, key.hex())
+                .with_context(|| format!("write {fallback:?}"))
+        }
+        Ok(Answer::Failed(e)) => {
+            tracing::warn!(error = %e, "no Secret Service; keeping the state key in a 0600 file");
+            ply_config::private::write(fallback, key.hex())
+                .with_context(|| format!("write {fallback:?}"))
+        }
+        Err(Refusal::NoKeyring) => {
+            tracing::warn!(
+                "no default keyring (making one would put up a dialog); keeping the state key in a 0600 file"
+            );
+            ply_config::private::write(fallback, key.hex())
+                .with_context(|| format!("write {fallback:?}"))
+        }
+        Err(Refusal::Timeout(d)) => bail!(
+            "the Secret Service didn't answer within {}s (a locked keyring waiting on its \
+             unlock prompt?); no key was stored",
+            d.as_secs()
+        ),
+        Err(r) => bail!("{r}; no key was stored (run: ply store unlock)"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::secret_service::{self as ss, GATE};
 
-    pub fn read(account: &str, fallback: &Path) -> Found {
-        match keyring::Entry::new(SERVICE, account).and_then(|e| e.get_password()) {
-            Ok(s) => match Key::from_hex(&s) {
-                Some(k) => Found::Key(k),
-                None => Found::Unavailable("the keyring entry isn't a ply key".into()),
-            },
-            Err(keyring::Error::NoEntry) if !fallback.exists() => Found::Missing,
-            Err(_) => match std::fs::read_to_string(fallback) {
-                Ok(s) => Key::from_hex(&s)
-                    .map(Found::Key)
-                    .unwrap_or_else(|| Found::Unavailable("db-key file is malformed".into())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Missing,
-                Err(e) => Found::Unavailable(e.to_string()),
-            },
+    fn answer(r: keyring::Result<String>) -> Answer {
+        match r {
+            Ok(s) => Answer::Done(s),
+            Err(keyring::Error::NoEntry) => Answer::NoEntry,
+            Err(e) => Answer::Failed(e.to_string()),
         }
     }
 
-    /// The Secret Service, else (none running) the 0600 file. One that is
-    /// there but doesn't answer in [`WRITE_TIMEOUT`] is an error, not a
-    /// reason for the file: it is most likely waiting on its unlock
-    /// prompt, and the key belongs in it once that is answered.
-    pub fn write(account: &str, key: &Key, fallback: &Path) -> Result<()> {
-        write_bounded(account, key, fallback, WRITE_TIMEOUT, |account, hex| {
-            keyring::Entry::new(SERVICE, account).and_then(|e| e.set_password(hex))
+    pub fn read(account: &str, fallback: &Path, interactive: bool) -> Found {
+        let a = account.to_string();
+        read_gated(&GATE, ss::probe, interactive, fallback, move || {
+            answer(keyring::Entry::new(SERVICE, &a).and_then(|e| e.get_password()))
         })
     }
 
-    /// [`write`] with the store call and its limit given, for tests.
-    pub(super) fn write_bounded(
-        account: &str,
-        key: &Key,
-        fallback: &Path,
-        limit: Duration,
-        set: impl FnOnce(&str, &str) -> keyring::Result<()> + Send + 'static,
-    ) -> Result<()> {
-        let (owned, hex) = (account.to_string(), key.hex());
-        match bounded(limit, move || set(&owned, &hex)) {
-            Some(Ok(())) => Ok(()),
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "no Secret Service; keeping the state key in a 0600 file");
-                ply_config::private::write(fallback, key.hex())
-                    .with_context(|| format!("write {fallback:?}"))
-            }
-            None => bail!(
-                "the Secret Service didn't answer within {}s (a locked keyring waiting on its \
-                 unlock prompt?); no key was stored",
-                limit.as_secs()
-            ),
-        }
+    pub fn write(account: &str, key: &Key, fallback: &Path, on_purpose: bool) -> Result<()> {
+        let (a, hex) = (account.to_string(), key.hex());
+        let limit = if on_purpose {
+            ON_PURPOSE_TIMEOUT
+        } else {
+            WRITE_TIMEOUT
+        };
+        write_gated(
+            &GATE,
+            ss::probe,
+            on_purpose,
+            key,
+            fallback,
+            limit,
+            move || {
+                answer(
+                    keyring::Entry::new(SERVICE, &a)
+                        .and_then(|e| e.set_password(&hex))
+                        .map(|()| String::new()),
+                )
+            },
+        )
     }
 }
 
@@ -378,30 +537,227 @@ mod tests {
     /// A Secret Service that hangs (its unlock prompt up) fails the write
     /// in time and leaves no key file; one that isn't there at all gets
     /// the file, as before.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_hung_secret_service_write_times_out_without_a_key_file() {
+        use crate::secret_service::{Gate, State};
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("db-key");
         let key = Key::generate().unwrap();
         let t = std::time::Instant::now();
-        let hung = linux::write_bounded("a", &key, &file, Duration::from_millis(200), |_, _| {
-            std::thread::sleep(Duration::from_secs(3));
-            Ok(())
-        });
+        let gate = Gate::new();
+        let hung = write_gated(
+            &gate,
+            || State::Unlocked,
+            false,
+            &key,
+            &file,
+            Duration::from_millis(200),
+            || {
+                std::thread::sleep(Duration::from_secs(3));
+                Answer::Done(String::new())
+            },
+        );
         let err = format!("{:#}", hung.unwrap_err());
         assert!(err.contains("didn't answer"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         assert!(!file.exists());
-        linux::write_bounded("a", &key, &file, Duration::from_secs(5), |_, _| {
-            Err(keyring::Error::NoStorageAccess("no D-Bus".into()))
-        })
+        write_gated(
+            &Gate::new(),
+            || State::NoService("no D-Bus".into()),
+            false,
+            &key,
+            &file,
+            Duration::from_secs(5),
+            || Answer::Failed("no D-Bus".into()),
+        )
         .unwrap();
         assert_eq!(
             Key::from_hex(&std::fs::read_to_string(&file).unwrap()),
             Some(key)
         );
     }
+
+    /// A locked (missing, silent) keyring is never asked: a start reads
+    /// the 0600 file when there is one, else runs unpersisted with a line
+    /// (never `Missing`, which would make a new key); a write stores
+    /// nothing anywhere. After a failed call nothing more is asked until
+    /// `ply store unlock`, whose answer opens the gate again.
+    #[test]
+    fn a_locked_keyring_is_never_asked_and_never_makes_a_key() {
+        use crate::secret_service::{Gate, State};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-key");
+        let key = Key::generate().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let call = |a: Answer| {
+            let n = asked.clone();
+            move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                a
+            }
+        };
+        let gate = Gate::new();
+        for state in [State::Locked, State::NoAnswer] {
+            let f = read_gated(
+                &gate,
+                || state.clone(),
+                false,
+                &file,
+                call(Answer::Done(key.hex())),
+            );
+            assert!(matches!(f, Found::Unavailable(_)), "{state:?}: {f:?}");
+            let w = write_gated(
+                &gate,
+                || state.clone(),
+                false,
+                &key,
+                &file,
+                WAIT,
+                call(Answer::NoEntry),
+            );
+            let e = format!("{:#}", w.unwrap_err());
+            assert!(e.contains("ply store unlock"), "{e}");
+            assert!(!file.exists(), "{state:?}: a key file was written");
+        }
+        let f = read_gated(&gate, || State::Locked, false, &file, call(Answer::NoEntry));
+        assert!(
+            matches!(&f, Found::Unavailable(w) if w.contains("locked")),
+            "{f:?}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "the keyring was asked");
+
+        // No default keyring: not asked (making one is a dialog); as with
+        // no Secret Service, a new key goes to the 0600 file and is read
+        // back from it.
+        let f = read_gated(
+            &gate,
+            || State::NoKeyring,
+            false,
+            &file,
+            call(Answer::NoEntry),
+        );
+        assert!(matches!(f, Found::Missing), "{f:?}");
+        write_gated(
+            &gate,
+            || State::NoKeyring,
+            false,
+            &key,
+            &file,
+            WAIT,
+            call(Answer::Done(String::new())),
+        )
+        .unwrap();
+        let f = read_gated(
+            &gate,
+            || State::NoKeyring,
+            false,
+            &file,
+            call(Answer::NoEntry),
+        );
+        assert!(matches!(f, Found::Key(ref k) if k == &key), "{f:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "the keyring was asked");
+        std::fs::remove_file(&file).unwrap();
+
+        // A key file from a box without a Secret Service is read instead.
+        ply_config::private::write(&file, key.hex()).unwrap();
+        let f = read_gated(&gate, || State::Locked, false, &file, call(Answer::NoEntry));
+        assert!(matches!(f, Found::Key(ref k) if k == &key), "{f:?}");
+        std::fs::remove_file(&file).unwrap();
+
+        // Unlocked: asked, as before.
+        let f = read_gated(
+            &gate,
+            || State::Unlocked,
+            false,
+            &file,
+            call(Answer::NoEntry),
+        );
+        assert!(matches!(f, Found::Missing), "{f:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // One failed call closes the gate: nothing more is asked.
+        let f = read_gated(
+            &gate,
+            || State::Unlocked,
+            false,
+            &file,
+            call(Answer::Failed("dismissed".into())),
+        );
+        assert!(matches!(f, Found::Missing), "{f:?}");
+        let f = read_gated(
+            &gate,
+            || State::Unlocked,
+            false,
+            &file,
+            call(Answer::Done(key.hex())),
+        );
+        assert!(matches!(f, Found::Unavailable(_)), "{f:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "asked after a failure");
+
+        // `ply store unlock` asks on purpose, and its answer reopens it.
+        let f = read_gated(
+            &gate,
+            || State::Locked,
+            true,
+            &file,
+            call(Answer::Done(key.hex())),
+        );
+        assert!(matches!(f, Found::Key(ref k) if k == &key), "{f:?}");
+        let f = read_gated(
+            &gate,
+            || State::Unlocked,
+            false,
+            &file,
+            call(Answer::Done(key.hex())),
+        );
+        assert!(matches!(f, Found::Key(_)), "{f:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+        // `ply store unlock`'s write asks even with no default keyring
+        // (the dialog that makes one), and only it does.
+        write_gated(
+            &Gate::new(),
+            || State::NoKeyring,
+            true,
+            &key,
+            &file,
+            WAIT,
+            call(Answer::Done(String::new())),
+        )
+        .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 5);
+        assert!(!file.exists(), "kept in the keyring, not a file");
+    }
+
+    /// No Secret Service at all: the start read fails at once, and the
+    /// write of the new key that follows still runs (and fails), so the key
+    /// goes to the 0600 file as it always did. Found by the Linux run: a
+    /// gate closed by that first failure refused the write.
+    #[test]
+    fn with_no_secret_service_a_new_key_still_goes_to_the_file() {
+        use crate::secret_service::{Gate, State};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-key");
+        let key = Key::generate().unwrap();
+        let gate = Gate::new();
+        let none = || State::NoService("not provided by any .service files".into());
+        let f = read_gated(&gate, none, false, &file, || {
+            Answer::Failed("no D-Bus".into())
+        });
+        assert!(matches!(f, Found::Missing), "{f:?}");
+        write_gated(&gate, none, false, &key, &file, WAIT, || {
+            Answer::Failed("no D-Bus".into())
+        })
+        .unwrap();
+        let f = read_gated(&gate, none, false, &file, || {
+            Answer::Failed("no D-Bus".into())
+        });
+        assert!(matches!(f, Found::Key(ref k) if k == &key), "{f:?}");
+    }
+
+    const WAIT: Duration = Duration::from_secs(5);
 
     #[test]
     fn key_hex_roundtrips_and_debug_hides_it() {

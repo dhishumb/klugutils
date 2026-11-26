@@ -36,6 +36,14 @@
 //!   unlock`, typed in a terminal (the installer runs it in the
 //!   foreground), allows the dialog (`allow_keychain_ui`). Secret values
 //!   (service `Pluck`) are read as before, when the user picks one.
+//! - Linux (the Secret Service): every call, the data key's and the Secret
+//!   values', goes through `secret_service::GATE` first (`os_store`): it
+//!   reads whether the default collection is locked, which never prompts,
+//!   and refuses while it is locked or missing, so the unlock dialog
+//!   (gcr-prompter, which grabs the keyboard and pointer) never comes up
+//!   from the daemon. Each call runs for at most `QUIET_BOUND`, and after
+//!   one that failed or did not answer the process asks nothing more.
+//!   Only `pluck store unlock` in a terminal asks.
 //! - AEAD: XChaCha20-Poly1305 with a fresh random 24-byte nonce per write.
 //! - File format: `b"HRDR1\0" | nonce(24) | ciphertext+tag`.
 //!
@@ -69,11 +77,14 @@ pub const TEST_KEY_ENV: &str = "PLUCK_TEST_KEY";
 /// without a dialog shows: in the panel, `pluck doctor` and the log.
 #[cfg(not(target_os = "linux"))]
 pub const LOCKED_LINE: &str = "Pluck's data is locked: run `pluck store unlock` in a terminal";
-/// Linux (3.38.0): no Secret Service answered (none running, or its
-/// collection locked past `QUIET_BOUND`). Pluck never makes a key it
-/// cannot keep, and never writes one to a file.
+/// Linux (3.38.0): the Secret Service did not hand the key over without
+/// a dialog (its keyring locked or missing, none running, or no answer
+/// within `QUIET_BOUND`); `KeyState::why` says which. Pluck never makes a
+/// key it cannot keep, and never writes one to a file.
 #[cfg(target_os = "linux")]
-pub const LOCKED_LINE: &str = "no Secret Service (start gnome-keyring); the store stays closed";
+pub const LOCKED_LINE: &str = "Pluck's data is locked: the Secret Service did not hand over its \
+     key without a dialog (keyring locked, or none running); run `pluck store unlock` in a \
+     terminal, then `pluck daemon restart`";
 /// How long a data-key call with dialogs off may take before Pluck gives
 /// up on it (securityd answers in milliseconds; this bounds a wedged one).
 pub const QUIET_BOUND: Duration = Duration::from_secs(5);
@@ -203,7 +214,7 @@ pub(crate) mod os_store {
     #[cfg(not(target_os = "linux"))]
     use keyring_core::Error as KeyError;
 
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+    fn get_now(service: &str, account: &str) -> Result<Option<String>, String> {
         match entry(service, account)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(KeyError::NoEntry) => Ok(None),
@@ -211,17 +222,65 @@ pub(crate) mod os_store {
         }
     }
 
-    pub fn set(service: &str, account: &str, value: &str) -> Result<(), String> {
+    fn set_now(service: &str, account: &str, value: &str) -> Result<(), String> {
         entry(service, account)?
             .set_password(value)
             .map_err(super::describe)
     }
 
-    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+    fn delete_now(service: &str, account: &str) -> Result<(), String> {
         match entry(service, account)?.delete_credential() {
             Ok(()) | Err(KeyError::NoEntry) => Ok(()),
             Err(e) => Err(super::describe(e)),
         }
+    }
+
+    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+        let (s, a) = (service.to_string(), account.to_string());
+        guarded("a Secret Service read", move || get_now(&s, &a))
+    }
+
+    pub fn set(service: &str, account: &str, value: &str) -> Result<(), String> {
+        let (s, a) = (service.to_string(), account.to_string());
+        let v = zeroize::Zeroizing::new(value.to_string());
+        guarded("a Secret Service write", move || set_now(&s, &a, &v))
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+        let (s, a) = (service.to_string(), account.to_string());
+        guarded("a Secret Service delete", move || delete_now(&s, &a))
+    }
+
+    /// Linux: `call` only when the default collection is unlocked (or there
+    /// is no service, where it fails at once), for at most `QUIET_BOUND`,
+    /// and never after a call of this process failed
+    /// (`secret_service::Gate`). Only `pluck store unlock`
+    /// (`allow_keychain_ui`) calls straight through: the one call that may
+    /// put up the unlock dialog, typed in a terminal.
+    #[cfg(target_os = "linux")]
+    fn guarded<T: Send + 'static>(
+        what: &str,
+        call: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        if super::keychain_ui_allowed() {
+            return call();
+        }
+        crate::secret_service::GATE
+            .run(
+                crate::secret_service::probe,
+                what,
+                super::QUIET_BOUND,
+                |r: &Result<T, String>| r.is_ok(),
+                call,
+            )
+            .map_err(|r| r.to_string())?
+    }
+
+    /// Elsewhere a call asks nothing it was not allowed to: `Keychain`'s
+    /// quiet calls turn the Keychain's dialogs off themselves.
+    #[cfg(not(target_os = "linux"))]
+    fn guarded<T>(_what: &str, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        call()
     }
 }
 
@@ -240,9 +299,10 @@ impl Keychain {
 }
 
 /// Whether a call on `service` must not put up a dialog: the data key's,
-/// unless `allow_keychain_ui` said so.
+/// unless `allow_keychain_ui` said so. Linux: none here; every Secret
+/// Service call is gated and bounded in `os_store` instead.
 fn quiet(service: &str) -> bool {
-    service == KEY_SERVICE && !keychain_ui_allowed()
+    cfg!(not(target_os = "linux")) && service == KEY_SERVICE && !keychain_ui_allowed()
 }
 
 /// `f` with Keychain dialogs off, on a thread, for at most `QUIET_BOUND`.
@@ -280,7 +340,8 @@ fn no_dialogs() -> Result<impl Drop, String> {
         .map_err(|e| format!("Keychain: {e}"))
 }
 
-/// Elsewhere there is no dialog to turn off.
+/// Elsewhere there is no dialog to turn off here (Linux never comes here:
+/// `quiet` is false there, and `os_store` gates every call).
 #[cfg(not(target_os = "macos"))]
 fn no_dialogs() -> Result<impl Drop, String> {
     struct Nothing;
@@ -1107,7 +1168,10 @@ mod tests {
 
     #[test]
     fn only_the_data_key_is_read_quietly_and_only_unlock_allows_the_dialog() {
-        assert!(quiet(KEY_SERVICE));
+        // Linux: nothing here; `os_store` gates every Secret Service call
+        // (`secret_service`), Secret values included.
+        let here = cfg!(not(target_os = "linux"));
+        assert_eq!(quiet(KEY_SERVICE), here);
         assert!(
             !quiet(crate::brand::KEYCHAIN_SERVICE),
             "Secret values as before"
@@ -1115,7 +1179,7 @@ mod tests {
         allow_keychain_ui(true);
         assert!(!quiet(KEY_SERVICE));
         allow_keychain_ui(false);
-        assert!(quiet(KEY_SERVICE));
+        assert_eq!(quiet(KEY_SERVICE), here);
     }
 
     #[test]

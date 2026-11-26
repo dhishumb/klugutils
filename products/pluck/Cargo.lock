@@ -2641,6 +2641,7 @@ dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
  "clipboard-rs",
+ "dbus",
  "directories",
  "dispatch2",
  "eframe",

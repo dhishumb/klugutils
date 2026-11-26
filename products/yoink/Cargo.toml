@@ -42,6 +42,10 @@ age = { version = "0.11", default-features = false }
 # Service on Linux (keyring 3, as plyd).
 security-framework = "3.7"
 keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
+# One property read before every Secret Service call (yoink-core's
+# `secret_service`): whether the default collection is locked, which never
+# prompts. libdbus, already in the build under `keyring`.
+dbus = "0.9"
 
 # Local crate
 yoink-core = { path = "crates/yoink-core" }

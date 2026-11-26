@@ -1007,10 +1007,11 @@ pub fn fetch_secret(r: &SecretRef) -> Result<String, String> {
     let Some(from) = current.service.clone() else {
         return secrets::fetch_from(crate::brand::KEYCHAIN_SERVICE, id);
     };
-    let value = match secrets::fetch_from(&from, id) {
+    let value = match old_value(secrets::fetch_from(&from, id), || {
+        secrets::fetch_from(crate::brand::KEYCHAIN_SERVICE, id)
+    }) {
         Ok(v) => v,
-        // Another paste may have finished the move a moment ago.
-        Err(e) => return secrets::fetch_from(crate::brand::KEYCHAIN_SERVICE, id).map_err(|_| e),
+        Err(done) => return done,
     };
     // The keychain calls run without the store lock: they can wait on a
     // Keychain prompt.
@@ -1096,6 +1097,22 @@ fn settle_secret_move(
     }
     Move::Moved {
         old_entry_kept: delete().err(),
+    }
+}
+
+/// A pre-3.0 secret's read under its old service: its value (to move), or
+/// what `fetch_secret` returns instead. Only when the old item is gone
+/// (another paste moved it a moment ago) is the current service asked;
+/// after any other failure (a refused or dismissed dialog, a locked
+/// keyring) nothing is asked a second time.
+fn old_value(
+    old: Result<String, String>,
+    current: impl FnOnce() -> Result<String, String>,
+) -> Result<String, Result<String, String>> {
+    match old {
+        Ok(v) => Ok(v),
+        Err(e) if e == crate::crypto::MISSING_ITEM => Err(current().map_err(|_| e)),
+        Err(e) => Err(Err(e)),
     }
 }
 
@@ -1469,6 +1486,28 @@ mod tests {
             "slot 2 falls back to position"
         );
         assert!(matches!(snap.nth(2), Some(SlotItem::Item(e)) if e.id == 2));
+    }
+
+    #[test]
+    fn a_refused_old_read_is_never_followed_by_a_second_one() {
+        let asked = std::cell::Cell::new(0);
+        let current = || {
+            asked.set(asked.get() + 1);
+            Ok("moved".to_string())
+        };
+        // Refused (a dismissed dialog, a locked keyring): no second read.
+        let refused = "the login keyring is locked".to_string();
+        assert_eq!(old_value(Err(refused.clone()), current), Err(Err(refused)));
+        assert_eq!(asked.get(), 0, "asked again after a refusal");
+        // The old item is gone (moved by another paste): the current one.
+        assert_eq!(
+            old_value(Err(crate::crypto::MISSING_ITEM.into()), current),
+            Err(Ok("moved".into()))
+        );
+        assert_eq!(asked.get(), 1);
+        // Found: moved by the caller, nothing else read.
+        assert_eq!(old_value(Ok("v".into()), current), Ok("v".into()));
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]

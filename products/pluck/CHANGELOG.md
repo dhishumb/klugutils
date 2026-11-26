@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased]
+
+- **Linux: the daemon never puts up the keyring's unlock dialog.** With
+  the login keyring locked, the daemon's start read of its store key made
+  GNOME Keyring raise gcr-prompter, which grabs the whole keyboard and
+  pointer, from a background service nobody asked; its 5 s bound only
+  stopped Pluck waiting, not the dialog (`no_dialogs` did nothing on
+  Linux). Every Secret Service call (the store key and each Secret value)
+  now first reads whether the default collection is locked, which never
+  prompts, and asks nothing while it is locked, missing or not answering:
+  the store stays closed with one line naming `pluck store unlock`, then
+  `pluck daemon restart`. Each call is bounded, and after one that failed
+  or did not answer the daemon asks nothing more until it restarts. Only
+  `pluck store unlock`, typed in a terminal, asks.
+- **Linux: a daemon that crashes at start is no longer restarted
+  forever.** The systemd unit said `Restart=always` with no start limit,
+  so a crash at start came back every 5 s indefinitely, each start
+  reading the keyring again. It now restarts on failure only, backing off
+  from 5 s to 2 min, at most 5 starts in 10 min (the unit is rewritten at
+  the next start). A locked keyring is not a crash: the daemon stays up.
+- **A pre-3.0 Secret value whose read was refused is not read a second
+  time.** Pasting one read the old keychain entry and, after any failure,
+  the current one too: a second dialog straight after a refusal. The
+  second read now happens only when the old entry is gone (another paste
+  moved it).
+
 ## v3.38.1 — 2026-11-25
 
 - **`pluck status` says whether Accessibility is granted.** The daemon

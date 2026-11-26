@@ -8,6 +8,22 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Fixed
 
+- **Linux: plyd never puts up the keyring's unlock dialog.** With the
+  login keyring locked, plyd's start read (and the write of a new key)
+  made GNOME Keyring raise gcr-prompter, which grabs the whole keyboard
+  and pointer, once per start from a background daemon. plyd now first
+  reads whether the default collection is locked, which never prompts,
+  and asks nothing while it is locked or not answering: it uses the 0600
+  key file when there is one, else runs without persistence and says
+  `ply store unlock`; it never stores a key anywhere then. With no
+  default keyring (making one is a dialog too) the key goes to the 0600
+  file, as it did before, without asking. After one
+  call that failed or did not answer it asks nothing more until `ply
+  store unlock`, the one command that asks.
+- **SIGTERM always ends plyd.** The clean-shutdown save had no deadline:
+  a save stuck behind a lock, or a `ply store` call waiting on a dialog,
+  kept a daemon alive that was asked to go. It now exits within 5 s of
+  the signal either way, after the save when that finishes in time.
 - **Linux: a password prompt no longer types into the shell.** Each
   time a prompt that grabs the keyboard (GNOME Keyring's gcr-prompter)
   let go of it, the window was handed a press of every key still down:

@@ -89,9 +89,15 @@ can't do this, so the installer relaunches those instead.
 The same installer, with these differences:
 
 - **The key** to `state.db` goes in the Secret Service (gnome-keyring,
-  KeePassXC); with none running, a `0600` file beside the state. A
-  Secret Service that doesn't answer within 5 s (a locked collection
-  waiting on its unlock prompt) fails the write and leaves no file.
+  KeePassXC); with none running, a `0600` file beside the state. plyd
+  never puts up the keyring's unlock dialog: it first reads whether the
+  default collection is locked (which never prompts), and while it is
+  locked or not answering it asks nothing, uses the `0600` file if there
+  is one, and otherwise runs without saving and says `ply store unlock`,
+  the one command that asks. With no default keyring (making one is a
+  dialog too) the key goes to the `0600` file, as with none running. A
+  Secret Service that doesn't answer within 5 s fails the write and
+  leaves no file.
 - **The daemon switches in place** as on macOS, from any plyd since
   2.0.0 (a 2.1.0 daemon's plaintext `state.redb` becomes the encrypted
   `state.db`). Windows from 3.14.1 on follow the daemon by themselves.

@@ -57,6 +57,10 @@ libc = "0.2.186"
 # same service and account names as the Keychain's, keyring 3 as plyd and
 # Yoink use it. No Secret Service: the store stays closed.
 keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
+# One property read before every Secret Service call (`secret_service`):
+# whether the default collection is locked, which never prompts. libdbus,
+# already in the build under `keyring` (dbus-secret-service).
+dbus = "0.9"
 # X11 (3.38.0): the monitor under the pointer, the focused window and its
 # WM_CLASS (the terminal-safe paste), the Return key's state. Already in
 # the build through global-hotkey, clipboard-rs and enigo.

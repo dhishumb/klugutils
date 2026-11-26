@@ -17,6 +17,16 @@
 //!   stdin: Pluck's) runs with Keychain interaction off and within
 //!   [`BACKGROUND_TIMEOUT`]; a refused read is a [`Refused`] line naming
 //!   `yoink store unlock`, never a dialog nobody is there to answer.
+//! - **Linux, every call** (reads, writes, deletes, foreground or not)
+//!   goes through [`crate::secret_service::GATE`] first: it reads whether
+//!   the default collection is locked, which never prompts, and while it
+//!   is locked (or missing, or silent) nothing is asked, so GNOME
+//!   Keyring's unlock dialog (gcr-prompter, which grabs the keyboard and
+//!   pointer) never comes up. A locked keyring is a [`Refused::KeyringLocked`]
+//!   line, and at a terminal the transfer password stands in (`session`).
+//!   Each call is bounded by [`BACKGROUND_TIMEOUT`], and after one that
+//!   failed or did not answer the process asks nothing more. Only `yoink
+//!   store unlock`, typed in a terminal, asks ([`allow_unlock_dialog`]).
 //! - **`vault.key`** is the key wrapped with the user's transfer password:
 //!   Argon2id (at [`KdfParams::DEFAULT`] or stronger, the costs in the
 //!   header) then XChaCha20-Poly1305 with the header as associated data,
@@ -34,6 +44,7 @@ use crate::crypto::{self, KdfParams};
 use crate::{Error, Result, fsutil};
 use rand::RngCore;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -55,6 +66,22 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 /// How long a background read may take before it counts as refused.
 /// securityd answers in milliseconds; this bounds a wedged one.
 pub const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a foreground call may put up the keystore's unlock dialog on
+/// Linux: only `yoink store unlock` at a terminal sets it. (macOS decides
+/// by `interactive` alone, as before.)
+static UNLOCK_DIALOG: AtomicBool = AtomicBool::new(false);
+
+/// Let (or stop letting) this process's interactive keystore calls put up
+/// the Secret Service's unlock dialog: `yoink store unlock` at a terminal.
+pub fn allow_unlock_dialog(on: bool) {
+    UNLOCK_DIALOG.store(on, Ordering::SeqCst);
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unlock_dialog_allowed() -> bool {
+    UNLOCK_DIALOG.load(Ordering::SeqCst)
+}
 
 /// The vault key. Its `Debug` never shows it, and it is wiped on drop.
 #[derive(Clone, PartialEq, Eq)]
@@ -159,6 +186,12 @@ pub enum Refused {
         "the keystore did not answer within {secs}s (account {account}); run in a terminal: yoink store unlock"
     )]
     Timeout { account: String, secs: u64 },
+    /// Linux: the login keyring (the Secret Service's default collection)
+    /// is locked, and unlocking it would put up its dialog.
+    #[error(
+        "the login keyring is locked, so the vault key cannot be read without its unlock dialog (account {account}); unlock the keyring, or run in a terminal: yoink store unlock"
+    )]
+    KeyringLocked { account: String },
 }
 
 /// What a keystore read found.
@@ -267,8 +300,9 @@ impl Keyring {
     pub fn read(&self, interactive: bool) -> Found {
         match &self.store {
             Keystore::Platform => {
-                if interactive {
-                    return platform::read(&self.account, true);
+                // Linux bounds (and gates) every call itself.
+                if interactive || cfg!(target_os = "linux") {
+                    return platform::read(&self.account, interactive);
                 }
                 let account = self.account.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -349,6 +383,18 @@ impl Keyring {
                 self.store.noun(),
                 self.account
             ))),
+        }
+    }
+
+    /// After a [`Keyring::write`] refused with [`Error::Locked`]: whether
+    /// this machine has no keystore to keep the key in right now, so the
+    /// transfer password stands in. Decided without asking anything again:
+    /// macOS reads quietly (no dialog), Linux reads the keyring's `Locked`
+    /// property (a locked, missing or silent keyring, or no service).
+    pub fn no_keystore_here(&self) -> bool {
+        match &self.store {
+            Keystore::Platform => platform::no_keystore_here(&self.account),
+            _ => matches!(self.read(false), Found::Unavailable(_)),
         }
     }
 
@@ -461,54 +507,209 @@ mod platform {
             Err(e) => Err(Error::Msg(format!("keychain delete: {e}"))),
         }
     }
+
+    /// A quiet read (no dialog) that finds no keychain to ask.
+    pub fn no_keystore_here(account: &str) -> bool {
+        matches!(read(account, false), Found::Unavailable(_))
+    }
+}
+
+/// What one Secret Service call answered, in Yoink's words (Linux; here so
+/// the rules below are tested everywhere).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Answer {
+    /// A read's value (the key in hex), or a write's or delete's success.
+    Done(Zeroizing<String>),
+    /// No such item.
+    NoEntry,
+    /// No Secret Service to reach (none running, no session bus).
+    NoService(String),
+    /// Any other failure.
+    Failed(String),
+}
+
+/// A refusal of the gate (`secret_service`) as what a read found: a
+/// locked keyring, or one that does not answer, is a refusal naming the
+/// fix; no default keyring, or a process that asks nothing more, has no
+/// keystore to offer (the transfer password stands in at a terminal).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn found_for(r: crate::secret_service::Refusal, account: &str) -> Found {
+    use crate::secret_service::{PROBE_TIMEOUT, Refusal as R};
+    let account = account.to_string();
+    match r {
+        R::Locked => Found::Refused(Refused::KeyringLocked { account }),
+        R::NoAnswer => Found::Refused(Refused::Timeout {
+            account,
+            secs: PROBE_TIMEOUT.as_secs(),
+        }),
+        R::Timeout(d) => Found::Refused(Refused::Timeout {
+            account,
+            secs: d.as_secs().max(1),
+        }),
+        r @ (R::NoKeyring | R::Closed(_)) => Found::Unavailable(r.to_string()),
+    }
+}
+
+/// A Linux read: `get` only through the gate (never while the keyring is
+/// locked, missing or silent, never after a failed call, at most
+/// [`BACKGROUND_TIMEOUT`]), unless `on_purpose` (`yoink store unlock` at a
+/// terminal), which calls straight through and may put up the dialog.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_gated(
+    gate: &crate::secret_service::Gate,
+    probe: impl FnOnce() -> crate::secret_service::State,
+    account: &str,
+    on_purpose: bool,
+    get: impl FnOnce() -> Answer + Send + 'static,
+) -> Found {
+    let answer = if on_purpose {
+        let a = get();
+        if matches!(a, Answer::Done(_) | Answer::NoEntry) {
+            gate.reopen();
+        }
+        a
+    } else {
+        match gate.run(
+            probe,
+            "reading the vault key",
+            BACKGROUND_TIMEOUT,
+            |a: &Answer| matches!(a, Answer::Done(_) | Answer::NoEntry),
+            get,
+        ) {
+            Ok(a) => a,
+            Err(r) => return found_for(r, account),
+        }
+    };
+    match answer {
+        Answer::Done(hex) => match Key::from_hex(&hex) {
+            Ok(k) => Found::Key(k),
+            Err(_) => Found::Unavailable("the keyring entry is not a yoink key".into()),
+        },
+        Answer::NoEntry => Found::Missing,
+        Answer::NoService(e) => {
+            Found::Unavailable(format!("no Secret Service (start gnome-keyring): {e}"))
+        }
+        Answer::Failed(e) => Found::Unavailable(format!("the Secret Service failed: {e}")),
+    }
+}
+
+/// A Linux write, through the gate as [`read_gated`]. A refusal is
+/// [`Error::Locked`] (the callers then take the transfer password).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn write_gated(
+    gate: &crate::secret_service::Gate,
+    probe: impl FnOnce() -> crate::secret_service::State,
+    account: &str,
+    on_purpose: bool,
+    set: impl FnOnce() -> Answer + Send + 'static,
+) -> Result<()> {
+    let answer = if on_purpose {
+        set()
+    } else {
+        match gate.run(
+            probe,
+            "keeping the vault key",
+            BACKGROUND_TIMEOUT,
+            |a: &Answer| matches!(a, Answer::Done(_)),
+            set,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                return Err(Error::Locked(match found_for(r, account) {
+                    Found::Refused(r) => r.to_string(),
+                    Found::Unavailable(why) => why,
+                    _ => unreachable!("a refusal is never a key or a missing item"),
+                }));
+            }
+        }
+    };
+    let failed = match answer {
+        Answer::Done(_) => return Ok(()),
+        Answer::NoService(e) => {
+            return Err(Error::Locked(format!(
+                "no Secret Service to keep the vault key in (start gnome-keyring): {e}"
+            )));
+        }
+        Answer::NoEntry => "no such item".to_string(),
+        Answer::Failed(e) => e,
+    };
+    Err(Error::Msg(format!(
+        "the vault key could not be kept in the Secret Service ({SERVICE} / {account}): {failed}"
+    )))
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Found, Key, SERVICE};
+    use super::{Answer, Found, Key, SERVICE};
+    use crate::secret_service::{self as ss, GATE};
     use crate::{Error, Result};
+    use zeroize::Zeroizing;
 
     pub const KIND: &str = "secret-service";
     pub const NOUN: &str = "Secret Service";
 
-    pub fn read(account: &str, _interactive: bool) -> Found {
-        match keyring::Entry::new(SERVICE, account).and_then(|e| e.get_password()) {
-            Ok(s) => {
-                let s = zeroize::Zeroizing::new(s);
-                match Key::from_hex(&s) {
-                    Ok(k) => Found::Key(k),
-                    Err(_) => Found::Unavailable("the keyring entry is not a yoink key".into()),
-                }
+    /// keyring's answer in Yoink's words.
+    fn answer(r: keyring::Result<String>) -> Answer {
+        match r {
+            Ok(s) => Answer::Done(Zeroizing::new(s)),
+            Err(keyring::Error::NoEntry) => Answer::NoEntry,
+            Err(e @ (keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_))) => {
+                Answer::NoService(e.to_string())
             }
-            Err(keyring::Error::NoEntry) => Found::Missing,
-            Err(e @ keyring::Error::NoStorageAccess(_)) => {
-                Found::Unavailable(format!("the Secret Service is locked: {e}"))
-            }
-            Err(e) => Found::Unavailable(format!("no Secret Service (start gnome-keyring): {e}")),
+            Err(e) => Answer::Failed(e.to_string()),
         }
     }
 
+    /// Whether this call may put up the unlock dialog: `yoink store
+    /// unlock` at a terminal only.
+    fn on_purpose(interactive: bool) -> bool {
+        interactive && super::unlock_dialog_allowed()
+    }
+
+    pub fn read(account: &str, interactive: bool) -> Found {
+        let a = account.to_string();
+        super::read_gated(
+            &GATE,
+            ss::probe,
+            account,
+            on_purpose(interactive),
+            move || answer(keyring::Entry::new(SERVICE, &a).and_then(|e| e.get_password())),
+        )
+    }
+
+    /// Writes come from foreground verbs (init, adopt, migrate, unlock).
     pub fn write(account: &str, k: &Key) -> Result<()> {
-        keyring::Entry::new(SERVICE, account)
-            .and_then(|e| e.set_password(k.to_hex().as_str()))
-            .map_err(|e| match e {
-                keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
-                    Error::Locked(format!(
-                        "no Secret Service to keep the vault key in (start gnome-keyring): {e}"
-                    ))
-                }
-                e => Error::Msg(format!(
-                    "the vault key could not be kept in the Secret Service ({SERVICE} / {account}): {e}"
-                )),
-            })
+        let (a, hex) = (account.to_string(), k.to_hex());
+        super::write_gated(&GATE, ss::probe, account, on_purpose(true), move || {
+            answer(
+                keyring::Entry::new(SERVICE, &a)
+                    .and_then(|e| e.set_password(hex.as_str()))
+                    .map(|()| String::new()),
+            )
+        })
     }
 
     pub fn delete(account: &str) -> Result<bool> {
-        match keyring::Entry::new(SERVICE, account).and_then(|e| e.delete_credential()) {
-            Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(Error::Msg(format!("Secret Service delete: {e}"))),
+        let a = account.to_string();
+        let gone = GATE.run(
+            ss::probe,
+            "deleting a vault key",
+            super::BACKGROUND_TIMEOUT,
+            |r: &keyring::Result<()>| matches!(r, Ok(()) | Err(keyring::Error::NoEntry)),
+            move || keyring::Entry::new(SERVICE, &a).and_then(|e| e.delete_credential()),
+        );
+        match gone {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(keyring::Error::NoEntry)) => Ok(false),
+            Ok(Err(e)) => Err(Error::Msg(format!("Secret Service delete: {e}"))),
+            Err(r) => Err(Error::Msg(format!("Secret Service delete: {r}"))),
         }
+    }
+
+    /// The keyring is not there to keep a key without a dialog: locked,
+    /// missing, silent, no service, or this process asks nothing more.
+    pub fn no_keystore_here(_account: &str) -> bool {
+        GATE.is_closed() || ss::probe() != ss::State::Unlocked
     }
 }
 
@@ -530,6 +731,10 @@ mod platform {
 
     pub fn delete(_account: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    pub fn no_keystore_here(_account: &str) -> bool {
+        true
     }
 }
 
@@ -671,6 +876,136 @@ mod tests {
             refuse.read(false),
             Found::Refused(Refused::NotAllowed { .. })
         ));
+    }
+
+    /// The Linux rules, with a fake probe and a call that counts.
+    mod gated {
+        use super::*;
+        use crate::secret_service::{Gate, State};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const A: &str = "db-key-0123456789ab";
+
+        fn counted(
+            n: &Arc<AtomicUsize>,
+            a: impl FnOnce() -> Answer + Send + 'static,
+        ) -> impl FnOnce() -> Answer + Send + 'static {
+            let n = n.clone();
+            move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                a()
+            }
+        }
+
+        fn key_answer(k: &Key) -> impl FnOnce() -> Answer + Send + 'static {
+            let hex = k.to_hex();
+            move || Answer::Done(hex)
+        }
+
+        #[test]
+        fn a_locked_missing_or_silent_keyring_is_never_asked() {
+            let g = Gate::new();
+            let n = Arc::new(AtomicUsize::new(0));
+            let k = Key::generate();
+            // Interactive or not: only `store unlock` passes `on_purpose`.
+            let f = read_gated(&g, || State::Locked, A, false, counted(&n, key_answer(&k)));
+            assert!(
+                matches!(&f, Found::Refused(Refused::KeyringLocked { account }) if account == A),
+                "{f:?}"
+            );
+            let line = Refused::KeyringLocked { account: A.into() }.to_string();
+            assert!(line.contains("yoink store unlock"), "{line}");
+            let f = read_gated(
+                &g,
+                || State::NoKeyring,
+                A,
+                false,
+                counted(&n, key_answer(&k)),
+            );
+            assert!(matches!(f, Found::Unavailable(_)), "{f:?}");
+            let f = read_gated(
+                &g,
+                || State::NoAnswer,
+                A,
+                false,
+                counted(&n, key_answer(&k)),
+            );
+            assert!(
+                matches!(f, Found::Refused(Refused::Timeout { .. })),
+                "{f:?}"
+            );
+            let w = write_gated(&g, || State::Locked, A, false, counted(&n, key_answer(&k)));
+            assert!(
+                matches!(&w, Err(Error::Locked(why)) if why.contains("keyring is locked")),
+                "{w:?}"
+            );
+            let w = write_gated(
+                &g,
+                || State::NoKeyring,
+                A,
+                false,
+                counted(&n, key_answer(&k)),
+            );
+            assert!(matches!(w, Err(Error::Locked(_))), "{w:?}");
+            assert_eq!(n.load(Ordering::SeqCst), 0, "the keyring was asked");
+
+            // Unlocked: read as before.
+            let f = read_gated(
+                &g,
+                || State::Unlocked,
+                A,
+                false,
+                counted(&n, key_answer(&k)),
+            );
+            assert!(matches!(f, Found::Key(ref got) if got == &k), "{f:?}");
+            let f = read_gated(&g, || State::Unlocked, A, false, || Answer::NoEntry);
+            assert!(matches!(f, Found::Missing), "{f:?}");
+            assert_eq!(n.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn after_a_failed_call_nothing_more_is_asked_until_store_unlock() {
+            let g = Gate::new();
+            let n = Arc::new(AtomicUsize::new(0));
+            let k = Key::generate();
+            let f = read_gated(
+                &g,
+                || State::Unlocked,
+                A,
+                false,
+                counted(&n, || Answer::Failed("dismissed".into())),
+            );
+            assert!(matches!(f, Found::Unavailable(_)), "{f:?}");
+            // Closed: the next read and write ask nothing, unlocked or not.
+            let f = read_gated(
+                &g,
+                || State::Unlocked,
+                A,
+                false,
+                counted(&n, key_answer(&k)),
+            );
+            assert!(
+                matches!(f, Found::Unavailable(ref w) if w.contains("nothing more")),
+                "{f:?}"
+            );
+            let w = write_gated(
+                &g,
+                || State::Unlocked,
+                A,
+                false,
+                counted(&n, key_answer(&k)),
+            );
+            assert!(matches!(w, Err(Error::Locked(_))), "{w:?}");
+            assert_eq!(n.load(Ordering::SeqCst), 1, "asked twice");
+
+            // `yoink store unlock` asks on purpose, even while locked, and
+            // an answer opens the gate again.
+            let f = read_gated(&g, || State::Locked, A, true, counted(&n, key_answer(&k)));
+            assert!(matches!(f, Found::Key(ref got) if got == &k), "{f:?}");
+            assert_eq!(n.load(Ordering::SeqCst), 2);
+            assert!(!g.is_closed());
+        }
     }
 
     /// The real platform keystore, on a hashed scratch account that is

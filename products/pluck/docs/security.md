@@ -63,6 +63,16 @@ code for each release; the last check was 3.17.1.
   "Always Allow". `scripts/install.sh` runs it in the foreground before
   it swaps anything (see Upgrades). Secret values (service `Pluck`) are
   read as before, when the user picks one.
+- **Linux, the Secret Service:** before every call (the data key and each
+  Secret value) Pluck reads the default collection's `Locked` property,
+  which never prompts, and asks nothing while the keyring is locked,
+  missing or not answering, so GNOME Keyring's unlock dialog
+  (gcr-prompter, which grabs the keyboard and pointer) never comes up
+  from the daemon. Each call is bounded (5 s); after one that failed or
+  did not answer the process asks nothing more. The store stays closed
+  with one line naming `pluck store unlock` (in a terminal, the only call
+  that asks) and `pluck daemon restart`. The systemd unit restarts the
+  daemon on failure only, at most 5 times in 10 min.
 - **No Keychain** (an SSH session, a locked login keychain): the log and
   `pluck doctor` say so and the encrypted files stay closed: nothing is
   read, moved aside, swept or written. Never plaintext, never a new key

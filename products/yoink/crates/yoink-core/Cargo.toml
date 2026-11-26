@@ -16,6 +16,7 @@ store = [
     "dep:klug-paths",
     "dep:security-framework",
     "dep:keyring",
+    "dep:dbus",
 ]
 
 [dependencies]
@@ -43,6 +44,7 @@ security-framework = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { workspace = true, optional = true }
+dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
 rmpv = "1"
