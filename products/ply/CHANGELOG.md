@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.16.0] — 2026-11-25
+
 ### Fixed
 
 - **Linux: plyd never puts up the keyring's unlock dialog.** With the

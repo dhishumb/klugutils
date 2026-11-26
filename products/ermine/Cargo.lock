@@ -1097,7 +1097,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ermine-app"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "adblock",
  "age",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-cli"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "ermine-rpc",
  "serde_json",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-core"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "serde_json",
  "toml 1.2.0+spec-1.1.0",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-example-tabs"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "ermine-rpc",
  "serde_json",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-extras"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "ermine-core",
  "ermine-rpc",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-rpc"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "klug-paths",
  "libc",
@@ -4813,7 +4813,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "cef",

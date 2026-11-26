@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v3.38.2 — 2026-11-25
+
 - **Linux: the daemon never puts up the keyring's unlock dialog.** With
   the login keyring locked, the daemon's start read of its store key made
   GNOME Keyring raise gcr-prompter, which grabs the whole keyboard and

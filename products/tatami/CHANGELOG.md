@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-11-25
+
 ### Fixed
 
 - **A stuck tatamid no longer takes the keyboard and the mouse with

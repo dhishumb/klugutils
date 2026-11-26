@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "tatami"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "klug-paths",
  "serde_json",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-config"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "dirs",
  "klug-paths",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-core"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -777,14 +777,14 @@ dependencies = [
 
 [[package]]
 name = "tatami-keymap"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "tatami-platform"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "block2",
  "nix",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-protocol"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "klug-paths",
  "serde",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-state"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "klug-paths",
  "serde",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-x11"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "fontdue",
  "rustix",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "tatamid"
-version = "1.6.4"
+version = "1.7.0"
 dependencies = [
  "embed_plist",
  "klug-paths",

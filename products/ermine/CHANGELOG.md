@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.7.0] — 2026-11-25
+
 ### Fixed
 
 - **Linux: Ermine no longer fights the window manager for the focus.** Under dwm, when

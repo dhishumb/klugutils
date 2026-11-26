@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v2.1.1 (2026-11-25)
+
 - **Linux: yoink never puts up the keyring's unlock dialog by itself.** A
   read of the vault key from a locked login keyring made GNOME Keyring
   raise gcr-prompter (it grabs the whole keyboard and pointer), even for

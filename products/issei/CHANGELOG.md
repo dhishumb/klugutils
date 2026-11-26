@@ -7,6 +7,8 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.4.1] — 2026-11-25
+
 *Upgrading:* nothing to run. macOS is unchanged.
 
 ### Fixed

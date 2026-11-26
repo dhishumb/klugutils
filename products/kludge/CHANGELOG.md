@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.10.1] — 2026-11-25
+
 Upgrading: nothing to run (`./scripts/install.sh --upgrade && kludge server restart`). macOS behaves as before.
 
 ### Fixed
