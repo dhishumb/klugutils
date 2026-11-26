@@ -13,6 +13,7 @@ mod launch;
 pub mod mainloop;
 mod monitors;
 mod overlay;
+mod watchdog;
 mod wm;
 
 use std::collections::BTreeMap;
@@ -64,6 +65,7 @@ impl X11Platform {
         );
         let ml = main_loop.clone();
         *sh.wake_at.borrow_mut() = Some(Box::new(move |at| ml.set_source_due(at)));
+        watchdog::start(sh.conn.clone(), main_loop.heartbeat(), sh.rescued.clone());
         Ok(Self { sh })
     }
 

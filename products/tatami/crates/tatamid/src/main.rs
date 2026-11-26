@@ -6,6 +6,7 @@
 //! borrows the single `RefCell` once, runs one closure, handles the
 //! outcomes and re-arms the timer. Platform callbacks only queue and poke.
 
+mod child;
 mod handoff;
 mod ipc;
 #[cfg(not(target_os = "linux"))]
@@ -43,6 +44,9 @@ const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const AUTOSAVE_PERIOD: Duration = Duration::from_secs(5);
 /// A desk not seen for this long is forgotten when another is filed.
 const DESK_KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How long the main thread waits for a command it runs itself
+/// (`tatami service enable`, the hot swap's `tatamid --version`).
+const CHILD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything the main thread can be asked to do from another thread.
 pub enum MainMsg {
@@ -566,6 +570,7 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
             }
             MainMsg::Shutdown(why) => {
                 tracing::info!("shutting down: {why}");
+                signals::shutdown_begun();
                 shutdown(daemon);
                 return;
             }
@@ -1022,17 +1027,16 @@ impl Daemon {
                     // believe the file system, not the exit code.
                     match sibling_cli() {
                         Some(cli) => {
-                            let out = Command::new(cli)
-                                .args(["service", if on { "enable" } else { "disable" }])
-                                .output();
+                            let out = child::output_within(
+                                Command::new(cli)
+                                    .args(["service", if on { "enable" } else { "disable" }]),
+                                CHILD_TIMEOUT,
+                            );
                             match out {
                                 Ok(o) if o.status.success() => {
-                                    tracing::info!("{}", String::from_utf8_lossy(&o.stdout).trim())
+                                    tracing::info!("{}", o.stdout.trim())
                                 }
-                                Ok(o) => tracing::warn!(
-                                    "start-at-login: {}",
-                                    String::from_utf8_lossy(&o.stderr).trim()
-                                ),
+                                Ok(o) => tracing::warn!("start-at-login: {}", o.stderr.trim()),
                                 Err(e) => tracing::warn!("start-at-login: {e}"),
                             }
                         }
@@ -1134,7 +1138,7 @@ impl Daemon {
     /// verdict comes back as `SwapResult`.
     fn start_handover(&mut self) -> Result<(), String> {
         let exe = own_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let next = handoff::preflight(&exe)?;
+        let next = handoff::preflight(&exe, CHILD_TIMEOUT)?;
         // macOS: only launchd may start the new daemon. Without the agent
         // there is nothing to ask, and a daemon we spawned would be this
         // one's terminal's for Accessibility: refuse, and keep serving.
@@ -1267,42 +1271,9 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Standard output of `/bin/sh -c cmd`, or why there is none.
 fn info_output(cmd: &str) -> Result<String, String> {
-    use std::io::Read;
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("`{cmd}`: {e}"))?;
-    // Read on a second thread, so a chatty command cannot fill the pipe
-    // and block while we wait for it to exit.
-    let mut out = child.stdout.take().ok_or("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + INFO_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "`{cmd}` did not finish in {} s",
-                    INFO_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(format!("`{cmd}`: {e}")),
-        }
-    }
-    reader
-        .join()
-        .map_err(|_| "reader thread panicked".to_string())
+    child::output_within(Command::new("/bin/sh").arg("-c").arg(cmd), INFO_TIMEOUT)
+        .map(|o| o.stdout)
+        .map_err(|e| format!("`{cmd}`: {e}"))
 }
 
 fn timestamp_name() -> String {

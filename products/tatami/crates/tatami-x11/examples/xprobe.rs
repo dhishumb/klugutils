@@ -4,10 +4,13 @@
 //!   cargo run -p tatami-x11 --example xprobe -- fullscreen <window-id> on|off|toggle
 //!   cargo run -p tatami-x11 --example xprobe -- activate <window-id>
 //!   cargo run -p tatami-x11 --example xprobe -- window <title> <min-width>
+//!   cargo run -p tatami-x11 --example xprobe -- record <title> <file>
 //!
 //! The first two send the EWMH client message a real app (or pager)
 //! would; `window` opens a window with a minimum width in its size hints
-//! (`WM_NORMAL_HINTS`) and keeps it until killed.
+//! (`WM_NORMAL_HINTS`) and keeps it until killed. `record` opens a window
+//! that appends a line to `file` for every key and button press it gets,
+//! `key|button <code> <unix ms>`, to time when input reaches an app.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -27,6 +30,57 @@ fn main() -> std::process::ExitCode {
         let atom = |name: &str| -> Result<u32, Box<dyn std::error::Error>> {
             Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
         };
+        if let ["record", title, file] = a.as_slice() {
+            use std::io::Write;
+            use x11rb::protocol::Event;
+            let w = conn.generate_id()?;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                w,
+                root,
+                0,
+                0,
+                300,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .background_pixel(conn.setup().roots[screen].white_pixel)
+                    .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS),
+            )?;
+            conn.change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                title.as_bytes(),
+            )?;
+            conn.change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"xprobe\0XProbe\0",
+            )?;
+            conn.map_window(w)?;
+            conn.flush()?;
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)?;
+            loop {
+                let (kind, code) = match conn.wait_for_event()? {
+                    Event::KeyPress(e) => ("key", e.detail),
+                    Event::ButtonPress(e) => ("button", e.detail),
+                    _ => continue,
+                };
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis();
+                writeln!(out, "{kind} {code} {ms}")?;
+            }
+        }
         if let ["window", title, min_w] = a.as_slice() {
             let w = conn.generate_id()?;
             let black = conn.setup().roots[screen].black_pixel;
@@ -95,7 +149,7 @@ fn main() -> std::process::ExitCode {
             _ => {
                 return Err(
                     "usage: xprobe fullscreen <window-id> on|off|toggle | activate <window-id> \
-                     | window <title> <min-width>"
+                     | window <title> <min-width> | record <title> <file>"
                         .into(),
                 );
             }

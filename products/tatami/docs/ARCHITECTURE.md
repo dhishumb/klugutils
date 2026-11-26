@@ -24,6 +24,17 @@ and calls the waker, which signals the CF source and wakes the run
 loop. AppKit and AX stay on the thread they demand, with no lock
 anywhere.
 
+Nothing the user needs waits on the main thread. On macOS the key tap
+waits for it 50 ms at most (`event_tap.rs`); on X11 the watchdog lets
+go of the keyboard and the pointer when a pass of the loop runs past a
+second (below). A stop signal is the signal thread's to finish
+(`signals.rs`): the main thread gets 2 s to take it up and 10 s to
+have exited, else the signal thread exits 0 itself, and a second stop
+signal exits at once; what is lost is the last save and the un-park,
+which the next start makes good. The commands the main thread runs and
+waits for (`tatamid --version` before a hot swap, `tatami service
+enable`) are killed after 5 s (`child.rs`).
+
 ### Lifecycle under launchd
 
 `tatami service` (`tatami/src/service.rs`) owns the agent plist. It runs
@@ -660,6 +671,20 @@ window's substructure redirect and manages each client's own top-level.
   borders. Every window carries a synchronous button grab that focuses
   and replays the click. With nothing focused the root has the focus,
   or the server would discard keys and the grabs with them.
+- **Watchdog.** A click on a window freezes the pointer until the main
+  thread replays it, and a mode's keyboard grab holds every key; a stuck
+  main thread would hold both. The loop keeps a heartbeat (when the
+  current pass began; idle while it sleeps in `poll`), and the
+  `tatami-watchdog` thread, once a pass has run for a second, writes
+  `AllowEvents ReplayPointer`, `UngrabPointer` and `UngrabKeyboard` on
+  the main thread's own connection (a grab belongs to the connection
+  that made it, so a second connection could release nothing; x11rb's
+  connection is shared between threads), then again every 50 ms while
+  the pass lasts, and logs once. Each request is a no-op when nothing is
+  held. When the main thread gets through, `after_rescue` (after the
+  events that queued up meanwhile) drops a drag and takes the keyboard
+  again if the core still wants it, so the mode on screen and where keys
+  go agree.
 - **Keys.** See `KeyScope`: passive grabs for the bound chords (with
   every CapsLock and NumLock combination), XKB state notifications for
   the leader held alone, an active keyboard grab while a mode, the
@@ -722,7 +747,10 @@ The platform crate is checked by hand with `cargo run -p
 tatami-platform --example probe -- <monitors|windows|move|focus|events|
 keys|overlay|status|menu|front|apps|…>`. `scripts/smoke.sh [secs]` runs
 a debug daemon on its own socket and state dir, drives it through the
-CLI, SIGTERMs it and greps the log. A test for a fix must fail without
+CLI, SIGTERMs it and greps the log. On X11, `scripts/stall-x11.sh` hangs
+the main thread for real (a hot swap whose `tatamid --version` sleeps)
+and times when keys and clicks reach an app and how fast SIGTERM ends
+the daemon. A test for a fix must fail without
 the fix: sabotage once and watch it go red.
 
 ## Lessons

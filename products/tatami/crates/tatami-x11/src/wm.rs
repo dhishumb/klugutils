@@ -8,6 +8,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tatami_core::{
     AppInfo, EventSink, KeySink, MonitorInfo, PlatformError, PlatformEvent, Shape, WindowInfo,
@@ -131,7 +133,9 @@ pub(crate) struct Drag {
 }
 
 pub(crate) struct Shared {
-    pub conn: RustConnection,
+    /// Shared with the watchdog, which releases our grabs on it when the
+    /// main thread is stuck (`watchdog.rs`).
+    pub conn: Arc<RustConnection>,
     pub root: Window,
     pub atoms: Atoms,
     /// The EWMH "supporting WM check" window; also proof to ourselves
@@ -149,6 +153,9 @@ pub(crate) struct Shared {
     pub(crate) wake_at: RefCell<Option<WakeAt>>,
     /// How to start each app again; see `launch`.
     pub(crate) commands: RefCell<Commands>,
+    /// The watchdog let go of the keyboard and the pointer while this
+    /// thread was stuck; `after_rescue` takes back what is still wanted.
+    pub(crate) rescued: Arc<AtomicBool>,
 }
 
 fn rect(x: i16, y: i16, w: u16, h: u16, border: u32) -> Rect {
@@ -262,7 +269,7 @@ impl Shared {
         };
         let (atoms, check) = init().map_err(|e| format!("X11: {e}"))?;
         let sh = Self {
-            conn,
+            conn: Arc::new(conn),
             root,
             atoms,
             check,
@@ -275,6 +282,7 @@ impl Shared {
             overlay: RefCell::default(),
             wake_at: RefCell::default(),
             commands: RefCell::new(Commands::load(commands, std::time::Instant::now())),
+            rescued: Arc::default(),
         };
         sh.init_keys().map_err(|e| format!("X11: {e}"))?;
         sh.scan().map_err(|e| format!("X11: {e}"))?;
@@ -321,6 +329,11 @@ impl Shared {
                 }
             }
         }
+        // After the events that queued up while we were stuck: they may
+        // have ended the mode or the drag already.
+        if self.rescued.swap(false, Ordering::Acquire) {
+            self.after_rescue();
+        }
         self.overlay
             .borrow_mut()
             .tick(self, std::time::Instant::now());
@@ -332,6 +345,31 @@ impl Shared {
             tracing::error!("X connection lost: {e}");
             std::process::exit(1);
         }
+    }
+
+    /// The watchdog replayed clicks and let go of the keyboard and of a
+    /// drag's pointer grab while this thread was stuck. A drag is over
+    /// (its button was released long ago, or the stale press that began
+    /// it grabbed the pointer after the fact); a keyboard grab the core
+    /// still wants is taken again, so what the user sees (a mode, a
+    /// prompt) and where keys go agree once more.
+    fn after_rescue(&self) {
+        if self.st.borrow_mut().drag.take().is_some() {
+            let _ = self.conn.ungrab_pointer(CURRENT_TIME);
+        }
+        let all = self.keys.borrow().all;
+        let regrabbed = all && self.grab_keyboard().unwrap_or(false);
+        if all && !regrabbed {
+            self.keys.borrow_mut().all = false;
+        }
+        tracing::info!(
+            "main loop caught up after the watchdog{}",
+            if regrabbed {
+                "; the keyboard is the mode's again"
+            } else {
+                ""
+            }
+        );
     }
 
     pub fn screens(&self) -> Vec<MonitorInfo> {
@@ -460,7 +498,7 @@ impl Shared {
         {
             return Ok(false);
         }
-        let hints = WmSizeHints::get_normal_hints(&self.conn, w)?
+        let hints = WmSizeHints::get_normal_hints(&*self.conn, w)?
             .reply()
             .ok()
             .flatten();
@@ -475,7 +513,7 @@ impl Shared {
             || is(a._NET_WM_WINDOW_TYPE_TOOLBAR)
             || is(a._NET_WM_WINDOW_TYPE_SPLASH)
             || is(a._NET_WM_WINDOW_TYPE_MENU);
-        let class = WmClass::get(&self.conn, w)?
+        let class = WmClass::get(&*self.conn, w)?
             .reply()
             .ok()
             .flatten()

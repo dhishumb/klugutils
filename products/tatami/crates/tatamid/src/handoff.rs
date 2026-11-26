@@ -168,12 +168,12 @@ pub fn check_version_output(out: &str) -> Result<String, String> {
     }
 }
 
-/// Run `<exe> --version` and check it before anything is touched.
-pub fn preflight(exe: &Path) -> Result<String, String> {
-    let out = std::process::Command::new(exe)
-        .arg("--version")
-        .output()
-        .map_err(|e| format!("run {} --version: {e}", exe.display()))?;
+/// Run `<exe> --version` and check it before anything is touched. It runs
+/// on the main thread, so one that hangs is killed after `timeout`.
+pub fn preflight(exe: &Path, timeout: std::time::Duration) -> Result<String, String> {
+    let out =
+        crate::child::output_within(std::process::Command::new(exe).arg("--version"), timeout)
+            .map_err(|e| format!("run {} --version: {e}", exe.display()))?;
     if !out.status.success() {
         return Err(format!(
             "{} --version exited with {}",
@@ -181,7 +181,7 @@ pub fn preflight(exe: &Path) -> Result<String, String> {
             out.status
         ));
     }
-    check_version_output(&String::from_utf8_lossy(&out.stdout))
+    check_version_output(&out.stdout)
 }
 
 #[cfg(test)]
@@ -282,5 +282,25 @@ mod tests {
                 .contains("not a tatamid")
         );
         assert!(check_version_output("").is_err());
+    }
+
+    /// A binary at the daemon's path that never answers (a hung or
+    /// half-written file) costs the main thread its timeout, not forever.
+    #[test]
+    fn a_preflight_that_hangs_is_given_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("tatamid");
+        std::fs::write(&exe, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        let e = preflight(&exe, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("did not finish"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        std::fs::write(&exe, "#!/bin/sh\necho tatamid 9.9.9; echo handoff 1\n").unwrap();
+        assert_eq!(
+            preflight(&exe, std::time::Duration::from_secs(5)).unwrap(),
+            "9.9.9"
+        );
     }
 }

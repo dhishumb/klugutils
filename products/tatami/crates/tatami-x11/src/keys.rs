@@ -24,8 +24,8 @@ use crate::wm::{Shared, XResult};
 /// What the keyboard half of the platform remembers.
 #[derive(Default)]
 pub(crate) struct Keys {
-    /// The keyboard is actively grabbed.
-    all: bool,
+    /// The keyboard is actively grabbed (the core asked for every key).
+    pub(crate) all: bool,
     /// Modifiers as last reported, so only changes become `Flags`.
     mods: Mods,
     /// The key whose press we saw last and that is still down: a second
@@ -108,25 +108,32 @@ impl Shared {
         Ok(())
     }
 
+    /// Take the whole keyboard; `false` when another client holds it (a
+    /// screen locker, a menu). The watchdog lets go of it if the main
+    /// thread gets stuck while it is held (`watchdog.rs`).
+    pub(crate) fn grab_keyboard(&self) -> XResult<bool> {
+        let status = self
+            .conn
+            .grab_keyboard(
+                false,
+                self.root,
+                CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )?
+            .reply()?
+            .status;
+        if status != GrabStatus::SUCCESS {
+            tracing::warn!(?status, "keyboard not grabbed");
+        }
+        Ok(status == GrabStatus::SUCCESS)
+    }
+
     pub(crate) fn set_key_scope(&self, scope: &KeyScope) -> XResult<()> {
         match scope {
             KeyScope::All => {
-                let status = self
-                    .conn
-                    .grab_keyboard(
-                        false,
-                        self.root,
-                        CURRENT_TIME,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    )?
-                    .reply()?
-                    .status;
-                if status != GrabStatus::SUCCESS {
-                    // Another client holds it (a screen locker, a menu).
-                    tracing::warn!(?status, "keyboard not grabbed");
-                }
-                self.keys.borrow_mut().all = status == GrabStatus::SUCCESS;
+                let held = self.grab_keyboard()?;
+                self.keys.borrow_mut().all = held;
             }
             KeyScope::Chords(chords) => {
                 if std::mem::take(&mut self.keys.borrow_mut().all) {

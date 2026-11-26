@@ -362,6 +362,59 @@ ok "--upgrade after it exits 0"
 unset XDG_RUNTIME_DIR
 
 # ---------------------------------------------------------------------------
+# macOS: a rollback with the agent loaded takes it out and must put it
+# back. launchctl, pgrep and pkill are fakes first on PATH (they would
+# see the real session); the fake's bootstrap fails as many times as
+# $W/bootstrap-fails says, as launchd does for a label still on its way
+# out.
+if [[ "$MAC" == "1" ]]; then
+    FAKES="$SCR/fakes"; W="$SCR/world"
+    mkdir -p "$FAKES" "$W"
+    cat > "$FAKES/launchctl" <<'EOF'
+#!/bin/sh
+W="$FAKE_WORLD"
+echo "launchctl $*" >> "$W/calls.log"
+case "$1" in
+    print) [ -e "$W/loaded" ] || exit 113; printf '%s = {\n\tstate = not running\n}\n' "$2" ;;
+    bootout) rm -f "$W/loaded" ;;
+    bootstrap)
+        n=$(cat "$W/bootstrap-fails" 2>/dev/null || echo 0)
+        if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$W/bootstrap-fails"; exit 5; fi
+        touch "$W/loaded" ;;
+    *) exit 0 ;;
+esac
+EOF
+    printf '#!/bin/sh\nexit 1\n' > "$FAKES/pgrep"
+    printf '#!/bin/sh\nexit 1\n' > "$FAKES/pkill"
+    chmod 755 "$FAKES"/*
+    for fails in 1 9; do
+        step "--migrate rolls back with the agent loaded; its bootstrap fails $fails time(s)"
+        scratch_env "agent$fails"
+        old_binaries
+        old_layout
+        rm -f "$W"/*; touch "$W/loaded"; echo "$fails" > "$W/bootstrap-fails"
+        if PATH="$FAKES:$PATH" FAKE_WORLD="$W" KLUG_SCRATCH_LAUNCHD=1 \
+            KLUG_MIGRATE_FAIL_AFTER=rename run_install --migrate; then
+            cat "$SCR/out.log"; die "--migrate succeeded with a failure injected"
+        fi
+        grep -q "launchctl bootout gui/$(id -u)/com.vgupta.tatami" "$W/calls.log" \
+            && ok "took the agent out" || { cat "$SCR/out.log"; die "no bootout"; }
+        plist="$HOME/Library/LaunchAgents/com.vgupta.tatami.plist"
+        if [[ "$fails" == "1" ]]; then
+            [[ -e "$W/loaded" ]] && ok "tried again and the agent is back" \
+                || { cat "$SCR/out.log"; die "the agent was left unloaded"; }
+            grep -q "launchd started the old tatamid" "$SCR/out.log" && ok "says so" || die "no word"
+        else
+            [[ ! -e "$W/loaded" ]] || die "the fake loaded it after all"
+            grep -q "NOT loaded" "$SCR/out.log" && ok "says loudly the agent is not loaded" \
+                || { cat "$SCR/out.log"; die "an unloaded agent went unsaid"; }
+            grep -qF "launchctl bootstrap gui/$(id -u) $plist" "$SCR/out.log" \
+                && ok "with the exact command" || { cat "$SCR/out.log"; die "no command given"; }
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------
 step "the user's tatamid"
 now="$(pgrep -x tatamid 2>/dev/null | sort | tr '\n' ' ' || true)"
 [[ "$now" == "$real_tatamid" ]] && ok "same pid(s) as before: ${now:-none}" || die "tatamid pids changed: '$real_tatamid' → '$now'"

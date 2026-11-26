@@ -6,6 +6,42 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **A stuck tatamid no longer takes the keyboard and the mouse with
+  it (Linux).** While a mode, the overview or a prompt is up, tatami
+  holds the whole keyboard, and every click on a window waits for
+  tatami to pass it on. If tatami's main thread got stuck (a command it
+  waits for that never finishes, a bug), typing and clicking stayed
+  dead until it came back, and X has no way out short of killing it.
+  Now a watchdog thread notices a pass of the main loop running past a
+  second and hands the keyboard and the click back to the apps, and
+  any later click at once, for as long as it lasts; the log says so
+  once. When tatami catches up, a mode still on has the keyboard
+  again. Measured under Xvfb: keys reached the app 1.07 s after the
+  main thread hung, a click 0.8 s after it was made (1.0 s into the
+  hang), a later click in 42 ms.
+- **SIGTERM always ends tatamid.** A stop signal only asked the main
+  thread to shut down, so a stuck one ignored it and only `kill -9`
+  worked. Now, if the main thread has not taken the signal up within
+  2 s (or has not exited within 10 s, un-parking windows of hung
+  apps), the daemon exits on its own, exit 0 as a quit does; a second
+  signal exits at once. The last save and the un-park are lost, and
+  the next start puts both right.
+- **No command tatamid waits for can hang it.** The hot swap's check
+  of the new `tatamid --version` and the start-at-login switch's
+  `tatami service enable|disable` ran on the main thread with no
+  limit; each is now killed after 5 s, like the info command already
+  was.
+- **A rolled-back `--migrate` puts the launchd agent back for sure
+  (macOS).** The rollback takes the agent out and loads it again, but
+  launchd lets go of an agent some time after `bootout` returns, and a
+  `bootstrap` in that window fails; the installer only warned, and the
+  Mac was left with no tatami now or at the next login. Now it waits
+  for the agent to go, tries three times, checks with `launchctl print`
+  and, if it is still not loaded, says so in red with the exact
+  `launchctl bootstrap` command to run.
+
 ## [1.6.4] - 2026-11-25
 
 ### Fixed

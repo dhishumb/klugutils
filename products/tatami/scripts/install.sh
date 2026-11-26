@@ -934,6 +934,32 @@ rewrite_old_paths() {
     ok "kept the original as $NEW_DIR/config/$MIG_CONFIG_BACKUP"
 }
 
+# The agent back in after a rollback took it out. bootout returns before
+# launchd has let go of the job, and a bootstrap of a label still on its
+# way out fails ("5: Input/output error"): wait for it to go, try three
+# times, and believe `launchctl print`, not bootstrap's exit code. An
+# agent left out means no tatami now and none at the next login, so that
+# is said loudly, with the command that puts it back.
+load_agent_back() {
+    local gui n
+    gui="gui/$(id -u)"
+    for (( n=0; n<100; n++ )); do
+        launchctl print "$gui/$LABEL" >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    for n in 1 2 3; do
+        launchctl bootstrap "$gui" "$PLIST" >/dev/null 2>&1
+        if launchctl print "$gui/$LABEL" >/dev/null 2>&1; then
+            ok "launchd started the old tatamid"
+            return 0
+        fi
+        if (( n < 3 )); then sleep 2; fi
+    done
+    printf '\n\033[31m✗ the launchd agent %s is NOT loaded: tatami is not running and will not\n' "$LABEL" >&2
+    printf '  start at login. Load it by hand:\n\n      launchctl bootstrap %s %s\033[0m\n\n' "$gui" "$PLIST" >&2
+    return 1
+}
+
 rollback() {
     set +e
     local i src dst
@@ -1004,9 +1030,7 @@ rollback() {
     fi
     STATE_DIR="$OLD_STATE"
     if [[ "$MIG_WAS_LOADED" == "1" ]]; then
-        launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 \
-            && ok "launchd started the old tatamid" \
-            || warn "launchctl could not load $PLIST — \`tatami service start\`"
+        load_agent_back
     elif [[ "$MIG_WAS_RUNNING" == "1" ]]; then
         start_daemon_by_hand
     fi
