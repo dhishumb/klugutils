@@ -35,6 +35,24 @@ All notable changes to plyterm will be documented here. Format adapted from
   after a frame the driver calls suboptimal, and every 5 seconds, and
   redraws at its real size when they differ.
 
+### Added
+
+- **`ply window heal`: a wedged window can be set right from outside
+  it.** The window on 2026-11-25 stayed at the wrong size and deaf to
+  keys until something resized it, and nothing outside the window could
+  make it look again short of killing it. `ply window heal [session]`,
+  run from another terminal, an ssh login or a text console, tells the
+  window(s) on that session (every window without one) to configure its
+  surface at its real size even if it believes it already is, let go of
+  any key it thinks is held, leave any key mode and redraw. `--reopen`
+  closes the window instead and prints the `ply attach` that opens a new
+  one. Neither talks to plyd or ever signals it, so they work while the
+  daemon is busy and every shell keeps running. Each pid in the
+  open-windows record is checked to still be a ply window of yours
+  before it is signalled, since a gone window's pid can be anything now.
+  A window from before this release has no heal in it and closes, as
+  `--reopen` would; its shells survive.
+
 ## [3.15.0] — 2026-11-25
 
 The sidebar acts on the row you highlighted, and a session can be

@@ -787,8 +787,32 @@ assistant with a shell can run it.
 | Release download returns 404                         | The repo is private: log in (`gh auth login`) and use `gh release download`, or open the release page in a browser while signed in. |
 | AI sidecar says "no models installed"               | `ollama pull llama3.2` (or any model), then `/models` in the AI pane.                                              |
 | Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, run `RUST_LOG=ply_term=debug` and check which query the tool sent. |
+| A window at the wrong size or deaf to keys          | `ply window heal` from another terminal, ssh or a console; see [If a window stops responding](#if-a-window-stops-responding). |
 | `⌘i` opens but immediately closes                   | `ply-ai` binary not on `PATH` and not next to `plyterm`. Set `PLY_AI_BIN=/path/to/ply-ai` or move it next to the GUI binary. |
 | Typing feels slow (~8 ms a key)                      | Font fallback scanning. Set `[font] family` to an installed monospace face.                                        |
+
+### If a window stops responding
+
+A window drawing at the wrong size, or that seems deaf to keys, can be
+set right from anywhere else: another terminal, an ssh login, a text
+console.
+
+```sh
+ply window heal dev            # the window(s) on session dev
+ply window heal                # every open window
+ply window heal --reopen dev   # close it instead; prints `ply attach dev`
+```
+
+`heal` tells the window to redraw at its real size, let go of any key
+it thinks is held and leave any key mode. If it still doesn't answer,
+`--reopen` closes it and prints the command that opens a new one.
+Neither talks to `plyd` or signals it, so it works while the daemon is
+busy, and every shell keeps running: the shells live in `plyd`, not in
+the window.
+
+A window from before `ply window heal` has nothing to answer it with:
+`heal` closes it, as `--reopen` would. Its shells survive; `ply attach
+<session>` brings them back.
 
 ## Filing a bug
 

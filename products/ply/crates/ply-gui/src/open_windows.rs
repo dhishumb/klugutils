@@ -44,9 +44,15 @@ pub fn attach_lock_path() -> PathBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    pid: u32,
-    session: String,
+pub struct Entry {
+    pub pid: u32,
+    pub session: String,
+}
+
+/// Every line of the record, most recent attach first. Some are windows
+/// that have gone, and a gone window's pid may be another process now.
+pub fn recorded_windows(path: &Path) -> Vec<Entry> {
+    parse(&std::fs::read_to_string(path).unwrap_or_default())
 }
 
 fn parse(text: &str) -> Vec<Entry> {

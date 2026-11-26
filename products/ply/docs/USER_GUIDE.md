@@ -1115,6 +1115,29 @@ gh release view v3.11.1 --repo dhishumb/plyterm --json assets
 - AI sidecar problems: the per-session history file is the first
   place to look; malformed lines are logged, never fatal.
 
+### If a window stops responding
+
+A window drawing at the wrong size, or that seems deaf to keys, can be
+set right from anywhere else: another terminal, an ssh login, a text
+console.
+
+```sh
+ply window heal dev            # the window(s) on session dev
+ply window heal                # every open window
+ply window heal --reopen dev   # close it instead; prints `ply attach dev`
+```
+
+`heal` tells the window to redraw at its real size, let go of any key
+it thinks is held and leave any key mode. If it still doesn't answer,
+`--reopen` closes it and prints the command that opens a new one.
+Neither talks to `plyd` or signals it, so it works while the daemon is
+busy, and every shell keeps running: the shells live in `plyd`, not in
+the window.
+
+A window from before `ply window heal` has nothing to answer it with:
+`heal` closes it, as `--reopen` would. Its shells survive; `ply attach
+<session>` brings them back.
+
 ## Uninstalling
 
 ```sh

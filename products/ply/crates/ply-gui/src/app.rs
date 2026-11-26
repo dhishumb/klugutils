@@ -208,6 +208,9 @@ pub enum UserEvent {
     /// transparent flag after window creation — so we just log a warn
     /// when that happens.
     ConfigReload,
+    /// `ply window heal` (SIGUSR2, caught by `heal::start`): put the
+    /// window right whatever it believes about itself.
+    Heal,
 }
 
 /// How long a daemon refusal stays on the tab bar (or its popup).
@@ -1162,6 +1165,18 @@ fn surface_out_of_step(configured: (u32, u32), window: winit::dpi::PhysicalSize<
     configured != (window.width.max(1), window.height.max(1))
 }
 
+/// Whether `heal_surface_size` reconfigures. Forced (`ply window heal`) it
+/// does even at the size it already has: the sizes are what the window
+/// believes, and a window that looks wedged may be wrong about them, or
+/// hold a swapchain that fits on paper and doesn't present.
+fn surface_heal_due(
+    force: bool,
+    configured: (u32, u32),
+    window: winit::dpi::PhysicalSize<u32>,
+) -> bool {
+    force || surface_out_of_step(configured, window)
+}
+
 impl App {
     pub fn new(
         commands: UnboundedSender<ClientMsg>,
@@ -2064,6 +2079,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ConfigReload => {
                 state.reload_config();
             }
+            UserEvent::Heal => state.heal_on_request(),
         }
     }
 
@@ -2097,7 +2113,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // Whatever happened while another client had the
                     // keyboard, a resize included, we draw at the
                     // window's size from here.
-                    state.heal_surface_size("focus in");
+                    state.heal_surface_size("focus in", false);
                 } else {
                     state.drop_held_input();
                 }
@@ -2406,7 +2422,7 @@ impl ApplicationHandler<UserEvent> for App {
         // `SURFACE_CHECK`, even if no event ever says so.
         if now >= state.surface_checked + SURFACE_CHECK {
             state.surface_checked = now;
-            state.heal_surface_size("periodic check");
+            state.heal_surface_size("periodic check", false);
         }
         want(state.surface_checked + SURFACE_CHECK, &mut wake);
 
@@ -3169,7 +3185,7 @@ impl State {
         // rather than at the next periodic check. A suboptimal frame at
         // the right size changes nothing, so this can't loop.
         if self.renderer.take_suboptimal() {
-            self.heal_surface_size("suboptimal frame");
+            self.heal_surface_size("suboptimal frame", false);
         }
         if latency_trace() {
             tracing::info!(
@@ -5632,13 +5648,13 @@ impl State {
     }
 
     /// Reconfigure the surface if it was set up for a size the window no
-    /// longer is (a `Resized` missed or not acted on), tell the daemon the
-    /// grid, and draw. Sizes too small to be a terminal are left alone,
-    /// as `WindowEvent::Resized` leaves them.
-    fn heal_surface_size(&mut self, why: &'static str) {
+    /// longer is (a `Resized` missed or not acted on), or always when
+    /// `force`d, tell the daemon the grid, and draw. Sizes too small to be
+    /// a terminal are left alone, as `WindowEvent::Resized` leaves them.
+    fn heal_surface_size(&mut self, why: &'static str, force: bool) {
         let actual = self.window.inner_size();
         let configured = self.renderer.surface_size();
-        if !surface_out_of_step(configured, actual) {
+        if !surface_heal_due(force, configured, actual) {
             return;
         }
         let Some((cols, rows)) = self.renderer.usable_grid(actual) else {
@@ -5650,8 +5666,23 @@ impl State {
             window = ?(actual.width, actual.height),
             "surface out of step with the window; reconfiguring"
         );
-        self.renderer.resize(actual);
+        self.renderer.reconfigure(actual);
         let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        self.window.request_redraw();
+    }
+
+    /// `ply window heal`, from outside the window: whatever it thinks of
+    /// its size, its keys and its mode, start again from what is true.
+    /// Reconfigure the surface at the window's size, let go of anything
+    /// held, leave a key mode and its which-key sheet (a window that looks
+    /// deaf may only be waiting for a group's second key), and draw.
+    fn heal_on_request(&mut self) {
+        tracing::warn!("ply window heal: reconfiguring, letting go of held input");
+        self.key_mode = None;
+        self.which_key.clear();
+        self.drop_held_input();
+        self.heal_surface_size("ply window heal", true);
+        self.surface_checked = Instant::now();
         self.window.request_redraw();
     }
 
@@ -7648,6 +7679,34 @@ mod tests {
         ));
         // `Renderer::resize` stores 1×1 for a zero size: that's in step.
         assert!(!surface_out_of_step((1, 1), PhysicalSize::new(0, 0)));
+    }
+
+    #[test]
+    fn a_heal_on_request_reconfigures_even_at_the_same_size() {
+        use winit::dpi::PhysicalSize;
+        let size = PhysicalSize::new(2558, 1417);
+        // The periodic check leaves a surface that fits alone…
+        assert!(!surface_heal_due(false, (2558, 1417), size));
+        assert!(surface_heal_due(false, (1278, 1417), size));
+        // …`ply window heal` reconfigures it anyway, and the renderer
+        // takes a same-size request as a configure due.
+        assert!(surface_heal_due(true, (2558, 1417), size));
+        assert_eq!(
+            crate::render::surface_configure((2558, 1417), size, true),
+            Some((2558, 1417))
+        );
+        assert_eq!(
+            crate::render::surface_configure((2558, 1417), size, false),
+            None
+        );
+        assert_eq!(
+            crate::render::surface_configure((1278, 1417), size, false),
+            Some((2558, 1417))
+        );
+        assert_eq!(
+            crate::render::surface_configure((1, 1), PhysicalSize::new(0, 0), true),
+            Some((1, 1))
+        );
     }
 
     /// A 4-row pane with `n` numbered lines fed through it: line `i`

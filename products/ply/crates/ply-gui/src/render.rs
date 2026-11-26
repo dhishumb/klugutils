@@ -642,6 +642,18 @@ enum ShapingPolicy {
 
 static SHAPING_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// The size to configure the surface for on the next frame, if a
+/// configure is due: a new size, or the one it has when `force`d. At
+/// least 1×1, which wgpu requires.
+pub fn surface_configure(
+    current: (u32, u32),
+    size: winit::dpi::PhysicalSize<u32>,
+    force: bool,
+) -> Option<(u32, u32)> {
+    let want = (size.width.max(1), size.height.max(1));
+    (force || want != current).then_some(want)
+}
+
 /// `[font] ligatures` → Advanced everywhere; off → Auto. `PLY_SHAPING`
 /// overrides both for measurements.
 pub fn set_ligatures(on: bool) {
@@ -1438,14 +1450,22 @@ impl Renderer {
     /// of `Resized` events per second) costs one reconfigure per drawn
     /// frame instead of one per event.
     pub fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
-        let width = size.width.max(1);
-        let height = size.height.max(1);
-        if width == self.config.width && height == self.config.height {
-            return;
+        self.set_surface_size(size, false);
+    }
+
+    /// As `resize`, but configure the surface on the next frame even at
+    /// the size it has: `ply window heal` doesn't trust that it fits.
+    pub fn reconfigure(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        self.set_surface_size(size, true);
+    }
+
+    fn set_surface_size(&mut self, size: winit::dpi::PhysicalSize<u32>, force: bool) {
+        let current = (self.config.width, self.config.height);
+        if let Some((width, height)) = surface_configure(current, size, force) {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface_dirty = true;
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface_dirty = true;
     }
 
     /// The size the surface is (or is about to be) configured for — what

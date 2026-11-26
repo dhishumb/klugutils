@@ -8,6 +8,7 @@ mod app;
 mod cli;
 mod client;
 mod follow;
+mod heal;
 mod image_pipeline;
 mod input_map;
 mod keymap;
@@ -87,6 +88,7 @@ fn main() -> Result<()> {
         Some("focus-pane") => cli::focus_pane(&args[2..]),
         Some("daemon") => cli::daemon(&args[2..]),
         Some("store") => cli::store(&args[2..]),
+        Some("window") => heal::window(&args[2..]),
         // `ply run --keep`'s wrapper, run inside the pane; not for people.
         Some("__keep") => std::process::exit(cli::keep(&args[2..])?),
         Some("attach") => {
@@ -355,6 +357,9 @@ fn print_help() {
     );
     println!(
         "                              the encrypted state: its key, moving it to a new Mac, recovery"
+    );
+    println!(
+        "    ply window heal [--reopen] [session]  a window at the wrong size or deaf to keys: set it right from another terminal, ssh or a console (every window without a session); --reopen closes it and prints the `ply attach` that reopens it. Never touches plyd: shells keep running. A window older than this command closes on heal"
     );
     println!("    ply checkpoints           list checkpoints");
     println!(
@@ -833,6 +838,12 @@ fn run_gui_with_mode(launch: client::Launch, _mode: StartupMode) -> Result<()> {
 
     let proxy = event_loop.create_proxy();
     let proxy_for_app = proxy.clone();
+    // `ply window heal` from another terminal: caught from here on, before
+    // this window is in the open-windows record that command reads.
+    let proxy_for_heal = proxy.clone();
+    if let Err(e) = heal::start(move || proxy_for_heal.send_event(UserEvent::Heal).is_ok()) {
+        tracing::warn!(error = ?e, "no `ply window heal` for this window");
+    }
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
 
     std::thread::Builder::new()
