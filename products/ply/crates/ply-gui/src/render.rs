@@ -497,6 +497,9 @@ use crate::selection::Selection;
 
 pub struct Renderer {
     surface: Surface<'static>,
+    /// What `surface` needs kept alive when it was made on an X connection
+    /// of its own (see `private_x11_surface`).
+    _surface_conn: SurfaceConn,
     device: Device,
     queue: Queue,
     config: SurfaceConfiguration,
@@ -593,6 +596,11 @@ pub struct Renderer {
     apply_srgb: bool,
     /// A resize arrived since the last `surface.configure`.
     surface_dirty: bool,
+    /// The last frame came back `suboptimal`: the swapchain no longer
+    /// matches the window (Mesa's X11 WSI says so when the window was
+    /// resized under it). The app checks the window's size when it sees
+    /// this; see `take_suboptimal`.
+    surface_suboptimal: bool,
     /// Scroll bounds of the help overlay as of the last frame, so the app
     /// can clamp ↑↓/PgUp/PgDn/wheel input without re-running layout.
     pub help_scroll_max: usize,
@@ -960,19 +968,27 @@ pub struct FinderOverlay<'a> {
 async fn gpu_adapter(
     window: &Arc<Window>,
     backends: Backends,
-) -> Option<(wgpu::Surface<'static>, wgpu::Adapter)> {
+) -> Option<(wgpu::Surface<'static>, wgpu::Adapter, SurfaceConn)> {
     let instance = Instance::new(InstanceDescriptor {
         backends,
         ..Default::default()
     });
-    // With no driver for any of `backends` (no Vulkan ICD at all), there
-    // is no surface either: that is "none here", not a failure.
-    let surface = match instance.create_surface(window.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(?backends, error = %e, "no surface");
-            return None;
-        }
+    let own = if backends.contains(Backends::GL) {
+        None
+    } else {
+        private_x11_surface(&instance, window)
+    };
+    let (surface, conn) = match own {
+        Some(found) => found,
+        // With no driver for any of `backends` (no Vulkan ICD at all),
+        // there is no surface either: that is "none here", not a failure.
+        None => match instance.create_surface(window.clone()) {
+            Ok(s) => (s, SurfaceConn::default()),
+            Err(e) => {
+                tracing::warn!(?backends, error = %e, "no surface");
+                return None;
+            }
+        },
     };
     let adapter = instance
         .request_adapter(&RequestAdapterOptions {
@@ -981,7 +997,83 @@ async fn gpu_adapter(
             force_fallback_adapter: false,
         })
         .await;
-    adapter.map(|a| (surface, a))
+    adapter.map(|a| (surface, a, conn))
+}
+
+/// What a surface made by `private_x11_surface` needs kept alive: the
+/// window it draws to and the loaded Xlib. Its X connection is never
+/// closed: a renderer lives as long as its window's process, and closing
+/// it before the surface is gone (an early return in `Renderer::new`
+/// drops locals in an order nobody should have to think about) would pull
+/// the display out from under Mesa. Empty for an ordinary surface.
+#[derive(Default)]
+struct SurfaceConn {
+    #[cfg(target_os = "linux")]
+    _x11: Option<(x11_dl::xlib::Xlib, Arc<Window>)>,
+}
+
+/// On X11, the Vulkan surface gets an X connection of its own. Mesa's
+/// WSI runs a thread per swapchain ("WSI swapchain event") that blocks in
+/// `xcb_wait_for_special_event` on the surface's connection whenever a
+/// present is outstanding, and while it waits it is the thread reading
+/// that socket. On winit's connection that means a key press or a
+/// ConfigureNotify can be read into xcb's queue by Mesa's thread, and the
+/// event loop's epoll, woken by the same bytes, finds the socket drained
+/// and sleeps on with the event queued until something else wakes it:
+/// letters arriving late, a window drawn at its old size for minutes after
+/// dwm resized it. On a connection of its own Mesa reads only its own
+/// Present events. `None` off X11 or if the connection can't be had; the
+/// caller then shares winit's, as before.
+#[cfg(target_os = "linux")]
+fn private_x11_surface(
+    instance: &Instance,
+    window: &Arc<Window>,
+) -> Option<(wgpu::Surface<'static>, SurfaceConn)> {
+    use wgpu::rwh::{
+        HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, XlibDisplayHandle,
+    };
+    let RawDisplayHandle::Xlib(shared) = window.display_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let raw_window = window.window_handle().ok()?.as_raw();
+    if !matches!(raw_window, RawWindowHandle::Xlib(_)) {
+        return None;
+    }
+    let xlib = x11_dl::xlib::Xlib::open().ok()?;
+    // SAFETY: `$DISPLAY`, as winit opened it; winit has already called
+    // XInitThreads, which covers every display opened after it.
+    let dpy = std::ptr::NonNull::new(unsafe { (xlib.XOpenDisplay)(std::ptr::null()) })?;
+    let conn = SurfaceConn {
+        _x11: Some((xlib, window.clone())),
+    };
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: RawDisplayHandle::Xlib(XlibDisplayHandle::new(
+            Some(dpy.cast()),
+            shared.screen,
+        )),
+        raw_window_handle: raw_window,
+    };
+    // SAFETY: the display and the window both outlive the surface: the
+    // display is never closed, and `conn` holds the window for as long as
+    // the renderer holds the surface.
+    match unsafe { instance.create_surface_unsafe(target) } {
+        Ok(surface) => {
+            tracing::info!("surface on its own X connection");
+            Some((surface, conn))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no surface on a private X connection; sharing winit's");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn private_x11_surface(
+    _instance: &Instance,
+    _window: &Arc<Window>,
+) -> Option<(wgpu::Surface<'static>, SurfaceConn)> {
+    None
 }
 
 /// BGRA as before wherever the surface offers it (Vulkan, Metal); RGBA
@@ -1023,7 +1115,7 @@ impl Renderer {
         // Vulkan driver (an old GPU, a VM, a bare X server) still has
         // OpenGL: try that before giving up.
         let first = wgpu::util::backend_bits_from_env().unwrap_or(Backends::PRIMARY);
-        let (surface, adapter) = match gpu_adapter(&window, first).await {
+        let (surface, adapter, surface_conn) = match gpu_adapter(&window, first).await {
             Some(found) => found,
             None if cfg!(target_os = "linux") && first != Backends::GL => {
                 tracing::warn!(backends = ?first, "no GPU adapter; falling back to OpenGL");
@@ -1146,6 +1238,7 @@ impl Renderer {
 
         Ok(Self {
             surface,
+            _surface_conn: surface_conn,
             device,
             queue,
             config,
@@ -1183,6 +1276,7 @@ impl Renderer {
             bg_cut: false,
             tab_bar: TabBar::default(),
             surface_dirty: false,
+            surface_suboptimal: false,
             help_scroll_max: 0,
             help_page_rows: 0,
             help_hit_count: 0,
@@ -1352,6 +1446,18 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface_dirty = true;
+    }
+
+    /// The size the surface is (or is about to be) configured for — what
+    /// every frame is drawn at, whatever size the window really is.
+    pub fn surface_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Whether a frame since the last call was presented to a swapchain
+    /// that no longer fits the window. Clears the flag.
+    pub fn take_suboptimal(&mut self) -> bool {
+        std::mem::take(&mut self.surface_suboptimal)
     }
 
     pub fn cell_width(&self) -> f32 {
@@ -3643,7 +3749,10 @@ impl Renderer {
             self.surface_dirty = false;
         }
         let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
+            Ok(f) => {
+                self.surface_suboptimal |= f.suboptimal;
+                f
+            }
             // The swapchain is stale (display sleep, monitor change, GPU
             // reset, a resize we haven't applied). Reconfigure and skip
             // this frame; the caller asks for another. Before this, every

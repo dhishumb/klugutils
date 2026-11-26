@@ -1133,6 +1133,33 @@ struct State {
     /// counter may never reach its threshold and the window would stay
     /// invisible forever. After this deadline we force-show.
     window_created_at: Instant,
+    /// When `heal_surface_size` last compared the window with the
+    /// surface; it runs again every `SURFACE_CHECK`.
+    surface_checked: Instant,
+}
+
+/// How often an idle window checks that its surface still matches its
+/// size. On X11 a window was seen drawing at its old half-monitor width
+/// for minutes after dwm had resized it back to the full monitor, until
+/// the next resize; this bounds that to a few seconds whatever the cause.
+/// The check is one geometry query, not a frame.
+const SURFACE_CHECK: Duration = Duration::from_secs(5);
+
+/// Whether a key event is the user typing into this window. winit's X11
+/// backend makes up a press (`is_synthetic`) for every key that is down
+/// whenever the window gains focus, which happens each time a password
+/// prompt (gcr-prompter) takes and releases its keyboard grab: the Return
+/// that closed the prompt arrived in the shell as an empty command, and a
+/// key held through a grab that kept breaking was typed once per regrab.
+/// The keys were pressed for some other window; they are not ours.
+fn is_typed_press(state: ElementState, is_synthetic: bool) -> bool {
+    state == ElementState::Pressed && !is_synthetic
+}
+
+/// Whether the surface was configured for a size other than the
+/// window's. `Renderer::resize` stores at least 1×1, so compare the same.
+fn surface_out_of_step(configured: (u32, u32), window: winit::dpi::PhysicalSize<u32>) -> bool {
+    configured != (window.width.max(1), window.height.max(1))
 }
 
 impl App {
@@ -1469,6 +1496,7 @@ impl ApplicationHandler<UserEvent> for App {
             last_inner_size: None,
             stable_size_frames: 0,
             window_created_at: Instant::now(),
+            surface_checked: Instant::now(),
         });
 
         // Send the actual grid dimensions to the daemon as soon as the
@@ -2066,12 +2094,12 @@ impl ApplicationHandler<UserEvent> for App {
                 state.focused = f;
                 if f {
                     state.blink_anchor = Instant::now();
+                    // Whatever happened while another client had the
+                    // keyboard, a resize included, we draw at the
+                    // window's size from here.
+                    state.heal_surface_size("focus in");
                 } else {
-                    // ⌘-tab away: the release never reaches us.
-                    state.super_solo = false;
-                    if state.key_mode.is_none() {
-                        state.which_key.clear();
-                    }
+                    state.drop_held_input();
                 }
                 if let Some(pane) = state.focused_pane {
                     state.send_focus_report(pane, f);
@@ -2106,8 +2134,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if !is_typed_press(event.state, is_synthetic) {
                     return;
                 }
                 if is_quit_chord(&event, state.mods) {
@@ -2369,6 +2401,14 @@ impl ApplicationHandler<UserEvent> for App {
         if sync_pending {
             want(now + std::time::Duration::from_millis(1100), &mut wake);
         }
+
+        // A window drawing at a size it no longer is gets put right within
+        // `SURFACE_CHECK`, even if no event ever says so.
+        if now >= state.surface_checked + SURFACE_CHECK {
+            state.surface_checked = now;
+            state.heal_surface_size("periodic check");
+        }
+        want(state.surface_checked + SURFACE_CHECK, &mut wake);
 
         // Debounced ripgrep: start the search once the input has been
         // still for the debounce window.
@@ -3124,6 +3164,12 @@ impl State {
             // A skipped frame (surface reconfigured / acquire timeout)
             // leaves stale pixels on screen; try again shortly.
             self.window.request_redraw();
+        }
+        // The swapchain says it no longer fits the window: find out now
+        // rather than at the next periodic check. A suboptimal frame at
+        // the right size changes nothing, so this can't loop.
+        if self.renderer.take_suboptimal() {
+            self.heal_surface_size("suboptimal frame");
         }
         if latency_trace() {
             tracing::info!(
@@ -5567,6 +5613,48 @@ impl State {
         true
     }
 
+    /// The window lost the keyboard: to another window, or to a client
+    /// that grabbed it (a password prompt grabs keyboard and pointer).
+    /// Every release from here on goes to that client, so nothing held now
+    /// may stay held: no modifier, no drag, no button an app was told is
+    /// down.
+    fn drop_held_input(&mut self) {
+        self.mods = ModifiersState::empty();
+        self.super_solo = false;
+        if self.key_mode.is_none() {
+            self.which_key.clear();
+        }
+        self.left_pressed = false;
+        self.resize_drag = None;
+        if let Some((_, button)) = self.mouse_report {
+            self.report_mouse_release(button);
+        }
+    }
+
+    /// Reconfigure the surface if it was set up for a size the window no
+    /// longer is (a `Resized` missed or not acted on), tell the daemon the
+    /// grid, and draw. Sizes too small to be a terminal are left alone,
+    /// as `WindowEvent::Resized` leaves them.
+    fn heal_surface_size(&mut self, why: &'static str) {
+        let actual = self.window.inner_size();
+        let configured = self.renderer.surface_size();
+        if !surface_out_of_step(configured, actual) {
+            return;
+        }
+        let Some((cols, rows)) = self.renderer.usable_grid(actual) else {
+            return;
+        };
+        tracing::warn!(
+            why,
+            ?configured,
+            window = ?(actual.width, actual.height),
+            "surface out of step with the window; reconfiguring"
+        );
+        self.renderer.resize(actual);
+        let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        self.window.request_redraw();
+    }
+
     /// Release goes to the pane that got the press, at the cursor's
     /// current cell clamped into that pane. Returns true if consumed.
     fn report_mouse_release(&mut self, button: MouseButton) -> bool {
@@ -7529,6 +7617,38 @@ fn pane_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_in_key_presses_are_not_typed() {
+        // A real press types; the presses X11 winit makes up for keys
+        // held when focus comes back (a prompt's grab ending) do not, nor
+        // does any release.
+        assert!(is_typed_press(ElementState::Pressed, false));
+        assert!(!is_typed_press(ElementState::Pressed, true));
+        assert!(!is_typed_press(ElementState::Released, false));
+        assert!(!is_typed_press(ElementState::Released, true));
+    }
+
+    #[test]
+    fn surface_out_of_step_with_the_window() {
+        use winit::dpi::PhysicalSize;
+        // The X11 case: configured for half the monitor, window back to
+        // all of it.
+        assert!(surface_out_of_step(
+            (1278, 1417),
+            PhysicalSize::new(2558, 1417)
+        ));
+        assert!(surface_out_of_step(
+            (2558, 1417),
+            PhysicalSize::new(2558, 1400)
+        ));
+        assert!(!surface_out_of_step(
+            (2558, 1417),
+            PhysicalSize::new(2558, 1417)
+        ));
+        // `Renderer::resize` stores 1×1 for a zero size: that's in step.
+        assert!(!surface_out_of_step((1, 1), PhysicalSize::new(0, 0)));
+    }
 
     /// A 4-row pane with `n` numbered lines fed through it: line `i`
     /// reads `L{i}`, the last few on screen and the rest in history.

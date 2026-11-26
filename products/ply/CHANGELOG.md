@@ -6,6 +6,35 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: a password prompt no longer types into the shell.** Each
+  time a prompt that grabs the keyboard (GNOME Keyring's gcr-prompter)
+  let go of it, the window was handed a press of every key still down:
+  the Return that closed the prompt arrived in the shell as an empty
+  command, twice per prompt, and a key held while a prompt kept
+  re-taking its grab was typed once per grab. Those presses are made up
+  by winit when the window gets focus back and belong to the other
+  window; they are dropped now. Losing focus also lets go of anything
+  ply thought was held (modifiers, a drag, a button an app was told is
+  down), since the release goes to whoever has the keyboard.
+- **Linux: the window's events are no longer read by the GPU driver.**
+  Mesa's Vulkan driver waits for its own present events on the X
+  connection the surface was made on, in a thread of its own, and while
+  it waits it reads whatever arrives, key presses and resizes included.
+  On the window's connection that can leave an event queued with the
+  window asleep, which is the likeliest reading of what a 2.1.0 window
+  did on 2026-11-25: letters showed up late, and after dwm gave a tiled
+  window back the whole monitor it kept drawing at its old width until
+  the next resize, minutes later. That could not be reproduced without
+  the real GPU driver, so the cause is inferred from Mesa's source, not
+  shown by a run. The Vulkan surface now has an X connection of its
+  own (and falls back to the shared one if that fails).
+- **A window drawing at the wrong size puts itself right.** Whatever
+  the cause, the window compares its size with the surface's on focus,
+  after a frame the driver calls suboptimal, and every 5 seconds, and
+  redraws at its real size when they differ.
+
 ## [3.15.0] — 2026-11-25
 
 The sidebar acts on the row you highlighted, and a session can be

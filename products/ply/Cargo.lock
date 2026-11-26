@@ -2993,6 +2993,7 @@ dependencies = [
  "vte",
  "wgpu",
  "winit",
+ "x11-dl",
 ]
 
 [[package]]
