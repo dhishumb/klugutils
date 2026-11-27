@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v3.38.3 — 2026-11-27
+
 - **Linux: a daemon that cannot open its window says why in its log.**
   Started with no X display (no `DISPLAY`, or one nobody serves), the
   daemon stops at once, as before, with exit 0 (so its unit does not
