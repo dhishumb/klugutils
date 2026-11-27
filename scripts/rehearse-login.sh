@@ -20,10 +20,14 @@
 # --only     only these tenants' agents and apps (klug.toml names, comma
 #            separated), still in login order
 #
-# It never kills anything: plyd and the shells under it are left alone
-# (`ply`/`plyd` are never signalled), each agent is restarted through
-# launchd so macOS charges the daemon's own Accessibility to the daemon,
-# and apps are only opened. macOS only.
+# It never kills anything of the user's: plyd, the shells under it and
+# every Ply window that was open before are left alone and never
+# signalled, and each agent is restarted through launchd so macOS charges
+# the daemon's own Accessibility to the daemon. The Ply windows the
+# rehearsal itself opened are closed again after the check (SIGTERM to
+# those pids only; their shells stay with plyd): left open, an extra
+# window ends up on the user's session, sized to the smaller of the two.
+# macOS only.
 #
 # Required before a release that touches a daemon, an agent or an
 # installer (docs/RELEASING.md).
@@ -256,6 +260,19 @@ if [[ ${#NOT_LOADED[@]} -gt 0 ]]; then
     exit 1
 fi
 
+# Ply windows open before the rehearsal: never touched.
+PLY_BEFORE=" $(pgrep -x ply 2>/dev/null | tr '\n' ' ')"
+
+# Close the Ply windows this rehearsal opened (pids not in PLY_BEFORE).
+close_own_ply_windows() {
+    local pid
+    for pid in $(pgrep -x ply 2>/dev/null); do
+        [[ "$PLY_BEFORE" == *" $pid "* ]] && continue
+        printf '  closing the Ply window the rehearsal opened (pid %s)\n' "$pid"
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+}
+
 step "every app that was open, as LaunchServices does at login"
 for a in "${OPEN_APPS[@]}"; do
     IFS='|' read -r t app <<< "$a"
@@ -282,6 +299,8 @@ fi
 sleep 10
 "$ROOT/klug" doctor --login
 code=$?
+step "the Ply windows the rehearsal opened are closed again"
+close_own_ply_windows
 printf '\nrehearse-login: %s\n' \
     "$( [[ $code -eq 0 ]] && echo "a login would be clean (klug doctor found nothing)" \
         || echo "klug doctor found something; see the lines above and ${KLUG_HOME:-$HOME/.klugutils}/logs/login.log" )"
