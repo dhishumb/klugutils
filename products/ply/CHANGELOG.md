@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.16.1] — 2026-11-27
+
 ### Fixed
 
 - **`exit` in a session's last shell closes its window.** When the only
