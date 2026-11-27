@@ -106,9 +106,18 @@ pub fn classify(outcome: Result<bool, (Option<String>, String)>) -> State {
             }
             _ => State::NoService(format!("{name}: {msg}")),
         },
-        Err((None, msg)) if msg.to_ascii_lowercase().contains("timed out") => State::NoAnswer,
+        // GLib's own words for its timeout are "Timeout was reached" (G_IO_ERROR_TIMED_OUT):
+        // a keyring daemon that holds the name and never answers (stopped, hung). Read as
+        // "no service" it left the store waiting 30 s on a `secret-tool` that never returned.
+        Err((None, msg)) if is_timeout(&msg) => State::NoAnswer,
         Err((None, msg)) => State::NoService(msg),
     }
+}
+
+/// A local error that says the call ran out of time.
+fn is_timeout(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("timed out") || m.contains("timeout")
 }
 
 /// Probe the default collection now (never prompts; at most [`PROBE_TIMEOUT`]).
@@ -390,6 +399,12 @@ mod tests {
         );
         assert_eq!(
             classify(Err((None, "Timeout was reached: timed out".into()))),
+            State::NoAnswer
+        );
+        // What GLib says when the keyring daemon holds the name and never answers (seen
+        // with gnome-keyring-daemon stopped by SIGSTOP; klugutils' hostile rehearsal).
+        assert_eq!(
+            classify(Err((None, "Timeout was reached".into()))),
             State::NoAnswer
         );
         assert!(matches!(

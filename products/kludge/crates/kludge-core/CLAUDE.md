@@ -2076,7 +2076,9 @@ can't be a task), `kludge-session-N-writer` and, per attached client,
 Notes tab's `kludge-notes-vault` (one per `[notes] vault` folder, for
 the process; with its `notify` watcher), `kludge-notes-walk` (the
 workspace file list for code links, once) and `kludge-notes-import`, and
-`kludge-update-check` (once a day), the Files tab's
+`kludge-update-check` (once a day), `kludge-clipboard` (Linux: holds
+the X11 clipboard for the process; parked for good on a display that
+never answers, which must not stall the start), the Files tab's
 `kludge-bookmark-{read,save}` and `kludge-files-size`,
 `kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader` and
 the search modal's `kludge-search-{walk,grep,rag,ask,preview}`

@@ -397,8 +397,9 @@ fn run_standalone() -> color_eyre::Result<()> {
     // are handed over in-process — there is no Welcome to carry them.
     let services: Arc<app::Services> = server::startup_services()?;
     // 8.10.0: a copy outlives its handle on X11 (silent: no display just
-    // means copies fail where they are made).
-    let _ = clipboard_hold::hold();
+    // means copies fail where they are made). 8.10.2: on its own thread,
+    // so a display that never answers cannot hang the start.
+    clipboard_hold::hold_in_background(|_| {});
     let picker = build_picker(&services.config().explorer.image_protocol);
     // Standalone mode: the session's context *is* the process
     // environment. Under the daemon each client reports its own.

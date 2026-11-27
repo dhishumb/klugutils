@@ -9,6 +9,19 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: no display is one plain line, not a panic.** Started with no `DISPLAY` (an ssh session, a unit with no graphical session) or one nobody serves, Ermine opened its store, read the keyring and then panicked on its window (`event loop: ...`, exit 101, a backtrace in the log). With no `DISPLAY` it now stops before any of that with `ermine: no display to open a window on (DISPLAY is not set); Ermine needs an X display (DISPLAY=:0, or XWayland)` and exit 1, at the terminal it was started from; a display that refuses the connection gives the same line with the reason. klugutils' `scripts/rehearse-hostile-linux.sh` checks both.
+- **Linux: a keyring daemon that never answers no longer freezes the start for 30 s.** The
+  start's probe of the login keyring gives up after 3 s, but GLib words that timeout
+  "Timeout was reached", which the probe did not read as "no answer": it took it for "no
+  Secret Service", so Chromium was still pointed at the keyring and the store asked
+  `secret-tool` for its key, which waited on the stopped daemon until the store gave up 30 s
+  later, the window and `ermine-cli` unanswered all that time. Now that is "the Secret
+  Service did not answer": the store stays closed with that line at once, as for a locked
+  keyring. Seen with gnome-keyring-daemon stopped (SIGSTOP) in klugutils' hostile rehearsal;
+  `secret_service::tests::probe_outcomes` holds GLib's message.
+
 ## [3.7.0] — 2026-11-25
 
 ### Fixed

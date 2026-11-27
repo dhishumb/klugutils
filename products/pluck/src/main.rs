@@ -297,6 +297,11 @@ fn run_daemon() {
     if let Err(e) = result {
         say!("event loop failed: {e}");
     }
+    // The log pump writes from a thread of its own: returning from here ends
+    // the process at once, and the last lines - the reason above (no X
+    // display, a refused connection) - were lost from pluck.log when the
+    // window failed at once.
+    log::flush();
 }
 
 /// Deliver an external event to the app. Called on the hotkey and socket

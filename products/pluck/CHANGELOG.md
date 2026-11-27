@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- **Linux: a daemon that cannot open its window says why in its log.**
+  Started with no X display (no `DISPLAY`, or one nobody serves), the
+  daemon stops at once, as before, with exit 0 (so its unit does not
+  restart it), but the line saying why (`event loop failed: ... Failed to
+  open connection to X server`) often never reached `pluck.log`: the log
+  is written from a thread of its own, and the process ended first. The
+  daemon now flushes the log before it returns. klugutils'
+  `scripts/rehearse-hostile-linux.sh` checks the line is there.
+
 ## v3.38.2 — 2026-11-25
 
 - **Linux: the daemon never puts up the keyring's unlock dialog.** With

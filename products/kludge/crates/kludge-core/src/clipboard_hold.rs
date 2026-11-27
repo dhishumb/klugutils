@@ -29,6 +29,27 @@ pub(crate) fn hold() -> Result<(), String> {
     Ok(())
 }
 
+/// [`hold`] on a thread of its own, so nothing waits on the display
+/// (8.10.2). An X server that takes the connection and never answers (one
+/// stopped or hung, a forwarded display whose far end is gone) keeps
+/// arboard's connect waiting for ever; the server held its clipboard
+/// before its accept loop, so it bound the socket and answered nobody, and
+/// every `kludge` (and `server start`) hung on it. `report` gets the
+/// reason there is no clipboard (no display); it is never called while
+/// the display hangs, the thread just stays parked.
+pub(crate) fn hold_in_background(report: fn(&str)) {
+    let spawned = std::thread::Builder::new()
+        .name("kludge-clipboard".into())
+        .spawn(move || {
+            if let Err(e) = hold() {
+                report(&e);
+            }
+        });
+    if let Err(e) = spawned {
+        report(&e.to_string());
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     /// On an X display (a scratch Xvfb: `DISPLAY=:N`), with xclip: a copy

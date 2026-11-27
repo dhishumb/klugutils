@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: a display that never answers no longer hangs the server.** The server held its clipboard (8.10.0) after binding its socket and before its accept loop, and the X connection behind it waits for ever on a display that takes the connection and never answers (an X server stopped or hung, a forwarded display whose far end is gone): the socket was bound, nobody answered on it, and `kludge server start`, `kludge` and every client after them hung. The clipboard is now held from a thread of its own (`kludge-clipboard`), so the server serves whatever the display does; `--standalone` the same. `scripts/display-frozen.sh` (Linux, in a container) proves it on an Xvfb stopped with SIGSTOP: `server start` returns, `server status` answers, SIGTERM ends the server.
+
 ## [8.10.1] — 2026-11-25
 
 Upgrading: nothing to run (`./scripts/install.sh --upgrade && kludge server restart`). macOS behaves as before.

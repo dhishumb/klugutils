@@ -529,6 +529,31 @@ fn detach_from_terminal() {
     }
 }
 
+/// Linux: Ermine is an X11 window (on Wayland, through XWayland), so with no `DISPLAY` there
+/// is nothing to open one on. Said before anything else starts (the store, the keyring, a
+/// detached copy whose words would only reach the log), so a start from an ssh session or a
+/// unit with no display ends at once with the reason. CEF's sub-processes never get here.
+fn refuse_without_display() {
+    #[cfg(target_os = "linux")]
+    {
+        let sub = std::env::args()
+            .nth(1)
+            .is_some_and(|a| a.starts_with("--type="));
+        if !sub && std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+            no_window("DISPLAY is not set");
+        }
+    }
+}
+
+/// The browser cannot open its window: one plain line on stderr (the log, for a detached
+/// start) and exit 1.
+fn no_window(why: &str) -> ! {
+    eprintln!(
+        "ermine: no display to open a window on ({why}); Ermine needs an X display (DISPLAY=:0, or XWayland)"
+    );
+    std::process::exit(1);
+}
+
 /// A previous Ermine may still be shutting down (`:restart`, a quick relaunch): wait a few
 /// seconds for Chromium's profile lock to go instead of failing `cef::initialize`.
 fn wait_for_profile_unlock() {
@@ -563,6 +588,7 @@ fn main() {
     }
     handle_cli_flags();
     forward_to_running_instance();
+    refuse_without_display();
     if !std::env::args()
         .nth(1)
         .is_some_and(|a| a.starts_with("--type="))
@@ -664,7 +690,12 @@ fn main() {
             use winit::platform::x11::EventLoopBuilderExtX11;
             builder.with_x11();
         }
-        builder.build().expect("event loop")
+        match builder.build() {
+            Ok(event_loop) => event_loop,
+            // No display that answers (`:N` with no server, a refused connection): one
+            // plain line and exit 1, never a panic and its backtrace.
+            Err(e) => no_window(&e.to_string()),
+        }
     };
     PROXY.set(event_loop.create_proxy()).ok();
     // The RPC socket opens before CEF initializes (which takes seconds): requests queue as
