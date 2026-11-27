@@ -8,6 +8,7 @@
 #   scripts/migrate-e2e-linux.sh [--scenario a|b|both] [--log-dir DIR]
 #                                [--keep-build] [--no-ermine]
 #                                [--old-ply DIR] [--old-kludge BIN] [--cache DIR]
+#                                [--ort FILE] [--shell PATH]
 #
 # --scenario  a: megabox's state, migrated and updated to this checkout;
 #             b: Ply's daemon can't switch builds in place (its version
@@ -25,6 +26,26 @@
 # --cache     where the Yoink 1.2.0 build (made from tag yoink-v1.2.0 when
 #             missing) and the CEF download are kept between runs
 #             (default ~/scratch/kw-klug-cache)
+# --ort       an offline host (the capped container of scripts/linux-
+#             container.sh, network none): the ONNX Runtime archive Kludge's
+#             build downloads (`linux-container.sh pack` ships it), unpacked
+#             into each scratch HOME's ~/.cache where ort-sys would have put
+#             its download (default: none; the build downloads it)
+# --shell     the shell plyd runs for its sessions (default /usr/bin/zsh,
+#             megabox's; the container image has no zsh: /usr/bin/bash)
+# CARGO_BUILD_JOBS in the environment is passed on (default 16; the capped
+# container's 6 CPUs and 12 GB want 6).
+#
+# In the capped container (no host home, display or bus is mounted; old
+# builds and the cache read-only under /ro):
+#   src/scripts/linux-container.sh run --vendor vendor --cache cache \
+#       --ro ~/scratch/kw-ply --ro ~/scratch/kw-kludge --ro ~/scratch/kw-klug-cache src -- \
+#       env E2E_LIVE_PIDS=1 CARGO_BUILD_JOBS=6 bash scripts/migrate-e2e-linux.sh \
+#       --old-ply /ro/kw-ply/ply-2.1.0/target/release \
+#       --old-kludge /ro/kw-kludge/target550/release/kludge \
+#       --cache /ro/kw-klug-cache --ort /cache/ort.tgz --shell /usr/bin/bash --log-dir /cache/LOGS
+# The checkout must be a git work tree (klug reads HEAD's tree of each
+# product): ship a shallow clone's .git with the packed tree.
 #
 # The world:
 #   - a scratch root /tmp/kmel.XXXXXX; per scenario its own HOME,
@@ -110,6 +131,7 @@ if [[ -z "${E2E_INNER:-}" ]]; then
     OLD_KLUDGE="$REAL_HOME/scratch/kw-kludge/target550/release/kludge"
     CACHE="$REAL_HOME/scratch/kw-klug-cache"
     OLD_TATAMI="$REAL_HOME/.local/bin"
+    ORT="" SHELL_BIN=/usr/bin/zsh
     while (($#)); do
         case "$1" in
             --scenario) SCENARIO="${2:-}"; shift ;;
@@ -120,6 +142,8 @@ if [[ -z "${E2E_INNER:-}" ]]; then
             --old-kludge) OLD_KLUDGE="${2:-}"; shift ;;
             --cache) CACHE="${2:-}"; shift ;;
             --old-tatami) OLD_TATAMI="${2:-}"; shift ;;
+            --ort) ORT="${2:-}"; shift ;;
+            --shell) SHELL_BIN="${2:-}"; shift ;;
             -h|--help) awk 'NR > 1 && /^set -uo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
             *) echo "migrate-e2e-linux: unknown argument $1 (see --help)" >&2; exit 2 ;;
         esac
@@ -127,9 +151,14 @@ if [[ -z "${E2E_INNER:-}" ]]; then
     done
     case "$SCENARIO" in a|b|both) ;; *) echo "migrate-e2e-linux: --scenario a|b|both" >&2; exit 2 ;; esac
     [[ "$(uname -s)" == Linux ]] || { echo "migrate-e2e-linux: Linux only" >&2; exit 2; }
-    for t in dbus-run-session gnome-keyring-daemon secret-tool Xvfb python3 zsh git getent; do
+    for t in dbus-run-session gnome-keyring-daemon secret-tool Xvfb python3 "$SHELL_BIN" git getent; do
         command -v "$t" >/dev/null || { echo "migrate-e2e-linux: needs $t" >&2; exit 2; }
     done
+    if [[ -n "$ORT" ]]; then
+        [[ -f "$ORT" ]] || { echo "migrate-e2e-linux: no $ORT (--ort)" >&2; exit 2; }
+        [[ "$(sha256sum <"$ORT" | cut -d' ' -f1)" == f88a8c1e4b4813a1cfa79af3f35b23addf2f0f36e66c5cd7c88103cb9b30509d ]] \
+            || { echo "migrate-e2e-linux: $ORT is not ONNX Runtime 1.20.0 static x86_64-unknown-linux-gnu (ort-sys 2.0.0-rc.9's dist.txt)" >&2; exit 2; }
+    fi
     REAL_CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}"
     REAL_RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}"
     # cargo from ~/.cargo/bin (rustup's installer) or /usr/bin (Arch's rustup).
@@ -195,6 +224,7 @@ if [[ -z "${E2E_INNER:-}" ]]; then
         E2E_INNER=1 E2E_T="$T" E2E_WT="$WT" E2E_LOGS="$LOGS" E2E_SCENARIO="$SCENARIO" \
         E2E_NO_ERMINE="$NO_ERMINE" E2E_OLD_PLY="$OLD_PLY" E2E_OLD_KLUDGE="$OLD_KLUDGE" E2E_OLD_YOINK="$OLD_YOINK" \
         E2E_REAL_HOME="$REAL_HOME" E2E_OLD_TATAMI="$OLD_TATAMI" E2E_CACHE="$CACHE" \
+        E2E_ORT="$ORT" E2E_SHELL="$SHELL_BIN" E2E_JOBS="${CARGO_BUILD_JOBS:-16}" \
         dbus-run-session -- bash "$SELF"
     rc=$?
     # The inner run's counts.
@@ -358,7 +388,7 @@ else
     show <"$LOGS/keyring.log"; bad "the scratch Secret Service did not come up (owner: $(secrets_pid))"; exit 1
 fi
 
-export KLUG_SCRATCH=1 KEEP_BUILD=1 SHELL=/usr/bin/zsh CARGO_BUILD_JOBS=16
+export KLUG_SCRATCH=1 KEEP_BUILD=1 SHELL="$E2E_SHELL" CARGO_BUILD_JOBS="$E2E_JOBS"
 
 # Ply, like Ermine below: a scratch state's key is under a hashed account,
 # which its --migrate refuses to strand; a debug build keeps scratch keys in
@@ -389,6 +419,10 @@ enter_scratch() {   # enter_scratch <a|b>
     chmod 700 "$HOME" "$XDG_RUNTIME_DIR"
     mkdir -p "$HOME/.local/bin" "$HOME/.cargo/bin"
     : >"$HOME/.zshrc"
+    if [[ -n "$E2E_ORT" ]]; then   # where ort-sys would have downloaded it (offline host)
+        local od="$HOME/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/F88A8C1E4B4813A1CFA79AF3F35B23ADDF2F0F36E66C5CD7C88103CB9B30509D"
+        mkdir -p "$od" && tar -C "$od" -xzf "$E2E_ORT" && [[ -d "$od/onnxruntime" ]] || { echo "no ONNX Runtime from $E2E_ORT" >&2; exit 2; }
+    fi
     B="$HOME/.local/bin"
     NEWD="$KLUG_HOME/data"
     SL="$LOGS/$1"

@@ -8,8 +8,9 @@
 #     scripts/linux-container.sh pack OUT_DIR
 #       OUT_DIR/src.tar      this checkout's files as they are in the working
 #                            tree (tracked + new, not ignored; *.jpg left out)
-#       OUT_DIR/vendor.tar   `cargo vendor` of every product workspace, one
-#                            directory (--versioned-dirs, --locked)
+#       OUT_DIR/vendor.tar   `cargo vendor` of every product workspace and
+#                            tools/klug, one directory (--versioned-dirs,
+#                            --locked)
 #       OUT_DIR/ort.tgz      the ONNX Runtime build ort-sys downloads at build
 #                            time (Kludge's bundled embedder), hash-checked
 #       OUT_DIR/MANIFEST     the commit, the diff against it, the hashes
@@ -68,11 +69,13 @@ pack() {
     git ls-files -co --exclude-standard -z |
         grep -zv '\.jpg$' |
         COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --null -T - -cf "$out/src.tar"
-    echo "== vendor: every product workspace (cargo vendor --locked)"
+    echo "== vendor: every product workspace and tools/klug (cargo vendor --locked)"
     local p args=() first=""
     for p in ply tatami kludge issei ermine yoink pluck; do
         if [[ -z $first ]]; then first=products/$p/Cargo.toml; else args+=(-s "products/$p/Cargo.toml"); fi
     done
+    # klug itself (./klug builds it), which the migrate rehearsal runs.
+    args+=(-s tools/klug/Cargo.toml)
     rm -rf "$out/vendor"
     cargo vendor --quiet --versioned-dirs --locked --manifest-path "$first" "${args[@]}" "$out/vendor" >/dev/null
     COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$out" -cf "$out/vendor.tar" vendor
