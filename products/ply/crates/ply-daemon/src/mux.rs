@@ -28,6 +28,38 @@ const REPLAY_TRIM_HISTORY_ROWS: usize = 200;
 /// Set while `hot_swap` gathers the manifest (see `Pane::spawn_with`).
 static SWAPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set once plyd has begun to stop (SIGTERM, SIGINT, or exiting for a
+/// client of another release). From then on nothing is deleted from disk:
+/// shells dying around a stop are the stop, not the user ending a session.
+pub static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long an ended session stays on disk before it is deleted
+/// (`end_session`). A logout, a reboot or the service stopping kills the
+/// shells and plyd in the same sweep, in no fixed order; shells that die
+/// first must not take their sessions' saved layouts with them. Twice the
+/// time a stopping plyd is given to save (`SHUTDOWN_DEADLINE`, 5 s): a
+/// sweep that kills the shells reaches plyd well within it, and a stop
+/// that begins meanwhile cancels the delete. The cost is only that `ply
+/// ls` lists the session, as saved, that much longer.
+const END_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `END_GRACE`, or `PLYD_END_GRACE_MS` for a test that can't wait it out.
+fn end_grace() -> std::time::Duration {
+    std::env::var("PLYD_END_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(END_GRACE)
+}
+
+/// Whether an ended session's saved layout may go now, once its grace is
+/// up: not while plyd is stopping or swapping (the shells' deaths may be
+/// that), and not when a session by that name is live again (attached to
+/// since, from that very layout: it is that session's now).
+fn may_forget_ended(stopping: bool, swapping: bool, live_again: bool) -> bool {
+    !stopping && !swapping && !live_again
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     /// Bytes the pane's reader fed to the daemon-side terminal. `seq` is
@@ -58,6 +90,9 @@ pub enum SessionEvent {
     /// Something was started in the session for the user to see
     /// (`run_in`); attached windows come forward.
     Raise,
+    /// The session's last shell exited and the session is gone, from the
+    /// mux and from disk (`end_session`). Its windows close.
+    Ended,
 }
 
 /// A pane's screen as `Term::dump_state` renders it, with the size it was
@@ -1151,8 +1186,9 @@ impl Session {
 
     /// Take a dead pane out of whichever window holds it. A window whose
     /// last pane dies is removed (unless it is the only window — then the
-    /// session keeps its empty shell slot, as before). Returns whether
-    /// the layout changed.
+    /// session keeps its empty shell slot, as before, and the supervisor
+    /// ends the session once nothing in it runs: `is_spent`). Returns
+    /// whether the layout changed.
     pub fn remove_pane(&mut self, id: PaneId) -> bool {
         let Some(wi) = self.window_of(id) else {
             self.panes.remove(&id);
@@ -1212,6 +1248,15 @@ impl Session {
         }
         self.refocus_clients(id, next);
         true
+    }
+
+    /// Nothing in this session runs any more: every pane it holds has
+    /// exited (the last one stays in the only tab's slot, `remove_pane`).
+    /// Not a session already deleted, nor one whose real layout is still
+    /// on disk unread (`layout_pending`): ending that would delete tabs
+    /// that were never brought back.
+    pub fn is_spent(&self) -> bool {
+        !self.deleted && !self.layout_pending && self.panes.values().all(|p| p.has_exited())
     }
 
     /// Take a live pane out of this session, keeping it alive, for a move
@@ -1388,6 +1433,10 @@ pub struct Mux {
     next_pane: AtomicU64,
     storage: Arc<Storage>,
     image: SelfImage,
+    /// The `Arc` this mux lives in (`Mux::shared`), for a session's
+    /// supervisor to take an ended session out of it. Dangling for a bare
+    /// `Mux::new`, as in unit tests: an ended session then stays listed.
+    me: std::sync::Weak<Mutex<Mux>>,
 }
 
 /// The binary this daemon is running and the socket it listens on: what
@@ -1454,7 +1503,18 @@ impl Mux {
             next_pane: AtomicU64::new(0),
             storage,
             image,
+            me: std::sync::Weak::new(),
         }
+    }
+
+    /// The daemon's mux: `new`, in the `Arc` its sessions' supervisors
+    /// can reach it through.
+    pub fn shared(storage: Arc<Storage>, image: SelfImage) -> Arc<Mutex<Mux>> {
+        Arc::new_cyclic(|me| {
+            let mut mux = Self::new(storage, image);
+            mux.me = me.clone();
+            Mutex::new(mux)
+        })
     }
 
     pub fn image(&self) -> SelfImage {
@@ -1563,7 +1623,7 @@ impl Mux {
         // Supervisor: listens for PaneExit and closes the pane in the tree.
         let supervisor_arc = arc.clone();
         let storage = self.storage.clone();
-        tokio::spawn(supervisor(supervisor_arc, storage, sup_rx));
+        tokio::spawn(supervisor(supervisor_arc, self.me.clone(), storage, sup_rx));
 
         // Periodic scrollback flush so reattach after a daemon crash sees recent
         // output, not just state from the last layout mutation.
@@ -2341,6 +2401,7 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
 
 async fn supervisor(
     session_arc: Arc<Mutex<Session>>,
+    mux: std::sync::Weak<Mutex<Mux>>,
     storage: Arc<Storage>,
     mut rx: broadcast::Receiver<SessionEvent>,
 ) {
@@ -2349,10 +2410,24 @@ async fn supervisor(
             Ok(SessionEvent::PaneExit(id, _)) => {
                 let mut s = session_arc.lock().await;
                 // Its last commands go before the pane does.
-                if let Some(p) = s.panes.get(&id) {
-                    record_history(&storage, take_pane_history(&s.name, p));
+                let live = match s.panes.get(&id) {
+                    Some(p) => {
+                        record_history(&storage, take_pane_history(&s.name, p));
+                        true
+                    }
+                    // Closed already (a closed tab's panes), or never
+                    // running (a pane a hot-swap couldn't adopt): its
+                    // exit is not the session's end.
+                    None => false,
+                };
+                let changed = s.remove_pane(id);
+                if live && s.is_spent() {
+                    s.deleted = true;
+                    drop(s);
+                    end_session(&mux, &session_arc, &storage).await;
+                    return;
                 }
-                if !s.remove_pane(id) {
+                if !changed {
                     continue;
                 }
                 s.apply_layout().await;
@@ -2375,11 +2450,18 @@ async fn supervisor(
                     .map(|(id, _)| *id)
                     .collect();
                 let mut changed = false;
+                let any_dead = !dead.is_empty();
                 for id in dead {
                     if let Some(p) = s.panes.get(&id) {
                         record_history(&storage, take_pane_history(&s.name, p));
                     }
                     changed |= s.remove_pane(id);
+                }
+                if any_dead && s.is_spent() {
+                    s.deleted = true;
+                    drop(s);
+                    end_session(&mux, &session_arc, &storage).await;
+                    return;
                 }
                 if changed {
                     s.apply_layout().await;
@@ -2391,6 +2473,69 @@ async fn supervisor(
             }
         }
     }
+}
+
+/// The last shell of `session` exited, and the caller has marked it
+/// `deleted` (so no save brings it back) and let go of it. Out of the mux
+/// at once, so attaching by its name no longer finds the dead pane, and
+/// its windows are told (`Ended`) and close. Off the disk only after
+/// `end_grace`, and only if plyd isn't stopping by then
+/// (`may_forget_ended`): at a logout or a reboot the shells can die a
+/// moment before plyd is told to stop, and deleting then would lose every
+/// saved session. A plyd killed outright meanwhile leaves it on disk,
+/// restorable, which is the safe way to be wrong.
+///
+/// In phases, per the lock order: the mux alone, then the session alone.
+async fn end_session(
+    mux: &std::sync::Weak<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+) {
+    let mut ended = None;
+    if let Some(mux) = mux.upgrade() {
+        let mut m = mux.lock().await;
+        // By identity, not name: a rename may have moved it meanwhile, and
+        // a `ply delete` taken it out already (and off the disk).
+        let name = m
+            .sessions
+            .iter()
+            .find(|(_, s)| Arc::ptr_eq(s, session))
+            .map(|(n, _)| n.clone());
+        if let Some(name) = name {
+            m.sessions.remove(&name);
+            ended = Some((Arc::downgrade(&mux), name));
+        }
+    }
+    {
+        let s = session.lock().await;
+        tracing::info!(session = %s.name, "last shell exited; session ended");
+        let _ = s.events_tx.send(SessionEvent::Ended);
+    }
+    let Some((mux, name)) = ended else {
+        return;
+    };
+    let storage = storage.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(end_grace()).await;
+        let Some(mux) = mux.upgrade() else {
+            return;
+        };
+        // Under the mux lock, as `delete` does: an attach by this name
+        // either brought it back already (and keeps it) or finds it gone.
+        let m = mux.lock().await;
+        let forget = may_forget_ended(
+            STOPPING.load(Ordering::Acquire),
+            SWAPPING.load(Ordering::Acquire),
+            m.sessions.contains_key(&name),
+        );
+        if !forget {
+            tracing::info!(%name, "ended session kept on disk: plyd is stopping, or it is back");
+            return;
+        }
+        if let Err(e) = storage.delete_session(&name) {
+            tracing::warn!(error = ?e, %name, "ended session: delete from disk failed");
+        }
+    });
 }
 
 /// Replace this process's code with the plyd at `path`, in place: same
@@ -4388,6 +4533,19 @@ pub async fn inc_masters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ended session's saved layout goes only from a daemon going on as
+    /// it was: not one that has begun to stop or is swapping (the shells
+    /// may have died in that same sweep), and not when the name is live
+    /// again.
+    #[test]
+    fn an_ended_session_is_forgotten_only_by_a_daemon_still_running() {
+        assert!(may_forget_ended(false, false, false));
+        assert!(!may_forget_ended(true, false, false), "stopping");
+        assert!(!may_forget_ended(false, true, false), "swapping");
+        assert!(!may_forget_ended(false, false, true), "attached again");
+        assert_eq!(END_GRACE, std::time::Duration::from_secs(10));
+    }
 
     /// The dwm default applies once, to layouts from before it existed;
     /// a current daemon's "off" is kept.

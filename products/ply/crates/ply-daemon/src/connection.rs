@@ -967,6 +967,7 @@ async fn step_aside(mux: &Arc<Mutex<Mux>>, client: &str) {
         %client,
         "version mismatch; exiting so the client can restart plyd"
     );
+    crate::mux::STOPPING.store(true, std::sync::atomic::Ordering::Release);
     mux.lock().await.persist_all().await;
     std::process::exit(0);
 }
@@ -1037,6 +1038,18 @@ async fn pump_events(
             }
             Ok(SessionEvent::Raise) => {
                 if send(&writer, &ServerMsg::Raise).await.is_err() {
+                    break;
+                }
+            }
+            // Its last shell exited: the window closes on this. The
+            // connection stays up; a hang-up would read as a daemon
+            // restart, and the window would reconnect to a new session.
+            Ok(SessionEvent::Ended) => {
+                let name = session.lock().await.name.clone();
+                if send(&writer, &ServerMsg::SessionDeleted { name })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }

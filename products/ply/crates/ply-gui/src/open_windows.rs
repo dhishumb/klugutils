@@ -169,9 +169,14 @@ fn recorded_sessions(path: &Path) -> Vec<String> {
 /// Whether a window that is exiting forgets its session: yes when the
 /// user closed or quit it, no when it is going for `restart now` (it
 /// comes straight back) or because the Mac is logging out, restarting or
-/// shutting down (macOS brings it back).
-pub fn forget_on_exit(restarting: bool, system_ending: bool) -> bool {
-    !restarting && !system_ending
+/// shutting down (macOS brings it back). Nor when it closed because plyd
+/// ended its session (the last shell exited): that can be the first sign
+/// of a logout, ahead of the quit event `session_is_ending` looks for, and
+/// then plyd keeps the session on disk for the window to come back on.
+/// A session really ended is gone from plyd's list, which `choose` skips,
+/// so the line costs nothing.
+pub fn forget_on_exit(restarting: bool, session_ended: bool, system_ending: bool) -> bool {
+    !restarting && !session_ended && !system_ending
 }
 
 /// The session a bare launch opens. `base` is what it always opened
@@ -413,10 +418,12 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             format!("{} dev\n", other.id())
         );
-        // …a logout, a restart or `restart now` keeps it.
-        assert!(forget_on_exit(false, false));
-        assert!(!forget_on_exit(false, true));
-        assert!(!forget_on_exit(true, false));
+        // …a logout, a restart or `restart now` keeps it, and so does a
+        // window whose session ended under it (which may be the logout).
+        assert!(forget_on_exit(false, false, false));
+        assert!(!forget_on_exit(false, false, true));
+        assert!(!forget_on_exit(true, false, false));
+        assert!(!forget_on_exit(false, true, false));
         let mut other = other;
         let _ = other.kill();
         let _ = other.wait();

@@ -147,6 +147,13 @@ how you share a session on purpose. Closing a window (or quitting it
 with ⌘Q) forgets its session; a logout, a restart or `restart now`
 keeps it, in `open_windows` in ply's folder.
 
+A session ends when its last shell does: `exit` in the only pane of its
+only tab closes every window on it, and 10 seconds later the session is
+gone from `ply ls` too, as if `ply delete`d. (The last pane of a tab
+with other tabs beside it closes just that tab.) Shells killed by a
+logout or a reboot don't end anything: plyd stops in the same sweep and
+keeps every session for the next start.
+
 ### Scripting: `ply run`, `ply ls --json`, `ply close-pane`, `ply focus-pane`, `ply daemon stop`
 
 For launchers and scripts that start a long-running job where the user

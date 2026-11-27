@@ -1027,6 +1027,9 @@ struct State {
     /// Quitting for `restart now`: the window comes straight back, so it
     /// keeps its line in `open_windows`.
     restarting: bool,
+    /// Quitting because plyd ended the session (its last shell exited):
+    /// the line stays too (`open_windows::forget_on_exit`).
+    session_ended: bool,
     /// Last ⌘e file walk: (cwd, when, items). See the ⌘e chord.
     walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
     /// Ripgrep runs are debounced (typing `foobar` used to launch six full
@@ -1157,6 +1160,16 @@ const SURFACE_CHECK: Duration = Duration::from_secs(5);
 /// The keys were pressed for some other window; they are not ours.
 fn is_typed_press(state: ElementState, is_synthetic: bool) -> bool {
     state == ElementState::Pressed && !is_synthetic
+}
+
+/// Whether plyd's `SessionDeleted` ends this window: it names the session
+/// the window is on. plyd sends that unasked when the session's last shell
+/// exited (`exit` in its only pane) and it dropped the session; the window
+/// stayed open on the dead pane, empty and deaf, before. Any other name is
+/// a sidebar delete answered, which never names the window's own session
+/// (`sidebar::refusal`), and a window still choosing has none to lose.
+fn session_end_closes_window(current: Option<&str>, deleted: &str) -> bool {
+    current == Some(deleted)
 }
 
 /// Whether the surface was configured for a size other than the
@@ -1475,6 +1488,7 @@ impl ApplicationHandler<UserEvent> for App {
             key_mode: None,
             quit_requested: false,
             restarting: false,
+            session_ended: false,
             walk_cache: None,
             rg_due: None,
             rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1934,6 +1948,14 @@ impl ApplicationHandler<UserEvent> for App {
             // The sidebar's Backspace, answered: drop the row now rather
             // than wait for the list, and ask for the list anyway.
             UserEvent::Server(ServerMsg::SessionDeleted { name }) => {
+                // The normal quit path (`exiting`), keeping the window's
+                // line: this may be a logout killing the shells first.
+                if session_end_closes_window(state.current_session.as_deref(), &name) {
+                    tracing::info!(session = %name, "session ended; closing the window");
+                    state.session_ended = true;
+                    state.quit_requested = true;
+                    return;
+                }
                 state.sessions.retain(|s| s.name != name);
                 let _ = self.commands.send(ClientMsg::ListSessions);
                 state.sync_sidebar();
@@ -2382,7 +2404,9 @@ impl ApplicationHandler<UserEvent> for App {
     /// restart is what the relaunched windows come back on.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let restarting = self.state.as_ref().is_some_and(|s| s.restarting);
-        if crate::open_windows::forget_on_exit(restarting, crate::macos::session_is_ending()) {
+        let ended = self.state.as_ref().is_some_and(|s| s.session_ended);
+        if crate::open_windows::forget_on_exit(restarting, ended, crate::macos::session_is_ending())
+        {
             crate::open_windows::release(&crate::open_windows::record_path(), std::process::id());
         }
     }
@@ -7658,6 +7682,17 @@ mod tests {
         assert!(!is_typed_press(ElementState::Pressed, true));
         assert!(!is_typed_press(ElementState::Released, false));
         assert!(!is_typed_press(ElementState::Released, true));
+    }
+
+    #[test]
+    fn a_window_closes_when_its_own_session_ends() {
+        // Its own session gone (the last shell exited): the window goes,
+        // rather than sit on the dead pane.
+        assert!(session_end_closes_window(Some("work"), "work"));
+        // Another session deleted from the sidebar: the window stays.
+        assert!(!session_end_closes_window(Some("work"), "scratch"));
+        // A window still at the picker is on no session.
+        assert!(!session_end_closes_window(None, "work"));
     }
 
     #[test]

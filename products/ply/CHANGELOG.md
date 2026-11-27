@@ -6,6 +6,27 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **`exit` in a session's last shell closes its window.** When the only
+  pane of a session's only tab exited (`exit`, Ctrl-D, the command a
+  `ply run --new` started finishing, or closing that pane), plyd kept
+  the dead pane in the tab, as it has since tabs came in. The window
+  lost its prompt and stayed open, empty and taking keys nowhere; `ply
+  ls` went on listing the session, and attaching to it again showed the
+  same dead pane. plyd now ends a session once nothing in it runs: it
+  drops it from memory and tells every window on it, which closes at
+  once, and attaching to that name starts a new session. Its saved
+  layout is deleted from disk 10 seconds later, and not at all if plyd
+  has begun stopping by then or is killed first: at a logout, a reboot
+  or a service stop the shells and plyd die in one sweep, in no set
+  order, and shells that go first must not take every saved session
+  with them. Those sessions come back on the next start as before, and
+  a window closed that way keeps its place in `open_windows`, so macOS
+  reopens it on its session. The last shell of one tab while others
+  remain closes just that tab, as before, and closing the only tab by
+  hand still replaces it with a fresh shell.
+
 ## [3.16.0] — 2026-11-25
 
 ### Fixed

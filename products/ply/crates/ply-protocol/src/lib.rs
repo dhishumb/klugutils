@@ -723,8 +723,10 @@ pub enum ServerMsg {
     },
     /// Sent in response to `ClientMsg::DeleteSession` after the daemon has
     /// killed the session's shells and removed it from on-disk state. The
-    /// client uses this to drop the entry from its picker and, if the
-    /// deleted name was its current session, attach somewhere else.
+    /// client uses this to drop the entry from its picker. Also sent,
+    /// unasked, to every client attached to a session whose last shell
+    /// exited, once the daemon has dropped it the same way: a window on
+    /// that session closes.
     SessionDeleted {
         name: String,
     },

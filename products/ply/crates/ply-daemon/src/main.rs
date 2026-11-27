@@ -86,6 +86,9 @@ fn deadline(
 /// the ones `main` installs (`mux::lifecycle_sigset`).
 async fn stop(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     use std::sync::atomic::{AtomicBool, Ordering};
+    // First: a session whose shells died in the same sweep as this signal
+    // stays on disk (`mux::end_session`).
+    mux::STOPPING.store(true, Ordering::Release);
     let saved = Arc::new(AtomicBool::new(false));
     let (done, sock_path) = (saved.clone(), sock.to_path_buf());
     let armed = deadline(SHUTDOWN_DEADLINE, move || {
@@ -316,7 +319,7 @@ async fn main() -> Result<()> {
     tracing::info!(?state_dir, "state at");
     let storage = Arc::new(Storage::open_dir(&state_dir, handed_key));
     let image = SelfImage::capture(Some(listener.as_raw_fd()));
-    let mux = Arc::new(Mutex::new(Mux::new(storage, image)));
+    let mux = Mux::shared(storage, image);
     if let Some(m) = manifest {
         let (panes, sessions) = mux.lock().await.adopt_from_manifest(m);
         tracing::info!("adopted {panes} panes in {sessions} sessions");
