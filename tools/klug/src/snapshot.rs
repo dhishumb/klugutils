@@ -795,6 +795,11 @@ fn changes_with(
                 let what = format!("mode {} -> {}", opt(m0), opt(m1));
                 if moved && tighter(m0, m1) {
                     expect.push(what);
+                } else if relaxed && tighter(m0, m1) {
+                    // As for a folder and the files in it: Ply's installer
+                    // makes a 0644 config.toml 0600 (megabox, 2026-11-27:
+                    // the one FAIL of a migrate that had gone well).
+                    expect.push(format!("{what} (tightened by its installer)"));
                 } else {
                     fails.push(what);
                 }
@@ -1083,6 +1088,30 @@ mod tests {
             mode: mode.to_string(),
             ..item(name)
         }
+    }
+
+    /// A config file on its own (not through its folder): a mode its
+    /// installer tightened is expected when klug ran the installer, and a
+    /// failure otherwise; a loosened one fails either way.
+    #[test]
+    fn a_config_file_its_installer_tightened_is_expected() {
+        let f = |mode: &str| Entry::File {
+            tenant: "ply".to_string(),
+            path: "~/.ply/config.toml".to_string(),
+            exists: true,
+            mode: Some(mode.to_string()),
+            sha256: Some("aa".to_string()),
+        };
+        let (fails, expect) = changes(&f("0644"), &f("0600"), true, false);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert_eq!(
+            expect,
+            vec!["mode 0644 -> 0600 (tightened by its installer)"]
+        );
+        let (fails, _) = changes(&f("0644"), &f("0600"), false, false);
+        assert_eq!(fails, vec!["mode 0644 -> 0600"]);
+        let (fails, _) = changes(&f("0600"), &f("0644"), true, false);
+        assert_eq!(fails, vec!["mode 0600 -> 0644"]);
     }
 
     fn dir(mode: &str, items: Vec<DirItem>) -> Entry {
