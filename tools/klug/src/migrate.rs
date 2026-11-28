@@ -1369,6 +1369,23 @@ fn cleanup(ctx: &Ctx, out: &mut dyn Write, m: &Manifest, reg: &Registry) -> Resu
     let mut olds: Vec<PathBuf> = Vec::new();
     for name in MIGRATE_ORDER {
         if let Some(l) = layout::layout(ctx, name) {
+            // Not moved (not installed here, or deselected) with its data
+            // still in the old folder: that folder is the product's, not a
+            // leftover. Nothing in it is pruned, and nobody is told to
+            // remove it (megabox, 2026-11-27: ~/.kludge, ~/.ermine and
+            // ~/.config/tatami kept while their binaries were set aside).
+            let present = l.present();
+            if !present.is_empty() && !l.new_exists() {
+                for p in present {
+                    writeln!(
+                        out,
+                        "  left alone {}: {name}'s data, not moved (`klug migrate {name}` installs {name} and moves it)",
+                        tilde(&p, &ctx.home)
+                    )
+                    .map_err(w)?;
+                }
+                continue;
+            }
             olds.extend(l.old.iter().map(|o| o.path.clone()));
             if l.product == klug_paths::Product::Tatami
                 && let Some(parent) = l.old.iter().find(|o| !o.data).and_then(|o| o.path.parent())

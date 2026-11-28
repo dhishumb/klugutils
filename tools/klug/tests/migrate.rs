@@ -499,6 +499,44 @@ fn cleanup_waits_while_any_installed_product_is_unmigrated() {
     assert!(!out.contains("kludge  8.8.0"), "{out}");
 }
 
+/// megabox, 2026-11-27: Ply moved while Kludge, not installed and
+/// deselected, still had its data in ~/.kludge. Cleanup ran (every
+/// installed product had moved) and told the user to remove ~/.kludge by
+/// hand. A product's old folder that holds its data and has no data/<t>
+/// is left alone: nothing pruned in it, no advice to delete it.
+#[test]
+fn cleanup_leaves_alone_the_data_of_a_product_not_moved() {
+    let f = fixture();
+    let h = f.home().to_path_buf();
+    write(&h.join(".ply/config.toml"), "ply = 1\n");
+    f.outside("ply", "3.12.0");
+    write(&h.join(".kludge/kludge.db"), "kludge store\n");
+    std::fs::create_dir_all(h.join(".kludge/models/empty")).unwrap();
+    std::fs::create_dir_all(h.join(".kludge/run")).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(h.join(".kludge/run/server.sock")).unwrap());
+    for t in ["kludge", "issei", "ermine", "yoink", "tatami", "pluck"] {
+        f.ok(&["deselect", t]);
+    }
+
+    let out = f.ok(&["migrate", "--allow-untagged"]);
+    assert_eq!(migrated_order(&f), ["ply"], "{out}");
+    assert!(out.contains("klug migrate: done"), "{out}");
+    assert!(
+        out.contains("  left alone ~/.kludge: kludge's data, not moved (`klug migrate kludge` installs kludge and moves it)"),
+        "{out}"
+    );
+    assert!(!out.contains("kept ~/.kludge"), "{out}");
+    assert!(!out.contains("remove it yourself"), "{out}");
+    // Nothing in it was pruned: the empty folder and the stale socket stay.
+    assert!(h.join(".kludge/kludge.db").is_file());
+    assert!(h.join(".kludge/models/empty").is_dir());
+    assert!(h.join(".kludge/run/server.sock").symlink_metadata().is_ok());
+    // And migrate moves it later, when asked.
+    f.ok(&["migrate", "kludge", "--allow-untagged"]);
+    assert!(data(&f, "kludge").join("kludge.db").is_file());
+    assert!(!h.join(".kludge").exists());
+}
+
 #[test]
 fn preflight_refuses_and_changes_nothing() {
     let mut f = fixture();
