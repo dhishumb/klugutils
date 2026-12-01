@@ -1,0 +1,749 @@
+//! `klug setup [products...]` and `klug update`: one command that brings a
+//! machine to what this checkout pins, the first time and every time
+//! after. setup selects the products it is given, then does what update
+//! does:
+//!
+//! 1. the code: on `main` with nothing uncommitted under products/ or
+//!    tools/, `git pull --ff-only` (bounded, no prompts; `--no-pull` skips
+//!    it); when klug's own source came in, the new klug carries on (the
+//!    `./klug` shim rebuilds it). Then the release check
+//!    ([`migrate::check_release`]): `main`, or exactly a `klug-*` tag.
+//! 2. the plan: each selected product whose old folder is still there
+//!    moves (`klug migrate <those>`); the rest install or upgrade (`klug
+//!    install`'s plan); one installed outside klug at its pin is adopted.
+//! 3. Linux: the login keyring, made or unlocked inline when a product
+//!    about to run needs it ([`keyring`]).
+//! 4. migrate, 5. install/upgrade, 6. status, 7. verify against the
+//!    snapshot taken before anything changed.
+//!
+//! It stops at the first failure with one line and "run it again": every
+//! step is the existing command's, so a second run carries on from where
+//! the first stopped. Nothing changed: it says so quickly and exits 0.
+//! A product never selected here is never looked at.
+
+use std::io::Write;
+use std::time::Duration;
+
+use crate::install::{execute, installer_env, show_plan};
+use crate::layout;
+use crate::live::{Info, git};
+use crate::manifest::Manifest;
+use crate::migrate::{self, ALLOW_UNRELEASED, State};
+use crate::plan::{self, Plan};
+use crate::registry::Registry;
+use crate::util::{Result, capture};
+use crate::{Ctx, flags, grant, keyring, privacy, snapshot};
+
+fn w(e: std::io::Error) -> String {
+    e.to_string()
+}
+
+struct Opts {
+    /// `setup` or `update`.
+    verb: &'static str,
+    names: Vec<String>,
+    pull: bool,
+    fetch: bool,
+    dry: bool,
+    allow: bool,
+    /// The arguments as given (for the new klug after a pull).
+    args: Vec<String>,
+}
+
+/// `klug setup [products...] [--no-pull] [--dry-run] [--allow-unreleased]`.
+pub fn setup(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
+    let mut known = vec!["--no-pull", "--dry-run"];
+    known.extend(ALLOW_UNRELEASED);
+    let (fl, names) = flags(rest, &known)?;
+    run(
+        ctx,
+        out,
+        Opts {
+            verb: "setup",
+            names,
+            pull: !fl.iter().any(|f| f == "--no-pull"),
+            fetch: false,
+            dry: fl.iter().any(|f| f == "--dry-run"),
+            allow: fl.iter().any(|f| ALLOW_UNRELEASED.contains(&f.as_str())),
+            args: rest.to_vec(),
+        },
+    )
+}
+
+/// `klug update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased]`.
+pub fn update(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
+    let mut known = vec!["--no-pull", "--fetch", "--dry-run"];
+    known.extend(ALLOW_UNRELEASED);
+    let (fl, names) = flags(rest, &known)?;
+    if !names.is_empty() {
+        return Err(
+            "usage: klug update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased] (it looks at every selected product; `klug setup <t>` adds one)"
+                .to_string(),
+        );
+    }
+    run(
+        ctx,
+        out,
+        Opts {
+            verb: "update",
+            names,
+            pull: !fl.iter().any(|f| f == "--no-pull"),
+            fetch: fl.iter().any(|f| f == "--fetch"),
+            dry: fl.iter().any(|f| f == "--dry-run"),
+            allow: fl.iter().any(|f| ALLOW_UNRELEASED.contains(&f.as_str())),
+            args: rest.to_vec(),
+        },
+    )
+}
+
+/// The numbered phase headers.
+struct Phases(usize);
+
+impl Phases {
+    fn next(&mut self, out: &mut dyn Write, what: &str) -> Result<()> {
+        self.0 += 1;
+        writeln!(out, "== {}. {what}", self.0).map_err(w)
+    }
+}
+
+/// One line, then the way on; exit 1.
+fn stop(out: &mut dyn Write, verb: &str, why: &str) -> Result<i32> {
+    writeln!(
+        out,
+        "klug {verb}: stopped: {why}. Run `./klug {verb}` again once it is fixed"
+    )
+    .map_err(w)?;
+    Ok(1)
+}
+
+fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
+    let verb = o.verb;
+    let mut ph = Phases(0);
+
+    // 1. the code
+    ph.next(out, "the code")?;
+    let mut pulled = false;
+    if o.pull && !o.dry {
+        match pull(ctx, out, &o)? {
+            Pulled::Go(p) => pulled = p,
+            Pulled::Stop(why) => return stop(out, verb, &why),
+            Pulled::Ran(code) => return Ok(code),
+        }
+    } else if o.dry {
+        writeln!(out, "  pull: not with --dry-run").map_err(w)?;
+    } else {
+        writeln!(out, "  pull: skipped (--no-pull)").map_err(w)?;
+    }
+    if !pulled {
+        if o.fetch {
+            git(ctx, &["fetch", "--quiet"])?;
+        }
+        if let Some((r, n)) = crate::update::behind(ctx)
+            && n > 0
+        {
+            writeln!(
+                out,
+                "  note: this checkout is {n} commit{} behind {r}{}; `git pull` brings {} in",
+                if n == 1 { "" } else { "s" },
+                if o.fetch {
+                    ""
+                } else {
+                    " (as of the last fetch)"
+                },
+                if n == 1 { "it" } else { "them" }
+            )
+            .map_err(w)?;
+        }
+    }
+    if o.allow {
+        writeln!(out, "  release: not checked (--allow-unreleased)").map_err(w)?;
+    } else {
+        match migrate::check_release(ctx) {
+            Ok(at) => writeln!(out, "  release: {at}").map_err(w)?,
+            Err(why) if o.dry => writeln!(out, "  release: FAILS: {why}").map_err(w)?,
+            Err(why) => {
+                return stop(
+                    out,
+                    verb,
+                    &format!(
+                        "this checkout is not a release: {why}; --allow-unreleased installs it anyway"
+                    ),
+                );
+            }
+        }
+    }
+
+    // What is selected.
+    let m = Manifest::load(&ctx.repo)?;
+    if !o.names.is_empty() {
+        if o.dry {
+            for n in &o.names {
+                m.get(n)?;
+            }
+            writeln!(out, "  would select: {}", o.names.join(" ")).map_err(w)?;
+        } else {
+            write!(out, "  ").map_err(w)?;
+            crate::select(ctx, out, &o.names, true)?;
+        }
+    }
+    let reg = if o.dry {
+        Registry::open_read(&ctx.klug_home)?
+    } else {
+        Registry::open(&ctx.klug_home)?
+    };
+    let mut selected = Vec::new();
+    let mut explicit = Vec::new();
+    for n in m.names() {
+        let info = Info::gather(ctx, &reg, &n, m.get(&n)?)?;
+        let named = o.dry && o.names.contains(&n);
+        if info.selected || named {
+            if named || info.row.as_ref().and_then(|r| r.selected) == Some(true) {
+                explicit.push(n.clone());
+            }
+            selected.push(n);
+        }
+    }
+    if selected.is_empty() {
+        writeln!(
+            out,
+            "klug {verb}: nothing is selected here; name the products: `./klug setup ply kludge`"
+        )
+        .map_err(w)?;
+        return Ok(if verb == "setup" { 1 } else { 0 });
+    }
+    writeln!(out, "  selected here: {}", selected.join(" ")).map_err(w)?;
+    if ctx.os == "linux" {
+        display(ctx, out)?;
+    }
+
+    // 2. the plan
+    ph.next(out, "the plan")?;
+    let work = Work::find(ctx, &m, &reg, &selected, &explicit)?;
+    work.show(out, &ctx.home, &ctx.klug_home)?;
+    if !work.conflicts.is_empty() {
+        return stop(
+            out,
+            verb,
+            &format!(
+                "both the old and the new folder exist for {}: move one aside (`./klug plan migrate` shows them)",
+                work.conflicts.join(" ")
+            ),
+        );
+    }
+    if o.dry {
+        return Ok(0);
+    }
+    if work.is_empty() {
+        writeln!(
+            out,
+            "klug {verb}: nothing to do: every selected product is current"
+        )
+        .map_err(w)?;
+        migrate::ply_link_retry(ctx, out, &m, &reg)?;
+        privacy::after_run(ctx, out);
+        return Ok(0);
+    }
+
+    // 3. the login keyring (Linux)
+    let mut about: Vec<String> = work.migrate.clone();
+    for s in &work.plan.steps {
+        if !about.contains(&s.tenant) {
+            about.push(s.tenant.clone());
+        }
+    }
+    let need: Vec<String> = about
+        .iter()
+        .filter(|n| keyring::needs(ctx, n))
+        .cloned()
+        .collect();
+    if !need.is_empty() {
+        ph.next(
+            out,
+            &format!("the login keyring ({} need it)", need.join(" ")),
+        )?;
+        if !keyring::ensure(ctx, out)? {
+            return stop(
+                out,
+                verb,
+                "the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why)",
+            );
+        }
+    }
+    // What verify compares with: taken before anything changes.
+    let snap = migrate::free_name(|n| snapshot::exists(ctx, n), verb);
+    write!(out, "  ").map_err(w)?;
+    snapshot::write(ctx, out, &snap, None)?;
+
+    // 4. migrate
+    if !work.migrate.is_empty() {
+        ph.next(
+            out,
+            &format!(
+                "migrate {} (their old folders move)",
+                work.migrate.join(" ")
+            ),
+        )?;
+        let mut args = work.migrate.clone();
+        if o.allow {
+            args.push("--allow-unreleased".to_string());
+        }
+        let code = migrate::command(ctx, out, &args)?;
+        if code != 0 {
+            // Every product moved, and only migrate's own verify failed: it
+            // compares with the snapshot its first run took (megabox: days
+            // ago), so a change made since outside klug fails it although
+            // nothing is half-done; its cleanup waits. This run's verify, at
+            // the end, compares with the snapshot taken above.
+            let result = Registry::open_read(&ctx.klug_home)?
+                .runs()?
+                .first()
+                .and_then(|r| r.result.clone());
+            let reg = Registry::open_read(&ctx.klug_home)?;
+            let still = Work::find(ctx, &m, &reg, &selected, &explicit)?.migrate;
+            if result.as_deref() == Some("verify failed") && still.is_empty() {
+                writeln!(
+                    out,
+                    "  {} moved; migrate's verify, against the snapshot its first run took, found differences (the FAIL lines above), so its cleanup waits (`./klug migrate` runs it once that passes). {verb} goes on and verifies against {snap} at the end",
+                    work.migrate.join(" ")
+                )
+                .map_err(w)?;
+            } else {
+                return stop(
+                    out,
+                    verb,
+                    "the migrate did not finish (above, and `./klug history`)",
+                );
+            }
+        }
+    }
+
+    // 5. install and upgrade
+    ph.next(out, "install and upgrade")?;
+    if !work.adopt.is_empty() {
+        crate::install::adopt(ctx, out, &work.adopt)?;
+    }
+    let reg = Registry::open(&ctx.klug_home)?;
+    let after = Work::find(ctx, &m, &reg, &selected, &explicit)?;
+    // The plan was shown above; again only when a migrate changed it.
+    let moved = !work.migrate.is_empty();
+    if after.plan.steps.is_empty() {
+        if moved {
+            show_plan(out, &after.plan)?;
+        }
+        migrate::ply_link_retry(ctx, out, &m, &reg)?;
+        privacy::after_run(ctx, out);
+    } else {
+        if ctx.os == "macos" && !layout::scratch(ctx) && after.plan.steps.iter().any(|s| !s.upgrade)
+        {
+            // A first install starts on the one certificate, as `klug
+            // install` on a new machine does.
+            crate::identity::ensure(ctx, out, &m)?;
+        }
+        if moved {
+            show_plan(out, &after.plan)?;
+        }
+        let code = apply(ctx, out, &m, &reg, &after.plan, verb)?;
+        if code != 0 {
+            return stop(
+                out,
+                verb,
+                "the install did not finish (the lines above say why)",
+            );
+        }
+    }
+
+    // 6. status
+    ph.next(out, "status")?;
+    crate::status(ctx, out, false)?;
+    let mut bad = Vec::new();
+    let mut waiting = Vec::new();
+    for n in &selected {
+        let info = Info::gather(ctx, &reg, n, m.get(n)?)?;
+        match info.state().as_str() {
+            "failed" => bad.push(format!("{n} failed")),
+            "never" if explicit.contains(n) => bad.push(format!("{n} is not installed")),
+            "waiting" => waiting.push(n.clone()),
+            _ => {}
+        }
+    }
+
+    // 7. verify
+    ph.next(out, &format!("verify against {snap}"))?;
+    let code = snapshot::verify(ctx, out, Some(&snap))?;
+    if !bad.is_empty() {
+        return stop(out, verb, &bad.join("; "));
+    }
+    if code != 0 {
+        return stop(out, verb, "verify found differences (the FAIL lines above)");
+    }
+    if waiting.is_empty() {
+        writeln!(out, "klug {verb}: done; every selected product is current").map_err(w)?;
+    } else {
+        writeln!(
+            out,
+            "klug {verb}: done; waiting: {} (its installer said why; `./klug {verb}` again once it is ready)",
+            waiting.join(" ")
+        )
+        .map_err(w)?;
+    }
+    Ok(0)
+}
+
+/// What setup/update would do with the selected products.
+struct Work {
+    /// Their old folder is there and not yet moved: `klug migrate`.
+    migrate: Vec<String>,
+    /// Old and new folders both there.
+    conflicts: Vec<String>,
+    /// Installed outside klug at the pin: recorded, nothing runs.
+    adopt: Vec<String>,
+    /// The installs and upgrades of the others.
+    plan: Plan,
+}
+
+impl Work {
+    fn find(
+        ctx: &Ctx,
+        m: &Manifest,
+        reg: &Registry,
+        selected: &[String],
+        explicit: &[String],
+    ) -> Result<Work> {
+        let products: Vec<String> = selected
+            .iter()
+            .filter(|n| layout::product(n).is_some())
+            .cloned()
+            .collect();
+        let items = if products.is_empty() {
+            Vec::new()
+        } else {
+            migrate::detect(ctx, m, reg, &products)?
+        };
+        let migrate: Vec<String> = items
+            .iter()
+            .filter(|i| i.state == State::Pending)
+            .map(|i| i.name.clone())
+            .collect();
+        let conflicts: Vec<String> = items
+            .iter()
+            .filter(|i| matches!(i.state, State::Conflict(_)))
+            .map(|i| i.name.clone())
+            .collect();
+        let rest: Vec<String> = selected
+            .iter()
+            .filter(|n| !migrate.contains(n) && !conflicts.contains(n))
+            .cloned()
+            .collect();
+        let mut plan = if rest.is_empty() {
+            Plan::default()
+        } else {
+            plan::make(ctx, m, reg, &rest)?
+        };
+        // A product not installed is installed only when this machine chose
+        // it (`klug setup <t>`, `klug select`, the new-machine question),
+        // never because klug.toml makes it a default.
+        let fresh: Vec<String> = plan
+            .steps
+            .iter()
+            .filter(|s| !s.upgrade && !explicit.contains(&s.tenant))
+            .map(|s| s.tenant.clone())
+            .collect();
+        for n in &fresh {
+            plan.warnings.push(format!(
+                "{n} is not installed and was never chosen here; left alone (`./klug setup {n}` installs it)"
+            ));
+        }
+        plan.steps.retain(|s| !fresh.contains(&s.tenant));
+        // One a selected product requires but which moves first (Issei
+        // requires Kludge): the migrate installs it; the plan after it
+        // sees it current.
+        plan.steps.retain(|s| !migrate.contains(&s.tenant));
+        let adopt = plan
+            .current
+            .iter()
+            .filter(|(_, note)| note.contains("`klug adopt"))
+            .map(|(n, _)| n.clone())
+            .collect();
+        Ok(Work {
+            migrate,
+            conflicts,
+            adopt,
+            plan,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.migrate.is_empty() && self.adopt.is_empty() && self.plan.steps.is_empty()
+    }
+
+    fn show(
+        &self,
+        out: &mut dyn Write,
+        home: &std::path::Path,
+        root: &std::path::Path,
+    ) -> Result<()> {
+        if !self.migrate.is_empty() {
+            writeln!(
+                out,
+                "  migrate: {} (old folder still there; each moves into {}/data/<t>)",
+                self.migrate.join(" "),
+                crate::util::tilde(root, home)
+            )
+            .map_err(w)?;
+        }
+        if !self.adopt.is_empty() {
+            writeln!(
+                out,
+                "  adopt: {} (installed outside klug at the pin; recorded, nothing runs)",
+                self.adopt.join(" ")
+            )
+            .map_err(w)?;
+        }
+        show_plan(out, &self.plan)
+    }
+}
+
+/// `klug update`'s install step (and setup's): each step through its
+/// installer, the grants answered on macOS, then Ply's old-folder link
+/// asked about again and the privacy grants checked.
+fn apply(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    m: &Manifest,
+    reg: &Registry,
+    p: &Plan,
+    verb: &str,
+) -> Result<i32> {
+    let tenants: Vec<String> = p.steps.iter().map(|s| s.tenant.clone()).collect();
+    let grants = grant::begin(ctx, out, m, reg, &tenants);
+    let mut env = installer_env(ctx, m, reg, false)?;
+    if let Some(g) = &grants {
+        env.extend(g.env());
+    }
+    let code = execute(ctx, out, m, reg, p, verb, &env, grants.as_ref())?;
+    drop(grants);
+    migrate::ply_link_retry(ctx, out, m, reg)?;
+    // An install that ends untrusted is not finished (grant-once.md).
+    privacy::after_run(ctx, out);
+    Ok(code)
+}
+
+// ---------------------------------------------------------------- display
+
+/// Linux: a DISPLAY that names no X server here (a shell that kept `:0`
+/// while the desktop is `:1`) is replaced, for this run's children, by the
+/// only X server there is. Unset is left unset (a terminal over ssh).
+fn display(ctx: &Ctx, out: &mut dyn Write) -> Result<()> {
+    let Some(d) = ctx.var("DISPLAY").filter(|d| !d.is_empty()) else {
+        return Ok(());
+    };
+    let Some(n) = local_display(&d) else {
+        return Ok(());
+    };
+    let Some(have) = ctx.probe.x_displays() else {
+        return Ok(());
+    };
+    if have.contains(&n) {
+        return Ok(());
+    }
+    match have.as_slice() {
+        [one] => {
+            let new = format!(":{one}");
+            ctx.set_override("DISPLAY", &new);
+            writeln!(
+                out,
+                "  display: DISPLAY={d} has no X server here (no /tmp/.X11-unix/X{n}); the installers get DISPLAY={new}, the only one"
+            )
+            .map_err(w)?;
+        }
+        [] => writeln!(
+            out,
+            "  display: DISPLAY={d} has no X server here, and none runs; left as it is"
+        )
+        .map_err(w)?,
+        many => writeln!(
+            out,
+            "  display: DISPLAY={d} has no X server here; {} run: set DISPLAY to yours",
+            many.iter()
+                .map(|n| format!(":{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+        .map_err(w)?,
+    }
+    Ok(())
+}
+
+/// The display number of a local DISPLAY (`:1`, `:1.0`, `unix:1`).
+fn local_display(d: &str) -> Option<u32> {
+    let rest = d.strip_prefix("unix").unwrap_or(d).strip_prefix(':')?;
+    rest.split('.').next()?.parse().ok()
+}
+
+// ---------------------------------------------------------------- pull
+
+enum Pulled {
+    /// Carry on; whether it pulled something.
+    Go(bool),
+    /// Diverged, or a pull that would overwrite something: why.
+    Stop(String),
+    /// The new klug ran in this one's place and exited with this code.
+    Ran(i32),
+}
+
+/// How long a pull may take.
+const PULL_LIMIT: Duration = Duration::from_secs(120);
+
+/// Whether a git command exits 0.
+fn git_ok(ctx: &Ctx, args: &[&str]) -> bool {
+    git(ctx, args).is_ok()
+}
+
+/// Step 1: `git pull --ff-only` when on `main` with nothing uncommitted in
+/// what klug builds; any other checkout is left as it is (the release
+/// check then says whether it installs).
+fn pull(ctx: &Ctx, out: &mut dyn Write, o: &Opts) -> Result<Pulled> {
+    let say = |out: &mut dyn Write, s: &str| writeln!(out, "  pull: {s}").map_err(w);
+    match git(ctx, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Ok(b) if b == "main" => {}
+        Ok(b) => {
+            say(
+                out,
+                &format!("not pulling: HEAD is on branch {b}, not main"),
+            )?;
+            return Ok(Pulled::Go(false));
+        }
+        Err(_) => {
+            say(out, "not pulling: HEAD is detached, not on main")?;
+            return Ok(Pulled::Go(false));
+        }
+    }
+    let dirty = git(
+        ctx,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            "products",
+            "tools",
+            "klug.toml",
+            "klug",
+        ],
+    )?;
+    if !dirty.is_empty() {
+        say(
+            out,
+            "not pulling: uncommitted changes under products/, tools/ or klug.toml",
+        )?;
+        return Ok(Pulled::Go(false));
+    }
+    let Ok(upstream) = git(ctx, &["rev-parse", "--abbrev-ref", "main@{upstream}"]) else {
+        say(
+            out,
+            "not pulling: main has no upstream branch (`git branch -u origin/main` sets one)",
+        )?;
+        return Ok(Pulled::Go(false));
+    };
+    let old = git(ctx, &["rev-parse", "HEAD"])?;
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(&ctx.repo)
+        .args(["pull", "--ff-only", "--quiet"]);
+    ctx.child_env(&mut cmd);
+    // Never a prompt: no password, no passphrase, no host-key question.
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if ctx.var("GIT_SSH_COMMAND").is_none() && git(ctx, &["config", "core.sshCommand"]).is_err() {
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=20",
+        );
+    }
+    let res = capture(cmd, PULL_LIMIT);
+    let failed = match res {
+        Ok((true, _)) => None,
+        Ok((false, text)) => Some(text),
+        Err(e) => Some(e),
+    };
+    if let Some(text) = failed {
+        let first = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("no answer")
+            .to_string();
+        let ahead = git(ctx, &["rev-list", "--count", &format!("{upstream}..HEAD")])
+            .ok()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let behind = git(ctx, &["rev-list", "--count", &format!("HEAD..{upstream}")])
+            .ok()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        if ahead > 0 && behind > 0 {
+            return Ok(Pulled::Stop(format!(
+                "main and {upstream} have diverged ({ahead} commit{} here, {behind} there), so nothing was pulled: `git pull --rebase` (or look with `git log`)",
+                if ahead == 1 { "" } else { "s" }
+            )));
+        }
+        if text.contains("would be overwritten") || text.contains("untracked working tree") {
+            return Ok(Pulled::Stop(format!(
+                "git pull refused: {first} (`git status`)"
+            )));
+        }
+        say(
+            out,
+            &format!("could not pull from {upstream} ({first}); carrying on with the code here"),
+        )?;
+        return Ok(Pulled::Go(false));
+    }
+    let new = git(ctx, &["rev-parse", "HEAD"])?;
+    if new == old {
+        say(out, &format!("already up to date with {upstream}"))?;
+        return Ok(Pulled::Go(false));
+    }
+    let n = git(ctx, &["rev-list", "--count", &format!("{old}..{new}")]).unwrap_or_default();
+    say(
+        out,
+        &format!(
+            "pulled {}..{} from {upstream} ({n} commit{})",
+            &old[..old.len().min(7)],
+            &new[..new.len().min(7)],
+            if n == "1" { "" } else { "s" }
+        ),
+    )?;
+    // klug's own source came in: the new klug does the rest, never this
+    // one against the new pins.
+    if !git_ok(ctx, &["diff", "--quiet", &old, &new, "--", "tools/klug"]) {
+        let shim = ctx.repo.join("klug");
+        let mut args = vec![o.verb.to_string()];
+        args.extend(o.args.iter().filter(|a| *a != "--no-pull").cloned());
+        args.push("--no-pull".to_string());
+        say(
+            out,
+            "klug's own source changed: the new klug carries on (./klug rebuilds it)",
+        )?;
+        out.flush().map_err(w)?;
+        return match ctx.probe.rerun(&shim, &args, &ctx.child_vars()) {
+            Ok(code) => Ok(Pulled::Ran(code)),
+            Err(e) => Ok(Pulled::Stop(format!(
+                "klug's source changed and the new klug could not start ({e}): run `./klug {} --no-pull`",
+                o.verb
+            ))),
+        };
+    }
+    Ok(Pulled::Go(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_display;
+
+    #[test]
+    fn local_displays() {
+        assert_eq!(local_display(":1"), Some(1));
+        assert_eq!(local_display(":0.0"), Some(0));
+        assert_eq!(local_display("unix:2"), Some(2));
+        assert_eq!(local_display("host:0"), None);
+        assert_eq!(local_display("wayland-0"), None);
+    }
+}

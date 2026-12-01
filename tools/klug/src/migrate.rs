@@ -188,9 +188,16 @@ pub fn unmigrated(ctx: &Ctx, m: &Manifest) -> Result<Vec<String>> {
     Ok(v)
 }
 
-/// `Ok(tag)` when HEAD is at a `klug-*` tag with no uncommitted changes in
-/// what klug builds; else why not.
-fn check_tag(ctx: &Ctx) -> std::result::Result<String, String> {
+/// The flags that let an unreleased checkout install anyway.
+pub const ALLOW_UNRELEASED: [&str; 2] = ["--allow-unreleased", "--allow-untagged"];
+
+/// Whether this checkout is one to install from: `main`, or exactly at a
+/// `klug-*` tag (an older release, detached or not), with no uncommitted
+/// change to what klug builds (products/, tools/, klug.toml, the shim;
+/// untracked files never count). Never asks the network. `Ok` says where
+/// (`main at 1a2b3c4`, `at klug-2026.11.27.2`); `Err` why not, with the
+/// git command that fixes it.
+pub fn check_release(ctx: &Ctx) -> std::result::Result<String, String> {
     let tag = git(
         ctx,
         &[
@@ -202,7 +209,23 @@ fn check_tag(ctx: &Ctx) -> std::result::Result<String, String> {
             "HEAD",
         ],
     )
-    .map_err(|_| "HEAD is not at a klug-* tag".to_string())?;
+    .ok();
+    let branch = git(ctx, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let short = git(ctx, &["rev-parse", "--short", "HEAD"]).map_err(|e| e.to_string())?;
+    let at = match (&tag, branch.as_deref()) {
+        (_, Some("main")) => format!("main at {short}"),
+        (Some(t), _) => format!("at {t}"),
+        (None, Some(b)) => {
+            return Err(format!(
+                "HEAD is on branch {b}, not main: main is what installs (`git checkout main`)"
+            ));
+        }
+        (None, None) => {
+            return Err(format!(
+                "HEAD is detached at {short}, neither on main nor at a klug-* tag (`git checkout main`)"
+            ));
+        }
+    };
     let dirty = git(
         ctx,
         &[
@@ -218,10 +241,10 @@ fn check_tag(ctx: &Ctx) -> std::result::Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     if dirty.is_empty() {
-        Ok(tag)
+        Ok(at)
     } else {
         Err(format!(
-            "at {tag}, but with uncommitted changes under products/, tools/ or klug.toml"
+            "{at}, with uncommitted changes under products/, tools/ or klug.toml (`git status` lists them; `git stash` sets them aside)"
         ))
     }
 }
@@ -257,7 +280,7 @@ fn recovery(ctx: &Ctx) -> Recovery {
 }
 
 /// The first free name: `<prefix>-<date>`, then `-2`, `-3`, ...
-fn free_name(exists: impl Fn(&str) -> bool, prefix: &str) -> String {
+pub(crate) fn free_name(exists: impl Fn(&str) -> bool, prefix: &str) -> String {
     let base = format!("{prefix}-{}", local_date());
     if !exists(&base) {
         return base;
@@ -456,6 +479,22 @@ fn plan_session(ctx: &Ctx, out: &mut dyn Write) -> Result<()> {
         (Some(_), None) => "could not ask the session bus (busctl)".to_string(),
     };
     writeln!(out, "  secret service: {line}").map_err(w)?;
+    {
+        let k = crate::keyring::state(ctx);
+        writeln!(
+            out,
+            "  login keyring: {}",
+            if crate::keyring::ready(&k) {
+                "unlocked".to_string()
+            } else {
+                format!(
+                    "not ready: {}; migrate stops before Kludge, Issei, Ermine, Pluck (and a Yoink with a vault) until `./klug keyring` fixes it",
+                    crate::keyring::why(&k)
+                )
+            }
+        )
+        .map_err(w)?;
+    }
     if get("DISPLAY").is_none() {
         writeln!(
             out,
@@ -502,7 +541,7 @@ fn plan_running(
 /// would take on this machine. Read-only: no registry, snapshot, backup or
 /// folder is made, and nothing is built.
 pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
-    let (fl, only) = flags(rest, &["--allow-untagged"])?;
+    let (fl, only) = flags(rest, &ALLOW_UNRELEASED)?;
     let allow_untagged = !fl.is_empty();
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open_read(&ctx.klug_home)?;
@@ -532,17 +571,17 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
 
     writeln!(out, "2. preflight (nothing changes if one fails):").map_err(w)?;
     if allow_untagged {
-        writeln!(out, "  tag: skipped (--allow-untagged)").map_err(w)?;
+        writeln!(out, "  release: not checked (--allow-unreleased)").map_err(w)?;
     } else {
-        match check_tag(ctx) {
-            Ok(tag) => writeln!(out, "  tag: at {tag}").map_err(w)?,
+        match check_release(ctx) {
+            Ok(at) => writeln!(out, "  release: {at}").map_err(w)?,
             Err(why) => {
                 writeln!(
                     out,
-                    "  tag: FAILS: {why} (tag a tested commit, or --allow-untagged)"
+                    "  release: FAILS: {why}; --allow-unreleased migrates it anyway"
                 )
                 .map_err(w)?;
-                blocked.push("not at a klug-* tag".to_string());
+                blocked.push("not a release (main, or a klug-* tag)".to_string());
             }
         }
     }
@@ -866,7 +905,7 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
 // ---------------------------------------------------------------- migrate
 
 pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
-    let (fl, only) = flags(rest, &["--allow-untagged"])?;
+    let (fl, only) = flags(rest, &ALLOW_UNRELEASED)?;
     let allow_untagged = !fl.is_empty();
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open(&ctx.klug_home)?;
@@ -949,6 +988,15 @@ fn migrate(
     }
     let work: Vec<&Item> = items.iter().filter(|i| i.work()).collect();
     let work_names: Vec<String> = work.iter().map(|i| i.name.clone()).collect();
+    // Linux: no installer that needs the login keyring runs without it.
+    if let Some(why) = crate::keyring::blocked(ctx, &work_names) {
+        return refuse(
+            out,
+            &format!(
+                "{why}. `./klug keyring` makes or unlocks it (it asks your login password); then run `./klug migrate` again"
+            ),
+        );
+    }
     // Asked first, so the long builds run with nobody waiting on a prompt;
     // used once the identity is known to exist.
     let password = grant::Password::ask(ctx, out, m, &work_names);
@@ -956,14 +1004,14 @@ fn migrate(
     // 2. preflight
     writeln!(out, "preflight:").map_err(w)?;
     if allow_untagged {
-        writeln!(out, "  tag: skipped (--allow-untagged)").map_err(w)?;
+        writeln!(out, "  release: not checked (--allow-unreleased)").map_err(w)?;
     } else {
-        match check_tag(ctx) {
-            Ok(tag) => writeln!(out, "  tag: at {tag}").map_err(w)?,
+        match check_release(ctx) {
+            Ok(at) => writeln!(out, "  release: {at}").map_err(w)?,
             Err(why) => {
                 return refuse(
                     out,
-                    &format!("{why} (tag a tested commit, or --allow-untagged)"),
+                    &format!("{why}; --allow-unreleased migrates it anyway"),
                 );
             }
         }
@@ -1115,6 +1163,29 @@ fn migrate(
             it.what(&ctx.home)
         )
         .map_err(w)?;
+        // The keyring can go between products (a replaced gnome-keyring
+        // that died, megabox 2026-11-27): asked again right before.
+        if let Some(why) = crate::keyring::blocked(ctx, std::slice::from_ref(&it.name)) {
+            writeln!(
+                out,
+                "klug migrate: stopped before {}'s installer: {why}",
+                it.name
+            )
+            .map_err(w)?;
+            if !moved.is_empty() {
+                writeln!(out, "  migrated and working: {}", moved.join(" ")).map_err(w)?;
+            }
+            let rest: Vec<String> = work_names[i..].to_vec();
+            writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
+            clean_all(ctx, out, m, &rest);
+            writeln!(
+                out,
+                "  `./klug keyring`, then `klug migrate` again carries on from {}",
+                it.name
+            )
+            .map_err(w)?;
+            return Ok((1, "failed".to_string()));
+        }
         if it.state == State::Fresh {
             private_dir(&it.layout.new)?;
         }

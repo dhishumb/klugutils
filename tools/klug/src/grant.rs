@@ -1445,6 +1445,7 @@ mod tests {
                 RefCell::new(answers.iter().map(|s| s.to_string()).collect()),
                 terminal,
             )),
+            overrides: Default::default(),
         }
     }
 

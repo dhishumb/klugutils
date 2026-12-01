@@ -648,3 +648,266 @@ fn sync_pulls_a_new_tag_and_refuses_a_dirty_tree() {
         "{log}"
     );
 }
+
+// ---------------------------------------------------------------- release, pull
+
+/// `klug update --no-pull`'s exit and output.
+fn release(f: &Fixture, extra: &[&str]) -> (i32, String) {
+    let mut a = vec!["update", "--no-pull"];
+    a.extend_from_slice(extra);
+    f.klug(&a)
+}
+
+#[test]
+fn main_or_a_klug_tag_installs_and_nothing_else_does_without_the_flag() {
+    let f = Fixture::new();
+    f.ok(&["install"]);
+    let repo = f.ctx.repo.clone();
+    let h = f.home().to_path_buf();
+
+    // On main, clean: a release.
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("release: main at "), "{out}");
+    // An untracked file in the repo root (a photo) is not a change.
+    write(&repo.join("1000017261.jpg"), "jpeg");
+    write(&repo.join("products/b/scratch.txt"), "untracked");
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 0, "{out}");
+
+    // A change to what klug builds is refused, and the flag overrides it.
+    write(&f.product("b").join("VERSION"), "2.0.9");
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("klug update: stopped: this checkout is not a release: main at "),
+        "{out}"
+    );
+    assert!(
+        out.contains("with uncommitted changes under products/, tools/ or klug.toml (`git status` lists them; `git stash` sets them aside); --allow-unreleased installs it anyway"),
+        "{out}"
+    );
+    assert!(!out.contains("== 2."), "{out}");
+    let (code, out) = release(&f, &["--allow-unreleased"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("release: not checked (--allow-unreleased)"),
+        "{out}"
+    );
+    let (code, _) = release(&f, &["--allow-untagged"]);
+    assert_eq!(code, 0);
+    git_in(&repo, &h, &["checkout", "--", "products/b/VERSION"]);
+
+    // A feature branch is refused; at a klug-* tag on it, it is a release.
+    git_in(&repo, &h, &["checkout", "-q", "-b", "feature"]);
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(
+            "HEAD is on branch feature, not main: main is what installs (`git checkout main`)"
+        ),
+        "{out}"
+    );
+    git_in(&repo, &h, &["tag", "klug-2026.11.27.2"]);
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("release: at klug-2026.11.27.2"), "{out}");
+    // Detached at the tag (megabox's checkout): a release; one commit
+    // later, not.
+    git_in(
+        &repo,
+        &h,
+        &["checkout", "-q", "--detach", "klug-2026.11.27.2"],
+    );
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 0, "{out}");
+    write(&repo.join("NEWS"), "later\n");
+    f.commit("later");
+    let (code, out) = release(&f, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("neither on main nor at a klug-* tag (`git checkout main`)"),
+        "{out}"
+    );
+}
+
+/// The fixture's main tracks origin/main in a bare repo beside it; a
+/// second clone (`work`) pushes to it, as another machine would.
+fn with_remote(f: &Fixture) -> std::path::PathBuf {
+    let repo = f.ctx.repo.clone();
+    let h = f.home().to_path_buf();
+    let bare = f.root.join("remote.git");
+    let work = f.root.join("work");
+    git_in(
+        &f.root,
+        &h,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            "remote.git",
+        ],
+    );
+    git_in(
+        &repo,
+        &h,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git_in(&repo, &h, &["fetch", "-q", "origin"]);
+    git_in(&repo, &h, &["branch", "-q", "-u", "origin/main"]);
+    git_in(
+        &f.root,
+        &h,
+        &["clone", "-q", bare.to_str().unwrap(), "work"],
+    );
+    work
+}
+
+#[test]
+fn update_pulls_main_installs_the_new_pins_and_hands_over_to_a_new_klug() {
+    let f = Fixture::new();
+    f.ok(&["install"]);
+    let h = f.home().to_path_buf();
+    let work = with_remote(&f);
+
+    // Nothing new: up to date, nothing to do.
+    let out = f.ok(&["update"]);
+    assert!(
+        out.contains("pull: already up to date with origin/main"),
+        "{out}"
+    );
+    assert!(out.contains("klug update: nothing to do"), "{out}");
+
+    // b's pin moves on the remote.
+    write(&work.join("products/b/VERSION"), "2.0.1");
+    let m = std::fs::read_to_string(work.join("klug.toml"))
+        .unwrap()
+        .replace("tag = \"v2.0.0\"", "tag = \"v2.0.1\"");
+    write(&work.join("klug.toml"), &m);
+    git_in(&work, &h, &["commit", "-q", "-am", "b v2.0.1"]);
+    git_in(&work, &h, &["push", "-q", "origin", "main"]);
+    let out = f.ok(&["update"]);
+    assert!(out.contains("pull: pulled "), "{out}");
+    assert!(out.contains(" from origin/main (1 commit)"), "{out}");
+    assert!(out.contains("ok: b 2.0.1"), "{out}");
+    assert!(out.contains(" 0 failures"), "{out}");
+    assert_eq!(f.state("b").0, "ok");
+    assert!(f.fake.reruns.borrow().is_empty());
+
+    // klug's own source moves: the new klug carries on, this one stops.
+    write(&work.join("tools/klug/src/new.rs"), "// new\n");
+    write(&work.join("products/c/VERSION"), "1.0.1");
+    let m = std::fs::read_to_string(work.join("klug.toml"))
+        .unwrap()
+        .replacen(
+            "tag = \"v1.0.0\"\nbinaries = [\"~/bin/c\"]",
+            "tag = \"v1.0.1\"\nbinaries = [\"~/bin/c\"]",
+            1,
+        );
+    write(&work.join("klug.toml"), &m);
+    git_in(&work, &h, &["add", "-A"]);
+    git_in(&work, &h, &["commit", "-q", "-m", "klug and c"]);
+    git_in(&work, &h, &["push", "-q", "origin", "main"]);
+    let c_runs = std::fs::read_to_string(h.join("ran-c")).unwrap();
+    let out = f.ok(&["update"]);
+    assert!(
+        out.contains(
+            "pull: klug's own source changed: the new klug carries on (./klug rebuilds it)"
+        ),
+        "{out}"
+    );
+    assert_eq!(*f.fake.reruns.borrow(), [vec!["update", "--no-pull"]]);
+    // This klug ran nothing against the new pins.
+    assert_eq!(std::fs::read_to_string(h.join("ran-c")).unwrap(), c_runs);
+    assert!(!out.contains("== 2."), "{out}");
+}
+
+#[test]
+fn update_carries_on_offline_and_stops_when_main_has_diverged() {
+    let f = Fixture::new();
+    f.ok(&["install"]);
+    let repo = f.ctx.repo.clone();
+    let h = f.home().to_path_buf();
+    let work = with_remote(&f);
+
+    // The remote can't be reached: one line, then the code that is here.
+    git_in(
+        &repo,
+        &h,
+        &["remote", "set-url", "origin", "/nonexistent/remote.git"],
+    );
+    let out = f.ok(&["update"]);
+    assert!(
+        out.contains("pull: could not pull from origin/main ("),
+        "{out}"
+    );
+    assert!(out.contains("carrying on with the code here"), "{out}");
+    assert!(out.contains("klug update: nothing to do"), "{out}");
+    git_in(
+        &repo,
+        &h,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            f.root.join("remote.git").to_str().unwrap(),
+        ],
+    );
+
+    // --no-pull doesn't ask.
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(out.contains("pull: skipped (--no-pull)"), "{out}");
+
+    // A commit here and another there: stop, pull nothing, run nothing.
+    write(&work.join("NEWS"), "there\n");
+    git_in(&work, &h, &["add", "-A"]);
+    git_in(&work, &h, &["commit", "-q", "-m", "there"]);
+    git_in(&work, &h, &["push", "-q", "origin", "main"]);
+    write(&repo.join("LOCAL"), "here\n");
+    f.commit("here");
+    let head = git_in(&repo, &h, &["rev-parse", "HEAD"]);
+    let (code, out) = f.klug(&["update"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("klug update: stopped: main and origin/main have diverged (1 commit here, 1 there), so nothing was pulled: `git pull --rebase`"),
+        "{out}"
+    );
+    assert_eq!(git_in(&repo, &h, &["rev-parse", "HEAD"]), head);
+
+    // Uncommitted changes under products/: not pulled, and not installed.
+    git_in(&repo, &h, &["reset", "-q", "--hard", "origin/main"]);
+    write(&f.product("a").join("VERSION"), "1.0.5");
+    let (code, out) = f.klug(&["update"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("pull: not pulling: uncommitted changes under products/, tools/ or klug.toml"),
+        "{out}"
+    );
+    assert!(out.contains("this checkout is not a release"), "{out}");
+}
+
+#[test]
+fn update_installs_a_product_chosen_here_but_missing_and_leaves_defaults_alone() {
+    let f = Fixture::new();
+    f.ok(&["install", "a"]);
+    // b and c are selected only by default: update leaves them.
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        out.contains("b is not installed and was never chosen here; left alone (`./klug setup b` installs it)"),
+        "{out}"
+    );
+    assert!(!f.ran("b") && !f.ran("c"));
+    // setup b chooses it; update then keeps it.
+    let out = f.ok(&["setup", "b", "--no-pull"]);
+    assert!(out.contains("selected: b"), "{out}");
+    assert!(f.ran("b") && !f.ran("c"), "{out}");
+    std::fs::remove_file(f.home().join("bin/b")).unwrap();
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(out.contains("ok: b 2.0.0"), "{out}");
+    // A dry run says what it would do and does nothing.
+    let out = f.ok(&["setup", "c", "--dry-run"]);
+    assert!(out.contains("would select: c"), "{out}");
+    assert!(out.contains("1. c"), "{out}");
+    assert!(!f.ran("c"), "{out}");
+}

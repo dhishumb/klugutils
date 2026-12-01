@@ -48,6 +48,7 @@ fn main() {
         os: std::env::consts::OS.to_string(),
         isolated: false,
         answers: Box::new(Stdin),
+        overrides: Default::default(),
     };
     let mut out = std::io::stdout();
     let code = klug::run(&args, &ctx, &mut out);

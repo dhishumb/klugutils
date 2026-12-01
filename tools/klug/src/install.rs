@@ -478,6 +478,11 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
         command.push_str(n);
     }
     let tenants: Vec<String> = plan.steps.iter().map(|s| s.tenant.clone()).collect();
+    // Linux: no installer that needs the login keyring runs without it.
+    if let Some(why) = crate::keyring::blocked(ctx, &tenants) {
+        writeln!(out, "{}", crate::keyring::refusal("install", &why)).map_err(w)?;
+        return Ok(1);
+    }
     let grants = grant::begin(ctx, out, &m, &reg, &tenants);
     let mut env = installer_env(ctx, &m, &reg, false)?;
     if let Some(g) = &grants {
@@ -529,6 +534,21 @@ pub fn execute(
             s.reasons.join("; ")
         )
         .map_err(w)?;
+        // Linux: asked again right before each installer that needs the
+        // login keyring (it can go between products).
+        if let Some(why) = crate::keyring::blocked(ctx, std::slice::from_ref(&s.tenant)) {
+            reg.finish_run(run, "failed")?;
+            writeln!(out, "klug: stopped before {}'s installer: {why}", s.tenant).map_err(w)?;
+            let rest: Vec<&str> = plan.steps[i..].iter().map(|s| s.tenant.as_str()).collect();
+            writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
+            writeln!(
+                out,
+                "  `./klug keyring` makes or unlocks it; then `klug {verb}` again carries on from {}",
+                s.tenant
+            )
+            .map_err(w)?;
+            return Ok(1);
+        }
         if !s.upgrade
             && let Some(made) = prepare_new_layout(ctx, &s.tenant)?
         {

@@ -76,6 +76,36 @@ pub trait Probe {
         None
     }
 
+    /// Linux: the login keyring as the Secret Service on the session bus
+    /// that `env` names shows it, read so that nothing can prompt
+    /// (`--auto-start=no`, a property read; never an unlock or a write).
+    /// None where it can't be asked (not Linux).
+    fn keyring(&self, _env: &[(String, String)]) -> Option<Keyring> {
+        None
+    }
+
+    /// Linux: `gnome-keyring-daemon --replace --unlock --components=secrets`
+    /// with `password` on its stdin (never in argv), bounded: replaces the
+    /// running keyring daemon with one that has the Login keyring made, or
+    /// unlocked, with that password. Its output (no secret in it) on exit 0.
+    fn keyring_unlock(&self, _password: &[u8], _env: &[(String, String)]) -> Result<String> {
+        Err("no gnome-keyring here".to_string())
+    }
+
+    /// Linux: the X displays with a socket in /tmp/.X11-unix (`X1` is 1);
+    /// None when it can't be read.
+    fn x_displays(&self) -> Option<Vec<u32>> {
+        None
+    }
+
+    /// Runs `<repo>/klug` (the shim, which rebuilds klug when its source
+    /// is newer) with `args` in place of this klug: `klug update` after a
+    /// pull that changed klug's own source. Returns only on failure (the
+    /// real one execs); a test's returns the exit code it pretends.
+    fn rerun(&self, _shim: &Path, _args: &[String], _env: &[(String, String)]) -> Result<i32> {
+        Err("can't run klug again here".to_string())
+    }
+
     // ------------------------------------------------ privacy and doctor
     // (docs/plans/grant-once.md). Every default asks nothing and changes
     // nothing: a probe that doesn't know says None, Err or Unchanged.
@@ -263,6 +293,89 @@ pub enum SecretService {
     Activatable,
     /// Neither.
     Absent,
+}
+
+/// The default Secret Service collection (the login keyring), as a
+/// property read sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Collection {
+    Unlocked,
+    Locked,
+    /// The service runs, but no collection is the default (a new user's
+    /// gnome-keyring before anything made "Login").
+    Missing,
+    /// Nobody owns org.freedesktop.secrets; `activatable`: the bus starts
+    /// one on the first request (with its keyring locked, or none).
+    NotRunning {
+        activatable: bool,
+    },
+    /// No session bus to ask.
+    NoBus,
+    /// The bus or the service gave an answer klug can't read.
+    Unknown(String),
+}
+
+/// The login keyring and what is around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keyring {
+    pub collection: Collection,
+    /// Who owns org.freedesktop.secrets: (pid, its command name).
+    pub owner: Option<(u32, String)>,
+    /// This user's gnome-keyring-daemon processes.
+    pub daemons: Vec<u32>,
+    /// This user's gcr-prompter processes (a keyring dialog is up).
+    pub prompters: Vec<u32>,
+}
+
+/// This user's processes whose command name (`/proc/<pid>/comm`) is
+/// `comm`. Empty where there is no /proc.
+pub fn mine_named(comm: &str) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    // SAFETY: a plain call.
+    let me = unsafe { libc::getuid() };
+    let mut pids: Vec<u32> = dir
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            if e.metadata().ok()?.uid() != me {
+                return None;
+            }
+            let c = std::fs::read_to_string(e.path().join("comm")).ok()?;
+            (c.trim_end() == comm).then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// busctl's answer to the default collection's `Locked` read.
+pub fn parse_locked(ok: bool, text: &str) -> Collection {
+    let t = text.trim();
+    if ok && t == "b false" {
+        return Collection::Unlocked;
+    }
+    if ok && t == "b true" {
+        return Collection::Locked;
+    }
+    let missing = [
+        "No such",
+        "UnknownObject",
+        "Unknown object",
+        "not found",
+        "does not exist",
+        "NoSuchObject",
+    ];
+    if missing.iter().any(|m| t.contains(m)) {
+        return Collection::Missing;
+    }
+    Collection::Unknown(if t.is_empty() {
+        "no answer".to_string()
+    } else {
+        t.lines().next().unwrap_or(t).to_string()
+    })
 }
 
 /// The real machine.
@@ -477,6 +590,202 @@ impl Probe for System {
         } else {
             SecretService::Absent
         })
+    }
+
+    fn keyring(&self, env: &[(String, String)]) -> Option<Keyring> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        // As scripts/linux-preflight.sh: the bus daemon first, then one
+        // property read, never starting the service, never interactive.
+        let bc = |args: &[&str]| -> std::result::Result<(bool, String), String> {
+            let mut cmd = Command::new("busctl");
+            cmd.args([
+                "--user",
+                "--timeout=3",
+                "--auto-start=no",
+                "--allow-interactive-authorization=no",
+            ])
+            .args(args);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            crate::util::capture(cmd, std::time::Duration::from_secs(5))
+        };
+        let dbus = |method: &str, args: &[&str]| {
+            let mut a = vec![
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                method,
+            ];
+            a.extend_from_slice(args);
+            bc(&a)
+        };
+        let daemons = mine_named("gnome-keyring-d");
+        let prompters = mine_named("gcr-prompter");
+        let done = |collection, owner| {
+            Some(Keyring {
+                collection,
+                owner,
+                daemons: daemons.clone(),
+                prompters: prompters.clone(),
+            })
+        };
+        let owned = match dbus("NameHasOwner", &["s", "org.freedesktop.secrets"]) {
+            Ok((true, t)) => t.trim().to_string(),
+            Ok((false, t)) => return done(Collection::Unknown(t.trim().to_string()), None),
+            Err(e) => return done(Collection::Unknown(format!("busctl: {e}")), None),
+        };
+        if owned == "b false" {
+            let activatable = matches!(dbus("ListActivatableNames", &[]),
+                Ok((true, t)) if t.contains("\"org.freedesktop.secrets\""));
+            return done(Collection::NotRunning { activatable }, None);
+        }
+        if owned != "b true" {
+            return done(Collection::Unknown(owned), None);
+        }
+        let owner = match dbus(
+            "GetConnectionUnixProcessID",
+            &["s", "org.freedesktop.secrets"],
+        ) {
+            Ok((true, t)) => t
+                .split_whitespace()
+                .nth(1)
+                .and_then(|p| p.parse::<u32>().ok())
+                .map(|pid| {
+                    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .map(|c| c.trim_end().to_string())
+                        .unwrap_or_else(|_| "?".to_string());
+                    (pid, comm)
+                }),
+            _ => None,
+        };
+        let collection = match bc(&[
+            "get-property",
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets/aliases/default",
+            "org.freedesktop.Secret.Collection",
+            "Locked",
+        ]) {
+            Ok((ok, t)) => parse_locked(ok, &t),
+            Err(e) => Collection::Unknown(format!("busctl: {e}")),
+        };
+        done(collection, owner)
+    }
+
+    fn keyring_unlock(&self, password: &[u8], env: &[(String, String)]) -> Result<String> {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+        if !cfg!(target_os = "linux") {
+            return Err("no gnome-keyring on this platform".to_string());
+        }
+        let mut cmd = Command::new("gnome-keyring-daemon");
+        cmd.args(["--replace", "--unlock", "--components=secrets"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        // Its own session: the daemon it leaves must not go when this
+        // terminal or klug does.
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("gnome-keyring-daemon: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(password);
+            // Dropped here: the daemon reads to the end of input.
+        }
+        // The daemon it starts may keep the pipes: read them on threads
+        // and stop waiting a moment after the command itself exits.
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut pipe = pipe;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(st) => break st,
+                None if start.elapsed() > limit => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("gnome-keyring-daemon did not finish in 30s".to_string());
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        };
+        let mut text = Vec::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(b) => text.extend_from_slice(&b),
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&text).into_owned();
+        if status.success() {
+            Ok(text)
+        } else {
+            Err(format!(
+                "gnome-keyring-daemon exited {}: {}",
+                status
+                    .code()
+                    .map_or("on a signal".to_string(), |c| c.to_string()),
+                text.trim()
+            ))
+        }
+    }
+
+    fn x_displays(&self) -> Option<Vec<u32>> {
+        let dir = std::fs::read_dir("/tmp/.X11-unix").ok()?;
+        let mut v: Vec<u32> = dir
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.strip_prefix('X')?.parse().ok())
+            .collect();
+        v.sort_unstable();
+        Some(v)
+    }
+
+    fn rerun(&self, shim: &Path, args: &[String], env: &[(String, String)]) -> Result<i32> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(shim);
+        cmd.args(args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        Err(format!("{}: {}", shim.display(), cmd.exec()))
     }
 
     fn ask(&self, argv: &[String], env: &[(String, String)]) -> Option<String> {
@@ -835,10 +1144,37 @@ pub fn parse_codesign(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Job, Proc, Reset, applescript_string, identity_hash, parse_boottime, parse_codesign,
-        parse_identities, parse_launchctl_print, parse_ply_ls, parse_ply_shells, parse_ps,
-        tcc_reset_args, tccutil_result,
+        Collection, Job, Proc, Reset, applescript_string, identity_hash, parse_boottime,
+        parse_codesign, parse_identities, parse_launchctl_print, parse_locked, parse_ply_ls,
+        parse_ply_shells, parse_ps, tcc_reset_args, tccutil_result,
     };
+
+    /// busctl's answers, as megabox gave them (2026-11-27).
+    #[test]
+    fn locked_reads() {
+        assert_eq!(parse_locked(true, "b false\n"), Collection::Unlocked);
+        assert_eq!(parse_locked(true, "b true\n"), Collection::Locked);
+        assert_eq!(
+            parse_locked(
+                false,
+                "Failed to get property Locked on interface org.freedesktop.Secret.Collection: No such object path '/org/freedesktop/secrets/aliases/default'\n"
+            ),
+            Collection::Missing
+        );
+        // gnome-keyring 48 with no Login keyring (the container rehearsal
+        // of megabox, 2026-11-27).
+        assert_eq!(
+            parse_locked(
+                false,
+                "Failed to get property Locked on interface org.freedesktop.Secret.Collection: Object does not exist at path \u{201c}/org/freedesktop/secrets/collection/login\u{201d}\n"
+            ),
+            Collection::Missing
+        );
+        assert!(matches!(
+            parse_locked(false, "Connection timed out\n"),
+            Collection::Unknown(w) if w == "Connection timed out"
+        ));
+    }
 
     /// `launchctl print gui/501/com.vgupta.tatami` on the home Mac
     /// (2026-11-24), trimmed: nested blocks have their own `state =`.

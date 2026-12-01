@@ -438,7 +438,11 @@ fn update_with_an_untrusted_tenant_runs_fix() {
             "open accessibility"
         ]
     );
-    assert!(out.ends_with("tat: Accessibility granted\n"), "{out}");
+    // The fix ends the install phase; update's status and verify follow.
+    assert!(
+        out.contains("tat: Accessibility granted\n== 4. status\n"),
+        "{out}"
+    );
 }
 
 #[test]

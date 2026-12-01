@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use klug::keychain::Deleted;
-use klug::probe::{Job, Probe, Proc, Reset};
+use klug::probe::{Collection, Job, Keyring, Probe, Proc, Reset};
 use klug::util::Result;
 use klug::{Answers, Ctx, run};
 
@@ -74,6 +74,22 @@ pub struct FakeState {
     pub ply: Rc<RefCell<Option<Sessions>>>,
     /// When the Mac booted.
     pub boot: Rc<Cell<Option<i64>>>,
+    /// Linux: the default collection (None: unlocked, a healthy machine).
+    pub collection: Rc<RefCell<Option<Collection>>>,
+    /// The Login keyring's password; None: there is no Login keyring yet
+    /// (the first unlock makes it with the password given).
+    pub keyring_password: Rc<RefCell<Option<String>>>,
+    /// Every `gnome-keyring-daemon --replace --unlock`, with the password
+    /// it got (the fake keeps them to check what reached it).
+    pub unlocks: Rc<RefCell<Vec<String>>>,
+    /// How many times the keyring's state was read.
+    pub keyring_reads: Rc<Cell<u32>>,
+    /// gcr-prompter pids (a keyring dialog up).
+    pub prompters: Rc<RefCell<Vec<u32>>>,
+    /// The X sockets in /tmp/.X11-unix; None: unreadable.
+    pub displays: Rc<RefCell<Option<Vec<u32>>>>,
+    /// Each time klug ran itself again through the shim: its arguments.
+    pub reruns: Rc<RefCell<Vec<Vec<String>>>>,
 }
 
 impl FakeState {
@@ -255,6 +271,44 @@ impl Probe for Fake {
     fn sleep(&self, d: std::time::Duration) {
         self.0.slept.set(self.0.slept.get() + d.as_secs());
         self.0.hook(&self.0.on_sleep);
+    }
+    fn keyring(&self, _env: &[(String, String)]) -> Option<Keyring> {
+        self.0.keyring_reads.set(self.0.keyring_reads.get() + 1);
+        let collection = self
+            .0
+            .collection
+            .borrow()
+            .clone()
+            .unwrap_or(Collection::Unlocked);
+        let running = !matches!(collection, Collection::NotRunning { .. });
+        Some(Keyring {
+            collection,
+            owner: running.then(|| (4242, "gnome-keyring-d".to_string())),
+            daemons: if running { vec![4242] } else { Vec::new() },
+            prompters: self.0.prompters.borrow().clone(),
+        })
+    }
+    fn keyring_unlock(&self, password: &[u8], _env: &[(String, String)]) -> Result<String> {
+        let pw = String::from_utf8(password.to_vec()).unwrap();
+        self.0.unlocks.borrow_mut().push(pw.clone());
+        let mut have = self.0.keyring_password.borrow_mut();
+        let now = match have.as_deref() {
+            None => {
+                *have = Some(pw);
+                Collection::Unlocked
+            }
+            Some(p) if p == pw => Collection::Unlocked,
+            Some(_) => Collection::Locked,
+        };
+        *self.0.collection.borrow_mut() = Some(now);
+        Ok("GNOME_KEYRING_CONTROL=/run/user/1000/keyring\n".to_string())
+    }
+    fn x_displays(&self) -> Option<Vec<u32>> {
+        self.0.displays.borrow().clone()
+    }
+    fn rerun(&self, _shim: &Path, args: &[String], _env: &[(String, String)]) -> Result<i32> {
+        self.0.reruns.borrow_mut().push(args.to_vec());
+        Ok(0)
     }
 }
 
@@ -441,6 +495,7 @@ impl Fixture {
             os: "macos".to_string(),
             isolated: true,
             answers: Box::new(answers.clone()),
+            overrides: Default::default(),
         };
         Fixture {
             root,

@@ -11,19 +11,36 @@ Every product is developed here (since 2026-11-20). The plans are
 [klug.toml](klug.toml). Each product keeps its files in
 `~/.klugutils/data/<t>` once migrated, else in its old folder.
 
-Run from this checkout (`./klug help` lists everything):
+Run from this checkout (`./klug help` lists everything). On any machine:
 
+- **The first time:** `./klug setup <products>`, e.g. on megabox
+  `./klug setup kludge ermine yoink issei pluck`. It selects them, then does
+  what `update` does. On Linux it makes or unlocks the login keyring first
+  when a product needs it (it asks your login password).
+- **Every time after:** `./klug update`. On `main` with nothing uncommitted
+  under products/ or tools/, it pulls (`git pull --ff-only`; offline it
+  carries on with what is here, diverged it stops), and when klug's own
+  source came in the new klug carries on. Then for every selected product:
+  moves an old folder still there (`migrate`), installs one chosen here but
+  missing, upgrades one whose code or pin changed; then `status`, and
+  `verify` against a snapshot taken first. It stops at the first failure
+  (run it again to carry on), and says "nothing to do" when nothing changed.
+  `--no-pull` skips the pull. On macOS it asks your login keychain password
+  once, at the terminal, so the new builds read their Keychain items with no
+  dialog (Enter on the empty line skips it).
+- A release is `main`, or a `klug-*` tag, with nothing uncommitted under
+  products/, tools/ or klug.toml; `setup`, `update` and `migrate` install
+  nothing else without `--allow-unreleased`. Work in progress lives on
+  branches.
+- `./klug keyring [--check]` (Linux): the login keyring the products keep
+  their store keys in, read without prompting; makes or unlocks it when it
+  is missing or locked.
 - `./klug plan migrate`: what `klug migrate` would do on this machine; changes nothing.
-- `./klug migrate`: once per machine. Builds, backs up, snapshots, then moves
-  each product's folder into `~/.klugutils/data/<t>` through its own
-  installer's `--migrate`, verifies, and cleans up. Run it again to carry on
-  after a failure. The backup, the old certificates and `~/.ply`'s link stay
-  for a rollback until `klug cleanup`.
-- `./klug update`: upgrades only the products whose code changed. It never
-  pulls; it says when the checkout is behind. On macOS it asks your login
-  keychain password (usually your Mac login password) once, at the terminal,
-  so the new builds read their Keychain items with no dialog (Enter on the
-  empty line skips it).
+- `./klug migrate`: what `setup`/`update` run for a product still in its old
+  folder. Builds, backs up, snapshots, then moves each product's folder into
+  `~/.klugutils/data/<t>` through its own installer's `--migrate`, verifies,
+  and cleans up. Run it again to carry on after a failure. The backup, the
+  old certificates and `~/.ply`'s link stay for a rollback until `klug cleanup`.
 - `./klug install [products]`: a new machine (it asks which), or one more product.
 - `./klug identity create | show | retire`: the one signing certificate.
 - `./klug grant --list`: each product's Keychain items and whether klug can
@@ -41,9 +58,12 @@ Run from this checkout (`./klug help` lists everything):
   `update` and `migrate` say when it is due.
 - `./klug status`, `plan`, `history`, `snapshot`, `verify`.
 
-On Linux there is no certificate and no password: each installer gets the
-session's `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and `DISPLAY` (run klug
-from a terminal in your X session, so a locked keyring can ask), and the store
-keys go to the Secret Service. An installer that exits 75 changed nothing and
+On Linux there is no certificate: each installer gets the session's
+`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and `DISPLAY` (run klug from a
+terminal in your X session), and the store keys go to the Secret Service. klug
+never runs the installer of a product that keeps its key there (Kludge, Issei,
+Ermine, Pluck; Yoink once it has a vault) while the login keyring is missing
+or locked: `install` and `migrate` stop and name `klug keyring`, `setup` and
+`update` run it. An installer that exits 75 changed nothing and
 asks to wait (Ply, while a plyd that can't switch to the new build holds
 shells): klug says so, goes on with the others, and tries it again next run.

@@ -9,6 +9,7 @@ pub mod grant;
 pub mod identity;
 pub mod install;
 pub mod keychain;
+pub mod keyring;
 pub mod layout;
 pub mod live;
 pub mod manifest;
@@ -17,6 +18,7 @@ pub mod plan;
 pub mod privacy;
 pub mod probe;
 pub mod registry;
+pub mod setup;
 pub mod snapshot;
 pub mod sync;
 pub mod update;
@@ -51,6 +53,10 @@ pub struct Ctx {
     pub isolated: bool,
     /// Where answers to klug's questions come from (stdin; scripted in tests).
     pub answers: Box<dyn Answers>,
+    /// Variables this run set for itself, over `env` and klug's own
+    /// environment (setup's DISPLAY when the inherited one names no X
+    /// server). Seen by [`Ctx::var`] and every child.
+    pub overrides: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 /// A source of answers, one line each.
@@ -122,6 +128,9 @@ impl Answers for Stdin {
 impl Ctx {
     /// A variable from `env`, else (unless isolated) from klug's environment.
     pub fn var(&self, key: &str) -> Option<String> {
+        if let Some((_, v)) = self.overrides.borrow().iter().rev().find(|(k, _)| k == key) {
+            return Some(v.clone());
+        }
         self.env
             .iter()
             .rev()
@@ -171,9 +180,24 @@ impl Ctx {
     }
 
     pub fn child_env(&self, cmd: &mut Command) {
-        for (k, v) in &self.env {
+        for (k, v) in self.env.iter().chain(self.overrides.borrow().iter()) {
             cmd.env(k, v);
         }
+    }
+
+    /// `env` with this run's overrides after it: what a child gets over
+    /// klug's own environment.
+    pub fn child_vars(&self) -> Vec<(String, String)> {
+        let mut v = self.env.clone();
+        v.extend(self.overrides.borrow().iter().cloned());
+        v
+    }
+
+    /// Sets `key` for the rest of this run, for klug and every child.
+    pub fn set_override(&self, key: &str, value: &str) {
+        self.overrides
+            .borrow_mut()
+            .push((key.to_string(), value.to_string()));
     }
 }
 
@@ -182,6 +206,29 @@ klug: install the klugutils tenants, only what changed
 
 usage: klug <command> [args]
 
+  setup [t...]             the one command for a machine, first time: selects these
+                           tenants, then does what update does. `./klug setup kludge
+                           ermine yoink issei pluck` on a new or half-moved machine
+  update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased]
+                           every time after: on main with nothing uncommitted under
+                           products/ or tools/, `git pull --ff-only` (offline: carries
+                           on with what is here; diverged: stops; when klug's own
+                           source came in, the new klug carries on); then, for every
+                           selected tenant: moves an old folder still there (migrate),
+                           installs one chosen here but missing, upgrades one whose
+                           code or pin changed, adopts one installed outside klug at
+                           its pin; then status, and verify against a snapshot taken
+                           before. Stops at the first failure; run it again to carry
+                           on. Nothing changed: says so and exits 0. Linux: the login
+                           keyring step below runs inline when a tenant needs it, and
+                           a DISPLAY with no X server is replaced by the only one
+  keyring [--check]        Linux: the login keyring the products keep their store keys
+                           in (the session bus, the Secret Service, the default
+                           collection, the daemons, a dialog up), read without
+                           prompting. Missing or locked: asks your login password
+                           (twice to make it) and runs gnome-keyring-daemon --replace
+                           --unlock --components=secrets with it on stdin. --check
+                           only reports: exit 0 ready, 1 not
   status [--json]          each tenant: selected, installed, pinned, changed, state
   select <t...>            install these tenants on this machine
   deselect <t...>          leave these tenants alone on this machine
@@ -192,13 +239,10 @@ usage: klug <command> [args]
                            run the plan through each tenant's scripts/install.sh; on a
                            machine with nothing installed, asks which products first.
                            A new product starts in <root>/data/<t>
-  migrate [t...] [--allow-untagged]
+  migrate [t...] [--allow-unreleased]
                            once per machine: move each installed product's folder into
                            <root>/data/<t> through its installer's --migrate, after a
                            build, a backup and a snapshot; run again to carry on
-  update [--fetch] [--dry-run]
-                           upgrade the installed products whose products/<t> changed;
-                           never pulls (--fetch fetches, to say how far behind it is)
   identity create|show|retire
                            the one signing certificate, klugutils-codesign, and the
                            old per-product ones (retire asks before removing any)
@@ -244,6 +288,16 @@ usage: klug <command> [args]
   snapshot [name]          record the visible surface (default name before-<date>)
   verify [name]            compare the surface with a snapshot (default the newest)
   sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
+
+A release is main, or a klug-* tag, with nothing uncommitted under products/,
+tools/ or klug.toml (untracked files don't count): setup, update and migrate
+install nothing else unless given --allow-unreleased (--allow-untagged is the
+old name). Work in progress lives on branches.
+
+On Linux, install, migrate, update and setup never run the installer of a
+tenant that keeps its store key in the login keyring (Kludge, Issei, Ermine,
+Pluck; Yoink once it has a vault) while there is no unlocked default
+collection: they stop first and name `klug keyring` (setup and update run it).
 
 An installer that exits 75 changed nothing and asks to wait (Ply on Linux, while
 a plyd that can't switch to the new build in place holds shells): install,
@@ -360,9 +414,14 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             remind(ctx, out, r)
         }
         "update" => {
-            let r = update::command(ctx, out, rest);
+            let r = setup::update(ctx, out, rest);
             remind(ctx, out, r)
         }
+        "setup" => {
+            let r = setup::setup(ctx, out, rest);
+            remind(ctx, out, r)
+        }
+        "keyring" => keyring::command(ctx, out, rest),
         "cleanup" => cleanup::command(ctx, out, rest),
         "privacy" => privacy::command(ctx, out, rest),
         "doctor" => doctor::command(ctx, out, rest),
@@ -401,7 +460,7 @@ fn remind(ctx: &Ctx, out: &mut dyn Write, r: Result<i32>) -> Result<i32> {
     r
 }
 
-fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
+pub(crate) fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open_read(&ctx.klug_home)?;
     let mut rows = Vec::new();
@@ -453,7 +512,7 @@ fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn select(ctx: &Ctx, out: &mut dyn Write, ts: &[String], on: bool) -> Result<i32> {
+pub(crate) fn select(ctx: &Ctx, out: &mut dyn Write, ts: &[String], on: bool) -> Result<i32> {
     let m = Manifest::load(&ctx.repo)?;
     for t in ts {
         let tenant = m.get(t)?;

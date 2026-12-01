@@ -553,16 +553,22 @@ fn preflight_refuses_and_changes_nothing() {
         }
     };
 
+    // A feature branch is not what installs.
+    git_in(&f.ctx.repo, &h, &["checkout", "-q", "-b", "feature"]);
     let (code, out) = f.klug(&["migrate"]);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("HEAD is not at a klug-* tag"), "{out}");
+    assert!(
+        out.contains("HEAD is on branch feature, not main: main is what installs (`git checkout main`); --allow-unreleased migrates it anyway; nothing was changed"),
+        "{out}"
+    );
     nothing_changed(&f);
 
+    // Exactly at a klug-* tag is a release, whatever the branch.
     git_in(&f.ctx.repo, &h, &["tag", "klug-2026.11.20"]);
     f.set_env("FAKE_BUILD_FAIL", "kludge");
     let (code, out) = f.klug(&["migrate"]);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("tag: at klug-2026.11.20"), "{out}");
+    assert!(out.contains("release: at klug-2026.11.20"), "{out}");
     assert!(out.contains("kludge does not build"), "{out}");
     nothing_changed(&f);
     f.clear_env("FAKE_BUILD_FAIL");
@@ -833,6 +839,7 @@ fn adopt_points_an_old_layout_product_below_its_pin_at_migrate() {
 fn plan_migrate_prints_every_step_and_changes_nothing() {
     let f = fixture();
     seed(&f);
+    git_in(&f.ctx.repo, f.home(), &["checkout", "-q", "-b", "feature"]);
     let before = tree(&f.root);
     let out = f.ok(&["plan", "migrate"]);
     assert_eq!(
@@ -844,7 +851,7 @@ fn plan_migrate_prints_every_step_and_changes_nothing() {
     for want in [
         "1. detect",
         "kludge  8.8.0          moves ~/.kludge -> ",
-        "tag: FAILS: HEAD is not at a klug-* tag",
+        "release: FAILS: HEAD is on branch feature, not main",
         "build: (cd products/issei && sh -c",
         "the backup needs about",
         "identity: skipped (KLUG_SCRATCH=1",
@@ -861,7 +868,7 @@ fn plan_migrate_prints_every_step_and_changes_nothing() {
         "remove ~/.kludge once it is empty",
         "remove ~/.config/dhishumb/recovery.pub",
         "the ~/.ply -> ",
-        "migrate would refuse: not at a klug-* tag",
+        "migrate would refuse: not a release (main, or a klug-* tag)",
     ] {
         assert!(out.contains(want), "missing {want:?} in:\n{out}");
     }
@@ -1427,4 +1434,364 @@ fn the_cleanup_reminder_comes_at_seven_days_and_migrate_says_when() {
     assert!(f.ok(&["migrate", "--allow-untagged"]).contains(line));
     // --json stays JSON.
     f.status();
+}
+
+// ---------------------------------------------------------------- setup, keyring
+
+/// Linux, on a session bus, with one X server (:1).
+fn linux(f: &mut Fixture) {
+    f.ctx.os = "linux".to_string();
+    f.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
+    f.set_env("DISPLAY", ":1");
+    *f.fake.displays.borrow_mut() = Some(vec![1]);
+}
+
+/// megabox before its install (2026-11-27): Ply installed by klug in the
+/// new layout; Kludge's and Ermine's data in their old folders with their
+/// binaries set aside; nothing of Yoink, Issei, Pluck; Tatami's files
+/// there but deselected, like the other six.
+fn megabox(f: &Fixture) {
+    let h = f.home();
+    for t in ["kludge", "issei", "tatami", "ermine", "yoink", "pluck"] {
+        f.ok(&["deselect", t]);
+    }
+    f.ok(&["install", "ply"]);
+    write(&h.join(".kludge/kludge.db"), "kludge 5.5.0 plaintext\n");
+    write(&h.join(".ermine/config.toml"), "ermine = 3.5\n");
+    write(&h.join(".config/tatami/config.toml"), "tatami = 1\n");
+    write(&h.join(".config/wm/rc"), "wm\n");
+    write(&h.join(".xinitrc"), "exec dwm\n");
+}
+
+/// Tatami's files, byte for byte.
+fn tatami_files(f: &Fixture) -> Vec<(PathBuf, Vec<u8>)> {
+    let h = f.home();
+    [".config/tatami/config.toml", ".config/wm/rc", ".xinitrc"]
+        .iter()
+        .map(|p| (h.join(p), std::fs::read(h.join(p)).unwrap()))
+        .collect()
+}
+
+fn order_lines(f: &Fixture) -> Vec<String> {
+    std::fs::read_to_string(f.home().join("order"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+const FIVE: [&str; 6] = ["setup", "kludge", "ermine", "yoink", "issei", "pluck"];
+
+#[test]
+fn setup_on_linux_moves_the_old_folders_before_installing_the_rest() {
+    let mut f = fixture();
+    // As klug.toml: Pluck requires Kludge and Issei (the table is last).
+    f.manifest(&format!(
+        "{}requires = {{ kludge = \">=8.8.0\", issei = \">=3.3.0\" }}\n",
+        manifest()
+    ));
+    f.commit("pluck requires kludge and issei");
+    linux(&mut f);
+    megabox(&f);
+    // Their Ply shells kept DISPLAY=:0; only X1 is there.
+    f.set_env("DISPLAY", ":0");
+    let tatami = tatami_files(&f);
+
+    let out = f.ok(&FIVE);
+    assert_eq!(
+        order_lines(&f),
+        [
+            "ply install",
+            "kludge migrate",
+            "ermine migrate",
+            "issei install",
+            "yoink install",
+            "pluck install"
+        ],
+        "{out}"
+    );
+    for want in [
+        "== 1. the code",
+        "pull: not pulling: main has no upstream branch",
+        "release: main at ",
+        "selected: kludge ermine yoink issei pluck",
+        "display: DISPLAY=:0 has no X server here (no /tmp/.X11-unix/X0); the installers get DISPLAY=:1, the only one",
+        "== 2. the plan",
+        "migrate: kludge ermine (old folder still there",
+        "== 3. the login keyring (kludge ermine issei pluck need it)",
+        "login keyring: unlocked",
+        "== 4. migrate kludge ermine",
+        "== 5. install and upgrade",
+        "== 6. status",
+        "== 7. verify against setup-20",
+        " 0 failures",
+        "klug setup: done; every selected product is current",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in:\n{out}");
+    }
+    // Kludge moves first: the plan does not also show it as a fresh
+    // install "required by pluck".
+    let plan = &out[out.find("== 2. the plan").unwrap()..out.find("== 3.").unwrap()];
+    assert!(
+        plan.contains("klug plan: 3 to install, in this order:\n  1. issei ")
+            && !plan.contains("kludge  none"),
+        "{plan}"
+    );
+    // The installers got the display that is there.
+    let session = std::fs::read_to_string(f.home().join("session-issei")).unwrap();
+    assert!(session.trim_end().ends_with("DISPLAY=:1"), "{session}");
+    // Moved, installed, and Tatami (never selected) untouched.
+    assert!(data(&f, "kludge").join("kludge.db").is_file());
+    assert!(data(&f, "ermine").join("config.toml").is_file());
+    assert!(!f.home().join(".kludge").exists());
+    assert_eq!(tatami_files(&f), tatami, "{out}");
+    assert!(!f.ran("tatami"));
+    for t in ["ply", "kludge", "ermine", "yoink", "issei", "pluck"] {
+        assert_eq!(f.state(t).0, "ok", "{t}");
+    }
+    assert_eq!(f.state("tatami").0, "never");
+
+    // Again: nothing to do, quickly; nothing runs, nothing is snapshot.
+    let snaps = std::fs::read_dir(root(&f).join("snapshots"))
+        .unwrap()
+        .count();
+    let again = f.ok(&["setup"]);
+    assert!(
+        again.contains("klug setup: nothing to do: every selected product is current"),
+        "{again}"
+    );
+    assert_eq!(order_lines(&f).len(), 6, "{again}");
+    assert_eq!(
+        std::fs::read_dir(root(&f).join("snapshots"))
+            .unwrap()
+            .count(),
+        snaps
+    );
+    let again = f.ok(&["update"]);
+    assert!(again.contains("klug update: nothing to do"), "{again}");
+    assert_eq!(tatami_files(&f), tatami);
+}
+
+#[test]
+fn without_the_login_keyring_no_installer_runs_and_klug_keyring_is_named() {
+    let mut f = fixture();
+    linux(&mut f);
+    megabox(&f);
+    *f.fake.collection.borrow_mut() = Some(klug::probe::Collection::Missing);
+    let before = order_lines(&f);
+
+    let (code, out) = f.klug(&["install", "issei", "pluck"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("klug install: stopped before running any installer: issei pluck keep their store key in the login keyring, and there is none here (no default collection). `./klug keyring` makes or unlocks it"),
+        "{out}"
+    );
+    let (code, out) = f.klug(&["migrate", "kludge", "ermine"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("preflight: kludge ermine keep their store key in the login keyring, and there is none here (no default collection). `./klug keyring` makes or unlocks it"),
+        "{out}"
+    );
+    assert!(out.contains("nothing was changed"), "{out}");
+    // A Yoink with a vault needs it too; one with none doesn't.
+    write(&f.home().join(".yoink/vault.yoink"), "vault\n");
+    let (code, out) = f.klug(&["migrate", "yoink"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("yoink keeps its store key"), "{out}");
+    std::fs::remove_dir_all(f.home().join(".yoink")).unwrap();
+
+    // setup asks for the password; no answer (Enter) changes nothing.
+    let (code, out) = f.klug(&FIVE);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("the login keyring is not ready: there is none here"),
+        "{out}"
+    );
+    assert!(
+        out.contains("klug setup: stopped: the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why). Run `./klug setup` again once it is fixed"),
+        "{out}"
+    );
+    assert!(f.fake.unlocks.borrow().is_empty());
+    assert_eq!(order_lines(&f), before, "an installer ran:\n{out}");
+    assert!(f.home().join(".kludge/kludge.db").is_file());
+    assert!(!data(&f, "kludge").exists());
+
+    // Ply keeps a key file without it: its install goes on.
+    std::fs::remove_file(f.home().join("bin/ply")).unwrap();
+    f.ok(&["install", "ply"]);
+}
+
+#[test]
+fn setup_makes_the_keyring_with_the_password_typed_twice_then_installs() {
+    let mut f = fixture();
+    linux(&mut f);
+    megabox(&f);
+    *f.fake.collection.borrow_mut() = Some(klug::probe::Collection::Missing);
+    f.answer(&["hunter2", "hunter3", "hunter2", "hunter2"]);
+    let out = f.ok(&FIVE);
+    assert!(
+        out.contains("klug keyring: the two did not match; nothing was changed"),
+        "{out}"
+    );
+    assert!(
+        out.contains("with one that has your Login keyring made with your login password"),
+        "{out}"
+    );
+    assert!(out.contains("klug keyring: Login is unlocked"), "{out}");
+    assert_eq!(*f.fake.unlocks.borrow(), ["hunter2"]);
+    // The password is never printed.
+    assert!(!out.contains("hunter"), "{out}");
+    assert!(out.contains("klug setup: done"), "{out}");
+    assert_eq!(f.state("pluck").0, "ok");
+}
+
+#[test]
+fn klug_keyring_checks_unlocks_and_says_when_the_password_is_wrong() {
+    use klug::probe::Collection;
+    let mut f = fixture();
+    // macOS: nothing to do.
+    let out = f.ok(&["keyring"]);
+    assert!(
+        out.contains("klug keyring: nothing to do on macos"),
+        "{out}"
+    );
+    linux(&mut f);
+    let out = f.ok(&["keyring", "--check"]);
+    assert!(
+        out.contains("login keyring: the default collection is unlocked"),
+        "{out}"
+    );
+    assert!(out.contains("klug keyring: ready"), "{out}");
+    let out = f.ok(&["keyring"]);
+    assert!(out.contains("nothing to do"), "{out}");
+    assert_eq!(f.fake.keyring_reads.get(), 2);
+
+    // Locked, with a Login keyring file: one try each, no second typing.
+    *f.fake.collection.borrow_mut() = Some(Collection::Locked);
+    *f.fake.keyring_password.borrow_mut() = Some("right".to_string());
+    write(&f.home().join(".local/share/keyrings/login.keyring"), "x");
+    let (code, out) = f.klug(&["keyring", "--check"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("klug keyring: not ready: it is locked; `./klug keyring` makes or unlocks it"),
+        "{out}"
+    );
+    assert!(f.fake.unlocks.borrow().is_empty());
+    f.answer(&["wrong1", "wrong2", "wrong3"]);
+    let (code, out) = f.klug(&["keyring"]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(f.fake.unlocks.borrow().len(), 3, "{out}");
+    assert!(
+        out.contains("that password did not unlock Login: it stays locked; try again"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Login is still locked. It takes the password it was made with"),
+        "{out}"
+    );
+    assert!(!out.contains("again: "), "{out}");
+    // Bounded: a few seconds of polling per try, never more.
+    assert!(f.fake.slept.get() <= 30, "slept {}", f.fake.slept.get());
+    f.answer(&["wrong", "right"]);
+    let out = f.ok(&["keyring"]);
+    assert!(
+        out.contains("klug keyring: Login is unlocked (gnome-keyring-daemon, pid 4242)"),
+        "{out}"
+    );
+    assert_eq!(f.fake.unlocks.borrow().len(), 5);
+
+    // An empty password, a dialog up, another Secret Service: nothing runs.
+    *f.fake.collection.borrow_mut() = Some(Collection::Locked);
+    f.answer(&[""]);
+    let (code, out) = f.klug(&["keyring"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("an empty password would leave the keyring unencrypted"),
+        "{out}"
+    );
+    f.fake.prompters.borrow_mut().push(777);
+    let (code, out) = f.klug(&["keyring"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("keyring dialog: UP now (gcr-prompter, pid 777)"),
+        "{out}"
+    );
+    assert!(out.contains("answer or cancel it"), "{out}");
+    assert_eq!(f.fake.unlocks.borrow().len(), 5);
+    f.fake.prompters.borrow_mut().clear();
+    // No session bus: nothing to ask.
+    f.clear_env("DBUS_SESSION_BUS_ADDRESS");
+    let (code, out) = f.klug(&["keyring", "--check"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("there is no session bus"), "{out}");
+}
+
+#[test]
+fn a_setup_that_failed_carries_on_when_run_again() {
+    let mut f = fixture();
+    linux(&mut f);
+    megabox(&f);
+    f.set_env("FAKE_FAIL", "yoink");
+    let (code, out) = f.klug(&FIVE);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("klug: yoink failed"), "{out}");
+    assert!(out.contains("not run: pluck"), "{out}");
+    assert!(
+        out.contains("klug setup: stopped: the install did not finish (the lines above say why). Run `./klug setup` again once it is fixed"),
+        "{out}"
+    );
+    assert!(data(&f, "kludge").is_dir() && data(&f, "ermine").is_dir());
+    f.clear_env("FAKE_FAIL");
+    let out = f.ok(&["setup"]);
+    // The moved two are not moved again; it carries on from yoink (the
+    // failed run's yoink line is its installer starting, then failing).
+    assert_eq!(
+        order_lines(&f)[1..],
+        [
+            "kludge migrate",
+            "ermine migrate",
+            "issei install",
+            "yoink install",
+            "yoink install",
+            "pluck install"
+        ],
+        "{out}"
+    );
+    assert!(out.contains("klug setup: done"), "{out}");
+}
+
+/// megabox: its first migrate (Ply, 2026-11-27) took the snapshot every
+/// later migrate verifies against. A change made since outside klug fails
+/// that verify although Kludge and Ermine moved; setup goes on (its own
+/// verify, against the snapshot it took first, is the one that counts).
+#[test]
+fn setup_goes_on_when_only_migrates_old_snapshot_differs() {
+    let mut f = fixture();
+    linux(&mut f);
+    megabox(&f);
+    write(&data(&f, "ply").join("old-notes.txt"), "notes\n");
+    f.ok(&["migrate", "ply"]);
+    // Removed by hand since that snapshot: its verify fails on it.
+    std::fs::remove_file(data(&f, "ply").join("old-notes.txt")).unwrap();
+    let out = f.ok(&FIVE);
+    assert!(out.contains("verify found differences"), "{out}");
+    assert!(
+        out.contains("kludge ermine moved; migrate's verify, against the snapshot its first run took, found differences"),
+        "{out}"
+    );
+    assert!(out.contains("klug setup: done"), "{out}");
+    assert_eq!(f.state("pluck").0, "ok");
+
+    // A migrate that failed for real still stops setup.
+    let mut g = fixture();
+    linux(&mut g);
+    megabox(&g);
+    g.set_env("FAKE_FAIL", "ermine");
+    let (code, out) = g.klug(&FIVE);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("klug setup: stopped: the migrate did not finish"),
+        "{out}"
+    );
+    assert!(!g.ran("issei"), "{out}");
 }
