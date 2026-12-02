@@ -6,6 +6,13 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.16.2] — 2026-12-02
+
+### Fixed
+
+- **Linux (X11): the fullscreen key goes by what is on screen.** Ermine, Pluck and Tatami now take a fullscreen window out of fullscreen when a new window opens over it. Ply never noticed: winit keeps its own record of whether the window is fullscreen and never checks it against the X server, so the first ctrl+super+f afterwards changed nothing and it took a second press. The key now asks the X server what the window really is, with a 250 ms bound (past it, winit's word as before), and one press always toggles what you see. macOS and Wayland are unchanged.
+- **A fullscreen window stays fullscreen when plyd is upgraded in place.** The window that re-executes itself on the new `ply` now comes back fullscreen, in the same kind on macOS (native or overlay), and leaving fullscreen takes it back to the tile, or the size and place, it had before. Only a window that had the keyboard comes back fullscreen, since going fullscreen can move the keyboard. A window someone else had taken out of fullscreen comes back out. The first upgrade from 3.16.1 cannot carry it; the next one does.
+
 ## [3.16.1] — 2026-11-27
 
 ### Fixed
