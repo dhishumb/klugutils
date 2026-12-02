@@ -16,6 +16,9 @@ objc2 = "0.6"
 # already in the tree through winit.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11-dl = "2.21"
+# The window's real `_NET_WM_STATE` (`wm_state`), on a pure-Rust connection
+# that returns errors instead of exiting; already in the tree through winit.
+x11rb = { version = "0.13", default-features = false }
 
 [dependencies]
 ply-core = { workspace = true }

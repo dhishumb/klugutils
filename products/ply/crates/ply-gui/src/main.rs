@@ -23,6 +23,7 @@ mod selection;
 mod sidebar;
 mod tabflash;
 mod whichkey;
+mod wm_state;
 
 use app::{App, INITIAL_COLS, INITIAL_ROWS, UserEvent};
 use std::sync::Arc;

@@ -3636,7 +3636,18 @@ impl State {
             // included, in the current Space, the desktop still showing
             // through.
             Action::ToggleFullscreen => {
-                let native_on = self.window.fullscreen().is_some();
+                // On X11 the window manager's word, not winit's copy: another
+                // program may have taken the window out of fullscreen (or put
+                // it in) since winit last asked. Off X11, `None`: winit's word.
+                let winit_on = self.window.fullscreen().is_some();
+                let real_on = crate::wm_state::x11_fullscreen(&self.window);
+                if real_on.is_some_and(|on| on != winit_on) {
+                    tracing::info!(
+                        winit_on,
+                        real_on = ?real_on,
+                        "fullscreen: the window manager changed it behind winit's back"
+                    );
+                }
                 #[cfg(target_os = "macos")]
                 let simple_on = {
                     use winit::platform::macos::WindowExtMacOS;
@@ -3644,17 +3655,19 @@ impl State {
                 };
                 #[cfg(not(target_os = "macos"))]
                 let simple_on = false;
-                let step = fullscreen_step(
+                let (step, calls) = fullscreen_plan(
                     self.fullscreen,
                     cfg!(target_os = "macos"),
-                    native_on,
+                    winit_on,
+                    real_on,
                     simple_on,
                 );
+                for &on in calls {
+                    self.window
+                        .set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+                }
                 match step {
-                    FullscreenStep::EnterNative => self
-                        .window
-                        .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
-                    FullscreenStep::ExitNative => self.window.set_fullscreen(None),
+                    FullscreenStep::EnterNative | FullscreenStep::ExitNative => {}
                     FullscreenStep::EnterOverlay | FullscreenStep::ExitOverlay => {
                         #[cfg(target_os = "macos")]
                         {
@@ -6779,6 +6792,38 @@ fn fullscreen_step(
     }
 }
 
+/// The fullscreen action, whole: the step, from the window manager's word
+/// (`real_on`, X11 only) where there is one and winit's (`winit_on`) where
+/// not, and the `set_fullscreen` calls that make it.
+fn fullscreen_plan(
+    mode: ply_config::Fullscreen,
+    macos: bool,
+    winit_on: bool,
+    real_on: Option<bool>,
+    overlay_on: bool,
+) -> (FullscreenStep, &'static [bool]) {
+    let step = fullscreen_step(mode, macos, real_on.unwrap_or(winit_on), overlay_on);
+    (step, native_calls(step, winit_on))
+}
+
+/// The `set_fullscreen` calls (`true`: borderless, `false`: none) that take
+/// the window `step` when winit believes it is fullscreen (`winit_on`).
+/// winit drops a call that matches what it believes (`set_fullscreen_inner`
+/// returns early when old == new), so where its belief is stale (`step`
+/// was chosen from the window manager's word) the first call only brings
+/// winit's copy round (a no-op request to the window manager, which is
+/// already there), and the second is the one that acts. Where they agree,
+/// as they always do off X11, it is the one call it always was.
+fn native_calls(step: FullscreenStep, winit_on: bool) -> &'static [bool] {
+    match (step, winit_on) {
+        (FullscreenStep::EnterNative, false) => &[true],
+        (FullscreenStep::EnterNative, true) => &[false, true],
+        (FullscreenStep::ExitNative, true) => &[false],
+        (FullscreenStep::ExitNative, false) => &[true, false],
+        (FullscreenStep::EnterOverlay | FullscreenStep::ExitOverlay, _) => &[],
+    }
+}
+
 /// Which group's sidebar should be up: the ⌘t / ⌘s group being in, at
 /// the terminal (not under a picker or the palette), with `tab_bar =
 /// "sidebar"` — or with any tab bar when the `sessions` action opened it.
@@ -8401,6 +8446,69 @@ mod tests {
         // The setting changed while full: out of the one it is in.
         assert_eq!(fullscreen_step(Native, true, false, true), ExitOverlay);
         assert_eq!(fullscreen_step(Overlay, true, true, false), ExitNative);
+    }
+
+    /// One press acts on what the window manager says the window is, even
+    /// where winit's copy is stale: another program took it out of
+    /// fullscreen (Pluck, Ermine, Tatami) or put it in. The calls are what
+    /// `set_fullscreen` gets, in order (`true`: borderless); winit drops a
+    /// call that matches its copy, so the last call is the one that acts
+    /// and an earlier one only brings winit's copy round.
+    #[test]
+    fn the_fullscreen_action_goes_on_the_window_managers_word() {
+        use FullscreenStep::*;
+        use ply_config::Fullscreen::{Native, Overlay};
+        // (real, winit) -> (step, calls), on Linux with either setting.
+        let table: [(Option<bool>, bool, FullscreenStep, &[bool]); 6] = [
+            // They agree: the one call it always was.
+            (Some(false), false, EnterNative, &[true]),
+            (Some(true), true, ExitNative, &[false]),
+            // Taken out behind winit's back: in again, in one press.
+            (Some(false), true, EnterNative, &[false, true]),
+            // Put in behind winit's back: out again, in one press.
+            (Some(true), false, ExitNative, &[true, false]),
+            // No word from the X server (Wayland, no answer in time):
+            // winit's, as before.
+            (None, false, EnterNative, &[true]),
+            (None, true, ExitNative, &[false]),
+        ];
+        for mode in [Native, Overlay] {
+            for (real, winit, step, calls) in table {
+                assert_eq!(
+                    fullscreen_plan(mode, false, winit, real, false),
+                    (step, calls),
+                    "{mode:?} real {real:?} winit {winit}"
+                );
+                // The call that acts is the toggle of what is on screen,
+                // and only a call winit won't drop comes before it.
+                let shown = real.unwrap_or(winit);
+                assert_eq!(calls.last(), Some(&!shown));
+                if let [first, _] = calls {
+                    assert_ne!(*first, winit, "winit would drop it");
+                }
+            }
+        }
+    }
+
+    /// macOS never has the X server's word, so its plan is the one it had
+    /// before there was one: the step from winit's copy, one call or none.
+    #[test]
+    fn macos_fullscreen_plan_is_unchanged() {
+        use ply_config::Fullscreen::{Native, Overlay};
+        for mode in [Native, Overlay] {
+            for winit in [false, true] {
+                for overlay in [false, true] {
+                    let (step, calls) = fullscreen_plan(mode, true, winit, None, overlay);
+                    assert_eq!(step, fullscreen_step(mode, true, winit, overlay));
+                    let want: &[bool] = match step {
+                        FullscreenStep::EnterNative => &[true],
+                        FullscreenStep::ExitNative => &[false],
+                        _ => &[],
+                    };
+                    assert_eq!(calls, want, "{mode:?} winit {winit} overlay {overlay}");
+                }
+            }
+        }
     }
 
     /// The `sessions` action (Cmd+o, the palette's `sessions`, zellij's
