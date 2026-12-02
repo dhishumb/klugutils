@@ -399,6 +399,19 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   Chromium. `glib_pump` iterates the context after every pump and a poller thread watches the
   context's fds to wake the loop. The poller must re-poll after a timeout, not wait for a new fd-set
   generation (that only comes with pumps, which stop when CEF is idle).
+- Linux/X11: dwm gives a new tiled window the keyboard while a fullscreen window stays
+  above it (megabox 2026-12-01: Ermine launched from Pluck over a fullscreen Ply was
+  invisible and took every key; the desktop looked frozen). On `Focused(true)` the shell
+  checks whether one managed window covers its top-level whole (`cover.rs`,
+  `platform::covered_by`); if so it sets `WM_HINTS` input = False (dwm then does not
+  focus it again), gives X's focus to that window, skips `focus_page`, and re-checks every
+  500 ms until uncovered (`yield_if_covered`). Process titles: CEF's single binary does not
+  retitle zygote children, so the GPU process and renderers show as `--type=zygote` in
+  `ps` (count them, do not look for `--type=renderer`).
+- Linux: the start is watched (`startup.rs`): Chromium up, first browser created and first
+  chrome frame within 40 s (`ERMINE_STARTUP_TIMEOUT`), else the reason is logged and the
+  process quits (exit 3). Lines with target `crate::NOTICE` are logged without `RUST_LOG`;
+  stdout/stderr on `/dev/null` (Pluck's spawn) are pointed at `ermine.log`.
 - Linux: force `RuntimeStyle::ALLOY` (parity with macOS); CEF's `set_focus(1)` is a no-op when it
   thinks it already has focus, so `platform::focus_child` sets X focus on Chromium's innermost window.
 - egui: force `raw_input.focused = true`; otherwise egui drops the text edit's focus whenever winit

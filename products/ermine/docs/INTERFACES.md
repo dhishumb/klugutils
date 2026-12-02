@@ -342,7 +342,8 @@ on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
 `ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused)
 (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
-`ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
+`ERMINE_BENCH_LISTS` (a benchmark's input), `ERMINE_STARTUP_TIMEOUT` (Linux: seconds the
+start may take before its watchdog ends it, `0` = off), and `RUST_LOG` filters.
 
 ## Pages
 

@@ -77,6 +77,10 @@ use world::{Doc, Eval};
 const CEF_HEARTBEAT: Duration = Duration::from_millis(1000 / 30);
 /// How long after CEF's last schedule request we keep the heartbeat running.
 const CEF_ACTIVE_WINDOW: Duration = Duration::from_secs(1);
+/// X11: how often a window that left the keyboard to a covering one looks again
+/// (`Shell::yield_if_covered`).
+#[cfg(target_os = "linux")]
+const YIELD_RECHECK: Duration = Duration::from_millis(500);
 
 /// Chrome layout in logical points.
 pub const TABBAR_H: f32 = 26.0;
@@ -754,6 +758,13 @@ pub struct Shell {
     /// Process start, for the startup budget log lines.
     started: Instant,
     first_frame_logged: bool,
+    /// The first tab (or the restored session) opened: until then a quit saves no session,
+    /// since an empty one would replace the one waiting to be restored.
+    initial_tabs_opened: bool,
+    /// X11: top-levels that left the keyboard to a window covering them
+    /// (`yield_if_covered`), re-checked until uncovered.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    keyboard_yielded: Vec<u32>,
     /// A frame is being drawn: what changes now is in it, so no further redraw is asked.
     painting: bool,
     /// The completion menu for the current command line, in command mode.
@@ -921,6 +932,8 @@ impl Shell {
             timers: Vec::new(),
             started: Instant::now(),
             first_frame_logged: false,
+            initial_tabs_opened: false,
+            keyboard_yielded: Vec::new(),
             painting: false,
             completion: None,
             completion_cache: None,
@@ -1123,6 +1136,7 @@ impl Shell {
             }
             UserEvent::CefReady => {
                 self.cef_ready = true;
+                crate::startup::reached(crate::startup::Stage::CefReady);
                 discard::watch_memory_pressure();
                 // The sandbox verdict once the first renderer runs (`hardening.rs`).
                 crate::hardening::read_switches();
@@ -1201,6 +1215,7 @@ impl Shell {
                     // not when CEF reports the browser.
                     BrowserEvent::Created { id } => {
                         tracing::trace!(id, "browser created");
+                        crate::startup::reached(crate::startup::Stage::Browser);
                         // X11: a pane created hidden is hidden now (`create_pane`).
                         if cfg!(target_os = "linux") {
                             self.relayout();
@@ -1440,6 +1455,12 @@ impl Shell {
             // window manager gave the focus to another window, must not take it back
             // (`platform::holds_focus`: that was a focus fight with dwm and a keyring dialog).
             WindowEvent::Focused(true) => {
+                // X11: focused while another window covers all of it (dwm, a fullscreen
+                // window above): the keyboard goes back to the window the person sees.
+                #[cfg(target_os = "linux")]
+                if self.yield_if_covered(&window) {
+                    return;
+                }
                 if self.core.modeman.mode != KeyMode::Command
                     && !windows::focus_bounce(self.win_id)
                     && platform::holds_focus(&window)
@@ -1489,6 +1510,7 @@ impl Shell {
                 tracing::debug!(target: "ermine_perf", us = started.elapsed().as_micros() as u64, "frame");
                 if !self.first_frame_logged {
                     self.first_frame_logged = true;
+                    crate::startup::reached(crate::startup::Stage::Frame);
                     tracing::info!(
                         "first chrome frame {:?} after start",
                         self.started.elapsed()
@@ -1608,6 +1630,7 @@ impl Shell {
         }
         let url = explicit_url.unwrap_or_else(|| self.start_page());
         if restored || self.open_tab(&url, false, 0) {
+            self.initial_tabs_opened = true;
             // Every further URL gets its own tab, in order, the last one current (as
             // qutebrowser does).
             for u in more_urls {
@@ -2222,6 +2245,16 @@ impl Shell {
         if self.tabs.get(self.current).is_none() {
             return;
         }
+        // A covered window left the keyboard to the one in front (`yield_if_covered`):
+        // taking it back here (CEF's `set_focus` sets X's focus too) would undo that.
+        #[cfg(target_os = "linux")]
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|w| self.keyboard_yielded.contains(&platform::top_level(w)))
+        {
+            return;
+        }
         tracing::trace!(id = self.current_id(), "focus page");
         windows::page_focused(self.win_id);
         if let Some(id) = self.current_id() {
@@ -2230,6 +2263,57 @@ impl Shell {
         if let Some(host) = self.host() {
             host.set_focus(1);
             platform::focus_child(host.window_handle());
+        }
+    }
+
+    /// X11: `window` has the keyboard but another window covers all of it (`crate::cover`:
+    /// dwm gives a new tiled window the focus and leaves a fullscreen one above it, so
+    /// Ermine was invisible and took every key while the window in front looked frozen).
+    /// Leave the keyboard to that window: `WM_HINTS` input = False (dwm then does not
+    /// focus us again), X's focus to the covering window, one line in the log. Checked
+    /// again every [`YIELD_RECHECK`] until nothing covers the window; then it takes input
+    /// again (the window manager gives it the focus the next time it is chosen).
+    #[cfg(target_os = "linux")]
+    fn yield_if_covered(&mut self, window: &Window) -> bool {
+        let top = platform::top_level(window);
+        let Some((cover, class)) = platform::covered_by(top) else {
+            return false;
+        };
+        platform::set_input_hint(top, false);
+        platform::give_focus(cover);
+        if !self.keyboard_yielded.contains(&top) {
+            tracing::info!(
+                target: crate::NOTICE,
+                "window: opened under another window (0x{cover:x} {class:?}) that covers all of \
+                 it, so the keyboard stays with that one; Ermine shows and takes keys once \
+                 it is uncovered (take that window out of fullscreen, or switch to Ermine)"
+            );
+            if self.keyboard_yielded.is_empty() {
+                self.call_after(YIELD_RECHECK, Self::recheck_yielded);
+            }
+            self.keyboard_yielded.push(top);
+        }
+        true
+    }
+
+    /// See [`Self::yield_if_covered`]: a yielded window that nothing covers any more (or
+    /// that is gone) takes input again.
+    #[cfg(target_os = "linux")]
+    fn recheck_yielded(&mut self) {
+        self.keyboard_yielded
+            .retain(|&top| match platform::covered_by(top) {
+                Some(_) => true,
+                None => {
+                    platform::set_input_hint(top, true);
+                    tracing::info!(
+                        target: crate::NOTICE,
+                        "window: no longer covered; it takes the keyboard again when chosen"
+                    );
+                    false
+                }
+            });
+        if !self.keyboard_yielded.is_empty() {
+            self.call_after(YIELD_RECHECK, Self::recheck_yielded);
         }
     }
 
@@ -2578,7 +2662,11 @@ impl Shell {
         self.rpc_emit("quit", serde_json::json!({}));
         crate::rpc::shutdown();
         crate::cookies::prune();
-        if self.core.config.get_bool("auto_save.session") {
+        // A quit before the first tab opened (a signal, the startup watchdog) has nothing
+        // to save, and an empty `_autosave` would replace the session it was to restore.
+        if self.core.config.get_bool("auto_save.session")
+            && (self.initial_tabs_opened || self.total_browsers() > 0)
+        {
             let s = self.snapshot_session();
             if let Err(e) = session::save("_autosave", &s) {
                 tracing::warn!("auto_save.session: {e}");
@@ -6483,6 +6571,117 @@ mod platform {
                 conn.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
             {
                 let _ = cookie.check();
+            }
+            let _ = conn.flush();
+        });
+    }
+
+    /// The X window id of `window`'s top-level.
+    pub fn top_level(window: &Window) -> u32 {
+        parent_handle(window) as u32
+    }
+
+    /// The window that covers all of the top-level `top` (`crate::cover`): its id and its
+    /// `WM_CLASS`, for the log. None when nothing does, or when X cannot tell.
+    pub fn covered_by(top: u32) -> Option<(u32, String)> {
+        use crate::cover::{Above, Geom};
+        use x11rb::protocol::xproto::{AtomEnum, MapState};
+        with_x11(|conn| {
+            let geom = |w: u32| {
+                let g = conn.get_geometry(w).ok()?.reply().ok()?;
+                let bw = u32::from(g.border_width) * 2;
+                Some(Geom {
+                    x: i32::from(g.x),
+                    y: i32::from(g.y),
+                    w: u32::from(g.width) + bw,
+                    h: u32::from(g.height) + bw,
+                })
+            };
+            let tree = conn.query_tree(top).ok()?.reply().ok()?;
+            let root = tree.root;
+            // Up to the child of the root that holds it (a reparenting window manager's
+            // frame; dwm does not reparent).
+            let (mut frame, mut parent) = (top, tree.parent);
+            for _ in 0..8 {
+                if parent == root || parent == 0 {
+                    break;
+                }
+                frame = parent;
+                parent = conn.query_tree(parent).ok()?.reply().ok()?.parent;
+            }
+            let ours = conn.get_window_attributes(frame).ok()?.reply().ok()?;
+            if ours.map_state != MapState::VIEWABLE {
+                return None;
+            }
+            let ours = geom(frame)?;
+            let siblings = conn.query_tree(root).ok()?.reply().ok()?.children;
+            let at = siblings.iter().position(|&w| w == frame)?;
+            let above: Vec<Above> = siblings[at + 1..]
+                .iter()
+                .filter_map(|&w| {
+                    let a = conn.get_window_attributes(w).ok()?.reply().ok()?;
+                    Some(Above {
+                        id: w,
+                        geom: geom(w)?,
+                        viewable: a.map_state == MapState::VIEWABLE,
+                        override_redirect: a.override_redirect,
+                    })
+                })
+                .collect();
+            let id = crate::cover::covering(ours, &above)?;
+            let class = conn
+                .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|p| {
+                    String::from_utf8_lossy(&p.value)
+                        .split('\0')
+                        .rfind(|s| !s.is_empty())
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            Some((id, class))
+        })
+        .flatten()
+    }
+
+    /// Set ICCCM's `WM_HINTS` input field of the top-level `top`: False tells the window
+    /// manager not to give it the keyboard (dwm then leaves the X focus where it is).
+    pub fn set_input_hint(top: u32, input: bool) {
+        use x11rb::protocol::xproto::{AtomEnum, PropMode};
+        use x11rb::wrapper::ConnectionExt as _;
+        with_x11(|conn| {
+            let existing: Vec<u32> = conn
+                .get_property(false, top, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|p| p.value32().map(|v| v.collect()))
+                .unwrap_or_default();
+            let words = crate::cover::with_input_hint(&existing, input);
+            if let Ok(cookie) = conn.change_property32(
+                PropMode::REPLACE,
+                top,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &words,
+            ) && let Err(e) = cookie.check()
+            {
+                tracing::warn!("WM_HINTS input={input}: {e}");
+            }
+            let _ = conn.flush();
+        });
+    }
+
+    /// Give X's keyboard focus to `window` (another client's top-level).
+    pub fn give_focus(window: u32) {
+        use x11rb::protocol::xproto::InputFocus;
+        with_x11(|conn| {
+            if let Ok(cookie) =
+                conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+                && let Err(e) = cookie.check()
+            {
+                tracing::warn!("focus to 0x{window:x}: {e}");
             }
             let _ = conn.flush();
         });

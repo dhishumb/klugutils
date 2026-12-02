@@ -17,6 +17,7 @@
 mod auth;
 mod blocking;
 mod cookies;
+mod cover;
 mod custom_schemes;
 mod early;
 mod entra;
@@ -41,6 +42,7 @@ mod session;
 mod shell;
 mod site_settings;
 mod spellcheck;
+mod startup;
 mod store;
 mod tracking;
 mod ui;
@@ -81,6 +83,19 @@ pub fn send(event: UserEvent) {
 
 pub fn request_quit() {
     send(UserEvent::Quit);
+}
+
+/// The log target of the lines every log keeps, whatever `RUST_LOG` says (info and up):
+/// the start line, the startup milestones (`startup.rs`) and what the window did about
+/// the keyboard (`cover.rs`). Without `RUST_LOG` everything else is errors only.
+pub const NOTICE: &str = "ermine_notice";
+
+/// The log filter: `RUST_LOG` (errors only without it), plus [`NOTICE`] at info.
+fn log_filter(rust_log: Option<&str>) -> String {
+    match rust_log.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => format!("{spec},{NOTICE}=info"),
+        None => format!("error,{NOTICE}=info"),
+    }
 }
 
 /// Ermine's home directory: `$ERMINE_DIR`, else `~/.klugutils/data/ermine` once that folder
@@ -601,6 +616,9 @@ fn main() {
         .nth(1)
         .is_some_and(|a| a.starts_with("--type="));
     if !subprocess {
+        // Started by a launcher that throws output away (Pluck: stdio on /dev/null): the
+        // log goes to ermine.log instead, so a start that goes wrong can be read later.
+        logfiles::discarded_stdio_to_log(&ermine_dir());
         // The logs keep the last hour (errors: a day), trimmed in place: stdout and
         // stderr append from here on (`logfiles.rs`).
         logfiles::append_stdio();
@@ -608,8 +626,11 @@ fn main() {
     }
     wait_for_profile_unlock();
     // Colour only for a terminal: in a log file the codes are noise that breaks grep.
+    let rust_log = std::env::var("RUST_LOG").ok();
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder().parse_lossy(log_filter(rust_log.as_deref())),
+        )
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(logbuf::Tee)
         .init();
@@ -618,7 +639,23 @@ fn main() {
         private::tighten_home(&ermine_dir());
     }
 
-    tracing::info!(pid = std::process::id(), "ermine {VERSION} starting");
+    if subprocess {
+        tracing::info!(pid = std::process::id(), "ermine {VERSION} starting");
+    } else {
+        // The first line of every start, whatever `RUST_LOG` says.
+        tracing::info!(
+            target: NOTICE,
+            pid = std::process::id(),
+            parent = %logfiles::parent_name(),
+            display = %std::env::var("DISPLAY").unwrap_or_default(),
+            "ermine {VERSION} starting (Chromium's own log: {})",
+            ermine_dir().join("cache").join("cef").join("cef.log").display()
+        );
+        startup::begin();
+        // A start that never gets its window up ends instead of staying half-started.
+        #[cfg(target_os = "linux")]
+        startup::watch();
+    }
     // 1. Load the CEF framework (macOS: from the app bundle next to the executable).
     #[cfg(target_os = "macos")]
     let _library = {
@@ -794,6 +831,9 @@ fn main() {
         let _ = std::fs::remove_dir_all(throwaway_profile());
     }
     tracing::info!(elapsed = ?quit_started.elapsed(), "shut down");
+    if startup::fired() {
+        std::process::exit(startup::EXIT_STATUS);
+    }
 }
 
 /// The Chromium profile of a run with a locked keyring (`in_memory_profile`): a fresh
@@ -925,6 +965,16 @@ mod tests {
         make_private_dir(&open).unwrap();
         assert_eq!(mode(&open), 0o700, "an existing readable home is tightened");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn notices_are_logged_whatever_rust_log_says() {
+        assert_eq!(log_filter(None), "error,ermine_notice=info");
+        assert_eq!(log_filter(Some("  ")), "error,ermine_notice=info");
+        assert_eq!(
+            log_filter(Some("ermine=debug")),
+            "ermine=debug,ermine_notice=info"
+        );
     }
 
     #[test]

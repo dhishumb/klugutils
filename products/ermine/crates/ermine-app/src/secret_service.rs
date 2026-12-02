@@ -120,15 +120,43 @@ fn is_timeout(msg: &str) -> bool {
     m.contains("timed out") || m.contains("timeout")
 }
 
-/// Probe the default collection now (never prompts; at most [`PROBE_TIMEOUT`]).
+/// How long a probe may take in all, connecting to the bus included: GIO's connect and
+/// `Hello` (`g_bus_get_sync`) have no timeout of their own, so a bus that accepts and never
+/// answers held the main thread before the window existed.
+pub const PROBE_BOUND: Duration = Duration::from_secs(4);
+
+/// Probe the default collection now (never prompts; at most [`PROBE_BOUND`]: the D-Bus
+/// work runs on a thread, and one that has not answered by then is left to finish alone
+/// and read as [`State::NoAnswer`]).
 pub fn probe() -> State {
     #[cfg(target_os = "linux")]
     {
-        classify(dbus::default_collection_locked())
+        bounded(PROBE_BOUND, dbus::default_collection_locked)
     }
     #[cfg(not(target_os = "linux"))]
     {
         State::Unlocked
+    }
+}
+
+/// `ask` on a thread of its own, classified; [`State::NoAnswer`] when it has not answered
+/// within `bound` (or the thread could not start: no answer either).
+fn bounded(
+    bound: Duration,
+    ask: impl FnOnce() -> Result<bool, (Option<String>, String)> + Send + 'static,
+) -> State {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("secret-probe".into())
+        .spawn(move || {
+            let _ = tx.send(ask());
+        });
+    if spawned.is_err() {
+        return State::NoAnswer;
+    }
+    match rx.recv_timeout(bound) {
+        Ok(outcome) => classify(outcome),
+        Err(_) => State::NoAnswer,
     }
 }
 
@@ -415,6 +443,29 @@ mod tests {
             classify(Err((None, "no session bus".into()))),
             State::NoService(_)
         ));
+    }
+
+    #[test]
+    fn a_probe_that_hangs_is_no_answer_in_time() {
+        let started = std::time::Instant::now();
+        let s = bounded(Duration::from_millis(200), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(false)
+        });
+        assert_eq!(s, State::NoAnswer);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(bounded(Duration::from_secs(5), || Ok(true)), State::Locked);
+        assert_eq!(
+            bounded(Duration::from_secs(5), || Err((
+                Some("org.freedesktop.Secret.Error.NoSuchObject".into()),
+                "x".into()
+            ))),
+            State::NoKeyring
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 | Where | What |
 |---|---|
 | `ermine://log` | the recent log; `?level=error` or `?level=warn` filters it, `:messages` opens it at `info`, `ermine://plainlog` is plain text |
-| `~/.ermine/ermine.log` | the log of a run started from a terminal: the last hour, errors and panics the last day (since 2.0.0) |
+| `~/.ermine/ermine.log` | the log of a run started from a terminal, or from a launcher that throws output away (Pluck, a key binding; Linux): the last hour, errors and panics the last day (since 2.0.0). Every start writes its first line, its startup milestones and the window's keyboard decisions there even without `RUST_LOG` |
 | `RUST_LOG=ermine=debug ermine -f` | run in the foreground with key, mode and command tracing on the terminal; `ermine=trace` adds raw key events |
 | `~/.ermine/cache/cef/cef.log` | Chromium's own warnings and errors, kept as long |
 | `ermine --check-config` | problems in `config.toml` and `autoconfig.toml` |
@@ -68,6 +68,20 @@ software renderers work:
 `adapter: NotFound` in the log means neither worked. Ermine runs on X11; on Wayland it
 needs XWayland (`DISPLAY` set). Pages that crash at once on Ubuntu 24.04 point to the
 sandbox: see [INSTALL.md](INSTALL.md#debian-and-ubuntu-untested).
+
+## Linux: Ermine started but nothing shows, and typing does nothing
+
+Under dwm a new window is tiled and given the keyboard, but a fullscreen window (a
+terminal in fullscreen) stays above it: the new window is invisible and takes every key,
+so the screen looks frozen. Ermine notices that its window is covered whole and leaves the
+keyboard with the window in front (`window: opened under another window` in
+`ermine.log`); take that window out of fullscreen, or switch to Ermine, and it shows and
+takes keys again. Other programs started this way behave as dwm makes them.
+
+A start that has not got Chromium up, the first page created and the window drawn within
+40 seconds ends by itself (exit status 3) and logs what it was waiting for
+(`startup: not done after 40 s`); `ERMINE_STARTUP_TIMEOUT=SECONDS` changes the bound, `0`
+turns it off.
 
 ## Sign-in prompts and corporate SSO
 

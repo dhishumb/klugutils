@@ -36,6 +36,80 @@ pub fn append_stdio() {
     }
 }
 
+/// Where a standard stream goes, as far as the log is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sink {
+    /// Closed, or `/dev/null`: what is written there is lost.
+    Discarded,
+    /// Anything else (a terminal, a file, a pipe or socket someone reads).
+    Kept,
+}
+
+/// What `fd` is: (`fstat` worked, it is a character device, its device number).
+fn sink_of(fd: i32, dev_null: Option<libc::dev_t>) -> Sink {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat fills a struct we own; a closed fd fails with EBADF.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Sink::Discarded;
+    }
+    classify_sink(
+        st.st_mode & libc::S_IFMT == libc::S_IFCHR,
+        st.st_rdev,
+        dev_null,
+    )
+}
+
+/// A character device that is `/dev/null` is discarded output; everything else is kept.
+pub fn classify_sink(is_char: bool, rdev: libc::dev_t, dev_null: Option<libc::dev_t>) -> Sink {
+    if is_char && dev_null == Some(rdev) {
+        Sink::Discarded
+    } else {
+        Sink::Kept
+    }
+}
+
+/// A launcher that starts Ermine with stdout and stderr on `/dev/null` (Pluck, a window
+/// manager's key binding) or closed: point them at `ermine.log` (appended to), so the log
+/// lines, Chromium's messages on stderr and a panic are not lost. A terminal, a file or a
+/// pipe someone reads stays as it is.
+pub fn discarded_stdio_to_log(home: &Path) {
+    let dev_null = std::fs::metadata("/dev/null").ok().map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.rdev() as libc::dev_t
+    });
+    let discarded: Vec<i32> = [1, 2]
+        .into_iter()
+        .filter(|&fd| sink_of(fd, dev_null) == Sink::Discarded)
+        .collect();
+    if discarded.is_empty() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("ermine.log"))
+    else {
+        return;
+    };
+    use std::os::fd::AsRawFd;
+    for fd in discarded {
+        // SAFETY: dup2 onto a standard descriptor; `file` stays open until after.
+        unsafe { libc::dup2(file.as_raw_fd(), fd) };
+    }
+}
+
+/// The parent process's name (`/proc`, Linux) and pid, for the start line: who started
+/// Ermine (a terminal's shell, `pluck`, `systemd`).
+pub fn parent_name() -> String {
+    // SAFETY: getppid cannot fail.
+    let ppid = unsafe { libc::getppid() };
+    let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap_or_default();
+    match comm.trim() {
+        "" => ppid.to_string(),
+        name => format!("{name} ({ppid})"),
+    }
+}
+
 /// Now, with the local time zone's offset (Chromium stamps its lines in local time).
 pub fn clock() -> Clock {
     let now = std::time::SystemTime::now()
@@ -141,6 +215,29 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dev_null_and_closed_streams_are_discarded() {
+        let null = std::fs::metadata("/dev/null").map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.rdev() as libc::dev_t
+        });
+        let null = null.ok();
+        assert_eq!(classify_sink(true, null.unwrap(), null), Sink::Discarded);
+        // Another character device (a terminal) is kept, as is a file or a pipe.
+        assert_eq!(classify_sink(true, 0x0501, Some(0x0103)), Sink::Kept);
+        assert_eq!(classify_sink(false, 0x0103, Some(0x0103)), Sink::Kept);
+        assert_eq!(classify_sink(true, 0x0103, None), Sink::Kept);
+        // An opened /dev/null and a closed descriptor, for real.
+        let f = std::fs::File::open("/dev/null").unwrap();
+        use std::os::fd::AsRawFd;
+        assert_eq!(sink_of(f.as_raw_fd(), null), Sink::Discarded);
+        assert_eq!(sink_of(-1, null), Sink::Discarded);
+        let t = std::env::temp_dir().join(format!("ermine-sink-{}", std::process::id()));
+        let file = std::fs::File::create(&t).unwrap();
+        assert_eq!(sink_of(file.as_raw_fd(), null), Sink::Kept);
+        std::fs::remove_file(&t).unwrap();
+    }
 
     #[test]
     fn trims_in_place_and_deletes_old_copies() {
