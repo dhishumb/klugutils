@@ -2845,7 +2845,7 @@ impl PluckApp {
             return;
         };
         match launch {
-            Launch::Run(argv) => match apps::spawn(&argv) {
+            Launch::Run(argv) => match apps::spawn_window(&argv) {
                 Ok(()) => {
                     say!("apps: started {}", argv.join(" "));
                     self.hide(ctx);

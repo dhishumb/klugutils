@@ -17,7 +17,7 @@ use tatami_core::{
 use tatami_protocol::{Rect, WindowHandle};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyOrIdError;
-use x11rb::properties::{WmClass, WmSizeHints};
+use x11rb::properties::{WmClass, WmHints, WmSizeHints};
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
@@ -89,6 +89,10 @@ pub(crate) struct Win {
     pub min: (u32, u32),
     pub delete: bool,
     pub take_focus: bool,
+    /// ICCCM `WM_HINTS` input: false asks the window manager never to set
+    /// the keyboard focus on it (Ermine under a covering window). Read at
+    /// manage and on every `WM_HINTS` change.
+    pub input: bool,
     /// The core has placed this window at least once; from then on the
     /// client's own configure requests are answered, not obeyed.
     pub placed: bool,
@@ -531,6 +535,7 @@ impl Shared {
             min: min.unwrap_or((1, 1)),
             delete: protocols.contains(&a.WM_DELETE_WINDOW),
             take_focus: protocols.contains(&a.WM_TAKE_FOCUS),
+            input: self.input_hint(w),
             placed: false,
             mapped,
             hidden: !mapped,
@@ -644,18 +649,18 @@ impl Shared {
     /// is no news to it, and telling it would have it answer events
     /// older than its own last word.
     fn set_focus(&self, w: Window, tell: bool) -> XResult<()> {
-        let (prev, take_focus) = {
+        let (prev, take_focus, input) = {
             let mut st = self.st.borrow_mut();
             let Some(win) = st.wins.get(&w) else {
                 return Ok(());
             };
-            let take_focus = win.take_focus;
+            let (take_focus, input) = (win.take_focus, win.input);
             let prev = st.focused.replace(w);
             if tell && prev != Some(w) {
                 st.out
                     .push(PlatformEvent::WindowFocused(WindowHandle(u64::from(w))));
             }
-            (prev, take_focus)
+            (prev, take_focus, input)
         };
         if let Some(p) = prev.filter(|&p| p != w) {
             self.conn.change_window_attributes(
@@ -667,8 +672,12 @@ impl Shared {
             w,
             &ChangeWindowAttributesAux::new().border_pixel(BORDER_FOCUSED),
         )?;
-        self.conn
-            .set_input_focus(InputFocus::POINTER_ROOT, w, CURRENT_TIME)?;
+        // ICCCM: a window that says it takes no input is never given the
+        // keyboard; one that also speaks WM_TAKE_FOCUS decides itself.
+        if input {
+            self.conn
+                .set_input_focus(InputFocus::POINTER_ROOT, w, CURRENT_TIME)?;
+        }
         if take_focus {
             self.client_message(w, self.atoms.WM_TAKE_FOCUS)?;
         }
@@ -680,6 +689,15 @@ impl Shared {
             &[w],
         )?;
         Ok(())
+    }
+
+    /// `WM_HINTS` input of `w` (`accepts_input`); yes when unreadable.
+    fn input_hint(&self, w: Window) -> bool {
+        let hints = WmHints::get(&*self.conn, w)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .flatten();
+        accepts_input(hints.and_then(|h| h.input))
     }
 
     fn client_message(&self, w: Window, protocol: Atom) -> XResult<()> {
@@ -893,6 +911,12 @@ impl Shared {
                 Ok(())
             }
             Event::PropertyNotify(e) => {
+                if e.atom == u32::from(AtomEnum::WM_HINTS) {
+                    let input = self.input_hint(e.window);
+                    if let Some(win) = self.st.borrow_mut().wins.get_mut(&e.window) {
+                        win.input = input;
+                    }
+                }
                 if e.atom == self.atoms._NET_WM_NAME || e.atom == u32::from(AtomEnum::WM_NAME) {
                     let title = self.title(e.window);
                     let mut st = self.st.borrow_mut();
@@ -1051,6 +1075,12 @@ impl Shared {
                 1 => true,
                 _ => !win.fullscreen,
             };
+            // Already so (a launcher or Ermine asking to remove what Tatami
+            // took away when the newcomer arrived): nothing to do, and no
+            // focus moved for it.
+            if on == win.fullscreen {
+                return Ok(());
+            }
             let cmd = ["focus", "--window-id", &w.to_string(), ";", "fullscreen"]
                 .into_iter()
                 .chain([if on { "on" } else { "off" }])
@@ -1173,6 +1203,12 @@ impl Shared {
 /// as filling it (the core's fullscreen keeps the outer gaps).
 const FULLSCREEN_SLACK: f64 = 64.0;
 
+/// ICCCM: a window without the input hint takes the keyboard; with it,
+/// as it says.
+fn accepts_input(hint: Option<bool>) -> bool {
+    hint.unwrap_or(true)
+}
+
 /// The monitor `frame` (all but) fills, if any.
 fn fills_a_monitor(frame: &Rect, mons: &[Rect]) -> Option<Rect> {
     let c = frame.center();
@@ -1271,6 +1307,13 @@ mod tests {
         // Half a monitor is a tile, not fullscreen.
         let tile = Rect::new(8.0, 8.0, 1268.0, 1424.0);
         assert_eq!(fills_a_monitor(&tile, &mons), None);
+    }
+
+    #[test]
+    fn the_input_hint_is_honoured() {
+        assert!(accepts_input(None), "no hint: takes the keyboard");
+        assert!(accepts_input(Some(true)));
+        assert!(!accepts_input(Some(false)), "input = False: never focused");
     }
 
     #[test]

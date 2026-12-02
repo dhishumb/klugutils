@@ -10,6 +10,7 @@ mod config;
 mod crypto;
 mod editing;
 mod focus;
+mod fullscreen;
 mod ipc;
 mod launchagent;
 mod log;

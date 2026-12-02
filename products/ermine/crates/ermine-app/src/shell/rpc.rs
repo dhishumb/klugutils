@@ -732,8 +732,16 @@ impl Shell {
     }
 
     fn rpc_raise_window(&mut self) {
-        if let Some(w) = &self.window {
+        if let Some(w) = self.window.clone() {
             w.focus_window();
+            // X11: an explicit request to show Ermine (`ermine URL`) is a new appearance:
+            // a fullscreen window over it is asked once to leave fullscreen (dwm only
+            // marks the raised window urgent).
+            #[cfg(target_os = "linux")]
+            {
+                self.note_appeared(&w);
+                self.handle_covered(&w);
+            }
         }
     }
 

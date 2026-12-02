@@ -401,11 +401,15 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   generation (that only comes with pumps, which stop when CEF is idle).
 - Linux/X11: dwm gives a new tiled window the keyboard while a fullscreen window stays
   above it (megabox 2026-12-01: Ermine launched from Pluck over a fullscreen Ply was
-  invisible and took every key; the desktop looked frozen). On `Focused(true)` the shell
-  checks whether one managed window covers its top-level whole (`cover.rs`,
-  `platform::covered_by`); if so it sets `WM_HINTS` input = False (dwm then does not
-  focus it again), gives X's focus to that window, skips `focus_page`, and re-checks every
-  500 ms until uncovered (`yield_if_covered`). Process titles: CEF's single binary does not
+  invisible and took every key; the desktop looked frozen). On `Focused(true)`, and when
+  `ermine URL` raises the window (`rpc_raise_window`), `handle_covered` checks whether one
+  managed window covers the top-level whole (`cover.rs`, `platform::covered_by`). A
+  cover in `_NET_WM_STATE_FULLSCREEN` within `cover::FRESH` (5 s) of the window appearing
+  (mapped, or raised) is asked once per appearance to leave fullscreen (EWMH remove,
+  `platform::leave_fullscreen`); stock dwm then tiles both and Ermine keeps the focus.
+  1 s later (`ASK_WAIT`) a window still covered, and any other cover, gets the fallback:
+  `WM_HINTS` input = False, X's focus to the cover, no `focus_page`, re-checked every
+  500 ms until uncovered (`yield_keyboard`). Process titles: CEF's single binary does not
   retitle zygote children, so the GPU process and renderers show as `--type=zygote` in
   `ps` (count them, do not look for `--type=renderer`).
 - Linux: the start is watched (`startup.rs`): Chromium up, first browser created and first

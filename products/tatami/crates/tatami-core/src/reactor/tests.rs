@@ -1055,6 +1055,101 @@ fn fullscreen_fills_the_visible_rect_and_toggles_back() {
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
 }
 
+/// Two tiles, `a` in Tatami's fullscreen and focused; the platform's
+/// `fullscreen_gives_way` as asked.
+fn fullscreen_a(gives_way: bool) -> (T, Vec<WindowHandle>) {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.fake().set_fullscreen_gives_way(gives_way);
+    t.focus(h[0]);
+    t.ok("fullscreen");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    (t, h)
+}
+
+#[test]
+fn a_new_window_takes_its_workspace_out_of_fullscreen_where_the_platform_says_so() {
+    // X11 (megabox, 2026-12-01 under dwm): a fullscreen window stacked over
+    // the workspace hid a new window that had the keyboard. The newcomer is
+    // tiled beside it instead, and focused.
+    let (mut t, h) = fullscreen_a(true);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
+    t.settle();
+    let ws = t.r.wins[t.r.by_handle[&n]].ws;
+    assert_eq!(t.r.workspaces[ws].fullscreen, None);
+    assert_eq!(
+        t.r.wins[t.r.by_handle[&h[0]]].w.kind,
+        WindowKind::Tiled,
+        "out of fullscreen"
+    );
+    assert_eq!(t.order(), ["a", "new", "b"]);
+    assert!(t.frame(h[0]).w < W / 2.0, "a is a tile again");
+    assert!(t.frame(n).w > 300.0, "the newcomer has its own tile");
+    assert!(
+        t.frame(n).x >= t.frame(h[0]).x + t.frame(h[0]).w,
+        "beside a, not under it"
+    );
+    assert_eq!(t.focused(), Some(n));
+}
+
+#[test]
+fn macos_keeps_its_fullscreen_when_a_window_opens() {
+    // `fullscreen_gives_way` false (macOS, and the default): unchanged.
+    let (mut t, h) = fullscreen_a(false);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
+    t.settle();
+    let ws = t.r.wins[t.r.by_handle[&n]].ws;
+    let fs = t.r.by_handle[&h[0]];
+    assert_eq!(t.r.workspaces[ws].fullscreen, Some(fs));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+}
+
+#[test]
+fn a_dialog_or_a_window_elsewhere_leaves_fullscreen_alone() {
+    // A dialog floats over the fullscreen window; nothing is re-tiled.
+    let (mut t, h) = fullscreen_a(true);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let modal = Shape {
+        modal: true,
+        ..Shape::document()
+    };
+    let d = t
+        .fake()
+        .add_window_with(pid, "Save?", r(350.0, 350.0, 300.0, 150.0), modal);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&d]].w.kind, WindowKind::Floating);
+    let fs = t.r.by_handle[&h[0]];
+    let ws = t.r.wins[fs].ws;
+    assert_eq!(t.r.workspaces[ws].fullscreen, Some(fs), "still fullscreen");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+
+    // A window opening on another monitor: that monitor's workspace.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    f.set_fullscreen_gives_way(true);
+    let mut t = start(f, cfg(), None);
+    t.focus(h[0]);
+    t.ok("fullscreen");
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t
+        .fake()
+        .add_window(pid, "there", r(W + 10.0, 10.0, 100.0, 100.0));
+    t.settle();
+    let fs = t.r.by_handle[&h[0]];
+    assert_ne!(t.r.wins[t.r.by_handle[&n]].ws, t.r.wins[fs].ws);
+    assert_eq!(
+        t.r.workspaces[t.r.wins[fs].ws].fullscreen,
+        Some(fs),
+        "another monitor's window leaves it alone"
+    );
+}
+
 #[test]
 fn resize_width_and_set() {
     let (mut t, h) = setup(

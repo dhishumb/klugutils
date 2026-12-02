@@ -73,10 +73,13 @@ sandbox: see [INSTALL.md](INSTALL.md#debian-and-ubuntu-untested).
 
 Under dwm a new window is tiled and given the keyboard, but a fullscreen window (a
 terminal in fullscreen) stays above it: the new window is invisible and takes every key,
-so the screen looks frozen. Ermine notices that its window is covered whole and leaves the
-keyboard with the window in front (`window: opened under another window` in
-`ermine.log`); take that window out of fullscreen, or switch to Ermine, and it shows and
-takes keys again. Other programs started this way behave as dwm makes them.
+so the screen looks frozen. When Ermine's window opens (or `ermine URL` raises it) under a
+fullscreen window, Ermine asks the window manager once to take that window out of
+fullscreen, so both are tiled (`window: opened under the fullscreen window` in
+`ermine.log`). If it is still covered a second later (a window manager that ignores the
+request), or the cover is not fullscreen, Ermine leaves the keyboard with the window in
+front (`window: under another window`) until it is uncovered. Pluck does the same for
+every app it starts. Programs started some other way behave as dwm makes them.
 
 A start that has not got Chromium up, the first page created and the window drawn within
 40 seconds ends by itself (exit status 3) and logs what it was waiting for

@@ -215,6 +215,11 @@ mod imp {
         );
     }
 
+    /// The window the panel came from, if one was seen.
+    pub fn prev_window() -> Option<u32> {
+        Some(PREV.load(Ordering::Relaxed)).filter(|w| *w != 0)
+    }
+
     /// The `WM_CLASS` of the window the panel came from.
     pub fn prev_class() -> Option<(String, String)> {
         PREV_CLASS.lock().unwrap_or_else(|p| p.into_inner()).clone()

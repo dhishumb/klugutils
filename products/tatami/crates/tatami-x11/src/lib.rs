@@ -175,6 +175,12 @@ impl Platform for X11Platform {
         Ok(())
     }
 
+    /// A fullscreen window is stacked over its workspace here: a new
+    /// window focused under it would take the keyboard unseen.
+    fn fullscreen_gives_way(&self) -> bool {
+        true
+    }
+
     fn set_fullscreen(&self, _w: WindowHandle, _on: bool) -> Result<(), PlatformError> {
         Ok(())
     }

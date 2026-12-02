@@ -241,7 +241,17 @@ rule floats, and so does a window no rule
 names whose `Shape` says dialog (`AXModal`, or size not settable with
 the zoom button disabled or absent while the close button answers; an
 unanswering app proves nothing); the rest tile, after the focused leaf
-(at start-up, left to right). A window floated on its own word carries
+(at start-up, left to right). On a platform whose
+`Platform::fullscreen_gives_way` is true (X11), a new tile that takes
+the focus on a workspace with a window in Tatami's fullscreen takes
+that window out of it first (`fullscreen_gives_way` in `adopt`), so
+both are tiled: X stacks the fullscreen window over the workspace and
+the newcomer would have the keyboard unseen. Dialogs (floating) and
+windows on other workspaces leave it alone; macOS keeps its fullscreen.
+The X11 backend ignores a `_NET_WM_STATE` request that asks for the
+state the window already has (a launcher's redundant remove moves no
+focus), and never sets the keyboard focus on a window whose
+`WM_HINTS` input is false (read at manage and on every change). A window floated on its own word carries
 `shape_until` and `recheck_shapes` (every rescan, for
 `SHAPE_RECHECK_FOR`) tiles it as soon as `Platform::window_shape` says
 otherwise. A rule's `workspace` creates and targets that workspace.

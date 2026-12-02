@@ -251,6 +251,121 @@ pub fn activate(window: u32) -> bool {
     .unwrap_or(false)
 }
 
+/// Right before a launch that opens a window (`crate::fullscreen`): if `window` (the one
+/// the person was in before the panel; else the focused or active one) is fullscreen, ask
+/// the window manager to take it out, so the new window is tiled beside it instead of
+/// opening invisible underneath. On a connection of its own on a thread, bounded by
+/// `fullscreen::BOUND`: a display that does not answer never holds the launch (or the
+/// shared connection). Returns what happened, for the log.
+pub fn leave_fullscreen_for_launch(window: Option<u32>) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("leave-fullscreen".into())
+        .spawn(move || {
+            let _ = tx.send(leave_fullscreen_now(window));
+        });
+    if let Err(e) = spawned {
+        return format!("no thread ({e})");
+    }
+    match rx.recv_timeout(crate::fullscreen::BOUND) {
+        Ok(Ok(said)) => said,
+        Ok(Err(e)) => format!("X: {e}"),
+        Err(_) => format!(
+            "the X server did not answer within {} ms; launching anyway",
+            crate::fullscreen::BOUND.as_millis()
+        ),
+    }
+}
+
+fn leave_fullscreen_now(window: Option<u32>) -> Result<String, String> {
+    use crate::fullscreen::{Verdict, remove_request, verdict};
+    let (conn, screen) = x11rb::connect(None).map_err(err)?;
+    let root = conn.setup().roots.get(screen).ok_or("no screen")?.root;
+    let target = match window.filter(|w| *w > 1 && *w != root) {
+        Some(w) => Some(w),
+        None => {
+            let focus = conn
+                .get_input_focus()
+                .map_err(err)?
+                .reply()
+                .map_err(err)?
+                .focus;
+            if focus > 1 && focus != root {
+                Some(focus)
+            } else {
+                let net = atom(&conn, "_NET_ACTIVE_WINDOW")?;
+                conn.get_property(false, root, net, AtomEnum::WINDOW, 0, 1)
+                    .map_err(err)?
+                    .reply()
+                    .map_err(err)?
+                    .value32()
+                    .and_then(|mut v| v.next())
+                    .filter(|w| *w > 1 && *w != root)
+            }
+        }
+    };
+    let Some(target) = target else {
+        return Ok(Verdict::NoWindow.words().into());
+    };
+    // Up to the client: the window that carries WM_STATE (the focus can be a child of it).
+    let wm_state = atom(&conn, "WM_STATE")?;
+    let mut client = target;
+    for _ in 0..8 {
+        let p = conn
+            .get_property(false, client, wm_state, AtomEnum::ANY, 0, 0)
+            .map_err(err)?
+            .reply()
+            .map_err(err)?;
+        if p.type_ != 0 {
+            break;
+        }
+        let t = conn.query_tree(client).map_err(err)?.reply().map_err(err)?;
+        if t.parent == 0 || t.parent == t.root {
+            break;
+        }
+        client = t.parent;
+    }
+    let attrs = conn
+        .get_window_attributes(client)
+        .map_err(err)?
+        .reply()
+        .map_err(err)?;
+    let class = conn
+        .get_property(false, client, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        .map_err(err)?
+        .reply()
+        .map_err(err)?;
+    let ours = parse_wm_class(&class.value)
+        .is_some_and(|(_, c)| c.eq_ignore_ascii_case(crate::brand::APP_ID));
+    let (net_state, net_fs) = (
+        atom(&conn, "_NET_WM_STATE")?,
+        atom(&conn, "_NET_WM_STATE_FULLSCREEN")?,
+    );
+    let states: Vec<u32> = conn
+        .get_property(false, client, net_state, AtomEnum::ATOM, 0, 32)
+        .map_err(err)?
+        .reply()
+        .map_err(err)?
+        .value32()
+        .map(|v| v.collect())
+        .unwrap_or_default();
+    let v = verdict(Some(client), attrs.override_redirect, ours, &states, net_fs);
+    if v == Verdict::Leave {
+        let ev = ClientMessageEvent::new(32, client, net_state, remove_request(net_fs));
+        conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )
+        .map_err(err)?
+        .check()
+        .map_err(err)?;
+        conn.flush().map_err(err)?;
+    }
+    Ok(format!("window 0x{client:x}: {}", v.words()))
+}
+
 /// Whether Shift, Control, Alt or Super is held (the pointer's modifier
 /// mask): a hotkey's modifiers, until the user lets go.
 pub fn modifiers_held() -> bool {

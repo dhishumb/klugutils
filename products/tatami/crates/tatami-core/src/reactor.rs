@@ -3455,12 +3455,37 @@ impl<P: Platform> Reactor<P> {
         }
         let focus_now = self.pending_focus.take_if(|h| *h == handle).is_some()
             || (fresh && self.visible_ws(self.focused_monitor) == Some(ws));
+        if fresh && focus_now && kind == WindowKind::Tiled && self.p.fullscreen_gives_way() {
+            self.fullscreen_gives_way(ws, id);
+        }
         if fresh {
             if focus_now {
                 self.note_focused(id);
             }
             self.relayout(ws);
         }
+    }
+
+    /// A new tiled window `newcomer` takes the focus on `ws`: a window of
+    /// `ws` in Tatami's fullscreen leaves it (`Platform::fullscreen_gives_way`),
+    /// so the layout tiles both and the newcomer is not focused underneath
+    /// it. Dialogs (floating), windows on another workspace or monitor and
+    /// windows that do not take the focus never get here.
+    fn fullscreen_gives_way(&mut self, ws: WorkspaceId, newcomer: WindowId) {
+        let Some(fs) = self.workspaces.get(ws).and_then(|w| w.fullscreen) else {
+            return;
+        };
+        if fs == newcomer {
+            return;
+        }
+        self.workspaces[ws].fullscreen = None;
+        let m = &mut self.wins[fs];
+        m.w.kind = WindowKind::Tiled;
+        tracing::info!(
+            app = %m.w.app_label(),
+            window = ?m.w.handle,
+            "a new window on its workspace: out of fullscreen, both tiled"
+        );
     }
 
     /// Put a window into `ws`: tiled after the focused leaf (or appended),

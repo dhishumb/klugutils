@@ -1051,6 +1051,9 @@ pub struct Spawn;
 
 impl Starter for Spawn {
     fn start(&self, program: &Path, args: &[String]) -> Result<(), String> {
+        // A browser window is about to open (Ermine started with the URL, or the default
+        // browser): a fullscreen window must not hide it.
+        crate::fullscreen::before_launch(&program.display().to_string());
         let mut cmd = std::process::Command::new(program);
         cmd.args(args)
             .stdin(std::process::Stdio::null())

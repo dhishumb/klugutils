@@ -376,6 +376,15 @@ pub trait Platform {
         self.raise(w)
     }
     fn set_minimized(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
+    /// Whether a new window that is tiled and focused on a workspace whose
+    /// window is in Tatami's fullscreen takes that window out of
+    /// fullscreen, so both are tiled and the newcomer is seen. X11: yes
+    /// (the fullscreen window is stacked over the workspace, so the
+    /// newcomer would get the keyboard under it, invisible). macOS: no,
+    /// unchanged.
+    fn fullscreen_gives_way(&self) -> bool {
+        false
+    }
     /// Enter or leave macOS native fullscreen (`AXFullScreen`). The app
     /// animates to or from its Space; the frame events follow.
     fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;

@@ -298,6 +298,8 @@ fn after(event_loop: &ActiveEventLoop) {
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 let window = Arc::new(window);
+                #[cfg(target_os = "linux")]
+                with_shell(|s| s.note_appeared(&window));
                 let gfx = ui::Gfx::new(window.clone());
                 with_shell(|s| s.add_window(window, gfx, p));
                 drain_deferred();
@@ -765,6 +767,10 @@ pub struct Shell {
     /// (`yield_if_covered`), re-checked until uncovered.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     keyboard_yielded: Vec<u32>,
+    /// X11: when each top-level appeared, and which fullscreen covers it asked since
+    /// (`handle_covered`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    appearances: crate::cover::Appearances,
     /// A frame is being drawn: what changes now is in it, so no further redraw is asked.
     painting: bool,
     /// The completion menu for the current command line, in command mode.
@@ -934,6 +940,7 @@ impl Shell {
             first_frame_logged: false,
             initial_tabs_opened: false,
             keyboard_yielded: Vec::new(),
+            appearances: Default::default(),
             painting: false,
             completion: None,
             completion_cache: None,
@@ -1365,6 +1372,8 @@ impl Shell {
                     .then_some(Fullscreen::Borderless(None)),
             );
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
+        #[cfg(target_os = "linux")]
+        self.note_appeared(&window);
         self.gfx = Some(ui::Gfx::new(window.clone()));
         self.window = Some(window);
         self.open_initial_tab();
@@ -1458,7 +1467,7 @@ impl Shell {
                 // X11: focused while another window covers all of it (dwm, a fullscreen
                 // window above): the keyboard goes back to the window the person sees.
                 #[cfg(target_os = "linux")]
-                if self.yield_if_covered(&window) {
+                if self.handle_covered(&window) {
                     return;
                 }
                 if self.core.modeman.mode != KeyMode::Command
@@ -2266,37 +2275,114 @@ impl Shell {
         }
     }
 
-    /// X11: `window` has the keyboard but another window covers all of it (`crate::cover`:
-    /// dwm gives a new tiled window the focus and leaves a fullscreen one above it, so
-    /// Ermine was invisible and took every key while the window in front looked frozen).
-    /// Leave the keyboard to that window: `WM_HINTS` input = False (dwm then does not
-    /// focus us again), X's focus to the covering window, one line in the log. Checked
-    /// again every [`YIELD_RECHECK`] until nothing covers the window; then it takes input
-    /// again (the window manager gives it the focus the next time it is chosen).
+    /// X11: Ermine's top-level `top` appeared (mapped, or raised by `ermine URL`): a
+    /// fullscreen window that covers it in the next moments may be asked to leave
+    /// fullscreen (`crate::cover`).
     #[cfg(target_os = "linux")]
-    fn yield_if_covered(&mut self, window: &Window) -> bool {
+    fn note_appeared(&mut self, window: &Window) {
+        self.appearances
+            .appeared(platform::top_level(window), Instant::now());
+    }
+
+    /// X11: another window covers all of `window` (`crate::cover`: dwm gives a new tiled
+    /// window the focus and leaves a fullscreen one above it, so Ermine was invisible and
+    /// took every key while the window in front looked frozen). A fullscreen cover over a
+    /// window that just appeared is asked to leave fullscreen (once), and looked at again
+    /// after [`crate::cover::ASK_WAIT`]; any other cover keeps the keyboard
+    /// (`yield_keyboard`). True when the keyboard was left to the cover (the caller then
+    /// does not focus the page).
+    #[cfg(target_os = "linux")]
+    fn handle_covered(&mut self, window: &Window) -> bool {
+        use crate::cover::Decision;
         let top = platform::top_level(window);
-        let Some((cover, class)) = platform::covered_by(top) else {
+        let Some(cover) = platform::covered_by(top) else {
             return false;
         };
+        match self.appearances.decide(top, &cover, Instant::now()) {
+            Decision::AskUnfullscreen => {
+                let sent = platform::leave_fullscreen(cover.client);
+                tracing::info!(
+                    target: crate::NOTICE,
+                    "window: opened under the fullscreen window 0x{:x} ({:?}); asked the window \
+                     manager to take it out of fullscreen so both are tiled ({})",
+                    cover.client,
+                    cover.class,
+                    if sent { "sent" } else { "could not send" }
+                );
+                self.call_after(crate::cover::ASK_WAIT, move |s: &mut Shell| {
+                    s.after_unfullscreen(top)
+                });
+                false
+            }
+            Decision::Wait => false,
+            Decision::Yield => {
+                if platform::focus_within(top) {
+                    self.yield_keyboard(top, &cover);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// [`crate::cover::ASK_WAIT`] after asking the window manager to take a cover out of
+    /// fullscreen: shown, or (a window manager that ignored it) the keyboard back to it.
+    #[cfg(target_os = "linux")]
+    fn after_unfullscreen(&mut self, top: u32) {
+        use crate::cover::AfterAsk;
+        self.appearances.settle(top);
+        let cover = platform::covered_by(top);
+        match crate::cover::after_ask(cover.is_some(), platform::focus_within(top)) {
+            AfterAsk::Shown => tracing::info!(
+                target: crate::NOTICE,
+                "window: shown (nothing covers it now); it keeps the keyboard"
+            ),
+            AfterAsk::Yield => {
+                if let Some(cover) = cover {
+                    tracing::info!(
+                        target: crate::NOTICE,
+                        "window: still covered {} ms after asking (the window manager did not \
+                         take 0x{:x} out of fullscreen)",
+                        crate::cover::ASK_WAIT.as_millis(),
+                        cover.client
+                    );
+                    self.yield_keyboard(top, &cover);
+                }
+            }
+            AfterAsk::Leave => tracing::info!(
+                target: crate::NOTICE,
+                "window: still covered after asking; the keyboard is elsewhere, left there"
+            ),
+        }
+    }
+
+    /// Leave the keyboard to `cover`: `WM_HINTS` input = False on `top` (dwm then does not
+    /// focus it again), X's focus to the cover, one line in the log. Checked again every
+    /// [`YIELD_RECHECK`] until nothing covers the window; then it takes input again (the
+    /// window manager gives it the focus the next time it is chosen).
+    #[cfg(target_os = "linux")]
+    fn yield_keyboard(&mut self, top: u32, cover: &crate::cover::Cover) {
         platform::set_input_hint(top, false);
-        platform::give_focus(cover);
+        platform::give_focus(cover.client);
         if !self.keyboard_yielded.contains(&top) {
             tracing::info!(
                 target: crate::NOTICE,
-                "window: opened under another window (0x{cover:x} {class:?}) that covers all of \
-                 it, so the keyboard stays with that one; Ermine shows and takes keys once \
-                 it is uncovered (take that window out of fullscreen, or switch to Ermine)"
+                "window: under another window (0x{:x} {:?}{}) that covers all of it, so the \
+                 keyboard stays with that one; Ermine shows and takes keys once it is \
+                 uncovered (take that window out of fullscreen, or switch to Ermine)",
+                cover.client,
+                cover.class,
+                if cover.fullscreen { ", fullscreen" } else { "" }
             );
             if self.keyboard_yielded.is_empty() {
                 self.call_after(YIELD_RECHECK, Self::recheck_yielded);
             }
             self.keyboard_yielded.push(top);
         }
-        true
     }
 
-    /// See [`Self::yield_if_covered`]: a yielded window that nothing covers any more (or
+    /// See [`Self::yield_keyboard`]: a yielded window that nothing covers any more (or
     /// that is gone) takes input again.
     #[cfg(target_os = "linux")]
     fn recheck_yielded(&mut self) {
@@ -6519,7 +6605,11 @@ mod platform {
     /// event loop never got to CEF's work (SIGTERM was not acted on). Unknown (no X
     /// connection, an error) counts as yes.
     pub fn holds_focus(window: &Window) -> bool {
-        let top = parent_handle(window) as u32;
+        focus_within(parent_handle(window) as u32)
+    }
+
+    /// Whether X's input focus is on the top-level `top` or inside it (see `holds_focus`).
+    pub fn focus_within(top: u32) -> bool {
         with_x11(|conn| {
             let Some(mut w) = conn
                 .get_input_focus()
@@ -6581,9 +6671,20 @@ mod platform {
         parent_handle(window) as u32
     }
 
-    /// The window that covers all of the top-level `top` (`crate::cover`): its id and its
-    /// `WM_CLASS`, for the log. None when nothing does, or when X cannot tell.
-    pub fn covered_by(top: u32) -> Option<(u32, String)> {
+    fn atom(conn: &RustConnection, name: &str) -> Option<u32> {
+        Some(
+            conn.intern_atom(false, name.as_bytes())
+                .ok()?
+                .reply()
+                .ok()?
+                .atom,
+        )
+    }
+
+    /// The window that covers all of the top-level `top` (`crate::cover`), with its client
+    /// window, `WM_CLASS` and whether it is fullscreen. None when nothing does, or when X
+    /// cannot tell.
+    pub fn covered_by(top: u32) -> Option<crate::cover::Cover> {
         use crate::cover::{Above, Geom};
         use x11rb::protocol::xproto::{AtomEnum, MapState};
         with_x11(|conn| {
@@ -6629,8 +6730,36 @@ mod platform {
                 })
                 .collect();
             let id = crate::cover::covering(ours, &above)?;
+            // The client: the cover itself, or under a reparenting window manager the child
+            // with `WM_STATE` (the window `_NET_WM_STATE` and its requests are about).
+            let wm_state = atom(conn, "WM_STATE")?;
+            let has = |w: u32, prop: u32| {
+                conn.get_property(false, w, prop, AtomEnum::ANY, 0, 0)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|p| p.type_ != 0)
+            };
+            let client = if has(id, wm_state) {
+                id
+            } else {
+                conn.query_tree(id)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|t| t.children.into_iter().find(|&c| has(c, wm_state)))
+                    .unwrap_or(id)
+            };
+            let (net_state, net_fs) = (
+                atom(conn, "_NET_WM_STATE")?,
+                atom(conn, "_NET_WM_STATE_FULLSCREEN")?,
+            );
+            let fullscreen = conn
+                .get_property(false, client, net_state, AtomEnum::ATOM, 0, 32)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|p| p.value32().map(|mut v| v.any(|a| a == net_fs)))
+                .unwrap_or(false);
             let class = conn
-                .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+                .get_property(false, client, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
                 .ok()
                 .and_then(|c| c.reply().ok())
                 .map(|p| {
@@ -6641,9 +6770,42 @@ mod platform {
                         .to_string()
                 })
                 .unwrap_or_default();
-            Some((id, class))
+            Some(crate::cover::Cover {
+                id,
+                client,
+                class,
+                fullscreen,
+            })
         })
         .flatten()
+    }
+
+    /// Ask the window manager to take `client` out of fullscreen: EWMH's `_NET_WM_STATE`
+    /// client message to the root, action `_NET_WM_STATE_REMOVE` (0), source indication 1
+    /// (an application). True when the request went out.
+    pub fn leave_fullscreen(client: u32) -> bool {
+        use x11rb::protocol::xproto::{ClientMessageEvent, EventMask};
+        with_x11(|conn| {
+            let root = conn.setup().roots.first()?.root;
+            let (net_state, net_fs) = (
+                atom(conn, "_NET_WM_STATE")?,
+                atom(conn, "_NET_WM_STATE_FULLSCREEN")?,
+            );
+            let ev = ClientMessageEvent::new(32, client, net_state, [0u32, net_fs, 0, 1, 0]);
+            conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .ok()?
+            .check()
+            .ok()?;
+            conn.flush().ok()?;
+            Some(())
+        })
+        .flatten()
+        .is_some()
     }
 
     /// Set ICCCM's `WM_HINTS` input field of the top-level `top`: False tells the window

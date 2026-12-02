@@ -432,6 +432,13 @@ impl Source for AppsSource {
     }
 }
 
+/// [`spawn`] for a program that opens a window: a fullscreen window the person was in
+/// leaves fullscreen first (`crate::fullscreen`), so the new one is not hidden under it.
+pub fn spawn_window(argv: &[String]) -> Result<(), String> {
+    crate::fullscreen::before_launch(&argv.join(" "));
+    spawn(argv)
+}
+
 /// Start `argv` detached: its own process group, stdio on /dev/null,
 /// without the daemon's supervisor variables (so a restart of Pluck's
 /// unit leaves it running). Reaped on a thread.
