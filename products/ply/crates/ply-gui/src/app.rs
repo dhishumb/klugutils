@@ -211,6 +211,9 @@ pub enum UserEvent {
     /// `ply window heal` (SIGUSR2, caught by `heal::start`): put the
     /// window right whatever it believes about itself.
     Heal,
+    /// The window is shown: enter the fullscreen a re-exec carried
+    /// (`State::pending_fullscreen`).
+    EnterCarriedFullscreen,
 }
 
 /// How long a daemon refusal stays on the tab bar (or its popup).
@@ -1072,6 +1075,21 @@ struct State {
     sidebar_polled: Option<Instant>,
     /// `[window] fullscreen`: what the fullscreen action does on macOS.
     fullscreen: ply_config::Fullscreen,
+    /// The window's geometry from just before the fullscreen action (or a
+    /// carried fullscreen) put it in; carried across a re-exec so the
+    /// window that follows can go back to it.
+    fullscreen_before: Option<crate::follow::Geometry>,
+    /// X11, a fullscreen restored after a re-exec: where to put the window
+    /// when it next leaves. winit, which never saw it go in, would put it
+    /// at the screen's corner (its `restore_position` is taken while the
+    /// window is already fullscreen). A tiling window manager ignores it.
+    leave_to: Option<crate::follow::Geometry>,
+    /// A carried fullscreen to enter once the window is shown (macOS,
+    /// Wayland, or X11 when the state couldn't be set before mapping).
+    pending_fullscreen: Option<FullscreenStep>,
+    /// X11, a carried fullscreen set before mapping: the request to send
+    /// once shown, for a window manager that doesn't read it at map.
+    ask_fullscreen_when_shown: Option<crate::wm_state::MappedFullscreen>,
     /// The last key press, so a layout change can tell whether you
     /// caused it (and gets the popup) or something else did.
     last_key_at: Option<Instant>,
@@ -1225,7 +1243,16 @@ impl App {
                     maximized: w.is_maximized(),
                     position: w.outer_position().ok().map(|p| (p.x, p.y)),
                 };
-                tracing::info!(%version, ?path, "following plyd onto its new build");
+                // Fullscreen as it really is (X11: the window manager's
+                // word), with where it was before, if this process saw.
+                let fullscreen = state
+                    .fullscreen_now()
+                    .map(|kind| crate::follow::Fullscreen {
+                        kind,
+                        before: state.fullscreen_before,
+                    });
+                tracing::info!(%version, ?path, ?fullscreen, "following plyd onto its new build");
+                let w = &state.window;
                 let err = crate::follow::exec(
                     &path,
                     &key,
@@ -1233,6 +1260,7 @@ impl App {
                     Some(geometry),
                     state.focused_pane.map(|p| p.0),
                     w.has_focus(),
+                    fullscreen,
                 );
                 tracing::error!(error = %err, ?path, "re-executing the window failed");
                 Some(format!(
@@ -1314,7 +1342,14 @@ impl ApplicationHandler<UserEvent> for App {
         // Following the daemon: the window the old image had, where it
         // was, keyboard focus included or not.
         let inherited = crate::follow::inherited();
-        let follow_geometry = inherited.geometry;
+        // A fullscreen window comes back fullscreen; how depends on where.
+        let restore = restore_plan(
+            inherited.fullscreen.map(|f| f.kind),
+            crate::wm_state::platform(event_loop),
+            inherited.active == Some(true),
+        );
+        let fullscreen_before = inherited.fullscreen.and_then(|f| f.before);
+        let follow_geometry = creation_geometry(inherited.geometry, restore, fullscreen_before);
         if let Some(active) = inherited.active {
             attrs = attrs.with_active(active);
         }
@@ -1352,6 +1387,34 @@ impl ApplicationHandler<UserEvent> for App {
                 tracing::error!(error = %e, "failed to create window");
                 event_loop.exit();
                 return;
+            }
+        };
+        let mut pending_fullscreen = None;
+        let mut ask_fullscreen_when_shown = None;
+        let mut leave_to = None;
+        let restored = match restore {
+            Restore::Nothing => false,
+            Restore::MapFullscreen => {
+                let maximized = fullscreen_before.is_some_and(|g| g.maximized);
+                if let Some(m) = crate::wm_state::x11_map_fullscreen(&window, maximized) {
+                    tracing::info!("fullscreen carried: the window maps fullscreen");
+                    ask_fullscreen_when_shown = Some(m);
+                } else {
+                    // Not set before mapping (no answer from the X server in
+                    // time): winit's call once shown, as the key makes it.
+                    tracing::info!("fullscreen carried: entered once the window is shown");
+                    pending_fullscreen = Some(FullscreenStep::EnterNative);
+                }
+                leave_to = fullscreen_before.filter(|g| !g.maximized);
+                true
+            }
+            Restore::AfterShown(step) => {
+                tracing::info!(
+                    ?step,
+                    "fullscreen carried: entered once the window is shown"
+                );
+                pending_fullscreen = Some(step);
+                true
             }
         };
         if want_transparent && self.config.window.blur > 0 {
@@ -1506,6 +1569,10 @@ impl ApplicationHandler<UserEvent> for App {
             sidebar_hold: false,
             sidebar_polled: None,
             fullscreen: self.config.window.fullscreen,
+            fullscreen_before: fullscreen_before.filter(|_| restored),
+            leave_to,
+            pending_fullscreen,
+            ask_fullscreen_when_shown,
             last_key_at: None,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
@@ -2102,6 +2169,12 @@ impl ApplicationHandler<UserEvent> for App {
                 state.reload_config();
             }
             UserEvent::Heal => state.heal_on_request(),
+            UserEvent::EnterCarriedFullscreen => {
+                if let Some(step) = state.pending_fullscreen.take() {
+                    let winit_on = state.window.fullscreen().is_some();
+                    state.take_fullscreen_step(step, native_calls(step, winit_on));
+                }
+            }
         }
     }
 
@@ -3242,6 +3315,14 @@ impl State {
             if stable || timed_out {
                 self.window.set_visible(true);
                 self.window_shown = true;
+                if let Some(m) = self.ask_fullscreen_when_shown.take() {
+                    crate::wm_state::x11_ask_fullscreen(&self.window, m);
+                }
+                // A carried fullscreen, entered from the event loop as a key
+                // press is, not from inside this frame.
+                if self.pending_fullscreen.is_some() {
+                    let _ = self.proxy.send_event(UserEvent::EnterCarriedFullscreen);
+                }
             } else {
                 // Keep redrawing so we converge on a stable size quickly
                 // instead of waiting on external events.
@@ -3334,6 +3415,68 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Is the window in macOS's overlay (simple) fullscreen?
+    fn overlay_on(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowExtMacOS;
+            self.window.simple_fullscreen()
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// The fullscreen the window is really in, for a re-exec to carry: on
+    /// X11 by the window manager's word, elsewhere winit's.
+    fn fullscreen_now(&self) -> Option<crate::follow::FullscreenKind> {
+        carried_kind(
+            crate::wm_state::x11_state(&self.window).map(|s| s.fullscreen),
+            self.window.fullscreen().is_some(),
+            self.overlay_on(),
+        )
+    }
+
+    /// Take the window `step` by `calls` (`native_calls`), macOS's overlay
+    /// for an overlay step, and re-sync the renderer. The fullscreen key
+    /// comes through here, and so does a carried fullscreen entered once
+    /// the window is shown, so it is entered just as the key enters it.
+    fn take_fullscreen_step(&mut self, step: FullscreenStep, calls: &[bool]) {
+        for &on in calls {
+            self.window
+                .set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+        }
+        match step {
+            FullscreenStep::EnterNative => {}
+            // After winit's own restore, which would put a window it never
+            // saw go in at the screen's corner (X11 only; see `leave_to`).
+            FullscreenStep::ExitNative => {
+                if let Some(g) = self.leave_to.take() {
+                    let _ = self
+                        .window
+                        .request_inner_size(winit::dpi::PhysicalSize::new(g.width, g.height));
+                    if let Some((x, y)) = g.position {
+                        self.window
+                            .set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                    }
+                }
+            }
+            FullscreenStep::EnterOverlay | FullscreenStep::ExitOverlay => {
+                #[cfg(target_os = "macos")]
+                {
+                    use winit::platform::macos::WindowExtMacOS;
+                    self.window
+                        .set_simple_fullscreen(step == FullscreenStep::EnterOverlay);
+                }
+            }
+        }
+        // As for the decorations: the frame changed, and macOS
+        // doesn't always say so. Re-sync the renderer and the grid.
+        let size = self.window.inner_size();
+        self.renderer.resize(size);
+        let (cols, rows) = self.renderer.grid_size();
+        let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
     }
 
     /// Translate a parsed palette command into protocol messages. Returns
@@ -3640,7 +3783,8 @@ impl State {
                 // program may have taken the window out of fullscreen (or put
                 // it in) since winit last asked. Off X11, `None`: winit's word.
                 let winit_on = self.window.fullscreen().is_some();
-                let real_on = crate::wm_state::x11_fullscreen(&self.window);
+                let real = crate::wm_state::x11_state(&self.window);
+                let real_on = real.map(|s| s.fullscreen);
                 if real_on.is_some_and(|on| on != winit_on) {
                     tracing::info!(
                         winit_on,
@@ -3648,41 +3792,32 @@ impl State {
                         "fullscreen: the window manager changed it behind winit's back"
                     );
                 }
-                #[cfg(target_os = "macos")]
-                let simple_on = {
-                    use winit::platform::macos::WindowExtMacOS;
-                    self.window.simple_fullscreen()
-                };
-                #[cfg(not(target_os = "macos"))]
-                let simple_on = false;
                 let (step, calls) = fullscreen_plan(
                     self.fullscreen,
                     cfg!(target_os = "macos"),
                     winit_on,
                     real_on,
-                    simple_on,
+                    self.overlay_on(),
                 );
-                for &on in calls {
-                    self.window
-                        .set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
-                }
-                match step {
-                    FullscreenStep::EnterNative | FullscreenStep::ExitNative => {}
-                    FullscreenStep::EnterOverlay | FullscreenStep::ExitOverlay => {
-                        #[cfg(target_os = "macos")]
-                        {
-                            use winit::platform::macos::WindowExtMacOS;
-                            self.window
-                                .set_simple_fullscreen(step == FullscreenStep::EnterOverlay);
+                // Where it was, for a re-exec while it is in. On X11 from the
+                // answer already had: `is_maximized` there is an unbounded
+                // round trip on winit's connection.
+                if matches!(
+                    step,
+                    FullscreenStep::EnterNative | FullscreenStep::EnterOverlay
+                ) {
+                    let maximized = match real {
+                        Some(s) => s.maximized,
+                        None => {
+                            !crate::wm_state::is_x11(&self.window) && self.window.is_maximized()
                         }
-                    }
+                    };
+                    self.fullscreen_before = Some(geometry_of(&self.window, maximized));
+                    self.leave_to = None;
+                } else {
+                    self.fullscreen_before = None;
                 }
-                // As for the decorations: the frame changed, and macOS
-                // doesn't always say so. Re-sync the renderer and the grid.
-                let size = self.window.inner_size();
-                self.renderer.resize(size);
-                let (cols, rows) = self.renderer.grid_size();
-                let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+                self.take_fullscreen_step(step, calls);
             }
             Action::ClearAllSessions => {
                 self.mode = Mode::Confirm(ConfirmAction::ClearAllSessions);
@@ -6806,6 +6941,91 @@ fn fullscreen_plan(
     (step, native_calls(step, winit_on))
 }
 
+/// The fullscreen a re-exec carries: the one the window is in, native
+/// first, as the fullscreen action leaves them (`fullscreen_step`). On X11
+/// by the window manager's word (`real_on`), so a window someone else took
+/// out comes back out, and one someone else put in comes back in.
+fn carried_kind(
+    real_on: Option<bool>,
+    winit_on: bool,
+    overlay_on: bool,
+) -> Option<crate::follow::FullscreenKind> {
+    if real_on.unwrap_or(winit_on) {
+        Some(crate::follow::FullscreenKind::Native)
+    } else if overlay_on {
+        Some(crate::follow::FullscreenKind::Overlay)
+    } else {
+        None
+    }
+}
+
+/// How a carried fullscreen comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restore {
+    Nothing,
+    /// X11: the state is set before the window maps and asked for once it
+    /// is shown, neither taking the keyboard (`wm_state`); winit's call
+    /// once shown if the X server couldn't be asked in time.
+    MapFullscreen,
+    /// Enter it once the window is shown, by the key's own path
+    /// (`take_fullscreen_step`): macOS can't overlay a window not yet on a
+    /// screen (winit expects one), and its native fullscreen is a Space
+    /// change.
+    AfterShown(FullscreenStep),
+}
+
+/// `kind`: what the old window was in. `active`: it had the keyboard.
+/// Only a window that had the keyboard comes back fullscreen. Going
+/// fullscreen moves the keyboard to the window on some window managers
+/// (Tatami focuses the window it is asked to make fullscreen), switches
+/// Space or the menu bar on macOS, and winit's X11 call takes it outright:
+/// a window that didn't have it comes back as a window instead, and the
+/// key puts it in. Overlay is macOS's alone; anywhere else it is native.
+fn restore_plan(
+    kind: Option<crate::follow::FullscreenKind>,
+    platform: crate::wm_state::Platform,
+    active: bool,
+) -> Restore {
+    use crate::follow::FullscreenKind::{Native, Overlay};
+    use crate::wm_state::Platform;
+    match (kind, platform) {
+        (None, _) | (Some(_), Platform::Other) => Restore::Nothing,
+        (Some(_), _) if !active => Restore::Nothing,
+        (Some(_), Platform::X11) => Restore::MapFullscreen,
+        (Some(_), Platform::Wayland) => Restore::AfterShown(FullscreenStep::EnterNative),
+        (Some(Native), Platform::MacOs) => Restore::AfterShown(FullscreenStep::EnterNative),
+        (Some(Overlay), Platform::MacOs) => Restore::AfterShown(FullscreenStep::EnterOverlay),
+    }
+}
+
+/// The geometry the new window is made with. Entered once shown, it is
+/// made where it was before it went fullscreen, so that is where leaving
+/// takes it (macOS and Wayland keep the frame they had). Otherwise the
+/// geometry carried, as always: on X11 the screen-sized frame of the
+/// fullscreen window, so it maps at the size it will have and the shells
+/// are not resized twice; `leave_to` covers the way out.
+fn creation_geometry(
+    carried: Option<crate::follow::Geometry>,
+    restore: Restore,
+    before: Option<crate::follow::Geometry>,
+) -> Option<crate::follow::Geometry> {
+    match (restore, before) {
+        (Restore::AfterShown(_), Some(b)) => Some(b),
+        _ => carried,
+    }
+}
+
+/// The window's size and place now, as a re-exec carries them.
+fn geometry_of(window: &Window, maximized: bool) -> crate::follow::Geometry {
+    let size = window.inner_size();
+    crate::follow::Geometry {
+        width: size.width,
+        height: size.height,
+        maximized,
+        position: window.outer_position().ok().map(|p| (p.x, p.y)),
+    }
+}
+
 /// The `set_fullscreen` calls (`true`: borderless, `false`: none) that take
 /// the window `step` when winit believes it is fullscreen (`winit_on`).
 /// winit drops a call that matches what it believes (`set_fullscreen_inner`
@@ -8487,6 +8707,99 @@ mod tests {
                     assert_ne!(*first, winit, "winit would drop it");
                 }
             }
+        }
+    }
+
+    /// What a re-exec carries: the fullscreen the window is really in.
+    #[test]
+    fn a_re_exec_carries_the_fullscreen_really_on_screen() {
+        use crate::follow::FullscreenKind::{Native, Overlay};
+        // (X11's word, winit's, overlay) -> carried.
+        for (real, winit, overlay, want) in [
+            // X11: the window manager's word over winit's.
+            (Some(true), true, false, Some(Native)),
+            (Some(false), true, false, None), // someone took it out
+            (Some(true), false, false, Some(Native)), // someone put it in
+            (Some(false), false, false, None),
+            // No word (macOS, Wayland, no answer): winit's.
+            (None, true, false, Some(Native)),
+            (None, false, false, None),
+            // macOS overlay; native wins if somehow both, as the key does.
+            (None, false, true, Some(Overlay)),
+            (None, true, true, Some(Native)),
+        ] {
+            assert_eq!(
+                carried_kind(real, winit, overlay),
+                want,
+                "real {real:?} winit {winit} overlay {overlay}"
+            );
+        }
+    }
+
+    /// What comes back where, and never by taking the keyboard.
+    #[test]
+    fn a_carried_fullscreen_comes_back_without_taking_the_keyboard() {
+        use crate::follow::FullscreenKind::{Native, Overlay};
+        use crate::wm_state::Platform::{MacOs, Other, Wayland, X11};
+        use FullscreenStep::{EnterNative, EnterOverlay};
+        for p in [X11, Wayland, MacOs, Other] {
+            for active in [false, true] {
+                assert_eq!(restore_plan(None, p, active), Restore::Nothing);
+            }
+        }
+        for kind in [Native, Overlay] {
+            // A window that didn't have the keyboard comes back a window,
+            // everywhere.
+            for p in [X11, Wayland, MacOs, Other] {
+                assert_eq!(restore_plan(Some(kind), p, false), Restore::Nothing);
+            }
+            // X11 maps it fullscreen; Wayland enters it once shown.
+            assert_eq!(restore_plan(Some(kind), X11, true), Restore::MapFullscreen);
+            assert_eq!(
+                restore_plan(Some(kind), Wayland, true),
+                Restore::AfterShown(EnterNative)
+            );
+            assert_eq!(restore_plan(Some(kind), Other, true), Restore::Nothing);
+        }
+        // macOS: the same kind, by the key's path.
+        assert_eq!(
+            restore_plan(Some(Native), MacOs, true),
+            Restore::AfterShown(EnterNative)
+        );
+        assert_eq!(
+            restore_plan(Some(Overlay), MacOs, true),
+            Restore::AfterShown(EnterOverlay)
+        );
+    }
+
+    /// The geometry the new window is made with: unchanged unless the
+    /// fullscreen is entered after it is shown and the old window saw
+    /// where it was before.
+    #[test]
+    fn a_window_not_fullscreen_is_made_as_it_always_was() {
+        use crate::follow::Geometry;
+        let carried = Some(Geometry {
+            width: 2560,
+            height: 1440,
+            maximized: false,
+            position: Some((0, 0)),
+        });
+        let before = Some(Geometry {
+            width: 1150,
+            height: 1419,
+            maximized: false,
+            position: Some((1408, 19)),
+        });
+        for b in [None, before] {
+            assert_eq!(creation_geometry(carried, Restore::Nothing, b), carried);
+            assert_eq!(creation_geometry(None, Restore::Nothing, b), None);
+            let r = Restore::MapFullscreen;
+            assert_eq!(creation_geometry(carried, r, b), carried, "X11");
+        }
+        for step in [FullscreenStep::EnterNative, FullscreenStep::EnterOverlay] {
+            let r = Restore::AfterShown(step);
+            assert_eq!(creation_geometry(carried, r, before), before);
+            assert_eq!(creation_geometry(carried, r, None), carried);
         }
     }
 

@@ -31,6 +31,16 @@ pub const ENV_FOLLOWED: &str = "PLY_FOLLOWED";
 pub const ENV_GEOMETRY: &str = "PLY_FOLLOW_GEOMETRY";
 /// `<pane id or ->,<had keyboard focus 0|1>`.
 pub const ENV_FOCUS: &str = "PLY_FOLLOW_FOCUS";
+/// Set only for a fullscreen window: `<followed>;<native|overlay>;<the
+/// geometry it had before, as ENV_GEOMETRY, or nothing>`. A variable of
+/// its own, not a field of ENV_GEOMETRY: a ply from before it reads
+/// exactly three or five fields there and would drop the geometry whole.
+/// It names the `PLY_FOLLOWED` it was written with, because a ply from
+/// before it does not take it out of the environment: one such hop later
+/// it would still be there, about a window that may no longer be
+/// fullscreen, and is ignored. Fields after the third are a later ply's,
+/// and ignored.
+pub const ENV_FULLSCREEN: &str = "PLY_FOLLOW_FULLSCREEN";
 
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -114,6 +124,52 @@ impl Geometry {
     }
 }
 
+/// Which fullscreen a window was in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenKind {
+    /// The window system's own (`Window::set_fullscreen`): on macOS a
+    /// Space of its own, on X11 `_NET_WM_STATE_FULLSCREEN`.
+    Native,
+    /// macOS's simple fullscreen: the whole screen in the current Space.
+    Overlay,
+}
+
+/// A fullscreen window, for the image that follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fullscreen {
+    pub kind: FullscreenKind,
+    /// Where it was before it went fullscreen, if this process saw it go.
+    pub before: Option<Geometry>,
+}
+
+impl Fullscreen {
+    /// ENV_FULLSCREEN's value, for the exec that carries `followed`.
+    pub fn encode(&self, followed: &str) -> String {
+        let kind = match self.kind {
+            FullscreenKind::Native => "native",
+            FullscreenKind::Overlay => "overlay",
+        };
+        let before = self.before.map(|g| g.encode()).unwrap_or_default();
+        format!("{followed};{kind};{before}")
+    }
+
+    /// None unless it was written for this very exec (`followed`) and names
+    /// a fullscreen this ply knows; a `before` that doesn't read is left out.
+    pub fn decode(s: &str, followed: &str) -> Option<Self> {
+        let mut f = s.split(';');
+        if f.next()? != followed || followed.is_empty() {
+            return None;
+        }
+        let kind = match f.next()? {
+            "native" => FullscreenKind::Native,
+            "overlay" => FullscreenKind::Overlay,
+            _ => return None,
+        };
+        let before = f.next().and_then(Geometry::decode);
+        Some(Self { kind, before })
+    }
+}
+
 /// What the image this one re-executed from handed over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inherited {
@@ -121,19 +177,32 @@ pub struct Inherited {
     pub geometry: Option<Geometry>,
     pub pane: Option<u64>,
     pub active: Option<bool>,
+    /// The window was fullscreen.
+    pub fullscreen: Option<Fullscreen>,
 }
 
 impl Inherited {
-    fn parse(followed: Option<String>, geometry: Option<String>, focus: Option<String>) -> Self {
+    fn parse(
+        followed: Option<String>,
+        geometry: Option<String>,
+        focus: Option<String>,
+        fullscreen: Option<String>,
+    ) -> Self {
         let (pane, active) = match focus.as_deref().and_then(|f| f.split_once(',')) {
             Some((p, a)) => (p.parse().ok(), Some(a == "1")),
             None => (None, None),
         };
+        let followed = followed.filter(|k| !k.is_empty());
+        let fullscreen = match (fullscreen.as_deref(), followed.as_deref()) {
+            (Some(f), Some(k)) => Fullscreen::decode(f, k),
+            _ => None,
+        };
         Self {
-            followed: followed.filter(|k| !k.is_empty()),
+            followed,
             geometry: geometry.as_deref().and_then(Geometry::decode),
             pane,
             active,
+            fullscreen,
         }
     }
 
@@ -166,7 +235,12 @@ pub fn note_startup() {
             unsafe { std::env::remove_var(k) };
             v
         };
-        let inherited = Inherited::parse(take(ENV_FOLLOWED), take(ENV_GEOMETRY), take(ENV_FOCUS));
+        let inherited = Inherited::parse(
+            take(ENV_FOLLOWED),
+            take(ENV_GEOMETRY),
+            take(ENV_FOCUS),
+            take(ENV_FULLSCREEN),
+        );
         if let Some(k) = &inherited.followed {
             tried().insert(k.clone());
         }
@@ -308,6 +382,7 @@ pub fn exec(
     geometry: Option<Geometry>,
     pane: Option<u64>,
     active: bool,
+    fullscreen: Option<Fullscreen>,
 ) -> std::io::Error {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(path);
@@ -325,6 +400,10 @@ pub fn exec(
     );
     if let Some(g) = geometry {
         cmd.env(ENV_GEOMETRY, g.encode());
+    }
+    // Taken out of the environment at startup, so absent unless set here.
+    if let Some(f) = fullscreen {
+        cmd.env(ENV_FULLSCREEN, f.encode(key));
     }
     close_on_exec_from(3);
     cmd.exec()
@@ -414,6 +493,7 @@ mod tests {
             Some("9.9.9 1:2:3:4.5".into()),
             Some("800,600,0,10,20".into()),
             Some("7,1".into()),
+            None,
         );
         assert!(inh.is_follow());
         let tried: HashSet<String> = inh.followed.iter().cloned().collect();
@@ -432,11 +512,144 @@ mod tests {
                 position: Some((10, 20)),
             })
         );
-        let plain = Inherited::parse(None, None, None);
+        let plain = Inherited::parse(None, None, None, None);
         assert!(!plain.is_follow());
         assert_eq!(plain, Inherited::default());
-        let no_pane = Inherited::parse(Some("k".into()), None, Some("-,0".into()));
+        let no_pane = Inherited::parse(Some("k".into()), None, Some("-,0".into()), None);
         assert_eq!((no_pane.pane, no_pane.active), (None, Some(false)));
+    }
+
+    const KEY: &str = "3.16.2 64769:1234:15369576:1796218864.5";
+
+    /// What a fullscreen window carries, and what reads back.
+    #[test]
+    fn fullscreen_round_trips() {
+        let before = Geometry {
+            width: 1150,
+            height: 1419,
+            maximized: false,
+            position: Some((1408, 19)),
+        };
+        for f in [
+            Fullscreen {
+                kind: FullscreenKind::Native,
+                before: Some(before),
+            },
+            Fullscreen {
+                kind: FullscreenKind::Overlay,
+                before: Some(Geometry {
+                    maximized: true,
+                    position: None,
+                    ..before
+                }),
+            },
+            // A window someone else put in: where it was is not known.
+            Fullscreen {
+                kind: FullscreenKind::Native,
+                before: None,
+            },
+        ] {
+            assert_eq!(Fullscreen::decode(&f.encode(KEY), KEY), Some(f));
+        }
+        assert_eq!(
+            Fullscreen {
+                kind: FullscreenKind::Native,
+                before: Some(before)
+            }
+            .encode(KEY),
+            format!("{KEY};native;1150,1419,0,1408,19")
+        );
+    }
+
+    /// Missing, unknown and extra fields; and a value left over from an
+    /// earlier exec (a ply from before this one doesn't take it out of
+    /// the environment).
+    #[test]
+    fn fullscreen_is_read_only_for_its_own_exec() {
+        let ok = |s: &str| Fullscreen::decode(s, KEY);
+        // Missing: no kind, or nothing at all.
+        assert_eq!(ok(""), None);
+        assert_eq!(ok(KEY), None);
+        assert_eq!(
+            ok(&format!("{KEY};native")),
+            Some(Fullscreen {
+                kind: FullscreenKind::Native,
+                before: None
+            })
+        );
+        // Unknown kind (a later ply's): not entered.
+        assert_eq!(ok(&format!("{KEY};borderless-game;800,600,0")), None);
+        // Unknown fields after the third (a later ply's): ignored.
+        assert_eq!(
+            ok(&format!("{KEY};overlay;800,600,0;tab=3;x")),
+            Some(Fullscreen {
+                kind: FullscreenKind::Overlay,
+                before: Some(Geometry {
+                    width: 800,
+                    height: 600,
+                    maximized: false,
+                    position: None
+                })
+            })
+        );
+        // A geometry that doesn't read: fullscreen still, place unknown.
+        assert_eq!(
+            ok(&format!("{KEY};native;0,0,9")),
+            Some(Fullscreen {
+                kind: FullscreenKind::Native,
+                before: None
+            })
+        );
+        // Written for another exec, or with no PLY_FOLLOWED to match.
+        assert_eq!(ok("3.16.1 1:2:3:4.5;native;800,600,0"), None);
+        assert_eq!(Fullscreen::decode(";native;800,600,0", ""), None);
+    }
+
+    /// Old and new ply hand each other the window: PLY_FOLLOW_GEOMETRY
+    /// keeps the shape a ply from before reads (three or five fields), and
+    /// the fullscreen rides beside it, honoured only with its PLY_FOLLOWED.
+    #[test]
+    fn old_and_new_hand_over_the_window() {
+        let carried = Geometry {
+            width: 2560,
+            height: 1440,
+            maximized: false,
+            position: Some((0, 0)),
+        };
+        let fs = Fullscreen {
+            kind: FullscreenKind::Native,
+            before: None,
+        };
+        // New to new.
+        let inh = Inherited::parse(
+            Some(KEY.into()),
+            Some(carried.encode()),
+            Some("4,1".into()),
+            Some(fs.encode(KEY)),
+        );
+        assert_eq!((inh.geometry, inh.fullscreen), (Some(carried), Some(fs)));
+        // What a ply from before reads of it: exactly what it always got.
+        assert_eq!(carried.encode().split(',').count(), 5);
+        // Old to new: no fullscreen variable; the rest as ever.
+        let inh = Inherited::parse(
+            Some(KEY.into()),
+            Some(carried.encode()),
+            Some("4,1".into()),
+            None,
+        );
+        assert_eq!((inh.geometry, inh.fullscreen), (Some(carried), None));
+        // New to old to new: the old one left the variable in the
+        // environment and followed another build; it is not this exec's.
+        let inh = Inherited::parse(
+            Some("3.16.3 9:9:9:9.9".into()),
+            Some(carried.encode()),
+            Some("4,1".into()),
+            Some(fs.encode(KEY)),
+        );
+        assert_eq!(inh.fullscreen, None);
+        // A relaunch (no PLY_FOLLOWED) never reads it either.
+        let inh = Inherited::parse(None, None, None, Some(fs.encode(KEY)));
+        assert_eq!(inh, Inherited::default());
     }
 
     #[test]
