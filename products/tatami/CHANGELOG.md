@@ -6,6 +6,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-02
+
+### Fixed
+
+- **Linux: a window opened on a workspace with a fullscreen window is tiled beside it.** The fullscreen window leaves fullscreen first, so the newcomer is never covered again by the next relayout. Dialogs, windows going to another workspace or monitor, and windows that do not take the focus leave fullscreen alone. macOS is unchanged.
+- **Linux: a `_NET_WM_STATE` request for the state a window already has is ignored** (no focus move, no second arrange).
+- **Linux: a window whose `WM_HINTS` input flag is off is never given the keyboard**; the hint is read when the window is managed and on every change.
+
 ## [1.7.0] - 2026-11-25
 
 ### Fixed

@@ -135,7 +135,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.7.0"
+tag = "v1.7.1"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
 # On Linux the same two binaries in ~/.local/bin; ~/.xinitrc starts tatamid,
 # so there is no agent or unit. A running one is swapped in place (exec);
@@ -163,7 +163,7 @@ platforms = ["macos", "linux"]                   # linux: the X11 window manager
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"
-tag = "v3.7.1"
+tag = "v3.7.2"
 # ~/.local/bin/ermine and ermine-cli are launchers into Ermine.app.
 binaries = ["~/.local/bin/ermine", "~/.local/bin/ermine-cli"]
 version = ["~/.local/bin/ermine", "--version"]
@@ -212,7 +212,7 @@ platforms = ["macos", "linux"]                   # linux: the Secret Service, el
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.38.3"
+tag = "v3.38.4"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]

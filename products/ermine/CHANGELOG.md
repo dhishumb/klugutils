@@ -9,6 +9,12 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.7.2] — 2026-12-02
+
+- **Linux: Ermine opened over a fullscreen window is tiled beside it, not hidden behind it with the keyboard.** Under dwm a new window gets the keyboard but stays stacked below a fullscreen one, so Ermine launched over a fullscreen Ply took every key while invisible and the desktop looked frozen. Ermine now asks the window manager to take the covering window out of fullscreen (once per launch or `ermine URL`); if nothing changes within a second it hands the keyboard back until it is visible.
+- **Linux: a start that has not drawn a window within 40 s logs what is missing and exits 3** (`ERMINE_STARTUP_TIMEOUT` sets the bound, `0` turns it off). A quit before any tab opened no longer saves an empty session.
+- **Every start is logged.** With stdout and stderr discarded (as when Pluck launches it) they go to `ermine.log`, which gets a first line at once and one per startup milestone. The Secret Service probe is bounded to 4 s.
+
 ## [3.7.1] — 2026-11-27
 
 ### Fixed

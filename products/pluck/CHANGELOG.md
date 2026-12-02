@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## v3.38.4 — 2026-12-02
+
+- **Linux: an app launched over a fullscreen window is tiled beside it.** Before starting an app that opens a window (a desktop entry, the Terminal, the Browser), Pluck asks the window manager to take the window you were in out of fullscreen, so the new one is not hidden behind it holding the keyboard (dwm). Bounded at 500 ms; a failure is logged and the launch goes ahead. Entries opened inside Ply are left alone.
+
 ## v3.38.3 — 2026-11-27
 
 - **Linux: a daemon that cannot open its window says why in its log.**
