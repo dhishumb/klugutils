@@ -385,6 +385,13 @@ pub trait Platform {
     fn fullscreen_gives_way(&self) -> bool {
         false
     }
+    /// Whether the window system hands the focus on by itself when the
+    /// focused window goes. macOS: yes (the app's next window, or the
+    /// next app, and it says so). X11: nobody does; the window manager
+    /// must, or the keyboard stays on the root and typing goes nowhere.
+    fn hands_focus_on(&self) -> bool {
+        true
+    }
     /// Enter or leave macOS native fullscreen (`AXFullScreen`). The app
     /// animates to or from its Space; the frame events follow.
     fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
