@@ -561,6 +561,103 @@ fn a_changed_binary_hash_is_expected() {
     assert!(out.contains("0 failures"), "{out}");
 }
 
+/// An installer shaped like Tatami's: bare binaries, or (with LAYOUT_APP in
+/// its folder) an app in $APP_DIR with links into it, the bare ones kept
+/// as .<name>.prev.
+const TM_INSTALLER: &str = r#"#!/bin/sh
+set -e
+v=$(cat VERSION)
+mkdir -p target/release "$HOME/bin"
+echo built > target/release/tm
+if [ -f LAYOUT_APP ]; then
+    m="$APP_DIR/Tm.app/Contents/MacOS"
+    mkdir -p "$m"
+    printf '#!/bin/sh\necho "tm %s"\n' "$v" > "$m/tm"
+    printf '#!/bin/sh\necho "tmd %s"\n' "$v" > "$m/tmd"
+    chmod 755 "$m/tm" "$m/tmd"
+    printf '<plist><dict><key>CFBundleShortVersionString</key>\n<string>%s</string></dict></plist>\n' "$v" > "$APP_DIR/Tm.app/Contents/Info.plist"
+    for b in tm tmd; do
+        if [ -e "$HOME/bin/$b" ] && [ ! -L "$HOME/bin/$b" ]; then mv "$HOME/bin/$b" "$HOME/bin/.$b.prev"; fi
+        ln -sfn "$m/$b" "$HOME/bin/$b"
+    done
+else
+    printf '#!/bin/sh\necho "tm %s"\n' "$v" > "$HOME/bin/tm"
+    printf '#!/bin/sh\necho "tmd %s"\n' "$v" > "$HOME/bin/tmd"
+    chmod 755 "$HOME/bin/tm" "$HOME/bin/tmd"
+fi
+"#;
+
+/// Tatami 1.7.1 -> 1.8.0 through klug: the snapshot taken on the bare
+/// binaries verifies after the update that made them links into the app,
+/// with no FAIL (the home Mac has had two false alarms of this kind).
+#[test]
+fn verify_expects_bare_binaries_that_became_links_into_their_app() {
+    let manifest = r#"[klug]
+app_dirs = ["~/Applications"]
+
+[tenant.tm]
+upstream = "none"
+tag = "v1.0.0"
+binaries = ["~/bin/tm", "~/bin/tmd"]
+version = ["~/bin/tm", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+apps = ["$APP_DIR/Tm.app"]
+"#;
+    let mut f = Fixture::with_installer(manifest, &[("tm", "1.0.0")], TM_INSTALLER);
+    f.set_env(
+        "APP_DIR",
+        &f.home().join("Applications").display().to_string(),
+    );
+    f.ok(&["install", "tm"]);
+    f.ok(&["snapshot", "s1"]);
+    write(&f.product("tm").join("LAYOUT_APP"), "");
+    write(&f.product("tm").join("VERSION"), "1.1.0");
+    f.manifest(&manifest.replace("v1.0.0", "v1.1.0"));
+    f.commit("tm 1.1.0: the app");
+    f.ok(&["install", "tm"]);
+    assert!(
+        std::fs::symlink_metadata(f.home().join("bin/tmd"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let (code, out) = verify(&f);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(" 0 failures"), "{out}");
+    let app = f.home().join("Applications/Tm.app/Contents/MacOS");
+    for b in ["tm", "tmd"] {
+        assert!(
+            out.contains(&format!(
+                "expected  tm binary ~/bin/{b}: link none -> {}/{b} (its installer moved it into Tm.app)",
+                app.display()
+            )),
+            "{b}: {out}"
+        );
+    }
+    assert!(
+        out.contains("tm binary ~/bin/tm: version 1.0.0 -> 1.1.0 (installed by klug)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("tm app ~/Applications/Tm.app: appeared"),
+        "{out}"
+    );
+    // The same change made outside klug is a failure.
+    f.ok(&["snapshot", "s2"]);
+    for b in ["tm", "tmd"] {
+        let p = f.home().join("bin").join(b);
+        std::fs::remove_file(&p).unwrap();
+        executable(&p, "#!/bin/sh\necho \"tm 1.1.0\"\n");
+    }
+    let (code, out) = f.klug(&["verify", "s2"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("FAIL      tm binary ~/bin/tmd: link "),
+        "{out}"
+    );
+}
+
 // ---------------------------------------------------------------- sync
 
 #[test]

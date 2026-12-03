@@ -74,6 +74,25 @@ pub trait Answers {
     fn secret(&self) -> Option<Zeroizing<String>> {
         self.line().map(Zeroizing::new)
     }
+
+    /// Waits up to `d` for a line at the terminal (`klug privacy fix`'s
+    /// "press Enter once it is switched on"). [`Waited::Unsupported`] at
+    /// once when there is nothing to wait on (no terminal, the end of
+    /// input, scripted answers): the caller then paces itself.
+    fn line_within(&self, _d: std::time::Duration) -> Waited {
+        Waited::Unsupported
+    }
+}
+
+/// What came of [`Answers::line_within`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// A line (Enter) came.
+    Line(String),
+    /// The time ran out with no line.
+    TimedOut,
+    /// Nothing to wait on; returned at once.
+    Unsupported,
 }
 
 /// The terminal.
@@ -91,6 +110,27 @@ impl Answers for Stdin {
     fn terminal(&self) -> bool {
         // SAFETY: isatty on a file descriptor.
         unsafe { libc::isatty(0) == 1 }
+    }
+
+    fn line_within(&self, d: std::time::Duration) -> Waited {
+        if !self.terminal() {
+            return Waited::Unsupported;
+        }
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(d.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd, alive for the call.
+        match unsafe { libc::poll(&mut fd, 1, ms) } {
+            0 => Waited::TimedOut,
+            n if n < 0 => Waited::Unsupported,
+            _ => match self.line() {
+                Some(l) => Waited::Line(l),
+                None => Waited::Unsupported,
+            },
+        }
     }
 
     fn secret(&self) -> Option<Zeroizing<String>> {

@@ -4,7 +4,10 @@
 //! login without touching a running daemon (the menu's "Start at login");
 //! `start`/`stop`/`restart` are the daemon's lifecycle. The agent points
 //! at the `tatamid` next to this binary, so installing new binaries in
-//! place is enough.
+//! place is enough. On macOS from 1.8.0 that `tatamid` is a link into
+//! Tatami.app, and the agent names the app's executable itself: macOS
+//! keeps the Accessibility grant for the app (its bundle id), and only a
+//! process started as the app's executable is the app to it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,10 +23,24 @@ fn plist_path() -> Option<PathBuf> {
     )
 }
 
+/// The `tatamid` next to this binary, for the agent to run. This binary
+/// is often run through a link (`~/.local/bin/tatami`, and `current_exe`
+/// is then the link's path), so the `tatamid` beside it may be a link too.
 fn daemon_path() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
     let sibling = me.parent()?.join("tatamid");
-    sibling.exists().then_some(sibling)
+    sibling.exists().then(|| program_of(sibling))
+}
+
+/// What launchd is to run for `daemon`: a link is followed to the file
+/// (the app's `Contents/MacOS/tatamid`), anything else is itself.
+fn program_of(daemon: PathBuf) -> PathBuf {
+    let linked = fs::symlink_metadata(&daemon).is_ok_and(|m| m.file_type().is_symlink());
+    if linked {
+        fs::canonicalize(&daemon).unwrap_or(daemon)
+    } else {
+        daemon
+    }
 }
 
 fn log_dir() -> PathBuf {
@@ -375,4 +392,33 @@ pub fn doctor() -> ExitCode {
     }
     println!("Accessibility trust is reported by the daemon: `tatami ping`");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ~/.local/bin/tatamid linking into Tatami.app: the agent runs the
+    /// app's executable, not the link (macOS would not see the app). A
+    /// bare binary is named as it is, links in its folders and all.
+    #[test]
+    fn the_agent_runs_the_file_a_link_names() {
+        let root = std::env::temp_dir().join(format!("tatami-service-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let macos = root.join("Tatami.app/Contents/MacOS");
+        let bin = root.join("bin");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(macos.join("tatamid"), "").unwrap();
+        std::os::unix::fs::symlink(macos.join("tatamid"), bin.join("tatamid")).unwrap();
+        fs::write(bin.join("bare"), "").unwrap();
+        let real = fs::canonicalize(macos.join("tatamid")).unwrap();
+        assert_eq!(program_of(bin.join("tatamid")), real);
+        assert!(real.ends_with("Tatami.app/Contents/MacOS/tatamid"));
+        assert_eq!(program_of(bin.join("bare")), bin.join("bare"));
+        // A broken link is left as it is (and fails to start, visibly).
+        std::os::unix::fs::symlink(root.join("gone"), bin.join("dangling")).unwrap();
+        assert_eq!(program_of(bin.join("dangling")), bin.join("dangling"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -48,6 +48,9 @@
 #              names "Accessibility granted" or "NOT granted" (and may give
 #              "pid N")
 #   daemon     the daemon's executable (its pid; what Settings lists)
+#   old_daemon its executable in the layout before `daemon` (Tatami up to
+#              1.7: the bare ~/.local/bin/tatamid): checked while `daemon` is
+#              not there, so a Mac that has not upgraded is still checked
 #   logs       its log files: `klug doctor --login` reports errors since boot
 #   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
 #   sockets    socket paths: on macOS the ones in the product's folder; on
@@ -137,6 +140,12 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 upstream = "https://github.com/dhishumb/tatami.git"
 tag = "v1.7.1"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
+# macOS from 1.8.0: both are links into $APP_DIR/Tatami.app (bundle id
+# com.vgupta.tatami; the agent runs its Contents/MacOS/tatamid), as Pluck's
+# ~/.local/bin/pluck is; up to 1.7 they were bare binaries, which the first
+# install of the app keeps as ~/.local/bin/.tatamid.prev and .tatami.prev
+# (`scripts/install.sh --rollback`; <bin>.prev leftovers to klug), and an
+# upgrade keeps the app it replaces as $APP_DIR/.Tatami.app.prev.
 # On Linux the same two binaries in ~/.local/bin; ~/.xinitrc starts tatamid,
 # so there is no agent or unit. A running one is swapped in place (exec);
 # one that cannot be (older than 1.6.0, or --migrate under it) makes the
@@ -146,12 +155,14 @@ version = ["~/.local/bin/tatami", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build = ["cargo", "build", "--release", "--locked", "-p", "tatamid", "-p", "tatami"]
+leftovers = ["$APP_DIR/.Tatami.app.new"]         # the staged app of an install that was killed
 old_identity = "tatami-codesign"
 agents = ["com.vgupta.tatami"]
 privacy = ["accessibility"]
-privacy_id = "com.vgupta.tatami"                 # codesign --identifier "$LABEL" (scripts/install.sh)
+privacy_id = "com.vgupta.tatami"                 # Tatami.app's CFBundleIdentifier (and the bare binary's --identifier before)
 privacy_ask = ["~/.local/bin/tatami", "ping"]    # "pong: tatamid …, Accessibility granted, …"
-daemon = "~/.local/bin/tatamid"                  # a bare binary: tccutil may not reset its row (grant-once.md design 7)
+daemon = "$APP_DIR/Tatami.app/Contents/MacOS/tatamid"
+old_daemon = "~/.local/bin/tatamid"              # a bare binary: tccutil cannot reset its row (grant-once.md design 7)
 logs = ["~/.local/state/tatami/log/tatamid.log", "$KLUG_HOME/data/tatami/state/log/tatamid.log"]
 # Its three old folders become data/tatami/{config,state,run}.
 sockets = ["~/.tatami/run/sock", "$KLUG_HOME/data/tatami/run/sock", "$XDG_RUNTIME_DIR/tatami/sock"]   # crates/tatami-protocol/src/sock.rs
@@ -159,6 +170,7 @@ config = [
     "~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami",
     "$KLUG_HOME/data/tatami/config/config.toml", "$KLUG_HOME/data/tatami/config/keymaps", "$KLUG_HOME/data/tatami/state",
 ]
+apps = ["$APP_DIR/Tatami.app"]                   # macOS from 1.8.0
 platforms = ["macos", "linux"]                   # linux: the X11 window manager (replaces dwm); xinitrc starts it
 
 [tenant.ermine]

@@ -263,15 +263,33 @@ fn fix_gives_up_after_the_wait_with_a_line_saying_what_to_click() {
     f.terminal(true);
     let (code, out) = f.klug(&["privacy", "fix", "tat"]);
     assert_eq!(code, 1, "{out}");
-    // Nothing changed, so no restart: Settings, and the click by hand.
+    // Nothing changed, so no restart up front: Settings, and the click by
+    // hand; one restart at the end of the wait, in case the click was made
+    // and the running daemon never saw it.
     assert_eq!(
         f.fake.actions(),
         [
             "tccutil reset Accessibility dev.test.tat",
-            "open accessibility"
+            "open accessibility",
+            "kickstart dev.test.tat"
         ]
     );
     assert_eq!(f.fake.slept.get(), 180);
+    // The wait says what it waits for, how long is left, and that Ctrl+C
+    // is safe.
+    assert!(
+        out.contains(
+            "waiting up to 3 minutes for tatd to be allowed (`tat ping` is asked every 2 s)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Ctrl+C is safe"), "{out}");
+    for left in ["2:30", "2:00", "1:30", "1:00", "0:30"] {
+        assert!(
+            out.contains(&format!("  {left} left: `tat ping` says NOT trusted")),
+            "{left}: {out}"
+        );
+    }
     assert!(
         out.contains("tccutil could not drop its old row (tccutil: No such bundle identifier"),
         "{out}"
@@ -289,25 +307,353 @@ fn fix_gives_up_after_the_wait_with_a_line_saying_what_to_click() {
     );
 }
 
+/// An app whose row tccutil can't reset even after LaunchServices was told
+/// about it: no file picker. It is restarted so it asks macOS (and is
+/// listed), and the person is told to switch it on, or to remove it with −
+/// and press Enter, after which klug restarts it so it asks again.
 #[test]
-fn fix_names_the_app_for_a_daemon_inside_one() {
+fn fix_names_the_app_for_a_daemon_inside_one_and_never_the_file_picker() {
     let f = fixture();
     executable(&pl_daemon(&f), "#!/bin/sh\n");
     f.fake
         .answer("pl", "running\npid 300\naccessibility NOT granted\n");
     f.fake.job("dev.test.pl", Some(300));
     *f.fake.reset.borrow_mut() = Some(Reset::Unchanged("no".to_string()));
+    // The person removes the stale row and presses Enter 6 s in; the
+    // restart that follows asks macOS, and Pl is allowed.
+    let kicks = Rc::new(std::cell::Cell::new(0));
+    let k = kicks.clone();
+    *f.fake.on_kick.borrow_mut() = Some(Rc::new(move |st: &FakeState| {
+        k.set(k.get() + 1);
+        if k.get() == 2 {
+            st.answer("pl", "running\npid 301\naccessibility granted\n");
+            st.job("dev.test.pl", Some(301));
+        }
+    }));
+    *f.fake.on_sleep.borrow_mut() = Some(Rc::new(|st: &FakeState| {
+        if st.slept.get() == 6 {
+            st.enter.set(true);
+        }
+    }));
     f.terminal(true);
-    let (_, out) = f.klug(&["privacy", "fix", "pl"]);
+    let (code, out) = f.klug(&["privacy", "fix", "pl"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("with +"), "{out}");
     assert!(
-        out.contains("remove Pl with −, then add ~/Applications/Pl.app with +"),
+        out.contains("pl: switch Pl on in System Settings → Privacy & Security → Accessibility; if it is on already, select it, remove it with − and press Enter here (klug restarts Pl, and macOS asks again) (opened for you)"),
+        "{out}"
+    );
+    let app = f.home().join("Applications/Pl.app");
+    assert_eq!(
+        f.fake.actions(),
+        [
+            "tccutil reset Accessibility dev.test.pl".to_string(),
+            format!("lsregister {}", app.display()),
+            "tccutil reset Accessibility dev.test.pl".to_string(),
+            "kickstart dev.test.pl".to_string(),
+            "open accessibility".to_string(),
+            "kickstart dev.test.pl".to_string(),
+        ]
+    );
+    assert_eq!(f.fake.slept.get(), 6);
+    assert!(
+        out.contains(
+            "pl: restarted Pl through launchd (dev.test.pl), so macOS's answer is read afresh"
+        ),
         "{out}"
     );
     assert!(
-        f.fake
-            .actions()
-            .contains(&"tccutil reset Accessibility dev.test.pl".to_string())
+        out.ends_with("  `pl status`: running\npl: Accessibility granted\n"),
+        "{out}"
     );
+}
+
+/// tccutil finds an app through LaunchServices: when it can't, klug tells
+/// LaunchServices about the app and resets again, which then works.
+#[test]
+fn fix_registers_an_app_that_tccutil_cannot_find_and_resets_again() {
+    let f = fixture();
+    executable(&pl_daemon(&f), "#!/bin/sh\n");
+    f.fake
+        .answer("pl", "running\npid 300\naccessibility NOT granted\n");
+    f.fake.job("dev.test.pl", Some(300));
+    *f.fake.reset.borrow_mut() = Some(Reset::Unchanged(
+        "tccutil: No such bundle identifier \"dev.test.pl\"".to_string(),
+    ));
+    *f.fake.on_register.borrow_mut() = Some(Rc::new(|st: &FakeState| {
+        *st.reset.borrow_mut() = None;
+    }));
+    *f.fake.on_sleep.borrow_mut() = Some(Rc::new(|st: &FakeState| {
+        if st.slept.get() >= 4 {
+            st.answer("pl", "running\npid 300\naccessibility granted\n");
+        }
+    }));
+    f.terminal(true);
+    let (code, out) = f.klug(&["privacy", "fix", "pl"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("pl: dropped macOS's old Accessibility row for dev.test.pl (tccutil reset)"),
+        "{out}"
+    );
+    assert!(out.contains("allow Pl when macOS asks"), "{out}");
+    assert_eq!(f.fake.actions().len(), 5, "{:?}", f.fake.actions());
+}
+
+// ------------------------------------------------- Tatami: bare, then the app
+
+/// A tenant shaped like Tatami 1.8.0: the daemon is an app's executable,
+/// and the bare binary of the layout before is `old_daemon`.
+const TM: &str = r#"[klug]
+app_dirs = ["~/Applications"]
+
+[tenant.tm]
+upstream = "none"
+tag = "v1.0.0"
+binaries = ["~/bin/tm", "~/bin/tmd"]
+version = ["~/bin/tm", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+agents = ["dev.test.tm"]
+privacy = ["accessibility"]
+privacy_id = "dev.test.tm"
+privacy_ask = ["~/bin/tm", "ping"]
+daemon = "$APP_DIR/Tm.app/Contents/MacOS/tmd"
+old_daemon = "~/bin/tmd"
+apps = ["$APP_DIR/Tm.app"]
+"#;
+
+const TM_GRANTED: &str = "pong: tmd 1.8.0, Accessibility granted, 3 windows on 2 workspaces";
+const TM_NOT: &str = "pong: tmd 1.8.0, Accessibility NOT granted (System Settings → Privacy & Security → Accessibility → tmd), 0 windows on 1 workspaces";
+
+fn tm_fixture() -> Fixture {
+    let mut f = Fixture::with(TM, &[("tm", "1.0.0")]);
+    f.set_env(
+        "APP_DIR",
+        &f.home().join("Applications").display().to_string(),
+    );
+    f
+}
+
+fn tm_app_exe(f: &Fixture) -> PathBuf {
+    f.home().join("Applications/Tm.app/Contents/MacOS/tmd")
+}
+
+/// The layout before: a bare ~/bin/tmd, run by launchd.
+fn tm_bare(f: &Fixture, answer: &str) {
+    let bare = f.home().join("bin/tmd");
+    executable(&bare, "#!/bin/sh\n");
+    f.fake.answer("tm", answer);
+    f.fake.job("dev.test.tm", Some(100));
+    f.fake.procs(&[(100, &bare)]);
+}
+
+/// The installer's first install of the app: the bare binary kept as
+/// ~/bin/.tmd.prev, ~/bin/tmd a link into the app, launchd running the
+/// app's executable.
+fn tm_app(f: &Fixture, answer: &str) {
+    let exe = tm_app_exe(f);
+    executable(&exe, "#!/bin/sh\n");
+    let bin = f.home().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    if bin.join("tmd").exists() {
+        std::fs::rename(bin.join("tmd"), bin.join(".tmd.prev")).unwrap();
+    }
+    std::os::unix::fs::symlink(&exe, bin.join("tmd")).unwrap();
+    f.fake.answer("tm", answer);
+    f.fake.job("dev.test.tm", Some(200));
+    f.fake.procs(&[(200, &exe)]);
+}
+
+#[test]
+fn status_checks_the_bare_binary_before_the_app_and_the_app_after() {
+    let f = tm_fixture();
+    tm_bare(&f, TM_GRANTED);
+    let r = &json(&f)[0];
+    assert_eq!(r["daemon"], "~/bin/tmd", "{r}");
+    assert_eq!(r["state"], "trusted");
+    assert_eq!(r["launchd"], true);
+    assert_eq!(r["pid"], 100);
+
+    tm_app(&f, TM_NOT);
+    let r = &json(&f)[0];
+    assert_eq!(
+        r["daemon"], "~/Applications/Tm.app/Contents/MacOS/tmd",
+        "{r}"
+    );
+    assert_eq!(r["state"], "untrusted");
+    assert_eq!(r["launchd"], true);
+    assert_eq!(r["pid"], 200);
+    // Until the agent is reloaded launchd may still run the old path (a
+    // link into the app now): still this product's daemon, under launchd.
+    f.fake.procs(&[(200, &f.home().join("bin/tmd"))]);
+    assert_eq!(json(&f)[0]["launchd"], true);
+    assert!(f.fake.actions().is_empty(), "status only reads");
+}
+
+/// The first update to the app, the grant made at once (macOS kept it): no
+/// click, and the note on the old entry, once.
+#[test]
+fn first_upgrade_granted_the_first_time_says_the_old_entry_once() {
+    let f = tm_fixture();
+    tm_bare(&f, TM_GRANTED);
+    tm_app(&f, TM_GRANTED);
+    f.terminal(true);
+    let (code, out) = f.klug(&["privacy", "fix"]);
+    assert_eq!(code, 0, "{out}");
+    let note = "tm: System Settings may also list `tmd`: that is ~/bin/tmd from before Tm was an app. It is no longer used and harmless (even switched on); select it and press − to tidy up. (Said once.)";
+    assert!(out.contains(note), "{out}");
+    assert!(out.ends_with("tm: Accessibility granted\n"), "{out}");
+    assert!(f.fake.actions().is_empty(), "{:?}", f.fake.actions());
+    let (_, out) = f.klug(&["privacy", "fix"]);
+    assert!(!out.contains("may also list"), "said twice: {out}");
+}
+
+/// The work Mac (2026-12-02): switched on in the list, but the running
+/// daemon keeps saying NOT granted until it is restarted. The person
+/// presses Enter; klug restarts it through launchd and the new one is
+/// granted, confirmed by its own answer.
+#[test]
+fn not_granted_until_a_restart_after_the_switch() {
+    let f = tm_fixture();
+    tm_bare(&f, TM_GRANTED);
+    tm_app(&f, TM_NOT);
+    let kicks = Rc::new(std::cell::Cell::new(0));
+    let k = kicks.clone();
+    let exe = tm_app_exe(&f);
+    *f.fake.on_kick.borrow_mut() = Some(Rc::new(move |st: &FakeState| {
+        k.set(k.get() + 1);
+        st.job("dev.test.tm", Some(300 + k.get()));
+        st.procs(&[(300 + k.get(), &exe)]);
+        // Only a daemon started after the switch (at 20 s) sees it.
+        if st.slept.get() >= 20 {
+            st.answer("tm", TM_GRANTED);
+        }
+    }));
+    *f.fake.on_sleep.borrow_mut() = Some(Rc::new(|st: &FakeState| {
+        if st.slept.get() == 24 {
+            st.enter.set(true);
+        }
+    }));
+    f.terminal(true);
+    let (code, out) = f.klug(&["privacy", "fix", "tm"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        f.fake.actions(),
+        [
+            "tccutil reset Accessibility dev.test.tm",
+            "kickstart dev.test.tm",
+            "open accessibility",
+            "kickstart dev.test.tm",
+        ]
+    );
+    assert_eq!(kicks.get(), 2);
+    assert_eq!(f.fake.slept.get(), 24);
+    assert!(
+        out.contains("tm: allow Tm when macOS asks, or switch Tm on in System Settings → Privacy & Security → Accessibility (opened for you)"),
+        "{out}"
+    );
+    assert!(out.contains("Press Enter once Tm is switched on"), "{out}");
+    assert!(out.contains("System Settings may also list `tmd`"), "{out}");
+    assert!(
+        out.ends_with(&format!(
+            "  `tm ping`: {TM_GRANTED}\ntm: Accessibility granted\n"
+        )),
+        "{out}"
+    );
+}
+
+/// Never granted: the wait ends after 3 minutes with one last restart
+/// through launchd, a countdown on the way, and the line saying what to do.
+#[test]
+fn not_granted_in_time_restarts_once_and_gives_up() {
+    let f = tm_fixture();
+    tm_app(&f, TM_NOT);
+    f.terminal(true);
+    let (code, out) = f.klug(&["privacy", "fix", "tm"]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(f.fake.slept.get(), 180);
+    assert_eq!(
+        f.fake.actions(),
+        [
+            "tccutil reset Accessibility dev.test.tm",
+            "kickstart dev.test.tm",
+            "open accessibility",
+            "kickstart dev.test.tm",
+        ]
+    );
+    assert_eq!(
+        out.matches(" left: `tm ping` says NOT trusted").count(),
+        5,
+        "{out}"
+    );
+    assert!(
+        out.contains("tm: still NOT granted after 3 minutes: allow Tm when macOS asks, or switch Tm on in System Settings → Privacy & Security → Accessibility; then `klug privacy fix tm` again"),
+        "{out}"
+    );
+    // No old bare binary kept aside (a fresh install of the app): no note.
+    assert!(!out.contains("may also list"), "{out}");
+}
+
+/// Ctrl+C during the wait is safe: by the time klug waits, everything it
+/// does is done (the reset, the restart under launchd, Settings) and the
+/// daemon runs under launchd; the wait itself only asks. Checked at every
+/// tick of the wait.
+#[test]
+fn the_wait_only_asks_so_ctrl_c_is_safe() {
+    let f = tm_fixture();
+    tm_app(&f, TM_NOT);
+    let seen = Rc::new(std::cell::Cell::new(0));
+    let s = seen.clone();
+    *f.fake.on_sleep.borrow_mut() = Some(Rc::new(move |st: &FakeState| {
+        s.set(s.get() + 1);
+        assert_eq!(
+            st.actions(),
+            [
+                "tccutil reset Accessibility dev.test.tm",
+                "kickstart dev.test.tm",
+                "open accessibility"
+            ]
+        );
+        assert!(st.jobs.borrow()["dev.test.tm"].running);
+        if st.slept.get() >= 8 {
+            st.answer("tm", TM_GRANTED);
+        }
+    }));
+    f.terminal(true);
+    let (code, out) = f.klug(&["privacy", "fix", "tm"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(seen.get(), 4);
+    assert!(
+        out.contains("Ctrl+C is safe: Tm keeps running under launchd and notices the switch by itself; `klug privacy fix tm` checks again."),
+        "{out}"
+    );
+}
+
+/// `klug doctor --login` and `klug status` on both layouts.
+#[test]
+fn doctor_and_status_know_both_layouts() {
+    let f = tm_fixture();
+    f.ok(&["install", "tm"]);
+    tm_bare(&f, TM_NOT);
+    let (code, out) = f.klug(&["doctor"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("tm: Accessibility NOT granted; fix: klug privacy fix tm"),
+        "{out}"
+    );
+    tm_app(&f, TM_GRANTED);
+    let (_, out) = f.klug(&["doctor"]);
+    assert!(!out.contains("tm: Accessibility"), "{out}");
+    // `klug status` reads the version through the link into the app.
+    executable(
+        &tm_app_exe(&f).with_file_name("tm"),
+        "#!/bin/sh\necho \"tm 1.0.0\"\n",
+    );
+    std::fs::remove_file(f.home().join("bin/tm")).unwrap();
+    std::os::unix::fs::symlink(tm_app_exe(&f).with_file_name("tm"), f.home().join("bin/tm"))
+        .unwrap();
+    let rows = f.status();
+    assert_eq!(rows[0]["installed"], "1.0.0", "{rows:?}");
 }
 
 #[test]

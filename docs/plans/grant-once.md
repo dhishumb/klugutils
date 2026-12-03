@@ -117,6 +117,19 @@ no longer surprises: what breaks at login is checked at login.
    Pluck does) so a reset works from then on. That costs one more grant,
    so it is done together with whatever else changes the grant (design
    3), never on its own.
+   **Built 2026-12-02** (branch `tatami-app-bundle`), after the work
+   Mac lost an hour to it that day (the list showed tatamid switched on,
+   the daemon said NOT granted, the 3-minute wait was silent; it took
+   remove, re-add and a restart). The installer builds `Tatami.app`
+   (bundle id `com.vgupta.tatami`, LSUIElement, the CLI beside the daemon
+   in Contents/MacOS) in klug's app folder, links `~/.local/bin/tatamid`
+   and `tatami` into it, and on the first install of the app points the
+   agent at `Contents/MacOS/tatamid` and reloads it (one cold restart,
+   one grant). klug's fix registers the app with LaunchServices when
+   tccutil can't find it, counts down, restarts the daemon on Enter and
+   at the end of the wait, and says once that an old `tatamid` entry is
+   harmless. Not yet proven on a real Mac: that tccutil resets the app's
+   row, and that TCC charges the launchd-started executable to the app.
 8. **Not done, and why.** Keychain items are not opened to
    `/usr/bin/security` (`-T`, `-A`): any process could then read every
    store key.

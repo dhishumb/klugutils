@@ -62,7 +62,10 @@ and the per-product `.pre-<version>` copies are what cover that.
    this happens once. klug opens Settings and tells you what to click:
    - Pluck: turn it on.
    - Tatami: remove `tatamid` with −, then add `~/.local/bin/tatamid`
-     with +. Turning the old entry off and on does not work.
+     with +. Turning the old entry off and on does not work. (From
+     Tatami 1.8.0 it is `Tatami.app`: switch Tatami on, press Enter in
+     the terminal, and klug restarts it; no file picker. An old `tatamid`
+     entry left in the list is harmless.)
    klug waits and says `Accessibility granted` for each.
 6. Check: `./klug status` (every product at its pin, state ok), `./klug
    privacy status` (both trusted, both started by launchd), `./klug

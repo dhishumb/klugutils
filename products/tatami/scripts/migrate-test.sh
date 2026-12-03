@@ -195,13 +195,19 @@ PL="$HOME/Library/LaunchAgents/com.vgupta.tatami.plist"
 if [[ "$MAC" == "1" ]]; then
     grep -qF "$NEW/state/log/tatamid.log" "$PL" && ok "plist names the new log" || die "plist: $(cat "$PL")"
     ! grep -qF ".local/state" "$PL" && ok "plist names no old path" || die "plist still names the old log"
-    grep -qF "<string>$BIN_DIR/tatamid</string>" "$PL" && ok "plist runs $BIN_DIR/tatamid" || die "plist daemon path"
+    # 1.8.0: $BIN_DIR/tatamid links into Tatami.app; the agent runs the app's.
+    APP_EXE="$HOME/Applications/Tatami.app/Contents/MacOS/tatamid"
+    grep -qF "<string>$APP_EXE</string>" "$PL" && ok "plist runs $APP_EXE" || die "plist daemon path: $(cat "$PL")"
 else
     [[ ! -e "$PL" ]] && ok "no plist on Linux" || die "a plist appeared on Linux"
 fi
 [[ "$("$BIN_DIR/tatami" --version)" == "tatami $NEW_VERSION"* ]] && ok "installed tatami $NEW_VERSION" || die "version"
 if [[ "$MAC" == "1" ]]; then
-    codesign -dv "$BIN_DIR/tatamid" 2>&1 | grep -q 'Signature=adhoc' && ok "signed ad hoc" || die "not ad-hoc signed"
+    # Captured first: under pipefail, `codesign | grep -q` fails whenever
+    # grep stops reading before codesign is done (SIGPIPE), and an app's
+    # longer output made that likely.
+    sig="$(codesign -dv "$BIN_DIR/tatamid" 2>&1 || true)"
+    [[ "$sig" == *"Signature=adhoc"* ]] && ok "signed ad hoc" || die "not ad-hoc signed: $sig"
 fi
 
 step "--migrate again"

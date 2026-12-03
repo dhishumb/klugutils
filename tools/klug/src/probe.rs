@@ -146,6 +146,13 @@ pub trait Probe {
         Reset::Unchanged("no tccutil here".to_string())
     }
 
+    /// Tells LaunchServices about an app (`lsregister -f <app>`): tccutil
+    /// finds an app by its bundle id through it, and an app launchd starts
+    /// by its executable may never have been seen.
+    fn register_app(&self, _app: &Path) -> Result<()> {
+        Err("no LaunchServices here".to_string())
+    }
+
     /// Opens System Settings on Privacy & Security → Accessibility.
     fn open_accessibility_settings(&self) -> Result<()> {
         Err("no System Settings here".to_string())
@@ -850,6 +857,17 @@ impl Probe for System {
         }
     }
 
+    fn register_app(&self, app: &Path) -> Result<()> {
+        Self::launchd_allowed()?;
+        let mut cmd = Command::new(LSREGISTER);
+        cmd.arg("-f").arg(app);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(30)) {
+            Ok((true, _)) => Ok(()),
+            Ok((false, t)) => Err(format!("lsregister: {}", t.trim())),
+            Err(e) => Err(format!("lsregister: {e}")),
+        }
+    }
+
     fn open_accessibility_settings(&self) -> Result<()> {
         Self::launchd_allowed()?;
         let status = Command::new("/usr/bin/open")
@@ -912,6 +930,9 @@ impl Probe for System {
         parse_boottime(&String::from_utf8_lossy(&out.stdout))
     }
 }
+
+/// LaunchServices' own registration tool (Ermine's installer uses it too).
+pub const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
 
 /// System Settings' Accessibility pane.
 pub const ACCESSIBILITY_PANE: &str =

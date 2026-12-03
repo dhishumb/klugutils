@@ -25,6 +25,12 @@
 #             config is touched only to move a template-default line along
 #             with a changed built-in default (migrate_config).
 #
+#   --rollback (macOS) Back to what the last install replaced, kept beside
+#             it: the previous Tatami.app ($APP_DIR/.Tatami.app.prev), or,
+#             after the first install of the app, the bare binaries of 1.7
+#             and before ($BIN_DIR/.tatamid.prev, .tatami.prev). The agent
+#             is pointed at it and tatamid restarted through launchd.
+#
 #   --migrate Once per Mac (klug migrate runs it): build, stop tatamid,
 #             move the three old folders into ~/.klugutils/data/tatami
 #             (~/.config/tatami → config/, ~/.local/state/tatami → state/,
@@ -37,6 +43,26 @@
 #             everything back, restores the binaries and the agent, starts
 #             the old daemon and exits non-zero. Run again after success,
 #             it is --upgrade.
+#
+# macOS, 1.8.0: tatamid is the executable of Tatami.app (bundle id
+# com.vgupta.tatami, LSUIElement: no Dock icon), with the CLI beside it
+# in Contents/MacOS, and $BIN_DIR/tatamid and $BIN_DIR/tatami are links
+# into it. Why: macOS keeps a bare binary's Accessibility row by its path,
+# and `tccutil reset` cannot drop that row when it goes stale, so the only
+# repair was remove-and-re-add by hand in System Settings (klugutils
+# docs/plans/grant-once.md, design 7); an app's row is kept by its bundle
+# id, which `klug privacy fix` resets. The app goes into APP_DIR (klug
+# sets it to the app folder it recorded), else /Applications when it is
+# writable, else ~/Applications, as Pluck's installer does; a scratch
+# install uses $HOME/Applications, never /Applications. Each install is
+# staged and signed as $APP_DIR/.Tatami.app.new and renamed into place;
+# the one it replaces is kept as .Tatami.app.prev (--rollback). The first
+# install of the app keeps the bare binaries as $BIN_DIR/.tatamid.prev and
+# .tatami.prev, points the launchd agent at the app's tatamid and reloads
+# it: one cold restart, and one Accessibility grant, since to macOS the
+# app is new (`klug privacy fix` walks it through). An install whose two
+# binaries are unchanged leaves the app (and the .prev) alone.
+# TATAMI_NO_APP=1 installs the two bare binaries as before 1.8.0.
 #
 # A running tatamid is touched only when its binary changed, and then it
 # is hot-swapped: `tatami hot-swap` makes the daemon hand the layout to
@@ -71,8 +97,11 @@
 #   SIGN_IDENTITY=name         ./scripts/install.sh   # klugutils' knob; default below
 #   TATAMI_NO_SERVICE=1        ./scripts/install.sh   # don't install the launchd agent
 #   TATAMI_NO_RELAUNCH=1       ./scripts/install.sh   # don't touch a running daemon
+#   APP_DIR=<dir>              ./scripts/install.sh   # macOS: where Tatami.app goes (see above)
+#   TATAMI_NO_APP=1            ./scripts/install.sh   # macOS: bare binaries, no Tatami.app (before 1.8.0)
 #   KLUG_SCRATCH=1             ./scripts/install.sh   # scratch HOME: see below
 #   KLUG_SCRATCH_LAUNCHD=1     # with KLUG_SCRATCH=1: launchctl, pgrep and pkill are a test's fakes on PATH
+#   KLUG_SCRATCH_SYSTEM_APPS=<dir>  # with KLUG_SCRATCH=1: stands in for /Applications (tests)
 #   KLUG_MIGRATE_FAIL_AFTER=rewrite|rename|install    # --migrate fails there on purpose (tests)
 #
 # Why sign: macOS ties the Accessibility grant to the code signature. An
@@ -109,6 +138,7 @@ for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
         --migrate) MODE="migrate" ;;
+        --rollback) MODE="rollback" ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -174,9 +204,47 @@ if [[ "$SCRATCH" == "1" ]]; then
     info "KLUG_SCRATCH=1 — HOME=$HOME, bin dir $BIN_DIR; ad-hoc signing, no launchctl, no daemon"
 fi
 
+# macOS: Tatami.app (see the top of this file). DAEMON_PATH is the tatamid
+# launchd is to run in the layout this install makes.
+USE_APP=0
+APP_DIR="${APP_DIR:-}" APP="" APP_EXE="" APP_STAGE="" APP_PREV=""
+DAEMON_PATH="$BIN_DIR/tatamid"
+if [[ "$LINUX" == "0" ]]; then
+    [[ "${TATAMI_NO_APP:-0}" == "1" ]] || USE_APP=1
+    if [[ "$SCRATCH" == "1" ]]; then
+        SYSTEM_APPS="${KLUG_SCRATCH_SYSTEM_APPS:-}"
+    else
+        SYSTEM_APPS="/Applications"
+    fi
+    if [[ -z "$APP_DIR" ]]; then
+        if [[ -n "$SYSTEM_APPS" && -d "$SYSTEM_APPS" && -w "$SYSTEM_APPS" ]]; then
+            APP_DIR="$SYSTEM_APPS"
+        else
+            APP_DIR="$HOME/Applications"
+        fi
+    fi
+    APP_DIR="${APP_DIR%/}"
+    if [[ "$SCRATCH" == "1" ]]; then
+        case "$APP_DIR" in
+            /Applications|/Applications/*|"")
+                warn "KLUG_SCRATCH=1 with APP_DIR=${APP_DIR:-(empty)}: a scratch install never uses /Applications"
+                exit 1 ;;
+        esac
+    fi
+    APP="$APP_DIR/Tatami.app"
+    APP_EXE="$APP/Contents/MacOS/tatamid"
+    APP_STAGE="$APP_DIR/.Tatami.app.new"
+    APP_PREV="$APP_DIR/.Tatami.app.prev"
+    [[ "$USE_APP" == "1" ]] && DAEMON_PATH="$APP_EXE"
+fi
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+
 # 1. Locate or build the binaries.
 SOURCE_DIR=""
-if [[ -n "${TATAMI_BIN:-}" ]]; then
+if [[ "$MODE" == "rollback" ]]; then
+    # Nothing is built: the installed CLI answers `paths` below.
+    SOURCE_DIR="$BIN_DIR"
+elif [[ -n "${TATAMI_BIN:-}" ]]; then
     if [[ -d "$TATAMI_BIN" ]]; then
         SOURCE_DIR="$TATAMI_BIN"
     elif [[ -x "$TATAMI_BIN" ]]; then
@@ -434,6 +502,9 @@ put_binary() {
         fi
         install -m 755 "$1" "$tmp" && mv -f "$tmp" "$2"
     else
+        # A link into Tatami.app (TATAMI_NO_APP=1 after 1.8.0): replaced,
+        # never written through.
+        if [[ -L "$2" ]]; then rm -f "$2"; fi
         install -m 755 "$1" "$2"
     fi
 }
@@ -441,6 +512,7 @@ put_binary() {
 DAEMON_CHANGED=0
 install_binaries() {
     local b sidecar changed hash
+    if [[ "$USE_APP" == "1" ]]; then install_app; return; fi
     PREV_SIGNER="$(current_signer)"
     mkdir -p "$BIN_DIR"
     for b in "${BINS[@]}"; do
@@ -461,6 +533,7 @@ install_binaries() {
         fi
     done
     sign_for_tcc
+    app_aside
     smoke_test
 }
 
@@ -595,6 +668,250 @@ sign_for_tcc() {
     fi
 }
 
+# 3a. macOS: Tatami.app (see the top of this file).
+APP_SWAPPED=0      # this run renamed a new Tatami.app into place
+APP_HAD=0          # ... and kept the one it replaced as .Tatami.app.prev
+APP_DIR_MADE=0     # this run made $APP_DIR
+KEPT_BARE=()       # bare binaries this run kept as $BIN_DIR/.<name>.prev
+STAGED_VERSION=""
+
+# The identity Tatami.app is signed with now, if any.
+app_signer() {
+    [[ -d "$APP" ]] || return 0
+    { codesign -dvv "$APP" 2>&1 || true; } | sed -n 's/^Authority=//p' | head -1
+}
+
+# Both binaries are the ones installed, in an app signed as this install
+# would sign it: nothing to do, and the .prev of the last real change stays
+# for --rollback.
+app_unchanged() {
+    [[ "$DAEMON_CHANGED" == "0" && "$1" == "0" ]] || return 1
+    [[ -x "$APP_EXE" && -x "$APP/Contents/MacOS/tatami" && -f "$APP/Contents/Info.plist" ]] || return 1
+    [[ "${TATAMI_SKIP_CODESIGN:-0}" == "1" ]] && return 0
+    codesign --verify --strict "$APP" >/dev/null 2>&1 || return 1
+    [[ "$SCRATCH" == "1" ]] && return 0
+    [[ "$(app_signer)" == "$(sign_identity)" ]]
+}
+
+app_info_plist() {
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Tatami</string>
+	<key>CFBundleExecutable</key>
+	<string>tatamid</string>
+	<key>CFBundleIdentifier</key>
+	<string>$LABEL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Tatami</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$1</string>
+	<key>CFBundleVersion</key>
+	<string>$1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>
+EOF
+}
+
+# The CLI first (nested code is signed before what holds it), then the app
+# under the bundle id, which is what macOS keeps the Accessibility grant
+# under. 1 when signing was asked for and failed: the install stops there.
+sign_app() {
+    local app="$1" cert cli="$1/Contents/MacOS/tatami"
+    if [[ "${TATAMI_SKIP_CODESIGN:-0}" == "1" ]]; then
+        info "TATAMI_SKIP_CODESIGN=1 — Tatami.app is not signed (Accessibility will re-prompt after each install)"
+        return 0
+    fi
+    if [[ "$SCRATCH" == "1" ]]; then
+        if codesign --force --sign - --identifier "$LABEL.cli" "$cli" 2>/dev/null \
+            && codesign --force --sign - --identifier "$LABEL" "$app" 2>/dev/null; then
+            ok "signed Tatami.app ad hoc (KLUG_SCRATCH=1)"
+            return 0
+        fi
+        warn "ad-hoc codesign failed for $app"
+        return 1
+    fi
+    cert="$(sign_identity)"
+    if ! has_identity "$cert"; then
+        if [[ "$cert" == "tatami-codesign" ]]; then
+            create_codesign_cert "$cert" || return 0
+        else
+            info "no '$cert' code-signing identity in your login keychain — skipping signing"
+            return 0
+        fi
+    fi
+    info "signing Tatami.app with '$cert'…"
+    if ! codesign --force --sign "$cert" --identifier "$LABEL.cli" "$cli" 2>/dev/null \
+        || ! codesign --force --sign "$cert" --identifier "$LABEL" "$app" 2>/dev/null; then
+        warn "codesign failed for $app"
+        return 1
+    fi
+    # klug's Keychain grant (klugutils docs/plans/klug-one-password.md), as
+    # for the bare binaries; Tatami has no Keychain items, so it is a no-op.
+    "${KLUG_GRANT:-:}" "$app" || true
+    if ! codesign --verify --strict "$app" 2>/dev/null; then
+        warn "Tatami.app does not verify after signing (\`codesign --verify --strict --verbose $app\`)"
+        return 1
+    fi
+    ok "signed Tatami.app with '$cert'"
+    if [[ -n "${PREV_SIGNER:-}" && "$PREV_SIGNER" != "$cert" ]]; then
+        echo
+        warn "Tatami is now signed by '$cert' (tatamid was '$PREV_SIGNER'). macOS ties the"
+        warn "Accessibility grant to the signature, so it has forgotten tatami's: switch Tatami"
+        warn "on again in System Settings → Privacy & Security → Accessibility."
+        echo
+    fi
+}
+
+# Builds and signs $APP_STAGE from the two binaries. Nothing installed
+# changes here.
+stage_app() {
+    local version
+    version="$("$SOURCE_DIR/tatami" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+    if [[ -z "$version" ]]; then
+        warn "\`$SOURCE_DIR/tatami --version\` names no version"
+        return 1
+    fi
+    if [[ ! -d "$APP_DIR" ]]; then
+        mkdir -p "$APP_DIR" || return 1
+        APP_DIR_MADE=1
+    fi
+    rm -rf "$APP_STAGE"
+    mkdir -p "$APP_STAGE/Contents/MacOS" || return 1
+    install -m 755 "$SOURCE_DIR/tatamid" "$APP_STAGE/Contents/MacOS/tatamid" || return 1
+    install -m 755 "$SOURCE_DIR/tatami" "$APP_STAGE/Contents/MacOS/tatami" || return 1
+    app_info_plist "$version" > "$APP_STAGE/Contents/Info.plist" || return 1
+    printf 'APPL????' > "$APP_STAGE/Contents/PkgInfo" || return 1
+    sign_app "$APP_STAGE" || return 1
+    if ! "$APP_STAGE/Contents/MacOS/tatami" --version >/dev/null 2>&1; then
+        warn "the staged \`tatami --version\` does not run"
+        return 1
+    fi
+    STAGED_VERSION="$version"
+}
+
+# Two renames: the installed app to .Tatami.app.prev, the staged one into
+# its place. Either failing leaves the installed one where it was.
+swap_app() {
+    rm -rf "$APP_PREV"
+    if [[ -e "$APP" || -L "$APP" ]]; then
+        if ! mv "$APP" "$APP_PREV"; then
+            rm -rf "$APP_STAGE"
+            warn "could not move $APP aside; nothing was changed"
+            exit 1
+        fi
+        APP_HAD=1
+    fi
+    if ! mv "$APP_STAGE" "$APP"; then
+        if [[ "$APP_HAD" == "1" ]]; then mv "$APP_PREV" "$APP" || true; fi
+        rm -rf "$APP_STAGE"
+        warn "could not rename $APP_STAGE to $APP; the installed one is as it was"
+        exit 1
+    fi
+    APP_SWAPPED=1
+    touch "$APP"
+    if [[ "$APP_HAD" == "1" ]]; then
+        ok "installed $APP $STAGED_VERSION (the one it replaced is kept as $APP_PREV)"
+    else
+        ok "installed $APP $STAGED_VERSION"
+    fi
+    # LaunchServices learns the bundle id now, not at some later scan:
+    # `tccutil reset Accessibility com.vgupta.tatami` finds the app through
+    # it. (Ermine's installer does the same.)
+    if [[ "$SCRATCH" != "1" && -x "$LSREGISTER" ]]; then
+        "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+    fi
+}
+
+# $BIN_DIR/tatamid and tatami become links into the app, each made beside
+# its place and renamed over it, so the path is never missing (the agent
+# may still name it). A bare binary there (1.7 and before) is kept as
+# .<name>.prev for --rollback: a second name for the same file, made
+# before the rename.
+link_into_app() {
+    local b dst tmp
+    for b in "${BINS[@]}"; do
+        dst="$BIN_DIR/$b"
+        if [[ -e "$dst" && ! -L "$dst" ]]; then
+            rm -f "$BIN_DIR/.$b.prev"
+            if ! { ln "$dst" "$BIN_DIR/.$b.prev" 2>/dev/null || cp -p "$dst" "$BIN_DIR/.$b.prev"; }; then
+                warn "could not keep $dst as $BIN_DIR/.$b.prev; it is left as it was"
+                exit 1
+            fi
+            KEPT_BARE+=("$b")
+        fi
+        tmp="$BIN_DIR/.$b.link.new"
+        rm -f "$tmp"
+        if ! { ln -s "$APP/Contents/MacOS/$b" "$tmp" && mv -f "$tmp" "$dst"; }; then
+            rm -f "$tmp"
+            warn "could not link $dst to $APP/Contents/MacOS/$b"
+            exit 1
+        fi
+    done
+    if (( ${#KEPT_BARE[@]} )); then
+        ok "kept the bare binaries as $BIN_DIR/.tatamid.prev and .tatami.prev (\`scripts/install.sh --rollback\` puts them back)"
+    fi
+    ok "linked $BIN_DIR/tatamid and $BIN_DIR/tatami → $APP/Contents/MacOS/"
+}
+
+install_app() {
+    local b hash cli_changed=0
+    PREV_SIGNER="$(current_signer)"
+    mkdir -p "$BIN_DIR"
+    if binary_changed "$SOURCE_DIR/tatamid" "$BIN_DIR/.tatamid.sha256"; then DAEMON_CHANGED=1; fi
+    if binary_changed "$SOURCE_DIR/tatami" "$BIN_DIR/.tatami.sha256"; then cli_changed=1; fi
+    if app_unchanged "$cli_changed"; then
+        ok "$APP is unchanged"
+    else
+        if ! stage_app; then
+            rm -rf "$APP_STAGE"
+            [[ "$APP_DIR_MADE" == "1" ]] && rmdir "$APP_DIR" 2>/dev/null
+            warn "Tatami.app was not built; nothing installed was changed"
+            exit 1
+        fi
+        swap_app
+    fi
+    link_into_app
+    for b in "${BINS[@]}"; do
+        if hash="$(sha256_of "$SOURCE_DIR/$b")" && [[ -n "$hash" ]]; then
+            printf '%s\n' "$hash" > "$BIN_DIR/.$b.sha256" || rm -f "$BIN_DIR/.$b.sha256"
+        else
+            rm -f "$BIN_DIR/.$b.sha256"
+        fi
+    done
+    smoke_test
+}
+
+# The bare layout (TATAMI_NO_APP=1, --rollback to it): an installed
+# Tatami.app goes aside as .Tatami.app.prev, so launchd, klug and System
+# Settings see one tatamid.
+app_aside() {
+    [[ "$LINUX" == "0" && "$USE_APP" == "0" && -d "$APP" ]] || return 0
+    rm -rf "$APP_PREV"
+    if mv "$APP" "$APP_PREV"; then
+        ok "moved $APP aside as $APP_PREV (the bare layout runs $BIN_DIR/tatamid)"
+    else
+        warn "could not move $APP aside"
+    fi
+}
+
 # 4. Smoke test and PATH shadow check.
 smoke_test() {
     local version_out resolved
@@ -694,6 +1011,7 @@ stop_daemon() {
 restart_daemon() {
     local orphan
     if [[ "$LINUX" == "1" ]]; then linux_swap; return; fi
+    if agent_stale; then move_agent; return; fi
     if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then return; fi
     if ! daemon_running; then return; fi
     orphan="$(orphan_pid)"
@@ -722,6 +1040,100 @@ restart_daemon() {
         start_daemon_by_hand
     fi
 }
+# macOS: a path with its folder's links resolved but not its own name, so
+# $BIN_DIR/tatamid stays itself when it links into the app.
+dir_real() {
+    local d
+    d="$(cd -P "$(dirname "$1")" 2>/dev/null && pwd)" || { printf '%s\n' "$1"; return 0; }
+    printf '%s/%s\n' "$d" "$(basename "$1")"
+}
+# What launchd runs for the agent, one a line: the loaded job's program
+# (`launchctl print`) and the plist's. Either is left out when unknown.
+agent_programs() {
+    if service_loaded; then
+        launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null \
+            | sed -n 's/^[[:space:]]program = //p' | head -1
+    fi
+    if [[ -f "$PLIST" ]]; then
+        /usr/bin/plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null || true
+    fi
+}
+# The agent runs another tatamid than this layout's ($DAEMON_PATH): the
+# first install of Tatami.app (it ran $BIN_DIR/tatamid), or a way back to
+# the bare binaries. The program is in $STALE_PROGRAM.
+STALE_PROGRAM=""
+agent_stale() {
+    local p want
+    [[ "$LINUX" == "0" ]] || return 1
+    want="$(dir_real "$DAEMON_PATH")"
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        if [[ "$(dir_real "$p")" != "$want" ]]; then
+            STALE_PROGRAM="$p"
+            return 0
+        fi
+    done < <(agent_programs)
+    return 1
+}
+# The agent out and in again, so launchd reads the plist's new program.
+# bootout returns before launchd has let go of the job, and a bootstrap of
+# a label still on its way out fails: wait for it to go, try three times,
+# and believe `launchctl print`.
+reload_agent() {
+    local gui n
+    gui="gui/$(id -u)"
+    launchctl bootout "$gui/$LABEL" >/dev/null 2>&1 || true
+    for (( n=0; n<100; n++ )); do
+        launchctl print "$gui/$LABEL" >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    for n in 1 2 3; do
+        launchctl bootstrap "$gui" "$PLIST" >/dev/null 2>&1
+        if launchctl print "$gui/$LABEL" >/dev/null 2>&1; then return 0; fi
+        if (( n < 3 )); then sleep 2; fi
+    done
+    printf '\n\033[31m✗ the launchd agent %s is NOT loaded: tatami is not running and will not\n' "$LABEL" >&2
+    printf '  start at login. Load it by hand:\n\n      launchctl bootstrap %s %s\033[0m\n\n' "$gui" "$PLIST" >&2
+    return 1
+}
+# The agent ran another tatamid: its plist is written for this layout's,
+# and, with the daemon running, the agent reloaded. launchd takes a new
+# program only when it loads an agent, so this is a cold restart (`quit`
+# saves the layout and un-parks every window, the new tatamid puts them
+# back), never a hot swap, which would leave launchd on the old program.
+# To macOS the new program is a new client: its Accessibility is asked
+# for once (`tatami ping` says; `klug privacy fix` walks it through).
+move_agent() {
+    info "launchd's agent runs $STALE_PROGRAM; this install's tatamid is $DAEMON_PATH"
+    if ! "$BIN_DIR/tatami" service write-plist >/dev/null; then
+        warn "could not rewrite $PLIST; launchd still runs $STALE_PROGRAM"
+        return 0
+    fi
+    ok "pointed $PLIST at $DAEMON_PATH"
+    if ! service_loaded; then
+        info "the agent is not loaded: launchd reads it at the next login (\`tatami service install\` loads it now)"
+        return 0
+    fi
+    if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then
+        info "TATAMI_NO_RELAUNCH is set: launchd runs $STALE_PROGRAM until the next login or \`tatami service install\`"
+        return 0
+    fi
+    if ! daemon_running; then
+        info "tatamid is not running (it was quit): launchd starts $DAEMON_PATH at the next login, or now with \`tatami service install\`"
+        return 0
+    fi
+    info "restarting tatamid as $DAEMON_PATH (the layout is saved, every window un-parked, then put back)…"
+    stop_daemon "$BIN_DIR/tatami" || warn "tatamid would not stop; reloading the agent anyway"
+    if reload_agent; then
+        ok "launchd started $DAEMON_PATH ($LABEL reloaded)"
+        if [[ "$USE_APP" == "1" ]]; then
+            info "to macOS, Tatami.app is a new app: it asks for Accessibility once (switch Tatami on); a"
+            info "\`tatamid\` entry left in that list from before is harmless and can be removed with −"
+        fi
+        if [[ "$MODE" != "full" && "$SCRATCH" != "1" ]]; then verify_daemon || true; fi
+    fi
+}
+
 # The daemon must answer before this script calls itself done: a launchd
 # job that never came up, or a build without Accessibility, is the first
 # thing a new install runs into, and silence here is what makes it look
@@ -741,9 +1153,19 @@ verify_daemon() {
     ok "tatamid is running: ${reply#pong: }"
     case "$reply" in
         *"NOT granted"*)
-            warn "tatamid cannot manage windows until it is ticked under System Settings →"
-            warn "Privacy & Security → Accessibility (opening it now); the daemon notices by itself"
-            open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null || true
+            # What System Settings lists: the app, or the bare binary.
+            local what=tatamid
+            [[ "$USE_APP" == "1" ]] && what=Tatami
+            if [[ -n "${KLUG:-}" ]]; then
+                # klug checks every grant after its installers and walks
+                # this one through (`klug privacy fix`): one Settings window.
+                info "tatamid cannot manage windows until $what is switched on under System Settings →"
+                info "Privacy & Security → Accessibility; klug walks you through it at the end of this run"
+            else
+                warn "tatamid cannot manage windows until $what is switched on under System Settings →"
+                warn "Privacy & Security → Accessibility (opening it now); the daemon notices by itself"
+                open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null || true
+            fi
             ;;
     esac
 }
@@ -1008,8 +1430,19 @@ rollback() {
     for (( i=${#MIG_MADE_ROOT[@]}-1; i>=0; i-- )); do
         rmdir "${MIG_MADE_ROOT[$i]}" 2>/dev/null
     done
+    # macOS: the app this run put in goes, and the one before comes back.
+    if [[ "$APP_SWAPPED" == "1" ]]; then
+        rm -rf "$APP"
+        if [[ "$APP_HAD" == "1" ]]; then mv "$APP_PREV" "$APP" || warn "could not put $APP_PREV back"; fi
+        [[ "$APP_DIR_MADE" == "1" ]] && rmdir "$APP_DIR" 2>/dev/null
+    fi
+    for b in ${KEPT_BARE[@]+"${KEPT_BARE[@]}"}; do
+        rm -f "$BIN_DIR/.$b.prev"
+    done
     if [[ -n "$MIG_BACKUP" ]]; then
         for b in "${BINS[@]}"; do
+            # A link into the app is replaced, never written through.
+            rm -f "$BIN_DIR/$b"
             if [[ -e "$MIG_BACKUP/$b" ]]; then
                 cp -p "$MIG_BACKUP/$b" "$BIN_DIR/$b" || warn "could not restore $BIN_DIR/$b"
             else
@@ -1240,8 +1673,73 @@ migrate() {
     bold "tatami migrated to $NEW_DIR."
 }
 
+# --- --rollback (macOS) --------------------------------------------------
+#
+# Back to what the last install replaced. With the app installed: the
+# previous app when the last install kept one (.Tatami.app.prev; the two
+# trade places, so a second --rollback goes forward again), else the bare
+# binaries the first install of the app kept (.tatamid.prev, .tatami.prev),
+# which become $BIN_DIR/tatamid and tatami again while the app goes aside
+# as .Tatami.app.prev. Then tatamid is restarted through launchd: a cold
+# restart (the older build may not take a newer one's hand-over), with the
+# agent reloaded when the program it runs changed.
+rollback_install() {
+    local b tmp
+    if [[ "$LINUX" == "1" ]]; then
+        warn "--rollback is macOS's: on Linux an install is one rename, and the running window manager keeps its build"
+        exit 1
+    fi
+    if [[ ! -L "$BIN_DIR/tatamid" ]]; then
+        warn "$BIN_DIR/tatamid is not a link into Tatami.app: the bare layout is installed, nothing to roll back"
+        exit 1
+    fi
+    if [[ -d "$APP_PREV" && -x "$APP_PREV/Contents/MacOS/tatamid" ]]; then
+        tmp="$APP_DIR/.Tatami.app.rollback"
+        rm -rf "$tmp"
+        mv "$APP" "$tmp" || { warn "could not move $APP aside; nothing was changed"; exit 1; }
+        if ! mv "$APP_PREV" "$APP"; then
+            mv "$tmp" "$APP"
+            warn "could not put $APP_PREV back; nothing was changed"
+            exit 1
+        fi
+        mv "$tmp" "$APP_PREV"
+        USE_APP=1 DAEMON_PATH="$APP_EXE"
+        ok "put the previous Tatami.app back ($("$BIN_DIR/tatami" --version 2>/dev/null || echo '?')); the one it replaced is $APP_PREV"
+    elif [[ -f "$BIN_DIR/.tatamid.prev" && -f "$BIN_DIR/.tatami.prev" ]]; then
+        for b in "${BINS[@]}"; do
+            mv -f "$BIN_DIR/.$b.prev" "$BIN_DIR/$b" || { warn "could not put $BIN_DIR/$b back"; exit 1; }
+            # The hash of the build it came from is not known: the next
+            # install counts it as changed.
+            rm -f "$BIN_DIR/.$b.sha256"
+        done
+        USE_APP=0 DAEMON_PATH="$BIN_DIR/tatamid"
+        ok "put the bare binaries back ($("$BIN_DIR/tatami" --version 2>/dev/null || echo '?')) in $BIN_DIR"
+        app_aside
+        info "\`klug update\` installs Tatami.app again; TATAMI_NO_APP=1 keeps the bare binaries"
+    else
+        warn "nothing kept to roll back to (no $APP_PREV, no $BIN_DIR/.tatamid.prev)"
+        exit 1
+    fi
+    if agent_stale; then
+        move_agent
+    elif [[ -z "${TATAMI_NO_RELAUNCH:-}" ]] && daemon_running && service_loaded; then
+        info "restarting tatamid on it (the layout is saved, every window un-parked, then put back)…"
+        stop_daemon "$BIN_DIR/tatami" || true
+        launchctl kickstart "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+        ok "launchd restarted tatamid"
+        [[ "$SCRATCH" == "1" ]] || verify_daemon || true
+    fi
+    echo
+    bold "tatami rolled back."
+}
+
 if [[ "$LINUX" == "1" ]]; then
     linux_preflight
+fi
+
+if [[ "$MODE" == "rollback" ]]; then
+    rollback_install
+    exit 0
 fi
 
 if [[ "$MODE" == "migrate" ]]; then
@@ -1340,10 +1838,15 @@ case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *) warn "$BIN_DIR is not on your PATH. Add it:"; echo "    export PATH=\"$BIN_DIR:\$PATH\""; echo ;;
 esac
+if [[ "$USE_APP" == "1" ]]; then
+    GRANTEE="Tatami" UNINSTALL_APP=" && rm -rf $APP"
+else
+    GRANTEE="tatamid" UNINSTALL_APP=""
+fi
 cat <<EOF
 Next steps:
 
-  - Accessibility:   if macOS asked, tick tatamid in System Settings →
+  - Accessibility:   if macOS asked, switch $GRANTEE on in System Settings →
                      Privacy & Security → Accessibility; the daemon notices
                      by itself. \`tatami ping\` reports it.
   - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+1..9
@@ -1369,7 +1872,8 @@ Layout (\`tatami paths\` prints it):
 
 Daemon: tatami service status | start | stop | restart     tatami quit (stays quit)
 Start at login: tatami service enable | disable, or the menu bar item
-Upgrade: git pull && ./scripts/install.sh --upgrade  (hot-swaps the daemon in place)
-Uninstall: tatami service uninstall && rm $BIN_DIR/{tatamid,tatami}
+Upgrade: git pull && ./scripts/install.sh --upgrade  (hot-swaps the daemon in place;
+         ./scripts/install.sh --rollback goes back to the build it replaced)
+Uninstall: tatami service uninstall && rm $BIN_DIR/{tatamid,tatami}$UNINSTALL_APP
            (and $CONFIG_DIR, $STATE_DIR for a clean slate)
 EOF

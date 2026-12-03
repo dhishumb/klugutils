@@ -709,8 +709,10 @@ cargo run -p tatami-platform --example probe -- windows     # what Accessibility
 ```
 
 - **Keys do nothing at all.** `tatami ping` says `Accessibility NOT
-  granted`: tick tatamid in System Settings; the daemon notices by
-  itself. Nothing in the log at all: the daemon isn't running;
+  granted`: switch Tatami on in System Settings → Privacy & Security →
+  Accessibility (`tatamid` before 1.8.0); the daemon notices by itself,
+  and if it still says NOT granted with the switch on, `klug privacy fix
+  tatami` (or `tatami service restart`) restarts it so it asks again. Nothing in the log at all: the daemon isn't running;
   `tatami service status`, then `tatami service start`.
 - **A key does nothing in one place.** Watch the menu bar: a failed
   chord shows its reason there for 2.5 s (`no window to the left`, `the

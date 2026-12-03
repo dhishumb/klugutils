@@ -102,6 +102,13 @@ pub struct Tenant {
     pub privacy_ask: Vec<String>,
     /// The daemon's executable: its pid (`ps`), and what Settings lists.
     pub daemon: Option<String>,
+    /// The daemon's executable in the layout before `daemon` (Tatami up to
+    /// 1.7: the bare `~/.local/bin/tatamid`, before Tatami.app). `klug
+    /// privacy` and `doctor` check it while `daemon` is not there, so a Mac
+    /// that has not upgraded yet is still checked; and once the daemon is
+    /// an app, the bare binary its installer kept beside this path
+    /// (`.<name>.prev`) says System Settings may still list it.
+    pub old_daemon: Option<String>,
     /// Its log files: `klug doctor` counts the errors since boot; for a
     /// `privacy` product whose answer names no grant, the last line about
     /// it is shown as a hint.
@@ -396,6 +403,18 @@ mod tests {
             .collect();
         assert_eq!(private, ["tatami", "pluck"]);
         assert_eq!(tatami.privacy_id.as_deref(), Some("com.vgupta.tatami"));
+        // Tatami 1.8.0 on macOS: the daemon is Tatami.app's executable, and
+        // the bare binary of before is still recognised.
+        assert_eq!(tatami.apps, ["$APP_DIR/Tatami.app"]);
+        assert_eq!(
+            tatami.daemon.as_deref(),
+            Some("$APP_DIR/Tatami.app/Contents/MacOS/tatamid")
+        );
+        assert_eq!(tatami.old_daemon.as_deref(), Some("~/.local/bin/tatamid"));
+        assert_eq!(
+            tatami.binaries,
+            ["~/.local/bin/tatami", "~/.local/bin/tatamid"]
+        );
         assert_eq!(
             m.get("pluck").unwrap().privacy_id.as_deref(),
             Some("com.dhishumb.pluck")

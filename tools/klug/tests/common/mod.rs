@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use klug::keychain::Deleted;
 use klug::probe::{Collection, Job, Keyring, Probe, Proc, Reset};
 use klug::util::Result;
-use klug::{Answers, Ctx, run};
+use klug::{Answers, Ctx, Waited, run};
 
 static N: AtomicUsize = AtomicUsize::new(0);
 
@@ -90,6 +90,11 @@ pub struct FakeState {
     pub displays: Rc<RefCell<Option<Vec<u32>>>>,
     /// Each time klug ran itself again through the shim: its arguments.
     pub reruns: Rc<RefCell<Vec<Vec<String>>>>,
+    /// The person pressed Enter: the next wait for a line gets one (the
+    /// scripted answers share this flag).
+    pub enter: Rc<Cell<bool>>,
+    /// Called when klug registers an app with LaunchServices.
+    pub on_register: Rc<RefCell<Option<Hook>>>,
 }
 
 impl FakeState {
@@ -254,6 +259,11 @@ impl Probe for Fake {
         }
         r
     }
+    fn register_app(&self, app: &Path) -> Result<()> {
+        self.0.act(format!("lsregister {}", app.display()));
+        self.0.hook(&self.0.on_register);
+        Ok(())
+    }
     fn open_accessibility_settings(&self) -> Result<()> {
         self.0.act("open accessibility".to_string());
         Ok(())
@@ -314,9 +324,16 @@ impl Probe for Fake {
 
 /// Scripted answers; past the end each one is Enter (an empty line). The
 /// flag says whether a person is at the terminal (default not: with one,
-/// a tenant with Keychain items would ask the real login keychain).
+/// a tenant with Keychain items would ask the real login keychain). The
+/// third is [`FakeState::enter`]: a wait for a line gets one only when a
+/// test pressed Enter, else returns at once and klug paces with the
+/// probe's (counted) sleep.
 #[derive(Clone, Default)]
-pub struct Script(pub Rc<RefCell<VecDeque<String>>>, pub Rc<Cell<bool>>);
+pub struct Script(
+    pub Rc<RefCell<VecDeque<String>>>,
+    pub Rc<Cell<bool>>,
+    pub Rc<Cell<bool>>,
+);
 
 impl Answers for Script {
     fn line(&self) -> Option<String> {
@@ -324,6 +341,13 @@ impl Answers for Script {
     }
     fn terminal(&self) -> bool {
         self.1.get()
+    }
+    fn line_within(&self, _d: std::time::Duration) -> Waited {
+        if self.2.replace(false) {
+            Waited::Line(String::new())
+        } else {
+            Waited::Unsupported
+        }
     }
 }
 
@@ -484,7 +508,7 @@ impl Fixture {
         let fake = FakeState::default();
         *fake.signer.borrow_mut() = "fake-codesign".to_string();
         *fake.processes.borrow_mut() = Some(Vec::new());
-        let answers = Script::default();
+        let answers = Script(Default::default(), Default::default(), fake.enter.clone());
         let ctx = Ctx {
             repo,
             home,

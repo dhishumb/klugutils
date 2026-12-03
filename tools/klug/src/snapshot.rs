@@ -560,6 +560,15 @@ fn existence(e0: bool, e1: bool, fails: &mut Vec<String>, expect: &mut Vec<Strin
     true
 }
 
+/// The app a link's target is the executable of (`Tatami.app` for
+/// `/Applications/Tatami.app/Contents/MacOS/tatamid`); None for any other.
+fn app_of_link(target: &str) -> Option<String> {
+    let (before, exe) = target.rsplit_once("/Contents/MacOS/")?;
+    let app = before.rsplit('/').next()?;
+    (app.ends_with(".app") && app.len() > 4 && !exe.is_empty() && !exe.contains('/'))
+        .then(|| app.to_string())
+}
+
 /// (failures, expected differences) between two states of one entry.
 /// Whether mode `new` grants nothing `old` didn't (`0644` -> `0600`).
 fn tighter(old: &Option<String>, new: &Option<String>) -> bool {
@@ -663,7 +672,24 @@ fn changes_with(
                 return (fails, expect);
             }
             if l0 != l1 {
-                fails.push(format!("link {} -> {}", opt(l0), opt(l1)));
+                let what = format!("link {} -> {}", opt(l0), opt(l1));
+                match (l0, l1.as_deref().and_then(app_of_link)) {
+                    // Tatami 1.8.0: ~/.local/bin/tatamid, a bare binary,
+                    // becomes a link into Tatami.app (the work Mac's and the
+                    // home Mac's first update after it). Expected only after
+                    // klug ran its installer.
+                    (None, Some(app)) if relaxed => {
+                        expect.push(format!("{what} (its installer moved it into {app})"))
+                    }
+                    // The app's folder changed (/Applications to
+                    // ~/Applications): the same app, elsewhere.
+                    (Some(old), Some(app))
+                        if relaxed && app_of_link(old).as_deref() == Some(app.as_str()) =>
+                    {
+                        expect.push(format!("{what} (its installer moved {app})"))
+                    }
+                    _ => fails.push(what),
+                }
             }
             if v0 != v1 {
                 let what = format!("version {} -> {}", opt(v0), opt(v1));
@@ -1139,6 +1165,61 @@ mod tests {
         let (fails, expect) = changes(&f("aa"), &f("bb"), false, false);
         assert_eq!(fails, vec!["contents changed (sha256 aa -> bb)"]);
         assert!(expect.is_empty());
+    }
+
+    /// Tatami 1.7.1 -> 1.8.0 through `klug update`: ~/.local/bin/tatamid
+    /// was a file and is a link into Tatami.app. Expected after klug ran
+    /// the installer; a link appearing otherwise, a link into something
+    /// that is not an app, or a link going away still fails.
+    #[test]
+    fn a_bare_binary_that_became_a_link_into_its_app_is_expected() {
+        let b = |link: Option<&str>, version: &str, sha: &str| Entry::Binary {
+            tenant: "tatami".to_string(),
+            path: "~/.local/bin/tatamid".to_string(),
+            exists: true,
+            link: link.map(str::to_string),
+            version: Some(version.to_string()),
+            size: Some(1),
+            sha256: Some(sha.to_string()),
+            signature: Some("klugutils-codesign".to_string()),
+        };
+        let app = "/Applications/Tatami.app/Contents/MacOS/tatamid";
+        let bare = b(None, "1.7.1", "aa");
+        let linked = b(Some(app), "1.8.0", "bb");
+        let (fails, expect) = changes(&bare, &linked, true, false);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert!(
+            expect.contains(&format!(
+                "link none -> {app} (its installer moved it into Tatami.app)"
+            )),
+            "{expect:?}"
+        );
+        assert!(
+            expect.contains(&"version 1.7.1 -> 1.8.0 (installed by klug)".to_string()),
+            "{expect:?}"
+        );
+        // The app's folder moved: still expected.
+        let home = b(
+            Some("/Users/u/Applications/Tatami.app/Contents/MacOS/tatamid"),
+            "1.8.0",
+            "bb",
+        );
+        let (fails, _) = changes(&linked, &home, true, false);
+        assert!(fails.is_empty(), "{fails:?}");
+        // Not after a klug install, into no app, or back to a file: fails.
+        let (fails, _) = changes(&bare, &linked, false, false);
+        assert!(
+            fails.iter().any(|f| f.starts_with("link none -> ")),
+            "{fails:?}"
+        );
+        let elsewhere = b(Some("/tmp/tatamid"), "1.8.0", "bb");
+        let (fails, _) = changes(&bare, &elsewhere, true, false);
+        assert_eq!(fails, vec!["link none -> /tmp/tatamid"]);
+        let (fails, _) = changes(&linked, &bare, true, false);
+        assert_eq!(fails, vec![format!("link {app} -> none")]);
+        assert_eq!(app_of_link(app).as_deref(), Some("Tatami.app"));
+        assert_eq!(app_of_link("/x/.app/Contents/MacOS/t"), None);
+        assert_eq!(app_of_link("/x/T.app/Contents/MacOS/"), None);
     }
 
     fn dir(mode: &str, items: Vec<DirItem>) -> Entry {

@@ -30,6 +30,13 @@ scripts/install.sh --upgrade                                                    
   identity exists, else `tatami-codesign`; `SIGN_IDENTITY` overrides) or
   macOS forgets the Accessibility grant. Changing identity costs one
   Accessibility re-grant.
+- macOS (1.8.0): `tatamid` is `Tatami.app`'s executable and
+  `~/.local/bin/{tatamid,tatami}` are links into it. The agent must name
+  the app's `Contents/MacOS/tatamid`, never the link (`service.rs`
+  `program_of`): macOS keeps the grant under the bundle id, so a stale
+  row can be reset (grant-once.md design 7). The installer stages,
+  signs and verifies the app, renames it into place (`.Tatami.app.prev`
+  kept; `--rollback`), and reloads the agent when it ran another program.
 - Install with `scripts/install.sh`, never by copying binaries: it keeps
   the hash sidecars that decide whether the daemon needs a restart, and
   it restarts it cleanly (`tatami quit` saves and un-parks first).
