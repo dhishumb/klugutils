@@ -106,19 +106,27 @@ impl Phases {
     }
 }
 
-/// One line, then the way on; exit 1.
-fn stop(out: &mut dyn Write, verb: &str, why: &str) -> Result<i32> {
+/// One line, then the way on; exit 1. The reason goes in the ending too,
+/// unless a product's line there already says it.
+fn stop(ctx: &Ctx, out: &mut dyn Write, verb: &str, why: &str) -> Result<i32> {
     writeln!(
         out,
         "klug {verb}: stopped: {why}. Run `./klug {verb}` again once it is fixed"
     )
     .map_err(w)?;
+    if !why.contains("(the lines above say why)") && !why.contains("(above, and `./klug history`)")
+    {
+        ctx.run.borrow_mut().stop(why);
+    }
     Ok(1)
 }
 
 fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     let verb = o.verb;
     let mut ph = Phases(0);
+    if !o.dry {
+        ctx.run.borrow_mut().started = true;
+    }
 
     // 1. the code
     ph.next(out, "the code")?;
@@ -126,8 +134,11 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     if o.pull && !o.dry {
         match pull(ctx, out, &o)? {
             Pulled::Go(p) => pulled = p,
-            Pulled::Stop(why) => return stop(out, verb, &why),
-            Pulled::Ran(code) => return Ok(code),
+            Pulled::Stop(why) => return stop(ctx, out, verb, &why),
+            Pulled::Ran(code) => {
+                ctx.run.borrow_mut().handed_off = true;
+                return Ok(code);
+            }
         }
     } else if o.dry {
         writeln!(out, "  pull: not with --dry-run").map_err(w)?;
@@ -163,6 +174,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             Err(why) if o.dry => writeln!(out, "  release: FAILS: {why}").map_err(w)?,
             Err(why) => {
                 return stop(
+                    ctx,
                     out,
                     verb,
                     &format!(
@@ -209,6 +221,12 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             "klug {verb}: nothing is selected here; name the products: `./klug setup ply kludge`"
         )
         .map_err(w)?;
+        let mut run = ctx.run.borrow_mut();
+        run.stop("nothing is selected here");
+        run.next(
+            crate::summary::NEXT_FAILED,
+            "./klug setup ply kludge   (name your products)",
+        );
         return Ok(if verb == "setup" { 1 } else { 0 });
     }
     writeln!(out, "  selected here: {}", selected.join(" ")).map_err(w)?;
@@ -222,6 +240,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     work.show(out, &ctx.home, &ctx.klug_home)?;
     if !work.conflicts.is_empty() {
         return stop(
+            ctx,
             out,
             verb,
             &format!(
@@ -239,6 +258,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             "klug {verb}: nothing to do: every selected product is current"
         )
         .map_err(w)?;
+        ctx.run.borrow_mut().current(&selected);
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
         privacy::after_run(ctx, out);
         return Ok(0);
@@ -262,7 +282,11 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             &format!("the login keyring ({} need it)", need.join(" ")),
         )?;
         if !keyring::ensure(ctx, out)? {
+            ctx.run
+                .borrow_mut()
+                .next(crate::summary::NEXT_KEYRING, "./klug keyring");
             return stop(
+                ctx,
                 out,
                 verb,
                 "the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why)",
@@ -309,6 +333,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
                 .map_err(w)?;
             } else {
                 return stop(
+                    ctx,
                     out,
                     verb,
                     "the migrate did not finish (above, and `./klug history`)",
@@ -345,6 +370,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         let code = apply(ctx, out, &m, &reg, &after.plan, verb)?;
         if code != 0 {
             return stop(
+                ctx,
                 out,
                 verb,
                 "the install did not finish (the lines above say why)",
@@ -367,14 +393,21 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         }
     }
 
+    ctx.run.borrow_mut().current(&selected);
+
     // 7. verify
     ph.next(out, &format!("verify against {snap}"))?;
     let code = snapshot::verify(ctx, out, Some(&snap))?;
     if !bad.is_empty() {
-        return stop(out, verb, &bad.join("; "));
+        return stop(ctx, out, verb, &bad.join("; "));
     }
     if code != 0 {
-        return stop(out, verb, "verify found differences (the FAIL lines above)");
+        return stop(
+            ctx,
+            out,
+            verb,
+            "verify found differences (the FAIL lines above)",
+        );
     }
     if waiting.is_empty() {
         writeln!(out, "klug {verb}: done; every selected product is current").map_err(w)?;

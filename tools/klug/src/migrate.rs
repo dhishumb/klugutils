@@ -29,14 +29,16 @@ use std::time::Instant;
 use crate::grant;
 use crate::install::{
     Exit, WAITING, clean, installer_env, kept, record_ok, run_installer, run_installer_exit,
-    say_waiting, session_env,
+    say_waiting, session_env, waiting_outcome,
 };
 use crate::layout::{self, Layout, MIGRATE_ORDER};
 use crate::live::{self, Info, git};
 use crate::manifest::Manifest;
+use crate::plyrestart;
 use crate::probe::SecretService;
 use crate::registry::{Registry, Step};
 use crate::snapshot;
+use crate::summary::Outcome as Said;
 use crate::util::{
     Result, dir_size, free_bytes, hostname, human, local_date, now_secs, private_dir, set_mode,
     tilde, walk, write_private,
@@ -528,7 +530,7 @@ fn plan_running(
     if name == "ply" {
         writeln!(
             out,
-            "     its --migrate switches a running plyd to the new build in place (the shells live). If it finds one that can't switch, it installs nothing, stops nothing and exits {WAITING}: Ply waits, the others go on, and once you restart plyd `klug migrate` again moves it"
+            "     its --migrate switches a running plyd to the new build in place (the shells live). If it finds one that can't switch, it installs nothing, stops nothing and exits {WAITING}; klug then says what a restart ends and, at a terminal, asks once (default no): on yes it installs the new build, has it read the store key, restarts Ply and moves it; on no Ply waits and the others go on"
         )
         .map_err(w)?;
     }
@@ -543,6 +545,7 @@ fn plan_running(
 pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     let (fl, only) = flags(rest, &ALLOW_UNRELEASED)?;
     let allow_untagged = !fl.is_empty();
+    ctx.run.borrow_mut().started = true;
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open_read(&ctx.klug_home)?;
     let items = detect(ctx, &m, &reg, &only)?;
@@ -907,6 +910,7 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
 pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     let (fl, only) = flags(rest, &ALLOW_UNRELEASED)?;
     let allow_untagged = !fl.is_empty();
+    ctx.run.borrow_mut().started = true;
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open(&ctx.klug_home)?;
     let mut command = "migrate".to_string();
@@ -971,6 +975,9 @@ fn migrate(
 ) -> Result<(i32, String)> {
     let refuse = |out: &mut dyn Write, why: &str| -> Result<(i32, String)> {
         writeln!(out, "klug migrate: preflight: {why}; nothing was changed").map_err(w)?;
+        ctx.run
+            .borrow_mut()
+            .stop(&format!("migrate's preflight: {why}; nothing was changed"));
         Ok((1, "preflight failed".to_string()))
     };
 
@@ -990,6 +997,9 @@ fn migrate(
     let work_names: Vec<String> = work.iter().map(|i| i.name.clone()).collect();
     // Linux: no installer that needs the login keyring runs without it.
     if let Some(why) = crate::keyring::blocked(ctx, &work_names) {
+        ctx.run
+            .borrow_mut()
+            .next(crate::summary::NEXT_KEYRING, "./klug keyring");
         return refuse(
             out,
             &format!(
@@ -1136,6 +1146,9 @@ fn migrate(
                 Err(e) => {
                     clean_all(ctx, out, m, &built);
                     writeln!(out, "klug migrate: backup: {e}; no product was moved").map_err(w)?;
+                    ctx.run
+                        .borrow_mut()
+                        .stop(&format!("migrate's backup: {e}; no product was moved"));
                     return Ok((1, "backup failed".to_string()));
                 }
             }
@@ -1177,6 +1190,11 @@ fn migrate(
             }
             let rest: Vec<String> = work_names[i..].to_vec();
             writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
+            {
+                let mut sum = ctx.run.borrow_mut();
+                sum.not_run(&rest, "the login keyring isn't unlocked");
+                sum.next(crate::summary::NEXT_KEYRING, "./klug keyring");
+            }
             clean_all(ctx, out, m, &rest);
             writeln!(
                 out,
@@ -1203,15 +1221,52 @@ fn migrate(
             g.enter(ctx, &it.name, t);
         }
         let started = Instant::now();
-        let ran = run_installer_exit(ctx, &dir, &t.migrate_command(), &log, &env);
-        let seconds = started.elapsed().as_secs() as i64;
+        let from = plyrestart::mark(&log);
+        let mut ran = run_installer_exit(ctx, &dir, &t.migrate_command(), &log, &env);
         if let Some(g) = &grants {
-            g.leave(out);
+            g.leave(ctx, out);
         }
+        // Ply waiting for a daemon that can't switch in place: klug offers
+        // the restart, and after one runs --migrate again (once).
+        let mut restart_failed = None;
+        if let Some(r) = plyrestart::refusal(&it.name, &ran, &log, from) {
+            let step = plyrestart::Step {
+                m,
+                reg,
+                t,
+                dir: &dir,
+                log: &log,
+                env: &env,
+                grants: grants.as_ref(),
+                install: t.command(true).to_vec(),
+            };
+            match plyrestart::handle(ctx, out, &step, &r)? {
+                plyrestart::Outcome::Restarted => {
+                    writeln!(
+                        out,
+                        "  {}: its --migrate again, on the restarted daemon",
+                        it.name
+                    )
+                    .map_err(w)?;
+                    out.flush().map_err(w)?;
+                    if let Some(g) = &grants {
+                        g.enter(ctx, &it.name, t);
+                    }
+                    ran = run_installer_exit(ctx, &dir, &t.migrate_command(), &log, &env);
+                    if let Some(g) = &grants {
+                        g.leave(ctx, out);
+                    }
+                }
+                plyrestart::Outcome::Declined => {}
+                plyrestart::Outcome::Failed(why) => restart_failed = Some(why),
+            }
+        }
+        let seconds = started.elapsed().as_secs() as i64;
         let after = live::installed_version(ctx, t);
         let now = layout::layout(ctx, &it.name).unwrap_or_else(|| it.layout.clone());
         let waits = matches!(ran, Ok(Exit::Waiting));
         let failure = match (&ran, &after) {
+            _ if restart_failed.is_some() => restart_failed.clone(),
             (Err(e), _) => Some(e.clone()),
             // It changed nothing: its folder must be where it was.
             (Ok(Exit::Waiting), _) if now.present() != it.layout.present() => Some(format!(
@@ -1255,6 +1310,8 @@ fn migrate(
         })?;
         if failure.is_none() && waits {
             say_waiting(ctx, out, &it.name, &log, "migrate")?;
+            let o = waiting_outcome(ctx, &it.name, &log);
+            ctx.run.borrow_mut().product(&it.name, o);
             kept(out, &it.name, t, &dir);
             reg.set_state(&it.name, "waiting")?;
             waiting.push(it.name.clone());
@@ -1287,6 +1344,14 @@ fn migrate(
             if !rest.is_empty() {
                 writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
             }
+            {
+                let mut sum = ctx.run.borrow_mut();
+                sum.product(
+                    &it.name,
+                    Said::Failed(format!("{why} (log: {})", tilde(&log, &ctx.home))),
+                );
+                sum.not_run(&rest, &format!("{} failed first", it.name));
+            }
             clean_all(ctx, out, m, &rest);
             writeln!(
                 out,
@@ -1299,6 +1364,9 @@ fn migrate(
         clean(ctx, out, &it.name, t, &dir);
         let version = after.unwrap_or_default();
         record_ok(ctx, reg, &it.name, t, &version)?;
+        ctx.run
+            .borrow_mut()
+            .product(&it.name, Said::Moved(version.clone()));
         if it.name == "ply" {
             reg.set_machine("ply_migrated_at", &now_secs().to_string())?;
         }
@@ -1329,6 +1397,9 @@ fn migrate(
             "klug migrate: verify found differences (the FAIL lines); cleanup waits. Once they are explained or fixed, `klug migrate` again verifies and cleans up"
         )
         .map_err(w)?;
+        ctx.run.borrow_mut().stop(&format!(
+            "migrate's verify against {snap} found differences (the FAIL lines above); its cleanup waits"
+        ));
         return Ok((1, "verify failed".to_string()));
     }
 

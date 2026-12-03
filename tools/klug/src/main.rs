@@ -49,6 +49,7 @@ fn main() {
         isolated: false,
         answers: Box::new(Stdin),
         overrides: Default::default(),
+        run: Default::default(),
     };
     let mut out = std::io::stdout();
     let code = klug::run(&args, &ctx, &mut out);

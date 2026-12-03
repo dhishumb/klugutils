@@ -800,8 +800,9 @@ impl Grants {
         *self.shared.scope.lock().unwrap_or_else(|e| e.into_inner()) = Some(scope);
     }
 
-    /// Its installer is done: what was granted, what needs Always Allow.
-    pub fn leave(&self, out: &mut dyn Write) {
+    /// Its installer is done: what was granted, what needs Always Allow
+    /// (also kept for the run's ending).
+    pub fn leave(&self, ctx: &Ctx, out: &mut dyn Write) {
         let scope = self
             .shared
             .scope
@@ -810,6 +811,11 @@ impl Grants {
             .take();
         for line in scope.map(|s| s.summary()).unwrap_or_default() {
             let _ = writeln!(out, "  {line}");
+            if line.contains("Always Allow") {
+                ctx.run
+                    .borrow_mut()
+                    .need(line.strip_prefix("keychain: ").unwrap_or(&line));
+            }
         }
     }
 }
@@ -1378,7 +1384,7 @@ fn serve(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
     }
     let status = c.status().map_err(|e| format!("{}: {e}", cmd[0]))?;
     if let Some(g) = &grants {
-        g.leave(out);
+        g.leave(ctx, out);
     }
     drop(grants);
     Ok(status.code().unwrap_or(1))
@@ -1446,6 +1452,7 @@ mod tests {
                 terminal,
             )),
             overrides: Default::default(),
+            run: Default::default(),
         }
     }
 

@@ -6,6 +6,10 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The installer says plainly, to klug, when a running plyd must restart.** A plyd too old to switch to a new build in place (older than 2.0.0, or already running a build older than the last install) made `--migrate` refuse with exit 1 and a sentence telling you to run `--upgrade` by hand, type `restart now`, then `--migrate`. Done that way, outside klug, the new build never got klug's Keychain grant and came up `state: locked`, as if every session were gone (a work Mac, 2026-12-02). `--migrate` now waits instead, exit 75 with nothing changed, as Linux's `--upgrade` already did, and both print one `klug-signal: ply-restart-needed pid=… shells=… why=…` line that klug reads to explain the restart, ask, and do it itself. Under klug the prose no longer points at the bare installer. With `KLUG_PLY_RESTART=1`, `--upgrade` touches nothing running: it has the new plyd read the session state's key and prints `klug-signal: ply-key-ok`, or puts the previous build back and prints `klug-signal: ply-key-unreadable`, so klug stops the daemon only once the new build is known to open the sessions.
+
 ## [3.16.2] — 2026-12-02
 
 ### Fixed

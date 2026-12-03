@@ -392,10 +392,14 @@ fn update_with_all_trusted_prints_one_line_and_asks_nothing() {
     let f = fixture();
     tat_running(&f, GRANTED);
     let out = f.ok(&["install", "tat"]);
+    // The privacy line is the last before install's ending (0.8.0).
     assert!(
-        out.ends_with("privacy: Accessibility granted: tat\n"),
+        out.contains(
+            "privacy: Accessibility granted: tat\n\n== klug install: the end\n  tat      ok "
+        ),
         "{out}"
     );
+    assert!(out.ends_with("next: nothing more to do\n"), "{out}");
     write(&f.product("tat").join("README"), "new\n");
     f.commit("change tat");
     f.terminal(true);
@@ -446,6 +450,22 @@ fn update_with_an_untrusted_tenant_runs_fix() {
 }
 
 #[test]
+fn an_untrusted_product_left_at_the_end_is_in_the_ending() {
+    // No person: the click can't happen, so the ending says who needs it
+    // and its next line is the command that walks through it.
+    let f = fixture();
+    tat_running(&f, NOT_GRANTED);
+    let out = f.ok(&["install", "tat"]);
+    let end = &out[out.find("== klug install: the end").expect(&out)..];
+    assert!(end.contains("  tat      ok 1.0.0\n"), "{end}");
+    assert!(
+        end.contains("  needs you: tat: Accessibility is not granted; `./klug privacy fix tat` at a terminal says what to click\n"),
+        "{end}"
+    );
+    assert!(end.ends_with("next: ./klug privacy fix tat\n"), "{end}");
+}
+
+#[test]
 fn an_install_whose_product_cannot_say_resets_nothing() {
     // The home Mac today: Pluck 3.37.0 answers without a grant line. klug
     // says so and leaves TCC alone rather than resetting on a guess.
@@ -481,5 +501,9 @@ fn install_ends_by_restarting_a_daemon_a_terminal_started() {
         "{out}"
     );
     assert_eq!(f.fake.actions(), ["kickstart dev.test.tat"]);
-    assert!(out.ends_with("tat: Accessibility granted\n"), "{out}");
+    assert!(
+        out.contains("tat: Accessibility granted\n\n== klug install: the end\n"),
+        "{out}"
+    );
+    assert!(!out.contains("needs you"), "{out}");
 }

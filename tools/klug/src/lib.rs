@@ -15,11 +15,14 @@ pub mod live;
 pub mod manifest;
 pub mod migrate;
 pub mod plan;
+pub mod plyrestart;
 pub mod privacy;
 pub mod probe;
 pub mod registry;
+pub mod report;
 pub mod setup;
 pub mod snapshot;
+pub mod summary;
 pub mod sync;
 pub mod update;
 pub mod util;
@@ -57,6 +60,8 @@ pub struct Ctx {
     /// environment (setup's DISPLAY when the inherited one names no X
     /// server). Seen by [`Ctx::var`] and every child.
     pub overrides: std::cell::RefCell<Vec<(String, String)>>,
+    /// What this run did, for its ending ([`summary`]); reset by [`run`].
+    pub run: std::cell::RefCell<summary::Summary>,
 }
 
 /// A source of answers, one line each.
@@ -284,6 +289,14 @@ usage: klug <command> [args]
   doctor --install-agent | --remove-agent | --agent-plist
                            the LaunchAgent dev.dhishumb.klug.login: `doctor --login`
                            60 s after each login (--agent-plist prints it, installs nothing)
+  report [--file PATH]     one screenful to photograph or paste for whoever helps: klug's
+                           version and checkout, the OS, each product (selected, installed,
+                           pin, state, its folder old or new, its daemon and since when,
+                           what it is signed with, privacy, its store where its own status
+                           command reads no key with dialogs on), Linux's keyring, and the
+                           last run with the end of the failed product's log. Read-only:
+                           never prompts, starts or stops nothing; no secret, no environment.
+                           --file also writes it there
   history                  the runs and their steps
   snapshot [name]          record the visible surface (default name before-<date>)
   verify [name]            compare the surface with a snapshot (default the newest)
@@ -299,11 +312,24 @@ tenant that keeps its store key in the login keyring (Kludge, Issei, Ermine,
 Pluck; Yoink once it has a vault) while there is no unlocked default
 collection: they stop first and name `klug keyring` (setup and update run it).
 
-An installer that exits 75 changed nothing and asks to wait (Ply on Linux, while
-a plyd that can't switch to the new build in place holds shells): install,
-update and migrate report that product as waiting, go on with the others, and
-try it again on the next run. On Linux each installer gets the session's
-XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS and DISPLAY.
+An installer that exits 75 changed nothing and asks to wait: install, update and
+migrate report that product as waiting, go on with the others, and try it again
+on the next run. On Linux each installer gets the session's XDG_RUNTIME_DIR,
+DBUS_SESSION_BUS_ADDRESS and DISPLAY.
+
+Ply waits that way while a plyd too old to switch to the new build in place
+holds shells (its --migrate, and on Linux its --upgrade). klug then says what a
+restart means (those shells end; sessions, layouts and scrollback come back
+from disk) and, at a terminal, asks once (default no). On yes it installs the
+new build with its Keychain grant, has the new plyd read the store key before
+anything stops, restarts Ply as its `restart now` does, checks `ply store
+status` is open (one `ply store unlock` if not) and carries on. On no, away
+from a terminal, or run inside one of Ply's own shells, it ends no shell and
+says to run it again under klug and answer yes.
+
+setup, update, install and migrate end with a short block: one line per
+product (ok and its version, FAILED and why, waiting, not run), what needs
+you, and one `next:` line with the command to run (or: nothing more to do).
 
 On macOS, update, install and migrate ask your login keychain password (usually
 your Mac login password) once, at the terminal, when a product they install keeps
@@ -323,6 +349,7 @@ fn w(e: std::io::Error) -> String {
 
 /// Runs a klug command; returns its exit code.
 pub fn run(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> i32 {
+    *ctx.run.borrow_mut() = summary::Summary::default();
     match dispatch(args, ctx, out) {
         Ok(code) => code,
         Err(e) => {
@@ -407,20 +434,29 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
         "install" => {
             let dry = rest.iter().any(|a| a == "--dry-run");
             let ts: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
-            install::install(ctx, out, &names(&ts)?, dry)
+            ctx.run.borrow_mut().begin("install");
+            let r = install::install(ctx, out, &names(&ts)?, dry);
+            summary::finish(ctx, out, r)
         }
         "migrate" => {
+            ctx.run.borrow_mut().begin("migrate");
             let r = migrate::command(ctx, out, rest);
-            remind(ctx, out, r)
+            let r = remind(ctx, out, r);
+            summary::finish(ctx, out, r)
         }
         "update" => {
+            ctx.run.borrow_mut().begin("update");
             let r = setup::update(ctx, out, rest);
-            remind(ctx, out, r)
+            let r = remind(ctx, out, r);
+            summary::finish(ctx, out, r)
         }
         "setup" => {
+            ctx.run.borrow_mut().begin("setup");
             let r = setup::setup(ctx, out, rest);
-            remind(ctx, out, r)
+            let r = remind(ctx, out, r);
+            summary::finish(ctx, out, r)
         }
+        "report" => report::command(ctx, out, rest),
         "keyring" => keyring::command(ctx, out, rest),
         "cleanup" => cleanup::command(ctx, out, rest),
         "privacy" => privacy::command(ctx, out, rest),
