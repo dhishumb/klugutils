@@ -15,7 +15,9 @@ use ply_core::input::{
     mouse_to_bytes_x10,
 };
 use ply_mux::PaneTree;
-use ply_protocol::{ClientMsg, HistoryKind, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
+use ply_protocol::{
+    ClientMsg, HistoryKind, LayoutSnapshot, PaneId, ServerMsg, SplitDir, StoreOp, StoreReply,
+};
 use ply_term::MouseMode;
 use ply_term::Term;
 use tokio::sync::mpsc::UnboundedSender;
@@ -142,6 +144,13 @@ fn dump_pty() -> bool {
 #[derive(Debug)]
 pub enum UserEvent {
     Server(ServerMsg),
+    /// The palette's `unlock`, answered on a connection of its own (the
+    /// window's stays free for keys while the keychain dialog is up):
+    /// plyd's line, or why not.
+    Unlocked(Result<String, String>),
+    /// `restart now`'s check that the plyd it would start can read the
+    /// state key: its line, or why not. Nothing has been stopped yet.
+    RestartChecked(Result<String, String>),
     /// The daemon hung up and the client is reconnecting (a daemon
     /// upgrade, most often).
     Reconnecting,
@@ -1033,6 +1042,12 @@ struct State {
     /// Quitting because plyd ended the session (its last shell exited):
     /// the line stays too (`open_windows::forget_on_exit`).
     session_ended: bool,
+    /// Whether plyd's saved sessions are open or locked, from its own
+    /// word (`locked`): the band that says so, and when to ask again.
+    store: crate::locked::StoreWatch,
+    /// `restart now` is waiting on the new plyd's key check; nothing has
+    /// been stopped yet.
+    restart_checking: bool,
     /// Last ⌘e file walk: (cwd, when, items). See the ⌘e chord.
     walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
     /// Ripgrep runs are debounced (typing `foobar` used to launch six full
@@ -1552,6 +1567,8 @@ impl ApplicationHandler<UserEvent> for App {
             quit_requested: false,
             restarting: false,
             session_ended: false,
+            store: crate::locked::StoreWatch::default(),
+            restart_checking: false,
             walk_cache: None,
             rg_due: None,
             rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1667,6 +1684,11 @@ impl ApplicationHandler<UserEvent> for App {
                 // even if the name was known the daemon's attached/
                 // pane_count fields just changed.
                 let _ = self.commands.send(ClientMsg::ListSessions);
+                // Whether its saved sessions are open: a daemon that came
+                // up locked shows one fresh session, which reads as every
+                // other one gone unless the window says otherwise. Every
+                // attach, so a restarted or swapped daemon is asked too.
+                state.ask_store();
                 // Tell the daemon our actual window grid size so it can re-lay out.
                 let (cols, rows) = state.renderer.grid_size();
                 if cols != state.layout_cols || rows != state.layout_rows {
@@ -2051,6 +2073,56 @@ impl ApplicationHandler<UserEvent> for App {
                 if std::env::var_os("PLY_NO_FOCUS").is_none() {
                     state.window.set_minimized(false);
                     state.window.focus_window();
+                }
+                state.window.request_redraw();
+            }
+            // The window's own `ask_store`, answered.
+            UserEvent::Server(ServerMsg::Store(StoreReply::Status(st))) => {
+                match state.store.heard(&st) {
+                    crate::locked::Change::Opened => {
+                        state.notice = Some((
+                            crate::locked::opened_notice(st.sessions),
+                            Some(Instant::now() + NOTICE_TTL),
+                        ));
+                        // They are listed now: the sidebar and the strip.
+                        let _ = self.commands.send(ClientMsg::ListSessions);
+                    }
+                    crate::locked::Change::Locked => {
+                        tracing::warn!(reason = ?st.reason, "plyd's saved sessions are locked");
+                    }
+                    crate::locked::Change::None => {}
+                }
+                state.sync_banner();
+                state.sync_sidebar();
+            }
+            UserEvent::Unlocked(result) => {
+                state.store.set_unlocking(false);
+                let text = match result {
+                    Ok(line) => format!("unlock: {line}"),
+                    Err(e) => format!("unlock: {e}"),
+                };
+                state.notice = Some((text, Some(Instant::now() + NOTICE_TTL * 2)));
+                // Whatever it said, plyd's word on the state settles the
+                // band (and an open state lists the saved sessions).
+                state.ask_store();
+                state.sync_banner();
+            }
+            UserEvent::RestartChecked(result) => {
+                state.restart_checking = false;
+                match result {
+                    Ok(line) => {
+                        tracing::info!(%line, "restart now: the new plyd reads the state key");
+                        if let Some(e) = state.restart_now() {
+                            state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
+                        }
+                    }
+                    Err(why) => {
+                        tracing::warn!(%why, "restart now: not restarting");
+                        state.notice = Some((
+                            crate::restart::refused(&why),
+                            Some(Instant::now() + crate::restart::REFUSED_TTL),
+                        ));
+                    }
                 }
                 state.window.request_redraw();
             }
@@ -2564,6 +2636,20 @@ impl ApplicationHandler<UserEvent> for App {
         } else {
             state.sidebar_polled = None;
         }
+        // Until plyd says its saved sessions are open, ask it again every
+        // couple of seconds: an unlock from anywhere (another window, `ply
+        // store unlock` in a terminal) takes the band down here too.
+        // Attached only: before that there is nobody to ask.
+        if state.current_session.is_some()
+            && let Some(due) = state.store.due(now)
+        {
+            if now >= due {
+                state.ask_store();
+                want(now + crate::locked::POLL, &mut wake);
+            } else {
+                want(due, &mut wake);
+            }
+        }
         if let Some((_, Some(gone))) = state.notice {
             if now >= gone {
                 state.notice = None;
@@ -3007,7 +3093,18 @@ impl State {
                         edit: edit.filter(|_| i == selected),
                     })
                     .collect();
-                sb_foot = sb.foot(&self.sidebar_foot_keys(m));
+                sb_foot = {
+                    let mut foot = sb.foot(&self.sidebar_foot_keys(m));
+                    // The list has only what is running while the saved
+                    // sessions are locked: say so first, or the missing
+                    // ones read as deleted. (How many can't be known
+                    // without the key: the database is encrypted whole.)
+                    let palette = self.keymap.key_for(None, |a| *a == Action::Palette);
+                    if let Some(line) = self.store.sidebar_line(palette.as_deref()) {
+                        foot.insert(0, crate::sidebar::FootLine::Prompt(line));
+                    }
+                    foot
+                };
                 Some(crate::render::SidebarOverlay {
                     title: &sb_title,
                     query: sb.query(),
@@ -3858,14 +3955,63 @@ impl State {
                 );
             }
             Action::RestartNow => {
-                // Quit through the normal path so the window's own
-                // shutdown runs; the helper waits for it, then stops the
-                // daemon and opens the app again.
-                if let Err(e) = crate::restart::spawn_helper() {
-                    return Some(format!("restart failed: {e}"));
+                // Nothing is stopped until the plyd that would start has
+                // shown it can read the state key (`RestartChecked`): a
+                // cold start that can't comes up with every saved session
+                // locked. The check may sit on the keychain's dialog, so
+                // it runs off this thread, bounded; keys keep working.
+                if self.restart_checking {
+                    self.notice = Some((
+                        crate::restart::STILL_CHECKING.into(),
+                        Some(Instant::now() + NOTICE_TTL),
+                    ));
+                    return None;
                 }
-                self.restarting = true;
-                self.quit_requested = true;
+                self.restart_checking = true;
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let r = crate::restart::check_key(
+                        &crate::client::plyd_path(),
+                        crate::restart::QUIET_CHECK,
+                        crate::restart::CHECK_KEY_WITHIN,
+                    );
+                    let _ = proxy.send_event(UserEvent::RestartChecked(r));
+                });
+                self.notice = Some((
+                    crate::restart::CHECKING.into(),
+                    Some(Instant::now() + crate::restart::CHECK_KEY_WITHIN + NOTICE_TTL),
+                ));
+            }
+            // The way past a check that said no, on purpose: the new plyd
+            // then comes up locked, and every window says so and can
+            // `unlock` (nothing saved is lost or written over meanwhile).
+            Action::RestartAnyway => return self.restart_now(),
+            Action::Unlock => {
+                if self.store.unlocking() {
+                    self.notice = Some((
+                        "already unlocking: answer the keychain's prompt".into(),
+                        Some(Instant::now() + NOTICE_TTL),
+                    ));
+                    return None;
+                }
+                self.store.set_unlocking(true);
+                self.sync_banner();
+                // Its own connection, off this thread: the daemon answers
+                // only once the keychain does, which may be a dialog the
+                // user hasn't looked at yet, and typing must go on.
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let r = crate::cli::unlock_within(crate::cli::UNLOCK_WITHIN)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = proxy.send_event(UserEvent::Unlocked(r));
+                });
+                // Locked, the band says what is happening; open, this does.
+                if !self.store.is_locked() {
+                    self.notice = Some((
+                        crate::locked::checking_key_line().into(),
+                        Some(Instant::now() + crate::cli::UNLOCK_WITHIN + NOTICE_TTL),
+                    ));
+                }
             }
             Action::Upgrade => {
                 // The daemon answers "already current" (shown as a
@@ -4474,6 +4620,41 @@ impl State {
         let size = (cfg.size + self.font_zoom).clamp(6.0, 72.0);
         let line_height = (cfg.line_height * size / cfg.size * 2.0).round() / 2.0;
         (size, line_height)
+    }
+
+    /// Quit through the normal path so the window's own shutdown runs;
+    /// the helper waits for it, then stops the daemon and opens the app
+    /// again.
+    fn restart_now(&mut self) -> Option<String> {
+        if let Err(e) = crate::restart::spawn_helper() {
+            return Some(format!("restart failed: {e}"));
+        }
+        self.restarting = true;
+        self.quit_requested = true;
+        None
+    }
+
+    /// Ask plyd whether its saved sessions are open; the answer comes
+    /// back as `ServerMsg::Store` on this window's connection.
+    fn ask_store(&mut self) {
+        let _ = self.commands.send(ClientMsg::Store(StoreOp::Status));
+        self.store.asked(Instant::now());
+    }
+
+    /// Put the locked-sessions band up, change it or take it down, as the
+    /// store says. It takes a row of its own, so the grid on the daemon is
+    /// resized when it comes or goes.
+    fn sync_banner(&mut self) {
+        let palette = self.keymap.key_for(None, |a| *a == Action::Palette);
+        let text = self.store.banner(palette.as_deref());
+        let before = self.renderer.grid_size();
+        self.renderer.set_banner(text);
+        let after = self.renderer.grid_size();
+        if after != before {
+            let (cols, rows) = after;
+            let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        }
+        self.window.request_redraw();
     }
 
     /// Say on the title strip whether a picked theme / font reached the
@@ -6415,6 +6596,10 @@ impl State {
         // rows, or takes them; hidden ↔ sidebar changes neither, the
         // sidebar being an overlay.
         self.renderer.set_tab_bar(cfg.window.tab_bar);
+        // The band names the palette's key, which a new keymap may move.
+        let palette = self.keymap.key_for(None, |a| *a == Action::Palette);
+        self.renderer
+            .set_banner(self.store.banner(palette.as_deref()));
         self.sync_sidebar();
         if chrome_changed || self.renderer.grid_size() != grid_before {
             let (cols, rows) = self.renderer.grid_size();
@@ -7768,7 +7953,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Restart plyterm and its daemon",
-            desc: "⌘: then `restart now` — every shell ends; layout and scrollback come back",
+            desc: "⌘: then `restart now` — first checks the new plyd can read the saved sessions' key; every shell ends; layout and scrollback come back",
+        },
+        HintChip {
+            key: "Open locked saved sessions",
+            desc: "⌘: then `unlock` — what `ply store unlock` does (macOS may ask: Always Allow); the band at the top says when they are locked",
         },
         HintChip {
             key: "Wipe every session on the server",

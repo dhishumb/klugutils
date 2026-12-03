@@ -148,7 +148,12 @@ daemon switches to the new build in place and every shell keeps
 running too (`upgrade` in the palette, `⌘;`, does it by hand). A daemon
 from before that feature can't switch; then the installer restarts
 nothing: type `restart now` in the palette when you're ready — every
-shell ends, sessions, tabs and scrollback come back. Quitting and
+shell ends, sessions, tabs and scrollback come back. It first has the
+new daemon read the saved sessions' key (macOS may ask once) and stops
+nothing if it can't. A daemon that can't read it runs with your saved
+sessions locked, not lost: every window says so in a band at the top,
+and `unlock` in the palette (or `ply store unlock`) brings them back
+without a restart. Quitting and
 reopening plyterm also replaces a daemon from an older release, via the
 version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 

@@ -89,6 +89,13 @@ from before the move; klug removes the symlink once there are none.
 
 ### What happens when the daemon restarts
 
+- `restart now` first has the new `plyd` read the saved sessions' key
+  (macOS may ask once: Always Allow), and stops nothing if it can't;
+  `restart anyway` skips that. A daemon that does come up without the
+  key runs with its saved sessions locked, not lost: every window says
+  so in a band at the top, and `unlock` in the palette (or `ply store
+  unlock`) brings them all back without another restart (USER_GUIDE,
+  **Locked**).
 - After `restart now` the new `ply` starts the new `plyd`. If instead
   you quit plyterm and open it again, a new `ply` that finds an old
   `plyd` from a different release or protocol fails the handshake on

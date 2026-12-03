@@ -58,6 +58,10 @@ pub struct Storage {
     /// (`age1…`) or a file holding it. Resolved once, at open.
     recovery_pub: Option<String>,
     inner: Mutex<Inner>,
+    /// Held for the whole of an `unlock`, keychain dialog included: two
+    /// windows asking at once get one dialog, and the second finds the
+    /// state the first opened rather than racing it.
+    unlocking: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -398,6 +402,7 @@ impl Storage {
             keystore,
             recovery_pub,
             inner: Mutex::new(Inner::default()),
+            unlocking: Mutex::new(()),
         };
         match s.resolve(false, handed) {
             Ok(line) => tracing::info!("state: {line}"),
@@ -437,6 +442,12 @@ impl Storage {
                 Ok(line)
             }
             Err(e) => {
+                // Opened meanwhile (a `recover`): a failed attempt never
+                // takes an open state back to locked, which would stop
+                // every save until the next unlock.
+                if self.is_open() {
+                    return Err(e);
+                }
                 let legacy = self.dir.join(LEGACY_FILE);
                 let legacy = legacy
                     .exists()
@@ -912,6 +923,7 @@ impl Storage {
     /// it still asks once, so this build can read the key on its own at
     /// the next cold start.
     pub fn unlock(&self) -> Result<String> {
+        let _one_at_a_time = self.unlocking.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = self.key() else {
             return self.resolve(true, None);
         };
@@ -1093,7 +1105,9 @@ impl Storage {
 /// swap, so the one keychain prompt a new build needs is answered there,
 /// by the user, and never by a daemon with every shell waiting on it.
 /// Reads only; nothing is written or created.
-pub fn check_key(dir: &Path) -> Result<String> {
+/// `may_ask` false (`PLY_CHECK_KEY_QUIET`, a window's `restart now` on
+/// Linux): the quiet read only, so nothing puts up a keyring dialog.
+pub fn check_key(dir: &Path, may_ask: bool) -> Result<String> {
     let db = dir.join(DB_FILE);
     if !db.exists() {
         return Ok("no encrypted state yet; nothing to check".into());
@@ -1114,7 +1128,8 @@ pub fn check_key(dir: &Path) -> Result<String> {
     let found = match quiet {
         Found::Key(k) => Found::Key(k),
         // The prompt, if there is one, comes up here.
-        _ => keystore.read(&account, true),
+        _ if may_ask => keystore.read(&account, true),
+        other => other,
     };
     match found {
         Found::Key(k) if opens(&k) => Ok(format!(
@@ -2156,26 +2171,71 @@ mod tests {
         assert_eq!(std::fs::metadata(&bak).unwrap().modified().unwrap(), before);
     }
 
+    /// Two unlocks at once (two windows): the second finds the state the
+    /// first opened. And should an attempt fail with the state open (the
+    /// keychain answered no to the second), the state stays open: saving
+    /// goes on rather than stopping until the next unlock.
+    #[test]
+    fn a_failed_open_never_takes_an_open_state_back_to_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        {
+            let s = scratch(dir.path());
+            s.save_layout("alpha", &layout()).unwrap();
+        }
+        let s = std::sync::Arc::new(Storage::open_with(
+            dir.path(),
+            Keystore::Dir(keys.clone()),
+            None,
+        ));
+        assert!(s.is_open());
+        let both: Vec<_> = (0..2)
+            .map(|_| {
+                let s = s.clone();
+                std::thread::spawn(move || s.unlock())
+            })
+            .collect();
+        for t in both {
+            t.join().unwrap().unwrap();
+        }
+        for e in std::fs::read_dir(&keys).unwrap().flatten() {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        assert!(s.resolve(true, None).is_err(), "no key, and yet it opened");
+        assert!(s.is_open(), "a failed attempt locked an open state");
+        s.save_layout("beta", &layout()).unwrap();
+        assert_eq!(s.list_session_names().unwrap(), ["alpha", "beta"]);
+    }
+
     #[test]
     fn check_key_says_whether_this_build_opens_the_state() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(check_key(dir.path()).unwrap().contains("nothing to check"));
+        assert!(
+            check_key(dir.path(), true)
+                .unwrap()
+                .contains("nothing to check")
+        );
         // Where a debug plyd keeps its keys for this dir.
         let keys = dir.path().join(".test-keystore");
         std::fs::create_dir_all(&keys).unwrap();
         let s = Storage::open_with(dir.path(), Keystore::Dir(keys.clone()), None);
         s.save_layout("alpha", &layout()).unwrap();
-        assert!(
-            check_key(dir.path())
-                .unwrap()
-                .contains("reads the state key")
-        );
+        // Quiet or not, a key it can read without asking is enough.
+        for may_ask in [true, false] {
+            assert!(
+                check_key(dir.path(), may_ask)
+                    .unwrap()
+                    .contains("reads the state key")
+            );
+        }
         drop(s);
         for e in std::fs::read_dir(&keys).unwrap().flatten() {
             std::fs::remove_file(e.path()).unwrap();
         }
-        let e = check_key(dir.path()).unwrap_err();
-        assert!(format!("{e:#}").contains("no key"), "{e:#}");
+        for may_ask in [true, false] {
+            let e = check_key(dir.path(), may_ask).unwrap_err();
+            assert!(format!("{e:#}").contains("no key"), "{e:#}");
+        }
         assert!(
             !keys.read_dir().unwrap().any(|_| true),
             "check_key made a key"

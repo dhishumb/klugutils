@@ -69,7 +69,11 @@ hand. A daemon from before hot-swap can't do that, so the installer
 restarts nothing and leaves the moment to you: `restart now` in the
 palette quits the window, restarts the daemon and opens plyterm again,
 and your sessions come back from disk with a clean prompt in each
-pane's saved directory. `restart` on its own only explains.
+pane's saved directory. Before it stops anything, `restart now` has the
+plyd it will start read the saved sessions' key (macOS may ask once:
+Always Allow); if that build can't, nothing is stopped and the window
+says why (see **Locked** below). `restart anyway` skips the check.
+`restart` on its own only explains.
 `PLY_NO_RELAUNCH=1` leaves a running plyterm alone. If nothing was
 running, just launch plyterm. [UPGRADING.md](UPGRADING.md) has a
 verify-and-fix checklist for the machine you upgraded.
@@ -566,15 +570,51 @@ ply store seal               # seal the key to your recovery recipient now
 ```
 
 - **Locked.** When the key can't be read without asking (a locked
-  keychain, an ssh session, or the first cold start after an install:
-  each build is a new binary to the keychain), plyd runs with
-  persistence off: everything works but nothing is saved, and `ply ls`
-  says `state: locked (run: ply store unlock)`. `ply store unlock`
-  brings up the macOS prompt; choose Always Allow. It never falls back
-  to an unencrypted file. An upgrade's hot-swap doesn't need the
-  keychain: the old daemon hands the key to the new one, and the
-  installer has the new build read it first (that is when macOS asks),
-  leaving the daemon on the old build if it can't.
+  keychain, an ssh session, or the first cold start of a build the
+  keychain hasn't been told about: each build is a new binary to it),
+  plyd runs with the state locked. Your saved sessions are **locked, not
+  lost**: none of them is listed or opened, a window comes up on one
+  fresh session, and nothing is saved until the state opens. Every
+  window says so in a band across the top, which takes a row of its own
+  and doesn't take the keyboard:
+
+  > Saved sessions are locked, not lost. Nothing is being saved. To open
+  > them: Command+:, then unlock, or run ply store unlock
+
+  The sidebar (⌘o) says it at its foot, and `ply ls` and `ply attach` on
+  stderr: `state: locked — saved sessions are locked, not lost; nothing
+  is being saved until they are unlocked (run: ply store unlock, or
+  `unlock` in a window's command palette)`. How many sessions are saved
+  can't be said: the file is encrypted whole, names and all.
+
+  To open them, type `unlock` in the palette (`⌘;`), or run `ply store
+  unlock` in a terminal. macOS brings up its prompt; choose Always
+  Allow. The window goes on taking keys while the prompt is up, and the
+  band says what is happening. The moment the state opens, every
+  window's band goes, without a restart:
+  - every saved session is listed again (sidebar, `ply ls`) and comes
+    back the way a cold start brings it back when you open it: its tabs
+    and splits, a clean prompt in each pane's saved directory, the
+    scrollback as it was saved;
+  - a session you were in while locked keeps what you did there. If a
+    saved session has its name (the window you had open comes back on
+    its session, so it usually does), the saved tabs come back first in
+    that same session and yours follow them; a tab you named like a
+    saved one becomes `<name> 2`. Nothing saved is written over;
+  - a session whose last shell exits while locked closes its window as
+    usual, but what is saved under its name stays (it is listed again
+    on unlock). Renaming a session, and `ply delete` of one that is only
+    saved, are refused while locked, since what they would touch can't
+    be read.
+
+  `unlock` with the state open has this build read the key itself, so
+  its next cold start needs nothing. It never falls back to an
+  unencrypted file. An upgrade's hot-swap doesn't need the keychain: the
+  old daemon hands the key to the new one, and the installer has the new
+  build read it first (that is when macOS asks), leaving the daemon on
+  the old build if it can't. `restart now` does the same check before it
+  stops anything; on Linux that check never puts up the keyring's
+  dialog, so with the keyring locked it says to `unlock` first.
 - **Backups.** Each new version keeps a copy of the state as it found
   it, `~/.ply/state.db.pre-<version>`, encrypted the same way; the
   newest two are kept.

@@ -231,6 +231,12 @@ pub enum Action {
     Font(String),
     /// Change the font size live.
     FontSize(FontSize),
+    /// `unlock` — what `ply store unlock` does: read the state key again,
+    /// letting the keychain ask, so saved sessions come back.
+    Unlock,
+    /// `restart anyway` — `restart now` without first checking that the
+    /// daemon it starts can read the state key.
+    RestartAnyway,
 }
 
 /// What `font size …` asked for.
@@ -337,6 +343,8 @@ impl Action {
             Restart => "restart (explain)".into(),
             RestartNow => "restart plyterm and its shells".into(),
             Upgrade => "upgrade the daemon (shells keep running)".into(),
+            Unlock => "unlock saved sessions".into(),
+            RestartAnyway => "restart without the key check".into(),
         }
     }
 }
@@ -475,6 +483,8 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         // it takes the second word to mean it.
         ["restart"] => Restart,
         ["restart", "now"] => RestartNow,
+        ["restart", "anyway"] => RestartAnyway,
+        ["unlock"] | ["store", "unlock"] | ["unlock", "sessions"] => Unlock,
         ["upgrade"] => Upgrade,
         ["focus"] => return Err(ParseError::BadFocus),
         ["focus", "next"] | ["next", "pane"] => FocusNext,
@@ -669,7 +679,9 @@ fullscreen            toggle fullscreen (⌃⌘f)
 mode <name> | normal  enter / leave a key mode
 help                  the help overlay
 clear all sessions    wipe every session on the daemon
-restart now           restart plyterm and its daemon — every shell ends; layout and scrollback return
+restart now           restart plyterm and its daemon — every shell ends; layout and scrollback return (first checks the new daemon can read the saved sessions' key)
+restart anyway        restart now without that check — saved sessions may come up locked until `unlock`
+unlock                open locked saved sessions: what `ply store unlock` does (macOS may ask: Always Allow)
 upgrade               switch the daemon to the newly installed plyd — every shell keeps running
 ";
 
@@ -704,6 +716,11 @@ mod tests {
         assert_eq!(parse("restart now").unwrap(), Action::RestartNow);
         assert_eq!(parse("Restart Now").unwrap(), Action::RestartNow);
         assert_eq!(parse("restart-now").unwrap(), Action::RestartNow);
+        assert_eq!(parse("restart anyway").unwrap(), Action::RestartAnyway);
+        assert_eq!(parse("unlock").unwrap(), Action::Unlock);
+        assert_eq!(parse(" Store Unlock ").unwrap(), Action::Unlock);
+        assert!(COMMAND_REFERENCE.contains("\nunlock "));
+        assert!(COMMAND_REFERENCE.contains("\nrestart anyway "));
         assert_eq!(
             parse("restart later"),
             Err(ParseError::Unknown("restart".into()))

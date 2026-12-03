@@ -186,10 +186,14 @@ async fn main() -> Result<()> {
                 println!("keyfd 1");
                 return Ok(());
             }
-            // The installer, before a swap: can this build read the state
-            // key? May bring up the keychain's one prompt for it.
+            // The installer, before a swap, and a window's `restart now`:
+            // can this build read the state key? May bring up the
+            // keychain's one prompt for it, unless `PLY_CHECK_KEY_QUIET`
+            // (an environment variable, not a flag: a plyd too old to know
+            // a flag would ignore it and start serving instead).
             "--check-key" => {
-                return match storage::check_key(&storage::default_dir()) {
+                let may_ask = std::env::var_os("PLY_CHECK_KEY_QUIET").is_none();
+                return match storage::check_key(&storage::default_dir(), may_ask) {
                     Ok(line) => {
                         println!("{line}");
                         Ok(())

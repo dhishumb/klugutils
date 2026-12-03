@@ -544,6 +544,11 @@ pub struct Renderer {
     help_buffer: Buffer,
     title_buffer: Buffer,
     title_last: String,
+    /// The band under the strip that stays up while saved sessions are
+    /// locked (`set_banner`), and its text as last shaped.
+    banner: Option<String>,
+    banner_buffer: Buffer,
+    banner_last: String,
     /// Last composed which-key sheet (+ width), so it is only reshaped
     /// when the level or the window width changes.
     which_key_last: String,
@@ -1243,6 +1248,7 @@ impl Renderer {
         let which_key_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let help_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let title_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let banner_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let cursor_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let popup_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let badge_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
@@ -1278,6 +1284,9 @@ impl Renderer {
             help_buffer,
             title_buffer,
             title_last: String::new(),
+            banner: None,
+            banner_buffer,
+            banner_last: String::new(),
             which_key_last: String::new(),
             popup_buffer,
             popup_last: String::new(),
@@ -1356,6 +1365,14 @@ impl Renderer {
         self.tab_bar
     }
 
+    /// The band that says saved sessions are locked, `None` for none. It
+    /// takes a row from the grid rather than covering one, so the caller
+    /// compares `grid_size` and resizes the window's grid on the daemon,
+    /// as for `set_tab_bar`.
+    pub fn set_banner(&mut self, text: Option<String>) {
+        self.banner = text;
+    }
+
     /// A press at this y lands on chrome that moves the window rather
     /// than on the grid: the strip (where it isn't a tab), and the band
     /// the traffic lights sit in.
@@ -1375,6 +1392,11 @@ impl Renderer {
             cell: (self.cell_width, self.line_height),
             lights: if off { 0.0 } else { self.chrome_top },
             tab_bar: if off { TabBar::Hidden } else { self.tab_bar },
+            banner: if off || self.banner.is_none() {
+                0.0
+            } else {
+                self.line_height + self.padding
+            },
         }
     }
 
@@ -1431,6 +1453,10 @@ impl Renderer {
             Metrics::new(self.font_size, self.line_height),
         );
         self.title_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.banner_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
@@ -1576,6 +1602,10 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        self.banner_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
         self.cursor_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -1594,6 +1624,7 @@ impl Renderer {
     /// (new buffers, or colours baked into the spans changed).
     fn clear_chrome_text(&mut self) {
         self.title_last.clear();
+        self.banner_last.clear();
         self.which_key_last.clear();
         self.popup_last.clear();
         self.badge_last.clear();
@@ -2163,6 +2194,68 @@ impl Renderer {
                     self.theme.palette_fg[1],
                     self.theme.palette_fg[2],
                 ),
+                custom_glyphs: &[],
+            });
+        }
+
+        // ---- The locked-sessions banner: a full-width band right under
+        // the top band, tinted with the error colour and underlined in it,
+        // so it can't be read as part of a pane. It has a row of its own
+        // (`Chrome::top_reserve`), so it covers nothing and nothing covers
+        // it; one line, clipped at the window's edge on a narrow window,
+        // so what matters goes first.
+        if let (Some([bx, by, bw, bh]), Some(text)) = (chrome.banner_rect(), self.banner.as_ref()) {
+            let hairline = self.scale_factor.max(1.0).round();
+            self.rects.push(Rect {
+                x: bx,
+                y: by,
+                w: bw,
+                h: bh,
+                color: mix(self.theme.palette_error_fg, self.theme.palette_bg, 0.28),
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: bx,
+                y: by + bh - hairline,
+                w: bw,
+                h: hairline,
+                color: self.theme.palette_error_fg,
+                ..Default::default()
+            });
+            let left = self.padding + self.cell_width;
+            if &self.banner_last != text {
+                let base = Attrs::new().family(fam(&self.family));
+                let fg = Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                );
+                // Unbounded: one line that never wraps, whatever width the
+                // window has now or later; the text area clips it.
+                self.banner_buffer
+                    .set_size(&mut self.font_system, None, Some(self.line_height));
+                self.banner_buffer.set_rich_text(
+                    &mut self.font_system,
+                    [(text.as_str(), base.color(fg))],
+                    base,
+                    Shaping::Advanced,
+                );
+                self.banner_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.banner_last = text.clone();
+            }
+            text_areas.push(TextArea {
+                buffer: &self.banner_buffer,
+                left,
+                top: by + (bh - self.line_height) * 0.5,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: by as i32,
+                    right: bounds_w,
+                    bottom: (by + bh) as i32,
+                },
+                default_color,
                 custom_glyphs: &[],
             });
         }
@@ -5352,6 +5445,9 @@ struct Chrome {
     /// when they don't share our canvas.
     lights: f32,
     tab_bar: TabBar,
+    /// Height of the locked-sessions band under the strip (or under the
+    /// lights' band); 0 when there is none.
+    banner: f32,
 }
 
 impl Chrome {
@@ -5375,13 +5471,25 @@ impl Chrome {
         }
     }
 
-    /// Kept clear above the grid's padding: the top strip, or else the
-    /// traffic lights' band, so the grid never sits under the lights.
-    fn top_reserve(&self) -> f32 {
+    /// The top strip, or else the traffic lights' band: the chrome at the
+    /// window's top edge, above the banner.
+    fn top_band(&self) -> f32 {
         match self.tab_bar {
             TabBar::Top => self.strip_h(),
             _ => self.lights,
         }
+    }
+
+    /// Kept clear above the grid's padding: the top band, so the grid
+    /// never sits under the lights, and the banner under it.
+    fn top_reserve(&self) -> f32 {
+        self.top_band() + self.banner
+    }
+
+    /// Where the banner goes, `[x, y, w, h]`: full width, right under
+    /// the top band. `None` when there is none.
+    fn banner_rect(&self) -> Option<[f32; 4]> {
+        (self.banner > 0.0).then(|| [0.0, self.top_band(), self.width, self.banner])
     }
 
     /// Kept clear below the grid's padding: the bottom strip.
@@ -5454,9 +5562,10 @@ impl Chrome {
         }
     }
 
-    /// Chrome a press drags the window by: the strip and the lights' band.
+    /// Chrome a press drags the window by: the strip and the lights' band
+    /// (not the banner under them, which is text to read).
     fn drags(&self, py: f32) -> bool {
-        py < self.top_reserve()
+        py < self.top_band()
             || (self.tab_bar == TabBar::Bottom && py >= self.height - self.strip_h())
     }
 }
@@ -5576,6 +5685,7 @@ mod tab_bar_tests {
             cell: CELL,
             lights,
             tab_bar,
+            banner: 0.0,
         }
     }
 
@@ -5786,6 +5896,41 @@ mod tab_bar_tests {
         let last = c.grid_size().1 - 1;
         let y = c.grid_top() + last as f32 * CELL.1 + 1.0;
         assert_eq!(c.cell_at(PAD + 1.0, y).1, last);
+    }
+
+    /// The locked-sessions band takes a row of its own right under the
+    /// top band, in every tab-bar mode: the grid starts below it and is a
+    /// row shorter, so it covers no text and no text covers it, a click
+    /// below it is still on row 0, and it doesn't drag the window.
+    #[test]
+    fn the_locked_band_takes_a_row_under_the_top_band() {
+        let band = CELL.1 + PAD;
+        for bar in [TabBar::Sidebar, TabBar::Hidden, TabBar::Bottom, TabBar::Top] {
+            for lights in [0.0, LIGHTS] {
+                let plain = chrome(bar, lights);
+                let c = Chrome {
+                    banner: band,
+                    ..chrome(bar, lights)
+                };
+                let at = format!("{bar:?} lights={lights}");
+                assert_eq!(plain.banner_rect(), None, "{at}");
+                let [x, y, w, h] = c.banner_rect().unwrap();
+                assert_eq!((x, w, h), (0.0, c.width, band), "{at}");
+                assert_eq!(
+                    y,
+                    plain.grid_top() - plain.padding_y,
+                    "{at}: under the top band"
+                );
+                assert_eq!(c.grid_top(), plain.grid_top() + band, "{at}");
+                assert!(y + h <= c.grid_top(), "{at}: over the grid");
+                let rows = |c: &Chrome| c.grid_size().1;
+                assert!(rows(&c) < rows(&plain), "{at}: took no row");
+                assert!(rows(&plain) - rows(&c) <= 2, "{at}");
+                assert_eq!(c.cell_at(PAD + 1.0, c.grid_top() + 1.0), (0, 0), "{at}");
+                assert!(!c.drags(y + 1.0), "{at}: the band drags");
+                assert_eq!(c.drags(1.0), plain.drags(1.0), "{at}");
+            }
+        }
     }
 
     #[test]

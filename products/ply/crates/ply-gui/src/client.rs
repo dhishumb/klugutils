@@ -103,6 +103,16 @@ fn stop_stale_daemon() {
         .status();
 }
 
+/// The plyd a window starts when there is none: next to the current
+/// executable, else `plyd` on PATH. `restart now` checks this one.
+pub fn plyd_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("plyd")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("plyd"))
+}
+
 /// Try to connect; on first failure, spawn plyd next to current_exe and retry.
 pub async fn ensure_connection() -> Result<UnixStream> {
     let path = daemon_socket_path();
@@ -112,17 +122,10 @@ pub async fn ensure_connection() -> Result<UnixStream> {
     }
 
     // Spawn plyd. Look first next to the current executable, then on PATH.
-    let candidate = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("plyd")));
-    let cmd_path = candidate
-        .as_ref()
-        .filter(|p| p.exists())
-        .map(|p| p.as_path())
-        .unwrap_or_else(|| std::path::Path::new("plyd"));
+    let cmd_path = plyd_path();
 
     tracing::info!(?cmd_path, "spawning daemon");
-    let _child = std::process::Command::new(cmd_path)
+    let _child = std::process::Command::new(&cmd_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
