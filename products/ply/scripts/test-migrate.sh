@@ -203,6 +203,31 @@ assert_back_as_before() {   # assert_back_as_before <label>
     wait_until 15 "the shell to answer after $1" has_line "$T/ob" PLYBACK
 }
 
+step "1b. a plyd that can't switch in place: --migrate waits (exit 75) with klug's line"
+# Its version file says 1.9.0: older than switching in place.
+cp -p "$BIN/.plyd.version" "$T/plyd.version"
+printf '1.9.0\n' >"$BIN/.plyd.version"
+rc=0
+KLUG=1 PLY_SKIP_MACAPP=1 install_sh --migrate >"$T/m0.log" 2>&1 || rc=$?
+cp -p "$T/plyd.version" "$BIN/.plyd.version"
+[[ "$rc" == 75 ]] || { cat "$T/m0.log"; fail "1b: exit $rc, not 75"; }
+grep -qx "klug-signal: ply-restart-needed pid=$PLYD_PID shells=$N_SHELLS why=plyd 1.9.0 predates switching in place (2.0.0)" "$T/m0.log" \
+    || { cat "$T/m0.log"; fail "1b: no klug-signal line for plyd $PLYD_PID with $N_SHELLS shell(s)"; }
+assert_back_as_before "a --migrate that waited"
+pass "exit 75 and klug's line (plyd $PLYD_PID, $N_SHELLS shell(s)); $OLD, the binaries, plyd and zsh $SHELL_PID as they were"
+
+step "1c. --upgrade for klug's restart (KLUG_PLY_RESTART=1): the new plyd reads the key, nothing running is touched"
+rc=0
+KLUG=1 KLUG_PLY_RESTART=1 PLY_SKIP_MACAPP=1 install_sh --upgrade >"$T/u1.log" 2>&1 || rc=$?
+[[ "$rc" == 0 ]] || { cat "$T/u1.log"; fail "1c: exit $rc"; }
+grep -qx 'klug-signal: ply-key-ok' "$T/u1.log" || { cat "$T/u1.log"; fail "1c: no ply-key-ok line"; }
+! grep -q 'switching the running daemon' "$T/u1.log" || { cat "$T/u1.log"; fail "1c: it switched the daemon"; }
+kill -0 "$PLYD_PID" 2>/dev/null || fail "1c: plyd $PLYD_PID is gone"
+[[ "$(ps -o ppid= -p "$SHELL_PID" | tr -d ' ')" == "$PLYD_PID" ]] || fail "1c: shell $SHELL_PID is gone"
+[[ "$(json_str state <<<"$(store_json)")" == open ]] || fail "1c: the state isn't open"
+HASHES="$(bin_hashes)"
+pass "exit 0 and ply-key-ok; plyd $PLYD_PID and zsh $SHELL_PID untouched"
+
 step "2a. --migrate failing after the rename puts everything back"
 if KLUG_MIGRATE_FAIL_AFTER=rename PLY_SKIP_MACAPP=1 install_sh --migrate >"$T/m1.log" 2>&1; then
     cat "$T/m1.log"

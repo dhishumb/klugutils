@@ -1430,7 +1430,13 @@ fn the_cleanup_reminder_comes_at_seven_days_and_migrate_says_when() {
     .unwrap();
     let line = "cleanup: the migrate backup is 8 days old (1 B); `klug cleanup` removes it and the old certificates";
     assert!(f.ok(&["status"]).ends_with(&format!("{line}\n")));
-    assert!(f.ok(&["update"]).ends_with(&format!("{line}\n")));
+    // update's last line before its ending block (0.8.0: the block is last).
+    let out = f.ok(&["update"]);
+    assert!(
+        out.contains(&format!("{line}\n\n== klug update: the end\n")),
+        "{out}"
+    );
+    assert!(out.ends_with("next: nothing more to do\n"), "{out}");
     assert!(f.ok(&["migrate", "--allow-untagged"]).contains(line));
     // --json stays JSON.
     f.status();
@@ -1586,6 +1592,10 @@ fn without_the_login_keyring_no_installer_runs_and_klug_keyring_is_named() {
         out.contains("klug install: stopped before running any installer: issei pluck keep their store key in the login keyring, and there is none here (no default collection). `./klug keyring` makes or unlocks it"),
         "{out}"
     );
+    assert!(
+        out.ends_with("\n== klug install: the end\n  issei    not run: the login keyring isn't unlocked\n  pluck    not run: the login keyring isn't unlocked\nnext: ./klug keyring\n"),
+        "{out}"
+    );
     let (code, out) = f.klug(&["migrate", "kludge", "ermine"]);
     assert_eq!(code, 1, "{out}");
     assert!(
@@ -1593,6 +1603,7 @@ fn without_the_login_keyring_no_installer_runs_and_klug_keyring_is_named() {
         "{out}"
     );
     assert!(out.contains("nothing was changed"), "{out}");
+    assert!(out.ends_with("\nnext: ./klug keyring\n"), "{out}");
     // A Yoink with a vault needs it too; one with none doesn't.
     write(&f.home().join(".yoink/vault.yoink"), "vault\n");
     let (code, out) = f.klug(&["migrate", "yoink"]);
@@ -1609,6 +1620,10 @@ fn without_the_login_keyring_no_installer_runs_and_klug_keyring_is_named() {
     );
     assert!(
         out.contains("klug setup: stopped: the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why). Run `./klug setup` again once it is fixed"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n== klug setup: the end\n  stopped: the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why)\nnext: ./klug keyring\n"),
         "{out}"
     );
     assert!(f.fake.unlocks.borrow().is_empty());

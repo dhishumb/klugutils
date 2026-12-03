@@ -32,9 +32,14 @@
 # --upgrade and --migrate stop before anything is installed, and exit 75:
 # there is no window to hold back for, and the first new `ply` to meet that
 # daemon would replace it, ending every shell. It says how many shells it
-# holds and how to restart it when you're ready (klug reports the product
-# as waiting). The Linux install also puts plyterm.desktop and the icon in
-# ~/.local/share, so launchers list Plyterm.
+# holds and how to restart it when you're ready. --migrate waits the same
+# way on macOS. Either way it prints one `klug-signal: ply-restart-needed
+# pid=… shells=… why=…` line: klug explains, asks, and on a yes runs
+# --upgrade with KLUG_PLY_RESTART=1 (install, have the new plyd read the
+# state's key, touch nothing running; the previous build goes back if it
+# can't), restarts the daemon itself and runs --migrate again. The Linux
+# install also puts plyterm.desktop and the icon in ~/.local/share, so
+# launchers list Plyterm.
 #
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
@@ -582,35 +587,69 @@ done
 # reports the product as waiting and goes on with the others.
 # PLY_NO_RELAUNCH=1 installs anyway, as on macOS.
 WAIT_FOR_RESTART=75
-linux_wait_for_unswappable_daemon() {
-    [[ "$(uname -s)" == "Linux" && -z "${PLY_NO_RELAUNCH:-}" ]] || return 0
-    [[ "$MODE" == "upgrade" || "$MODE" == "migrate" || "$MODE" == "full" ]] || return 0
-    local running n pid p why="" shells count
-    running="$(installed_daemons)"
-    [[ -n "$running" ]] || return 0
+
+# Why the running daemons ($1, one pid per line) can't switch to a new
+# build in place; nothing when they can.
+cannot_switch_why() {
+    local running="$1" n pid
     n="$(printf '%s\n' "$running" | wc -l | tr -d ' ')"
     pid="$(printf '%s\n' "$running" | head -1)"
     if [[ "$n" != "1" ]]; then
-        why="$n daemons run $BIN_DIR/plyd"
+        echo "$n daemons run $BIN_DIR/plyd"
     elif [[ -z "$PREV_PLYD_VERSION" ]]; then
-        why="its version isn't known ($PLYD_VERSION_FILE is missing)"
+        echo "its version isn't known ($PLYD_VERSION_FILE is missing)"
     elif ! version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE"; then
-        why="plyd $PREV_PLYD_VERSION predates switching in place ($HOTSWAP_SINCE)"
+        echo "plyd $PREV_PLYD_VERSION predates switching in place ($HOTSWAP_SINCE)"
     elif grep -qx "$pid" "$STALE_DAEMONS" 2>/dev/null; then
-        why="it runs a build older than the last install"
+        echo "it runs a build older than the last install"
     fi
-    [[ -n "$why" ]] || return 0
-    count=0
-    for p in $running; do
+    return 0
+}
+
+# The shells (every pane's process) the daemons in $1 hold: what a restart
+# ends.
+daemon_shell_count() {
+    local p count=0 shells
+    for p in $1; do
         shells="$(daemon_children "$p" | wc -l | tr -d ' ')"
         count=$((count + shells))
     done
+    echo "$count"
+}
+
+# The machine-readable line klug reads (tools/klug/src/plyrestart.rs) when
+# this installer waits for a daemon that can't switch in place: with it,
+# and exit 75, klug explains, asks, and restarts Ply itself on a yes, so
+# its Keychain grant reaches the new build. One line, `key=value` fields,
+# `why` last (it has spaces).
+klug_restart_signal() { # pid shells why
+    echo "klug-signal: ply-restart-needed pid=$1 shells=$2 why=$3"
+}
+
+# KLUG_PLY_RESTART=1: klug installs this build to restart the daemon onto
+# it right after (the user said yes), so there is nothing to wait for.
+linux_wait_for_unswappable_daemon() {
+    [[ "$(uname -s)" == "Linux" && -z "${PLY_NO_RELAUNCH:-}" ]] || return 0
+    [[ "${KLUG_PLY_RESTART:-}" != "1" ]] || return 0
+    [[ "$MODE" == "upgrade" || "$MODE" == "migrate" || "$MODE" == "full" ]] || return 0
+    local running pid why count
+    running="$(installed_daemons)"
+    [[ -n "$running" ]] || return 0
+    pid="$(printf '%s\n' "$running" | head -1)"
+    why="$(cannot_switch_why "$running")"
+    [[ -n "$why" ]] || return 0
+    count="$(daemon_shell_count "$running")"
     echo
     warn "plyd $(printf '%s\n' "$running" | tr '\n' ' ' | sed 's/ $//') holds $count shell$([[ "$count" == 1 ]] || echo s); they end when it restarts, and it can't switch to the new build in place: $why"
     warn "nothing was installed and nothing was stopped; every shell is still running"
-    echo "  When you're ready: type \`restart now\` in plyterm's palette (Super+;), or"
-    echo "  run \`kill -TERM $pid\` (sessions, tabs, layout and scrollback come back;"
-    echo "  the shells don't). Then run this again."
+    if [[ "${KLUG:-}" == "1" ]]; then
+        echo "  klug says what restarting it means and offers to do it."
+    else
+        echo "  When you're ready: type \`restart now\` in plyterm's palette (Super+;), or"
+        echo "  run \`kill -TERM $pid\` (sessions, tabs, layout and scrollback come back;"
+        echo "  the shells don't). Then run this again."
+    fi
+    klug_restart_signal "$pid" "$count" "$why"
     exit "$WAIT_FOR_RESTART"
 }
 linux_wait_for_unswappable_daemon
@@ -697,17 +736,29 @@ migrate_preflight() {
         fi
     fi
     # The running daemon has to switch builds in place: nothing is ever
-    # stopped, and the folder goes back only onto a build that can.
-    local running pid b
+    # stopped, and the folder goes back only onto a build that can. One
+    # that can't makes this wait (exit 75, nothing changed), as on Linux:
+    # under klug the line klug_restart_signal prints lets klug restart it
+    # once the user says yes, then run this again.
+    local running pid b why count
     running="$(installed_daemons)"
     if [[ -n "$running" ]]; then
         if [[ "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" != "1" ]]; then
             migrate_refuse "more than one plyd runs $BIN_DIR/plyd"
         fi
         pid="$running"
-        if [[ -z "$PREV_PLYD_VERSION" ]] || ! version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" \
-            || grep -qx "$pid" "$STALE_DAEMONS" 2>/dev/null; then
-            migrate_refuse "the running plyd (pid $pid) can't switch to a new build in place; run --upgrade, type \`restart now\` in the palette when ready, then --migrate"
+        why="$(cannot_switch_why "$running")"
+        if [[ -n "$why" ]]; then
+            count="$(daemon_shell_count "$running")"
+            warn "--migrate: the running plyd (pid $pid) can't switch to a new build in place ($why); it holds $count shell$([[ "$count" == 1 ]] || echo s), which end when it restarts"
+            warn "nothing was changed"
+            if [[ "${KLUG:-}" == "1" ]]; then
+                echo "  klug says what restarting it means and offers to do it."
+            else
+                echo "  Run --upgrade, type \`restart now\` in the palette when ready, then --migrate."
+            fi
+            klug_restart_signal "$pid" "$count" "$why"
+            exit "$WAIT_FOR_RESTART"
         fi
         for b in "${BINS[@]}"; do
             [[ -x "$BIN_DIR/$b" ]] || migrate_refuse "no installed $BIN_DIR/$b to go back to if the move fails"
@@ -1500,6 +1551,27 @@ relaunch_running_app() {
     disown 2>/dev/null || true
 }
 
+# KLUG_PLY_RESTART=1 with --upgrade: klug is about to restart a daemon that
+# can't switch in place onto this build (the user typed yes), so nothing
+# running is touched here: no swap, no window. First the new plyd reads
+# the session state's key (check_new_build_key, as before any swap), and
+# klug stops the daemon only after `klug-signal: ply-key-ok`. A build that
+# can't read it is not left installed under the running daemon: the
+# previous one goes back, and klug restarts nothing.
+klug_restart_check() {
+    local restored=0
+    if check_new_build_key; then
+        echo "klug-signal: ply-key-ok"
+        exit 0
+    fi
+    if restore_previous_build; then
+        restored=1
+        warn "this build was not installed: the previous one is back in $BIN_DIR"
+    fi
+    echo "klug-signal: ply-key-unreadable restored=$restored"
+    exit 1
+}
+
 # 3. Upgrade mode stops here — leave config alone (but still refresh
 # the Mac .app so its shim points at the new binary). A migrate is an
 # upgrade whose daemon swap (forced: the new build must resolve the new
@@ -1527,6 +1599,9 @@ if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
         echo "    ply daemon shells --before $((MIGRATE_AT + 1))"
     else
         bold "ply upgraded."
+    fi
+    if [[ "$MODE" == "upgrade" && "${KLUG_PLY_RESTART:-}" == "1" ]]; then
+        klug_restart_check
     fi
     relaunch_running_app
     exit 0
