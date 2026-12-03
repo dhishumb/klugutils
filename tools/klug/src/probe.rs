@@ -178,6 +178,69 @@ pub trait Probe {
     fn sleep(&self, d: std::time::Duration) {
         std::thread::sleep(d)
     }
+
+    // ------------------------------------------------ Ply's restart, report
+    // (src/plyrestart.rs, src/report.rs). Every default knows nothing and
+    // does nothing.
+
+    /// The processes above this klug: its parent, that one's parent, … up
+    /// to init. None when they can't be read.
+    fn ancestors(&self) -> Option<Vec<u32>> {
+        None
+    }
+
+    /// Ply's `restart now` (products/ply/crates/ply-gui/src/restart.rs),
+    /// done by klug after the user typed yes: the windows on the installed
+    /// `ply` get SIGTERM and go (10 s at most), then the plyd `pid` (it
+    /// must still run the installed plyd) gets SIGTERM, which saves the
+    /// sessions, and goes (10 s at most), then plyterm is opened again
+    /// when a window was open. Exact pids only, never `pkill`: a scratch
+    /// or test plyd is somebody else's. Err when the daemon didn't stop.
+    fn ply_restart(&self, _r: &PlyRestart) -> Result<PlyRestarted> {
+        Err("Ply can't be restarted here".to_string())
+    }
+
+    /// `<ply> store <verb>` (`status`, `unlock`) with `env` over klug's
+    /// environment, bounded: its output when it exited 0. Like every ply
+    /// command it starts plyd when none runs and makes a plyd of another
+    /// build switch or exit, so klug asks it only of a daemon running the
+    /// installed build, or right after restarting one.
+    fn ply_store(&self, _ply: &Path, _verb: &str, _env: &[(String, String)]) -> Option<String> {
+        None
+    }
+
+    /// The OS and its version, one line (`macOS 15.1 (24B83)`, `Ubuntu
+    /// 24.04.1 LTS`); None when it can't be read.
+    fn os_version(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What [`Probe::ply_restart`] restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlyRestart {
+    /// The installed `ply` (its windows run it).
+    pub ply: std::path::PathBuf,
+    /// The installed `plyd`.
+    pub plyd: std::path::PathBuf,
+    /// The daemon that can't switch in place.
+    pub pid: u32,
+    /// Plyterm.app (macOS), opened again as `restart now` does.
+    pub app: Option<std::path::PathBuf>,
+    /// The session (Linux: XDG_RUNTIME_DIR, DISPLAY) the window reopens in.
+    pub env: Vec<(String, String)>,
+    /// KLUG_SCRATCH=1: no window is closed or opened (the windows on this
+    /// machine are the user's), only the scratch daemon is restarted.
+    pub scratch: bool,
+}
+
+/// What a restart did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlyRestarted {
+    /// Windows closed.
+    pub windows: usize,
+    /// Whether plyterm was opened again.
+    pub relaunched: bool,
 }
 
 /// A launchd job as `launchctl print` shows it.
@@ -929,6 +992,201 @@ impl Probe for System {
             .ok()?;
         parse_boottime(&String::from_utf8_lossy(&out.stdout))
     }
+
+    fn ancestors(&self) -> Option<Vec<u32>> {
+        let mut cmd = Command::new("ps");
+        cmd.args(["-A", "-o", "pid=,ppid="]);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(10)) {
+            Ok((true, text)) => Some(ancestry(&parse_ppids(&text), std::process::id())),
+            _ => None,
+        }
+    }
+
+    fn ply_restart(&self, r: &PlyRestart) -> Result<PlyRestarted> {
+        let alive = |pid: u32| {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        };
+        let wait_gone = |pids: &[u32], limit: std::time::Duration| {
+            let start = std::time::Instant::now();
+            while pids.iter().any(|p| alive(*p)) && start.elapsed() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            !pids.iter().any(|p| alive(*p))
+        };
+        let term = |pid: u32| {
+            // SAFETY: SIGTERM to one exact pid.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        };
+        let ps = self.processes();
+        if !runs(ps.as_deref(), r.pid, &r.plyd) {
+            return Err(format!(
+                "pid {} is not {} any more; nothing was stopped",
+                r.pid,
+                r.plyd.display()
+            ));
+        }
+        // The windows first, through their normal quit (SIGTERM), so they
+        // detach instead of watching their daemon go.
+        let windows: Vec<u32> = if r.scratch {
+            Vec::new()
+        } else {
+            running(ps.as_deref(), &r.ply)
+        };
+        for w in &windows {
+            term(*w);
+        }
+        wait_gone(&windows, std::time::Duration::from_secs(10));
+        // SIGTERM, never SIGKILL: plyd saves every session on SIGTERM.
+        term(r.pid);
+        if !wait_gone(&[r.pid], std::time::Duration::from_secs(10)) {
+            return Err(format!(
+                "plyd (pid {}) is still running 10 s after SIGTERM",
+                r.pid
+            ));
+        }
+        let mut relaunched = false;
+        if !windows.is_empty() {
+            relaunched = match r.app.as_ref().filter(|a| a.is_dir()) {
+                // launchd starts the app, so the Dock keeps its icon.
+                Some(app) if cfg!(target_os = "macos") => {
+                    let mut cmd = Command::new("/usr/bin/open");
+                    cmd.arg("-a").arg(app);
+                    matches!(
+                        crate::util::capture(cmd, std::time::Duration::from_secs(20)),
+                        Ok((true, _))
+                    )
+                }
+                _ => spawn_detached(&r.ply, &r.env).is_ok(),
+            };
+        }
+        Ok(PlyRestarted {
+            windows: windows.len(),
+            relaunched,
+        })
+    }
+
+    fn ply_store(&self, ply: &Path, verb: &str, env: &[(String, String)]) -> Option<String> {
+        let mut cmd = Command::new(ply);
+        cmd.args(["store", verb]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        // An unlock may wait on macOS's Keychain dialog.
+        let limit = if verb == "unlock" { 120 } else { 30 };
+        match crate::util::capture(cmd, std::time::Duration::from_secs(limit)) {
+            Ok((true, text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn os_version(&self) -> Option<String> {
+        if cfg!(target_os = "macos") {
+            let out = Command::new("/usr/bin/sw_vers")
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            return parse_sw_vers(&String::from_utf8_lossy(&out.stdout));
+        }
+        let text = std::fs::read_to_string("/etc/os-release").ok()?;
+        parse_os_release(&text)
+    }
+}
+
+/// Whether `pid` runs `exe`: macOS's `ps` names the path it was started
+/// from; Linux's only the name, so `/proc/<pid>/exe` is read instead.
+fn runs(ps: Option<&[Proc]>, pid: u32, exe: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        return running_from(exe).contains(&pid);
+    }
+    let want = exe.display().to_string();
+    ps.is_some_and(|ps| ps.iter().any(|p| p.pid == pid && p.exe == want))
+}
+
+/// Every pid running `exe` (as [`runs`]).
+fn running(ps: Option<&[Proc]>, exe: &Path) -> Vec<u32> {
+    if cfg!(target_os = "linux") {
+        return running_from(exe);
+    }
+    let want = exe.display().to_string();
+    ps.map(|ps| ps.iter().filter(|p| p.exe == want).map(|p| p.pid).collect())
+        .unwrap_or_default()
+}
+
+/// Starts `prog` in its own session, its output nowhere, so it outlives
+/// klug (Ply's window on Linux, as `restart now` reopens it).
+fn spawn_detached(prog: &Path, env: &[(String, String)]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(prog);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(drop)
+        .map_err(|e| format!("{}: {e}", prog.display()))
+}
+
+/// `ps -A -o pid=,ppid=` to (pid, parent) pairs.
+pub fn parse_ppids(text: &str) -> Vec<(u32, u32)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The parents of `me`, nearest first, up to init (64 at most: a loop in
+/// a listing taken while processes come and go can't run forever).
+pub fn ancestry(pairs: &[(u32, u32)], me: u32) -> Vec<u32> {
+    let mut v = Vec::new();
+    let mut at = me;
+    while v.len() < 64 {
+        let Some(&(_, parent)) = pairs.iter().find(|(p, _)| *p == at) else {
+            break;
+        };
+        if parent == 0 || parent == at || v.contains(&parent) {
+            break;
+        }
+        v.push(parent);
+        at = parent;
+    }
+    v
+}
+
+/// `sw_vers` to `macOS 15.1 (24B83)`.
+pub fn parse_sw_vers(text: &str) -> Option<String> {
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map(|v| v.trim_start_matches(':').trim().to_string())
+    };
+    let name = get("ProductName").unwrap_or_else(|| "macOS".to_string());
+    let version = get("ProductVersion")?;
+    Some(match get("BuildVersion") {
+        Some(b) => format!("{name} {version} ({b})"),
+        None => format!("{name} {version}"),
+    })
+}
+
+/// /etc/os-release's PRETTY_NAME (else NAME VERSION_ID).
+pub fn parse_os_release(text: &str) -> Option<String> {
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .map(|v| v.trim().trim_matches('"').to_string())
+    };
+    get("PRETTY_NAME").or_else(|| Some(format!("{} {}", get("NAME")?, get("VERSION_ID")?)))
 }
 
 /// LaunchServices' own registration tool (Ermine's installer uses it too).
@@ -1169,6 +1427,41 @@ mod tests {
         parse_codesign, parse_identities, parse_launchctl_print, parse_locked, parse_ply_ls,
         parse_ply_shells, parse_ps, tcc_reset_args, tccutil_result,
     };
+    use super::{ancestry, parse_os_release, parse_ppids, parse_sw_vers};
+
+    #[test]
+    fn ancestors_walk_up_and_stop() {
+        // klug 700 in zsh 650 in a Ply pane (plyd 2098), under launchd.
+        let pairs =
+            parse_ppids("  1     0\n2098     1\n 650  2098\n 700   650\nbad line\n 999  700\n");
+        assert_eq!(ancestry(&pairs, 700), [650, 2098, 1]);
+        assert_eq!(ancestry(&pairs, 12345), Vec::<u32>::new());
+        // A loop in a listing taken while processes come and go ends.
+        assert_eq!(ancestry(&[(5, 6), (6, 5)], 5), [6, 5]);
+    }
+
+    #[test]
+    fn os_lines() {
+        assert_eq!(
+            parse_sw_vers(
+                "ProductName:\t\tmacOS\nProductVersion:\t\t15.1\nBuildVersion:\t\t24B83\n"
+            )
+            .as_deref(),
+            Some("macOS 15.1 (24B83)")
+        );
+        assert_eq!(parse_sw_vers(""), None);
+        assert_eq!(
+            parse_os_release(
+                "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n"
+            )
+            .as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        assert_eq!(
+            parse_os_release("NAME=Arch\nVERSION_ID=rolling\n").as_deref(),
+            Some("Arch rolling")
+        );
+    }
 
     /// busctl's answers, as megabox gave them (2026-11-27).
     #[test]

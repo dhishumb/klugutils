@@ -11,6 +11,7 @@ use ply_protocol::{
 };
 use ply_protocol::{read_frame, write_frame};
 use serde_json::json;
+use std::time::Duration;
 
 use crate::client;
 
@@ -26,6 +27,74 @@ fn request(msg: ClientMsg) -> Result<ServerMsg> {
         write_frame(&mut w, &msg).await?;
         Ok(read_frame::<_, ServerMsg>(&mut r).await?)
     })
+}
+
+/// How long a window's `unlock` waits for plyd's answer, which waits on
+/// the keychain's dialog: the installer's bound for the same read. Past
+/// it the window stops waiting, and a dialog answered later still opens
+/// the state (the window's band notices within a poll).
+pub const UNLOCK_WITHIN: Duration = Duration::from_secs(120);
+
+/// One request, one reply, from a plyd that is already running, within
+/// `within`: connect only, never start one (a second daemon on the same
+/// state is worse than no answer), and give up rather than hang.
+pub fn request_existing(msg: ClientMsg, within: Duration) -> Result<ServerMsg> {
+    request_existing_at(&client::daemon_socket_path(), msg, within)
+}
+
+fn request_existing_at(
+    path: &std::path::Path,
+    msg: ClientMsg,
+    within: Duration,
+) -> Result<ServerMsg> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build runtime")?;
+    rt.block_on(async {
+        let ask = async {
+            let stream = tokio::net::UnixStream::connect(path)
+                .await
+                .with_context(|| format!("plyd isn't running at {}", path.display()))?;
+            let (stream, reply) = client::hello(stream).await?;
+            match reply {
+                ServerMsg::Hello(_) => {}
+                ServerMsg::Error(e) => bail!("plyd refused: {e}"),
+                other => bail!("plyd answered {other:?}"),
+            }
+            let (mut r, mut w) = stream.into_split();
+            write_frame(&mut w, &msg).await?;
+            Ok(read_frame::<_, ServerMsg>(&mut r).await?)
+        };
+        match tokio::time::timeout(within, ask).await {
+            Ok(r) => r,
+            Err(_) => bail!("no answer within {} s", within.as_secs()),
+        }
+    })
+}
+
+/// The palette's `unlock`: `ply store unlock`, from a window. Blocks up to
+/// `within`; call it off the UI thread.
+pub fn unlock_within(within: Duration) -> Result<String> {
+    match request_existing(ClientMsg::Store(StoreOp::Unlock), within) {
+        Ok(ServerMsg::Store(StoreReply::Done(line))) => Ok(line),
+        Ok(ServerMsg::Error(e)) => bail!("{e}"),
+        Ok(other) => bail!("unexpected reply: {other:?}"),
+        Err(e) if e.to_string().starts_with("no answer within") => bail!(
+            "{e:#}; if a keychain or keyring prompt is up, answer it: the saved sessions open when it is allowed"
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a plyd already running says its saved sessions are locked;
+/// `None` when there is none to ask (none is started for it) or it
+/// doesn't answer within `within`.
+pub fn locked_if_running(within: Duration) -> Option<bool> {
+    match request_existing(ClientMsg::Store(StoreOp::Status), within) {
+        Ok(ServerMsg::Store(StoreReply::Status(s))) => Some(s.state != "open"),
+        _ => None,
+    }
 }
 
 /// One line of `ply ls`: `*` for a session running in the daemon (vs
@@ -814,6 +883,83 @@ fn wait_for_key() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in plyd on `sock`: says hello, reads one request, and
+    /// answers it with `reply` (or never, with `None`).
+    fn fake_daemon(
+        sock: &std::path::Path,
+        reply: Option<ServerMsg>,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+                let (s, _) = listener.accept().await.unwrap();
+                let (mut r, mut w) = s.into_split();
+                let _ = read_frame::<_, ClientMsg>(&mut r).await.unwrap();
+                write_frame(
+                    &mut w,
+                    &ServerMsg::Hello(ply_protocol::Hello {
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        protocol_version: ply_protocol::PROTOCOL_VERSION,
+                    }),
+                )
+                .await
+                .unwrap();
+                let asked = read_frame::<_, ClientMsg>(&mut r).await.unwrap();
+                assert!(
+                    matches!(asked, ClientMsg::Store(StoreOp::Unlock)),
+                    "{asked:?}"
+                );
+                match reply {
+                    Some(m) => write_frame(&mut w, &m).await.unwrap(),
+                    // A keychain dialog nobody answers: hold the line.
+                    None => tokio::time::sleep(Duration::from_secs(5)).await,
+                }
+            });
+        })
+    }
+
+    /// A window's `unlock` talks only to a plyd already running (none is
+    /// started for it), and never waits past its bound, whatever the
+    /// daemon is waiting on.
+    #[test]
+    fn a_windows_unlock_is_bounded_and_never_starts_a_daemon() {
+        let dir = std::path::PathBuf::from(format!("/tmp/p{:x}ul", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        let unlock = || ClientMsg::Store(StoreOp::Unlock);
+
+        let e = request_existing_at(&sock, unlock(), Duration::from_secs(5)).unwrap_err();
+        assert!(format!("{e:#}").contains("isn't running"), "{e:#}");
+        assert!(!sock.exists(), "something started a daemon");
+
+        let t = fake_daemon(
+            &sock,
+            Some(ServerMsg::Store(StoreReply::Done(
+                "open, 2 sessions".into(),
+            ))),
+        );
+        match request_existing_at(&sock, unlock(), Duration::from_secs(5)).unwrap() {
+            ServerMsg::Store(StoreReply::Done(line)) => assert_eq!(line, "open, 2 sessions"),
+            other => panic!("{other:?}"),
+        }
+        t.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+
+        let _t = fake_daemon(&sock, None);
+        let started = std::time::Instant::now();
+        let e = request_existing_at(&sock, unlock(), Duration::from_millis(300)).unwrap_err();
+        assert!(e.to_string().starts_with("no answer within"), "{e:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ls_names_the_smallest_window_only_when_there_are_several() {

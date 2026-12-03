@@ -6,6 +6,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-03
+
+### Fixed
+
+- **Linux: nothing is put over the lock screen.** A window that opened while the screen was locked or blanked (xscreensaver, i3lock, slock) was stacked above the locker, its contents there for whoever walked by, and the focus moved to it behind the lock. While another program holds the keyboard, tatami now moves no focus and stacks nothing above that program's screen-covering windows: the window goes right under them, and is raised and focused once the keyboard is free. The same holds for tatami's own key sheet, pill and outline. With no lock up nothing changes.
+- **Linux: the keyboard goes back to the window underneath when a floating window closes.** After a dialog or a launcher's panel went, the focus was left on the root window and typing went nowhere until a focus key or a click. The window focused before it now takes the keyboard back, as under dwm. (One case is still open: Pluck's panel closed with Esc after typing into it.) macOS hands the focus on itself and is unchanged.
+- **Linux: a config that does not load says so on screen.** At start (default keys are used) or on a reload (the last good config is kept) the status shows one line for 20 seconds; before, the only word was in a log file nobody had open.
+
 ## [1.7.1] - 2026-12-02
 
 ### Fixed

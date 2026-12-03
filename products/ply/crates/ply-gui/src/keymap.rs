@@ -40,6 +40,15 @@ pub enum KeyName {
     F(u8),
 }
 
+/// How `spell` names the `cmd` modifier: the key it is on this platform.
+/// Off macOS `cmd` is the Super key, and "Command+:" named a key the
+/// keyboard doesn't have (the locked band, the sidebar's foot).
+pub const CMD_WORD: &str = if cfg!(target_os = "macos") {
+    "Command+"
+} else {
+    "Super+"
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyChord {
     pub key: KeyName,
@@ -192,11 +201,12 @@ impl KeyChord {
     }
 
     /// Spelled out for prose and the sidebar's foot, no glyphs: `x`,
-    /// `H` (a shifted letter is its capital), `Backspace`, `Command+t`.
+    /// `H` (a shifted letter is its capital), `Backspace`, `Command+t`
+    /// (`Super+t` off macOS: `CMD_WORD`).
     pub fn spell(&self) -> String {
         let mut s = String::new();
         if self.cmd {
-            s.push_str("Command+");
+            s.push_str(CMD_WORD);
         }
         if self.ctrl {
             s.push_str("Control+");

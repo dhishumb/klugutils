@@ -84,6 +84,8 @@ struct FakeWindow {
 struct State {
     /// `Platform::fullscreen_gives_way`.
     gives_way: bool,
+    /// `Platform::hands_focus_on` is false (X11's answer).
+    no_successor: bool,
     screens: Vec<MonitorInfo>,
     apps: Vec<AppInfo>,
     windows: Vec<FakeWindow>,
@@ -171,6 +173,11 @@ impl FakePlatform {
     /// `Platform::fullscreen_gives_way` (X11's answer when on).
     pub fn set_fullscreen_gives_way(&self, on: bool) {
         self.st.borrow_mut().gives_way = on;
+    }
+
+    /// `Platform::hands_focus_on` (X11's answer when off).
+    pub fn set_hands_focus_on(&self, on: bool) {
+        self.st.borrow_mut().no_successor = !on;
     }
 
     pub fn set_mouse(&self, p: tatami_protocol::Point) {
@@ -417,6 +424,10 @@ impl FakePlatform {
 impl Platform for FakePlatform {
     fn fullscreen_gives_way(&self) -> bool {
         self.st.borrow().gives_way
+    }
+
+    fn hands_focus_on(&self) -> bool {
+        !self.st.borrow().no_successor
     }
 
     fn screens(&self) -> Vec<MonitorInfo> {

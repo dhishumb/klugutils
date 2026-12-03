@@ -1252,11 +1252,12 @@ impl Session {
 
     /// Nothing in this session runs any more: every pane it holds has
     /// exited (the last one stays in the only tab's slot, `remove_pane`).
-    /// Not a session already deleted, nor one whose real layout is still
-    /// on disk unread (`layout_pending`): ending that would delete tabs
-    /// that were never brought back.
+    /// Not a session already deleted. One whose real layout is still on
+    /// disk unread (`layout_pending`) ends too, so its window closes
+    /// rather than sit on a dead pane, but `end_session` leaves what is
+    /// saved under its name alone: those tabs were never brought back.
     pub fn is_spent(&self) -> bool {
-        !self.deleted && !self.layout_pending && self.panes.values().all(|p| p.has_exited())
+        !self.deleted && self.panes.values().all(|p| p.has_exited())
     }
 
     /// Take a live pane out of this session, keeping it alive, for a move
@@ -1991,6 +1992,17 @@ impl Mux {
         if self.sessions.contains_key(new) {
             anyhow::bail!("a session named {new:?} is already running");
         }
+        // The disk's side moves with `UPDATE OR REPLACE`, which would put
+        // this session over a saved one by that name; and while the state
+        // is locked there is no telling whether there is one.
+        if !self.storage.is_open() {
+            anyhow::bail!(
+                "saved sessions are locked, and one may be named {new:?}; unlock first (palette: unlock, or ply store unlock)"
+            );
+        }
+        if self.storage.load_layout(new).ok().flatten().is_some() {
+            anyhow::bail!("a saved session is named {new:?}");
+        }
         // Disk side first — preserves layout/replays even if no one is attached.
         let on_disk = self.storage.rename_session(old, new)?;
         let in_mem_arc = self.sessions.remove(old);
@@ -2043,6 +2055,14 @@ impl Mux {
         let on_disk = self.storage.load_layout(name).ok().flatten().is_some();
         if on_disk {
             self.storage.delete_session(name)?;
+        }
+        // Locked, the disk can't be read or written: a session only saved
+        // there is neither found nor deleted, and "no session named" would
+        // be wrong.
+        if !in_mem && !self.storage.is_open() {
+            anyhow::bail!(
+                "saved sessions are locked; unlock first to delete one (palette: unlock, or ply store unlock)"
+            );
         }
         Ok(in_mem || on_disk)
     }
@@ -2485,6 +2505,12 @@ async fn supervisor(
 /// saved session. A plyd killed outright meanwhile leaves it on disk,
 /// restorable, which is the safe way to be wrong.
 ///
+/// Never off the disk when it ends while the state is locked, or while its
+/// saved layout was never read (`layout_pending`): what is saved under
+/// that name is not this session, or not all of it, and an unlock inside
+/// the grace would otherwise let the delete land on it. Decided now, at
+/// the end, not when the grace is up.
+///
 /// In phases, per the lock order: the mux alone, then the session alone.
 async fn end_session(
     mux: &std::sync::Weak<Mutex<Mux>>,
@@ -2506,14 +2532,19 @@ async fn end_session(
             ended = Some((Arc::downgrade(&mux), name));
         }
     }
-    {
+    let saved_unread = {
         let s = session.lock().await;
         tracing::info!(session = %s.name, "last shell exited; session ended");
         let _ = s.events_tx.send(SessionEvent::Ended);
-    }
+        s.layout_pending || !storage.is_open()
+    };
     let Some((mux, name)) = ended else {
         return;
     };
+    if saved_unread {
+        tracing::info!(%name, "ended while the state is locked: what is saved under its name stays");
+        return;
+    }
     let storage = storage.clone();
     tokio::spawn(async move {
         tokio::time::sleep(end_grace()).await;
@@ -3586,17 +3617,27 @@ async fn put_saved_beside(
             PaneId(next - 1)
         })
     });
+    let mut brought: Vec<PaneId> = Vec::new();
     let back = match respawned {
         Some(Ok(r)) if !r.windows.is_empty() => {
             let live = std::mem::take(&mut s.windows);
             let ahead = r.windows.len();
+            brought.extend(r.panes.keys().copied());
             s.panes.extend(r.panes);
             s.pane_names.extend(r.pane_names);
             s.windows = r.windows;
             for mut w in live {
                 // "1" again beside the saved "1": numbered tabs renumber.
+                // A named one made while locked under a saved tab's name
+                // keeps both, the new one as "<name> 2" (3, …): two tabs
+                // of one name read as one lost.
                 if w.name.parse::<usize>().is_ok() {
                     w.name = s.next_window_name();
+                } else if s.windows.iter().any(|o| o.name == w.name) {
+                    w.name = (2..)
+                        .map(|n| format!("{} {n}", w.name))
+                        .find(|c| !s.windows.iter().any(|o| o.name == *c))
+                        .expect("an unused name");
                 }
                 s.windows.push(w);
             }
@@ -3617,6 +3658,19 @@ async fn put_saved_beside(
         None => false,
     };
     layout_changed(&mut s, storage).await;
+    // The windows already on the session know the panes only from now:
+    // their screens were painted from disk before any output, so without
+    // a re-render the saved tabs show a bare prompt there and their
+    // scrollback only to a window that attaches later. As a moved pane's.
+    for pane in brought {
+        let _ = s.events_tx.send(SessionEvent::PaneAdopted(pane));
+    }
+    // The respawned panes have new ids: the screens saved under the old
+    // ones are rewritten now, once, rather than at the next slow tick, so
+    // a hard kill in between doesn't cost them their scrollback.
+    if back {
+        persist_with_replay(storage, &s);
+    }
     back
 }
 
@@ -4924,11 +4978,147 @@ mod tests {
         }
         let saved = storage.load_layout("s").unwrap().unwrap();
         assert_eq!(saved.windows.len(), 3);
+        // The respawned panes have new ids, and their screens are saved
+        // under those now, not at the next slow tick.
+        let replay = storage.load_replay("s").unwrap().expect("no replay saved");
+        {
+            let s = sess.lock().await;
+            assert_eq!(replay.panes.len(), s.panes.len());
+            assert!(replay.panes.keys().all(|id| s.panes.contains_key(id)));
+        }
 
         let mut s = sess.lock().await;
         s.deleted = true;
         for pane in s.panes.values() {
             pane.kill();
+        }
+    }
+
+    /// A locked state with `s` saved, two tabs ("kludge" split, "pluck"),
+    /// and the key kept back in `later` until the test hands it over.
+    fn locked_with_saved_s(dir: &std::path::Path) -> (Arc<Storage>, std::path::PathBuf, String) {
+        let (a, b, c) = (PaneId(1), PaneId(2), PaneId(3));
+        let mut split = PaneTree::single(a);
+        assert!(split.split(a, b, SplitDir::Vertical));
+        let window = |name: &str, tree: &PaneTree, focused| ply_protocol::WindowSnapshot {
+            name: name.into(),
+            tree: to_wire(tree),
+            focused,
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            master: false,
+            masters: 1,
+        };
+        let layout = LayoutSnapshot {
+            tree: to_wire(&split),
+            focused: a,
+            cols: 80,
+            rows: 24,
+            pane_names: HashMap::new(),
+            cwds: HashMap::new(),
+            windows: vec![
+                window("kludge", &split, a),
+                window("pluck", &PaneTree::single(c), c),
+            ],
+            active: 0,
+            protocol: PROTOCOL_VERSION,
+        };
+        let account = crate::keystore::account_for(dir);
+        {
+            let open = crate::storage::scratch(dir);
+            open.save_layout("s", &layout).unwrap();
+            open.save_layout("other", &layout).unwrap();
+        }
+        let later = dir.join("later");
+        std::fs::create_dir_all(&later).unwrap();
+        let storage = Arc::new(crate::storage::Storage::open_with(
+            dir,
+            crate::keystore::Keystore::Dir(later.clone()),
+            None,
+        ));
+        assert!(!storage.is_open());
+        (storage, later, account)
+    }
+
+    fn test_image() -> SelfImage {
+        SelfImage {
+            path: "/nonexistent/plyd".into(),
+            hash: None,
+            listen_fd: None,
+            adopted_from: None,
+        }
+    }
+
+    /// A tab made while locked under the name of a saved one: both are
+    /// kept once the state opens, the new one renamed the same way every
+    /// time, and the saved one keeps its name.
+    #[tokio::test]
+    async fn a_tab_named_like_a_saved_one_while_locked_keeps_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, later, account) = locked_with_saved_s(dir.path());
+        let mux = Arc::new(Mutex::new(Mux::new(storage.clone(), test_image())));
+        let sess = mux.lock().await.get_or_create("s", 24, 80).unwrap();
+        sess.lock().await.windows[0].name = "kludge".into();
+        std::fs::copy(dir.path().join("keys").join(&account), later.join(&account)).unwrap();
+        storage.unlock().unwrap();
+        assert_eq!(relayout_pending(&mux).await, 1);
+        {
+            let s = sess.lock().await;
+            let names: Vec<&str> = s.windows.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["kludge", "pluck", "kludge 2"]);
+            assert_eq!(s.panes.len(), 4, "every pane of both kept");
+        }
+        let saved = storage.load_layout("s").unwrap().unwrap();
+        assert_eq!(saved.windows.len(), 3);
+        let mut s = sess.lock().await;
+        s.deleted = true;
+        for pane in s.panes.values() {
+            pane.kill();
+        }
+    }
+
+    /// While locked nothing on disk can be read, so nothing may be renamed
+    /// or deleted there: a rename could land on a saved session's name
+    /// (`UPDATE OR REPLACE`), and "no session named" would be untrue. And
+    /// open, a rename onto a saved session's name is refused.
+    #[tokio::test]
+    async fn locked_renames_and_deletes_leave_the_disk_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, later, account) = locked_with_saved_s(dir.path());
+        let mux = Arc::new(Mutex::new(Mux::new(storage.clone(), test_image())));
+        let fresh = mux.lock().await.get_or_create("fresh", 24, 80).unwrap();
+        let e = mux.lock().await.rename("fresh", "s").await.unwrap_err();
+        assert!(e.to_string().contains("locked"), "{e}");
+        let e = mux.lock().await.delete("other").await.unwrap_err();
+        assert!(e.to_string().contains("locked"), "{e}");
+        // A running session can still be deleted: memory only.
+        assert!(mux.lock().await.delete("fresh").await.unwrap());
+
+        std::fs::copy(dir.path().join("keys").join(&account), later.join(&account)).unwrap();
+        storage.unlock().unwrap();
+        for name in ["s", "other"] {
+            assert_eq!(
+                storage.load_layout(name).unwrap().unwrap().windows.len(),
+                2,
+                "{name} changed on disk while locked"
+            );
+        }
+        let again = mux.lock().await.get_or_create("again", 24, 80).unwrap();
+        let e = mux.lock().await.rename("again", "other").await.unwrap_err();
+        assert!(e.to_string().contains("saved session"), "{e}");
+        assert_eq!(
+            storage.load_layout("other").unwrap().unwrap().windows.len(),
+            2
+        );
+        assert!(mux.lock().await.rename("again", "newname").await.unwrap());
+        for sess in [fresh, again] {
+            let mut s = sess.lock().await;
+            s.deleted = true;
+            for pane in s.panes.values() {
+                pane.kill();
+            }
         }
     }
 

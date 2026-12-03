@@ -13,7 +13,9 @@ use crate::layout;
 use crate::live::{self, Info};
 use crate::manifest::{Manifest, Tenant};
 use crate::plan::{self, Plan};
+use crate::plyrestart;
 use crate::registry::{Registry, Step, TenantRow};
+use crate::summary::Outcome;
 use crate::util::{Result, expand, hostname, now_secs, private_dir, tilde};
 
 /// The environment every installer klug runs gets, besides `KLUG=1`:
@@ -450,6 +452,7 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
         return Ok(0);
     }
 
+    ctx.run.borrow_mut().started = true;
     let reg = Registry::open(&ctx.klug_home)?;
     let mut only = only.to_vec();
     if only.is_empty() && nothing_installed(ctx, &m, &reg)? {
@@ -469,6 +472,14 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
     }
     let plan = plan::make(ctx, &m, &reg, &only)?;
     show_plan(out, &plan)?;
+    ctx.run.borrow_mut().current(
+        &plan
+            .current
+            .iter()
+            .filter(|(_, note)| note == "current")
+            .map(|(n, _)| n.clone())
+            .collect::<Vec<_>>(),
+    );
     if plan.steps.is_empty() {
         return Ok(0);
     }
@@ -481,6 +492,9 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
     // Linux: no installer that needs the login keyring runs without it.
     if let Some(why) = crate::keyring::blocked(ctx, &tenants) {
         writeln!(out, "{}", crate::keyring::refusal("install", &why)).map_err(w)?;
+        let mut sum = ctx.run.borrow_mut();
+        sum.not_run(&tenants, "the login keyring isn't unlocked");
+        sum.next(crate::summary::NEXT_KEYRING, "./klug keyring");
         return Ok(1);
     }
     let grants = grant::begin(ctx, out, &m, &reg, &tenants);
@@ -541,6 +555,12 @@ pub fn execute(
             writeln!(out, "klug: stopped before {}'s installer: {why}", s.tenant).map_err(w)?;
             let rest: Vec<&str> = plan.steps[i..].iter().map(|s| s.tenant.as_str()).collect();
             writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
+            {
+                let mut sum = ctx.run.borrow_mut();
+                let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+                sum.not_run(&rest, "the login keyring isn't unlocked");
+                sum.next(crate::summary::NEXT_KEYRING, "./klug keyring");
+            }
             writeln!(
                 out,
                 "  `./klug keyring` makes or unlocks it; then `klug {verb}` again carries on from {}",
@@ -564,14 +584,36 @@ pub fn execute(
             g.enter(ctx, &s.tenant, t);
         }
         let started = Instant::now();
-        let ran = run_installer_exit(ctx, &dir, t.command(s.upgrade), &log, env);
-        let seconds = started.elapsed().as_secs() as i64;
+        let from = plyrestart::mark(&log);
+        let mut ran = run_installer_exit(ctx, &dir, t.command(s.upgrade), &log, env);
         if let Some(g) = grants {
-            g.leave(out);
+            g.leave(ctx, out);
         }
+        // Ply waiting for a daemon that can't switch in place (Linux):
+        // klug offers the restart; on a yes its install is the new build.
+        let mut restart_failed = None;
+        if let Some(r) = plyrestart::refusal(&s.tenant, &ran, &log, from) {
+            let step = plyrestart::Step {
+                m,
+                reg,
+                t,
+                dir: &dir,
+                log: &log,
+                env,
+                grants,
+                install: t.command(s.upgrade).to_vec(),
+            };
+            match plyrestart::handle(ctx, out, &step, &r)? {
+                plyrestart::Outcome::Restarted => ran = Ok(Exit::Ok),
+                plyrestart::Outcome::Declined => {}
+                plyrestart::Outcome::Failed(why) => restart_failed = Some(why),
+            }
+        }
+        let seconds = started.elapsed().as_secs() as i64;
         let after = live::installed_version(ctx, t);
         let waits = matches!(ran, Ok(Exit::Waiting));
         let failure = match (&ran, &after) {
+            _ if restart_failed.is_some() => restart_failed.clone(),
             (Err(e), _) => Some(e.clone()),
             (Ok(Exit::Waiting), _) => None,
             (Ok(Exit::Failed), _) => Some("its installer failed".to_string()),
@@ -600,8 +642,10 @@ pub fn execute(
             log_path: Some(log.display().to_string()),
             seconds,
         })?;
-        if waits {
+        if waits && failure.is_none() {
             say_waiting(ctx, out, &s.tenant, &log, verb)?;
+            let o = waiting_outcome(ctx, &s.tenant, &log);
+            ctx.run.borrow_mut().product(&s.tenant, o);
             kept(out, &s.tenant, t, &dir);
             reg.set_state(&s.tenant, "waiting")?;
             waiting.push(s.tenant.clone());
@@ -626,10 +670,20 @@ pub fn execute(
                 writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
             }
             writeln!(out, "  `klug {verb}` again carries on from {}", s.tenant).map_err(w)?;
+            let mut sum = ctx.run.borrow_mut();
+            sum.product(
+                &s.tenant,
+                Outcome::Failed(format!("{why} (log: {})", tilde(&log, &ctx.home))),
+            );
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            sum.not_run(&rest, &format!("{} failed first", s.tenant));
             return Ok(1);
         }
         clean(ctx, out, &s.tenant, t, &dir);
         record_ok(ctx, reg, &s.tenant, t, t.pin())?;
+        ctx.run
+            .borrow_mut()
+            .product(&s.tenant, Outcome::Ok(t.pin().to_string()));
         writeln!(out, "  ok: {} {} ({seconds}s)", s.tenant, t.pin()).map_err(w)?;
     }
     let done = if verb == "update" {
@@ -668,6 +722,22 @@ pub fn say_waiting(
         tilde(log, &ctx.home)
     )
     .map_err(|e| e.to_string())
+}
+
+/// A waiting product's word for the run's ending: what [`crate::plyrestart`]
+/// said when it handled it, else the installer's own reason, in its log.
+pub fn waiting_outcome(ctx: &Ctx, name: &str, log: &Path) -> Outcome {
+    let said = ctx
+        .run
+        .borrow()
+        .outcome(name)
+        .filter(|o| matches!(o, Outcome::Waiting(_)));
+    said.unwrap_or_else(|| {
+        Outcome::Waiting(format!(
+            "its installer changed nothing and asks to wait (log: {})",
+            tilde(log, &ctx.home)
+        ))
+    })
 }
 
 /// `klug adopt`: records what is installed when it is the pinned version.
@@ -720,6 +790,7 @@ pub fn adopt(ctx: &Ctx, out: &mut dyn Write, only: &[String]) -> Result<i32> {
             }
             Some(v) => {
                 record_ok(ctx, &reg, n, t, &v)?;
+                ctx.run.borrow_mut().product(n, Outcome::Adopted(v.clone()));
                 adopted.push(n.clone());
                 writeln!(out, "  {n}: adopted {v}").map_err(w)?;
             }

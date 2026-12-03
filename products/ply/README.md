@@ -114,7 +114,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=3.16.2
+VERSION=3.17.0
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -136,7 +136,7 @@ real plyterm flame. Drag it onto the Dock once to pin. Skip either with
 `PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-ply --version   # → ply 3.16.2
+ply --version   # → ply 3.17.0
 ply             # or: open -a Plyterm
 ```
 
@@ -148,7 +148,12 @@ daemon switches to the new build in place and every shell keeps
 running too (`upgrade` in the palette, `⌘;`, does it by hand). A daemon
 from before that feature can't switch; then the installer restarts
 nothing: type `restart now` in the palette when you're ready — every
-shell ends, sessions, tabs and scrollback come back. Quitting and
+shell ends, sessions, tabs and scrollback come back. It first has the
+new daemon read the saved sessions' key (macOS may ask once) and stops
+nothing if it can't. A daemon that can't read it runs with your saved
+sessions locked, not lost: every window says so in a band at the top,
+and `unlock` in the palette (or `ply store unlock`) brings them back
+without a restart. Quitting and
 reopening plyterm also replaces a daemon from an older release, via the
 version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 
@@ -157,7 +162,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v3.16.2
+git checkout v3.17.0
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```

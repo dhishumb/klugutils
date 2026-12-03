@@ -680,7 +680,29 @@ window's substructure redirect and manages each client's own top-level.
   `WM_TAKE_FOCUS`), publishes `_NET_ACTIVE_WINDOW` and recolours the
   borders. Every window carries a synchronous button grab that focuses
   and replays the click. With nothing focused the root has the focus,
-  or the server would discard keys and the grabs with them.
+  or the server would discard keys and the grabs with them. Nobody
+  hands the focus on when the focused window goes
+  (`Platform::hands_focus_on` is false): the core gives it to the tree
+  neighbour, or for a float (a dialog, a launcher's panel) to the window
+  focused before it.
+- **Another client's keyboard** (`held.rs`). A screen locker is
+  override-redirect windows over the monitors plus an active grab of
+  the keyboard and the pointer; a menu is the grab alone. Before any
+  focus or raise the backend asks whether another client holds the
+  keyboard, by grabbing it on its never-mapped check window: the server
+  answers `AlreadyGrabbed` for another client's grab before it looks at
+  the window and `NotViewable` otherwise, so nothing is grabbed and no
+  focus event is sent. While one does, the focus is not moved (the core's
+  choice is kept and given once the grab goes), and whatever Tatami would
+  raise (a new window, a focus, fullscreen, its own sheet, pill and
+  outline) is stacked right under the lowest *cover*: walking down from
+  the top of the stack, past unmapped windows and Tatami's own, through
+  override-redirect windows only, one that covers a whole monitor; the
+  first managed or ordinary window ends the walk, so a wallpaper window
+  below the managed ones never counts. Every 250 ms while something
+  waits, and at once when a window not ours goes, it asks again; once
+  the keyboard is free the raises are done again in their order and the
+  focus is given.
 - **Watchdog.** A click on a window freezes the pointer until the main
   thread replays it, and a mode's keyboard grab holds every key; a stuck
   main thread would hold both. The loop keeps a heartbeat (when the

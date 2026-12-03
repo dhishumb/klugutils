@@ -12,6 +12,7 @@ mod heal;
 mod image_pipeline;
 mod input_map;
 mod keymap;
+mod locked;
 mod macos;
 mod open_windows;
 mod osc52;
@@ -73,6 +74,12 @@ fn main() -> Result<()> {
     }
     let is_gui_launch = matches!(args.get(1).map(|s| s.as_str()), None | Some("attach"));
     if is_gui_launch && !foreground && detach_from_shell(&args[1..])? {
+        // Typed in a terminal: say it there too, when a running plyd has
+        // its saved sessions locked (none is started to find out; the
+        // window says it either way).
+        if cli::locked_if_running(std::time::Duration::from_secs(2)) == Some(true) {
+            eprintln!("{}", locked::CLI_LINE);
+        }
         return Ok(());
     }
     match args.get(1).map(|s| s.as_str()) {
@@ -509,7 +516,7 @@ fn run_ls() -> Result<()> {
     if let Ok(st) = cli::store_status()
         && st.state != "open"
     {
-        eprintln!("state: locked (run: ply store unlock)");
+        eprintln!("{}", locked::CLI_LINE);
     }
     Ok(())
 }

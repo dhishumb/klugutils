@@ -107,8 +107,16 @@ secrets included, so the state is encrypted:
 - **plyd never waits on the keychain.** It reads the key with user
   interaction turned off and a 5 s bound, at start and on a hot-swap
   that wasn't handed the key. If that fails, it runs with persistence off: sessions work,
-  nothing is written, `ply ls` prints `state: locked (run: ply store
-  unlock)`, and `ply store unlock` reads the key again letting macOS ask.
+  nothing is written, every window says the saved sessions are locked
+  (not lost) in a band of its own, `ply ls` prints a line starting
+  `state: locked`, and `ply store unlock` (or `unlock` in a window's
+  palette, which asks plyd over its own connection, off the window's
+  thread) reads the key again letting macOS ask. Nothing on disk is
+  renamed or deleted while locked, and a session ended then leaves what
+  is saved under its name alone. A window's `restart now` first has the
+  plyd it would start read the key (`plyd --check-key`, read-only; on
+  Linux with `PLY_CHECK_KEY_QUIET`, which never asks the keyring), and
+  stops nothing if it can't.
   It never falls back to plaintext, and never makes a new key over a
   state it can't open. Sessions a locked hot-swap adopted keep their
   saved layout untouched (the adopted panes each get a tab meanwhile),

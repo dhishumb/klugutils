@@ -916,8 +916,29 @@ pub fn after_run(ctx: &Ctx, out: &mut dyn Write) {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    if let Err(e) = fix(ctx, out, &bad) {
-        let _ = writeln!(out, "privacy: {e}");
+    // One at a time, so the run's ending names each one still untrusted.
+    let mut left = Vec::new();
+    for n in &bad {
+        match fix(ctx, out, std::slice::from_ref(n)) {
+            Ok(0) => {}
+            Ok(_) => left.push(n.clone()),
+            Err(e) => {
+                let _ = writeln!(out, "privacy: {e}");
+                left.push(n.clone());
+            }
+        }
+    }
+    if !left.is_empty() {
+        let mut run = ctx.run.borrow_mut();
+        for n in &left {
+            run.need(&format!(
+                "{n}: Accessibility is not granted; `./klug privacy fix {n}` at a terminal says what to click"
+            ));
+        }
+        run.next(
+            crate::summary::NEXT_PRIVACY,
+            &format!("./klug privacy fix {}", left.join(" ")),
+        );
     }
 }
 

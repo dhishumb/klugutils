@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use klug::keychain::Deleted;
-use klug::probe::{Collection, Job, Keyring, Probe, Proc, Reset};
+use klug::probe::{Collection, Job, Keyring, PlyRestart, PlyRestarted, Probe, Proc, Reset};
 use klug::util::Result;
 use klug::{Answers, Ctx, Waited, run};
 
@@ -95,6 +95,20 @@ pub struct FakeState {
     pub enter: Rc<Cell<bool>>,
     /// Called when klug registers an app with LaunchServices.
     pub on_register: Rc<RefCell<Option<Hook>>>,
+    /// The processes above klug (default: none of them a plyd).
+    pub ancestors: Rc<RefCell<Option<Vec<u32>>>>,
+    /// Every Ply restart klug did.
+    pub ply_restarts: Rc<RefCell<Vec<PlyRestart>>>,
+    /// What the restart does instead of succeeding (the daemon didn't stop).
+    pub ply_restart_error: Rc<RefCell<Option<String>>>,
+    /// Whether the restart reopens a window.
+    pub ply_relaunch: Rc<Cell<bool>>,
+    pub on_ply_restart: Rc<RefCell<Option<Hook>>>,
+    /// `ply store <verb>`'s answer, by verb; absent: no answer.
+    pub ply_store: Rc<RefCell<BTreeMap<String, String>>>,
+    pub on_ply_unlock: Rc<RefCell<Option<Hook>>>,
+    /// The OS line (`os_version`).
+    pub os_version: Rc<RefCell<Option<String>>>,
 }
 
 impl FakeState {
@@ -223,7 +237,13 @@ impl Probe for Fake {
     }
     fn ask(&self, argv: &[String], _env: &[(String, String)]) -> Option<String> {
         let name = Path::new(argv.first()?).file_name()?.to_string_lossy();
-        self.0.asks.borrow().get(name.as_ref()).cloned()
+        // `kludge server status` first, then `kludge`.
+        let full = std::iter::once(name.to_string())
+            .chain(argv[1..].iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let asks = self.0.asks.borrow();
+        asks.get(&full).or_else(|| asks.get(name.as_ref())).cloned()
     }
     fn launchd_job(&self, label: &str) -> Option<Job> {
         self.0.jobs.borrow().get(label).cloned()
@@ -319,6 +339,31 @@ impl Probe for Fake {
     fn rerun(&self, _shim: &Path, args: &[String], _env: &[(String, String)]) -> Result<i32> {
         self.0.reruns.borrow_mut().push(args.to_vec());
         Ok(0)
+    }
+    fn ancestors(&self) -> Option<Vec<u32>> {
+        self.0.ancestors.borrow().clone()
+    }
+    fn ply_restart(&self, r: &PlyRestart) -> Result<PlyRestarted> {
+        self.0.act(format!("ply restart {}", r.pid));
+        self.0.ply_restarts.borrow_mut().push(r.clone());
+        if let Some(e) = self.0.ply_restart_error.borrow().clone() {
+            return Err(e);
+        }
+        self.0.hook(&self.0.on_ply_restart);
+        Ok(PlyRestarted {
+            windows: 1,
+            relaunched: self.0.ply_relaunch.get(),
+        })
+    }
+    fn ply_store(&self, _ply: &Path, verb: &str, _env: &[(String, String)]) -> Option<String> {
+        self.0.act(format!("ply store {verb}"));
+        if verb == "unlock" {
+            self.0.hook(&self.0.on_ply_unlock);
+        }
+        self.0.ply_store.borrow().get(verb).cloned()
+    }
+    fn os_version(&self) -> Option<String> {
+        self.0.os_version.borrow().clone()
     }
 }
 
@@ -508,6 +553,7 @@ impl Fixture {
         let fake = FakeState::default();
         *fake.signer.borrow_mut() = "fake-codesign".to_string();
         *fake.processes.borrow_mut() = Some(Vec::new());
+        *fake.ancestors.borrow_mut() = Some(vec![1]);
         let answers = Script(Default::default(), Default::default(), fake.enter.clone());
         let ctx = Ctx {
             repo,
@@ -520,6 +566,7 @@ impl Fixture {
             isolated: true,
             answers: Box::new(answers.clone()),
             overrides: Default::default(),
+            run: Default::default(),
         };
         Fixture {
             root,
