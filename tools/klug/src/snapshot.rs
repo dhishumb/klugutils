@@ -805,11 +805,16 @@ fn changes_with(
                 }
             }
             if h0 != h1 {
-                fails.push(format!(
-                    "contents changed (sha256 {} -> {})",
-                    short(h0),
-                    short(h1)
-                ));
+                let what = format!("contents changed (sha256 {} -> {})", short(h0), short(h1));
+                if relaxed {
+                    // As for the files in its folder: an upgrade may rewrite
+                    // the product's config (work Mac, 2026-12-02: Pluck
+                    // 3.33.2 -> 3.38.4 added keys to config.json, the one
+                    // FAIL of an update that had gone well).
+                    expect.push(format!("{what} (rewritten by its upgrade)"));
+                } else {
+                    fails.push(what);
+                }
             }
         }
         (Entry::Socket { exists: e0, .. }, Entry::Socket { exists: e1, .. })
@@ -1112,6 +1117,28 @@ mod tests {
         assert_eq!(fails, vec!["mode 0644 -> 0600"]);
         let (fails, _) = changes(&f("0600"), &f("0644"), true, false);
         assert_eq!(fails, vec!["mode 0600 -> 0644"]);
+    }
+
+    /// An upgrade may rewrite its product's config file; with no upgrade
+    /// in the run a changed config is still a failure.
+    #[test]
+    fn a_config_file_its_upgrade_rewrote_is_expected() {
+        let f = |sha: &str| Entry::File {
+            tenant: "pluck".to_string(),
+            path: "~/.pluck/config.json".to_string(),
+            exists: true,
+            mode: Some("0600".to_string()),
+            sha256: Some(sha.to_string()),
+        };
+        let (fails, expect) = changes(&f("aa"), &f("bb"), true, false);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert_eq!(
+            expect,
+            vec!["contents changed (sha256 aa -> bb) (rewritten by its upgrade)"]
+        );
+        let (fails, expect) = changes(&f("aa"), &f("bb"), false, false);
+        assert_eq!(fails, vec!["contents changed (sha256 aa -> bb)"]);
+        assert!(expect.is_empty());
     }
 
     fn dir(mode: &str, items: Vec<DirItem>) -> Entry {
