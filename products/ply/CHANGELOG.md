@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.17.0] — 2026-12-03
+
+### Fixed
+
+- **Saved sessions that are locked say so, in every window.** When plyd starts without being able to read the key for its saved state (a restart done outside klug, a locked keychain or keyring), it runs with the store locked: saved sessions are not listed and nothing is saved. Nothing said so, and it looked as if every session was gone (work Mac, 2026-12-02). Every window now shows a band: "Saved sessions are locked, not lost. Nothing is being saved", with the way to open them; the sidebar, `ply ls` and `ply attach` say the same. The window asks plyd for the store's state every 2 seconds and redraws only when it changes.
+- **`unlock` in the palette opens them.** It is `ply store unlock` from the window: it may raise the keychain's or keyring's own prompt, waits at most 120 seconds for it, and says what happened. When the store opens, the band goes and the saved sessions and tabs come back, with their saved screens, also in a window that was already open.
+- **`restart now` checks the key first.** It has the installed plyd read the key (`plyd --check-key`) before it stops anything, and refuses with "not restarted, nothing stopped" when it can't; `restart anyway` forces it.
+- **Nothing saved is lost while locked.** A session started under a saved session's name while the store was locked, and then ended, no longer deletes the saved one; a locked plyd never writes over saved state.
+- **Linux: a dismissed keyring prompt is not "no key".** It said to run `ply store recover`, which was false, and a refused write could leave a key file behind. It now says the keyring didn't give the key. The band names the key Super+: off macOS.
+
 ### Changed
 
 - **The installer says plainly, to klug, when a running plyd must restart.** A plyd too old to switch to a new build in place (older than 2.0.0, or already running a build older than the last install) made `--migrate` refuse with exit 1 and a sentence telling you to run `--upgrade` by hand, type `restart now`, then `--migrate`. Done that way, outside klug, the new build never got klug's Keychain grant and came up `state: locked`, as if every session were gone (a work Mac, 2026-12-02). `--migrate` now waits instead, exit 75 with nothing changed, as Linux's `--upgrade` already did, and both print one `klug-signal: ply-restart-needed pid=… shells=… why=…` line that klug reads to explain the restart, ask, and do it itself. Under klug the prose no longer points at the bare installer. With `KLUG_PLY_RESTART=1`, `--upgrade` touches nothing running: it has the new plyd read the session state's key and prints `klug-signal: ply-key-ok`, or puts the previous build back and prints `klug-signal: ply-key-unreadable`, so klug stops the daemon only once the new build is known to open the sessions.
