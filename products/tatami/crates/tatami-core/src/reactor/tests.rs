@@ -1150,6 +1150,48 @@ fn a_dialog_or_a_window_elsewhere_leaves_fullscreen_alone() {
     );
 }
 
+/// A launcher's panel (a float) closes: on X11 nobody hands the focus
+/// on, so the window that had it before the panel takes it back (Pluck's
+/// panel left the keyboard on the root under Tatami, 2026-12-02). macOS
+/// says who has it next itself, and is left to.
+#[test]
+fn a_float_that_goes_hands_the_keyboard_back_where_it_was() {
+    for x11 in [true, false] {
+        let (f, h) = fake_with(
+            vec![mon("m1", 0.0)],
+            &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+        );
+        f.set_hands_focus_on(!x11);
+        let mut t = start(f, cfg(), None);
+        t.focus(h[0]);
+        let pid = t.fake().add_app("pluck", "pluck");
+        let fixed = Shape {
+            resizable: false,
+            modal: false,
+            zoomable: Some(false),
+        };
+        let panel = t
+            .fake()
+            .add_window_with(pid, "panel", r(300.0, 200.0, 400.0, 200.0), fixed);
+        t.settle();
+        assert_eq!(t.r.wins[t.r.by_handle[&panel]].w.kind, WindowKind::Floating);
+        t.focus(panel);
+        assert_eq!(t.focused(), Some(panel));
+        t.calls();
+        t.fake().remove_window(panel);
+        t.settle();
+        if x11 {
+            assert_eq!(t.focused(), Some(h[0]), "back to the window it came from");
+            assert!(
+                t.calls().contains(&FakeCall::Raise(h[0])),
+                "and given the keyboard"
+            );
+        } else {
+            assert_eq!(t.focused(), None, "macOS names the next focus itself");
+        }
+    }
+}
+
 #[test]
 fn resize_width_and_set() {
     let (mut t, h) = setup(
@@ -1209,6 +1251,30 @@ fn unbound_alt_x_passes_through() {
     let (mut t, _) = setup(vec![mon("m1", 0.0)], &[]);
     assert_eq!(t.key(down(K_X, alt())), KeyDisposition::Pass);
     assert_eq!(t.key(down(K_H, Mods::default())), KeyDisposition::Pass);
+}
+
+#[test]
+fn a_flash_is_said_in_the_status_for_as_long_as_asked() {
+    let (mut t, _) = setup(vec![mon("m1", 0.0)], &[]);
+    let msg = "config.toml did not load: default keys".to_string();
+    t.r.flash(msg.clone(), t.now, Duration::from_secs(15));
+    t.drain();
+    let said = format!("[1] · {msg}");
+    assert!(t.calls().contains(&FakeCall::Status(said)), "said at once");
+    t.elapse(Duration::from_secs(10));
+    t.drain();
+    assert!(
+        !t.calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Status(s) if !s.contains(&msg))),
+        "still said after 10 s"
+    );
+    t.elapse(Duration::from_secs(6));
+    t.drain();
+    assert!(
+        t.calls().contains(&FakeCall::Status("[1]".into())),
+        "gone after 15 s"
+    );
 }
 
 #[test]

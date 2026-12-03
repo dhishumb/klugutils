@@ -24,12 +24,13 @@ use x11rb::protocol::xproto::{
     Allow, Atom, AtomEnum, ButtonIndex, ButtonPressEvent, ChangeWindowAttributesAux,
     ClientMessageEvent, ConfigWindow, ConfigureNotifyEvent, ConfigureRequestEvent,
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, InputFocus,
-    MapState, ModMask, PropMode, StackMode, Window, WindowClass,
+    MapState, ModMask, PropMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
+use crate::held::Held;
 use crate::keys::Keys;
 use crate::launch::Commands;
 use crate::monitors;
@@ -116,6 +117,8 @@ pub(crate) struct State {
     /// In the order they were managed (for `_NET_CLIENT_LIST`).
     pub order: Vec<Window>,
     pub focused: Option<Window>,
+    /// The window wearing the focused border (the X focus once given).
+    pub bordered: Option<Window>,
     pub out: Vec<PlatformEvent>,
     pub screens_changed: bool,
     /// Monitor frames as last queried, to tell a parking spot from a
@@ -143,11 +146,17 @@ pub(crate) struct Shared {
     pub root: Window,
     pub atoms: Atoms,
     /// The EWMH "supporting WM check" window; also proof to ourselves
-    /// that the connection is alive.
-    check: Window,
+    /// that the connection is alive. Never mapped: `keyboard_taken`
+    /// grabs on it.
+    pub(crate) check: Window,
     /// Bits of a resource id that belong to the client, not the server.
     id_mask: u32,
+    /// Our own resource ids' base: a window with it is one of ours.
+    id_base: u32,
     pub st: RefCell<State>,
+    /// What waits for another client to let go of the keyboard
+    /// (`held.rs`).
+    pub(crate) held: RefCell<Held>,
     sink: RefCell<Option<EventSink>>,
     pub(crate) keys: RefCell<Keys>,
     pub(crate) key_sink: RefCell<Option<KeySink>>,
@@ -207,6 +216,7 @@ impl Shared {
         let setup = conn.setup();
         let root = setup.roots[screen].root;
         let id_mask = setup.resource_id_mask;
+        let id_base = setup.resource_id_base;
         let mask = EventMask::SUBSTRUCTURE_REDIRECT
             | EventMask::SUBSTRUCTURE_NOTIFY
             | EventMask::STRUCTURE_NOTIFY
@@ -278,7 +288,9 @@ impl Shared {
             atoms,
             check,
             id_mask,
+            id_base,
             st: RefCell::default(),
+            held: RefCell::default(),
             sink: RefCell::default(),
             keys: RefCell::default(),
             key_sink: RefCell::default(),
@@ -338,13 +350,14 @@ impl Shared {
         if self.rescued.swap(false, Ordering::Acquire) {
             self.after_rescue();
         }
-        self.overlay
-            .borrow_mut()
-            .tick(self, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.look_again(now);
+        self.overlay.borrow_mut().tick(self, now);
         if std::mem::take(&mut self.st.borrow_mut().screens_changed) {
             self.st.borrow_mut().out.push(PlatformEvent::ScreensChanged);
             self.deliver();
         }
+        self.rearm();
         if let Err(e) = self.conn.flush() {
             tracing::error!("X connection lost: {e}");
             std::process::exit(1);
@@ -414,10 +427,26 @@ impl Shared {
         else {
             return;
         };
-        let due = self.overlay.borrow_mut().status(self, text, mon);
+        self.overlay.borrow_mut().status(self, text, mon);
+        self.rearm();
+    }
+
+    /// Have the main loop pump again by the earliest thing waiting: a
+    /// toast to take down, a look at whether the keyboard is free.
+    fn rearm(&self) {
+        let due = [self.overlay.borrow().due(), self.next_look()]
+            .into_iter()
+            .flatten()
+            .min();
         if let Some(wake_at) = self.wake_at.borrow().as_ref() {
             wake_at(due);
         }
+    }
+
+    /// `w` is a window of ours (the check window, the sheet, the pill,
+    /// the outline), not a client's.
+    pub(crate) fn ours(&self, w: Window) -> bool {
+        w & !self.id_mask == self.id_base
     }
 
     // ---- properties ----------------------------------------------------
@@ -584,8 +613,15 @@ impl Shared {
         {
             let mut st = self.st.borrow_mut();
             let Some(win) = st.wins.remove(&w) else {
+                drop(st);
+                // Not ours: a locker's or a menu's window going may be
+                // its grab going too.
+                self.look_soon();
                 return Ok(());
             };
+            if st.bordered == Some(w) {
+                st.bordered = None;
+            }
             st.order.retain(|&o| o != w);
             st.out
                 .push(PlatformEvent::WindowDestroyed(WindowHandle(u64::from(w))));
@@ -628,14 +664,11 @@ impl Shared {
 
     // ---- focus ---------------------------------------------------------
 
-    /// Nothing is focused: the root takes the keyboard, so our key grabs
-    /// keep working (with focus `None` the server discards every key).
+    /// Nothing is focused (the caller cleared `focused`): the root takes
+    /// the keyboard, so our key grabs keep working (with focus `None` the
+    /// server discards every key).
     fn focus_root(&self) -> XResult<()> {
-        self.conn
-            .set_input_focus(InputFocus::POINTER_ROOT, self.root, CURRENT_TIME)?;
-        self.conn
-            .delete_property(self.root, self.atoms._NET_ACTIVE_WINDOW)?;
-        Ok(())
+        self.give_focus()
     }
 
     /// Give `w` the keyboard because the user or an app chose it (a
@@ -649,25 +682,51 @@ impl Shared {
     /// is no news to it, and telling it would have it answer events
     /// older than its own last word.
     fn set_focus(&self, w: Window, tell: bool) -> XResult<()> {
-        let (prev, take_focus, input) = {
+        {
             let mut st = self.st.borrow_mut();
-            let Some(win) = st.wins.get(&w) else {
+            if !st.wins.contains_key(&w) {
                 return Ok(());
-            };
-            let (take_focus, input) = (win.take_focus, win.input);
+            }
             let prev = st.focused.replace(w);
             if tell && prev != Some(w) {
                 st.out
                     .push(PlatformEvent::WindowFocused(WindowHandle(u64::from(w))));
             }
-            (prev, take_focus, input)
+        }
+        self.give_focus()
+    }
+
+    /// Give the X focus to the window the core's focus is on (the root
+    /// when none): its border, the keyboard, `_NET_ACTIVE_WINDOW`. While
+    /// another client holds the keyboard (a locker, a menu) nothing
+    /// moves; `held.rs` gives it once the grab is let go.
+    pub(crate) fn give_focus(&self) -> XResult<()> {
+        if self.keyboard_taken() {
+            self.hold_focus();
+            return Ok(());
+        }
+        self.held.borrow_mut().focus = false;
+        let (target, prev) = {
+            let mut st = self.st.borrow_mut();
+            let target = st
+                .focused
+                .and_then(|w| st.wins.get(&w).map(|win| (w, win.take_focus, win.input)));
+            let prev = std::mem::replace(&mut st.bordered, target.map(|t| t.0));
+            (target, prev)
         };
-        if let Some(p) = prev.filter(|&p| p != w) {
+        if let Some(p) = prev.filter(|&p| Some(p) != target.map(|t| t.0)) {
             self.conn.change_window_attributes(
                 p,
                 &ChangeWindowAttributesAux::new().border_pixel(BORDER_NORMAL),
             )?;
         }
+        let Some((w, take_focus, input)) = target else {
+            self.conn
+                .set_input_focus(InputFocus::POINTER_ROOT, self.root, CURRENT_TIME)?;
+            self.conn
+                .delete_property(self.root, self.atoms._NET_ACTIVE_WINDOW)?;
+            return Ok(());
+        };
         self.conn.change_window_attributes(
             w,
             &ChangeWindowAttributesAux::new().border_pixel(BORDER_FOCUSED),
@@ -753,7 +812,7 @@ impl Shared {
             // window gets is the monitor.
             Some(m) => {
                 self.conn
-                    .configure_window(w, &whole_monitor(&m))
+                    .configure_window(w, &self.on_top(w, whole_monitor(&m)))
                     .map_err(other)?;
             }
             None => {
@@ -790,13 +849,14 @@ impl Shared {
         self.set_focus(w, false).map_err(other)
     }
 
-    /// Above its siblings, the keyboard left where it is.
+    /// Above its siblings (as far as `on_top` allows), the keyboard left
+    /// where it is.
     pub fn lift(&self, w: Window) -> Result<(), PlatformError> {
         if !self.st.borrow().wins.contains_key(&w) {
             return Err(PlatformError::NoWindow);
         }
         self.conn
-            .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            .configure_window(w, &self.on_top(w, ConfigureWindowAux::new()))
             .map_err(other)?;
         Ok(())
     }
@@ -866,10 +926,8 @@ impl Shared {
                     NONE,
                     e.time,
                 )?;
-                self.conn.configure_window(
-                    e.event,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                )?;
+                self.conn
+                    .configure_window(e.event, &self.on_top(e.event, ConfigureWindowAux::new()))?;
                 self.focus(e.event)
             }
             Event::MotionNotify(e) => self.on_drag(e.root_x, e.root_y),
@@ -884,10 +942,8 @@ impl Shared {
                 let float = self.st.borrow().wins.get(&w).map(|win| win.float_hint);
                 if let Some(float) = float {
                     if float {
-                        self.conn.configure_window(
-                            w,
-                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                        )?;
+                        self.conn
+                            .configure_window(w, &self.on_top(w, ConfigureWindowAux::new()))?;
                     }
                     self.focus(w)?;
                 }
@@ -1053,8 +1109,9 @@ impl Shared {
             self.conn.map_window(w)?;
             self.set_wm_state(w, STATE_NORMAL)?;
             // The core notes a fresh window as focused but never raises it.
+            // Never over a screen locker (`held.rs`).
             self.conn
-                .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+                .configure_window(w, &self.on_top(w, ConfigureWindowAux::new()))?;
             self.focus(w)?;
         }
         Ok(())
@@ -1224,7 +1281,6 @@ fn whole_monitor(m: &Rect) -> ConfigureWindowAux {
         .width(m.w.round().max(1.0) as u32)
         .height(m.h.round().max(1.0) as u32)
         .border_width(0)
-        .stack_mode(StackMode::ABOVE)
 }
 
 fn other(e: impl std::fmt::Display) -> PlatformError {

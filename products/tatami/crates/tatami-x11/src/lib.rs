@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod font;
+mod held;
 mod keys;
 mod launch;
 pub mod mainloop;
@@ -179,6 +180,12 @@ impl Platform for X11Platform {
     /// window focused under it would take the keyboard unseen.
     fn fullscreen_gives_way(&self) -> bool {
         true
+    }
+
+    /// Nobody gives the keyboard to another window when the focused one
+    /// goes: that is the window manager's job here.
+    fn hands_focus_on(&self) -> bool {
+        false
     }
 
     fn set_fullscreen(&self, _w: WindowHandle, _on: bool) -> Result<(), PlatformError> {

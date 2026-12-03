@@ -150,7 +150,7 @@ fn main() {
     }
 
     let config_path = tatami_config::config_path();
-    let config = load_config(&config_path);
+    let (config, config_error) = load_config(&config_path);
     let watcher = watch::start(&config_path, tx.clone(), wake.clone());
 
     let state_path = tatami_state::state_path();
@@ -263,6 +263,9 @@ fn main() {
         reactor.set_enabled(false);
     }
     reactor.set_start_at_login(os::start_at_login());
+    if let Some(e) = &config_error {
+        say_config_error(&mut reactor, "config.toml not loaded, default keys", e, now);
+    }
     refresh_desks(&mut reactor);
     // Profiles were "checkpoints" once; carry the directory over.
     let (profiles, legacy) = (
@@ -437,18 +440,38 @@ fn installed_path(exe: PathBuf) -> PathBuf {
     }
 }
 
-fn load_config(path: &std::path::Path) -> tatami_config::Config {
+/// The config, or the defaults and why the file was not used.
+fn load_config(path: &std::path::Path) -> (tatami_config::Config, Option<String>) {
     match tatami_config::load(path) {
         Ok(c) => {
             for w in &c.warnings {
                 tracing::warn!("config: {w}");
             }
-            c
+            (c, None)
         }
         Err(e) => {
             tracing::error!("config: {e}; using defaults");
-            tatami_config::Config::default()
+            (tatami_config::Config::default(), Some(e.to_string()))
         }
+    }
+}
+
+/// How long a config that did not load is said on screen (X11).
+const CONFIG_FLASH_FOR: Duration = Duration::from_secs(20);
+
+/// On X11 the daemon is the session and its log is a file nobody has
+/// open: a config that did not load is also said on screen, or the keys
+/// someone set up just stop working with no word why.
+/// `what` happened because of `err`; the pill has room for one line, the
+/// log has the rest.
+fn say_config_error(reactor: &mut Reactor<Backend>, what: &str, err: &str, now: Instant) {
+    if cfg!(target_os = "linux") {
+        let first = err.lines().next().unwrap_or(err).trim();
+        reactor.flash(
+            format!("{what} ({first}); see tatami's log"),
+            now,
+            CONFIG_FLASH_FOR,
+        );
     }
 }
 
@@ -807,7 +830,10 @@ fn reload(daemon: &Rc<RefCell<Daemon>>) {
     step(daemon, |r, now| {
         let mut out = match config {
             Some(c) => r.reload_config(c, now),
-            None => Vec::new(),
+            None => {
+                say_config_error(r, "config.toml not reloaded, the last one kept", &msg, now);
+                Vec::new()
+            }
         };
         out.push(Outcome::Broadcast(IpcEvent::ConfigReloaded {
             ok,

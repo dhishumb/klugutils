@@ -1159,6 +1159,14 @@ impl<P: Platform> Reactor<P> {
         std::mem::take(&mut self.out)
     }
 
+    /// Say `msg` in the status for `for_` (a config that did not load:
+    /// on X11 the daemon is the session, and its log is not where anyone
+    /// looks when their keys stop doing what they say).
+    pub fn flash(&mut self, msg: String, now: Instant, for_: Duration) {
+        self.flash = Some((msg, now + for_));
+        self.status_dirty = true;
+    }
+
     /// `off`: un-park all and stop managing (events are still tracked);
     /// `on`: re-adopt and relayout.
     pub fn set_enabled(&mut self, on: bool) {
@@ -3574,10 +3582,18 @@ impl<P: Platform> Reactor<P> {
         if self.focused == Some(id) {
             self.focused = None;
             // macOS usually announces the successor first; if it hasn't,
-            // hand focus to the tree neighbour.
+            // hand focus to the tree neighbour. X11 announces nothing,
+            // and a float (a dialog, a launcher's panel) has no tree
+            // neighbour: the window focused before it takes the keyboard
+            // back, as it would under dwm.
+            let next = next.filter(|_| self.model.is_visible(ws)).or_else(|| {
+                (!self.p.hands_focus_on())
+                    .then(|| self.successor(ws))
+                    .flatten()
+            });
             match next {
-                Some(n) if self.model.is_visible(ws) => self.focus_window(n),
-                _ => self.broadcast_focus(),
+                Some(n) => self.focus_window(n),
+                None => self.broadcast_focus(),
             }
         }
         self.relayout(ws);
@@ -3681,6 +3697,25 @@ impl<P: Platform> Reactor<P> {
             cur = self.tree.parent(p);
         }
         false
+    }
+
+    /// Who takes the keyboard when the focused window of `ws` went with
+    /// no tree neighbour (`Platform::hands_focus_on` false): the window
+    /// focused before it, if it is on screen, else the first window of
+    /// `ws` if that is on screen.
+    fn successor(&self, ws: WorkspaceId) -> Option<WindowId> {
+        self.prev_focused
+            .filter(|&p| {
+                self.wins
+                    .get(p)
+                    .is_some_and(|m| self.model.is_visible(m.ws))
+            })
+            .or_else(|| {
+                self.model
+                    .is_visible(ws)
+                    .then(|| self.ws_windows(ws).into_iter().next())
+                    .flatten()
+            })
     }
 
     /// Focus a window: show its workspace, record, raise.

@@ -13,7 +13,7 @@ use tatami_protocol::Rect;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
     ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask,
-    Gcontext, ImageFormat, StackMode, VisualClass, Window, WindowClass,
+    Gcontext, ImageFormat, VisualClass, Window, WindowClass,
 };
 
 use crate::font::Type;
@@ -213,12 +213,14 @@ impl Sheet {
         let y = vis.y + vis.h - h as f64 - BOTTOM_GAP;
         sh.conn.configure_window(
             self.win,
-            &ConfigureWindowAux::new()
-                .x(x.round() as i32)
-                .y(y.round() as i32)
-                .width(w as u32)
-                .height(h as u32)
-                .stack_mode(StackMode::ABOVE),
+            &sh.on_top(
+                self.win,
+                ConfigureWindowAux::new()
+                    .x(x.round() as i32)
+                    .y(y.round() as i32)
+                    .width(w as u32)
+                    .height(h as u32),
+            ),
         )?;
         sh.conn.map_window(self.win)?;
         self.paint(sh)
@@ -322,23 +324,27 @@ impl Overlay {
         self.sheet.as_ref()?.command_at(x, y)
     }
 
-    /// The status text changed. Returns when the pill must be looked at
-    /// again (`tick`), if it is a toast.
-    pub fn status(&mut self, sh: &Shared, text: &str, monitor: &MonitorInfo) -> Option<Instant> {
+    /// When the pill must be looked at again (`tick`), if it is a toast.
+    pub fn due(&self) -> Option<Instant> {
+        self.pill.until
+    }
+
+    /// The status text changed; `due` says when to look again.
+    pub fn status(&mut self, sh: &Shared, text: &str, monitor: &MonitorInfo) {
         let change = pill_change(&self.pill.text, text);
         self.pill.text = text.to_string();
         match change {
-            PillChange::Keep => return self.pill.until,
+            PillChange::Keep => return,
             PillChange::Down => {
                 self.pill_down(sh);
-                return None;
+                return;
             }
             PillChange::Sticky => self.pill.until = None,
             PillChange::Toast => self.pill.until = Some(Instant::now() + TOAST),
         }
         // The sheet says more than the pill could; it has the floor.
         if self.last.is_some() {
-            return self.pill.until;
+            return;
         }
         if self.pill.sheet.is_none() && !self.broken {
             match Sheet::new(sh) {
@@ -360,7 +366,6 @@ impl Overlay {
             }
             self.pill.up = true;
         }
-        self.pill.until
     }
 
     fn pill_down(&mut self, sh: &Shared) {
@@ -423,12 +428,14 @@ impl Overlay {
         for (w, (x, y, sw, shh)) in marks.into_iter().zip(strips) {
             sh.conn.configure_window(
                 w,
-                &ConfigureWindowAux::new()
-                    .x(x.round() as i32)
-                    .y(y.round() as i32)
-                    .width(sw.round().max(1.0) as u32)
-                    .height(shh.round().max(1.0) as u32)
-                    .stack_mode(StackMode::ABOVE),
+                &sh.on_top(
+                    w,
+                    ConfigureWindowAux::new()
+                        .x(x.round() as i32)
+                        .y(y.round() as i32)
+                        .width(sw.round().max(1.0) as u32)
+                        .height(shh.round().max(1.0) as u32),
+                ),
             )?;
             sh.conn.map_window(w)?;
         }
