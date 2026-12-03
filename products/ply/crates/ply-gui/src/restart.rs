@@ -116,20 +116,25 @@ pub const CHECKING: &str = if cfg!(target_os = "macos") {
 };
 
 pub const STILL_CHECKING: &str =
-    "restart now: still checking the new plyd's key (answer the keychain's prompt if one is up)";
+    "restart now: still checking the new plyd can read the key (answer the prompt if one is up)";
 
-/// The refusal stays up this long: it says what to do next.
-pub const REFUSED_TTL: Duration = Duration::from_secs(30);
+/// The refusal stays up this long: it says what to do next. Not longer:
+/// with the tab bar hidden (the default) a notice sits over the grid's
+/// last row, often the prompt's, as the Linux run showed.
+pub const REFUSED_TTL: Duration = Duration::from_secs(15);
 
 /// What the window says when the check said no. Nothing was stopped.
+/// What to do comes first and the reason last: a notice is one line, and
+/// a narrow window cuts its end off (the Linux run showed it cut before
+/// the way on).
 pub fn refused(why: &str) -> String {
     let next = if QUIET_CHECK {
         "`unlock` first, then `restart now` again"
     } else {
-        "allow it when macOS asks and type `restart now` again"
+        "allow it when macOS asks, then `restart now` again"
     };
     format!(
-        "not restarted, nothing stopped: the plyd it would start can't read the saved sessions' key ({why}). {next}, or `restart anyway` (saved sessions then stay locked until `unlock`)"
+        "not restarted, nothing stopped: {next}, or `restart anyway` (saved sessions stay locked until `unlock`). The new plyd can't read the saved sessions' key: {why}"
     )
 }
 
@@ -337,6 +342,11 @@ mod tests {
         assert!(r.contains("`restart now` again"), "{r}");
         assert!(
             r.contains("`restart anyway`") && r.contains("`unlock`"),
+            "{r}"
+        );
+        // The way on before the reason: a narrow window cuts the end off.
+        assert!(
+            r.find("`restart anyway`") < r.find("User interaction"),
             "{r}"
         );
         assert_eq!(plyd_version("plyd 3.16.2\nhandoff 1"), Some((3, 16, 2)));

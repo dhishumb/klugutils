@@ -348,6 +348,10 @@ enum Answer {
     Done(String),
     /// No such item.
     NoEntry,
+    /// The Secret Service is there and said no: the keyring stayed
+    /// locked, or its unlock prompt was dismissed (`keyring`'s
+    /// `NoStorageAccess`). Not a reason to make or use a key file.
+    Refused(String),
     /// Any other failure (no Secret Service running, most often).
     Failed(String),
 }
@@ -411,8 +415,13 @@ fn read_gated(
             Some(k) => Found::Key(k),
             None => Found::Unavailable("the keyring entry isn't a ply key".into()),
         },
+        // `ply store unlock` with its prompt dismissed: the key is in the
+        // keyring, which said no. "No key, run recover" would be untrue.
+        Answer::Refused(why) if !fallback.exists() => {
+            Found::Unavailable(format!("the keyring didn't give the key: {why}"))
+        }
         Answer::NoEntry if !fallback.exists() => Found::Missing,
-        Answer::NoEntry | Answer::Failed(_) => read_key_file(fallback),
+        Answer::NoEntry | Answer::Failed(_) | Answer::Refused(_) => read_key_file(fallback),
     }
 }
 
@@ -452,6 +461,11 @@ fn write_gated(
             ply_config::private::write(fallback, key.hex())
                 .with_context(|| format!("write {fallback:?}"))
         }
+        // A keyring that is there and won't take it gets nothing, and no
+        // file either: the key belongs in it once it is unlocked.
+        Ok(Answer::Refused(e)) => {
+            bail!("the keyring didn't take the key: {e}; no key was stored (run: ply store unlock)")
+        }
         Ok(Answer::Failed(e)) => {
             tracing::warn!(error = %e, "no Secret Service; keeping the state key in a 0600 file");
             ply_config::private::write(fallback, key.hex())
@@ -482,6 +496,7 @@ mod linux {
         match r {
             Ok(s) => Answer::Done(s),
             Err(keyring::Error::NoEntry) => Answer::NoEntry,
+            Err(e @ keyring::Error::NoStorageAccess(_)) => Answer::Refused(e.to_string()),
             Err(e) => Answer::Failed(e.to_string()),
         }
     }
@@ -754,6 +769,40 @@ mod tests {
         let f = read_gated(&gate, none, false, &file, || {
             Answer::Failed("no D-Bus".into())
         });
+        assert!(matches!(f, Found::Key(ref k) if k == &key), "{f:?}");
+    }
+
+    /// `ply store unlock` (or the palette's `unlock`) with the keyring's
+    /// prompt dismissed: the keyring is there and said no. That is "locked,
+    /// and why", not "no key, run recover", and a write it refuses leaves
+    /// no 0600 file behind: the key belongs in the keyring.
+    #[test]
+    fn a_dismissed_prompt_is_a_no_not_a_missing_key_nor_a_key_file() {
+        use crate::secret_service::{Gate, State};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-key");
+        let key = Key::generate().unwrap();
+        let dismissed = || Answer::Refused("the prompt was dismissed".into());
+        let f = read_gated(&Gate::new(), || State::Locked, true, &file, dismissed);
+        assert!(
+            matches!(&f, Found::Unavailable(w) if w.contains("didn't give the key") && w.contains("dismissed")),
+            "{f:?}"
+        );
+        let w = write_gated(
+            &Gate::new(),
+            || State::Locked,
+            true,
+            &key,
+            &file,
+            WAIT,
+            dismissed,
+        );
+        let e = format!("{:#}", w.unwrap_err());
+        assert!(e.contains("didn't take the key"), "{e}");
+        assert!(!file.exists(), "a refused write left a key file");
+        // A key file from a box without a Secret Service is still read.
+        ply_config::private::write(&file, key.hex()).unwrap();
+        let f = read_gated(&Gate::new(), || State::Locked, true, &file, dismissed);
         assert!(matches!(f, Found::Key(ref k) if k == &key), "{f:?}");
     }
 

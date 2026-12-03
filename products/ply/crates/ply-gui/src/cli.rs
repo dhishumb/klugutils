@@ -81,7 +81,7 @@ pub fn unlock_within(within: Duration) -> Result<String> {
         Ok(ServerMsg::Error(e)) => bail!("{e}"),
         Ok(other) => bail!("unexpected reply: {other:?}"),
         Err(e) if e.to_string().starts_with("no answer within") => bail!(
-            "{e:#}; if a keychain prompt is up, answer it: the saved sessions open when it is allowed"
+            "{e:#}; if a keychain or keyring prompt is up, answer it: the saved sessions open when it is allowed"
         ),
         Err(e) => Err(e),
     }

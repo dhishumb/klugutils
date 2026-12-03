@@ -3617,10 +3617,12 @@ async fn put_saved_beside(
             PaneId(next - 1)
         })
     });
+    let mut brought: Vec<PaneId> = Vec::new();
     let back = match respawned {
         Some(Ok(r)) if !r.windows.is_empty() => {
             let live = std::mem::take(&mut s.windows);
             let ahead = r.windows.len();
+            brought.extend(r.panes.keys().copied());
             s.panes.extend(r.panes);
             s.pane_names.extend(r.pane_names);
             s.windows = r.windows;
@@ -3656,6 +3658,13 @@ async fn put_saved_beside(
         None => false,
     };
     layout_changed(&mut s, storage).await;
+    // The windows already on the session know the panes only from now:
+    // their screens were painted from disk before any output, so without
+    // a re-render the saved tabs show a bare prompt there and their
+    // scrollback only to a window that attaches later. As a moved pane's.
+    for pane in brought {
+        let _ = s.events_tx.send(SessionEvent::PaneAdopted(pane));
+    }
     // The respawned panes have new ids: the screens saved under the old
     // ones are rewritten now, once, rather than at the next slow tick, so
     // a hard kill in between doesn't cost them their scrollback.

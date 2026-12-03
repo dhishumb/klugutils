@@ -244,7 +244,11 @@ mod tests {
         for preset in ["ply", "zellij"] {
             let km = crate::keymap::Keymap::preset(preset);
             let key = km.key_for(None, |a| *a == ply_palette::Action::Palette);
-            assert_eq!(key.as_deref(), Some("Command+:"), "{preset}");
+            assert_eq!(
+                key,
+                Some(format!("{}:", crate::keymap::CMD_WORD)),
+                "{preset}"
+            );
         }
     }
 

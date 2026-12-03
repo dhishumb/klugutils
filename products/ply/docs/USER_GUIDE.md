@@ -581,6 +581,8 @@ ply store seal               # seal the key to your recovery recipient now
   > Saved sessions are locked, not lost. Nothing is being saved. To open
   > them: Command+:, then unlock, or run ply store unlock
 
+  (On Linux the key is named as it is there: Super+:.)
+
   The sidebar (⌘o) says it at its foot, and `ply ls` and `ply attach` on
   stderr: `state: locked — saved sessions are locked, not lost; nothing
   is being saved until they are unlocked (run: ply store unlock, or

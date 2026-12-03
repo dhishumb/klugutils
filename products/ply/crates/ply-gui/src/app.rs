@@ -2080,6 +2080,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Server(ServerMsg::Store(StoreReply::Status(st))) => {
                 match state.store.heard(&st) {
                     crate::locked::Change::Opened => {
+                        tracing::info!(
+                            sessions = st.sessions,
+                            "plyd's saved sessions are open again"
+                        );
                         state.notice = Some((
                             crate::locked::opened_notice(st.sessions),
                             Some(Instant::now() + NOTICE_TTL),
@@ -2092,10 +2096,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     crate::locked::Change::None => {}
                 }
+                // Redraws only when the band changes (the sidebar's foot
+                // reads the same state each frame it is up).
                 state.sync_banner();
-                state.sync_sidebar();
             }
             UserEvent::Unlocked(result) => {
+                tracing::info!(?result, "unlock answered");
                 state.store.set_unlocking(false);
                 let text = match result {
                     Ok(line) => format!("unlock: {line}"),
@@ -3989,7 +3995,7 @@ impl State {
             Action::Unlock => {
                 if self.store.unlocking() {
                     self.notice = Some((
-                        "already unlocking: answer the keychain's prompt".into(),
+                        "already unlocking: answer the prompt if one is up".into(),
                         Some(Instant::now() + NOTICE_TTL),
                     ));
                     return None;
@@ -4648,7 +4654,11 @@ impl State {
         let palette = self.keymap.key_for(None, |a| *a == Action::Palette);
         let text = self.store.banner(palette.as_deref());
         let before = self.renderer.grid_size();
-        self.renderer.set_banner(text);
+        // The same answer every poll while locked changes nothing: no
+        // frame for it, so an idle locked window costs what an open one does.
+        if !self.renderer.set_banner(text) {
+            return;
+        }
         let after = self.renderer.grid_size();
         if after != before {
             let (cols, rows) = after;
@@ -6598,7 +6608,8 @@ impl State {
         self.renderer.set_tab_bar(cfg.window.tab_bar);
         // The band names the palette's key, which a new keymap may move.
         let palette = self.keymap.key_for(None, |a| *a == Action::Palette);
-        self.renderer
+        let _ = self
+            .renderer
             .set_banner(self.store.banner(palette.as_deref()));
         self.sync_sidebar();
         if chrome_changed || self.renderer.grid_size() != grid_before {
@@ -8835,7 +8846,10 @@ mod tests {
             z.key_for(Some("tab"), |a| matches!(a, Action::MoveTab(_))),
             None
         );
-        assert_eq!(KeyChord::parse("cmd+t").unwrap().spell(), "Command+t");
+        assert_eq!(
+            KeyChord::parse("cmd+t").unwrap().spell(),
+            format!("{}t", crate::keymap::CMD_WORD)
+        );
         assert_eq!(KeyChord::parse("backspace").unwrap().spell(), "Backspace");
     }
 

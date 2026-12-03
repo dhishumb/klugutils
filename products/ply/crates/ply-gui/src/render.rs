@@ -1369,8 +1369,11 @@ impl Renderer {
     /// takes a row from the grid rather than covering one, so the caller
     /// compares `grid_size` and resizes the window's grid on the daemon,
     /// as for `set_tab_bar`.
-    pub fn set_banner(&mut self, text: Option<String>) {
+    /// Returns whether it changed: the caller redraws only then.
+    pub fn set_banner(&mut self, text: Option<String>) -> bool {
+        let changed = self.banner != text;
         self.banner = text;
+        changed
     }
 
     /// A press at this y lands on chrome that moves the window rather

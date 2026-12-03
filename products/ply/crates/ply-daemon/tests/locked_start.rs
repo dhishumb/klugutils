@@ -347,6 +347,18 @@ async fn a_locked_start_loses_nothing_and_an_unlock_brings_every_session_back() 
             panic!("main's saved tabs never came back: {seen:?}");
         };
         assert_eq!(l.focused, fresh, "the focus stays on the tab in use");
+        // And their screens, saved scrollback and all: this window had
+        // never seen those panes, and a bare prompt there reads as lost.
+        let (seen, got) = read_until(&mut main_r, Duration::from_secs(10), |m| {
+            matches!(m, ServerMsg::PaneReplay { bytes, .. }
+                if String::from_utf8_lossy(bytes).contains("PLYSAVED"))
+        })
+        .await;
+        assert!(
+            got.is_some(),
+            "the window on main never got the saved screens: {} frames",
+            seen.len()
+        );
 
         // Well past the grace: "work" is still saved, and listed.
         tokio::time::sleep(Duration::from_millis(grace * 2)).await;
