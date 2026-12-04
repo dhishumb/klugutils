@@ -133,10 +133,11 @@ ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
 PLY_SESSION=foo ply      # one-shot override of which session to land in
 ```
 
-A bare `ply` opens a window when you type it or launch Plyterm from the
-Dock. Run from a script or an agent, with its output piped or in a file,
-it prints this help and exits 2 instead; `ply attach <name>` is how a
-script opens a window on purpose.
+A bare `ply` opens a window when you type it, launch Plyterm from the
+Dock, or press a Tatami key that runs it (`exec-and-forget ply`, or a
+script that ends in `exec ply`). Run from a script or an agent, with its
+output piped or in a file, it prints this help and exits 2 instead;
+`ply attach <name>` is how a script opens a window on purpose.
 
 A bare `ply` never puts a second window on a session that already has
 one (a shared session is drawn at the smaller window's size). With a

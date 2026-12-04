@@ -6,6 +6,12 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: the mouse pointer shows over the desktop.** Under tatami the pointer was invisible wherever no window set one of its own (the bare desktop, the gaps between tiles, tatami's own sheet and pill): the root window's pointer is the window manager's to set, dwm sets the arrow at start, and tatami set none, which left the X server's default (nothing at all on Xorg 21). tatamid now puts the ordinary arrow on the root window every time it starts, a hot swap and a restart after a crash included, and a leader drag shows the move or the resize pointer, as dwm's do. It comes from the X server's own cursor font, so the pointer is the classic arrow rather than a desktop theme's. Should the server refuse it, the log says so and nothing else changes.
+- **Linux: Ply opens from a key again.** `"alt+shift+enter" = "exec-and-forget ply-main"` opened nothing: tatami starts programs with their output going to its log file, and Ply takes a bare `ply` writing to a file for a script and refuses it, so the line needed a `>/dev/null 2>&1` that dwm never did. A program a key starts (and one started again to bring back a lost session) now finds its own pid in `TATAMI_LAUNCH_PID`, which Ply (from the release after 3.17.0) takes as a person's launch. What that program starts in turn inherits a pid that is not its own, so a script in a terminal tatami opened is still a script; `tatami exec-and-forget` sent from a shell sets no mark.
+- **Linux: the keyboard comes back when a window that took it by itself goes.** A program may put the keyboard on its own window (Pluck's panel does, to be sure it has it). When that happened after tatami had focused another window, and the program then hid its window, the X server handed the keyboard to the desktop while `_NET_ACTIVE_WINDOW` still named tatami's window, and typing went nowhere until a click or a focus key: the end state of 1.7.2's open case (Pluck's panel closed with Esc). Whenever a window goes and leaves the keyboard on the desktop, tatami now gives it back to the window it holds focused.
+
 ## [1.7.2] - 2026-12-03
 
 ### Fixed

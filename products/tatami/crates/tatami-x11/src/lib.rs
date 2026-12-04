@@ -7,6 +7,7 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+mod cursor;
 mod font;
 mod held;
 mod keys;

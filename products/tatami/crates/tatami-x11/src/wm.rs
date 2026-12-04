@@ -30,6 +30,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
+use crate::cursor::{self, Cursors};
 use crate::held::Held;
 use crate::keys::Keys;
 use crate::launch::Commands;
@@ -169,6 +170,8 @@ pub(crate) struct Shared {
     /// The watchdog let go of the keyboard and the pointer while this
     /// thread was stuck; `after_rescue` takes back what is still wanted.
     pub(crate) rescued: Arc<AtomicBool>,
+    /// The pointer's shapes for a leader drag.
+    cursors: Cursors,
 }
 
 fn rect(x: i16, y: i16, w: u16, h: u16, border: u32) -> Rect {
@@ -282,6 +285,7 @@ impl Shared {
             Ok((atoms, check))
         };
         let (atoms, check) = init().map_err(|e| format!("X11: {e}"))?;
+        let cursors = cursor::set_up(&conn, root);
         let sh = Self {
             conn: Arc::new(conn),
             root,
@@ -299,6 +303,7 @@ impl Shared {
             wake_at: RefCell::default(),
             commands: RefCell::new(Commands::load(commands, std::time::Instant::now())),
             rescued: Arc::default(),
+            cursors,
         };
         sh.init_keys().map_err(|e| format!("X11: {e}"))?;
         sh.scan().map_err(|e| format!("X11: {e}"))?;
@@ -635,6 +640,13 @@ impl Shared {
         }
         if self.st.borrow().focused.is_none() {
             self.focus_root()?;
+        } else if fell_to_root(self.conn.get_input_focus()?.reply()?.focus, self.root) {
+            // It was not ours to give back, but the keyboard was its: a
+            // client that took the focus itself (Pluck's panel sets it
+            // with RevertToParent) after we had given it elsewhere. Its
+            // going handed the focus to the root, where typing goes
+            // nowhere; the window we hold focused takes it back.
+            self.give_focus()?;
         }
         self.publish_clients()
     }
@@ -916,6 +928,11 @@ impl Shared {
             }
             Event::ButtonPress(e) if (e.detail == 1 || e.detail == 3) && self.starts_drag(&e) => {
                 self.conn.allow_events(Allow::ASYNC_POINTER, e.time)?;
+                let shape = if e.detail == 3 {
+                    self.cursors.resizing
+                } else {
+                    self.cursors.moving
+                };
                 self.conn.grab_pointer(
                     false,
                     self.root,
@@ -923,7 +940,7 @@ impl Shared {
                     GrabMode::ASYNC,
                     GrabMode::ASYNC,
                     NONE,
-                    NONE,
+                    shape,
                     e.time,
                 )?;
                 self.conn
@@ -1260,6 +1277,14 @@ impl Shared {
 /// as filling it (the core's fullscreen keeps the outer gaps).
 const FULLSCREEN_SLACK: f64 = 64.0;
 
+/// The X focus is where the server puts it when the window holding it
+/// goes (the root, PointerRoot or None), not on a window.
+fn fell_to_root(focus: Window, root: Window) -> bool {
+    /// `GetInputFocus`'s PointerRoot.
+    const POINTER_ROOT: Window = 1;
+    focus == root || focus == NONE || focus == POINTER_ROOT
+}
+
 /// ICCCM: a window without the input hint takes the keyboard; with it,
 /// as it says.
 fn accepts_input(hint: Option<bool>) -> bool {
@@ -1370,6 +1395,15 @@ mod tests {
         assert!(accepts_input(None), "no hint: takes the keyboard");
         assert!(accepts_input(Some(true)));
         assert!(!accepts_input(Some(false)), "input = False: never focused");
+    }
+
+    #[test]
+    fn a_focus_the_server_reverted_is_not_on_a_window() {
+        let root = 0x21f;
+        assert!(fell_to_root(root, root), "RevertToParent of a top-level");
+        assert!(fell_to_root(1, root), "RevertToPointerRoot");
+        assert!(fell_to_root(NONE, root), "RevertToNone");
+        assert!(!fell_to_root(0x60_0003, root), "a client's window");
     }
 
     #[test]

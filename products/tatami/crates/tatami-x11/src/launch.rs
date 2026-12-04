@@ -132,12 +132,17 @@ impl Commands {
         if run.is_empty() {
             return Err(format!("no command known for window class `{class}`"));
         }
+        // The shell backgrounds the program and exits, so it belongs to
+        // init and leaves no zombie with us. The program is started for
+        // the person, as a key would: `LAUNCH_PID_ENV` is its pid (the
+        // fresh shell's `$$`, kept by the `exec`).
+        let v = tatami_protocol::LAUNCH_PID_ENV;
+        let script = format!("/bin/sh -c '{v}=$$; export {v}; exec \"$@\"' sh \"$@\" &");
         for argv in run {
-            // The shell backgrounds the program and exits, so it belongs
-            // to init and leaves no zombie with us.
             Command::new("/bin/sh")
-                .args(["-c", "\"$@\" &", "sh"])
+                .args(["-c", &script, "sh"])
                 .args(&argv)
+                .env_remove(v)
                 .stdin(Stdio::null())
                 .status()
                 .map_err(|e| format!("cannot start /bin/sh: {e}"))?;

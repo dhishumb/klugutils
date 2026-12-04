@@ -51,6 +51,10 @@ pause() { sleep 0.2; }
 check "three windows tiled on one workspace" "$("$T" list-windows --all | grep -c 'ws=1')" 3
 check "the newest window has the keyboard" "$(focused)" term3
 check "tiles share the width" "$(geo term1)" "8 8 839 700 2"
+# Left to the server, the root's pointer is an X here (Xvfb) and none at
+# all on Xorg 21 under 1.7.2; the window manager sets the arrow, as dwm does.
+xdotool mousemove 2 2; pause
+check "the pointer over the bare root is the arrow" "$("$P" cursor | cut -d' ' -f2-4)" "10x16 hot 1,1"
 
 xdotool key alt+h; pause
 check "alt+h focuses left" "$(focused)" term2
@@ -71,6 +75,8 @@ check "a click focuses" "$(focused)" term1
 "$P" activate "$(wid term2)"; pause
 check "an activation request switches workspace" "$(focused) $(status)" "term2 [2]"
 xdotool key alt+1; pause
+"$P" steal thief "$(wid term1)" >/dev/null
+check "a window that took the keyboard itself and hid gives it back" "$(focused)" term1
 
 "$P" fullscreen "$(wid term3)" on; pause
 check "an app's fullscreen fills the monitor, no border" "$(geo term3)" "0 0 2560 720 0"

@@ -6,6 +6,10 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: Tatami's key opens Ply again.** A bare `ply` whose output goes to a pipe or a file is taken for a script's and refused (exit 2, "no window opened from a script"), and Tatami starts every program with its output going to its log file, so `"alt+shift+enter" = "exec-and-forget ply-main"` opened nothing; it took a `>/dev/null 2>&1` on the line (dwm's children write to the console, which passes). Tatami now marks what its keys start with that program's own pid (`TATAMI_LAUNCH_PID`), and a bare `ply` that finds its own pid there, or its parent's (a wrapper that did not `exec` it), opens its window. Everything started from that program inherits a pid that is not its own: a shell in a terminal Tatami opened, an agent in it, a script in a Ply pane are still refused, and Ply takes the mark out of its environment first thing, so its panes never see it. The `>/dev/null 2>&1` workaround keeps working.
+
 ## [3.17.0] — 2026-12-03
 
 ### Fixed

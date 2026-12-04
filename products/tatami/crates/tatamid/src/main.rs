@@ -93,6 +93,8 @@ struct Daemon {
     /// touched until it says `ok` (we exit) or fails (we resume).
     handing_over: bool,
     main_loop_stopped: bool,
+    /// The step under way answers a request on the socket, not a key.
+    by_request: bool,
     _watcher: Option<watch::ConfigWatcher>,
 }
 
@@ -299,6 +301,7 @@ fn main() {
         want_swap: false,
         handing_over: false,
         main_loop_stopped: false,
+        by_request: false,
         _watcher: watcher,
     }));
     *daemon_slot.borrow_mut() = Some(daemon.clone());
@@ -547,11 +550,18 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
             }
             MainMsg::Ipc(IpcMsg::Request { req, reply }) => {
                 let mut resp = None;
+                let by_request = |on: bool| {
+                    if let Ok(mut d) = daemon.try_borrow_mut() {
+                        d.by_request = on;
+                    }
+                };
+                by_request(true);
                 step(daemon, |r, now| {
                     let (response, outcomes) = handle_request(r, &req.args, now);
                     resp = Some(response);
                     outcomes
                 });
+                by_request(false);
                 let _ = reply.send(resp.unwrap_or_else(|| Response::err(0, "daemon busy")));
             }
             MainMsg::Ipc(IpcMsg::Subscribe { topics, ack, sink }) => {
@@ -993,9 +1003,11 @@ impl Daemon {
 
                 // A script named in a folder `--migrate` has since moved
                 // (a config restored from a backup) runs from its new one.
+                // A key's is the person's launch; one asked for over the
+                // socket (`tatami exec-and-forget`, any script) is not.
                 Outcome::Exec(cmd) => {
                     let cmd = tatami_config::legacy::fallback("exec", &cmd).unwrap_or(cmd);
-                    if let Err(e) = spawn_detached(&cmd) {
+                    if let Err(e) = spawn_detached(&cmd, !self.by_request) {
                         tracing::warn!("exec: cannot start /bin/sh: {e}");
                     }
                 }
@@ -1096,7 +1108,7 @@ impl Daemon {
         } else {
             format!("{editor} '{}'", path.display())
         };
-        if let Err(e) = spawn_detached(&cmd) {
+        if let Err(e) = spawn_detached(&cmd, false) {
             tracing::warn!("edit-config: cannot start /bin/sh: {e}");
         }
     }
@@ -1283,10 +1295,26 @@ impl Daemon {
 /// only child we wait for is a shell that is already done: a daemon that
 /// lives as long as the session (X11) would otherwise collect a zombie
 /// for every program it ever started.
-fn spawn_detached(cmd: &str) -> std::io::Result<()> {
-    Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("( {cmd}\n) &"))
+///
+/// `for_person` (a key press): the command runs with `LAUNCH_PID_ENV`
+/// set to the pid it runs as. The backgrounded shell is a fresh one, so
+/// its `$$` is its own pid, and it `exec`s the shell that runs `cmd`,
+/// which keeps that pid, as does a last command `exec`'d from there
+/// (`ply-main`'s `exec ply`).
+fn spawn_detached(cmd: &str, for_person: bool) -> std::io::Result<()> {
+    let mut sh = Command::new("/bin/sh");
+    if for_person {
+        let v = tatami_protocol::LAUNCH_PID_ENV;
+        sh.arg("-c")
+            .arg(format!(
+                "/bin/sh -c '{v}=$$; export {v}; exec /bin/sh -c \"$1\"' sh \"$1\" &"
+            ))
+            .arg("sh")
+            .arg(cmd);
+    } else {
+        sh.arg("-c").arg(format!("( {cmd}\n) &"));
+    }
+    sh.env_remove(tatami_protocol::LAUNCH_PID_ENV)
         .stdin(Stdio::null())
         .status()
         .map(drop)
@@ -1364,5 +1392,49 @@ mod tests {
             installed_path(PathBuf::from("/usr/bin/tatamid")),
             PathBuf::from("/usr/bin/tatamid")
         );
+    }
+
+    /// What a command started with `spawn_detached` wrote to `out`, once
+    /// it has (the shell that started it is gone at once).
+    fn wait_for(out: &std::path::Path) -> String {
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(out)
+                && s.ends_with('\n')
+            {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{} never written", out.display());
+    }
+
+    #[test]
+    fn a_keys_launch_carries_its_own_pid_and_a_requests_does_not() {
+        let dir = std::env::temp_dir().join(format!("tt-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = tatami_protocol::LAUNCH_PID_ENV;
+        let say = |name: &str| {
+            let out = dir.join(name);
+            // `exec` as ply-main does; quotes and a comment, as in a
+            // config line.
+            let cmd = format!(
+                "exec /bin/sh -c 'echo \"${{{v}:-none}} $$\" > \"$0\"' '{}' # a comment",
+                out.display()
+            );
+            (cmd, out)
+        };
+        let (cmd, out) = say("key");
+        spawn_detached(&cmd, true).unwrap();
+        let got = wait_for(&out);
+        let (mark, pid) = got.trim().split_once(' ').unwrap();
+        assert_eq!(mark, pid, "the mark is the launched program's pid: {got}");
+        assert_ne!(pid, std::process::id().to_string());
+
+        let (cmd, out) = say("request");
+        spawn_detached(&cmd, false).unwrap();
+        let got = wait_for(&out);
+        assert!(got.starts_with("none "), "no mark: {got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
