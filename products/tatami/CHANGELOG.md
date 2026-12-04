@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-03
+
 ### Fixed
 
 - **Linux: the mouse pointer shows over the desktop.** Under tatami the pointer was invisible wherever no window set one of its own (the bare desktop, the gaps between tiles, tatami's own sheet and pill): the root window's pointer is the window manager's to set, dwm sets the arrow at start, and tatami set none, which left the X server's default (nothing at all on Xorg 21). tatamid now puts the ordinary arrow on the root window every time it starts, a hot swap and a restart after a crash included, and a leader drag shows the move or the resize pointer, as dwm's do. It comes from the X server's own cursor font, so the pointer is the classic arrow rather than a desktop theme's. Should the server refuse it, the log says so and nothing else changes.
