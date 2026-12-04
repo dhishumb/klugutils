@@ -543,32 +543,67 @@ exists, klug-paths' `tatami_state_dir`), version 1: `version`, `saved_at`, `mode
 (an untagged tree of `{layout, weight, children}` and `{weight,
 window}`), `floating[] {window, frame}` and `focused` (DFS index). A
 `SavedWindow` is `bundle_id`, `app`, `title`, `subrole`, `pid`,
-`cg_id`, `size`. Writes are atomic (temp file + rename); an unreadable
-file is moved to `state.corrupt.json`; a newer version is refused.
+`cg_id`, `size`. Writes are atomic (temp file + rename); a newer version
+is refused. `store::load`, the read of a file about to be used, moves an
+unreadable one aside (`x.corrupt.json`, else `x.corrupt-N.json`, never
+over an earlier one); `store::read` only parses, and is what listings
+use. A file set aside (`is_set_aside`: `.corrupt` in its name) is never
+listed, loaded as a layout or renamed again; desks set aside are pruned
+by age with the rest.
 
 Save triggers: `Outcome::Dirty` saves 1 s after the last change (the
 clock restarts on every change); every 5 s a periodic save runs but skips if the serialized
 bytes are unchanged (compared before `saved_at` is stamped); `quit`,
 SIGTERM and SIGINT force a save after un-parking; a hot swap saves
-before it execs. Start-up with a saved layout runs the restore in place
+before it execs. Automatic profiles (`tatamid/src/snapshots.rs`): one
+more deadline in `after_step`, every `[profiles] auto_every_min`; when
+due, the snapshot (no windows or no Accessibility: skipped) is compared
+with the last one filed, `saved_at` left out, and only a changed layout
+is written, as `profiles/auto/<YYYY-MM-DD-HHMM>.json` (UTC), then
+`profiles/auto/` alone is pruned to `auto_keep`. The newest file is read
+once at start so a restart does not file the same layout again. A name
+the user gives cannot contain `/`, so `auto/<stem>` (accepted by
+`profile_path`) never collides with one; `profile save auto/…` is
+refused. Start-up with a saved layout runs the restore in place
 of the first layout pass, so windows never see the interim tiling.
 
 Desks (`tatami-state/src/desk.rs`): a desk is the set of connected
 monitors, identified by FNV-1a over the sorted uuids, and
 `desks/<id>.json` is that desk's layout, written by every state save.
 `on_screens_changed` compares the id before and after `sync_screens`
-and, when it differs, emits `Outcome::DeskChanged { from, saved, to }`
-with the snapshot taken *before* the vanished monitor's workspaces were
-folded in; the daemon files it under `from`, and restores `desks/<to>`
-if it exists through `restore_desk`, a restore session that launches
-nothing and drops unmatched slots at once. At start the daemon prefers
+and, when it differs, emits `Outcome::DeskChanged { from, saved, to,
+spread }` with the snapshot taken *before* the vanished monitor's
+workspaces were folded in; the daemon files it under `from`, and
+restores `desks/<to>` if it exists through `restore_desk(saved,
+spread)`, a restore session that launches nothing and drops unmatched
+slots at once.
+
+Fewer monitors (`[desks] fewer_monitors = "spread"`, the default):
+`sync_screens` reports each monitor where a merge put tiles from two
+workspaces into one (`has_tiles` on both sides), and `spread_monitor`
+runs on each, saved desk or not, before the relayout. On that monitor
+every workspace keeps one tile (its focused one, else the first) and
+the extras are detached and attached one per free configured workspace
+(`free_workspace`: no tile, no placeholder, no float, no other window);
+when the extras outnumber the free names, every tile there is detached
+and regrouped one app per workspace (`place_spread`), the rest sharing
+the visible workspace. The focused window's workspace is switched to.
+`spread` is set on the `DeskChanged` of a change with fewer monitors,
+and `restore_inner(.., spread)` then gives windows that matched no spec
+the same `place_spread` on their monitor instead of its visible
+workspace. Same-count changes, arrivals, the empty-then-same lock
+reports and `Reactor::new` (start, hot swap) never spread. `desk
+spread` runs `spread_monitor` on the focused monitor. A window in native
+fullscreen on a monitor that leaves is not a tile at the fold (it is
+asked out first, and lands in its folded workspace when it comes out),
+so it can still share one. At start the daemon prefers
 the present desk's file over `state.json` when the two were saved on
 different monitor sets. The menu lists the files (`set_desks`), the
 present one checked; `desk restore <id>` applies any desk to the
 monitors present through the same monitor mapping. A desk with no file
-(not in `desks`) is spread instead (`spread_unsaved_desk`): with
-`new_window = "own-workspace"`, on a monitor whose workspaces do not already hold
-one app each, every tiled window is detached and the apps (by bundle
+(not in `desks`) is also given `spread_unsaved_desk`: with
+`new_window = "own-workspace"`, on a monitor not just spread whose
+workspaces do not already hold one app each, every tiled window is detached and the apps (by bundle
 id, in order of first appearance) are re-attached one per lowest empty
 workspace, the focused window's workspace shown; `"tile"` keeps the
 fold.
@@ -583,7 +618,8 @@ A restore (start-up, or `profile restore`) is a session:
    `tatami_state::score`: bundle id (or app name) must match; +8 same
    pid and window id, +3 exact title or +2 normalised title, +1
    subrole, +1 size. Ties go to the earlier spec in tree order.
-   Unmatched windows return to their monitor's visible workspace.
+   Unmatched windows return to their monitor's visible workspace (a
+   desk restore after an unplug: to free workspaces, `place_spread`).
 4. Launch each missing app once per bundle id, unless running,
    `restore.launch_apps = false` or listed in `restore.ignore`.
 5. Each new window tries the remaining specs first. An app's specs

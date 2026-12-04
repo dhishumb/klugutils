@@ -44,8 +44,33 @@ pub fn save(path: &Path, state: &SavedState) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// `Ok(None)` when there is no file yet.
+/// The file the layout is about to be used from: `Ok(None)` when there is
+/// none yet. One that does not parse is moved aside (`set_aside`) so the
+/// next save cannot overwrite what is left of it; a file already set
+/// aside is only read.
 pub fn load(path: &Path) -> Result<Option<SavedState>, StoreError> {
+    let res = read(path);
+    if let Err(StoreError::Json { source, .. }) = &res
+        && !is_set_aside(path)
+    {
+        match set_aside(path) {
+            Some(aside) => tracing::warn!(
+                "{}: unreadable ({source}); moved to {}",
+                path.display(),
+                aside.display()
+            ),
+            None => tracing::warn!(
+                "{}: unreadable ({source}); left where it is",
+                path.display()
+            ),
+        }
+    }
+    res
+}
+
+/// Parse a layout file and touch nothing: a listing reads every file in a
+/// folder, and a bad one is the business of the load that uses it.
+pub fn read(path: &Path) -> Result<Option<SavedState>, StoreError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -56,22 +81,10 @@ pub fn load(path: &Path) -> Result<Option<SavedState>, StoreError> {
             });
         }
     };
-    let state: SavedState = match serde_json::from_slice(&bytes) {
-        Ok(s) => s,
-        Err(source) => {
-            let aside = path.with_extension("corrupt.json");
-            tracing::warn!(
-                "{}: unreadable ({source}); moved to {}",
-                path.display(),
-                aside.display()
-            );
-            let _ = fs::rename(path, &aside);
-            return Err(StoreError::Json {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
+    let state: SavedState = serde_json::from_slice(&bytes).map_err(|source| StoreError::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
     if state.version > STATE_VERSION {
         return Err(StoreError::Version {
             path: path.to_path_buf(),
@@ -81,7 +94,31 @@ pub fn load(path: &Path) -> Result<Option<SavedState>, StoreError> {
     Ok(Some(state))
 }
 
-/// Names of saved profiles, newest first.
+/// A file `load` moved aside (`x.corrupt.json`, `x.corrupt-2.json`, and
+/// the `x.corrupt.corrupt.json` chains listings used to make of them):
+/// kept for the user to look at, never loaded, listed or renamed again.
+pub fn is_set_aside(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(".corrupt"))
+}
+
+/// Rename `x.json` to `x.corrupt.json`, or `x.corrupt-N.json` when an
+/// earlier one is already there (a rename would replace it).
+fn set_aside(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_str()?;
+    let dir = path.parent()?;
+    let aside = (1..100)
+        .map(|n| match n {
+            1 => dir.join(format!("{stem}.corrupt.json")),
+            n => dir.join(format!("{stem}.corrupt-{n}.json")),
+        })
+        .find(|p| !p.exists())?;
+    fs::rename(path, &aside).ok().map(|()| aside)
+}
+
+/// Names of saved profiles, newest first: the ones the user named, not the
+/// automatic ones (`auto::list_auto`) and not a file set aside.
 pub fn list_profiles(dir: &Path) -> Vec<(String, std::time::SystemTime)> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
@@ -91,14 +128,15 @@ pub fn list_profiles(dir: &Path) -> Vec<(String, std::time::SystemTime)> {
         .filter_map(|e| {
             let p = e.path();
             let stem = p.file_stem()?.to_str()?.to_string();
-            (p.extension()?.to_str()? == "json" && !stem.starts_with('.')).then(|| {
-                (
-                    stem,
-                    e.metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH),
-                )
-            })
+            (p.extension()?.to_str()? == "json" && !stem.starts_with('.') && !is_set_aside(&p))
+                .then(|| {
+                    (
+                        stem,
+                        e.metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH),
+                    )
+                })
         })
         .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -167,12 +205,37 @@ mod tests {
     }
 
     #[test]
+    fn a_second_bad_file_never_replaces_the_first_one_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d.json");
+        fs::write(&p, b"first").unwrap();
+        assert!(load(&p).is_err());
+        fs::write(&p, b"second").unwrap();
+        assert!(load(&p).is_err());
+        assert_eq!(
+            fs::read(dir.path().join("d.corrupt.json")).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("d.corrupt-2.json")).unwrap(),
+            b"second"
+        );
+        // Loading a file already set aside reads it and moves nothing.
+        let aside = dir.path().join("d.corrupt.json");
+        assert!(load(&aside).is_err());
+        assert!(aside.exists());
+        assert!(!dir.path().join("d.corrupt.corrupt.json").exists());
+        assert!(read(&dir.path().join("none.json")).unwrap().is_none());
+    }
+
+    #[test]
     fn checkpoints_listed_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         save(&dir.path().join("old.json"), &sample()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         save(&dir.path().join("new.json"), &sample()).unwrap();
         fs::write(dir.path().join("notes.txt"), b"x").unwrap();
+        save(&dir.path().join("lost.corrupt.json"), &sample()).unwrap();
         let names: Vec<_> = list_profiles(dir.path())
             .into_iter()
             .map(|(n, _)| n)

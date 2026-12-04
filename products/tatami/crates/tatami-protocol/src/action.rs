@@ -249,6 +249,9 @@ pub enum DeskCmd {
     /// Apply a saved desk (by id, from `list`) to the monitors present.
     Restore(String),
     Delete(String),
+    /// The focused monitor's tiles one per workspace (by app when there
+    /// are more than workspaces), as an unplug does.
+    Spread,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -631,10 +634,11 @@ impl Action {
                 [s] if s == "save" => DeskCmd::Save,
                 [s, id] if s == "restore" => DeskCmd::Restore(id.clone()),
                 [s, id] if s == "delete" => DeskCmd::Delete(id.clone()),
+                [s] if s == "spread" => DeskCmd::Spread,
                 _ => {
                     return Err(usage(
                         cmd,
-                        "usage: desk [list | save | restore <id> | delete <id>]",
+                        "usage: desk [list | save | restore <id> | delete <id> | spread]",
                     ));
                 }
             }),
@@ -938,6 +942,7 @@ mod tests {
             Action::Desk(DeskCmd::Restore("0123456789abcdef".into()))
         );
         assert!(Action::parse(&["desk".to_string(), "frob".to_string()]).is_err());
+        assert_eq!(p("desk spread"), Action::Desk(DeskCmd::Spread));
         assert_eq!(
             p("list-windows --json --all"),
             Action::ListWindows {

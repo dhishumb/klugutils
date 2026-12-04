@@ -67,6 +67,11 @@ impl RestoreSession {
         }
     }
 
+    /// A slot (tiled or floating) is waiting for a window in `ws`.
+    pub(super) fn holds(&self, ws: WorkspaceId) -> bool {
+        self.specs.values().any(|s| s.ws == ws)
+    }
+
     pub(super) fn retarget(&mut self, from: WorkspaceId, into: WorkspaceId) {
         for s in self.specs.values_mut() {
             if s.ws == from {
@@ -118,17 +123,20 @@ impl<P: Platform> Reactor<P> {
         // neighbour then took the whole monitor. (A start has just
         // scanned.)
         self.rescan();
-        self.restore_inner(saved, true, true);
+        self.restore_inner(saved, true, true, false);
         self.finish()
     }
 
     /// A desk's layout for the monitors present (a dock or undock, or the
     /// menu). The windows that exist are re-slotted; nothing is launched
     /// and nothing is waited for: an app you quit at work is not brought
-    /// back by coming home.
-    pub fn restore_desk(&mut self, saved: SavedState, now: Instant) -> Vec<Outcome> {
+    /// back by coming home. With `spread` (monitors just left,
+    /// `Outcome::DeskChanged`), windows the layout does not know (opened
+    /// since the desk was last used) go to free workspaces as an unplug
+    /// spreads them, not all into the visible one.
+    pub fn restore_desk(&mut self, saved: SavedState, spread: bool, now: Instant) -> Vec<Outcome> {
         self.now = now;
-        self.restore_inner(saved, false, true);
+        self.restore_inner(saved, false, true, spread);
         self.finish()
     }
 
@@ -390,8 +398,16 @@ impl<P: Platform> Reactor<P> {
     /// With `out`, windows in native fullscreen are asked onto the
     /// desktop and their slots kept for them (a profile, a desk); without
     /// (a start, where nothing moved) they stay in fullscreen and only
-    /// take their saved workspace.
-    pub(super) fn restore_inner(&mut self, saved: SavedState, launch: bool, out: bool) -> bool {
+    /// take their saved workspace. With `spread`, windows that match no
+    /// slot go to free workspaces of their monitor (`place_spread`)
+    /// instead of its visible one.
+    pub(super) fn restore_inner(
+        &mut self,
+        saved: SavedState,
+        launch: bool,
+        out: bool,
+        spread: bool,
+    ) -> bool {
         if saved.model != self.model_name() {
             tracing::warn!(
                 saved = %saved.model,
@@ -511,8 +527,16 @@ impl<P: Platform> Reactor<P> {
                 self.leave_fullscreen(id);
             }
         }
+        let mut unplaced: Vec<(MonitorId, Vec<WindowId>)> = Vec::new();
         for (ci, &(id, mon)) in loose.iter().enumerate() {
             if used[ci] {
+                continue;
+            }
+            if spread {
+                match unplaced.iter_mut().find(|u| u.0 == mon) {
+                    Some(u) => u.1.push(id),
+                    None => unplaced.push((mon, vec![id])),
+                }
                 continue;
             }
             if let Some(ws) = self
@@ -521,6 +545,14 @@ impl<P: Platform> Reactor<P> {
             {
                 self.attach(id, ws, false);
             }
+        }
+        for (m, ids) in unplaced {
+            let m = if self.monitors.contains_key(m) {
+                m
+            } else {
+                self.focused_monitor
+            };
+            self.place_spread(m, ids);
         }
 
         for sm in &saved.monitors {

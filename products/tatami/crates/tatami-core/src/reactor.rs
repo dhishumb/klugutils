@@ -66,11 +66,14 @@ pub enum Outcome {
     /// had the moment before, for the daemon to file (`None` for a desk
     /// that was never filed and lasted under `DESK_FILE_AFTER`); `to` is
     /// the desk now present, whose saved layout the daemon restores if it
-    /// has one.
+    /// has one. `spread`: monitors left (`[desks] fewer_monitors =
+    /// "spread"`), so the restore puts windows its layout does not know
+    /// into free workspaces (`restore_desk`).
     DeskChanged {
         from: String,
         saved: Option<Box<SavedState>>,
         to: String,
+        spread: bool,
     },
     /// `info`: run this command (off the main thread) and hand its
     /// output back with `set_info_text`.
@@ -656,7 +659,7 @@ impl<P: Platform> Reactor<P> {
         if let Some(id) = focus {
             r.note_focused(id);
         }
-        if !saved.is_some_and(|s| r.restore_inner(s, launch, false)) {
+        if !saved.is_some_and(|s| r.restore_inner(s, launch, false, false)) {
             r.relayout_all();
         }
         // Nobody is subscribed yet; the first `drain` sets the status.
@@ -667,6 +670,11 @@ impl<P: Platform> Reactor<P> {
 
     pub fn platform(&mut self) -> &mut P {
         &mut self.p
+    }
+
+    /// The config in force (the daemon reads its own sections from it).
+    pub fn config(&self) -> &Config {
+        &self.cfg
     }
 
     pub fn trusted(&self) -> bool {
@@ -1333,18 +1341,33 @@ impl<P: Platform> Reactor<P> {
         // dock that lit its monitors one by one once filled this menu
         // with sets that never existed.
         rows.push(MenuItem::header("Profiles"));
-        for name in &self.profiles {
-            let mut item = MenuItem::action(name.clone(), &["profile", "restore", name]);
+        let (auto, named): (Vec<&String>, Vec<&String>) =
+            self.profiles.iter().partition(|n| tatami_state::is_auto(n));
+        for name in &named {
+            let mut item = MenuItem::action(name.to_string(), &["profile", "restore", name]);
             item.indent = 1;
             rows.push(item);
         }
-        rows.push(MenuItem::action("Save profile…", &["profile", "save-as"]));
-        if !self.profiles.is_empty() {
-            let mut del = MenuItem::header("Delete profile");
-            del.children = self
-                .profiles
+        // The ones saved on their own, by time, in a submenu of their
+        // own so eight of them do not crowd out the ones you named.
+        if !auto.is_empty() {
+            let mut sub = MenuItem::header("Automatic");
+            sub.indent = 1;
+            sub.children = auto
                 .iter()
-                .map(|n| MenuItem::action(n.clone(), &["profile", "delete", n]))
+                .map(|n| {
+                    let label = tatami_state::auto_label(n).unwrap_or_else(|| n.to_string());
+                    MenuItem::action(label, &["profile", "restore", n])
+                })
+                .collect();
+            rows.push(sub);
+        }
+        rows.push(MenuItem::action("Save profile…", &["profile", "save-as"]));
+        if !named.is_empty() {
+            let mut del = MenuItem::header("Delete profile");
+            del.children = named
+                .iter()
+                .map(|n| MenuItem::action(n.to_string(), &["profile", "delete", n]))
                 .collect();
             rows.push(del);
         }
@@ -2430,10 +2453,13 @@ impl<P: Platform> Reactor<P> {
 
     /// Read `screens()`, match by uuid, add new monitors, drop vanished ones
     /// (their workspaces move to a remaining monitor, merging on clashes).
-    fn sync_screens(&mut self, screens: Vec<MonitorInfo>) {
+    /// Returns the monitors where a merge put tiles from two workspaces
+    /// into one (`spread_monitor`).
+    fn sync_screens(&mut self, screens: Vec<MonitorInfo>) -> Vec<MonitorId> {
+        let mut piled = Vec::new();
         if screens.is_empty() {
             // Display sleep or a reconfiguration in flight; keep what we have.
-            return;
+            return piled;
         }
         let mut added = Vec::new();
         let mut seen = Vec::with_capacity(screens.len());
@@ -2492,7 +2518,15 @@ impl<P: Platform> Reactor<P> {
             let into = arrived.get(i).copied().unwrap_or(fallback);
             for rh in self.model.remove_monitor(id, into) {
                 match rh.merge_into {
-                    Some(into) => self.merge_ws(rh.ws, into),
+                    Some(into) => {
+                        if self.has_tiles(rh.ws) && self.has_tiles(into) {
+                            let m = self.ws_monitor(into);
+                            if !piled.contains(&m) {
+                                piled.push(m);
+                            }
+                        }
+                        self.merge_ws(rh.ws, into);
+                    }
                     None => {
                         if let Some(w) = self.workspaces.get_mut(rh.ws) {
                             w.monitor = fallback;
@@ -2509,6 +2543,12 @@ impl<P: Platform> Reactor<P> {
                 .find(|&m| self.monitors[m].info.is_main)
                 .unwrap_or(fallback);
         }
+        piled
+    }
+
+    /// `ws` holds at least one tiled window.
+    fn has_tiles(&self, ws: WorkspaceId) -> bool {
+        self.wins.values().any(|m| m.ws == ws && m.leaf.is_some())
     }
 
     /// The same monitors, each with the same name, frame, visible frame
@@ -2564,11 +2604,30 @@ impl<P: Platform> Reactor<P> {
                 self.leave_fullscreen(id);
             }
         }
-        self.sync_screens(screens);
+        // Fewer monitors: what the ones that left showed folds into the
+        // rest, same-named workspaces merging, and a laptop on its own
+        // then showed three monitors' tiles in one workspace, too small
+        // to use. Where a merge piled tiles together they go one per
+        // workspace instead, saved desk or not: a saved one's restore
+        // then puts back the windows it knows and spreads the rest the
+        // same way (`spread`), and if the daemon has no file after all
+        // nothing is left piled.
+        let spread = changing
+            && screens.len() < self.monitors.len()
+            && self.cfg.desks.fewer_monitors == tatami_config::FewerMonitors::Spread;
+        let piled = self.sync_screens(screens);
+        let mut spread_on = Vec::new();
+        if spread {
+            for m in piled {
+                let n = self.spread_monitor(m);
+                tracing::info!(monitor = %self.mon_uuid(m), windows = n, "screens: spread the folded tiles");
+                spread_on.push(m);
+            }
+        }
         // A desk never saved has nothing for the daemon to hand back; it
         // starts the way the config says a window should.
         if changing && !self.desks.iter().any(|d| d.id == self.desk_id()) {
-            self.spread_unsaved_desk();
+            self.spread_unsaved_desk(&spread_on);
         }
         if let Some(id) = self.focused {
             self.focused_monitor = self.ws_monitor(self.wins[id].ws);
@@ -2612,8 +2671,150 @@ impl<P: Platform> Reactor<P> {
                 from: before,
                 saved,
                 to,
+                spread,
             });
         }
+    }
+
+    /// No workspace on `m` keeps more than one tile: each extra goes to a
+    /// free workspace of its own, the one focused there (else the first)
+    /// staying. When the extras outnumber the free workspaces, every tile
+    /// on `m` is grouped by app instead, one app per workspace. Floating
+    /// windows stay. The focused window's workspace is shown. Returns how
+    /// many tiles moved. Does not lay out the workspaces that kept theirs.
+    fn spread_monitor(&mut self, m: MonitorId) -> usize {
+        let mut extras = Vec::new();
+        let mut all = Vec::new();
+        for ws in self.model.workspaces_on(m) {
+            let tiles: Vec<WindowId> = self
+                .ws_windows(ws)
+                .into_iter()
+                .filter(|&id| self.wins[id].leaf.is_some())
+                .collect();
+            if tiles.len() > 1 {
+                let keep = self.workspaces[ws]
+                    .focused
+                    .and_then(|l| self.tree.window_of(l))
+                    .filter(|k| tiles.contains(k))
+                    .unwrap_or(tiles[0]);
+                extras.extend(tiles.iter().copied().filter(|&t| t != keep));
+            }
+            all.extend(tiles);
+        }
+        if extras.is_empty() {
+            return 0;
+        }
+        let moving = if extras.len() <= self.free_names(m, &extras) {
+            extras
+        } else {
+            all
+        };
+        for &id in &moving {
+            self.detach(id);
+        }
+        let n = moving.len();
+        self.place_spread(m, moving);
+        let focused_here = self
+            .focused
+            .and_then(|f| self.wins.get(f))
+            .map(|w| w.ws)
+            .filter(|&ws| self.ws_monitor(ws) == m);
+        let show = focused_here.or_else(|| {
+            let vis = self.visible_ws(m).filter(|&ws| self.has_tiles(ws));
+            vis.or_else(|| {
+                self.model
+                    .workspaces_on(m)
+                    .into_iter()
+                    .find(|&ws| self.has_tiles(ws))
+            })
+        });
+        if let Some(ws) = show
+            && !self.model.is_visible(ws)
+        {
+            let sw = self.model.switch(m, ws);
+            self.apply_switch(sw, false);
+        }
+        self.dirty = true;
+        n
+    }
+
+    /// Put detached tiles `ids`, all of monitor `m`, into `m`'s free
+    /// workspaces (`free_workspace`): one each when they all fit, else one
+    /// app's windows per workspace. Past the free ones the rest share the
+    /// visible workspace. Does not lay out.
+    fn place_spread(&mut self, m: MonitorId, ids: Vec<WindowId>) {
+        let groups: Vec<Vec<WindowId>> = if ids.len() <= self.free_names(m, &ids) {
+            ids.iter().map(|&id| vec![id]).collect()
+        } else {
+            let mut by_app: Vec<(String, Vec<WindowId>)> = Vec::new();
+            for &id in &ids {
+                let key = app_key(&self.wins[id].w);
+                match by_app.iter_mut().find(|g| g.0 == key) {
+                    Some(g) => g.1.push(id),
+                    None => by_app.push((key, vec![id])),
+                }
+            }
+            by_app.into_iter().map(|g| g.1).collect()
+        };
+        for group in groups {
+            let to = self.free_workspace(m, &ids).or_else(|| self.visible_ws(m));
+            for id in group {
+                // Never left out of every tree: with no workspace to go
+                // to, back to the one it came from.
+                let ws = to.unwrap_or(self.wins[id].ws);
+                self.attach(id, ws, false);
+            }
+        }
+    }
+
+    /// `ws` holds nothing: no tile, no placeholder for a window a restore
+    /// is waiting for, no float, and no window other than those in
+    /// `moving` (detached for a spread, they still name the workspace
+    /// they left).
+    fn ws_free(&self, ws: WorkspaceId, moving: &[WindowId]) -> bool {
+        let Some(w) = self.workspaces.get(ws) else {
+            return false;
+        };
+        self.tree.children(w.root).is_empty()
+            && w.floating.is_empty()
+            && !self.restore.as_ref().is_some_and(|s| s.holds(ws))
+            && !self
+                .wins
+                .iter()
+                .any(|(id, m)| m.ws == ws && !moving.contains(&id))
+    }
+
+    /// How many configured workspace names on `m` are free (`ws_free`) or
+    /// not created yet.
+    fn free_names(&self, m: MonitorId, moving: &[WindowId]) -> usize {
+        self.cfg
+            .workspaces
+            .names
+            .iter()
+            .filter(|name| match self.model.find(m, name) {
+                Some(ws) => self.ws_monitor(ws) == m && self.ws_free(ws, moving),
+                None => true,
+            })
+            .count()
+    }
+
+    /// The lowest configured name on `m` that is free (`ws_free`),
+    /// created when it does not exist yet.
+    fn free_workspace(&mut self, m: MonitorId, moving: &[WindowId]) -> Option<WorkspaceId> {
+        let names = self.cfg.workspaces.names.clone();
+        for name in &names {
+            match self.model.find(m, name) {
+                Some(ws) if self.ws_monitor(ws) == m && self.ws_free(ws, moving) => {
+                    return Some(ws);
+                }
+                Some(_) => continue,
+                None => match self.create_ws(m, name) {
+                    Some(ws) if self.ws_monitor(ws) == m => return Some(ws),
+                    _ => continue,
+                },
+            }
+        }
+        None
     }
 
     /// Arriving on a desk never saved, with `new_window = "own"`: on each
@@ -2623,12 +2824,16 @@ impl<P: Platform> Reactor<P> {
     /// and a laptop on its own would show them all at once; one per
     /// window would run past nine. Floating windows stay; past the named
     /// workspaces the rest share the visible one. A monitor whose
-    /// workspaces already hold one app each is left alone.
-    fn spread_unsaved_desk(&mut self) {
+    /// workspaces already hold one app each is left alone, and so is one
+    /// in `spread` (a fold just put its tiles one per workspace).
+    fn spread_unsaved_desk(&mut self, spread: &[MonitorId]) {
         if self.cfg.workspaces.new_window != tatami_config::NewWindow::OwnWorkspace {
             return;
         }
         for m in self.order.clone() {
+            if spread.contains(&m) {
+                continue;
+            }
             // Apps in order of first appearance, each with its windows.
             let mut groups: Vec<(String, Vec<WindowId>)> = Vec::new();
             let mut tidy = true;

@@ -5,12 +5,14 @@
 //! this crate only knows the file, the paths and the matching score that
 //! puts a reappearing window back into its slot.
 
+pub mod auto;
 pub mod desk;
 pub mod matcher;
 pub mod paths;
 pub mod schema;
 pub mod store;
 
+pub use auto::{auto_label, is_auto, list_auto, prune_auto, save_auto};
 pub use desk::{DeskInfo, desk_id_of, desk_name, list_desks, prune_desks};
 pub use matcher::{MatchInput, score};
 pub use paths::{
@@ -20,4 +22,4 @@ pub use paths::{
 pub use schema::{
     STATE_VERSION, SavedFloating, SavedMonitor, SavedNode, SavedState, SavedWindow, SavedWorkspace,
 };
-pub use store::{StoreError, list_profiles, load, save};
+pub use store::{StoreError, is_set_aside, list_profiles, load, read, save};

@@ -534,9 +534,8 @@ relaunching; `restore.ignore` lists bundle ids never to relaunch.
 ### Profiles
 
 A profile is a named layout. The menu bar item lists them under
-**Profiles**: first the **Default** ones, which are the desks below (one
-per set of monitors, kept up to date by itself, the present one
-checked), then the named ones. Picking any applies its layout to the
+**Profiles**: the ones you named, then the **Automatic** submenu (below).
+Picking any applies its layout to the
 monitors present. **Save profile…** asks for the name on the sheet:
 type it (letters, digits, `-`, `_`), `Enter` saves the live layout
 under it (a profile of that name is replaced), `Esc` cancels.
@@ -553,6 +552,26 @@ tatami profile delete work
 old name of the command; the files moved from `checkpoints/` to
 `profiles/` on first start.)
 
+**Automatic profiles.** Every 15 minutes tatami saves the layout as a
+profile of its own, when it changed since the last one, so a mess (an
+unplug, a restore you did not want) can be undone. They are named by
+the time in UTC, `auto/2026-12-04-2015`, kept in `profiles/auto/`, and
+listed in the menu's **Automatic** submenu (`automatic, 2026-12-04 20:15
+UTC`) and after the named ones in `tatami profile list`. The newest 8
+are kept; a profile you named is never deleted to make room, and `auto/`
+is not a name you can save under. Restore one like any other:
+
+```sh
+tatami profile list               # named ones, then auto/… (automatic, <time> UTC)
+tatami profile restore auto/2026-12-04-2015
+```
+
+```toml
+[profiles]
+auto_every_min = 15   # 0 turns them off
+auto_keep = 8
+```
+
 ### Desks: two monitors at work, three at home
 
 A **desk** is the set of monitors connected right now, and each desk
@@ -566,21 +585,49 @@ the desk you are now on was ever saved, its layout is applied to the
 windows that exist. A desk not seen for thirty days is forgotten. Coming home puts the home arrangement back; going to
 work puts the work one back. Nothing is launched by a desk switch, so an
 app you quit at work is not brought back by plugging in at home; the
-daemon's start-up restore still relaunches as before. On a desk never
-saved before, every app gets a workspace of its own on the monitor its
-windows landed on, the windows tiled together there (with `new_window =
-"tile"` the vanished monitor's workspaces fold into same-named ones
-instead); the arrangement you then build is the one filed for that desk
-from then on. At start-up, if the monitors present are not the
-ones `state.json` was saved on but their desk has a file, that file is
-restored instead.
+daemon's start-up restore still relaunches as before. At start-up, if
+the monitors present are not the ones `state.json` was saved on but
+their desk has a file, that file is restored instead.
+
+**Fewer monitors.** A monitor that leaves hands its workspaces to the
+one that stays, same-named ones merging. Where that would put tiles
+from two monitors' workspaces into one (the laptop alone after a
+three-monitor desk, every split squeezed onto one small screen), each
+tile on that monitor gets a workspace of its own instead; the tile
+focused in each workspace stays where it is. When there are more tiles
+than free workspaces each app gets one, its windows tiled together, and
+past the last workspace the rest share the visible one. Floating
+windows stay, and the focused window's workspace is the one shown. If
+the laptop's desk was saved, its layout is then restored: the windows it
+knows take their slots, and windows opened since go to free workspaces
+the same way. Swapping one monitor for another, plugging more in, and
+locking the screen spread nothing. `tatami desk spread` does the same by
+hand for the monitor you are on (no key by default; bind
+`desk spread` if you want one). To keep the plain fold:
+
+```toml
+[desks]
+fewer_monitors = "keep"   # default "spread"
+```
+
+With `"keep"` and `new_window = "own-workspace"`, a desk never saved
+gives every app a workspace of its own on the monitor its windows
+landed on, the windows tiled together there; with `"tile"` the folded
+workspaces stay merged. The arrangement you then build is the one filed
+for that desk from then on.
+
+A desk file that will not load is renamed `<id>.corrupt.json` (or
+`<id>.corrupt-2.json`, never over an earlier one) the first time that
+desk is used, kept for thirty days for you to look at, and otherwise
+ignored.
 
 A desk or profile saved as plain rows of tiles, as everything was
 before the dwm default, comes back as master and stack when your
 default is a master layout; nested arrangements are restored as saved.
 
 Desks switch by themselves and are not listed in the menu bar item,
-whose **Profiles** section holds only the layouts you saved by name.
+whose **Profiles** section holds the layouts you saved by name and the
+automatic ones.
 From a shell (a desk restored onto fewer monitors maps by uuid, then
 name, then size):
 
@@ -589,6 +636,7 @@ tatami desk list                  # id, name (monitors left to right), when save
 tatami desk save                  # file the live layout as this desk's now (saves do this anyway)
 tatami desk restore <id>          # apply a desk's layout to the monitors present
 tatami desk delete <id>
+tatami desk spread                # this monitor's tiles one per workspace (by app when too many)
 ```
 
 ## Configuration recipes

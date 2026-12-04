@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use tatami_keymap::KeyChord;
-use tatami_protocol::action::{ProfileCmd, ResizeDelta, SplitArg, Toggle};
+use tatami_protocol::action::{DeskCmd, ProfileCmd, ResizeDelta, SplitArg, Toggle};
 use tatami_protocol::{
     Action, Axis, Dir, Layout, LayoutArg, MonitorTarget, Rect, ResizeDim, WindowHandle,
     WorkspaceTarget,
@@ -323,6 +323,22 @@ impl<P: Platform> Reactor<P> {
                     text.push_str(&r.text);
                 }
                 Ok(Reply::text(text))
+            }
+            Action::Desk(DeskCmd::Spread) => {
+                // Lives here, not in the daemon: it touches no file.
+                let m = self.focused_monitor;
+                let n = self.spread_monitor(m);
+                for ws in self.model.workspaces_on(m) {
+                    self.relayout(ws);
+                }
+                self.gc();
+                Ok(Reply::text(match n {
+                    0 => {
+                        "nothing to spread: no workspace here holds more than one tile".to_string()
+                    }
+                    1 => "moved 1 window to a workspace of its own".to_string(),
+                    n => format!("spread {n} windows over this monitor's workspaces"),
+                }))
             }
             Action::Desk(d) => {
                 // Same as profiles: the daemon answers the CLI; keys

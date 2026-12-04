@@ -31,6 +31,8 @@ pub struct Config {
     pub layout: LayoutConfig,
     pub workspaces: Workspaces,
     pub restore: Restore,
+    pub desks: Desks,
+    pub profiles: Profiles,
     pub info: Info,
     pub rules: Vec<Rule>,
     #[serde(deserialize_with = "keys::de_keys")]
@@ -332,6 +334,57 @@ impl Default for Restore {
     }
 }
 
+/// `[desks]`: what happens when the set of monitors changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct Desks {
+    pub fewer_monitors: FewerMonitors,
+}
+
+/// What a monitor's leaving does to the windows it showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FewerMonitors {
+    /// Its workspaces fold into the remaining monitor's, and where that
+    /// piled tiles together they go one per workspace (by app when there
+    /// are more windows than workspaces); windows a saved desk does not
+    /// know go to free workspaces too.
+    #[default]
+    Spread,
+    /// Fold only: same-named workspaces merge and their tiles share the
+    /// screen, as before this option existed.
+    Keep,
+}
+
+/// `[profiles]`: the automatic ones the daemon saves on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Profiles {
+    /// Save the layout as an automatic profile this often, in minutes,
+    /// when it changed since the last one (0: never).
+    pub auto_every_min: u64,
+    /// How many automatic profiles to keep; older ones are deleted. A
+    /// profile you named is never touched.
+    pub auto_keep: usize,
+}
+
+impl Default for Profiles {
+    fn default() -> Self {
+        Profiles {
+            auto_every_min: 15,
+            auto_keep: 8,
+        }
+    }
+}
+
+impl Profiles {
+    /// `None` when automatic profiles are off.
+    pub fn auto_every(&self) -> Option<Duration> {
+        (self.auto_every_min > 0 && self.auto_keep > 0)
+            .then(|| Duration::from_secs(self.auto_every_min.saturating_mul(60)))
+    }
+}
+
 /// `[info]`: the on-demand sheet `info` opens.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
@@ -557,7 +610,26 @@ mod tests {
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
         assert_eq!(cfg.workspaces.names.len(), 9);
         assert!(cfg.restore.enabled && cfg.restore.launch_apps);
+        assert_eq!(cfg.desks.fewer_monitors, FewerMonitors::Spread);
+        assert_eq!(
+            cfg.profiles.auto_every(),
+            Some(Duration::from_secs(15 * 60))
+        );
+        assert_eq!(cfg.profiles.auto_keep, 8);
         assert_eq!(cfg.keys.preset, "tatami");
+    }
+
+    #[test]
+    fn desks_and_automatic_profiles_can_be_turned_off() {
+        let cfg = parse("[desks]\nfewer_monitors = \"keep\"\n[profiles]\nauto_every_min = 0\n");
+        assert_eq!(cfg.desks.fewer_monitors, FewerMonitors::Keep);
+        assert_eq!(cfg.profiles.auto_every(), None);
+        let cfg = parse("[profiles]\nauto_keep = 0\n");
+        assert_eq!(
+            cfg.profiles.auto_every(),
+            None,
+            "nothing kept, nothing saved"
+        );
     }
 
     #[test]

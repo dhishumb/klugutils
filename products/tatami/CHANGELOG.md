@@ -6,6 +6,16 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Unplugging monitors no longer piles their windows onto the laptop.** When a monitor left, its workspaces folded into the remaining monitor's same-named ones, so taking a laptop off a three-monitor desk put every split of all three into the laptop's workspaces, tiles too narrow to use, and closing windows was the only way out. Now, where the fold puts tiles from two monitors' workspaces into one, every tile on that monitor gets a workspace of its own (the one focused in each workspace stays put); when there are more tiles than free workspaces, each app gets one instead, and past the last workspace the rest share the visible one. Floating windows stay where they were, and the focused window's workspace is the one shown. On a desk with a saved layout, the windows it knows go back to their slots as before, and the ones opened since it was last used go to free workspaces instead of all into the visible one. A swap of one monitor for another, more monitors arriving, a lock and unlock, a start and a hot swap spread nothing. `[desks] fewer_monitors = "keep"` keeps the old fold.
+- **`tatami desk spread`** does the same by hand for the monitor you are on: no workspace keeps more than one tile (by app when there are too many). Not bound to a key; bind it in `config.toml` if you want one.
+- **Automatic profiles.** Every 15 minutes the layout is saved as a profile of its own, `auto/<date>-<time>` in UTC, when it changed since the last one; the newest 8 are kept, and a profile you named is never touched. The menu's Profiles section lists them under **Automatic** with their time, and `tatami profile list` after the named ones, marked `automatic`; `tatami profile restore auto/2026-12-04-2015` brings one back like any profile. `[profiles] auto_every_min` (0 turns it off) and `auto_keep` set the clock and the count.
+
+### Fixed
+
+- **A desk file that would not load is set aside once, and listing desks renames nothing.** Every listing of the saved desks (at start, on every dock and undock, `tatami desk list`) loaded each file and renamed one it could not read, so a bad file became `x.corrupt.json`, then `x.corrupt.corrupt.json` on the next listing, and so on; a set-aside file that did load was then listed as a desk of its own. A listing now only reads, skips a file set aside, and never renames anything; the load that is about to use a file still sets it aside, as `x.corrupt.json`, or `x.corrupt-2.json` rather than over an earlier one. Set-aside files are still forgotten after thirty days. Profiles set aside are no longer listed either.
+
 ## [1.7.3] - 2026-12-03
 
 ### Fixed

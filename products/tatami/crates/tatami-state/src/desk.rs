@@ -81,7 +81,8 @@ pub fn desk_name(names: &[&str]) -> String {
 
 /// Delete the desks in `dir` whose file is older than `keep_for`, except
 /// `present` (its file is rewritten with every save, but an idle machine
-/// may not save for weeks). Returns the ids forgotten.
+/// may not save for weeks). Files set aside as unreadable go by the same
+/// age and are never renamed. Returns the names forgotten.
 pub fn prune_desks(dir: &Path, keep_for: std::time::Duration, present: &str) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -110,9 +111,12 @@ pub fn prune_desks(dir: &Path, keep_for: std::time::Duration, present: &str) -> 
     out
 }
 
-/// Every saved desk in `dir`, most monitors first then by name; a file
-/// that does not parse is skipped (and logged by the daemon's load path
-/// when it is actually used).
+/// Every saved desk in `dir`, most monitors first then by name. Only
+/// reads: a file that does not parse is skipped (and set aside by the
+/// daemon's load when that desk is actually used), and a file already set
+/// aside is not a desk. Listing used to load, so every listing renamed a
+/// bad file once more (`x.corrupt.corrupt.json`), and a set-aside file
+/// that did parse was listed as a desk of its own.
 pub fn list_desks(dir: &Path) -> Vec<DeskInfo> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -121,10 +125,10 @@ pub fn list_desks(dir: &Path) -> Vec<DeskInfo> {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.extension()?.to_str()? != "json" {
+            if p.extension()?.to_str()? != "json" || store::is_set_aside(&p) {
                 return None;
             }
-            let s = store::load(&p).ok()??;
+            let s = store::read(&p).ok()??;
             let mut info = s.desk_info();
             // The file name is the id the daemon wrote it under; trust it
             // over a recomputation so a hand-copied file still lists.
@@ -224,6 +228,51 @@ mod tests {
         assert_eq!(list[0].name, "2 monitors: Left, Right");
         assert_eq!(list[0].id, two.desk_id());
         assert_eq!(list[1].monitors, 1);
+        assert!(dir.join("junk.json").exists(), "a listing renames nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listing_never_sets_aside_and_never_lists_what_was() {
+        // Every listing used to load each file and rename a bad one once
+        // more, so a home Mac collected `x.corrupt.corrupt.corrupt.json`,
+        // and a set-aside file that parsed was listed as a desk of its
+        // own.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::write(p.join("aaaaaaaaaaaaaaaa.json"), "{ not json").unwrap();
+        let good = SavedState {
+            version: 1,
+            saved_at: "t".into(),
+            model: "per-monitor".into(),
+            focused_monitor: None,
+            monitors: vec![mon("u1", "Only", 0.0)],
+        };
+        store::save(&p.join("bbbbbbbbbbbbbbbb.corrupt.json"), &good).unwrap();
+        for _ in 0..3 {
+            assert!(list_desks(p).is_empty());
+        }
+        let mut names: Vec<String> = std::fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["aaaaaaaaaaaaaaaa.json", "bbbbbbbbbbbbbbbb.corrupt.json"]
+        );
+        // Old enough, a set-aside file is pruned like any other.
+        let f = p.join("bbbbbbbbbbbbbbbb.corrupt.json");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let gone = prune_desks(p, std::time::Duration::from_secs(30 * 24 * 3600), "x");
+        assert_eq!(gone, ["bbbbbbbbbbbbbbbb.corrupt"]);
+        assert!(p.join("aaaaaaaaaaaaaaaa.json").exists());
     }
 }

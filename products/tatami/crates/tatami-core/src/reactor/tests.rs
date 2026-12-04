@@ -1771,12 +1771,20 @@ fn a_laptop_carried_to_another_desk_spreads_its_monitors_across_the_new_ones() {
     );
 }
 
+fn cfg_keep() -> Config {
+    let mut c = cfg();
+    c.desks.fewer_monitors = tatami_config::FewerMonitors::Keep;
+    c
+}
+
 #[test]
 fn removed_monitor_merges_its_workspace_into_the_remaining_one() {
-    let (mut t, h) = setup(
+    // `fewer_monitors = "keep"`: the fold alone, as before the spread.
+    let (f, h) = fake_with(
         vec![mon("m1", 0.0), mon("m2", W)],
         &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
     );
+    let mut t = start(f, cfg_keep(), None);
     t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(t.r.order.len(), 1);
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
@@ -1784,6 +1792,286 @@ fn removed_monitor_merges_its_workspace_into_the_remaining_one() {
     assert!(t.broadcasts().contains(&IpcEvent::MonitorsChanged {
         monitors: vec!["m1".into()]
     }));
+}
+
+impl T {
+    fn ws_of(&self, h: WindowHandle) -> crate::WorkspaceId {
+        self.r.wins[self.r.by_handle[&h]].ws
+    }
+
+    /// Tiled windows in `ws`, in tree order.
+    fn tiles_in(&self, ws: crate::WorkspaceId) -> Vec<WindowHandle> {
+        self.r
+            .ws_windows(ws)
+            .into_iter()
+            .filter(|&id| self.r.wins[id].leaf.is_some())
+            .map(|id| self.r.wins[id].w.handle)
+            .collect()
+    }
+
+    fn desk_change_spread(&self) -> Option<bool> {
+        self.out.iter().rev().find_map(|o| match o {
+            Outcome::DeskChanged { spread, .. } => Some(*spread),
+            _ => None,
+        })
+    }
+
+    /// Bring a new window of `bundle` up at `x` (its app started if new).
+    fn open(&mut self, bundle: &str, title: &str, x: f64) -> WindowHandle {
+        let pid = self
+            .r
+            .apps
+            .iter()
+            .find_map(|(&pid, a)| (a.info.bundle_id.as_deref() == Some(bundle)).then_some(pid));
+        let pid = match pid {
+            Some(p) => p,
+            None => self.fake().add_app(bundle, &bundle.replace("com.", "")),
+        };
+        let h = self
+            .fake()
+            .add_window(pid, title, r(x, 100.0, 300.0, 300.0));
+        self.settle();
+        h
+    }
+}
+
+/// Three monitors, each with its first workspace split (the laptop's
+/// two tiles, w1's three, w2's one) and a float on w1; `d` (on w1) has
+/// the focus.
+fn three_monitors_split(c: Config) -> (T, Vec<WindowHandle>) {
+    let mut c = c;
+    c.rules = vec![Rule {
+        app_id: Some("com.float".into()),
+        float: true,
+        ..Rule::default()
+    }];
+    let (f, h) = fake_with(
+        vec![mon("lap", 0.0), mon("w1", W), mon("w2", 2.0 * W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", W + 0.0),
+            win("com.d", "d", W + 300.0),
+            win("com.e", "e", W + 600.0),
+            win("com.f", "f", 2.0 * W),
+            win("com.float", "g", W + 100.0),
+        ],
+    );
+    let mut t = start(f, c, None);
+    t.focus(h[3]);
+    t.out.clear();
+    (t, h)
+}
+
+#[test]
+fn three_monitors_folding_onto_a_laptop_leave_one_window_per_workspace() {
+    // The user's undock: three monitors' split workspaces folded into
+    // the laptop's, six tiles side by side on one small screen, and the
+    // only way out was to close windows. Each tile now has a workspace
+    // of its own; the focused one shows, filling the screen.
+    let (mut t, h) = three_monitors_split(cfg());
+    let lap = t.mon_id("lap");
+    assert_eq!(
+        t.tiles_in(t.ws_of(h[2])).len(),
+        3,
+        "w1's workspace is split"
+    );
+    t.replug(vec![mon("lap", 0.0)]);
+    assert_eq!(t.desk_change_spread(), Some(true));
+    let tiles = [h[0], h[1], h[2], h[3], h[4], h[5]];
+    let mut seen = Vec::new();
+    for &w in &tiles {
+        let ws = t.ws_of(w);
+        assert_eq!(t.tiles_in(ws), [w], "{w:?} is alone on its workspace");
+        assert_eq!(t.r.ws_monitor(ws), lap);
+        assert!(!seen.contains(&ws));
+        seen.push(ws);
+    }
+    assert_eq!(t.r.model.visible_on(lap), Some(t.ws_of(h[3])), "d shows");
+    assert_eq!(t.focused(), Some(h[3]));
+    assert_eq!(t.frame(h[3]), r(0.0, 0.0, W, H), "and has the screen");
+    let g = t.r.by_handle[&h[6]];
+    assert_eq!(t.r.wins[g].w.kind, WindowKind::Floating, "the float stays");
+    assert_eq!(t.r.wins.len(), 7, "nothing lost");
+}
+
+#[test]
+fn more_tiles_than_workspaces_are_grouped_by_app_and_none_is_lost() {
+    let mut c = cfg();
+    c.workspaces.names = vec!["1".into(), "2".into(), "3".into()];
+    let (f, h) = fake_with(
+        vec![mon("lap", 0.0), mon("w1", W)],
+        &[
+            win("com.a", "a1", 0.0),
+            win("com.b", "b1", 400.0),
+            win("com.a", "a2", W),
+            win("com.c", "c1", W + 300.0),
+            win("com.d", "d1", W + 600.0),
+        ],
+    );
+    let mut t = start(f, c, None);
+    t.focus(h[0]);
+    t.replug(vec![mon("lap", 0.0)]);
+    let lap = t.mon_id("lap");
+    assert_eq!(t.r.wins.len(), 5);
+    for &w in &h {
+        let id = t.r.by_handle[&w];
+        assert!(t.r.wins[id].leaf.is_some(), "{w:?} is still a tile");
+        assert_eq!(t.r.ws_monitor(t.ws_of(w)), lap);
+    }
+    assert_eq!(
+        t.ws_of(h[0]),
+        t.ws_of(h[2]),
+        "an app's windows stay together"
+    );
+    let groups = [t.ws_of(h[0]), t.ws_of(h[1]), t.ws_of(h[3])];
+    assert!(
+        groups[0] != groups[1] && groups[1] != groups[2] && groups[0] != groups[2],
+        "the first three apps get a workspace each"
+    );
+    assert_eq!(t.r.model.workspaces_on(lap).len(), 3);
+    assert_eq!(t.r.model.visible_on(lap), Some(t.ws_of(h[0])));
+}
+
+#[test]
+fn keep_folds_three_monitors_as_before() {
+    let (mut t, h) = three_monitors_split(cfg_keep());
+    t.replug(vec![mon("lap", 0.0)]);
+    assert_eq!(t.desk_change_spread(), Some(false));
+    let ws = t.ws_of(h[0]);
+    assert_eq!(
+        t.tiles_in(ws),
+        [h[0], h[1], h[2], h[3], h[4], h[5]],
+        "every tile in the laptop's first workspace"
+    );
+    let mut x = 0.0;
+    for (i, &w) in h[..6].iter().enumerate() {
+        let f = t.frame(w);
+        assert!(
+            (f.x - x).abs() < 1.0 && (f.w - W / 6.0).abs() < 3.0,
+            "{i}: a sixth of the laptop each: {f:?}"
+        );
+        x = f.x + f.w;
+    }
+}
+
+#[test]
+fn a_saved_desk_puts_back_what_it_knows_and_spreads_the_rest() {
+    // On the laptop alone a and b were arranged and the desk saved; at
+    // the desk c, d and e were opened on the monitors. Unplugged, the
+    // laptop's desk is restored: a and b in their slots, and the three
+    // it never knew in free workspaces of their own, not piled in with a.
+    let (f, h) = fake_with(
+        vec![mon("lap", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace 2");
+    t.ok("workspace 1");
+    let saved = t.r.snapshot();
+    let laptop = saved.desk_id();
+    t.replug(vec![mon("lap", 0.0), mon("w1", W), mon("w2", 2.0 * W)]);
+    assert_eq!(t.desk_change_spread(), Some(false), "monitors arriving");
+    let c = t.open("com.c", "c", W + 100.0);
+    let d = t.open("com.d", "d", W + 500.0);
+    let e = t.open("com.e", "e", 2.0 * W + 100.0);
+    assert_eq!(t.ws_of(c), t.ws_of(d), "c and d split w1");
+    t.focus(h[0]);
+    t.r.set_desks(vec![saved.desk_info()]);
+    t.out.clear();
+    t.replug(vec![mon("lap", 0.0)]);
+    let spread = t.desk_change_spread().expect("desk changed");
+    assert!(spread);
+    // What the daemon does with `Outcome::DeskChanged`.
+    let out = t.r.restore_desk(saved, spread, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert_eq!(t.r.desk_id(), laptop);
+    let lap = t.mon_id("lap");
+    let name = |t: &T, w| t.r.ws_name(t.ws_of(w)).to_string();
+    assert_eq!(name(&t, h[0]), "1", "a in its saved slot");
+    assert_eq!(name(&t, h[1]), "2", "b in its saved slot");
+    for w in [h[0], h[1], c, d, e] {
+        assert_eq!(t.tiles_in(t.ws_of(w)), [w], "{w:?} alone");
+        assert_eq!(t.r.ws_monitor(t.ws_of(w)), lap);
+    }
+    assert_eq!(t.visible_name("lap"), "1", "the saved desk's own workspace");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+}
+
+#[test]
+fn the_same_number_of_monitors_more_of_them_or_a_lock_spread_nothing() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", W),
+            win("com.d", "d", W + 400.0),
+        ],
+    );
+    let split = |t: &T| {
+        (
+            t.tiles_in(t.ws_of(h[0])) == [h[0], h[1]],
+            t.tiles_in(t.ws_of(h[2])) == [h[2], h[3]],
+        )
+    };
+    assert_eq!(split(&t), (true, true));
+    // A lock: no screens, then the same ones.
+    t.replug(Vec::new());
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    assert_eq!(t.desk_change_spread(), None, "not a desk change");
+    assert_eq!(split(&t), (true, true));
+    // A resolution change.
+    let mut wide = mon("m2", W);
+    wide.frame.w = 1200.0;
+    wide.visible.w = 1200.0;
+    t.replug(vec![mon("m1", 0.0), wide]);
+    assert_eq!(split(&t), (true, true));
+    // One monitor swapped for another (a dock swap).
+    t.replug(vec![mon("m1", 0.0), mon("m3", W)]);
+    assert_eq!(t.desk_change_spread(), Some(false));
+    assert_eq!(split(&t), (true, true));
+    // One more.
+    t.replug(vec![mon("m1", 0.0), mon("m3", W), mon("m4", 2.0 * W)]);
+    assert_eq!(t.desk_change_spread(), Some(false));
+    assert_eq!(split(&t), (true, true));
+}
+
+#[test]
+fn desk_spread_gives_a_crowded_workspace_s_tiles_one_each() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 200.0),
+            win("com.c", "c", 400.0),
+            win("com.d", "d", 600.0),
+        ],
+    );
+    t.focus(h[1]);
+    let ws1 = t.ws_of(h[1]);
+    assert_eq!(t.tiles_in(ws1).len(), 4);
+    let resp = t.run("desk spread");
+    assert!(resp.ok, "{}", resp.error);
+    assert_eq!(
+        resp.stdout,
+        "spread 3 windows over this monitor's workspaces"
+    );
+    assert_eq!(t.tiles_in(ws1), [h[1]], "the focused one stays");
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H));
+    let names: Vec<String> = [h[0], h[2], h[3]]
+        .iter()
+        .map(|&w| {
+            assert_eq!(t.tiles_in(t.ws_of(w)), [w]);
+            t.r.ws_name(t.ws_of(w)).to_string()
+        })
+        .collect();
+    assert_eq!(names, ["2", "3", "4"]);
+    let again = t.run("desk spread");
+    assert!(again.ok && again.stdout.starts_with("nothing to spread"));
 }
 
 #[test]
@@ -1865,15 +2153,20 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
         .out
         .iter()
         .find_map(|o| match o {
-            Outcome::DeskChanged { from, saved, to } if from == &home && to == &work => {
-                saved.clone()
-            }
+            Outcome::DeskChanged {
+                from, saved, to, ..
+            } if from == &home && to == &work => saved.clone(),
             _ => None,
         })
         .expect("desk change filed");
     assert_eq!(filed.monitors.len(), 2);
     assert_eq!(filed.desk_id(), home);
-    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H), "c folded onto m1");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps m1");
+    assert_ne!(
+        t.ws_of(h[1]),
+        t.ws_of(h[0]),
+        "c folded onto m1, on a workspace of its own"
+    );
     t.out.clear();
 
     // Dock again: the daemon is told, and hands the filed layout back.
@@ -1883,7 +2176,7 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
         Outcome::DeskChanged { from, to, .. } if from == &work && to == &home
     )));
     t.calls();
-    let out = t.r.restore_desk(*filed, t.now);
+    let out = t.r.restore_desk(*filed, false, t.now);
     t.out.extend(out);
     t.settle();
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a alone on m1 again");
@@ -1931,7 +2224,14 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
     // onto it. With `new_window = "own"` each app then gets a workspace
     // to itself, its windows tiled together there, instead of every
     // window tiling into one; a desk that was saved is left to the
-    // daemon to restore.
+    // daemon to restore. (`fewer_monitors = "keep"`: the spread, the
+    // default, gives every tile a workspace of its own whatever
+    // `new_window` says.)
+    let own = || {
+        let mut c = cfg_own();
+        c.desks.fewer_monitors = tatami_config::FewerMonitors::Keep;
+        c
+    };
     let wins = || {
         [
             win("com.a", "a", 0.0),
@@ -1941,7 +2241,7 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
         ]
     };
     let (f, h) = fake_with(vec![mon("m1", 0.0), mon("m2", W)], &wins());
-    let mut t = start(f, cfg_own(), None);
+    let mut t = start(f, own(), None);
     let m1 = t.mon_id("m1");
     t.focus(h[0]);
     t.replug(vec![mon("m1", 0.0)]);
@@ -1967,7 +2267,7 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
     assert_eq!(t.frame(h[2]), r(500.0, 0.0, 500.0, H));
 
     let (f, h) = fake_with(vec![mon("m1", 0.0), mon("m2", W)], &wins());
-    let mut t = start(f, cfg_own(), None);
+    let mut t = start(f, own(), None);
     t.r.set_desks(vec![tatami_state::DeskInfo {
         id: tatami_state::desk_id_of(&["m1"]),
         name: "1 monitor: Display m1".into(),
@@ -1998,7 +2298,7 @@ fn a_desk_restore_drops_slots_for_apps_that_are_gone_at_once() {
         window.cg_id = None;
     }
     children.push(ghost);
-    let out = t.r.restore_desk(saved, t.now);
+    let out = t.r.restore_desk(saved, false, t.now);
     t.out.extend(out);
     t.settle();
     assert!(!t.calls().iter().any(|c| matches!(c, FakeCall::Launch(_))));
@@ -2027,6 +2327,29 @@ fn the_menu_lists_profiles_desks_first_with_the_present_one_checked() {
     );
     let del = menu.iter().find(|m| m.title == "Delete profile").unwrap();
     assert_eq!(del.children[0].command, ["profile", "delete", "work"]);
+    // The automatic ones: in a submenu of their own, by time, and never
+    // offered for deletion beside the ones the user named.
+    t.r.set_profiles(vec![
+        "work".into(),
+        "auto/2026-12-04-2030".into(),
+        "auto/2026-12-04-2015".into(),
+    ]);
+    let menu = t.r.menu_items();
+    let auto = menu.iter().find(|m| m.title == "Automatic").unwrap();
+    assert_eq!(auto.children.len(), 2);
+    assert_eq!(auto.children[0].title, "automatic, 2026-12-04 20:30 UTC");
+    assert_eq!(
+        auto.children[0].command,
+        ["profile", "restore", "auto/2026-12-04-2030"]
+    );
+    let del = menu.iter().find(|m| m.title == "Delete profile").unwrap();
+    assert_eq!(del.children.len(), 1);
+    assert!(
+        !menu
+            .iter()
+            .any(|m| m.command == ["profile", "restore", "auto/2026-12-04-2015"]),
+        "not among the named ones"
+    );
     // "Save profile…" asks for the name on the sheet; typed keys are the
     // name, Enter saves under it, and the sheet goes away.
     t.ok("profile save-as");
@@ -4521,7 +4844,7 @@ fn a_change_of_desk_brings_fullscreen_windows_onto_the_desktop() {
         },
     );
     t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
-    let out = t.r.restore_desk(*filed, t.now);
+    let out = t.r.restore_desk(*filed, false, t.now);
     t.out.extend(out);
     t.settle();
     assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);

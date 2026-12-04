@@ -14,6 +14,7 @@ mod launchd;
 mod logtrim;
 mod os;
 mod signals;
+mod snapshots;
 mod watch;
 
 use std::cell::RefCell;
@@ -84,6 +85,8 @@ struct Daemon {
     last_periodic: Instant,
     last_log_trim: Instant,
     last_saved: Vec<u8>,
+    /// Automatic profiles (`[profiles] auto_every_min`).
+    snapshots: snapshots::Snapshots,
     tap_installed: bool,
     /// Set by outcomes; acted on by `step` after the borrow is released.
     want_reload: bool,
@@ -281,6 +284,11 @@ fn main() {
         }
     }
     refresh_profiles(&mut reactor);
+    let snapshots = snapshots::Snapshots::new(
+        tatami_state::profiles_dir(),
+        reactor.config().profiles.auto_every(),
+        now,
+    );
     let daemon = Rc::new(RefCell::new(Daemon {
         reactor,
         main_loop: main_loop.clone(),
@@ -295,6 +303,7 @@ fn main() {
         last_periodic: now,
         last_log_trim: now,
         last_saved: Vec::new(),
+        snapshots,
         tap_installed: false,
         want_reload: false,
         want_exit: false,
@@ -626,6 +635,8 @@ fn handle_request(
             Err(e) => (Response::err(0, e.to_string()), Vec::new()),
         },
         Some("desk") => match Action::parse(args) {
+            // The live layout only: the reactor's, after the pointer.
+            Ok(Action::Desk(DeskCmd::Spread)) => r.handle_request(args, now),
             Ok(Action::Desk(c)) => desk(r, c, now),
             Ok(_) => (Response::err(0, "desk: unexpected parse"), Vec::new()),
             Err(e) => (Response::err(0, e.to_string()), Vec::new()),
@@ -700,7 +711,7 @@ fn desk(r: &mut Reactor<Backend>, cmd: DeskCmd, now: Instant) -> (Response, Vec<
             match tatami_state::load(&path) {
                 Ok(Some(s)) => {
                     let (n, name) = (s.window_count(), s.desk_name());
-                    let out = r.restore_desk(s, now);
+                    let out = r.restore_desk(s, false, now);
                     (
                         Response::ok(0, format!("restoring {n} windows of desk {name}")),
                         out,
@@ -724,15 +735,22 @@ fn desk(r: &mut Reactor<Backend>, cmd: DeskCmd, now: Instant) -> (Response, Vec<
                 ),
             }
         }
+        // The reactor's own (no file, only the live layout): the socket
+        // and keys reach it there; this is for any other caller.
+        DeskCmd::Spread => {
+            let (res, out) = r.run_actions(&[Action::Desk(DeskCmd::Spread)], now);
+            let resp = match res {
+                Ok(text) => Response::ok(0, text),
+                Err(e) => Response::err(0, e),
+            };
+            (resp, out)
+        }
     }
 }
 
-/// The named profiles, as the reactor's menu shows them.
+/// The profiles, named then automatic, as the reactor's menu shows them.
 fn refresh_profiles(r: &mut Reactor<Backend>) {
-    let names = tatami_state::list_profiles(&tatami_state::profiles_dir())
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+    let (_, names) = snapshots::profile_listing(&tatami_state::profiles_dir());
     r.set_profiles(names);
 }
 
@@ -747,6 +765,17 @@ fn profile(r: &mut Reactor<Backend>, cmd: ProfileCmd, now: Instant) -> (Response
         ),
         ProfileCmd::Save(name) => {
             let name = name.unwrap_or_else(timestamp_name);
+            if tatami_state::is_auto(&name) {
+                return (
+                    Response::err(
+                        0,
+                        format!(
+                            "`{name}`: auto/ is the automatic profiles' folder; pick another name"
+                        ),
+                    ),
+                    Vec::new(),
+                );
+            }
             let Some(path) = tatami_state::profile_path(&name) else {
                 return (
                     Response::err(0, format!("bad profile name `{name}`")),
@@ -789,10 +818,10 @@ fn profile(r: &mut Reactor<Backend>, cmd: ProfileCmd, now: Instant) -> (Response
             }
         }
         ProfileCmd::List => {
-            let list = tatami_state::list_profiles(&dir);
-            let text: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
-            let data = serde_json::json!(text);
-            (Response::with_data(0, text.join("\n"), data), Vec::new())
+            let (lines, names) = snapshots::profile_listing(&dir);
+            let data = serde_json::json!(names);
+            r.set_profiles(names);
+            (Response::with_data(0, lines.join("\n"), data), Vec::new())
         }
         ProfileCmd::Delete(name) => {
             let Some(path) = tatami_state::profile_path(&name) else {
@@ -1030,7 +1059,12 @@ impl Daemon {
                 }
                 // A dock or undock: file the desk we left, bring back the
                 // one we are on if it was ever saved.
-                Outcome::DeskChanged { from, saved, to } => {
+                Outcome::DeskChanged {
+                    from,
+                    saved,
+                    to,
+                    spread,
+                } => {
                     match saved.map(|s| file_desk(&from, *s)) {
                         Some(Ok(name)) => tracing::info!("desk {from} ({name}) filed"),
                         Some(Err(e)) => tracing::warn!("desk {from} not filed: {e}"),
@@ -1049,7 +1083,7 @@ impl Daemon {
                                 s.desk_name(),
                                 s.window_count()
                             );
-                            let more = self.reactor.restore_desk(s, now);
+                            let more = self.reactor.restore_desk(s, spread, now);
                             self.handle_outcomes(more, now);
                         }
                         Some(Err(e)) => tracing::warn!("desk {to} not loaded: {e}"),
@@ -1168,7 +1202,38 @@ impl Daemon {
         } else {
             due = Some(due.map_or(trim, |d| d.min(trim)));
         }
+        self.snapshot_if_due(now);
+        if let Some(t) = self.snapshots.due() {
+            due = Some(due.map_or(t, |d| d.min(t)));
+        }
         self.main_loop.set_timer(due);
+    }
+
+    /// An automatic profile when one is due (`snapshots.rs`).
+    fn snapshot_if_due(&mut self, now: Instant) {
+        let cfg = self.reactor.config().profiles;
+        self.snapshots.configure(cfg.auto_every(), now);
+        if self.snapshots.due().is_none_or(|t| t > now) {
+            return;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let reactor = &self.reactor;
+        // Without Accessibility the daemon has seen no window.
+        let take = || reactor.trusted().then(|| reactor.snapshot());
+        match self.snapshots.tick(now, take, cfg.auto_keep, secs) {
+            Some(snapshots::Took::Saved { name, pruned }) => {
+                tracing::info!("profile {name} saved automatically");
+                for p in pruned {
+                    tracing::debug!("automatic profile {p} deleted (auto_keep)");
+                }
+                refresh_profiles(&mut self.reactor);
+            }
+            Some(snapshots::Took::Failed(e)) => tracing::warn!("automatic profile not saved: {e}"),
+            Some(snapshots::Took::Unchanged | snapshots::Took::Empty) | None => {}
+        }
     }
 
     /// Linux: returns only on failure (a successful exec never comes
@@ -1360,22 +1425,8 @@ fn rfc3339_at(t: std::time::SystemTime) -> String {
     let secs = t
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Civil-from-days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+        .unwrap_or(0);
+    snapshots::rfc3339(secs)
 }
 
 #[cfg(test)]

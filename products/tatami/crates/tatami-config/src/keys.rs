@@ -500,6 +500,7 @@ pub fn command_words(a: &Action) -> String {
             DeskCmd::Save => "desk save".into(),
             DeskCmd::Restore(id) => format!("desk restore {id}"),
             DeskCmd::Delete(id) => format!("desk delete {id}"),
+            DeskCmd::Spread => "desk spread".into(),
         },
         Action::Profile(c) => match c {
             ProfileCmd::Save(None) => "profile save".into(),

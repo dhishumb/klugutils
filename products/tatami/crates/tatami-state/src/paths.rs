@@ -50,18 +50,39 @@ pub fn desk_path(id: &str) -> Option<PathBuf> {
 }
 
 /// Profile names are plain file stems; anything with a separator or a
-/// leading dot is refused so a name can never escape the directory.
+/// leading dot is refused so a name can never escape the directory. The
+/// one exception is an automatic profile, `auto/<stem>` (`auto.rs`),
+/// whose stem obeys the same rule.
 pub fn profile_path(name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
-        return None;
-    }
-    Some(profiles_dir().join(format!("{name}.json")))
+    let plain = |n: &str| !n.is_empty() && !n.starts_with('.') && !n.contains(['/', '\\']);
+    let rel = match name.split_once('/') {
+        Some((dir, stem)) if dir == crate::auto::AUTO_DIR && plain(stem) => name,
+        Some(_) => return None,
+        None if plain(name) => name,
+        None => return None,
+    };
+    Some(profiles_dir().join(format!("{rel}.json")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use klug_paths::MapEnv;
+
+    #[test]
+    fn profile_names_stay_in_their_folder_and_auto_has_one_of_its_own() {
+        let dir = profiles_dir();
+        assert_eq!(profile_path("work"), Some(dir.join("work.json")));
+        assert_eq!(
+            profile_path("auto/2026-12-04-2015"),
+            Some(dir.join("auto").join("2026-12-04-2015.json"))
+        );
+        for bad in [
+            "", ".x", "a/b", "auto/", "auto/.x", "auto/a/b", "../x", "a\\b",
+        ] {
+            assert_eq!(profile_path(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn the_state_dir_moves_with_the_data_folder() {

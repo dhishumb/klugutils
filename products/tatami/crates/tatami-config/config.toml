@@ -41,6 +41,13 @@ launch_apps = true           # relaunch apps that were running but are not now
 timeout_s = 60               # stop waiting for a relaunched app's windows after this long
 ignore = []                  # bundle ids (X11: window classes) never relaunched
 
+[desks]
+fewer_monitors = "spread"    # a monitor unplugged: tiles it piled onto another go one per workspace; "keep" only folds
+
+[profiles]
+auto_every_min = 15          # save the layout as an automatic profile this often when it changed (0: never)
+auto_keep = 8                # automatic profiles kept (the oldest go; a profile you named never does)
+
 [info]
 command = ""                 # `info` (alt+i) shows this command's output on the sheet, one "label<TAB>value" row per line
 refresh_ms = 2000            # and runs it again this often while the sheet is open (0: once)

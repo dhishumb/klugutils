@@ -24,8 +24,10 @@ What it does differently from AeroSpace:
   readable JSON a second after every change. On start, missing apps are
   relaunched and their windows slotted back as they appear. Each set of
   monitors (a desk) keeps its own layout: unplug at work, plug in at
-  home, and each arrangement comes back. Named profiles too, from the
-  menu.
+  home, and each arrangement comes back; unplugged down to the laptop,
+  windows the monitors showed get a workspace each instead of piling
+  into one. Named profiles too, from the menu, and an automatic one
+  every 15 minutes when the layout changed.
 
 ## Linux (X11)
 
@@ -159,6 +161,13 @@ launch_apps = true
 timeout_s = 60
 ignore = []                    # bundle ids never relaunched
 
+[desks]
+fewer_monitors = "spread"      # tiles an unplug piled together go one per workspace; "keep" only folds
+
+[profiles]
+auto_every_min = 15            # an automatic profile this often when the layout changed (0: off)
+auto_keep = 8                  # the newest kept; named profiles are never touched
+
 [[rules]]                      # yours are checked first; built-in rules float System Settings,
 app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digital Color Meter, Picture in Picture
 float = true                   # or workspace = "3", or ignore = true
@@ -183,9 +192,11 @@ Any command you can bind, you can run: `tatami focus left`,
 Names follow AeroSpace. Plus:
 
 - `tatami profile save [name]` / `restore <name>` / `list` / `delete <name>`
-  (the menu's Profiles section)
+  (the menu's Profiles section; the automatic ones are `auto/<time>`)
 - `tatami desk list` / `restore <id>` / `delete <id>`: one layout per set
   of monitors, switched automatically on a dock or undock
+- `tatami desk spread`: the focused monitor's tiles one per workspace,
+  as an unplug does (`[desks] fewer_monitors`)
 - `tatami subscribe workspace focus mode` streams JSON lines (for
   sketchybar and friends; `--all` for every topic)
 - `tatami ping` reports version, Accessibility, window and workspace counts

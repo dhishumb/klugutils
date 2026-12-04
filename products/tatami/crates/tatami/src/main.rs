@@ -242,6 +242,7 @@ Commands are the same words you bind in config.toml: focus left, move right,
 workspace 3, move-node-to-workspace 3, layout tiles horizontal vertical,
 fullscreen, resize width +50, list-windows --json, reload-config,
 profile save <name>, profile restore <name>, desk list|save|restore|delete <id>,
+desk spread (the focused monitor's windows one per workspace),
 ping, quit,
 hot-swap (replace the running daemon with the installed build, in place),
 edit-config (open config.toml, writing the template first if needed) ...
