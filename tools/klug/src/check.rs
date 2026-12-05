@@ -10,8 +10,15 @@
 //!    the product's own answer, or the kernel's `(deleted)`; "cannot tell"
 //!    where there is no reliable signal, never a guess);
 //! 3. **the folder in use is the new one**: an old folder beside
-//!    `<root>/data/<t>` is named, with whether it looks in use;
+//!    `<root>/data/<t>` is named, with whether it looks in use; one that
+//!    still holds the files while `<root>/data/<t>` is not there is named
+//!    with the way to move it (moving old folders ended with the
+//!    `last-migrate` tag, src/migrate.rs);
 //! 4. **the installed version is the pin**.
+//!
+//! And once for the machine: `<root>/recovery.pub`, the recovery recipient
+//! every product reads, is there when the old
+//! `~/.config/dhishumb/recovery.pub` is.
 //!
 //! By hand it only reports: one line per product, and per finding a plain
 //! line and one `fix:` line. Exit 0 when nothing is found, 1 when something
@@ -23,6 +30,8 @@
 //!   or command klug can attribute to itself, is moved (one rename, same
 //!   disk) to `<root>/aside/<t>-<date>-<time>/`, never deleted, once nothing
 //!   of the product runs on it. No question;
+//! - a missing `<root>/recovery.pub` is copied from the old one (its mode
+//!   kept; the old one is never removed). No question;
 //! - Tatami on Linux, the X session itself, is only ever switched in place
 //!   by its installer (no question); Ply's plyd gets Ply's own restart
 //!   question (src/plyrestart.rs), which says what ends;
@@ -76,6 +85,9 @@ pub enum Repair {
     Swap,
     /// Restart the running one onto the installed build.
     Restart(Restart),
+    /// Copy `from` to `to` (a new file; `from`'s mode), never removing
+    /// `from`: the recovery recipient.
+    Copy { from: PathBuf, to: PathBuf },
 }
 
 /// A restart.
@@ -207,6 +219,7 @@ fn to_json(c: &Checked) -> serde_json::Value {
                 Repair::Aside { .. } => "aside",
                 Repair::Swap => "swap",
                 Repair::Restart(_) => "restart",
+                Repair::Copy { .. } => "copy",
             },
         })).collect::<Vec<_>>(),
         "cannot_tell": c.unknown,
@@ -217,11 +230,20 @@ fn to_json(c: &Checked) -> serde_json::Value {
 /// fix, and what klug cannot tell.
 pub fn show(out: &mut dyn Write, checked: &[Checked]) -> Result<()> {
     for c in checked {
-        let v = c.installed.as_deref().unwrap_or("not installed");
+        // The machine-wide row (the recovery recipient) has no version.
+        let v = if c.pin.is_empty() {
+            ""
+        } else {
+            c.installed.as_deref().unwrap_or("not installed")
+        };
         if c.findings.is_empty() {
             writeln!(out, "{:<8} ok  {v}", c.name).map_err(w)?;
         } else {
-            writeln!(out, "{:<8} {v}:", c.name).map_err(w)?;
+            if v.is_empty() {
+                writeln!(out, "{}:", c.name).map_err(w)?;
+            } else {
+                writeln!(out, "{:<8} {v}:", c.name).map_err(w)?;
+            }
             for f in &c.findings {
                 writeln!(out, "  {}", f.what).map_err(w)?;
                 writeln!(out, "    fix: {}", f.fix).map_err(w)?;
@@ -299,7 +321,82 @@ pub fn gather(ctx: &Ctx, m: &Manifest, reg: &Registry, names: &[String]) -> Vec<
         pin(&mut c, n, t);
         v.push(c);
     }
+    if let Some(c) = recovery_pub(ctx) {
+        v.push(c);
+    }
     v
+}
+
+/// The recovery recipient: `<root>/recovery.pub` missing while the old
+/// `~/.config/dhishumb/recovery.pub` is a file. Every product reads only
+/// the first now (shared/klug-paths `recovery_pub`), so the old one is
+/// copied there (its mode kept), never removed.
+fn recovery_pub(ctx: &Ctx) -> Option<Checked> {
+    let (old, new) = layout::recovery_pub(ctx);
+    let old = old.filter(|o| o.is_file())?;
+    if new.symlink_metadata().is_ok() {
+        return None;
+    }
+    let h = &ctx.home;
+    Some(Checked {
+        name: "recovery.pub".to_string(),
+        findings: vec![Finding {
+            what: format!(
+                "{} is not there, and {} is: the products read only the first, so their keys are not sealed to your recovery key",
+                tilde(&new, h),
+                tilde(&old, h)
+            ),
+            fix: format!("cp -p '{}' '{}'", old.display(), new.display()),
+            repair: Repair::Copy {
+                from: old.clone(),
+                to: new,
+            },
+        }],
+        ..Checked::default()
+    })
+}
+
+/// [`Repair::Copy`]: `from` to a temp file beside `to` with `from`'s mode,
+/// then renamed into place; never over an existing `to`.
+fn copy_file(ctx: &Ctx, from: &Path, to: &Path) -> std::result::Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let h = &ctx.home;
+    if to.symlink_metadata().is_ok() {
+        return Err(format!("{} is there now", tilde(to, h)));
+    }
+    let mode = std::fs::metadata(from)
+        .map_err(|e| format!("{}: {e}", tilde(from, h)))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let bytes = std::fs::read(from).map_err(|e| format!("{}: {e}", tilde(from, h)))?;
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", tilde(dir, h)))?;
+    }
+    let tmp = to.with_file_name(format!(".recovery.pub.{}", std::process::id()));
+    let r = (|| {
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        std::fs::hard_link(&tmp, to)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    r.map_err(|e| format!("{}: {e}", tilde(to, h)))?;
+    Ok(format!(
+        "recovery.pub: copied {} to {} (mode {mode:o}; the old one is kept)",
+        tilde(from, h),
+        tilde(to, h)
+    ))
+}
+
+/// Whether `p` is a place this run may look at for copies or change: any
+/// place on a real run; under a scratch run (KLUG_SCRATCH=1) only the
+/// scratch HOME and klug's root. A scratch HOME on the user's Mac shares
+/// /Applications, /usr/local/bin and /opt/homebrew/bin with the user, and
+/// the copies there are the user's real ones, never a scratch run's
+/// strays: found there, their bundles were "klug's" and would have been
+/// moved into the scratch root's aside folder.
+fn scratch_may_touch(ctx: &Ctx, p: &Path) -> bool {
+    !layout::scratch(ctx) || p.starts_with(&ctx.home) || p.starts_with(&ctx.klug_home)
 }
 
 /// A copy of the product found outside where klug installs it.
@@ -327,6 +424,7 @@ fn app_copies(
     if !dirs.iter().any(|d| d == app_dir) {
         dirs.push(app_dir.to_path_buf());
     }
+    dirs.retain(|d| scratch_may_touch(ctx, d));
     let (ids, old_names) = bundles(name);
     let mut v = Vec::new();
     for a in &t.apps {
@@ -401,7 +499,7 @@ fn bin_copies(ctx: &Ctx, t: &Tenant, app_dir: &Path) -> Vec<(PathBuf, Vec<Stray>
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     dirs.retain(|d| {
-        let new = !seen.contains(d);
+        let new = !seen.contains(d) && scratch_may_touch(ctx, d);
         seen.push(d.clone());
         new
     });
@@ -707,10 +805,25 @@ fn folder(
         return;
     };
     let present = l.present();
-    if present.is_empty() || !l.new_exists() {
+    if present.is_empty() {
         return;
     }
     let h = &ctx.home;
+    if !l.new_exists() {
+        // Never moved: the product starts on an empty new folder, and
+        // moving old folders ended (src/migrate.rs). Only the owner can.
+        let shown: Vec<String> = present.iter().map(|p| tilde(p, h)).collect();
+        let new = tilde(&l.new, h);
+        c.findings.push(Finding {
+            what: format!(
+                "{name}'s files are still in {} and {new} is not there: {name} uses {new}, so it starts empty",
+                shown.join(" + ")
+            ),
+            fix: crate::migrate::ended_line(name),
+            repair: Repair::None,
+        });
+        return;
+    }
     let new_shown = tilde(&l.new, h);
     let moved = crate::cleanup::moved_at(reg, name, &l.new).ok().flatten();
     let (new_newest, _) = newest(&l.new);
@@ -792,7 +905,7 @@ fn suspects(
             Repair::Restart(r) => v.extend(&r.pids),
             Repair::Swap => v.extend(check_running::product_pids(ctx, name, t, procs, app_dir)),
             Repair::Aside { after, .. } => v.extend(after),
-            Repair::None => {}
+            Repair::None | Repair::Copy { .. } => {}
         }
     }
     if name == "ermine"
@@ -873,6 +986,15 @@ pub fn repair(ctx: &Ctx, out: &mut dyn Write, checked: &[Checked]) -> Result<Rep
                     aside(ctx, out, &mut r, c, f, path)?;
                 }
                 Repair::Aside { path, after } => waiting.push((c, f, path, after)),
+                Repair::Copy { from, to } => match copy_file(ctx, from, to) {
+                    Ok(line) => {
+                        writeln!(out, "  {line}").map_err(w)?;
+                        r.done.push(line);
+                    }
+                    Err(why) => r
+                        .left
+                        .push((format!("{} (not copied: {why})", f.what), f.fix.clone())),
+                },
             }
         }
     }
@@ -1093,6 +1215,16 @@ fn aside(
     path: &Path,
 ) -> Result<()> {
     let h = &ctx.home;
+    if !scratch_may_touch(ctx, path) {
+        r.left.push((
+            format!(
+                "{} (not moved: a scratch run changes nothing outside its HOME)",
+                f.what
+            ),
+            f.fix.clone(),
+        ));
+        return Ok(());
+    }
     let dir = aside_dir(ctx, &c.name);
     // Under the home, the path below it is kept (Tatami's two old folders
     // are both called `tatami`); anywhere else its name.
@@ -1290,6 +1422,11 @@ pub fn restart_ply(ctx: &Ctx, out: &mut dyn Write, pids: &[u32]) -> Result<()> {
 fn leave(ctx: &Ctx, left: &[(String, String)]) {
     let mut run = ctx.run.borrow_mut();
     for (what, fix) in left {
+        // Already said as it is (a product setup/update left alone because
+        // its files are still in its old folder: the fix is that line).
+        if run.has_need(fix) {
+            continue;
+        }
         run.need(&format!("{what}; fix: {fix}"));
     }
     // klug again, when that is the way (a restart to say yes to), else

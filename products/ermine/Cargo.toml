@@ -6,7 +6,7 @@ members = ["crates/*", "examples/rust", "extras"]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "3.7.2"
+version = "3.8.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -40,7 +40,7 @@ objc2-authentication-services = { version = "0.3", default-features = false }
 x11rb = "0.13"
 glib-sys = "0.22"
 libc = "0.2"
-# Where the klugutils products keep their files (~/.klugutils/data/ermine, else ~/.ermine)
+# Where the klugutils products keep their files (~/.klugutils/data/ermine)
 # and the Keychain account rule; one copy for all seven products.
 klug-paths = { path = "../../shared/klug-paths" }
 

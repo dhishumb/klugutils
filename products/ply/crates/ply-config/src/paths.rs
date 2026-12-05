@@ -1,10 +1,12 @@
 //! Where ply keeps its files. One answer for every binary (ply, plyd,
 //! ply-ai), so they can't disagree about which folder is ply's.
 //!
-//! Ply's folder is `~/.klugutils/data/ply` once that exists (`klug migrate`
-//! renamed `~/.ply` there), else `~/.ply` as before; [`klug_paths`] holds
-//! that rule for every klugutils product. The variables that move a piece
-//! of it today still come first, exactly as before:
+//! Ply's folder is `~/.klugutils/data/ply` (`$KLUG_HOME/data/ply`), whether
+//! or not it exists yet; [`klug_paths`] holds that rule for every klugutils
+//! product. `~/.ply`, the folder before the move, is never looked at to
+//! decide where the files are: a machine whose files were never moved gets
+//! one line saying so ([`unmigrated`]). The variables that move a piece of
+//! it still come first, exactly as before:
 //!
 //! - the state (`state.db`, its recovery files): `PLY_STATE_DIR`, then
 //!   `$XDG_DATA_HOME/ply`, then ply's folder ([`state_dir`]);
@@ -17,7 +19,7 @@
 //!
 //! After a migrate `~/.ply` is a symlink to the new folder, for shells
 //! started before it that still hold `~/.ply` paths. Nothing here ever
-//! creates `~/.ply` once the new folder exists.
+//! creates `~/.ply`.
 //!
 //! Each function has an `_in` twin taking a [`klug_paths::Env`], so tests
 //! inject the environment instead of reading the real one.
@@ -26,28 +28,44 @@ use std::path::PathBuf;
 
 use klug_paths::{Env, Product, System};
 
-/// Ply's folder: `~/.klugutils/data/ply` (or `$KLUG_HOME/data/ply`) when
-/// it is a folder, else `$HOME/.ply`. `None` with neither.
+/// Ply's folder: `~/.klugutils/data/ply` (or `$KLUG_HOME/data/ply`),
+/// whether or not it exists yet. `None` with neither variable.
 pub fn home() -> Option<PathBuf> {
     home_in(&System)
 }
 
 /// [`home`] with the environment given.
 pub fn home_in(env: &dyn Env) -> Option<PathBuf> {
-    if let Some(new) = migrated_in(env) {
-        return Some(new);
+    klug_paths::data_dir_in(env, Product::Ply)
+}
+
+/// `~/.ply` (or `$XDG_DATA_HOME/ply`), when it still holds ply's files and
+/// `~/.klugutils/data/ply` does not exist: the move never happened here.
+/// `None` when `PLY_STATE_DIR` or `XDG_DATA_HOME` puts the state elsewhere
+/// (the old folder may be that state, in use).
+pub fn unmigrated() -> Option<PathBuf> {
+    unmigrated_in(&System)
+}
+
+/// [`unmigrated`] with the environment given.
+pub fn unmigrated_in(env: &dyn Env) -> Option<PathBuf> {
+    if env.var_os("PLY_STATE_DIR").is_some() || env.var_os("XDG_DATA_HOME").is_some() {
+        return None;
     }
-    env.var_os("HOME").map(|h| PathBuf::from(h).join(".ply"))
+    klug_paths::unmigrated_in(env, Product::Ply)
 }
 
-/// The new folder, when it exists.
-fn migrated_in(env: &dyn Env) -> Option<PathBuf> {
-    klug_paths::new_dir_in(env, Product::Ply).filter(|d| d.is_dir())
+/// The one line ply and plyd print at start when [`unmigrated`] names a
+/// folder. They carry on with the new, empty folder; nothing is moved.
+pub fn unmigrated_line() -> Option<String> {
+    unmigrated().map(|old| unmigrated_line_for(&old))
 }
 
-/// Whether ply's files have moved to `~/.klugutils/data/ply`.
-pub fn is_migrated() -> bool {
-    migrated_in(&System).is_some()
+fn unmigrated_line_for(old: &std::path::Path) -> String {
+    format!(
+        "ply: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        old.display()
+    )
 }
 
 /// `std::env::var` semantics: set and valid UTF-8 (empty counts).
@@ -74,10 +92,8 @@ pub fn state_dir_in(env: &dyn Env) -> PathBuf {
     if let Some(dir) = var(env, "XDG_DATA_HOME") {
         return PathBuf::from(dir).join("ply");
     }
-    // With the two above unset, klug-paths' answer is the new folder when
-    // it exists, else `$HOME/.ply`: [`home`].
-    klug_paths::data_dir_in(env, Product::Ply)
-        .unwrap_or_else(|| PathBuf::from("/tmp").join(format!("ply-{}-state", user(env))))
+    // With the two above unset, ply's folder: [`home`].
+    home_in(env).unwrap_or_else(|| PathBuf::from("/tmp").join(format!("ply-{}-state", user(env))))
 }
 
 /// The folder holding plyd's socket: `$XDG_RUNTIME_DIR/ply`, else
@@ -142,13 +158,47 @@ mod tests {
     }
 
     #[test]
-    fn before_a_migrate_everything_is_in_dot_ply() {
+    fn everything_is_in_the_new_folder_before_it_exists() {
         let (t, env) = scratch();
-        let ply = t.path().join(".ply");
-        assert_eq!(home_in(&env), Some(ply.clone()));
-        assert_eq!(state_dir_in(&env), ply);
-        assert_eq!(socket_path_in(&env), ply.join("run/sock"));
-        assert_eq!(config_path_in(&env), ply.join("config.toml"));
+        let new = t.path().join(".klugutils/data/ply");
+        assert_eq!(home_in(&env), Some(new.clone()));
+        assert_eq!(state_dir_in(&env), new);
+        assert_eq!(socket_path_in(&env), new.join("run/sock"));
+        assert_eq!(config_path_in(&env), new.join("config.toml"));
+        assert_eq!(unmigrated_in(&env), None);
+    }
+
+    #[test]
+    fn an_unmoved_dot_ply_is_named_but_never_used() {
+        let (t, env) = scratch();
+        let old = t.path().join(".ply");
+        std::fs::create_dir_all(&old).unwrap();
+        let new = t.path().join(".klugutils/data/ply");
+        assert_eq!(home_in(&env), Some(new.clone()));
+        assert_eq!(state_dir_in(&env), new);
+        assert_eq!(socket_path_in(&env), new.join("run/sock"));
+        assert_eq!(config_path_in(&env), new.join("config.toml"));
+        assert_eq!(unmigrated_in(&env), Some(old.clone()));
+        assert_eq!(
+            unmigrated_line_for(&old),
+            format!(
+                "ply: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+                old.display()
+            )
+        );
+        // An override puts the state elsewhere: nothing to say.
+        assert_eq!(
+            unmigrated_in(&env.clone().with_var("PLY_STATE_DIR", "/s")),
+            None
+        );
+        assert_eq!(
+            unmigrated_in(&env.clone().with_var("XDG_DATA_HOME", "/d")),
+            None
+        );
+        // Both there: the new one, and nothing to say.
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(state_dir_in(&env), new);
+        assert_eq!(unmigrated_in(&env), None);
     }
 
     #[test]
@@ -160,9 +210,8 @@ mod tests {
         assert_eq!(state_dir_in(&env), new);
         assert_eq!(socket_path_in(&env), new.join("run/sock"));
         assert_eq!(config_path_in(&env), new.join("config.toml"));
-        // `KLUG_HOME` moves the root.
+        // `KLUG_HOME` moves the root, made or not.
         let root = t.path().join("k");
-        std::fs::create_dir_all(root.join("data/ply")).unwrap();
         let env = env.with_var("KLUG_HOME", &root);
         assert_eq!(home_in(&env), Some(root.join("data/ply")));
     }
@@ -191,14 +240,17 @@ mod tests {
         assert_eq!(socket_path_in(&env), PathBuf::from("/r/ply/sock"));
         assert_eq!(config_path_in(&env), PathBuf::from("/c.toml"));
         // XDG_DATA_HOME moves only the state, as before: the rest of ply's
-        // folder stays where it is, ~/.ply before a migrate.
+        // folder stays in the new folder.
         let (fresh, env) = scratch();
         let env = env
             .with_var("XDG_DATA_HOME", "/d")
             .with_var("XDG_CONFIG_HOME", "/x");
         assert_eq!(state_dir_in(&env), PathBuf::from("/d/ply"));
         assert_eq!(config_path_in(&env), PathBuf::from("/x/ply/config.toml"));
-        assert_eq!(home_in(&env), Some(fresh.path().join(".ply")));
+        assert_eq!(
+            home_in(&env),
+            Some(fresh.path().join(".klugutils/data/ply"))
+        );
         // And the variables still win once the new folder exists.
         std::fs::create_dir_all(fresh.path().join(".klugutils/data/ply")).unwrap();
         assert_eq!(state_dir_in(&env), PathBuf::from("/d/ply"));

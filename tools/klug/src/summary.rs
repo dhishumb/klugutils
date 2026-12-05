@@ -105,6 +105,11 @@ impl Summary {
         }
     }
 
+    /// Whether `what` is already one of the ending's `needs you` lines.
+    pub fn has_need(&self, what: &str) -> bool {
+        self.needs.iter().any(|n| n == what)
+    }
+
     /// Something the run's check put right by itself (src/check.rs).
     pub fn repaired(&mut self, what: &str) {
         if !self.repaired.iter().any(|n| n == what) {

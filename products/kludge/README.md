@@ -154,7 +154,7 @@ Confirm:
 
 ```sh
 kludge --version
-# → kludge 8.10.2
+# → kludge 8.11.0
 ```
 
 For a guided first-run setup (profile name, embedding backend,
@@ -177,7 +177,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/klugutils
 cd klugutils
-git checkout kludge-v8.10.2   # optional — pin to the latest tagged release
+git checkout kludge-v8.11.0   # optional — pin to the latest tagged release
 cd products/kludge
 ./scripts/install.sh          # builds release + installs to ~/.local/bin (kludge, and kl -> kludge)
 ```
@@ -190,7 +190,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 8.10.2
+./target/release/kludge --version   # → kludge 8.11.0
 ```
 
 The script always builds the checkout it runs from (`cargo build
@@ -229,6 +229,13 @@ Data conversions run by themselves on the first start; nothing needs a
 manual rebuild. The server also checks daily for a newer tag
 (`kludge --check-update`) and shows it on the status row.
 
+Moving `~/.kludge` to `~/.klugutils/data/kludge` (`--migrate`) ended
+with klugutils tag `last-migrate`. While `~/.kludge` is still a real
+folder and the new one is missing, every install mode refuses, changing
+nothing, and says: `kludge: moving files from the old folder ended with
+klugutils tag last-migrate. Check out that tag, run ./klug update there,
+then come back to main.`
+
 `kludge init` is a first-run wizard; `INSTALL.md` covers restricted
 networks.
 
@@ -254,8 +261,8 @@ it runs on a Mac: `./scripts/install.sh` builds and puts `kludge` and
   server and headless callers (Pluck) never wait on that prompt and say
   `run in a terminal: kludge db unlock`.
 - **Upgrading from a release before 7.0** (for example 5.5.0, whose
-  store is not encrypted): `./scripts/install.sh --upgrade` (or
-  `--migrate`, which `klug migrate` runs) takes the safe upgrade's steps.
+  store is not encrypted): `./scripts/install.sh --upgrade` takes the
+  safe upgrade's steps.
   It does a dry run on a copy, makes the key in the Secret Service and
   reads it back, and writes an encrypted backup (`kludge.db.pre-<version>`).
   Then it encrypts the store, keeping the plaintext as

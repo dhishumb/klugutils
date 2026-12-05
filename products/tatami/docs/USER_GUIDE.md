@@ -110,9 +110,7 @@ window manager is never stopped or killed: stopping it would close the
 session. When it cannot swap (a tatamid from before 1.6.0, or a swap
 that fails and leaves the old one running), the new binaries are
 installed, the installer says how to switch (`alt+s u`, or a new login)
-and exits 75, which klug reads as "waiting". `--migrate` while tatami is
-the window manager moves nothing and exits 75: run it during one login
-with another window manager, then switch back.
+and exits 75, which klug reads as "waiting".
 
 ### Where tatami keeps its files
 
@@ -120,24 +118,23 @@ Since 1.4, tatami keeps everything in one folder,
 `~/.klugutils/data/tatami/` (`$KLUG_HOME/data/tatami` when set), once
 that folder exists:
 
-| | before | after `--migrate` |
+| | before | after the move |
 |---|---|---|
 | config.toml, keymaps/ | `~/.config/tatami/` (or an only `~/.tatami/config.toml`) | `config/` |
 | state.json, profiles/, desks/, log/ | `~/.local/state/tatami/` | `state/` |
 | the socket | `~/.tatami/run/sock` | `run/sock` |
 
-`./scripts/install.sh --migrate` (which `klug migrate` runs) moves
-them once: it stops tatamid (the layout is saved first), moves the
-three folders in, installs, points the launchd agent's log at
-`state/log/`, starts tatamid and checks it answers on the new socket
-and loaded `state.json`. A path `config.toml` names inside an old
-folder (`[info] command = "~/.config/tatami/sysinfo.sh"`, an
-`exec-and-forget` of a script beside it) is pointed at the same file in
-the new one, in the same spelling (`~`, `$HOME`, absolute) with the
-rest of the line and its comment as they were; it prints one line per
-path and keeps the original as `config/config.toml.pre-1.6.1`. A config
-restored from a backup still works: tatamid runs a command whose old
-path is gone from the new folder instead, and says so once in its log.
+Moving them (`./scripts/install.sh --migrate`) ended with klugutils tag
+`last-migrate`. `--migrate` now refuses at once, and every install mode
+refuses, changing nothing, while one of the old folders is a real folder
+and `~/.klugutils/data/tatami` is missing (`TATAMI_CONFIG` and
+`TATAMI_STATE_DIR` unset):
+
+    tatami: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.
+
+A config restored from a backup still works: tatamid runs a command
+whose old path is gone from the new folder instead, and says so once in
+its log.
 If any step fails it moves everything back,
 puts the old binaries and agent back, starts the old daemon and exits
 with the reason. Running it again changes nothing. Until then tatami
@@ -689,8 +686,7 @@ tatami subscribe workspace focus mode     # or --all
 ```
 
 The daemon listens on a Unix socket (`$XDG_RUNTIME_DIR/tatami/sock`, else
-`~/.klugutils/data/tatami/run/sock` once migrated, else
-`~/.tatami/run/sock`; `tatami socket-path` prints it). Frames are a
+`~/.klugutils/data/tatami/run/sock`; `tatami socket-path` prints it). Frames are a
 4-byte little-endian length and a JSON body:
 `{"id":1,"args":["focus","left"],"protocol":1}` →
 `{"id":1,"ok":true,"stdout":"..."}`. A client built against another

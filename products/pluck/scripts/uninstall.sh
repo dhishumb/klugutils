@@ -48,8 +48,9 @@ AGENT_LABEL="com.dhishumb.pluck"
 KEYCHAIN_SERVICE="Pluck"
 # The data files' key (3.17.0+; account db-key, db-key-<hex> for scratch dirs).
 DATA_KEY_SERVICE="dev.dhishumb.pluck"
-# Pluck's folder as the app finds it (klug-paths): data/pluck under
-# ~/.klugutils (or $KLUG_HOME) once it exists, else ~/.pluck.
+# Pluck's folder: data/pluck under ~/.klugutils (or $KLUG_HOME), as the
+# app finds it (klug-paths); else, on a Mac whose files were never moved
+# there, ~/.pluck, so a full uninstall still finds the data.
 DATA_DIR="${KLUG_HOME:-$HOME/.klugutils}/data/pluck"
 [[ -d "$DATA_DIR" ]] || DATA_DIR="$HOME/.pluck"
 

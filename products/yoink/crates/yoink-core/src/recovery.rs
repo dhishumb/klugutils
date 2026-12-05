@@ -5,8 +5,9 @@
 //! status` reads them all one way:
 //!
 //! - the recipient (`age1…`) in `$DHISHUMB_RECOVERY_PUB` (an empty value
-//!   is unset), else `~/.klugutils/recovery.pub` when it exists, else
-//!   `~/.config/dhishumb/recovery.pub` (klug-paths' `recovery_pub`);
+//!   is unset), else `~/.klugutils/recovery.pub` (klug-paths'
+//!   `recovery_pub`; `klug migrate` copied the old
+//!   `~/.config/dhishumb/recovery.pub` there);
 //! - the sealed key at `<vault folder>/db-key.age` (0600) with
 //!   `db-key.age.recipient` (0600) naming the recipient it was sealed to;
 //! - a status: `sealed` (to the current recipient), `stale` (to another)
@@ -311,15 +312,18 @@ mod tests {
     }
 
     #[test]
-    fn the_recipient_is_the_variable_then_klugutils_then_dhishumb() {
+    fn the_recipient_is_the_variable_then_klugutils() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
         let env = klug_paths::MapEnv::new()
             .with_var("HOME", h)
             .with_passwd_home(h);
         let old = h.join(".config/dhishumb/recovery.pub");
-        assert_eq!(recipient_path_in(&env), Some(old));
         let new = h.join(".klugutils/recovery.pub");
+        // The old file alone is never the answer.
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "age1x\n").unwrap();
+        assert_eq!(recipient_path_in(&env), Some(new.clone()));
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         std::fs::write(&new, "age1x\n").unwrap();
         assert_eq!(recipient_path_in(&env), Some(new));

@@ -1,5 +1,11 @@
 # Moving the work Mac to klugutils
 
+> **Done, and ended (2026-12-04).** The work Mac moved; moving old folders
+> ended with the klugutils tag `last-migrate`, where this runbook still
+> applies. On `main`, `klug migrate` refuses and says to check out that
+> tag, run `./klug update` there, then come back to `main`. Kept for the
+> record.
+
 Written 2026-11-25 from what the home Mac's move (2026-11-23) and the
 week after it actually did. Nothing here has run on the work Mac.
 

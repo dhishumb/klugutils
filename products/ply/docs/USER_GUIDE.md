@@ -111,8 +111,8 @@ The same installer, with these differences:
   so does the installer's own output. With no display to open one on,
   it says which windows to close and reopen.
 - **A daemon that can't switch** (older than 2.0.0, or still running a
-  build older than the last install) makes `--upgrade` and `--migrate`
-  install nothing and exit 75, saying how many shells it holds. Restart
+  build older than the last install) makes `--upgrade` install nothing
+  and exit 75, saying how many shells it holds. Restart
   it when you're ready (`restart now` in the palette, or
   `kill -TERM <pid>`) and run the installer again.
 - **A desktop entry**, `~/.local/share/applications/plyterm.desktop`
@@ -381,6 +381,11 @@ in:
   key cancels`; only `y` closes it, and Enter, Esc or any other key
   keeps it. A tab at a prompt closes at once. Another session's only
   tab is refused (`that is its only tab; delete the session instead`).
+  The sidebar stays up after a close, the highlight on the tab that
+  took the closed one's place (or the one before it, if it was the
+  last), so `x x x` closes three tabs; Esc closes the sidebar. Closing
+  this window's only tab puts a fresh one in its place and closes the
+  sidebar, as before.
   On a session's row the same keys delete the session, after its own
   question (see [Working with sessions](#working-with-sessions)).
 - `r` renames the highlighted row in place, a tab or a session, any

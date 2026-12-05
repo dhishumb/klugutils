@@ -63,7 +63,11 @@ fn main() -> Result<()> {
         args.get(1).map(|s| s.as_str()),
         Some("--version" | "-V" | "--help" | "-h")
     ) {
-        ply_config::migrate_legacy_home();
+        // Files never moved to ~/.klugutils/data/ply: say where they are,
+        // once, and carry on with the new folder (nothing is moved here).
+        if let Some(line) = ply_config::paths::unmigrated_line() {
+            eprintln!("{line}");
+        }
         ply_config::private::tighten_all();
     }
     // Only a person, the Dock or a window manager's key wants a window

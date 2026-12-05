@@ -953,7 +953,7 @@ impl Storage {
         match self.seal_with(&key, true)? {
             Some(line) => Ok(line),
             None => bail!(
-                "no recovery recipient: set DHISHUMB_RECOVERY_PUB or create ~/.klugutils/recovery.pub (or ~/.config/dhishumb/recovery.pub)"
+                "no recovery recipient: set DHISHUMB_RECOVERY_PUB or create ~/.klugutils/recovery.pub"
             ),
         }
     }
@@ -1438,8 +1438,9 @@ fn remove_legacy(legacy: &Path) {
 }
 
 /// Where the recovery recipient comes from: `DHISHUMB_RECOVERY_PUB`, else
-/// `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`) when it exists,
-/// else `~/.config/dhishumb/recovery.pub` ([`klug_paths::recovery_pub`]).
+/// `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`,
+/// [`klug_paths::recovery_pub`]; never the old
+/// `~/.config/dhishumb/recovery.pub`).
 /// A debug build reads none of them, only
 /// `PLY_TEST_RECOVERY_PUB`, the way its keystore is a directory: every
 /// scratch plyd a test starts is a debug build, and one that inherited
@@ -1496,8 +1497,8 @@ fn recovery_recipient(source: Option<&str>) -> Result<Option<age::x25519::Recipi
 }
 
 /// Where the state lives. PLY_STATE_DIR overrides; otherwise
-/// $XDG_DATA_HOME/ply, then ply's folder (`~/.klugutils/data/ply` once
-/// migrated, else `~/.ply`), then /tmp: [`ply_config::paths::state_dir`].
+/// $XDG_DATA_HOME/ply, then ply's folder (`~/.klugutils/data/ply`), then
+/// /tmp: [`ply_config::paths::state_dir`].
 pub fn default_dir() -> PathBuf {
     ply_config::paths::state_dir()
 }
@@ -2028,25 +2029,31 @@ mod tests {
                 .then(|| "age1test".to_string())),
             Some("age1test".to_string())
         );
-        // A release build: the variable, else the file under HOME.
+        // A release build: the variable, else the file in the root.
         assert_eq!(
             recovery_pub_source(false, env),
             Some("age1real".to_string())
         );
         assert_eq!(
             recovery_pub_source(false, |k| (k == "HOME").then(|| "/h".to_string())),
-            Some("/h/.config/dhishumb/recovery.pub".to_string())
+            Some("/h/.klugutils/recovery.pub".to_string())
         );
     }
 
     #[test]
-    fn a_release_build_reads_klugutils_recovery_pub_once_it_is_there() {
+    fn a_release_build_reads_klugutils_recovery_pub_never_the_old_one() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path().to_string_lossy().into_owned();
         let env = |k: &str| (k == "HOME").then(|| h.clone());
-        let old = format!("{h}/.config/dhishumb/recovery.pub");
-        assert_eq!(recovery_pub_source(false, env), Some(old));
         let new = home.path().join(".klugutils/recovery.pub");
+        // Only the old file there: still the new path.
+        let old = home.path().join(".config/dhishumb/recovery.pub");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "age1old\n").unwrap();
+        assert_eq!(
+            recovery_pub_source(false, env),
+            Some(new.to_string_lossy().into_owned())
+        );
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         std::fs::write(&new, "age1x\n").unwrap();
         assert_eq!(

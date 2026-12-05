@@ -701,40 +701,9 @@ pub enum ConfigError {
     Edit(String),
 }
 
-/// One-time move of `~/.pyre` (the pre-1.2 name) to `~/.ply`, done by
-/// the first `ply` / `plyd` that starts. The old daemon still holds the
-/// state file, so it is stopped too; sessions come back from disk with
-/// fresh shells, exactly like an upgrade restart.
-pub fn migrate_legacy_home() {
-    // Test harnesses and custom layouts point the state elsewhere.
-    if std::env::var_os("PLY_STATE_DIR").is_some() || std::env::var_os("PLY_CONFIG").is_some() {
-        return;
-    }
-    // Once ply's folder has moved to ~/.klugutils/data/ply, `~/.ply` is
-    // only ever the migrate's symlink or nothing: never a folder again.
-    if paths::is_migrated() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let home = std::path::Path::new(&home);
-    let (old, new) = (home.join(".pyre"), home.join(".ply"));
-    if new.exists() || !old.is_dir() || old.is_symlink() {
-        return;
-    }
-    let _ = std::process::Command::new("pkill")
-        .args(["-x", "pyred"])
-        .status();
-    match std::fs::rename(&old, &new) {
-        Ok(()) => tracing::info!("moved ~/.pyre to ~/.ply (plyterm rename)"),
-        Err(e) => tracing::warn!(error = %e, "could not move ~/.pyre to ~/.ply"),
-    }
-}
-
 /// Standard config-file location. PLY_CONFIG overrides; otherwise prefers
 /// `$XDG_CONFIG_HOME/ply/config.toml`, then `config.toml` in ply's folder
-/// (`~/.klugutils/data/ply` once migrated, else `~/.ply`): [`paths::config_path`].
+/// (`~/.klugutils/data/ply`): [`paths::config_path`].
 pub fn default_path() -> PathBuf {
     paths::config_path()
 }

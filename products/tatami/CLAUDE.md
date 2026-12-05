@@ -49,14 +49,13 @@ scripts/smoke-x11.sh --keep   # same, then left running to poke at
 scripts/soak-x11.py 120       # random commands, keys and window deaths for 2 min; a failure prints its seed
 scripts/nested-x11.sh         # a session in a Xephyr window, to try by hand
 scripts/install-x11-test.sh   # install.sh against a scratch window manager on its own Xvfb
-scripts/migrate-test.sh       # --migrate in a scratch HOME; runs on both OSes
+scripts/migrate-test.sh       # --migrate has ended: the installer's refusals in a scratch HOME (no build); both OSes
 ```
 
 - The installer never stops or kills a Linux tatamid: it is the X
   session, and every window goes with it. A running one is swapped in
   place (it must be from 1.6.0 on); anything else installs, prints the
-  way to switch and exits 75. `--migrate` under it exits 75 before
-  anything moves. Scripts run with GNU tools there: `sha256_of` (Arch
+  way to switch and exits 75. Scripts run with GNU tools there: `sha256_of` (Arch
   has no `shasum`), `sed_inplace`, `stat -c` against `stat -f`.
 - Linux's `/proc/self/exe` says `<path> (deleted)` once an install
   replaces the file; the daemon's own path is `own_exe`, never a bare

@@ -7,6 +7,12 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.5.0] — 2026-12-05
+
+### Changed
+- **The store is always in `~/.klugutils/data/issei`.** It was used only once it existed, with `~/.config/issei` (or `$XDG_CONFIG_HOME/issei`) as the fallback, which left machines half in one folder and half in the other. Issei no longer looks in the old folder to find its store (`ISSEI_HOME` still wins); when the old one still holds the store and the new one does not exist, issei starts on the new, empty folder and says once on stderr `issei: your files are still in <old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The recovery recipient is read only from `~/.klugutils/recovery.pub` (after `DHISHUMB_RECOVERY_PUB`).
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `issei: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.config/issei` (or `$XDG_CONFIG_HOME/issei`) is a real folder and `~/.klugutils/data/issei` is missing (`ISSEI_HOME` unset): that folder was never moved, and this build would not read it. `tests/migrate.rs` now checks those refusals.
+
 ## [3.4.1] — 2026-11-25
 
 *Upgrading:* nothing to run. macOS is unchanged.

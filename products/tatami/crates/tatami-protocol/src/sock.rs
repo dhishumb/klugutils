@@ -1,7 +1,6 @@
 //! Where the daemon listens. `$TATAMI_SOCK`, else
 //! `$XDG_RUNTIME_DIR/tatami/sock`, else `~/.klugutils/data/tatami/run/sock`
-//! once that folder exists, else `~/.tatami/run/sock`, else
-//! `/tmp/tatami-$USER/sock`. Everything after `TATAMI_SOCK` is klug-paths'
+//! (whether or not it exists), else, with no home, `/tmp/tatami-$USER/sock`. Everything after `TATAMI_SOCK` is klug-paths'
 //! `tatami_run_dir`, the rule Pluck uses to find this socket too. The
 //! directory is owner-only; the daemon chmods the socket to 0600 after bind
 //! and checks the peer uid, because the socket grants control of every
@@ -52,15 +51,15 @@ mod tests {
     fn the_socket_moves_with_the_data_folder() {
         let home = scratch("move");
         let env = MapEnv::new().with_var("HOME", &home);
-        // Not migrated: the old folder.
-        assert_eq!(socket_path_in(&env), home.join(".tatami/run/sock"));
-        // Migrated: inside data/tatami.
         let new = home.join(".klugutils/data/tatami");
+        // Not migrated (the old run folder there): still data/tatami.
+        std::fs::create_dir_all(home.join(".tatami/run")).unwrap();
+        assert_eq!(socket_path_in(&env), new.join("run/sock"));
+        // Migrated: inside data/tatami.
         std::fs::create_dir_all(&new).unwrap();
         assert_eq!(socket_path_in(&env), new.join("run/sock"));
-        // KLUG_HOME moves the root.
+        // KLUG_HOME moves the root, made or not.
         let root = home.join("kh");
-        std::fs::create_dir_all(root.join("data/tatami")).unwrap();
         let moved = env.clone().with_var("KLUG_HOME", &root);
         assert_eq!(socket_path_in(&moved), root.join("data/tatami/run/sock"));
         // The overrides still win, in today's order.

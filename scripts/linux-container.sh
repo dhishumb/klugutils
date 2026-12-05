@@ -74,7 +74,7 @@ pack() {
     for p in ply tatami kludge issei ermine yoink pluck; do
         if [[ -z $first ]]; then first=products/$p/Cargo.toml; else args+=(-s "products/$p/Cargo.toml"); fi
     done
-    # klug itself (./klug builds it), which the migrate rehearsal runs.
+    # klug itself (./klug builds it), which the rehearsals run.
     args+=(-s tools/klug/Cargo.toml)
     rm -rf "$out/vendor"
     cargo vendor --quiet --versioned-dirs --locked --manifest-path "$first" "${args[@]}" "$out/vendor" >/dev/null

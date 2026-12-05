@@ -4517,6 +4517,7 @@ impl KludgeSource {
             lines,
             total,
             lit: *lit,
+            bare: false,
         })
     }
 

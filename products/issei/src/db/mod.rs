@@ -234,9 +234,9 @@ FROM (SELECT p.slug AS slug, a.app_id AS app_id,
 ];
 
 /// Where the store lives: `$ISSEI_HOME`, else `~/.klugutils/data/issei`
-/// (`$KLUG_HOME/data/issei`) once that folder exists, else
-/// `$XDG_CONFIG_HOME/issei`, else `~/.config/issei` (klug-paths'
-/// `data_dir`).
+/// (`$KLUG_HOME/data/issei`), whether or not it exists yet (klug-paths'
+/// `data_dir`). The old `$XDG_CONFIG_HOME/issei` / `~/.config/issei` is
+/// never looked at to decide where the store is ([`unmigrated_line`]).
 pub fn store_root() -> anyhow::Result<PathBuf> {
     store_root_in(&klug_paths::System)
 }
@@ -247,6 +247,26 @@ pub fn store_root_in(env: &dyn klug_paths::Env) -> anyhow::Result<PathBuf> {
         return Ok(PathBuf::from(p));
     }
     klug_paths::data_dir_in(env, klug_paths::Product::Issei).context("no home directory")
+}
+
+/// The one line issei prints at start when its store was never moved:
+/// the old folder still holds it and `~/.klugutils/data/issei` does not
+/// exist. `None` when `$ISSEI_HOME` names the store. Issei carries on with
+/// the new folder; nothing is moved.
+pub fn unmigrated_line() -> Option<String> {
+    unmigrated_line_in(&klug_paths::System)
+}
+
+/// [`unmigrated_line`] with the environment given.
+pub fn unmigrated_line_in(env: &dyn klug_paths::Env) -> Option<String> {
+    if env.var_os(key::HOME_VAR).is_some() {
+        return None;
+    }
+    let old = klug_paths::unmigrated_in(env, klug_paths::Product::Issei)?;
+    Some(format!(
+        "issei: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        old.display()
+    ))
 }
 
 /// An open store. Not `Sync`: the UI thread owns one; a background task
@@ -1016,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn the_store_moves_to_klugutils_once_that_folder_exists() {
+    fn the_store_is_in_klugutils_whether_or_not_that_folder_exists() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
         let env = klug_paths::MapEnv::new()
@@ -1024,11 +1044,24 @@ mod tests {
             .with_passwd_home(h);
         let old = h.join(".config").join("issei");
         let new = h.join(".klugutils").join("data").join("issei");
-        assert_eq!(store_root_in(&env).unwrap(), old, "not migrated");
+        // Neither folder: the new one, nothing to say.
+        assert_eq!(store_root_in(&env).unwrap(), new, "fresh");
+        assert_eq!(unmigrated_line_in(&env), None);
+        // Only the old one: still the new one, and the line names the old.
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(store_root_in(&env).unwrap(), new, "not migrated");
+        assert_eq!(
+            unmigrated_line_in(&env),
+            Some(format!(
+                "issei: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+                old.display()
+            ))
+        );
         let xdg = env.clone().with_var("XDG_CONFIG_HOME", h.join("xdg"));
-        assert_eq!(store_root_in(&xdg).unwrap(), h.join("xdg").join("issei"));
+        assert_eq!(store_root_in(&xdg).unwrap(), new, "XDG no longer moves it");
         std::fs::create_dir_all(&new).unwrap();
         assert_eq!(store_root_in(&env).unwrap(), new, "migrated");
+        assert_eq!(unmigrated_line_in(&env), None, "both: nothing to say");
         assert_eq!(store_root_in(&xdg).unwrap(), new, "migrated wins over XDG");
         let k = h.join("klug");
         std::fs::create_dir_all(k.join("data").join("issei")).unwrap();
@@ -1044,6 +1077,8 @@ mod tests {
             h.join("own"),
             "ISSEI_HOME wins"
         );
+        std::fs::remove_dir_all(&new).unwrap();
+        assert_eq!(unmigrated_line_in(&own), None, "ISSEI_HOME: nothing to say");
         assert!(
             store_root_in(&klug_paths::MapEnv::new()).is_err(),
             "no home"

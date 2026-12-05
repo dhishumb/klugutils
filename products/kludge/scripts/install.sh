@@ -5,31 +5,25 @@
 #
 #   default   Full install — build the release binary, install it,
 #             print the next steps. Nothing is seeded: config lives in the
-#             database, ~/.kludge/kludge.db is created the first time the
-#             server starts, and unsaved documents use built-in defaults. A
-#             pre-v3.8 ~/.kludge/*.toml is imported then, once, and moved
-#             to ~/.kludge/imported/. Safe to re-run.
+#             database, ~/.klugutils/data/kludge/kludge.db is created the
+#             first time the server starts, and unsaved documents use
+#             built-in defaults. A pre-v3.8 *.toml there is imported then,
+#             once, and moved to imported/. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binary and stop, without the
 #             next-steps text. Pair with KLUDGE_BIN when running from a
 #             release tarball.
 #
-#   --migrate (8.8.0; `klug migrate` runs it in place of --upgrade, once
-#             per machine) --upgrade, moving the data dir ~/.kludge to
-#             ~/.klugutils/data/kludge ($KLUG_HOME/data/kludge) on the way:
-#             build; refuse a store whose Keychain account is hashed (it
-#             would not open after the move); stop the server; rename the
-#             folder (one rename, models/ with it); install as --upgrade
-#             does (key proof, backup, restart) - the new server rewrites a
-#             model_dir under ~/.kludge to the new folder; then check that
-#             the store opens from the new folder, the socket answers and
-#             the embedder still finds its model. On any failure: stop it,
-#             rename the folder back (and the model path), put the previous
-#             binary back, start the old server, exit 1. Run again after a
-#             success, or with only the new folder there: --upgrade.
+#   --migrate Ended: it refuses at once, changing nothing, and says
+#             "kludge: moving files from the old folder ended with klugutils
+#             tag last-migrate. Check out that tag, run ./klug update
+#             there, then come back to main."
 #
-# The data dir (8.8.0): ~/.klugutils/data/kludge once that folder exists,
-# else ~/.kludge - as kludge itself finds it (shared/klug-paths).
+# The data dir: ~/.klugutils/data/kludge, whether or not it exists, as
+# kludge itself has it (shared/klug-paths). Every mode refuses, changing
+# nothing, with the line above while ~/.kludge is a real folder and the
+# data dir is missing (KLUDGE_DB_PATH unset); KLUG_GUARD_ONLY=1 stops
+# right after that check ("kludge: layout ok"), for tests.
 #
 # Linux (8.10.0): the binary goes to ~/.local/bin as on macOS; the server
 # still starts itself on the first `kludge` (no systemd unit). The store
@@ -51,7 +45,7 @@
 #
 # Features, in this order (one `features:` line says which and why):
 #   1. --features <list>, then $KLUDGE_FEATURES, passed to cargo as given;
-#   2. the features the last install recorded in ~/.kludge/install.json
+#   2. the features the last install recorded in <data dir>/install.json
 #      (every install records them there, beside the checkout);
 #   3. the default features.
 #
@@ -63,16 +57,14 @@
 #   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 #   KLUDGE_KEEP_IMAGE_PROTOCOL=1 ./scripts/install.sh # don't touch image_protocol
 #   ./scripts/install.sh --upgrade --yes   # restart without asking (no terminal)
-#   ./scripts/install.sh --migrate --yes   # move to ~/.klugutils/data/kludge
 #   SIGN_IDENTITY=klugutils-codesign ./scripts/install.sh   # sign with it
 #                     (default: klugutils-codesign when it exists, else
 #                     kludge-codesign; KLUDGE_CODESIGN_CERT wins over both)
 #   KLUG_SCRATCH=1 HOME=/tmp/x PREFIX=/tmp/x/.local ./scripts/install.sh
 #                     a scratch install (tests): an ad-hoc signature, no
 #                     certificate made; refused when HOME is your real home
-#   KLUG_MIGRATE_FAIL_AFTER=rename|install   --migrate fails there (tests)
 #
-# With a store (~/.kludge/kludge.db, or $KLUDGE_DB_PATH) the install is the
+# With a store (<data dir>/kludge.db, or $KLUDGE_DB_PATH) the install is the
 # safe upgrade (7.1): the new binary is staged and signed; `db unlock
 # --dry-run` migrates a copy; `db unlock --no-migrate` gets the store key
 # (macOS asks once: login password, Always Allow); `db backup` writes
@@ -109,7 +101,7 @@ while (( $# > 0 )); do
     shift
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
-        --migrate) MODE="migrate" ;;
+        --migrate) MIGRATE_ASKED=1 ;;
         --full)    MODE="full" ;;
         --yes|-y)  ASSUME_YES=1 ;;
         --features)
@@ -139,21 +131,26 @@ while (( $# > 0 )); do
     esac
 done
 
+# Moving kludge's data dir out of ~/.kludge has ended (klugutils tag
+# last-migrate): --migrate refuses before anything is touched.
+MIGRATE_ENDED="kludge: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+if [[ "${MIGRATE_ASKED:-0}" == "1" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-# The data dir (8.8.0; shared/klug-paths, crates/kludge-storage
-# `default_data_dir`): ~/.klugutils/data/kludge ($KLUG_HOME/data/kludge)
-# once that folder exists, else ~/.kludge.
+# The data dir (shared/klug-paths, crates/kludge-storage
+# `default_data_dir`): ~/.klugutils/data/kludge ($KLUG_HOME/data/kludge),
+# whether or not it exists, as kludge has it. A ~/.kludge never moved
+# there stops the install below.
 LEGACY_DIR="$HOME/.kludge"
 NEW_DIR="${KLUG_HOME:-$HOME/.klugutils}/data/kludge"
-if [[ -d "$NEW_DIR" ]]; then
-    KLUDGE_DIR="$NEW_DIR"
-else
-    KLUDGE_DIR="$LEGACY_DIR"
-fi
+KLUDGE_DIR="$NEW_DIR"
 # Only a pre-v3.8 install has this; the halfblocks migration below edits
 # it before the new server imports it into the database.
 LEGACY_CONFIG_FILE="$KLUDGE_DIR/config.toml"
@@ -205,6 +202,16 @@ if [[ "${KLUG_SCRATCH:-0}" == "1" ]]; then
     fi
     info "KLUG_SCRATCH=1: a scratch install (HOME=$HOME, bin $BIN_DIR)"
 fi
+
+# A ~/.kludge never moved (a real folder, and no data dir): this kludge
+# would not read it, so nothing is built or installed. A symlink there is
+# a moved one; KLUDGE_DB_PATH puts the store elsewhere.
+if [[ -z "${KLUDGE_DB_PATH:-}" ]] \
+    && [[ -d "$LEGACY_DIR" && ! -L "$LEGACY_DIR" && ! -e "$NEW_DIR" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+if [[ "${KLUG_GUARD_ONLY:-}" == "1" ]]; then echo "kludge: layout ok"; exit 0; fi
 
 # 1. The binary: KLUDGE_BIN, else this checkout built (always: cargo is
 # incremental) with the features select_features picks.
@@ -307,307 +314,6 @@ server_socket() {
     fi
 }
 
-# --- --migrate (8.8.0; docs/plans/klug-migrate.md in klugutils) -----------
-#
-# The steps around the safe upgrade below: 2 the preflight (nothing
-# changes when it refuses), 3 stop the server, 4 rename the folder, 5 the
-# model path (the new server rewrites it when it starts), 6 the safe
-# upgrade, 7 the checks. From the rename on, MIGRATING=1 and an EXIT trap
-# undoes the move on any failure ([migrate_rollback]).
-MIGRATING=0         # 1 from the rename until the checks pass
-MOVED=0             # 1 while the folder is at $NEW_DIR because of this run
-NEW_INSTALLED=0     # 1 once the new binary is in $BIN_DIR
-OLD_SERVER_RAN=0    # a server was running before the migrate
-OLD_EMBED_STATE=""  # its embedder state (server status --json)
-PREV_BIN=""         # a copy of the binary the migrate replaces
-MIG_STAGE=""
-
-# `stat`'s device number of a path itself (not following a symlink).
-device_of() {
-    if [[ "$(uname -s)" == "Darwin" ]]; then stat -f %d "$1"; else stat -c %d "$1"; fi
-}
-
-# The nearest existing ancestor of a path (the path itself when it exists).
-existing_ancestor() {
-    local p="$1"
-    while [[ ! -e "$p" && "$p" != "/" && -n "$p" ]]; do p="$(dirname "$p")"; done
-    printf '%s' "$p"
-}
-
-# A `"key": "value"` inside the `"<object>": {...}` of server status --json
-# (one level, no nested object in it).
-status_field() {
-    tr -d '\n' | sed -n "s/.*\"$1\": *{[^}]*\"$2\": *\"\([^\"]*\)\".*/\1/p"
-}
-
-# 2. Nothing changes when any of these refuse.
-migrate_preflight() {
-    if [[ -n "${KLUDGE_DB_PATH:-}" ]]; then
-        warn "--migrate moves $LEGACY_DIR; KLUDGE_DB_PATH=$KLUDGE_DB_PATH keeps the store elsewhere - unset it; nothing changed"
-        exit 2
-    fi
-    if [[ -e "$NEW_DIR" && ! -d "$NEW_DIR" ]]; then
-        warn "--migrate: $NEW_DIR is not a folder; nothing changed"
-        exit 1
-    fi
-    if [[ -d "$NEW_DIR" ]]; then
-        # (A symlink to a folder counts: a ~/.kludge symlink moves as one.)
-        if [[ ! -e "$LEGACY_DIR" && ! -L "$LEGACY_DIR" ]]; then
-            info "--migrate: kludge already uses $NEW_DIR; installing as --upgrade"
-            MODE="upgrade"
-            return
-        fi
-        if [[ -L "$NEW_DIR" || -n "$(ls -A "$NEW_DIR" 2>/dev/null)" ]]; then
-            warn "--migrate: both $LEGACY_DIR and $NEW_DIR hold files; move one aside by hand; nothing changed"
-            exit 1
-        fi
-        rmdir "$NEW_DIR"
-        KLUDGE_DIR="$LEGACY_DIR"
-    fi
-    if [[ ! -e "$LEGACY_DIR" && ! -L "$LEGACY_DIR" ]]; then
-        info "--migrate: no $LEGACY_DIR to move; installing into $NEW_DIR"
-        (umask 077 && mkdir -p "$NEW_DIR")
-        KLUDGE_DIR="$NEW_DIR"
-        MODE="upgrade"
-        return
-    fi
-    if [[ ! -d "$LEGACY_DIR" ]]; then
-        warn "--migrate: $LEGACY_DIR is not a folder; nothing changed"
-        exit 1
-    fi
-    # One rename, never a copy: the same filesystem.
-    if [[ "$(device_of "$LEGACY_DIR")" != "$(device_of "$(existing_ancestor "$NEW_DIR")")" ]]; then
-        warn "--migrate: $LEGACY_DIR and $NEW_DIR are on different filesystems (a rename would copy); nothing changed"
-        exit 1
-    fi
-    # The store's Keychain account (crates/kludge-storage key.rs): db-key
-    # only for the real folder, old or new, under the password database's
-    # home, with neither KLUDGE_DB_PATH nor KLUG_HOME set; any other
-    # folder's is a hash of its path, which the rename would change - the
-    # moved store would look for another item and not open. A plaintext
-    # store (8.10.0) has no key yet: it is minted after the move, under the
-    # new folder's account, so any account will do.
-    if [[ -e "$LEGACY_DIR/kludge.db" ]] && is_plaintext_store "$LEGACY_DIR/kludge.db"; then
-        info "the store in $LEGACY_DIR is not encrypted yet: its key is made after the move"
-    elif [[ -e "$LEGACY_DIR/kludge.db" && -z "${KLUDGE_TEST_DB_KEY:-}" ]]; then
-        local real why=""
-        real="$(real_home_dir)"
-        if [[ -n "${KLUG_HOME:-}" ]]; then
-            why="KLUG_HOME is set"
-        elif [[ -z "$real" ]]; then
-            why="no home for $(id -un) in the password database"
-        elif [[ "$(canonical_dir "$HOME")" != "$(canonical_dir "$real")" ]]; then
-            why="HOME=$HOME is not your home ($real)"
-        fi
-        if [[ -n "$why" ]]; then
-            warn "--migrate: the store in $LEGACY_DIR is keyed under a hashed $KEY_STORE_NAME account ($why); after the move it would look for another item and not open. Nothing changed"
-            exit 1
-        fi
-    elif [[ -n "${KLUDGE_TEST_DB_KEY:-}" ]]; then
-        info "KLUDGE_TEST_DB_KEY is set: a debug build's test key opens the store whatever its account (tests)"
-    fi
-    ok "2. preflight: $LEGACY_DIR moves to $NEW_DIR (one rename)"
-}
-
-# 3 and 4: stop the server, keep the installed binary, rename.
-migrate_move() {
-    if [[ -S "$(server_socket)" ]]; then
-        local listed=""
-        if [[ -x "$BIN_DIR/kludge" ]]; then
-            listed="$("$BIN_DIR/kludge" --list 2>/dev/null || true)"
-        fi
-        if [[ -n "$listed" && "$listed" != "no kludge sessions running" ]]; then
-            printf '%s\n' "$listed"
-            info "the migrate restarts the server: every session ends (unsaved editor buffers are lost)"
-            if (( ASSUME_YES == 0 )); then
-                if [[ ! -t 0 ]]; then
-                    warn "--migrate: no terminal to ask 'restart now?' - rerun with --yes; nothing changed"
-                    exit 1
-                fi
-                local answer=""
-                read -r -p "restart now? any unsaved buffer(s) will be lost [y/N] " answer || answer=""
-                case "$answer" in
-                    y|Y|yes|YES) ;;
-                    *) warn "--migrate: not restarted; nothing changed"; exit 1 ;;
-                esac
-            fi
-        fi
-        if [[ -x "$BIN_DIR/kludge" ]]; then
-            OLD_EMBED_STATE="$("$BIN_DIR/kludge" server status --json 2>/dev/null | status_field embeddings state || true)"
-        fi
-        # As --upgrade's stop: `server stop` reads server.json, checks the
-        # pid is kludge's and waits; it never speaks the protocol.
-        if ! "$SOURCE_BIN" server stop >/dev/null 2>&1; then
-            warn "--migrate: the server did not stop; nothing changed"
-            exit 1
-        fi
-        OLD_SERVER_RAN=1
-        ok "3. stopped the server"
-    else
-        ok "3. no server running"
-    fi
-    MIG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/kludge-migrate.XXXXXX")"
-    chmod 700 "$MIG_STAGE"
-    if [[ -x "$BIN_DIR/kludge" ]]; then
-        PREV_BIN="$MIG_STAGE/kludge.prev"
-        cp -p "$BIN_DIR/kludge" "$PREV_BIN"
-    fi
-    (umask 077 && mkdir -p "$(dirname "$NEW_DIR")")
-    if [[ -e "$NEW_DIR" ]]; then
-        # (mv would move the folder INTO it.)
-        warn "--migrate: $NEW_DIR appeared meanwhile; nothing moved"
-        migrate_start_old_server
-        exit 1
-    fi
-    MIGRATING=1
-    trap 'migrate_rollback_on_exit' EXIT
-    if ! mv "$LEGACY_DIR" "$NEW_DIR"; then
-        migrate_fail "4 (rename)" "$LEGACY_DIR could not be renamed to $NEW_DIR"
-    fi
-    MOVED=1
-    KLUDGE_DIR="$NEW_DIR"
-    ok "4. moved $LEGACY_DIR to $NEW_DIR (models/ with it)"
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "rename" ]]; then
-        migrate_fail "4 (rename)" "KLUG_MIGRATE_FAIL_AFTER=rename (a test)"
-    fi
-    info "5. the model path: the new server rewrites a model_dir under $LEGACY_DIR to $NEW_DIR when it starts (checked at step 7)"
-}
-
-# Start the old server again when one ran before the migrate.
-migrate_start_old_server() {
-    (( OLD_SERVER_RAN )) || return 0
-    [[ -x "$BIN_DIR/kludge" ]] || return 0
-    # (`server status --json` is exit 1 with no server; without --json,
-    # 0 either way.)
-    if "$BIN_DIR/kludge" server status --json >/dev/null 2>&1; then
-        return 0
-    fi
-    if "$BIN_DIR/kludge" server start >/dev/null 2>&1; then
-        ok "the previous server is running"
-    else
-        warn "the previous server did not start: run kludge server start"
-    fi
-}
-
-# Stop the server on the new folder and rename it back, with the config's
-# paths: once the new binary $1 was installed (and so its server may have
-# rewritten them), the store is opened once with it - crates/kludge-core
-# data_move puts a model_dir back under ~/.kludge, which the previous
-# binary knows nothing of. Safe to call twice. STORE and a safe upgrade's
-# backup_path follow the folder.
-migrate_move_back() {
-    local newbin="${1:-}"
-    (( MOVED )) || return 0
-    (( NEW_INSTALLED )) || newbin=""
-    if [[ -S "$(server_socket)" ]]; then
-        "$BIN_DIR/kludge" server stop >/dev/null 2>&1 \
-            || "$SOURCE_BIN" server stop >/dev/null 2>&1 \
-            || warn "could not stop the server on $NEW_DIR"
-    fi
-    if [[ -e "$LEGACY_DIR" || -L "$LEGACY_DIR" ]]; then
-        warn "$LEGACY_DIR exists again: $NEW_DIR is left where it is - move it back by hand"
-        return 0
-    fi
-    if ! mv "$NEW_DIR" "$LEGACY_DIR"; then
-        warn "could not move $NEW_DIR back to $LEGACY_DIR - move it back by hand"
-        return 0
-    fi
-    MOVED=0
-    KLUDGE_DIR="$LEGACY_DIR"
-    STORE="$LEGACY_DIR/kludge.db"
-    if [[ -n "${backup_path:-}" ]]; then
-        backup_path="$LEGACY_DIR${backup_path#"$NEW_DIR"}"
-    fi
-    ok "moved $NEW_DIR back to $LEGACY_DIR"
-    if [[ -n "$newbin" && -x "$newbin" && -s "$STORE" ]]; then
-        if "$newbin" config list >/dev/null 2>"$MIG_STAGE/paths.err"; then
-            ok "the config's paths are back under $LEGACY_DIR"
-        else
-            warn "the config's paths were not put back ($(tr '\n' ' ' <"$MIG_STAGE/paths.err")); a model_dir may still name $NEW_DIR"
-        fi
-    fi
-}
-
-# Undo everything this run did: the folder (and its paths), the binary,
-# the old server. Runs from the EXIT trap while MIGRATING=1.
-migrate_rollback() {
-    set +e
-    MIGRATING=0
-    local newbin="$BIN_DIR/kludge"
-    if [[ -n "${new:-}" && -x "${new:-}" ]]; then
-        newbin="$new"
-    fi
-    migrate_move_back "$newbin"
-    if (( NEW_INSTALLED )); then
-        if [[ -n "$PREV_BIN" ]]; then
-            if cmp -s "$PREV_BIN" "$BIN_DIR/kludge" || put_back_binary "$PREV_BIN"; then
-                ok "the previous binary is back at $BIN_DIR/kludge"
-            else
-                warn "could not put the previous binary back ($PREV_BIN)"
-            fi
-        else
-            info "there was no previous binary; the new one stays at $BIN_DIR/kludge (it reads $LEGACY_DIR)"
-        fi
-    fi
-    migrate_start_old_server
-    if (( MOVED == 0 )) && [[ -n "$MIG_STAGE" ]]; then
-        rm -rf "$MIG_STAGE"
-    fi
-}
-
-migrate_rollback_on_exit() {
-    local rc=$?
-    if (( MIGRATING )); then
-        migrate_rollback
-        (( rc == 0 )) && rc=1
-        warn "--migrate failed and was undone: $LEGACY_DIR and the previous binary are back"
-    fi
-    exit "$rc"
-}
-
-# A failed step: say which and why; the EXIT trap undoes the migrate.
-migrate_fail() {
-    warn "--migrate stopped at step $1: $2"
-    exit 1
-}
-
-# 7. The store opens from the new folder, the socket answers, the
-# embedder finds its model, and no model_dir names the old folder.
-migrate_check() {
-    local bin="$BIN_DIR/kludge" json store state
-    if [[ ! -s "$STORE" ]]; then
-        ok "7. no store to check yet (the first start makes $STORE)"
-        return 0
-    fi
-    "$bin" db list 2>/dev/null | grep '^store: encrypted' >/dev/null \
-        || migrate_fail 7 "the store does not open from $NEW_DIR (kludge db list)"
-    json="$("$bin" server status --json 2>/dev/null)" \
-        || migrate_fail 7 "the server does not answer on $(server_socket)"
-    store="$(printf '%s' "$json" | status_field store path)"
-    [[ -n "$store" && "$(canonical_dir "$(dirname "$store")")" == "$(canonical_dir "$NEW_DIR")" ]] \
-        || migrate_fail 7 "the server's store is ${store:-unknown}, not $NEW_DIR/kludge.db"
-    state="$(printf '%s' "$json" | status_field embeddings state)"
-    case "$state" in
-        failed:*) migrate_fail 7 "the embedder failed: $state" ;;
-        *"$LEGACY_DIR/"*) migrate_fail 7 "the embedder still looks in $LEGACY_DIR: $state" ;;
-    esac
-    if [[ "$state" == disabled:* && -n "$OLD_EMBED_STATE" && "$OLD_EMBED_STATE" != disabled:* ]]; then
-        migrate_fail 7 "the embedder worked before ($OLD_EMBED_STATE) and is now $state"
-    fi
-    if "$bin" config export config 2>/dev/null \
-        | grep -E '^[[:space:]]*model_dir[[:space:]]*=.*(~|'"$HOME"')/\.kludge(/|["'"'"'])' >/dev/null; then
-        migrate_fail 7 "the config's model_dir still names $LEGACY_DIR"
-    fi
-    ok "7. the store opens from $NEW_DIR, the server answers, the embedder: ${state:-unknown}"
-}
-
-if [[ "$MODE" == "migrate" ]]; then
-    migrate_preflight
-fi
-if [[ "$MODE" == "migrate" ]]; then
-    migrate_move
-fi
-
 # The store the server opens; with one, the install is the safe upgrade.
 STORE="${KLUDGE_DB_PATH:-$KLUDGE_DIR/kludge.db}"
 SAFE_UPGRADE=0
@@ -621,8 +327,6 @@ SAFE_UPGRADE=0
 # kludge.db.rollback-6x until the new server is proven.
 abort_at() {
     warn "install stopped at step $1: $2"
-    # --migrate: the EXIT trap moves the folder back and starts the old
-    # server (nothing was installed before this step).
     exit 1
 }
 
@@ -714,11 +418,6 @@ safe_upgrade() {
         # 12. Undo steps 7-10 of a first (plaintext) upgrade.
         warn "the upgrade failed at step $1: $2 - putting the old store and binary back"
         "$new" server stop >/dev/null 2>&1 || true
-        # --migrate: the folder back first, so what follows works on it.
-        # No binary opens the store here: the plaintext coming back never
-        # had its paths moved (that copy predates the new server), and an
-        # opener would encrypt it.
-        migrate_move_back ""
         local kept=""
         if [[ -f "$STORE.rollback-6x" ]]; then
             if [[ -f "$STORE" ]]; then
@@ -751,8 +450,6 @@ safe_upgrade() {
         # when the previous binary cannot read the store any more.
         warn "the upgrade failed at step $1: $2 - putting the previous binary back"
         "$BIN_DIR/kludge" server stop >/dev/null 2>&1 || true
-        # --migrate: the folder back first, so what follows works on it.
-        migrate_move_back "$new"
         if [[ -n "$old_copy" ]]; then
             put_back_binary "$old_copy"
             if ! "$BIN_DIR/kludge" db list >/dev/null 2>&1 && [[ -n "$backup_path" && -f "$backup_path" ]]; then
@@ -788,7 +485,6 @@ safe_upgrade() {
         "$new" db unlock --keep-rollback || restore_plaintext 7 "the conversion failed"
         # 8. Install.
         install -m 755 "$new" "$BIN_DIR/kludge" || restore_plaintext 8 "the binary could not be installed"
-        NEW_INSTALLED=1
         ok "8. installed $BIN_DIR/kludge"
         link_kl
         # 9. Start (the key crosses on --key-fd from this foreground).
@@ -800,7 +496,6 @@ safe_upgrade() {
     else
         # 6. Install, then restart (the key crosses on --key-fd).
         install -m 755 "$new" "$BIN_DIR/kludge"
-        NEW_INSTALLED=1
         ok "6. installed $BIN_DIR/kludge"
         link_kl
         if [[ -S "$(server_socket)" ]]; then
@@ -830,22 +525,9 @@ else
     fi
     mkdir -p "$BIN_DIR"
     install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
-    NEW_INSTALLED=1
     ok "installed $BIN_DIR/kludge"
     sign_binary "$BIN_DIR/kludge"
     link_kl
-fi
-
-# 7. --migrate: the checks, then it is done (the trap stands down).
-if (( MIGRATING )); then
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "install" ]]; then
-        migrate_fail "6 (install)" "KLUG_MIGRATE_FAIL_AFTER=install (a test)"
-    fi
-    migrate_check
-    MIGRATING=0
-    trap - EXIT
-    [[ -n "$MIG_STAGE" ]] && rm -rf "$MIG_STAGE"
-    ok "migrated: kludge's data dir is $NEW_DIR"
 fi
 
 # 2b. Record the checkout this install came from, for the server's daily
@@ -940,8 +622,8 @@ else
     warn "smoke test failed — \`$BIN_DIR/kludge --version\` did not run cleanly"
 fi
 
-# 4. Upgrade mode (and a finished --migrate) stops here.
-if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
+# 4. Upgrade mode stops here.
+if [[ "$MODE" == "upgrade" ]]; then
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
         *)
@@ -951,11 +633,7 @@ if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
             ;;
     esac
     echo
-    if [[ "$MODE" == "migrate" ]]; then
-        bold "kludge upgraded and moved to $KLUDGE_DIR."
-    else
-        bold "kludge upgraded."
-    fi
+    bold "kludge upgraded."
     echo "Run \`kludge\` to attach — a server on the new binary starts automatically."
     if [[ ! -e "$KLUDGE_DIR/kludge.db" ]] && [[ -d "$KLUDGE_DIR/lance" || -f "$KLUDGE_DIR/db/conf" ]]; then
         echo

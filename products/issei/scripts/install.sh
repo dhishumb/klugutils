@@ -5,25 +5,21 @@
 #
 #   default   Full install — build (or reuse) the release binary, install
 #             it, print the next steps. Nothing is seeded: settings live
-#             in the database, ~/.config/issei/issei.db is created the
+#             in the database, ~/.klugutils/data/issei/issei.db is created the
 #             first time issei runs. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binary and stop, without the
 #             next-steps text. Pair with ISSEI_BIN when running from a
 #             release tarball.
 #
-#   --migrate Once per Mac, from klugutils (`klug migrate` runs it where
-#             an install runs --upgrade): build, then move the store
-#             folder ~/.config/issei to ~/.klugutils/data/issei (one
-#             rename, no copy), install as --upgrade does, and prove the
-#             store opens there with its key (`issei doctor --apply`).
-#             On any failure the folder is renamed back, the previous
-#             binary restored, and the exit is non-zero. Refused, with
-#             nothing changed, when the store's Keychain account is not
-#             `db-key` (a store under $XDG_CONFIG_HOME: its key is filed
-#             under a hash of that folder and would not be found after
-#             the move) or when ISSEI_HOME is set. Run again after a
-#             success it moves nothing and installs as --upgrade does.
+#   --migrate Ended: it refuses at once, changing nothing, and says
+#             "issei: moving files from the old folder ended with klugutils
+#             tag last-migrate. Check out that tag, run ./klug update
+#             there, then come back to main."
+#
+# Every mode refuses the same way, changing nothing, while the old store
+# folder (~/.config/issei, or under $XDG_CONFIG_HOME) is a real folder
+# and ~/.klugutils/data/issei is missing (ISSEI_HOME unset).
 #
 # Sources for the binary (checked in order):
 #
@@ -58,7 +54,7 @@
 # For the installer's own tests (never for an install):
 #   ISSEI_INSTALL_POSTCHECK="list --json"   # run this instead of `doctor --apply` after the swap
 #   ISSEI_INSTALL_FAIL_POSTCHECK=1          # and treat its result as a failure
-#   KLUG_MIGRATE_FAIL_AFTER=rename|install  # --migrate fails on purpose after that step
+#   KLUG_GUARD_ONLY=1                       # stop after the old-folder check ("issei: layout ok")
 #
 # From a clone (the usual path for a private repo):
 #   git clone https://github.com/dhishumb/issei.git && cd issei
@@ -77,7 +73,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
-        --migrate) MODE="migrate" ;;
+        --migrate) MIGRATE_ASKED=1 ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -90,21 +86,24 @@ for arg in "$@"; do
     esac
 done
 
+# Moving the store out of the old folder has ended (klugutils tag
+# last-migrate): --migrate refuses before anything is touched.
+MIGRATE_ENDED="issei: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+if [[ "${MIGRATE_ASKED:-0}" == "1" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="${BIN_DIR:-$PREFIX/bin}"
-# Where the store is (db::store_root, through klug-paths): ISSEI_HOME,
-# else ~/.klugutils/data/issei once it exists, else the old folder.
+# Where the store is: ISSEI_HOME, else ~/.klugutils/data/issei, which
+# issei uses whether or not it exists (db::store_root, klug-paths). An
+# old folder never moved there stops the install below.
 KLUG_ROOT="${KLUG_HOME:-$HOME/.klugutils}"
-if [[ -n "${ISSEI_HOME:-}" ]]; then
-    ISSEI_DIR="$ISSEI_HOME"
-elif [[ -d "$KLUG_ROOT/data/issei" ]]; then
-    ISSEI_DIR="$KLUG_ROOT/data/issei"
-else
-    ISSEI_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/issei"
-fi
+ISSEI_DIR="${ISSEI_HOME:-$KLUG_ROOT/data/issei}"
 
 OS="$(uname -s)"
 # Where the store key is kept, in words.
@@ -140,6 +139,17 @@ if [[ "${KLUG_SCRATCH:-0}" == "1" ]]; then
     fi
     info "KLUG_SCRATCH=1: scratch install into HOME=$HOME (ad-hoc signing, nothing in launchd)"
 fi
+
+# A store never moved out of the old folder: this issei would not read
+# it, so nothing is built or installed (a symlink there is a moved one).
+if [[ -z "${ISSEI_HOME:-}" ]]; then
+    OLD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/issei"
+    if [[ -d "$OLD_DIR" && ! -L "$OLD_DIR" && ! -e "$KLUG_ROOT/data/issei" ]]; then
+        echo "$MIGRATE_ENDED" >&2
+        exit 1
+    fi
+fi
+if [[ "${KLUG_GUARD_ONLY:-}" == "1" ]]; then echo "issei: layout ok"; exit 0; fi
 
 # 1. Locate or build the binary. Priority: ISSEI_BIN → existing
 # target/release/issei (SKIP_BUILD=1) → fresh cargo build.
@@ -179,100 +189,6 @@ fi
 if [[ ! -x "$SOURCE_BIN" ]]; then
     warn "binary not found at $SOURCE_BIN"
     exit 1
-fi
-
-# 1a. --migrate: decide what moves, before anything changes. The new
-# build says where the store is, where it was before klugutils and
-# where it goes, with the Keychain account of each (`issei store where`:
-# the same rule issei opens the store by, read from no Keychain).
-MIGRATE_MOVE=0   # 1: rename LEGACY_DIR to NEW_DIR below
-MOVED=0          # 1: the rename happened (undo it on a failure)
-SWAPPED=0        # 1: the new binary is in place (restore the old one on a failure);
-                 # 2: it was in place and is already rolled back
-LEGACY_DIR=""
-NEW_DIR=""
-
-# The device a path is on (its nearest existing ancestor's). BSD stat
-# takes -f; GNU stat's -f means the file system's status (whose %d is a
-# count of free inodes), so Linux asks with -c.
-device_of() {
-    local p="$1"
-    while [[ ! -e "$p" ]]; do p="$(dirname "$p")"; done
-    if [[ "$OS" == "Darwin" ]]; then
-        stat -f %d "$p"
-    else
-        stat -c %d "$p"
-    fi
-}
-
-if [[ "$MODE" == "migrate" ]]; then
-    echo
-    info "--migrate: the store moves to ~/.klugutils/data/issei"
-    if [[ -n "${ISSEI_HOME+x}" ]]; then
-        warn "ISSEI_HOME is set ($ISSEI_HOME): the store lives where it names, and --migrate"
-        warn "moves only the default folder. Nothing was changed. Unset it, or use --upgrade."
-        exit 1
-    fi
-    if ! where_out="$("$SOURCE_BIN" store where 2>&1)"; then
-        printf '%s\n' "$where_out" | sed 's/^/    /' >&2
-        warn "this build cannot say where its store is (\`issei store where\`, 3.3.0 and later): nothing was changed"
-        exit 1
-    fi
-    field() { printf '%s\n' "$where_out" | sed -n "s/^$1: //p" | head -1; }
-    LEGACY_DIR="$(field legacy)"
-    NEW_DIR="$(field new)"
-    LEGACY_ACCOUNT="$(field legacy_account)"
-    NEW_ACCOUNT="$(field new_account)"
-    if [[ -z "$LEGACY_DIR" || -z "$NEW_DIR" ]]; then
-        warn "no home to find the store under (legacy='$LEGACY_DIR', new='$NEW_DIR'): nothing was changed"
-        exit 1
-    fi
-    legacy_has_data=0
-    if [[ -L "$LEGACY_DIR" ]]; then
-        warn "$LEGACY_DIR is a symlink: move the folder it points to by hand. Nothing was changed."
-        exit 1
-    elif [[ -d "$LEGACY_DIR" ]] && [[ -n "$(ls -A "$LEGACY_DIR" 2>/dev/null)" ]]; then
-        legacy_has_data=1
-    elif [[ -e "$LEGACY_DIR" && ! -d "$LEGACY_DIR" ]]; then
-        warn "$LEGACY_DIR is not a folder. Nothing was changed."
-        exit 1
-    fi
-    if [[ -d "$NEW_DIR" ]]; then
-        if [[ "$legacy_has_data" == "1" ]]; then
-            warn "both $LEGACY_DIR and $NEW_DIR hold a store: issei reads only the new one."
-            warn "Nothing was changed. Keep the one you want (issei store export / import"
-            warn "moves data between them) and remove the other, then run this again."
-            exit 1
-        fi
-        ok "already moved: the store is in $NEW_DIR (installing as --upgrade does)"
-    elif [[ "$legacy_has_data" == "0" ]]; then
-        ok "no store at $LEGACY_DIR to move (installing as --upgrade does)"
-    else
-        # The key is filed by folder (db::key): db-key for the real
-        # folder, old or new; a hash of the folder for any other. A store
-        # whose key is under a hash (one under $XDG_CONFIG_HOME, or a run
-        # with KLUG_HOME set) would look for it under another account
-        # after the move and not open, so it is not moved. A scratch run
-        # (KLUG_SCRATCH=1) is always hashed and its store is on the test
-        # key (debug builds) or a scratch item; the check after the move
-        # proves it either way.
-        if [[ "${KLUG_SCRATCH:-0}" != "1" ]] \
-            && [[ "$LEGACY_ACCOUNT" != "db-key" || "$NEW_ACCOUNT" != "db-key" ]]; then
-            warn "refusing to move $LEGACY_DIR: its key is in the Keychain under account"
-            warn "'$LEGACY_ACCOUNT', and in $NEW_DIR issei would look under '$NEW_ACCOUNT'."
-            warn "Only the store in ~/.config/issei (account db-key, no XDG_CONFIG_HOME, no"
-            warn "KLUG_HOME) moves this way. Nothing was changed. To move this one: issei store"
-            warn "export <file>, then after an install issei store import <file> in the new place."
-            exit 1
-        fi
-        if [[ "$(device_of "$LEGACY_DIR")" != "$(device_of "$NEW_DIR")" ]]; then
-            warn "$LEGACY_DIR and $NEW_DIR are on different volumes: the move would be a"
-            warn "copy, not one rename. Nothing was changed."
-            exit 1
-        fi
-        MIGRATE_MOVE=1
-        info "will move $LEGACY_DIR → $NEW_DIR (Keychain account $LEGACY_ACCOUNT → $NEW_ACCOUNT)"
-    fi
 fi
 
 # 2. Stage the new binary beside the old one. Nothing the user has is
@@ -335,58 +251,6 @@ if ! "$NEW_BIN" store check 2>&1 | sed 's/^/    /'; then
     exit 1
 fi
 
-# --migrate's way back: the folder renamed back, the previous binary
-# restored (the new one kept as issei.new), exit non-zero. Used for any
-# failure once something has changed.
-migrate_fail() {
-    echo
-    warn "--migrate failed: $1"
-    if [[ "$SWAPPED" == "1" ]]; then
-        if [[ -e "$PREV_BIN" ]]; then
-            mv -f "$OLD_BIN" "$NEW_BIN"
-            mv -f "$PREV_BIN" "$OLD_BIN"
-            warn "the previous issei is back at $OLD_BIN; the new one is kept at $NEW_BIN."
-        else
-            mv -f "$OLD_BIN" "$NEW_BIN"
-            warn "there was no issei before: the new one is kept at $NEW_BIN, not installed."
-        fi
-    elif [[ "$SWAPPED" == "0" ]]; then
-        rm -f "$NEW_BIN"
-    fi
-    if [[ "$MOVED" == "1" ]]; then
-        if [[ -e "$LEGACY_DIR" ]]; then
-            warn "could not move the store back: $LEGACY_DIR exists again. It is still in"
-            warn "$NEW_DIR; move it back by hand (mv \"$NEW_DIR\" \"$LEGACY_DIR\")."
-            exit 1
-        fi
-        mkdir -p "$(dirname "$LEGACY_DIR")"
-        mv "$NEW_DIR" "$LEGACY_DIR"
-        warn "the store is back in $LEGACY_DIR, where the previous issei reads it."
-    fi
-    warn "Nothing else changed. Fix what is said above, then run --migrate again."
-    exit 1
-}
-
-# 2a'. --migrate: the store moves now, after the new build has read it
-# where it was. One rename on one volume: the folder keeps its files,
-# modes and the key's account (db-key both sides).
-if [[ "$MIGRATE_MOVE" == "1" ]]; then
-    echo
-    if [[ -e "$NEW_DIR" ]]; then
-        rm -f "$NEW_BIN"
-        warn "$NEW_DIR appeared while installing: nothing was moved."
-        exit 1
-    fi
-    (umask 077 && mkdir -p "$(dirname "$NEW_DIR")")
-    mv "$LEGACY_DIR" "$NEW_DIR"
-    MOVED=1
-    ISSEI_DIR="$NEW_DIR"
-    ok "moved $LEGACY_DIR → $NEW_DIR"
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "rename" ]]; then
-        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=rename (a test's injected failure)"
-    fi
-fi
-
 # 2b. Swap by rename: the old file keeps its inode, so an issei running
 # from it is untouched. It stays as issei.prev for the rollback below
 # (and for you).
@@ -394,7 +258,6 @@ if [[ -e "$OLD_BIN" ]]; then
     mv -f "$OLD_BIN" "$PREV_BIN"
 fi
 mv -f "$NEW_BIN" "$OLD_BIN"
-SWAPPED=1
 ok "installed $OLD_BIN"
 
 # 3a. What the machine has for the work half: the local model servers
@@ -447,31 +310,7 @@ if ! postcheck; then
         warn "The store is encrypted (no plaintext copy was left to put back):"
         warn "run \`$NEW_BIN store check\` to see what is wrong, then the install again."
     fi
-    if [[ "$MOVED" == "1" ]]; then
-        # The binary is back already; only the folder is left to undo.
-        SWAPPED=2
-        migrate_fail "the new issei did not open the store in $NEW_DIR"
-    fi
     exit 1
-fi
-
-# 3a'. --migrate: the store this issei opened is the moved one, and it
-# opened with its key (doctor --apply above opens it, or fails).
-if [[ "$MODE" == "migrate" ]]; then
-    if [[ "$MOVED" == "1" || -d "$NEW_DIR" ]]; then
-        root_now="$("$OLD_BIN" store where 2>/dev/null | sed -n 's/^root: //p' | head -1)"
-        if [[ -z "$root_now" ]] \
-            || [[ "$(cd "$root_now" 2>/dev/null && pwd -P)" != "$(cd "$NEW_DIR" 2>/dev/null && pwd -P)" ]]; then
-            migrate_fail "the installed issei reads its store from '$root_now', not $NEW_DIR"
-        fi
-        if ! "$OLD_BIN" store unlock 2>&1 | sed 's/^/    /'; then
-            migrate_fail "the store in $NEW_DIR does not open with its key"
-        fi
-        ok "the store opens from $NEW_DIR with its key"
-    fi
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "install" ]]; then
-        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=install (a test's injected failure)"
-    fi
 fi
 
 # 3a''. Linux: the Run tab's debug mode sees a debugger's port with lsof
@@ -503,15 +342,11 @@ path_hint() {
     esac
 }
 
-# 4. Upgrade (and migrate) mode stops here.
-if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
+# 4. Upgrade mode stops here.
+if [[ "$MODE" == "upgrade" ]]; then
     path_hint
     echo
-    if [[ "$MODE" == "migrate" && "$MOVED" == "1" ]]; then
-        bold "issei upgraded; its store is now in $NEW_DIR."
-    else
-        bold "issei upgraded."
-    fi
+    bold "issei upgraded."
     echo "A running issei keeps its old binary until you quit and start it again"
     echo "(the previous binary stays at $PREV_BIN)."
     exit 0

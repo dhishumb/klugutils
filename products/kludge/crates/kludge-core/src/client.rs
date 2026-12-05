@@ -898,6 +898,12 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
     if crate::server::server_running() {
         return Ok(());
     }
+    // Files never moved to ~/.klugutils/data/kludge: say so where the
+    // terminal is, then start on the new folder (nothing is moved). Asked
+    // before `socket_path` makes the new folder's `run/`.
+    if let Some(line) = crate::legacy_store::unmigrated_line() {
+        eprintln!("{line}");
+    }
     // Surface an unusable socket path here rather than letting the
     // detached daemon fail on `bind` — its error would go to the log
     // while the caller saw nothing but a timeout.

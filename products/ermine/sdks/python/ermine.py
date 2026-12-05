@@ -48,17 +48,15 @@ def fnv1a64(data: bytes) -> int:
 
 def ermine_dir() -> str:
     """Ermine's home directory, by the browser's rule: $ERMINE_DIR, else
-    <root>/data/ermine once that folder exists (<root> is $KLUG_HOME, else
-    $HOME/.klugutils), else $HOME/.ermine."""
+    <root>/data/ermine whether or not it exists (<root> is $KLUG_HOME, else
+    $HOME/.klugutils); a relative .ermine with no home at all."""
     if os.environ.get("ERMINE_DIR"):
         return os.environ["ERMINE_DIR"]
     home = os.environ.get("HOME", "")
     root = os.environ.get("KLUG_HOME") or (os.path.join(home, ".klugutils") if home else "")
     if root:
-        new = os.path.join(root, "data", "ermine")
-        if os.path.isdir(new):
-            return new
-    return os.path.join(home, ".ermine")
+        return os.path.join(root, "data", "ermine")
+    return ".ermine"
 
 
 def socket_path(directory: str | None = None) -> str:

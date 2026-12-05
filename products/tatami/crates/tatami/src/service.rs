@@ -31,8 +31,8 @@ fn log_dir() -> PathBuf {
 }
 
 /// Mirrors tatami-state's resolution without depending on the crate:
-/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir` (the new
-/// `data/tatami/state` once it exists, else the old folder).
+/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir`
+/// (`data/tatami/state`, whether or not it exists).
 pub(crate) fn tatami_state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("TATAMI_STATE_DIR") {
         return PathBuf::from(d);

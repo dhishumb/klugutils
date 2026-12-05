@@ -17,7 +17,7 @@ tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "
 toml = "0.8"
 dirs = "5"
 # 8.8.0: the data dir's `dap/` (the debugpy venv, vscode-js-debug):
-# `~/.klugutils/data/kludge` once it exists, else `~/.kludge`.
+# `~/.klugutils/data/kludge`.
 klug-paths = { path = "../../../../shared/klug-paths" }
 
 [target.'cfg(unix)'.dependencies]

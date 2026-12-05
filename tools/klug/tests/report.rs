@@ -158,7 +158,7 @@ fn macos_one_screenful_read_only() {
     );
     assert!(
         out.contains(
-            "           data ~/.ply (old; `klug migrate` moves it)  |  plyd running (pid 500"
+            "           data ~/.ply (old; moving it ended with klugutils tag last-migrate)  |  plyd running (pid 500"
         ),
         "{out}"
     );

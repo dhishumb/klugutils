@@ -1,5 +1,7 @@
 //! Where the vault is: the data folder (`$YOINK_DIR`, else
-//! `~/.klugutils/data/yoink` once it exists, else `~/.yoink`), `vault.db`
+//! `~/.klugutils/data/yoink`, whether or not it exists; never the old
+//! `~/.yoink`, which [`unmigrated_line`] names when it was never moved),
+//! `vault.db`
 //! and `vault.key` in it (or where `config.toml`'s `db_path` says), the
 //! keystore account it is filed under, and a 1.x `vault.yoink` still to
 //! migrate.
@@ -112,8 +114,8 @@ impl Layout {
     }
 }
 
-/// `$YOINK_DIR`, else `~/.klugutils/data/yoink/` once it exists
-/// (`$KLUG_HOME/data/yoink` when set), else `~/.yoink/`.
+/// `$YOINK_DIR`, else `~/.klugutils/data/yoink/` (`$KLUG_HOME/data/yoink`
+/// when set), whether or not it exists.
 pub fn default_data_dir() -> Result<PathBuf> {
     default_data_dir_in(&klug_paths::System)
 }
@@ -125,6 +127,26 @@ pub fn default_data_dir_in(env: &dyn klug_paths::Env) -> Result<PathBuf> {
     }
     klug_paths::data_dir_in(env, klug_paths::Product::Yoink)
         .ok_or_else(|| Error::Msg("$HOME not set".into()))
+}
+
+/// The one line yoink prints at start when its vault was never moved:
+/// `~/.yoink` still holds it and `~/.klugutils/data/yoink` does not exist.
+/// `None` with `$YOINK_DIR` set. Yoink carries on with the new folder;
+/// nothing is moved.
+pub fn unmigrated_line() -> Option<String> {
+    unmigrated_line_in(&klug_paths::System)
+}
+
+/// [`unmigrated_line`] with the environment given.
+pub fn unmigrated_line_in(env: &dyn klug_paths::Env) -> Option<String> {
+    if env.var_os(key::DIR_VAR).is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let old = klug_paths::unmigrated_in(env, klug_paths::Product::Yoink)?;
+    Some(format!(
+        "yoink: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        old.display()
+    ))
 }
 
 /// What `yoink path` checks without a key: that `path` is a 2.0 vault
@@ -148,21 +170,35 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn the_data_dir_is_yoink_dir_then_the_new_folder_then_the_old() {
+    fn the_data_dir_is_yoink_dir_then_the_new_folder_never_the_old() {
         let home = TempDir::new().unwrap();
         let env = MapEnv::new().with_var("HOME", home.path());
-        assert_eq!(
-            default_data_dir_in(&env).unwrap(),
-            home.path().join(".yoink")
-        );
         let new = home.path().join(".klugutils/data/yoink");
+        let old = home.path().join(".yoink");
+        // Nothing there: the new folder, nothing to say.
+        assert_eq!(default_data_dir_in(&env).unwrap(), new);
+        assert_eq!(unmigrated_line_in(&env), None);
+        // Only the old folder: still the new one, and the line names it.
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(default_data_dir_in(&env).unwrap(), new);
+        assert_eq!(
+            unmigrated_line_in(&env),
+            Some(format!(
+                "yoink: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+                old.display()
+            ))
+        );
+        let own_dir = env.clone().with_var(key::DIR_VAR, home.path().join("mine"));
+        assert_eq!(unmigrated_line_in(&own_dir), None);
+        // Both there: the new folder, nothing to say.
         fs::create_dir_all(&new).unwrap();
         assert_eq!(default_data_dir_in(&env).unwrap(), new);
+        assert_eq!(unmigrated_line_in(&env), None);
         let root = home.path().join("kh");
         let moved = env.clone().with_var("KLUG_HOME", &root);
         assert_eq!(
             default_data_dir_in(&moved).unwrap(),
-            home.path().join(".yoink")
+            root.join("data/yoink")
         );
         fs::create_dir_all(root.join("data/yoink")).unwrap();
         assert_eq!(

@@ -15,9 +15,10 @@ process, so a scanner's finding can be checked against it.
 | `~/.config/tatami/` (`$XDG_CONFIG_HOME/tatami`, `$TATAMI_CONFIG`) | `config.toml`, `keymaps/` | dirs `0700`, files `0600` |
 | `~/.tatami/run/` (`$XDG_RUNTIME_DIR/tatami`, `$TATAMI_SOCK`) | `sock` (the control socket), `swap-status`, the hot-swap manifest (a layout, for the one image it is handed to, then deleted) | dir `0700`, files `0600` |
 
-After `scripts/install.sh --migrate` the three folders are one,
-`~/.klugutils/data/tatami/` (`0700`): `config/`, `state/` (log included)
-and `run/`, with the same contents and modes. The overrides above still
+Since the move (`scripts/install.sh --migrate`, which ended with klugutils
+tag `last-migrate`) the three folders are one, `~/.klugutils/data/tatami/`
+(`0700`): `config/`, `state/` (log included) and `run/`, with the same
+contents and modes. The overrides above still
 win. `tatami paths` prints what a binary resolves.
 
 New files and directories are made with these modes

@@ -1,5 +1,5 @@
 //! Shell integration files, written under `shell/` in ply's folder
-//! (`~/.klugutils/data/ply` once migrated, else `~/.ply`) at daemon start.
+//! (`~/.klugutils/data/ply`) at daemon start.
 //! A shell started before a migrate keeps its `~/.ply/shell` paths; the
 //! migrate's `~/.ply` symlink keeps them working.
 //!

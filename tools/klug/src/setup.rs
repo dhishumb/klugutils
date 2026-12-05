@@ -8,13 +8,16 @@
 //!    it); when klug's own source came in, the new klug carries on (the
 //!    `./klug` shim rebuilds it). Then the release check
 //!    ([`migrate::check_release`]): `main`, or exactly a `klug-*` tag.
-//! 2. the plan: each selected product whose old folder is still there
-//!    moves (`klug migrate <those>`); the rest install or upgrade (`klug
+//! 2. the plan: the selected products install or upgrade (`klug
 //!    install`'s plan); one installed outside klug at its pin is adopted.
+//!    One whose files are still in its old folder (and `<root>/data/<t>`
+//!    is not there) is left alone with a `needs you:` line: moving old
+//!    folders ended with the `last-migrate` tag (src/migrate.rs); the
+//!    others carry on.
 //! 3. Linux: the login keyring, made or unlocked inline when a product
 //!    about to run needs it ([`keyring`]).
-//! 4. migrate, 5. install/upgrade, 6. status, 7. verify against the
-//!    snapshot taken before anything changed.
+//! 4. (moving old folders: ended), 5. install/upgrade, 6. status,
+//!    7. verify against the snapshot taken before anything changed.
 //!
 //! It stops at the first failure with one line and "run it again": every
 //! step is the existing command's, so a second run carries on from where
@@ -260,6 +263,11 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             "its old and new folders are both there (the check below says which to keep)",
         );
     }
+    // Files still in an old folder: moving them ended (src/migrate.rs).
+    // Left alone, this product only.
+    if !o.dry {
+        migrate::skip_unmoved(ctx, &work.plan.unmoved);
+    }
     if o.dry {
         return Ok(0);
     }
@@ -277,7 +285,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     }
 
     // 3. the login keyring (Linux)
-    let mut about: Vec<String> = work.migrate.clone();
+    let mut about: Vec<String> = Vec::new();
     for s in &work.plan.steps {
         if !about.contains(&s.tenant) {
             about.push(s.tenant.clone());
@@ -310,50 +318,6 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     write!(out, "  ").map_err(w)?;
     snapshot::write(ctx, out, &snap, None)?;
 
-    // 4. migrate
-    if !work.migrate.is_empty() {
-        ph.next(
-            out,
-            &format!(
-                "migrate {} (their old folders move)",
-                work.migrate.join(" ")
-            ),
-        )?;
-        let mut args = work.migrate.clone();
-        if o.allow {
-            args.push("--allow-unreleased".to_string());
-        }
-        let code = migrate::command(ctx, out, &args)?;
-        if code != 0 {
-            // Every product moved, and only migrate's own verify failed: it
-            // compares with the snapshot its first run took (megabox: days
-            // ago), so a change made since outside klug fails it although
-            // nothing is half-done; its cleanup waits. This run's verify, at
-            // the end, compares with the snapshot taken above.
-            let result = Registry::open_read(&ctx.klug_home)?
-                .runs()?
-                .first()
-                .and_then(|r| r.result.clone());
-            let reg = Registry::open_read(&ctx.klug_home)?;
-            let still = Work::find(ctx, &m, &reg, &selected, &explicit)?.migrate;
-            if result.as_deref() == Some("verify failed") && still.is_empty() {
-                writeln!(
-                    out,
-                    "  {} moved; migrate's verify, against the snapshot its first run took, found differences (the FAIL lines above), so its cleanup waits (`./klug migrate` runs it once that passes). {verb} goes on and verifies against {snap} at the end",
-                    work.migrate.join(" ")
-                )
-                .map_err(w)?;
-            } else {
-                return stop(
-                    ctx,
-                    out,
-                    verb,
-                    "the migrate did not finish (above, and `./klug history`)",
-                );
-            }
-        }
-    }
-
     // 5. install and upgrade
     ph.next(out, "install and upgrade")?;
     if !work.adopt.is_empty() {
@@ -361,12 +325,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     }
     let reg = Registry::open(&ctx.klug_home)?;
     let after = Work::find(ctx, &m, &reg, &selected, &explicit)?;
-    // The plan was shown above; again only when a migrate changed it.
-    let moved = !work.migrate.is_empty();
     if after.plan.steps.is_empty() {
-        if moved {
-            show_plan(out, &after.plan)?;
-        }
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
         privacy::after_run(ctx, out);
     } else {
@@ -375,9 +334,6 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             // A first install starts on the one certificate, as `klug
             // install` on a new machine does.
             crate::identity::ensure(ctx, out, &m)?;
-        }
-        if moved {
-            show_plan(out, &after.plan)?;
         }
         let code = apply(ctx, out, &m, &reg, &after.plan, verb)?;
         if code != 0 {
@@ -395,7 +351,14 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     crate::status(ctx, out, false)?;
     let mut bad = Vec::new();
     let mut waiting = Vec::new();
+    let mut unmoved = Vec::new();
     for n in &selected {
+        // Its files are still in its old folder: left alone (above), not
+        // a failure of this run.
+        if migrate::unmoved(ctx, n).is_some() {
+            unmoved.push(n.clone());
+            continue;
+        }
         let info = Info::gather(ctx, &reg, n, m.get(n)?)?;
         match info.state().as_str() {
             "failed" => bad.push(format!("{n} failed")),
@@ -423,7 +386,14 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     }
     // 8. check
     closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
-    if waiting.is_empty() {
+    if !unmoved.is_empty() {
+        writeln!(
+            out,
+            "klug {verb}: done; left alone: {} (its files are still in its old folder; the ending says how to move them)",
+            unmoved.join(" ")
+        )
+        .map_err(w)?;
+    } else if waiting.is_empty() {
         writeln!(out, "klug {verb}: done; every selected product is current").map_err(w)?;
     } else {
         writeln!(
@@ -436,10 +406,9 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     Ok(0)
 }
 
-/// What setup/update would do with the selected products.
+/// What setup/update would do with the selected products. One whose
+/// files are still in its old folder is in `plan.unmoved`, left alone.
 struct Work {
-    /// Their old folder is there and not yet moved: `klug migrate`.
-    migrate: Vec<String>,
     /// Old and new folders both there, and the product may use the old
     /// one: left alone this run (none of the seven today).
     conflicts: Vec<String>,
@@ -467,11 +436,6 @@ impl Work {
         } else {
             migrate::detect(ctx, m, reg, &products)?
         };
-        let migrate: Vec<String> = items
-            .iter()
-            .filter(|i| i.state == State::Pending)
-            .map(|i| i.name.clone())
-            .collect();
         // Both folders there: only one whose program and installer may
         // use the old folder is held back ([`layout::NEW_WINS`]).
         let conflicts: Vec<String> = items
@@ -482,7 +446,7 @@ impl Work {
             .collect();
         let rest: Vec<String> = selected
             .iter()
-            .filter(|n| !migrate.contains(n) && !conflicts.contains(n))
+            .filter(|n| !conflicts.contains(n))
             .cloned()
             .collect();
         let mut plan = if rest.is_empty() {
@@ -505,10 +469,6 @@ impl Work {
             ));
         }
         plan.steps.retain(|s| !fresh.contains(&s.tenant));
-        // One a selected product requires but which moves first (Issei
-        // requires Kludge): the migrate installs it; the plan after it
-        // sees it current.
-        plan.steps.retain(|s| !migrate.contains(&s.tenant));
         let adopt = plan
             .current
             .iter()
@@ -516,7 +476,6 @@ impl Work {
             .map(|(n, _)| n.clone())
             .collect();
         Ok(Work {
-            migrate,
             conflicts,
             adopt,
             plan,
@@ -524,7 +483,7 @@ impl Work {
     }
 
     fn is_empty(&self) -> bool {
-        self.migrate.is_empty() && self.adopt.is_empty() && self.plan.steps.is_empty()
+        self.adopt.is_empty() && self.plan.steps.is_empty()
     }
 
     fn show(
@@ -533,15 +492,7 @@ impl Work {
         home: &std::path::Path,
         root: &std::path::Path,
     ) -> Result<()> {
-        if !self.migrate.is_empty() {
-            writeln!(
-                out,
-                "  migrate: {} (old folder still there; each moves into {}/data/<t>)",
-                self.migrate.join(" "),
-                crate::util::tilde(root, home)
-            )
-            .map_err(w)?;
-        }
+        let _ = (home, root);
         if !self.adopt.is_empty() {
             writeln!(
                 out,

@@ -75,7 +75,11 @@ short-lived clients that talk to it over a private Unix socket
   freely; 3.32.0: a repository opens on its top folder and loads each
   folder as you open it, every path being fetched the first time you
   type, the footer saying `indexing paths…`), `Ctrl+c` copies its text, `Ctrl+p` its raw link, `Shift+Enter`
-  opens it on GitHub. `Space` marks, `Ctrl+s` saves into your terminal's
+  opens it on GitHub. 3.40.0: `/word` searches inside the repository's
+  files with GitHub's code search (no clone, nothing downloaded; after a
+  pause, one `gh` at a time, 30 files at most, the default branch only):
+  each file's matching line, its fragments in the preview pane, `Enter`
+  opens it at that line, `Esc` gives the tree back. `Space` marks, `Ctrl+s` saves into your terminal's
   folder, `~/Downloads/<repo>` or the last place (`Left`/`Right`), never
   overwriting unless `Ctrl+Enter`. `Ctrl+g` on a pull request opens its
   branch there; a GitHub link typed in Browser offers `Browse … in
@@ -394,13 +398,13 @@ the daemon starts or on the first paste. Until you allow it, a picked
 item lands on the clipboard and you press `Cmd+v`.
 
 Upgrade: `git pull && ./scripts/install.sh --upgrade` (restarts the
-daemon on the new build). Once, to move into klugutils' layout:
-`./scripts/install.sh --migrate` (3.34.0; `klug migrate` runs it) stops
-Pluck, renames `~/.pluck` to `~/.klugutils/data/pluck`, rewrites the
-LaunchAgent's plist, upgrades, checks the daemon on the moved folder, and
-puts everything back if anything fails; run again, it is `--upgrade`.
-Pluck reads `~/.klugutils/data/pluck` whenever that folder exists, else
-`~/.pluck`. Uninstall: `./scripts/uninstall.sh` (keeps
+daemon on the new build). Pluck's folder is `~/.klugutils/data/pluck`
+(`PLUCK_HOME` wins). Moving `~/.pluck` there (`--migrate`) ended with
+klugutils tag `last-migrate`: while `~/.pluck` is still a real folder and
+the new one is missing, every install mode refuses, changing nothing, and
+says `pluck: moving files from the old folder ended with klugutils tag
+last-migrate. Check out that tag, run ./klug update there, then come back
+to main.` Uninstall: `./scripts/uninstall.sh` (keeps
 the data folder); `--purge` also deletes the data, the old `~/.hoarder`,
 `/Applications/Hoarder.app` and the Secret values in the Keychain (asks
 first; `--yes` skips the question). `./scripts/make-dmg.sh` packs

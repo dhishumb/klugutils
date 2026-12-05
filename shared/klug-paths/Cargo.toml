@@ -1,7 +1,7 @@
 [package]
 name = "klug-paths"
 version = "0.1.0"
-description = "Where each klugutils product keeps its data, sockets and Keychain account: ~/.klugutils/data/<t>, else the old folder"
+description = "Where each klugutils product keeps its data, sockets and Keychain account: ~/.klugutils/data/<t>"
 license = "MIT"
 publish = false
 edition = "2024"

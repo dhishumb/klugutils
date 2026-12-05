@@ -25,8 +25,8 @@ use anyhow::Context;
 
 use super::key::{self, Key};
 
-/// `$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` when it
-/// exists, else `~/.config/dhishumb/recovery.pub`.
+/// `$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` (`klug
+/// migrate` copied the old `~/.config/dhishumb/recovery.pub` there).
 pub fn recipient_path() -> Option<PathBuf> {
     recipient_path_in(&klug_paths::System)
 }
@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn the_recipient_is_the_variable_then_klugutils_then_dhishumb() {
+    fn the_recipient_is_the_variable_then_klugutils() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
         let env = klug_paths::MapEnv::new()
@@ -324,7 +324,13 @@ mod tests {
             .with_passwd_home(h);
         let old = h.join(".config/dhishumb/recovery.pub");
         let new = h.join(".klugutils/recovery.pub");
-        assert_eq!(recipient_path_in(&env), Some(old.clone()), "nothing moved");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "age1x\n").unwrap();
+        assert_eq!(
+            recipient_path_in(&env),
+            Some(new.clone()),
+            "never the old one"
+        );
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         std::fs::write(&new, "age1x\n").unwrap();
         assert_eq!(
