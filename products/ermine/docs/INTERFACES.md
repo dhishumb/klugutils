@@ -205,8 +205,8 @@ all of it is promised:
   `url`, `title`, `loading` and `discarded` are its focused pane's, and methods that act
   on a page take `pane` and default to the tab's focused pane;
 - the method namespaces as they are (`tab.*`, `pane.*`, `window.*`, `command.*`,
-  `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`, and the
-  plural `keys.*` and `events.*`), `version` and `quit`;
+  `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`,
+  `search.*` (since 3.8), and the plural `keys.*` and `events.*`), `version` and `quit`;
 - every event type and its data;
 - the remote command contract: `command.register`, the `command.invoke` request
   (`name`, `args`, `flags`, `raw_args`, `count`, `tab`) and its `{messages}` answer;

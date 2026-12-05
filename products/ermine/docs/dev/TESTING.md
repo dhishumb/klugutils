@@ -40,6 +40,16 @@ every change to the core. Some tests guard project rules rather than behaviour:
   exceptions and fails when one is no longer needed);
 - `defaults::tests` pins the pane chords per mode and platform.
 
+`ermine-core`'s `tests/serp_js.rs` runs the search results extractor
+(`crates/ermine-app/src/js/serp.js`, RPC `search.results`) on the hand-written fixtures in
+`tools/testpages/serp/` under Node (`node tools/testpages/serp/run.js FIXTURE [--expand]`
+prints its raw answer) and reads the answer with `ermine_core::serp::read`. The repository
+has no JavaScript engine of its own: without `node` on PATH these tests say SKIP and pass.
+The fixtures mirror the structure the extractor relies on, not a saved Google page; a
+change to Google's markup shows up only on the live page (load a fixture over
+`serve.py` and call `ermine-cli call search.results '{"url": "http://127.0.0.1:8790/serp/results.html"}'`
+to drive the real hidden page without Google).
+
 **`ermine-app`** has unit tests for the pure parts of the browser: netrc parsing and
 certificate rules (`auth.rs`), sessions, greasemonkey headers, process helpers, block
 lists, hint helpers, page rendering helpers, RPC subscriptions, and the startup handling

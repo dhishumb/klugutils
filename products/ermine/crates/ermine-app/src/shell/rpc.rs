@@ -1336,6 +1336,9 @@ impl Shell {
                 self.rpc_raise_window();
                 Ok(Json::Null)
             }
+            // Since 3.8 (feature `search-results`): a results page read out of sight.
+            "search.results" => self.rpc_search_results(&p, responder),
+            "search.summary" => self.rpc_search_summary(&p, responder),
             "quit" => {
                 self.quit();
                 Ok(Json::Null)
@@ -1352,7 +1355,7 @@ impl Shell {
 /// `loading`, so single-pane scripts read a tab as a page) and its panes.
 /// `version`'s `features`: names a client checks instead of comparing versions. A name
 /// stays once it is listed (`docs/RPC.md`).
-const FEATURES: &[&str] = &["private-tabs", "single-window"];
+const FEATURES: &[&str] = &["private-tabs", "single-window", "search-results"];
 
 fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32) -> Json {
     let p = tab.focused_pane();

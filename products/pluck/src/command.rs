@@ -159,6 +159,18 @@ pub fn run_env(
     run_full(bin, args, None, env, timeout, None, usize::MAX)
 }
 
+/// `run_env` that `cancel` stops (3.39.0: a text search a newer one
+/// replaces).
+pub fn run_env_with(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> (Option<i32>, Result<Output, Failure>) {
+    run_full(bin, args, None, env, timeout, cancel, usize::MAX)
+}
+
 fn run_full(
     bin: &Path,
     args: &[&str],

@@ -50,6 +50,7 @@ mod jsonui;
 mod preview;
 mod repos;
 mod rows;
+mod textsearch;
 
 pub(crate) use rows::Rows;
 
@@ -1074,6 +1075,10 @@ impl PluckApp {
                 }
                 if let Some(b) = r.browser.as_mut() {
                     b.set_engines(&cfg.browser_engines);
+                    b.set_text_results(
+                        cfg.browser_search != crate::config::BROWSER_SEARCH_PAGE,
+                        cfg.panel_width,
+                    );
                     b.set_jira(&cfg.browser_jira);
                     b.set_github(
                         &cfg.browser_github_host,
@@ -1262,6 +1267,10 @@ impl PluckApp {
             }
             if let Some(b) = self.registry.browser.as_mut() {
                 b.set_engines(&self.cfg.browser_engines);
+                b.set_text_results(
+                    self.cfg.browser_search != crate::config::BROWSER_SEARCH_PAGE,
+                    self.cfg.panel_width,
+                );
                 b.set_jira(&self.cfg.browser_jira);
                 b.set_github(
                     &self.cfg.browser_github_host,
@@ -1982,6 +1991,9 @@ impl PluckApp {
         // Repos (3.29.0): a link's levels once its tree is in; the save
         // form once its destination is known.
         self.drive_repos();
+        // 3.39.0: a search row's text search that came back without
+        // results opens the page.
+        self.drive_text_results(ctx);
         // A run or a go-to that reached Ply's window (3.22.1): the panel
         // hides, as losing the focus to it used to make it. Every tree's
         // flag is taken, so one from an earlier show never fires later.
@@ -2446,6 +2458,8 @@ impl PluckApp {
         };
         match op {
             Op::Say(msg) => self.status = Some((msg, Instant::now())),
+            // 3.39.0: a Google search as text, in the panel.
+            Op::Results { engine, typed } => self.open_text_results(engine, &typed),
             // 3.32.0: a full pull request list's search on GitHub.
             Op::SearchGithub { list, words } => {
                 let wake = self.waker(ctx);
@@ -3633,6 +3647,9 @@ impl PluckApp {
         }
         if let Some(p) = self.registry.passwords.as_mut() {
             p.on_hide();
+        }
+        if let Some(b) = self.registry.browser.as_mut() {
+            b.on_hide();
         }
         if let Some(k) = self.registry.kludge.as_mut() {
             k.on_hide();
@@ -6319,6 +6336,7 @@ impl PluckApp {
                     || self.issei_chords(ctx, selected, &chord)
                     || self.artifactory_chords(ctx, selected, &chord)
                     || self.repos_chords(ctx, selected, &chord)
+                    || self.text_results_chords(&chord)
                     || self.passwords_chords(ctx, selected, &chord)
                 {
                     return;
@@ -12908,6 +12926,127 @@ mod tests {
             ],
             "only the version, the bookmarks and the tabs read"
         );
+    }
+
+    /// 3.39.0: the Browser on a fake Ermine 3.8 that answers the text
+    /// calls with `results` and `summary`, text results on, shown and
+    /// settled; "rust lifetimes" typed.
+    fn text_app(results: &str, summary: &str) -> (PluckApp, Arc<FakeCli>, egui::Context) {
+        let ctx = egui::Context::default();
+        let (mut reg, cli, _) = full_registry();
+        *cli.search.lock().unwrap() = Some((results.to_string(), summary.to_string()));
+        reg.browser.as_mut().unwrap().set_text_results(true, 640);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = false;
+        app.handle_event(&ctx, crate::Event::ShowBrowser);
+        let t = Instant::now();
+        while cli.calls.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(2) {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("rust lifetimes".into())],
+        );
+        (app, cli, ctx)
+    }
+
+    const TEXT_RESULTS: &str = r#"{"id":4,"status":"ok","results":[{"title":"Validating References with Lifetimes","url":"https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html","site":"doc.rust-lang.org","snippet":"Lifetimes are another kind of generic."}],"summary":null,"summary_pending":true}"#;
+
+    #[test]
+    fn in_browser_enter_on_a_google_search_shows_its_results_as_text_in_the_panel() {
+        let none = r#"{"id":4,"status":"none","summary":null}"#;
+        let (mut app, cli, ctx) = text_app(TEXT_RESULTS, none);
+        let i = texts(&app)
+            .iter()
+            .position(|t| t == "Search Google: rust lifetimes")
+            .expect("the search row");
+        app.selected = i;
+        assert!(
+            app.footer_text().starts_with("Enter text results"),
+            "{}",
+            app.footer_text()
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(app.visible, "text, in the panel: no page opened");
+        assert_eq!(path(&app), [sources::browser::TOP_RESULTS]);
+        assert_eq!(app.query, "rust lifetimes", "the words stay in the field");
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("Validating References with Lifetimes")
+        });
+        assert_eq!(
+            texts(&app),
+            [
+                "Validating References with Lifetimes",
+                "Open the results page: rust lifetimes"
+            ],
+            "no overview: no card"
+        );
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Search Browser › Google · type to search again · ? first asks"
+        );
+        // Ctrl+c with no overview: said, nothing copied.
+        frame(&mut app, &ctx, vec![key_event(Key::C, Modifiers::CTRL)]);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("no AI Overview to copy")
+        );
+        // Enter on a result: Ermine opens it in a new tab, the URL its
+        // own argument.
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(!app.visible);
+        let t = Instant::now();
+        while !cli.calls.lock().unwrap().iter().any(|c| c[0] == "open")
+            && t.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cli.calls.lock().unwrap().contains(&vec![
+                "open".to_string(),
+                "https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html".to_string()
+            ]),
+            "{:?}",
+            cli.calls.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn in_browser_a_consent_page_opens_the_results_page_and_ermine_says_why() {
+        let consent =
+            r#"{"id":5,"status":"consent","results":[],"summary":null,"summary_pending":false}"#;
+        let (mut app, cli, ctx) = text_app(consent, "");
+        let i = texts(&app)
+            .iter()
+            .position(|t| t == "Search Google: rust lifetimes")
+            .expect("the search row");
+        app.selected = i;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        let t = Instant::now();
+        while app.visible && t.elapsed() < Duration::from_secs(2) {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.visible, "the page opens as Enter did before");
+        while !cli.calls.lock().unwrap().iter().any(|c| c[0] == "message")
+            && t.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let calls = cli.calls.lock().unwrap().clone();
+        assert!(calls.contains(&vec![
+            "open".to_string(),
+            "https://www.google.com/search?q=rust%20lifetimes".to_string()
+        ]));
+        assert!(calls.contains(&vec![
+            "message".to_string(),
+            "Pluck: Google asked for cookie consent; opened the results page".to_string()
+        ]));
     }
 
     /// 3.27.0: the Browser rows the view lists, as (text, tag).

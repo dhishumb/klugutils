@@ -509,6 +509,38 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   (your words percent-encoded), so Google is Google whatever Ermine's
   own default engine is. **Show Browser** (`browser_hotkey`, off by
   default) opens Browser ready to type: the hotkey, the words, `Enter`.
+- **Text results (3.39.0).** "can it instead show me a text layout of
+  top 10 results with an ai preview". With Ermine 3.8 or newer running,
+  `Enter` on `Search Google: …` stays in the panel: Ermine loads Google's
+  results page out of sight (no tab, no history entry, your Google
+  cookies) and Pluck lists what it read. `Shift+Enter` and `Ctrl+Enter`
+  on the row open the page in a pane or privately, as before.
+
+  ```
+  Browser › Google                       (the field holds the words; type to search again)
+    AI Overview                          Enter: the whole answer        Ctrl+c copies
+    In Rust, a lifetime is the scope for which a reference is valid. The
+    borrow checker compares lifetimes to make sure no reference …
+        The Rust Book · doc.rust-lang.org                                source
+    ──
+    Validating References with Lifetimes   Lifetimes are another kind…   doc.rust-lang.org
+    …                                      (ten at most)
+    Open the results page: rust lifetimes
+  ```
+
+  The results come first; Google's AI Overview follows when the page has
+  one (three lines; `Enter` on it shows it all with its sources, `Ctrl+c`
+  anywhere in the level copies its text). A result, a source and `Open
+  the results page` open with `Enter` (new tab), `Shift+Enter` (pane) and
+  `Ctrl+Enter` (private). Typing in the level searches again after a
+  short pause. **Ask:** start with `?` (`?why is the sky blue`): the row
+  is `Ask Google: …` and the answer leads, all of it with all its
+  sources, the results below. When Google shows a consent page, a
+  CAPTCHA or a sign-in, when Ermine cannot read the page or it does not
+  answer in time, or Ermine is older, the results page opens as before
+  and Ermine's statusbar says why. Settings › Browser › **Searches show
+  text results** (`browser_search`: `text`, or `page` for the page) turns
+  it off.
 - **Private.** With an Ermine that has private tabs (its `ermine-cli
   --json version` lists `private-tabs`), `Ctrl+Enter` opens the page in
   a private tab; its jump row says `private`. With an older Ermine,

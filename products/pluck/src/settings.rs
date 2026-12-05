@@ -504,6 +504,25 @@ impl Form {
     pub fn browser(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
         use crate::sources::browser::{check_template, confluence_template, with_confluence};
         heading(ui, "Browser");
+        // 3.39.0: Enter on a Google search shows text, or opens the page.
+        let mut text = cfg.browser_search != crate::config::BROWSER_SEARCH_PAGE;
+        if ui
+            .checkbox(&mut text, "Searches show text results")
+            .on_hover_text(
+                "On: Enter on Search Google shows the top 10 results and Google's AI Overview \
+                 in the panel (Ermine reads the page out of sight); Shift+Enter and Ctrl+Enter \
+                 still open the page. Off: Enter opens the results page in Ermine.",
+            )
+            .changed()
+        {
+            let v = if text {
+                crate::config::BROWSER_SEARCH_TEXT
+            } else {
+                crate::config::BROWSER_SEARCH_PAGE
+            };
+            cfg.browser_search = v.to_string();
+            save(e, |c| c.browser_search = v.to_string());
+        }
         // Confluence: the address it is opened at; the search path follows.
         let base = cfg
             .browser_engines

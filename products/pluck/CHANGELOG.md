@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Browser: a Google search shows its results as text, with Google's AI Overview.** Enter on `Search Google: …` opened Google's page in Ermine; you asked for "a text layout of top 10 results with an ai preview" instead, opened in Ermine when picked. With Ermine 3.8 (`search-results`) running, Enter now opens Browser › Google: Ermine loads the results page out of sight and Pluck lists the ten results (title, site, snippet), with the AI Overview above them once it is there (a few lines; Enter shows all of it with its sources, Ctrl+c copies it). A result, a source or `Open the results page` opens with Enter, Shift+Enter or Ctrl+Enter as every Browser page does; Shift+Enter and Ctrl+Enter on the search row still open the page. Typing in the level searches again after a pause, one search at a time. A question (`?` first) is `Ask Google: …` and its answer leads. When there are no results to show (a consent page, a CAPTCHA, a sign-in, a page Ermine cannot read, no answer in time, an older Ermine) the page opens as before and Ermine's statusbar says why. Pluck fetches nothing itself. Settings › Browser › Searches show text results (`browser_search`: `text` or `page`) turns it off.
+
 ## v3.38.4 — 2026-12-02
 
 - **Linux: an app launched over a fullscreen window is tiled beside it.** Before starting an app that opens a window (a desktop entry, the Terminal, the Browser), Pluck asks the window manager to take the window you were in out of fullscreen, so the new one is not hidden behind it holding the keyboard (dwm). Bounded at 500 ms; a failure is logged and the launch goes ahead. Entries opened inside Ply are left alone.

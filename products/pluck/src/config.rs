@@ -167,6 +167,12 @@ pub struct Config {
     /// `https://` template with `{}` once, where the query goes
     /// (percent-encoded by Pluck, `sources::browser::search_url`).
     pub browser_engines: Vec<Engine>,
+    /// What Enter on a Google search row does (3.39.0): `text` (the
+    /// default) shows the results and Google's AI Overview as text in the
+    /// panel, read by Ermine out of sight (`sources::browser::text`);
+    /// `page` opens the results page in Ermine, as before. Anything else
+    /// is `text`.
+    pub browser_search: String,
     /// The Jira address the Browser opens a typed key or `@person` at
     /// (3.26.0: `https://jira.work.example`). Empty (the default) means
     /// Issei's `jira-url`, read once per run.
@@ -264,6 +270,11 @@ pub const SHORTCUT_PASSWORDS: &str = "Super+y";
 /// open compact.
 pub const EXPANDED_KINDS: [&str; 2] = ["code", "preview"];
 
+/// `browser_search`'s values (3.39.0): text results in the panel, or the
+/// results page in Ermine.
+pub const BROWSER_SEARCH_TEXT: &str = "text";
+pub const BROWSER_SEARCH_PAGE: &str = "page";
+
 /// A search engine of the Browser entry (3.22.0): its row's name and its
 /// URL template.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +362,7 @@ impl Default for Config {
             // A new config has the defaults already.
             seen_shortcuts_335: true,
             browser_engines: vec![Engine::google()],
+            browser_search: BROWSER_SEARCH_TEXT.into(),
             browser_jira: String::new(),
             browser_github_host: String::new(),
             browser_repo_roots: Vec::new(),
@@ -620,6 +632,13 @@ impl Config {
         for e in &mut self.browser_engines {
             e.name = e.name.trim().to_string();
         }
+        // 3.39.0: `text` or `page`; anything else is the default.
+        let search = self.browser_search.trim().to_lowercase();
+        self.browser_search = if search == BROWSER_SEARCH_PAGE {
+            search
+        } else {
+            BROWSER_SEARCH_TEXT.into()
+        };
         // A Jira address the Browser could not open: dropped (Issei's is
         // used then), with a log line.
         self.browser_jira = match crate::sources::browser::jira_address(&self.browser_jira) {
@@ -1101,6 +1120,18 @@ mod tests {
             parse(r#"{"seen_shortcuts_335": true, "browser_github_host": "github.com/acme"}"#)
                 .unwrap();
         assert_eq!(cfg.browser_github_host, "");
+    }
+
+    #[test]
+    fn browser_search_is_text_unless_it_says_page() {
+        assert_eq!(Config::default().browser_search, BROWSER_SEARCH_TEXT);
+        let (cfg, _) = parse(r#"{"seen_shortcuts_335": true}"#).unwrap();
+        assert_eq!(cfg.browser_search, "text", "a config from before: text");
+        let (cfg, _) =
+            parse(r#"{"seen_shortcuts_335": true, "browser_search": " Page "}"#).unwrap();
+        assert_eq!(cfg.browser_search, "page");
+        let (cfg, _) = parse(r#"{"seen_shortcuts_335": true, "browser_search": "lynx"}"#).unwrap();
+        assert_eq!(cfg.browser_search, "text");
     }
 
     #[test]

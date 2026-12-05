@@ -179,6 +179,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+mod text;
+pub use text::{Answer, TOP_RESULTS};
+
 use super::cli::Runner;
 use super::github::{self, GhError, List, Pr};
 use super::{Action, Source, SourceId, Waker};
@@ -279,7 +282,10 @@ const KINDS: u64 = TOP_ID
     | MORE_PRS_ID
     | LIST_ID
     | REPO_ID
-    | GH_SEARCH_ID;
+    | GH_SEARCH_ID
+    | text::RESULT_ID
+    | text::LINE_ID
+    | text::SOURCE_ID;
 /// `issei settings get jira-url --json`: the store opens without the
 /// Keychain asking.
 const JIRA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -787,6 +793,11 @@ impl Features {
     pub fn private_tabs(&self) -> bool {
         self.0.iter().any(|f| f == PRIVATE_TABS)
     }
+
+    /// 3.39.0: RPC `search.results` and `search.summary` (Ermine 3.8).
+    pub fn search_results(&self) -> bool {
+        self.0.iter().any(|f| f == text::SEARCH_RESULTS)
+    }
 }
 
 /// The features of `--json version`'s answer. Unreadable: none, so
@@ -1086,7 +1097,7 @@ impl Runner for Cli {
         &self,
         args: &[String],
         timeout: Duration,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> (Option<i32>, Result<Output, Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         let env: Vec<(String, String)> = self
@@ -1099,7 +1110,7 @@ impl Runner for Cli {
                 )
             })
             .collect();
-        command::run_env(&self.bin, &a, &env, timeout)
+        command::run_env_with(&self.bin, &a, &env, timeout, cancel)
     }
 }
 
@@ -1115,9 +1126,23 @@ pub enum Called {
 /// Run `ermine-cli args…`, logged as its verb, exit code and time (never
 /// a URL or what it printed).
 pub fn call(r: &dyn Runner, args: &[String], timeout: Duration) -> Called {
+    call_with(r, args, timeout, None)
+}
+
+/// `call` that `cancel` stops (3.39.0). A raw `call METHOD {params}` is
+/// logged as `call METHOD`: the params (a search's URL) never.
+fn call_with(
+    r: &dyn Runner,
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Called {
     let t = Instant::now();
-    let (code, out) = r.run(args, timeout, None);
-    let verb = args.first().map_or("", String::as_str);
+    let (code, out) = r.run(args, timeout, cancel);
+    let verb = match args {
+        [c, m, ..] if c == "call" => format!("call {m}"),
+        _ => args.first().cloned().unwrap_or_default(),
+    };
     let ms = t.elapsed().as_millis();
     match out {
         Ok(o) => {
@@ -1220,6 +1245,20 @@ pub enum Op {
     Start,
     /// Nothing to run: this footer line.
     Say(String),
+    /// 3.39.0: Enter on a Google search row with text results on: the
+    /// panel opens the results level (`TOP_RESULTS`) with `typed` in the
+    /// field (`?` first asks), and engine `engine` searches it.
+    Results {
+        engine: usize,
+        typed: String,
+    },
+    /// 3.39.0: a text search that came back without results (`why`):
+    /// the results page opens in a new tab as Enter did before, and
+    /// Ermine's statusbar says why.
+    Fallback {
+        url: String,
+        why: String,
+    },
 }
 
 /// What runs Ermine's side: `ermine-cli`, and starting `ermine` or the
@@ -1409,7 +1448,16 @@ impl Driver {
             Op::FocusTab(id) => self.live(&["focus", &format!("id:{id}")], false),
             Op::FocusPane(id) => self.live(&["pane-focus", &id.to_string()], false),
             Op::Start => self.start_ermine(None),
-            Op::Say(_) | Op::SearchGithub { .. } => Ok(String::new()),
+            Op::Fallback { url, why } => {
+                if !installed {
+                    return self.open_default(url);
+                }
+                let opened = self.open_at(url, Where::Tab)?;
+                // Said where the user now looks; a fixed line, never the words.
+                let _ = self.cli(&["message", &format!("Pluck: {why}; opened the results page")]);
+                Ok(opened)
+            }
+            Op::Say(_) | Op::SearchGithub { .. } | Op::Results { .. } => Ok(String::new()),
         }
     }
 }
@@ -1435,6 +1483,13 @@ enum Done {
     Prs(List, Result<Vec<Pr>, GhError>, Option<Vec<String>>),
     /// A list's search on GitHub for typed words (3.32.0).
     Searched(List, String, Result<Vec<Pr>, GhError>),
+    /// 3.39.0: a text search's results (for the field text), or why there
+    /// are none.
+    Text(String, Result<Vec<text::Hit>, String>),
+    /// Its AI Overview (None: none).
+    Overview(String, Option<Answer>),
+    /// Its thread ended (the next search may start).
+    TextEnded(String),
 }
 
 /// A full list's search on GitHub (3.32.0): the list, the words, and its
@@ -1482,6 +1537,7 @@ impl Slot {
 enum Top {
     Prs,
     Bookmarks,
+    Results,
 }
 
 /// How many rows the top level has on showing (3.28.0: the tab section's
@@ -1541,6 +1597,8 @@ pub struct BrowserSource {
     clones: Option<Vec<String>>,
     /// The last full list's search on GitHub (3.32.0).
     gh_search: Option<GhSearch>,
+    /// 3.39.0: text results (`text.rs`).
+    text: text::State,
     status: Vec<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -1610,6 +1668,7 @@ impl BrowserSource {
             slots: Default::default(),
             gh_search: None,
             clones: None,
+            text: text::State::default(),
             status: Vec::new(),
             tx,
             rx,
@@ -1751,11 +1810,13 @@ impl BrowserSource {
         self.running == Some(false)
     }
 
-    /// The top's child `i`: Pull requests always, Bookmarks with Ermine.
+    /// The top's child `i`: Pull requests always, Bookmarks with Ermine,
+    /// (3.39.0) a search's text results with Ermine.
     fn top_at(&self, i: usize) -> Option<Top> {
         match i {
             TOP_PRS => Some(Top::Prs),
             TOP_MARKS if self.installed() => Some(Top::Bookmarks),
+            TOP_RESULTS if self.installed() => Some(Top::Results),
             _ => None,
         }
     }
@@ -1782,12 +1843,19 @@ impl BrowserSource {
     }
 
     /// A search row for engine `i` and the typed `q` (also the root's).
+    /// 3.39.0: with text results, a question (`?` first) is `Ask <name>:
+    /// <question>` and Enter shows text; the hint says when it cannot.
     pub fn engine_row(&self, i: usize, q: &str) -> Option<Row> {
         let e = self.engines.get(i)?;
+        let q = q.trim();
+        let text = match text::question(q) {
+            Some(rest) if self.text_ready(i) => format!("{} {}: {rest}", text::ASK, e.name),
+            _ => format!("Search {}: {q}", e.name),
+        };
         Some(Row::Node {
             source: SourceId::Browser,
-            text: format!("Search {}: {}", e.name, q.trim()),
-            hint: self.open_hint().into(),
+            text,
+            hint: self.engine_hint(i).into(),
             tag: String::new(),
             id: ENGINE_ID | i as u64,
             child: None,
@@ -2523,6 +2591,9 @@ impl BrowserSource {
                         g.got = Some(r);
                     }
                 }
+                Done::Text(typed, r) => self.text_got(&typed, r),
+                Done::Overview(typed, a) => self.text_overview(&typed, a),
+                Done::TextEnded(typed) => self.text_ended(&typed),
             }
         }
     }
@@ -2626,8 +2697,10 @@ impl BrowserSource {
     /// Whether `id` is a row that opens a page.
     fn opens(&self, id: u64) -> bool {
         id != INFO_ID
-            && (id & (ENGINE_ID | MARK_ID | JIRA_ID | PR_ID) != 0
+            && (id & (ENGINE_ID | MARK_ID | JIRA_ID | PR_ID | text::RESULT_ID | text::SOURCE_ID)
+                != 0
                 || id == OPEN_ID
+                || id == text::PAGE_ID
                 || (id == NEW_TAB_ID && !self.down()))
     }
 
@@ -2648,9 +2721,30 @@ impl BrowserSource {
             return None;
         }
         let low = id & !KINDS;
+        // 3.39.0: a search's text results, their overview and its sources.
+        if let Some(op) = self.text_op(id, text, to) {
+            return Some(op);
+        }
         if id & ENGINE_ID != 0 {
-            let e = self.engines.get(low as usize)?;
-            let q = text.strip_prefix(&format!("Search {}: ", e.name))?;
+            let i = low as usize;
+            let e = self.engines.get(i)?;
+            let (q, ask) = match text.strip_prefix(&format!("Search {}: ", e.name)) {
+                Some(q) => (q, false),
+                None => (
+                    text.strip_prefix(&format!("{} {}: ", text::ASK, e.name))?,
+                    true,
+                ),
+            };
+            // Enter with text results on: the results level (`Ask`: the
+            // question, `?` first again in the field).
+            if to == Where::Tab && self.text_ready(i) && !q.trim().is_empty() {
+                let typed = if ask {
+                    format!("?{}", q.trim())
+                } else {
+                    q.trim().to_string()
+                };
+                return Some(Op::Results { engine: i, typed });
+            }
             return Some(match search_url(&e.url, q) {
                 Some(url) => self.page(to, Op::Search { url, to }),
                 None => Op::Say(format!("type what to search {} for", e.name)),
@@ -2723,6 +2817,9 @@ impl BrowserSource {
     }
 
     fn row_keys(&self, row: Option<&Row>) -> Vec<String> {
+        if let Some(keys) = row.and_then(|r| self.text_keys(r)) {
+            return keys;
+        }
         match row {
             Some(Row::Node { id: REPO_ID, .. }) => vec!["Enter browse in Repos".into()],
             Some(Row::Node { id, .. }) if *id != INFO_ID && *id & GH_SEARCH_ID != 0 => {
@@ -2802,10 +2899,32 @@ impl Source for BrowserSource {
                 id: REPO_ID,
                 ..
             } => Action::Repos(super::repos::Op::OpenTyped),
+            // 3.39.0: the overview's card: the whole answer.
+            Row::Node {
+                source: SourceId::Browser,
+                id,
+                ..
+            } if text::is_answer_row(*id) => Action::Detail(text::ANSWER_ID),
             _ => self
                 .op(row, Where::Tab)
                 .map_or(Action::Nothing, Action::Browser),
         }
+    }
+
+    fn detail(&self, id: u64) -> Option<super::Detail> {
+        if id == text::ANSWER_ID {
+            self.answer_detail()
+        } else {
+            None
+        }
+    }
+
+    fn search_tip(&self, path: &[usize]) -> Option<&'static str> {
+        (path.first().and_then(|&i| self.top_at(i)) == Some(Top::Results)).then_some(text::TIP)
+    }
+
+    fn on_hide(&mut self) {
+        self.text_drop();
     }
 
     fn is_tree(&self) -> bool {
@@ -2822,6 +2941,7 @@ impl Source for BrowserSource {
                 None => self.prs_rows(query),
             },
             Some(Top::Bookmarks) => self.bookmark_rows(below, query),
+            Some(Top::Results) => self.text_rows(query),
             None => Vec::new(),
         }
     }
@@ -2842,6 +2962,7 @@ impl Source for BrowserSource {
                         v.extend(f.split('/').filter(|s| !s.is_empty()).map(str::to_string));
                     }
                 }
+                Some(Top::Results) => v.push(self.text_crumb()),
                 None => {}
             }
         }
@@ -2868,8 +2989,13 @@ impl Source for BrowserSource {
     /// The top (3.23.0): what the running Ermine can do, once per run
     /// (`--json version`); 3.28.0 its tabs and bookmarks once per show,
     /// and the pull request lists that are stale, on a thread.
-    fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
+    fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
+        // 3.39.0: the results level searches what the field holds.
+        if path.first().and_then(|&i| self.top_at(i)) == Some(Top::Results) {
+            self.drive_text(query, wake);
+            return;
+        }
         let Some(&first) = path.first() else {
             self.ask_jira(wake);
             if self.running == Some(true) {
@@ -2936,6 +3062,7 @@ impl Source for BrowserSource {
             Some((&first, below)) => match self.top_at(first) {
                 Some(Top::Prs) => self.want(below.first().and_then(|&k| List::at(k))),
                 Some(Top::Bookmarks) => self.bookmarks = Load::Idle,
+                Some(Top::Results) => self.text_again(),
                 None => {}
             },
         }
@@ -3039,6 +3166,10 @@ pub(crate) mod tests {
         pub bookmarks: Mutex<Result<String, String>>,
         /// `--json tabs`' answer (3.28.0; the 2.0 fixture by default).
         pub tabs: Mutex<String>,
+        /// 3.39.0: `call search.results` and `call search.summary`'s
+        /// answers; Some also adds `search-results` to `--json version`'s
+        /// features. None: an Ermine without them.
+        pub search: Mutex<Option<(String, String)>>,
     }
 
     impl Runner for FakeCli {
@@ -3072,12 +3203,28 @@ pub(crate) mod tests {
                 ["--json", "get", "url.default_page"] => {
                     r#"{"name":"url.default_page","value":"ermine://start"}"#.to_string()
                 }
+                ["--json", "version"] if self.search.lock().unwrap().is_some() => {
+                    r#"{"ermine":"3.8.0","features":["private-tabs","single-window","search-results"]}"#
+                        .to_string()
+                }
                 ["--json", "version"] => {
                     if self.private_tabs.load(std::sync::atomic::Ordering::Relaxed) {
                         VERSION_FEATURES.to_string()
                     } else {
                         VERSION_OLD.to_string()
                     }
+                }
+                ["call", "search.results", _] => match self.search.lock().unwrap().clone() {
+                    Some((r, _)) => r,
+                    None => {
+                        return (
+                            Some(1),
+                            Err(Failure::Exit("ermine-cli: unknown method search.results".into())),
+                        );
+                    }
+                },
+                ["call", "search.summary", _] => {
+                    self.search.lock().unwrap().clone().map(|s| s.1).unwrap_or_default()
                 }
                 _ => String::new(),
             };
@@ -3124,6 +3271,7 @@ pub(crate) mod tests {
             private_tabs: AtomicBool::new(false),
             bookmarks: Mutex::new(Ok(BOOKMARKS.to_string())),
             tabs: Mutex::new(TABS.to_string()),
+            search: Mutex::new(None),
         });
         let start = Arc::new(FakeStart::default());
         let b = BrowserSource::with(

@@ -48,6 +48,7 @@ mod rpc;
 mod safety;
 mod scripts;
 mod search;
+mod serp;
 mod spawn;
 mod urlmarks;
 mod viewer;
@@ -912,6 +913,12 @@ pub struct Shell {
     restoring: bool,
     /// The Chromium update alert (`chromium_check.rs`); the shell's, not a window's.
     chromium_check: chromium_check::ChromiumCheck,
+    /// RPC `search.results`: the hidden results pages (one at a time, plus those closing),
+    /// the overviews kept for a late `search.summary`, and the last search's id
+    /// (`serp.rs`; the shell's, not a window's).
+    serps: Vec<serp::Serp>,
+    serps_done: Vec<serp::SerpDone>,
+    next_serp: u64,
     /// `content.retention.*`: the open/closed clock, the wipe timer and the wipes
     /// (`retention.rs`); the shell's, not a window's.
     retention: retention::Retention,
@@ -1013,6 +1020,9 @@ impl Shell {
             discard_at: None,
             memory_pressure: false,
             restoring: false,
+            serps: Vec::new(),
+            serps_done: Vec::new(),
+            next_serp: 0,
             chromium_check: Default::default(),
             retention: Default::default(),
             safety: Default::default(),
@@ -2047,6 +2057,8 @@ impl Shell {
     fn browser_closed(&mut self, id: i32) {
         if let Some(i) = self.closing_panes.iter().position(|p| p.id == id) {
             self.closing_panes.remove(i);
+        } else if self.serp_browser_closed(id) {
+            // A hidden results page (`serp.rs`).
         } else if let Some((t, p)) = self.locate(id) {
             drop(self.remove_closed_pane(t, p));
         }
@@ -2741,6 +2753,8 @@ impl Shell {
             return;
         }
         self.quitting = true;
+        // A hidden results page closes with the rest (`total_browsers` counts it).
+        self.serp_close_all(ermine_core::serp::Status::Cancelled);
         // From here on Chromium waits on its background threads (closing pages, then its
         // shutdown); on a busy machine they get no CPU unless boosted.
         crate::qos::quitting();

@@ -1,0 +1,1229 @@
+//! 3.39.0: a Google search as text. "for pluck when i do a search on
+//! browser it pulls up a google page with results. can it instead show me
+//! a text layout of top 10 results with an ai preview similar to what lynx
+//! does or googler does and then selecting it opens things in ermine", and
+//! "cant we get the ai summary too then" (the user). API keys, SearXNG,
+//! scraping from Pluck and lynx were turned down: "its our browser so we
+//! have some level of control". Ermine (3.8, feature `search-results`)
+//! loads the results page out of sight and reads it (RPC `search.results`,
+//! then `search.summary` for the AI Overview); Pluck shows what it read.
+//! Pluck itself fetches nothing.
+//!
+//! ```text
+//! typed "rust lifetimes"   Search Google: rust lifetimes    Enter: text results · …
+//! typed "?why is the sky"  Ask Google: why is the sky       (a question)
+//!
+//! Browser › Google         (the field holds the words; typing searches again)
+//!   AI Overview                                  Enter: the whole answer   Ctrl+c copies
+//!   In Rust, a lifetime is the scope for which a reference is valid. The
+//!   borrow checker compares lifetimes to make sure no reference outlives …
+//!       The Rust Book · doc.rust-lang.org                               source
+//!   ──
+//!   Validating References with Lifetimes   Lifetimes are another kind…   doc.rust-lang.org
+//!   … ten at most
+//!   Open the results page: rust lifetimes      Enter: new tab · Shift+Enter: new pane · …
+//! ```
+//!
+//! Enter on `Search Google: …` opens the level and searches at once; text
+//! typed there searches again after `PAUSE` with no typing, one search at
+//! a time, a newer text stopping the one running (Repos' rule). The
+//! results show as soon as Ermine has them; the overview follows (or
+//! not). A result, a source and `Open the results page` open as any page:
+//! Enter a new tab, Shift+Enter a pane, Ctrl+Enter private. Shift+Enter
+//! and Ctrl+Enter on the search row itself open the page as before.
+//! Ask (`?` first): the overview leads with more of its lines and all
+//! its sources; the results follow. `Ctrl+c` in the level copies the
+//! overview's text; Enter on it shows all of it (Ctrl+c there copies it
+//! with its sources).
+//!
+//! Text results need Settings › Browser › "Searches show text results"
+//! (`browser_search`: `text`, the default, or `page`), a Google engine,
+//! Ermine running, and an Ermine that does not say it lacks
+//! `search-results`. Otherwise the row is what it was, its hint saying
+//! why when it is Ermine's age. A search from the row that comes back
+//! without results (a consent page, a CAPTCHA, a sign-in, a page Ermine
+//! cannot read, no answer, an older Ermine) opens the results page as
+//! Enter did before, and Ermine's statusbar says why (`Op::Fallback`);
+//! one typed in the level says why there and offers the page's row. The
+//! log has counts and times, never the words or a URL.
+
+use super::*;
+use std::sync::atomic::Ordering;
+
+/// What `--json version` names when Ermine answers `search.results`.
+pub const SEARCH_RESULTS: &str = "search-results";
+/// The top's child that is a search's text results.
+pub const TOP_RESULTS: usize = 2;
+/// A result (its index below).
+pub(super) const RESULT_ID: u64 = 1 << 49;
+/// A line of the overview's card (its index below).
+pub(super) const LINE_ID: u64 = 1 << 48;
+/// A source of the overview (its index below).
+pub(super) const SOURCE_ID: u64 = 1 << 47;
+/// `Open the results page: <words>`.
+pub(super) const PAGE_ID: u64 = TOP_ID | 5;
+/// The card's first row, and the detail view of the whole answer.
+pub(super) const ANSWER_ID: u64 = TOP_ID | 6;
+/// A question's row: `Ask Google: …`.
+pub(super) const ASK: &str = "Ask";
+/// The field's hint in the level.
+pub(super) const TIP: &str = "type to search again · ? first asks";
+const PAGE_PRE: &str = "Open the results page: ";
+/// The hint of a search row that shows text.
+pub const TEXT_KEYS: &str =
+    "Enter: text results · Shift+Enter: the page in a pane · Ctrl+Enter: private";
+/// The same when the Ermine running said it cannot.
+const NEEDS_NEWER_HINT: &str = "Enter: new tab (text results need a newer Ermine)";
+/// Why a search's text did not come: an Ermine from before 3.8.
+pub const NEEDS_NEWER: &str = "text results need a newer Ermine";
+/// Typing in the level searches after this long without a key.
+pub const PAUSE: Duration = Duration::from_millis(400);
+/// What Ermine is given for the results, and how long `ermine-cli` may
+/// take over them (the page's load and Ermine's own bound).
+const RESULTS_MS: u64 = 8_000;
+const RESULTS_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long Ermine is asked to wait for the overview, and the bound on
+/// `ermine-cli` for it.
+const SUMMARY_MS: u64 = 15_000;
+const SUMMARY_TIMEOUT: Duration = Duration::from_secs(20);
+/// The card's lines, and a question's.
+const CARD_LINES: usize = 3;
+const ASK_LINES: usize = 14;
+/// The card's sources (a question lists all).
+const CARD_SOURCES: usize = 3;
+
+/// A result, as Ermine read it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Hit {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub site: String,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+/// A source the overview cites.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Cited {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub site: String,
+}
+
+/// Google's AI Overview: its text (lines joined with `\n`) and sources.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Answer {
+    pub text: String,
+    #[serde(default)]
+    pub sources: Vec<Cited>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Overview {
+    Waiting,
+    Ready(Answer),
+    None,
+}
+
+/// One search: the field text it is for, its page, and what came back.
+#[derive(Clone, Debug)]
+struct Search {
+    typed: String,
+    url: String,
+    /// Started by Enter on a search row: without results the page opens.
+    entry: bool,
+    /// None while it runs; Err: why there are no results.
+    got: Option<Result<Vec<Hit>, String>>,
+    overview: Overview,
+}
+
+/// The Browser's text results.
+#[derive(Default)]
+pub(super) struct State {
+    /// Config `browser_search` is `text`.
+    on: bool,
+    /// Characters per line of the card (from the panel's width).
+    wrap: usize,
+    /// The engine the level searches with.
+    engine: usize,
+    /// The field text, and when it last changed (None: search at once).
+    typed: String,
+    typed_at: Option<Instant>,
+    /// The next search started is the one Enter on a search row asked.
+    entry: bool,
+    search: Option<Search>,
+    /// The search running, and its cancel flag.
+    running: Option<(String, Arc<AtomicBool>)>,
+    /// A search row's search came back without results: what the panel runs.
+    fallback: Option<Op>,
+}
+
+impl State {
+    fn width(&self) -> usize {
+        if self.wrap == 0 { 80 } else { self.wrap }
+    }
+}
+
+/// A question: the text after a leading `?`, None when there is none.
+pub fn question(q: &str) -> Option<&str> {
+    q.trim()
+        .strip_prefix('?')
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+}
+
+/// What is searched for: the text without a leading `?`.
+pub fn words(typed: &str) -> &str {
+    typed.trim().trim_start_matches('?').trim()
+}
+
+/// Whether an engine's template is Google's (the only page Ermine's
+/// reader knows).
+pub fn is_google(template: &str) -> bool {
+    let h = host_of(template).to_ascii_lowercase();
+    h == "google.com" || h.starts_with("google.") || h.contains(".google.")
+}
+
+/// Whether `id` is the overview's card (its first row or a line).
+pub(super) fn is_answer_row(id: u64) -> bool {
+    id == ANSWER_ID || is_kind(id, LINE_ID)
+}
+
+/// Whether `id` is a row of `kind` (`RESULT_ID`, `LINE_ID`, `SOURCE_ID`):
+/// their ids have no bit from 50 up, which the dim notes (`INFO_ID`) and
+/// Bookmarks' folder rows (`INFO_ID - 1`) have.
+fn is_kind(id: u64, kind: u64) -> bool {
+    id >> 50 == 0 && id & kind != 0
+}
+
+/// An http(s) address with nothing that is not part of one.
+fn web(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// `text` in lines of at most `width` characters, broken at spaces (a
+/// longer word is cut), its own line breaks kept.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(10);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let mut word = word.to_string();
+            while word.chars().count() > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                let head: String = word.chars().take(width).collect();
+                word = word.chars().skip(width).collect();
+                out.push(head);
+            }
+            let n = line.chars().count();
+            if n > 0 && n + 1 + word.chars().count() > width {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&word);
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Why a page was not a results page, in a few words (`search.results`'
+/// `status`).
+pub fn why(status: &str) -> String {
+    match status {
+        "consent" => "Google asked for cookie consent",
+        "captcha" => "Google asked for a CAPTCHA",
+        "signin" => "Google asked to sign in",
+        "unrecognised" => "Ermine could not read Google's page",
+        "timeout" => "Google did not answer in time",
+        "cancelled" => "a newer search took its place",
+        "failed" => "Ermine could not load the page",
+        _ => "no results",
+    }
+    .to_string()
+}
+
+/// `search.results`' answer: the search's id, its results (http(s) ones),
+/// and whether the overview may follow; Err why there are none.
+pub fn parse_results(out: &str) -> Result<(Option<u64>, Vec<Hit>, bool), String> {
+    #[derive(Deserialize)]
+    struct Served {
+        id: Option<u64>,
+        status: String,
+        #[serde(default)]
+        results: Vec<Hit>,
+        #[serde(default)]
+        summary_pending: bool,
+    }
+    let s: Served =
+        serde_json::from_str(out).map_err(|_| "Ermine's answer was unreadable".to_string())?;
+    if s.status != "ok" {
+        return Err(why(&s.status));
+    }
+    let hits: Vec<Hit> = s
+        .results
+        .into_iter()
+        .filter(|h| web(&h.url) && !h.title.trim().is_empty())
+        .take(10)
+        .collect();
+    if hits.is_empty() {
+        return Err(why(""));
+    }
+    Ok((s.id, hits, s.summary_pending))
+}
+
+/// `search.summary`'s answer: the overview, or None (none, not yet, gone).
+pub fn parse_summary(out: &str) -> Option<Answer> {
+    #[derive(Deserialize)]
+    struct Said {
+        status: String,
+        summary: Option<Answer>,
+    }
+    let s: Said = serde_json::from_str(out).ok()?;
+    let mut a = s.summary.filter(|_| s.status == "ok")?;
+    a.sources.retain(|c| web(&c.url));
+    (!a.text.trim().is_empty()).then_some(a)
+}
+
+/// The search on its thread: the results, then the overview, each sent
+/// as it comes; then that it ended.
+fn run(
+    r: Arc<dyn Runner>,
+    url: String,
+    typed: String,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Done>,
+    wake: Waker,
+) {
+    let t = Instant::now();
+    let params = serde_json::json!({"url": url, "timeout_ms": RESULTS_MS}).to_string();
+    let first = call_with(
+        r.as_ref(),
+        &args(&["call", "search.results", &params]),
+        RESULTS_TIMEOUT,
+        Some(&cancel),
+    );
+    let stopped = || cancel.load(Ordering::Relaxed);
+    if !stopped() {
+        let got = match first {
+            Called::Ok(out) => parse_results(&out),
+            Called::Down => Err(NOT_RUNNING
+                .split(" · ")
+                .next()
+                .unwrap_or_default()
+                .to_string()),
+            Called::Failed(e) if e.contains("unknown method") => Err(NEEDS_NEWER.to_string()),
+            Called::Failed(e) => Err(e),
+        };
+        match &got {
+            Ok((_, hits, _)) => say!(
+                "browser: {} text results in {} ms",
+                hits.len(),
+                t.elapsed().as_millis()
+            ),
+            Err(why) => say!(
+                "browser: no text results ({why}) in {} ms",
+                t.elapsed().as_millis()
+            ),
+        }
+        let next = got
+            .as_ref()
+            .ok()
+            .and_then(|(id, _, pending)| (*pending).then_some(*id).flatten());
+        let _ = tx.send(Done::Text(typed.clone(), got.map(|(_, h, _)| h)));
+        wake();
+        if let Some(id) = next {
+            let params = serde_json::json!({"id": id, "timeout_ms": SUMMARY_MS}).to_string();
+            let ask = args(&["call", "search.summary", &params]);
+            let answer = match call_with(r.as_ref(), &ask, SUMMARY_TIMEOUT, Some(&cancel)) {
+                Called::Ok(out) => parse_summary(&out),
+                _ => None,
+            };
+            if !stopped() {
+                say!(
+                    "browser: AI Overview {} in {} ms",
+                    answer.as_ref().map_or("none".to_string(), |a| format!(
+                        "{} characters",
+                        a.text.chars().count()
+                    )),
+                    t.elapsed().as_millis()
+                );
+                let _ = tx.send(Done::Overview(typed.clone(), answer));
+            }
+        } else if !stopped() {
+            let _ = tx.send(Done::Overview(typed.clone(), None));
+        }
+    }
+    let _ = tx.send(Done::TextEnded(typed));
+    wake();
+}
+
+impl BrowserSource {
+    /// Config `browser_search` (`text` is on) and the panel's width (the
+    /// card's lines).
+    pub fn set_text_results(&mut self, on: bool, panel_width: u32) {
+        self.text.on = on;
+        self.text.wrap = (panel_width.saturating_sub(60) / 7).clamp(30, 200) as usize;
+    }
+
+    /// Whether Enter on engine `i`'s row shows text: on, Google, Ermine
+    /// running, and not an Ermine that said it cannot (one that has not
+    /// said is tried; an old one's answer opens the page).
+    pub(super) fn text_ready(&self, i: usize) -> bool {
+        self.text_possible(i) && known(&self.features).is_none_or(|f| f.search_results())
+    }
+
+    fn text_possible(&self, i: usize) -> bool {
+        self.text.on
+            && self.engines.get(i).is_some_and(|e| is_google(&e.url))
+            && self.installed()
+            && self.running == Some(true)
+    }
+
+    /// A search row's hint.
+    pub(super) fn engine_hint(&self, i: usize) -> &'static str {
+        if self.text_ready(i) {
+            TEXT_KEYS
+        } else if self.text_possible(i) {
+            NEEDS_NEWER_HINT
+        } else {
+            self.open_hint()
+        }
+    }
+
+    /// Enter on engine `engine`'s row: the level searches `typed` at once,
+    /// anything shown before dropped.
+    pub fn begin_text(&mut self, engine: usize, typed: &str) {
+        let typed = typed.trim().to_string();
+        if let Some((q, cancel)) = &self.text.running
+            && *q != typed
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.text.engine = engine;
+        self.text.typed = typed;
+        self.text.typed_at = None;
+        self.text.entry = true;
+        self.text.search = None;
+        self.text.fallback = None;
+    }
+
+    /// Each frame at the level: search `q` after the pause, one search at
+    /// a time, a newer text stopping the one running.
+    pub(super) fn drive_text(&mut self, q: &str, wake: &Waker) {
+        let q = q.trim().to_string();
+        let now = Instant::now();
+        if q != self.text.typed {
+            self.text.typed = q.clone();
+            self.text.typed_at = Some(now);
+            self.text.entry = false;
+            if !words(&q).is_empty() {
+                let wake = wake.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(PAUSE + Duration::from_millis(10));
+                    wake();
+                });
+            }
+        }
+        let due = self
+            .text
+            .typed_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= PAUSE);
+        let want =
+            !words(&q).is_empty() && due && self.text.search.as_ref().is_none_or(|s| s.typed != q);
+        if let Some((sq, cancel)) = &self.text.running {
+            if *sq != q {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        if want {
+            self.start_text(q, wake);
+        }
+    }
+
+    fn start_text(&mut self, q: String, wake: &Waker) {
+        let Some(r) = self.cli.clone() else {
+            return;
+        };
+        let Some(url) = self
+            .engines
+            .get(self.text.engine)
+            .and_then(|e| search_url(&e.url, words(&q)))
+        else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.text.running = Some((q.clone(), cancel.clone()));
+        self.text.search = Some(Search {
+            typed: q.clone(),
+            url: url.clone(),
+            entry: std::mem::take(&mut self.text.entry),
+            got: None,
+            overview: Overview::Waiting,
+        });
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || run(r, url, q, cancel, tx, wake));
+    }
+
+    pub(super) fn text_got(&mut self, typed: &str, r: Result<Vec<Hit>, String>) {
+        let Some(s) = self.text.search.as_mut().filter(|s| s.typed == typed) else {
+            return;
+        };
+        if let Err(why) = &r {
+            s.overview = Overview::None;
+            if s.entry {
+                self.text.fallback = Some(Op::Fallback {
+                    url: s.url.clone(),
+                    why: why.clone(),
+                });
+            }
+        }
+        s.got = Some(r);
+    }
+
+    pub(super) fn text_overview(&mut self, typed: &str, a: Option<Answer>) {
+        if let Some(s) = self.text.search.as_mut().filter(|s| s.typed == typed) {
+            s.overview = a.map_or(Overview::None, Overview::Ready);
+        }
+    }
+
+    pub(super) fn text_ended(&mut self, typed: &str) {
+        if self.text.running.as_ref().is_some_and(|(q, _)| q == typed) {
+            self.text.running = None;
+        }
+    }
+
+    /// The panel hid: the search stops and what it showed goes.
+    pub(super) fn text_drop(&mut self) {
+        if let Some((_, cancel)) = &self.text.running {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.text.search = None;
+        self.text.fallback = None;
+        self.text.typed.clear();
+        self.text.typed_at = None;
+        self.text.entry = false;
+    }
+
+    /// Ctrl+r at the level: the same words again.
+    pub(super) fn text_again(&mut self) {
+        self.text.search = None;
+        self.text.typed_at = None;
+    }
+
+    /// A search row's search that came back without results: the page to
+    /// open (taken once).
+    pub fn take_fallback(&mut self) -> Option<Op> {
+        self.receive();
+        self.text.fallback.take()
+    }
+
+    fn shown(&self) -> Option<&Search> {
+        self.text.search.as_ref()
+    }
+
+    fn answer(&self) -> Option<&Answer> {
+        match &self.shown()?.overview {
+            Overview::Ready(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// `Ctrl+c` at the level: the overview's text. The footer's line.
+    pub fn copy_answer(&self) -> String {
+        match self.answer() {
+            Some(a) => match crate::paste::copy_text(&a.text, true) {
+                Ok(()) => "copied the AI Overview".into(),
+                Err(e) => e,
+            },
+            None => "no AI Overview to copy".into(),
+        }
+    }
+
+    /// The level's crumb: `Google`, or `Ask Google` for a question.
+    pub(super) fn text_crumb(&self) -> String {
+        let name = self
+            .engines
+            .get(self.text.engine)
+            .map_or("Google", |e| e.name.as_str());
+        if question(&self.text.typed).is_some() {
+            format!("{ASK} {name}")
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// The level for field text `q`.
+    pub(super) fn text_rows(&self, q: &str) -> Vec<Row> {
+        let q = q.trim();
+        let name = self
+            .engines
+            .get(self.text.engine)
+            .map_or("Google", |e| e.name.as_str());
+        let searching = format!("searching {name}…");
+        let mut out = Vec::new();
+        match self.shown().filter(|s| s.typed == q) {
+            None if words(q).is_empty() => out.push(self.info("type what to search for")),
+            None => out.push(self.info(&searching)),
+            Some(s) => match &s.got {
+                None => out.push(self.info(&searching)),
+                Some(Err(why)) => out.push(self.info(&format!("no text results: {why}"))),
+                Some(Ok(hits)) => {
+                    let card = self.answer_rows(s, question(q).is_some());
+                    let had = !card.is_empty();
+                    out.extend(card);
+                    if had {
+                        out.push(self.info(SEPARATOR));
+                    }
+                    out.extend(hits.iter().enumerate().map(|(i, h)| Row::Node {
+                        source: SourceId::Browser,
+                        text: h.title.clone(),
+                        hint: h.snippet.clone(),
+                        tag: h.site.clone(),
+                        id: RESULT_ID | i as u64,
+                        child: None,
+                        dim: false,
+                    }));
+                }
+            },
+        }
+        if !words(q).is_empty() {
+            out.push(self.node(
+                &format!("{PAGE_PRE}{}", words(q)),
+                self.open_hint(),
+                PAGE_ID,
+                None,
+            ));
+        }
+        out
+    }
+
+    /// The overview's card: its first row, its first lines (a question's:
+    /// more), its sources (a question's: all). While it is on its way, a
+    /// note; none, nothing (a question: a note).
+    fn answer_rows(&self, s: &Search, ask: bool) -> Vec<Row> {
+        let a = match &s.overview {
+            Overview::Waiting => return vec![self.info("AI Overview: waiting for Google…")],
+            Overview::None if ask => {
+                return vec![self.info("no AI Overview for this; the results:")];
+            }
+            Overview::None => return Vec::new(),
+            Overview::Ready(a) => a,
+        };
+        let mut out = vec![Row::Node {
+            source: SourceId::Browser,
+            text: "AI Overview".into(),
+            hint: "Enter: the whole answer".into(),
+            tag: format!("{}c copies", crate::platform::MOD_LABEL),
+            id: ANSWER_ID,
+            child: None,
+            dim: false,
+        }];
+        let lines = wrap(&a.text, self.text.width());
+        let max = if ask { ASK_LINES } else { CARD_LINES };
+        for (i, l) in lines.iter().take(max).enumerate() {
+            let mut t = l.clone();
+            if i + 1 == max && lines.len() > max {
+                t.push_str(" …");
+            }
+            out.push(Row::Node {
+                source: SourceId::Browser,
+                text: t,
+                hint: String::new(),
+                tag: String::new(),
+                id: LINE_ID | i as u64,
+                child: None,
+                dim: false,
+            });
+        }
+        let n = if ask {
+            a.sources.len()
+        } else {
+            a.sources.len().min(CARD_SOURCES)
+        };
+        for (i, c) in a.sources.iter().take(n).enumerate() {
+            out.push(Row::Node {
+                source: SourceId::Browser,
+                text: format!("    {}", place(&None, &c.title, &c.url)),
+                hint: String::new(),
+                tag: "source".into(),
+                id: SOURCE_ID | i as u64,
+                child: None,
+                dim: false,
+            });
+        }
+        out
+    }
+
+    /// What Enter, Shift+Enter or Ctrl+Enter does on a row of the level
+    /// (None: not one of its rows that opens a page).
+    pub(super) fn text_op(&self, id: u64, text: &str, to: Where) -> Option<Op> {
+        if id == INFO_ID {
+            return None;
+        }
+        let low = (id & !KINDS) as usize;
+        let open = |url: &str| {
+            Some(self.page(
+                to,
+                Op::Page {
+                    url: url.to_string(),
+                    to,
+                },
+            ))
+        };
+        if is_kind(id, RESULT_ID) {
+            let hits = self.shown()?.got.as_ref()?.as_ref().ok()?;
+            return open(&hits.get(low)?.url);
+        }
+        if is_kind(id, SOURCE_ID) {
+            return open(&self.answer()?.sources.get(low)?.url);
+        }
+        if id == PAGE_ID {
+            let w = text.strip_prefix(PAGE_PRE)?;
+            let url = search_url(&self.engines.get(self.text.engine)?.url, w)?;
+            return Some(self.page(to, Op::Search { url, to }));
+        }
+        None
+    }
+
+    /// The footer's keys for a row the text results add (None: the usual).
+    pub(super) fn text_keys(&self, row: &Row) -> Option<Vec<String>> {
+        let Row::Node {
+            source: SourceId::Browser,
+            id,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        let id = *id;
+        let copy = format!("{}c copy the answer", crate::platform::MOD_LABEL);
+        if is_answer_row(id) {
+            return Some(vec!["Enter the whole answer".into(), copy]);
+        }
+        if id != INFO_ID && id & ENGINE_ID != 0 && self.text_ready((id & !KINDS) as usize) {
+            return Some(vec![
+                "Enter text results".into(),
+                "Shift+Enter page in a pane".into(),
+                "Ctrl+Enter private".into(),
+            ]);
+        }
+        let ours = is_kind(id, RESULT_ID | SOURCE_ID) || id == PAGE_ID;
+        if ours && self.answer().is_some() && self.installed() {
+            let mut v: Vec<String> = Where::ALL
+                .iter()
+                .zip(["new tab", "new pane", "private"])
+                .map(|(w, what)| format!("{} {what}", w.key()))
+                .collect();
+            v.push(copy);
+            return Some(v);
+        }
+        None
+    }
+
+    /// The whole answer, its sources after it (Enter on the card).
+    pub(super) fn answer_detail(&self) -> Option<super::super::Detail> {
+        let s = self.shown()?;
+        let a = self.answer()?;
+        let mut text = a.text.clone();
+        if !a.sources.is_empty() {
+            text.push_str("\n\nSources\n");
+            for c in &a.sources {
+                text.push_str(&format!("• {}\n  {}\n", c.title.trim(), c.url));
+            }
+        }
+        Some(super::super::Detail {
+            title: format!("AI Overview · {}", words(&s.typed)),
+            body: super::super::Body::Text {
+                text,
+                truncated: false,
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{FakeStart, found};
+    use super::*;
+    use std::sync::Mutex;
+
+    /// RPC `search.results`' answer as Ermine 3.8's docs/RPC.md gives it
+    /// (not a live read): two results, the overview to follow.
+    const RESULTS: &str = r#"{"id":7,"status":"ok","results":[
+        {"title":"Validating References with Lifetimes","url":"https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html","site":"doc.rust-lang.org","snippet":"Lifetimes are another kind of generic."},
+        {"title":"A bad one","url":"javascript:alert(1)","site":"x","snippet":""},
+        {"title":"Lifetimes explained","url":"https://www.example.org/lifetimes","site":"example.org","snippet":"A gentle guide."}
+    ],"summary":null,"summary_pending":true}"#;
+    const SUMMARY: &str = r#"{"id":7,"status":"ok","summary":{"text":"In Rust, a lifetime is the scope for which a reference is valid. The borrow checker compares lifetimes to make sure no reference outlives the data it points to.\nMost lifetimes are inferred.\nThe 'static lifetime lasts for the whole program.\nA fourth line.","sources":[
+        {"title":"The Rust Book","url":"https://doc.rust-lang.org/book/","site":"doc.rust-lang.org"},
+        {"title":"Blog","url":"https://blog.example.net/x","site":"blog.example.net"},
+        {"title":"Forum","url":"https://users.rust-lang.org/t/1","site":"users.rust-lang.org"},
+        {"title":"Fourth","url":"https://four.example/","site":"four.example"}
+    ]}}"#;
+
+    /// A fake `ermine-cli` for the text calls: each answer, or exit 1
+    /// with a line; every call recorded; `delay` before answering.
+    struct FakeSearch {
+        calls: Mutex<Vec<Vec<String>>>,
+        results: Mutex<Result<String, String>>,
+        summary: Mutex<Result<String, String>>,
+        delay: Duration,
+    }
+
+    impl Runner for FakeSearch {
+        fn run(
+            &self,
+            args: &[String],
+            _timeout: Duration,
+            cancel: Option<&AtomicBool>,
+        ) -> (Option<i32>, Result<Output, Failure>) {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let t = Instant::now();
+            while t.elapsed() < self.delay {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return (None, Err(Failure::Cancelled));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let r = match a.as_slice() {
+                ["call", "search.results", _] => self.results.lock().unwrap().clone(),
+                ["call", "search.summary", _] => self.summary.lock().unwrap().clone(),
+                ["--json", "version"] => {
+                    Ok(r#"{"features":["private-tabs","search-results"]}"#.into())
+                }
+                _ => Ok(String::new()),
+            };
+            match r {
+                Ok(text) => (
+                    Some(0),
+                    Ok(Output {
+                        text,
+                        truncated: false,
+                        stderr: String::new(),
+                    }),
+                ),
+                Err(e) => (Some(1), Err(Failure::Exit(e))),
+            }
+        }
+    }
+
+    fn source(results: Result<&str, &str>, delay: Duration) -> (BrowserSource, Arc<FakeSearch>) {
+        let cli = Arc::new(FakeSearch {
+            calls: Mutex::new(Vec::new()),
+            results: Mutex::new(results.map(str::to_string).map_err(str::to_string)),
+            summary: Mutex::new(Ok(SUMMARY.to_string())),
+            delay,
+        });
+        let mut b = BrowserSource::with(
+            Some(found()),
+            Some(cli.clone() as Arc<dyn Runner>),
+            Arc::new(FakeStart::default()),
+            Arc::new(|| true),
+        );
+        b.set_text_results(true, 640);
+        b.on_open();
+        (b, cli)
+    }
+
+    fn texts(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Node {
+                    hint, dim: true, ..
+                } => format!("({hint})"),
+                Row::Node { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    /// Visit the level with `q` until `done` holds of its rows (2 s at most).
+    fn settle(b: &mut BrowserSource, q: &str, done: impl Fn(&[Row]) -> bool) -> Vec<Row> {
+        let wake: Waker = Arc::new(|| {});
+        let t = Instant::now();
+        loop {
+            b.visit(&[TOP_RESULTS], q, &wake);
+            let rows = b.rows_at(&[TOP_RESULTS], 0, q);
+            if done(&rows) || t.elapsed() > Duration::from_secs(2) {
+                return rows;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn enter_on_a_google_row_asks_for_the_text_level_and_the_other_keys_open_the_page() {
+        let (b, _) = source(Ok(RESULTS), Duration::ZERO);
+        let r = b.engine_row(0, "rust lifetimes").unwrap();
+        assert!(
+            matches!(&r, Row::Node { text, hint, .. } if text == "Search Google: rust lifetimes" && hint == TEXT_KEYS)
+        );
+        assert_eq!(
+            b.op(&r, Where::Tab),
+            Some(Op::Results {
+                engine: 0,
+                typed: "rust lifetimes".into()
+            })
+        );
+        assert!(matches!(
+            b.op(&r, Where::Pane),
+            Some(Op::Search {
+                to: Where::Pane,
+                ..
+            })
+        ));
+        // A question: `Ask`, the `?` back in the field; the page without it.
+        let a = b.engine_row(0, "? why is the sky blue").unwrap();
+        assert!(matches!(&a, Row::Node { text, .. } if text == "Ask Google: why is the sky blue"));
+        assert_eq!(
+            b.op(&a, Where::Tab),
+            Some(Op::Results {
+                engine: 0,
+                typed: "?why is the sky blue".into()
+            })
+        );
+        assert_eq!(
+            b.op(&a, Where::Pane),
+            Some(Op::Search {
+                url: "https://www.google.com/search?q=why%20is%20the%20sky%20blue".into(),
+                to: Where::Pane
+            })
+        );
+        assert_eq!(b.keys(Some(&r))[0], "Enter text results");
+    }
+
+    #[test]
+    fn off_not_google_not_running_or_an_older_ermine_keep_the_page() {
+        let (mut b, _) = source(Ok(RESULTS), Duration::ZERO);
+        b.set_text_results(false, 640);
+        let r = b.engine_row(0, "rust").unwrap();
+        assert!(matches!(
+            b.op(&r, Where::Tab),
+            Some(Op::Search { to: Where::Tab, .. })
+        ));
+        // A question is words then.
+        assert!(
+            matches!(b.engine_row(0, "?why").unwrap(), Row::Node { text, .. } if text == "Search Google: ?why")
+        );
+
+        let (mut b, _) = source(Ok(RESULTS), Duration::ZERO);
+        b.set_engines(&[crate::config::Engine {
+            name: "Confluence".into(),
+            url: "https://wiki.work.example/dosearchsite.action?queryString={}".into(),
+        }]);
+        let r = b.engine_row(0, "release").unwrap();
+        assert!(matches!(b.op(&r, Where::Tab), Some(Op::Search { .. })));
+
+        let (mut b, _) = source(Ok(RESULTS), Duration::ZERO);
+        b.running = Some(false);
+        let r = b.engine_row(0, "rust").unwrap();
+        assert!(matches!(b.op(&r, Where::Tab), Some(Op::Search { .. })));
+
+        let (b, _) = source(Ok(RESULTS), Duration::ZERO);
+        remember(&b.features, Features(vec!["private-tabs".into()]));
+        let r = b.engine_row(0, "rust").unwrap();
+        assert!(matches!(&r, Row::Node { hint, .. } if hint == NEEDS_NEWER_HINT));
+        assert!(matches!(b.op(&r, Where::Tab), Some(Op::Search { .. })));
+        remember(&b.features, Features(vec![SEARCH_RESULTS.into()]));
+        assert!(matches!(b.op(&r, Where::Tab), Some(Op::Results { .. })));
+    }
+
+    #[test]
+    fn the_level_shows_results_then_the_overview_card_and_opens_each_row() {
+        let (mut b, cli) = source(Ok(RESULTS), Duration::ZERO);
+        b.begin_text(0, "rust lifetimes");
+        let rows = settle(&mut b, "rust lifetimes", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "AI Overview"))
+        });
+        let t = texts(&rows);
+        assert_eq!(t[0], "AI Overview");
+        assert!(
+            t[1].chars().count() <= 82,
+            "wrapped to the panel (640 px: 82 characters): {}",
+            t[1]
+        );
+        assert!(t[1].starts_with("In Rust, a lifetime is the scope"));
+        assert!(
+            t[3].ends_with(" …"),
+            "three lines, the rest behind Enter: {t:?}"
+        );
+        assert_eq!(t[4], "    The Rust Book · doc.rust-lang.org");
+        assert_eq!(t[6], "    Forum · users.rust-lang.org");
+        assert_eq!(t[7], format!("({SEPARATOR})"));
+        assert_eq!(
+            &t[8..],
+            [
+                "Validating References with Lifetimes",
+                "Lifetimes explained",
+                "Open the results page: rust lifetimes"
+            ]
+        );
+        // The result's site and snippet are its secondary text.
+        assert!(
+            matches!(&rows[8], Row::Node { hint, tag, .. } if hint == "Lifetimes are another kind of generic." && tag == "doc.rust-lang.org")
+        );
+        // One call each, the URL in the params, never on a command line.
+        let calls = cli.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0][..2], ["call", "search.results"]);
+        let p: serde_json::Value = serde_json::from_str(&calls[0][2]).unwrap();
+        assert_eq!(p["url"], "https://www.google.com/search?q=rust%20lifetimes");
+        assert_eq!(calls[1][..2], ["call", "search.summary"]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[1][2]).unwrap()["id"],
+            7
+        );
+        // Enter opens a result, a source and the page where the key says.
+        assert_eq!(
+            b.op(&rows[8], Where::Tab),
+            Some(Op::Page {
+                url: "https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html".into(),
+                to: Where::Tab
+            })
+        );
+        assert_eq!(
+            b.op(&rows[4], Where::Pane),
+            Some(Op::Page {
+                url: "https://doc.rust-lang.org/book/".into(),
+                to: Where::Pane
+            })
+        );
+        assert_eq!(
+            b.op(rows.last().unwrap(), Where::Tab),
+            Some(Op::Search {
+                url: "https://www.google.com/search?q=rust%20lifetimes".into(),
+                to: Where::Tab
+            })
+        );
+        // The card opens the whole answer, sources after it.
+        assert_eq!(b.activate(&rows[0]), Action::Detail(ANSWER_ID));
+        assert_eq!(b.activate(&rows[2]), Action::Detail(ANSWER_ID));
+        let d = b.detail(ANSWER_ID).unwrap();
+        assert_eq!(d.title, "AI Overview · rust lifetimes");
+        let super::super::super::Body::Text { text, .. } = d.body else {
+            panic!("text")
+        };
+        assert!(text.starts_with("In Rust, a lifetime"));
+        assert!(text.contains(
+            "A fourth line.\n\nSources\n• The Rust Book\n  https://doc.rust-lang.org/book/\n"
+        ));
+        assert_eq!(
+            b.keys(Some(&rows[0])),
+            [
+                "Enter the whole answer".to_string(),
+                format!("{}c copy the answer", crate::platform::MOD_LABEL)
+            ]
+        );
+        assert_eq!(b.crumbs(&[TOP_RESULTS]), ["Browser", "Google"]);
+    }
+
+    #[test]
+    fn a_question_leads_with_the_whole_overview_and_all_its_sources() {
+        let (mut b, _) = source(Ok(RESULTS), Duration::ZERO);
+        b.begin_text(0, "?rust lifetimes");
+        let rows = settle(&mut b, "?rust lifetimes", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "AI Overview"))
+        });
+        let t = texts(&rows);
+        assert!(!t.iter().any(|l| l.ends_with(" …")), "all of it: {t:?}");
+        assert!(t.contains(&"A fourth line.".to_string()));
+        assert!(t.contains(&"    Fourth · four.example".to_string()));
+        assert_eq!(t.last().unwrap(), "Open the results page: rust lifetimes");
+        assert_eq!(b.crumbs(&[TOP_RESULTS]), ["Browser", "Ask Google"]);
+    }
+
+    #[test]
+    fn a_wall_from_the_row_opens_the_page_and_one_typed_here_says_why() {
+        let consent =
+            r#"{"id":3,"status":"consent","results":[],"summary":null,"summary_pending":false}"#;
+        let (mut b, _) = source(Ok(consent), Duration::ZERO);
+        b.begin_text(0, "rust");
+        let rows = settle(&mut b, "rust", |r| {
+            r.first()
+                .is_some_and(|r| matches!(r, Row::Node { hint, .. } if hint.starts_with("no text")))
+        });
+        assert_eq!(
+            texts(&rows),
+            [
+                "(no text results: Google asked for cookie consent)",
+                "Open the results page: rust"
+            ]
+        );
+        assert_eq!(
+            b.take_fallback(),
+            Some(Op::Fallback {
+                url: "https://www.google.com/search?q=rust".into(),
+                why: "Google asked for cookie consent".into()
+            })
+        );
+        assert_eq!(b.take_fallback(), None, "taken once");
+        // Typed at the level: said, nothing opened.
+        let rows = settle(&mut b, "rust 2", |r| {
+            r.first()
+                .is_some_and(|r| matches!(r, Row::Node { hint, .. } if hint.starts_with("no text")))
+        });
+        assert_eq!(
+            texts(&rows)[0],
+            "(no text results: Google asked for cookie consent)"
+        );
+        assert_eq!(b.take_fallback(), None);
+    }
+
+    #[test]
+    fn an_older_ermine_is_said_in_a_few_words() {
+        let (mut b, _) = source(
+            Err("ermine-cli: unknown method search.results"),
+            Duration::ZERO,
+        );
+        b.begin_text(0, "rust");
+        settle(&mut b, "rust", |r| {
+            r.first()
+                .is_some_and(|r| matches!(r, Row::Node { hint, .. } if hint.starts_with("no text")))
+        });
+        assert_eq!(
+            b.take_fallback(),
+            Some(Op::Fallback {
+                url: "https://www.google.com/search?q=rust".into(),
+                why: NEEDS_NEWER.into()
+            })
+        );
+    }
+
+    #[test]
+    fn typing_searches_after_the_pause_one_at_a_time_and_newer_text_stops_the_running_one() {
+        let (mut b, cli) = source(Ok(RESULTS), Duration::from_millis(300));
+        let wake: Waker = Arc::new(|| {});
+        b.begin_text(0, "rust");
+        b.visit(&[TOP_RESULTS], "rust", &wake);
+        assert!(b.text.running.is_some(), "the row's search starts at once");
+        let t = Instant::now();
+        while cli.calls.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cli.calls.lock().unwrap().len(), 1);
+        // Typing: nothing new until the pause, and the running one stops.
+        for q in ["rust l", "rust li", "rust lif"] {
+            b.visit(&[TOP_RESULTS], q, &wake);
+        }
+        assert_eq!(cli.calls.lock().unwrap().len(), 1);
+        let rows = settle(&mut b, "rust lif", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "Lifetimes explained"))
+        });
+        assert!(texts(&rows).contains(&"Lifetimes explained".to_string()));
+        let calls = cli.calls.lock().unwrap().clone();
+        let searched: Vec<String> = calls
+            .iter()
+            .filter(|c| c[1] == "search.results")
+            .map(|c| {
+                serde_json::from_str::<serde_json::Value>(&c[2]).unwrap()["url"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            searched,
+            [
+                "https://www.google.com/search?q=rust",
+                "https://www.google.com/search?q=rust%20lif"
+            ],
+            "the first, stopped; then only the last text"
+        );
+    }
+
+    #[test]
+    fn hiding_stops_the_search_and_drops_what_it_showed() {
+        let (mut b, _) = source(Ok(RESULTS), Duration::from_millis(500));
+        let wake: Waker = Arc::new(|| {});
+        b.begin_text(0, "rust");
+        b.visit(&[TOP_RESULTS], "rust", &wake);
+        let cancel = b.text.running.as_ref().unwrap().1.clone();
+        b.on_hide();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(b.text.search.is_none());
+        assert_eq!(
+            texts(&b.rows_at(&[TOP_RESULTS], 0, "")),
+            ["(type what to search for)"]
+        );
+    }
+
+    #[test]
+    fn answers_are_read_defensively() {
+        assert_eq!(
+            parse_results("nope"),
+            Err("Ermine's answer was unreadable".into())
+        );
+        assert_eq!(
+            parse_results(r#"{"id":1,"status":"captcha","results":[]}"#),
+            Err("Google asked for a CAPTCHA".into())
+        );
+        assert_eq!(
+            parse_results(
+                r#"{"id":1,"status":"ok","results":[{"title":"x","url":"file:///etc"}]}"#
+            ),
+            Err("no results".into())
+        );
+        let (id, hits, pending) = parse_results(RESULTS).unwrap();
+        assert_eq!((id, hits.len(), pending), (Some(7), 2, true));
+        assert_eq!(
+            parse_summary(r#"{"id":7,"status":"none","summary":null}"#),
+            None
+        );
+        assert_eq!(
+            parse_summary(r#"{"id":7,"status":"pending","summary":null}"#),
+            None
+        );
+        assert_eq!(
+            parse_summary(r#"{"id":7,"status":"ok","summary":{"text":"  "}}"#),
+            None
+        );
+        assert_eq!(parse_summary(SUMMARY).unwrap().sources.len(), 4);
+    }
+
+    #[test]
+    fn a_note_or_a_folder_row_is_never_a_text_row() {
+        for id in [INFO_ID, INFO_ID - 1] {
+            assert!(!is_answer_row(id));
+            assert!(!is_kind(id, RESULT_ID) && !is_kind(id, SOURCE_ID));
+        }
+        assert!(is_kind(RESULT_ID | 9, RESULT_ID));
+        assert!(is_answer_row(LINE_ID | 2) && is_answer_row(ANSWER_ID));
+    }
+
+    #[test]
+    fn wrapping_breaks_at_spaces_and_cuts_a_long_word() {
+        assert_eq!(
+            wrap("a bb ccc dddd eeeee ffffff", 10),
+            ["a bb ccc", "dddd eeeee", "ffffff"]
+        );
+        assert_eq!(wrap("short", 3), ["short"], "never under 10 a line");
+        assert_eq!(wrap("one\n\ntwo", 10), ["one", "two"]);
+        assert_eq!(
+            wrap(&"x".repeat(25), 10),
+            ["xxxxxxxxxx", "xxxxxxxxxx", "xxxxx"]
+        );
+        assert!(is_google("https://www.google.com/search?q={}"));
+        assert!(is_google("https://www.google.co.uk/search?q={}"));
+        assert!(!is_google("https://duckduckgo.com/?q={}"));
+        assert!(!is_google("https://notgoogle.com/?q={}"));
+        assert_eq!(question("?  why "), Some("why"));
+        assert_eq!(question("?"), None);
+        assert_eq!(words("?why"), "why");
+    }
+}
