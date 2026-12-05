@@ -196,6 +196,39 @@ what to do with it:
 `gI` (`:focus-input`) focuses the text field of the topmost open dialog, popover, menu or
 dropdown and enters insert mode: the search box of a combobox that hints cannot reach.
 
+### Link keys (lynx)
+
+Beside hints, the arrow keys with Shift walk the page the way lynx does:
+
+| Key | Does |
+|---|---|
+| `<Shift-Down>` | highlight the next link or control (`:link-select next`; `3<Shift-Down>`: three on) |
+| `<Shift-Up>` | highlight the previous one (`:link-select prev`) |
+| `<Shift-Right>` | follow the highlighted one (`:link-follow`) |
+| `<Shift-Left>` | back in history (`:back`) |
+| `<Escape>` | remove the highlight |
+
+The highlight moves through the elements `f` labels (links, buttons, form fields, ARIA
+links and buttons, elements with click handlers; not images and frames), in the order of
+the page, through web components and frames of the same site; hidden and disabled ones
+are skipped, and the page scrolls to keep it in view. The first `<Shift-Down>` starts at
+the first one on screen (or below it), not at the top of the page, passing over a header
+that stays fixed once you have scrolled; the first `<Shift-Up>` starts at the last one on
+screen. At the last or first one it stays where it is. Following clicks the element as
+`f` does, or focuses a text field and enters insert mode. The highlight goes when you
+press `<Escape>`, when the page navigates, or when its element leaves the page. Frames of
+other sites are not reached; use `f` there.
+
+The plain arrow keys keep scrolling the page. Cmd/Ctrl+Shift+arrows are untouched (⌘⇧arrow
+is still the pane chord). While a text field has the focus, Shift+arrows stay the field's
+own selection keys, even in normal mode: after `<Escape>` out of a field, click outside it
+or use `f` before stepping with the arrows. A web app that wants Shift+arrows for itself
+outside a text field (a spreadsheet's cell selection, say) loses them to these keys. Give
+them back for a moment with passthrough mode (`<Ctrl-v>`, `<Shift-Escape>` to leave), or
+for good with `:unbind <Shift-Down>` (and the other three), or `"<Shift-Down>" = "null"`
+under `[bindings.normal]` in `config.toml`. Bindings are global: there is no per-site
+switch. The keys are bindings like any other, so `:bind` moves them.
+
 ### Frames
 
 Keys act in the document the keyboard focus is in. `]f` (`:frame-focus`) moves it into

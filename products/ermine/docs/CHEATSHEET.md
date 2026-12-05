@@ -50,6 +50,17 @@ manager's, so tab N is `<Ctrl-Alt-t>` N there). Every binding is in
 | `;c` | put the caret at the start of a block of text ([caret mode](#selecting-text-caret-mode)) |
 | `<Escape>` | leave hint mode |
 
+## Link keys (lynx)
+
+| Key | Does |
+|---|---|
+| `<Shift-Down>` `<Shift-Up>` | highlight the next, previous link or control (from the first or last one on screen) |
+| `<Shift-Right>` | follow the highlighted one (a text field: focus it) |
+| `<Shift-Left>` | back |
+| `<Escape>` | remove the highlight |
+
+A focused text field keeps Shift+arrows for selecting text; the plain arrows still scroll.
+
 ## Tabs and panes
 
 | Key | Does |

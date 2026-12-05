@@ -18,6 +18,8 @@ each release.
 
 - All of qutebrowser's commands, default bindings and settings, with its tests ported.
 - Hints that reach into web components, dialogs, popovers and dropdowns (`f`, `;p`, `gI`).
+- Lynx-style link keys beside them: Shift+Down/Up highlight the next or previous link,
+  Shift+Right follows it, Shift+Left goes back.
 - Tabs with tiled panes: zoom, promote, break out, move and merge; one window (or several, `window.single = false`) and private tabs.
 - Bookmarks with folders, quickmarks, history with completion, sessions with panes.
 - Caret mode, marks, macros, the which-key sheet and a searchable list of every binding.

@@ -178,6 +178,24 @@ pub fn builtin_commands() -> CommandRegistry {
         .count(),
     );
     // Ermine-only end.
+    // Ermine-only: lynx's link keys (`<Shift-Down>`, `<Shift-Up>`, `<Shift-Right>`): a
+    // highlight to move through the page's links and controls and to follow, beside `f`.
+    r.register(
+        CommandSpec::new(
+            "link-select",
+            "Highlight the next or previous link or control of the page (the elements `f` labels, without images and frames, in document order; hidden and disabled ones skipped) and scroll it into view. Without a highlight on screen it starts at the first one in or below the viewport (next) or the last one in or above it (prev); at the last or first one it stays. Escape removes the highlight.",
+        )
+        .arg(
+            ArgSpec::optional("which", "next (the default) or prev.")
+                .choices(&["next", "prev"]),
+        )
+        .count(),
+    );
+    r.register(CommandSpec::new(
+        "link-follow",
+        "Follow the highlighted link (`link-select`): click it as `f` does, or focus it and enter insert mode if it is a text field. Nothing without a highlight.",
+    ));
+    // Ermine-only end.
     // Ermine-only: tab discarding (`tabs.discard.after`).
     r.register(
         CommandSpec::new(

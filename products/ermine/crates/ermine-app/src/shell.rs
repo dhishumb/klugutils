@@ -36,6 +36,7 @@ mod framemap;
 mod frames;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
+mod linknav;
 mod marks;
 mod nav;
 mod ondemand;
@@ -843,6 +844,9 @@ pub struct Shell {
     hinting: Option<Hinting>,
     /// The hints of the last session in frames of other sites.
     hint_frames: hints::HintFrames,
+    /// The pane whose page last put up a link highlight (`link-select`), for Escape to
+    /// take it down (`linknav.rs`).
+    link_nav: Option<i32>,
     /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
     urlmarks: Urlmarks,
     /// Downloads in list order (`download-*` counts are 1-based indexes into it).
@@ -974,6 +978,7 @@ impl Shell {
             cmdline_from_caret: false,
             caret_hint: None,
             hint_frames: Default::default(),
+            link_nav: None,
             caret_target: caret::CaretTarget::Page,
             caret_gen: 0,
             caret_installed: false,
@@ -2812,10 +2817,19 @@ impl Shell {
         self.escape_to_page = ModeManager::escape_reaches_page(self.core.modeman.mode, &core_ev)
             .then(|| self.current_id().map(|id| (id, Instant::now())))
             .flatten();
+        if self.escape_to_page.is_some() {
+            self.link_nav_escape();
+        }
+        // A focused field keeps Shift+arrows (`ModeManager::field_keeps`); only for this
+        // key, so keys from elsewhere (macros, `fake-key`) are not judged by it.
+        self.core
+            .modeman
+            .set_editable_focused(self.editable_focused);
         let filtered = self
             .core
             .modeman
             .handle_keypress(&core_ev, false, Instant::now());
+        self.core.modeman.set_editable_focused(false);
         self.process_mode_events();
         // A key typed into a field (a password, say) is logged without its text.
         tracing::trace!(
@@ -4029,6 +4043,8 @@ impl Shell {
                 self.cmd_insert_text(&text);
             }
             "focus-input" => self.cmd_focus_input(),
+            "link-select" => self.cmd_link_select(args.pos(0), count.unwrap_or(1)),
+            "link-follow" => self.cmd_link_follow(),
             "frame-focus" => self.cmd_frame_focus(args.pos(0), count.unwrap_or(1)),
             "clear-messages" => {
                 self.state.message = None;

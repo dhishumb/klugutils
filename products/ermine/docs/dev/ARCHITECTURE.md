@@ -514,7 +514,8 @@ Ermine's world would cost) also run there.
 
 Two kinds, by how they reach the page:
 
-- **Prepended to every call**: `hints.js` (`__ermine_hints`), `scroll.js`
+- **Prepended to every call**: `hints.js` (`__ermine_hints`), `linknav.js`
+  (`__ermine_linknav`, after `hints.js`, whose `lib` it uses), `scroll.js`
   (`__ermine_scroll`), `caret.js` (`__ermine_caret`), `frames.js` (`__ermine_frames`),
   `editor.js` (`__ermine_editor`), `viewer.js` (`__ermine_viewer`, the JSON and Markdown
   viewers), all in Ermine's world. The Rust side holds the file as a constant

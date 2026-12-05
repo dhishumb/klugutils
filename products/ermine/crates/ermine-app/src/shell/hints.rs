@@ -37,11 +37,11 @@ pub(super) enum Button {
 
 /// Where a hinted element is at click time (`__ermine_hints.prepare`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ClickPoint {
-    x: f64,
-    y: f64,
+pub(super) struct ClickPoint {
+    pub(super) x: f64,
+    pub(super) y: f64,
     /// The element itself (or a descendant) is the topmost element at the point.
-    hit: bool,
+    pub(super) hit: bool,
 }
 
 /// A running hint session, bound to the tab it was started in.
@@ -225,38 +225,9 @@ impl Shell {
             self.process_mode_events();
         }
         let url = self.state.url.clone();
-        let selectors = match self.core.config.get_for("hints.selectors", Some(&url)) {
-            Value::Dict(d) => d.into_iter().find(|(k, _)| *k == group).map(|(_, v)| v),
-            _ => None,
-        };
-        // Ermine's `text` group (blocks of text, for the caret target) when
-        // `hints.selectors` has no group of that name: no selector, the page finds the
-        // elements that own text.
-        let selectors = match selectors {
-            None if group == TEXT_GROUP => Some(Value::Str(String::new())),
-            other => other,
-        };
-        let Some(selectors) = selectors else {
-            return self.error(format!("No hint group {group}!"));
-        };
-        // The `all` group at its default also gets elements that only have a pointer
-        // cursor (click handlers on divs), as vimium finds them; a user's own `all` list is
-        // taken as is.
-        let rule = if group == "all" && is_default_all_group(&selectors) {
-            "true"
-        } else if group == TEXT_GROUP && selectors == Value::Str(String::new()) {
-            "\"text\""
-        } else {
-            "false"
-        };
-        let selector = match selectors {
-            Value::List(l) => l
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-                .join(", "),
-            Value::Str(s) => s,
-            _ => return self.error(format!("Hint group {group} has no selectors")),
+        let (selector, rule) = match self.hint_group(&group, &url) {
+            Ok(found) => found,
+            Err(e) => return self.error(e),
         };
         let ctx = HintContext {
             target,
@@ -303,6 +274,51 @@ impl Shell {
         self.frame_gather(tab, top, frame, move |s, g| {
             s.hint_start_frames(tab, seq, ctx, settings, g)
         });
+    }
+
+    /// Hint group `group`'s selector for `url` (`hints.selectors`, `[[pattern]]` aware) and
+    /// the page script's `extra` rule as JavaScript (`find`): `true` for the `all` group at
+    /// its default, `"text"` for Ermine's own `text` group, else `false`. Link navigation
+    /// (`linknav.rs`) asks for `all`, so it steps through what `f` labels.
+    pub(super) fn hint_group(
+        &self,
+        group: &str,
+        url: &str,
+    ) -> Result<(String, &'static str), String> {
+        let selectors = match self.core.config.get_for("hints.selectors", Some(url)) {
+            Value::Dict(d) => d.into_iter().find(|(k, _)| *k == group).map(|(_, v)| v),
+            _ => None,
+        };
+        // Ermine's `text` group (blocks of text, for the caret target) when
+        // `hints.selectors` has no group of that name: no selector, the page finds the
+        // elements that own text.
+        let selectors = match selectors {
+            None if group == TEXT_GROUP => Some(Value::Str(String::new())),
+            other => other,
+        };
+        let Some(selectors) = selectors else {
+            return Err(format!("No hint group {group}!"));
+        };
+        // The `all` group at its default also gets elements that only have a pointer
+        // cursor (click handlers on divs), as vimium finds them; a user's own `all` list is
+        // taken as is.
+        let rule = if group == "all" && is_default_all_group(&selectors) {
+            "true"
+        } else if group == TEXT_GROUP && selectors == Value::Str(String::new()) {
+            "\"text\""
+        } else {
+            "false"
+        };
+        let selector = match selectors {
+            Value::List(l) => l
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::Str(s) => s,
+            _ => return Err(format!("Hint group {group} has no selectors")),
+        };
+        Ok((selector, rule))
     }
 
     /// `hint_start` for a page with frames of other sites: the page's elements, then the
@@ -1211,7 +1227,7 @@ struct HintFired {
 
 /// Whether following a link means loading its `href`: not for `href="#"`, an empty
 /// `href` or `javascript:` (their real target is in a click handler).
-fn opens_href(elem: &HintElem) -> bool {
+pub(super) fn opens_href(elem: &HintElem) -> bool {
     let raw = elem.attr("href").unwrap_or("").trim();
     !(raw.is_empty() || raw == "#" || is_javascript_link(elem))
 }
@@ -1331,7 +1347,7 @@ fn elems_from_find(value: &serde_json::Value) -> Vec<HintElem> {
 }
 
 /// Where `prepare` found the element (`{x, y, hit}`; null when it is gone).
-fn point_from_json(v: &serde_json::Value) -> Option<ClickPoint> {
+pub(super) fn point_from_json(v: &serde_json::Value) -> Option<ClickPoint> {
     Some(ClickPoint {
         x: v.get("x")?.as_f64()?,
         y: v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0),
@@ -1340,7 +1356,7 @@ fn point_from_json(v: &serde_json::Value) -> Option<ClickPoint> {
 }
 
 /// An element's description (`describe` in the page script); the id is the caller's.
-fn elem_from_json(v: &serde_json::Value) -> HintElem {
+pub(super) fn elem_from_json(v: &serde_json::Value) -> HintElem {
     HintElem {
         id: 0,
         tag: v
