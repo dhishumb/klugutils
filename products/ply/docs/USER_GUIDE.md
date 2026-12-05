@@ -1048,6 +1048,10 @@ off the window, at the top edge, it is drawn on the pane's own first
 pixel row instead, so panes stay told apart without giving up a row.
 Both are clamped to 0..64.
 
+A tab showing one pane (a zoomed one too) draws no border: there is
+nothing to tell it from, and a window manager that outlines the
+focused window draws the only line. Floating panes always have one.
+
 ### Opaque window
 
 ```toml
