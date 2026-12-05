@@ -1991,7 +1991,7 @@ impl PluckApp {
         // Repos (3.29.0): a link's levels once its tree is in; the save
         // form once its destination is known.
         self.drive_repos();
-        // 3.39.0: a search row's text search that came back without
+        // 3.41.0: a search row's text search that came back without
         // results opens the page.
         self.drive_text_results(ctx);
         // A run or a go-to that reached Ply's window (3.22.1): the panel
@@ -2458,7 +2458,7 @@ impl PluckApp {
         };
         match op {
             Op::Say(msg) => self.status = Some((msg, Instant::now())),
-            // 3.39.0: a Google search as text, in the panel.
+            // 3.41.0: a Google search as text, in the panel.
             Op::Results { engine, typed } => self.open_text_results(engine, &typed),
             // 3.32.0: a full pull request list's search on GitHub.
             Op::SearchGithub { list, words } => {
@@ -13044,7 +13044,7 @@ mod tests {
         );
     }
 
-    /// 3.39.0: the Browser on a fake Ermine 3.8 that answers the text
+    /// 3.41.0: the Browser on a fake Ermine 3.9 that answers the text
     /// calls with `results` and `summary`, text results on, shown and
     /// settled; "rust lifetimes" typed.
     fn text_app(results: &str, summary: &str) -> (PluckApp, Arc<FakeCli>, egui::Context) {

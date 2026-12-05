@@ -1,4 +1,4 @@
-//! A Google search as text in the panel (3.39.0, `sources::browser::text`):
+//! A Google search as text in the panel (3.41.0, `sources::browser::text`):
 //! Enter on a search row opens Browser's results level with the words in
 //! the field, a search row's search that came back without results opens
 //! the page, and `Ctrl+c` at the level copies the AI Overview.

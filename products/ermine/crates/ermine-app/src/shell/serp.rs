@@ -1,4 +1,4 @@
-//! RPC `search.results` and `search.summary` (3.8.0): a search results page loaded out of
+//! RPC `search.results` and `search.summary` (3.9.0): a search results page loaded out of
 //! sight and read as text, for Pluck's Browser ("its our browser so we have some level of
 //! control", the user). The page never becomes a tab or a pane.
 //!

@@ -794,7 +794,7 @@ impl Features {
         self.0.iter().any(|f| f == PRIVATE_TABS)
     }
 
-    /// 3.39.0: RPC `search.results` and `search.summary` (Ermine 3.8).
+    /// 3.41.0: RPC `search.results` and `search.summary` (Ermine 3.9).
     pub fn search_results(&self) -> bool {
         self.0.iter().any(|f| f == text::SEARCH_RESULTS)
     }
@@ -1129,7 +1129,7 @@ pub fn call(r: &dyn Runner, args: &[String], timeout: Duration) -> Called {
     call_with(r, args, timeout, None)
 }
 
-/// `call` that `cancel` stops (3.39.0). A raw `call METHOD {params}` is
+/// `call` that `cancel` stops (3.41.0). A raw `call METHOD {params}` is
 /// logged as `call METHOD`: the params (a search's URL) never.
 fn call_with(
     r: &dyn Runner,
@@ -1245,14 +1245,14 @@ pub enum Op {
     Start,
     /// Nothing to run: this footer line.
     Say(String),
-    /// 3.39.0: Enter on a Google search row with text results on: the
+    /// 3.41.0: Enter on a Google search row with text results on: the
     /// panel opens the results level (`TOP_RESULTS`) with `typed` in the
     /// field (`?` first asks), and engine `engine` searches it.
     Results {
         engine: usize,
         typed: String,
     },
-    /// 3.39.0: a text search that came back without results (`why`):
+    /// 3.41.0: a text search that came back without results (`why`):
     /// the results page opens in a new tab as Enter did before, and
     /// Ermine's statusbar says why.
     Fallback {
@@ -1483,7 +1483,7 @@ enum Done {
     Prs(List, Result<Vec<Pr>, GhError>, Option<Vec<String>>),
     /// A list's search on GitHub for typed words (3.32.0).
     Searched(List, String, Result<Vec<Pr>, GhError>),
-    /// 3.39.0: a text search's results (for the field text), or why there
+    /// 3.41.0: a text search's results (for the field text), or why there
     /// are none.
     Text(String, Result<Vec<text::Hit>, String>),
     /// Its AI Overview (None: none).
@@ -1597,7 +1597,7 @@ pub struct BrowserSource {
     clones: Option<Vec<String>>,
     /// The last full list's search on GitHub (3.32.0).
     gh_search: Option<GhSearch>,
-    /// 3.39.0: text results (`text.rs`).
+    /// 3.41.0: text results (`text.rs`).
     text: text::State,
     status: Vec<String>,
     tx: Sender<Done>,
@@ -1811,7 +1811,7 @@ impl BrowserSource {
     }
 
     /// The top's child `i`: Pull requests always, Bookmarks with Ermine,
-    /// (3.39.0) a search's text results with Ermine.
+    /// (3.41.0) a search's text results with Ermine.
     fn top_at(&self, i: usize) -> Option<Top> {
         match i {
             TOP_PRS => Some(Top::Prs),
@@ -1843,7 +1843,7 @@ impl BrowserSource {
     }
 
     /// A search row for engine `i` and the typed `q` (also the root's).
-    /// 3.39.0: with text results, a question (`?` first) is `Ask <name>:
+    /// 3.41.0: with text results, a question (`?` first) is `Ask <name>:
     /// <question>` and Enter shows text; the hint says when it cannot.
     pub fn engine_row(&self, i: usize, q: &str) -> Option<Row> {
         let e = self.engines.get(i)?;
@@ -2721,7 +2721,7 @@ impl BrowserSource {
             return None;
         }
         let low = id & !KINDS;
-        // 3.39.0: a search's text results, their overview and its sources.
+        // 3.41.0: a search's text results, their overview and its sources.
         if let Some(op) = self.text_op(id, text, to) {
             return Some(op);
         }
@@ -2899,7 +2899,7 @@ impl Source for BrowserSource {
                 id: REPO_ID,
                 ..
             } => Action::Repos(super::repos::Op::OpenTyped),
-            // 3.39.0: the overview's card: the whole answer.
+            // 3.41.0: the overview's card: the whole answer.
             Row::Node {
                 source: SourceId::Browser,
                 id,
@@ -2991,7 +2991,7 @@ impl Source for BrowserSource {
     /// and the pull request lists that are stale, on a thread.
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
-        // 3.39.0: the results level searches what the field holds.
+        // 3.41.0: the results level searches what the field holds.
         if path.first().and_then(|&i| self.top_at(i)) == Some(Top::Results) {
             self.drive_text(query, wake);
             return;
@@ -3166,7 +3166,7 @@ pub(crate) mod tests {
         pub bookmarks: Mutex<Result<String, String>>,
         /// `--json tabs`' answer (3.28.0; the 2.0 fixture by default).
         pub tabs: Mutex<String>,
-        /// 3.39.0: `call search.results` and `call search.summary`'s
+        /// 3.41.0: `call search.results` and `call search.summary`'s
         /// answers; Some also adds `search-results` to `--json version`'s
         /// features. None: an Ermine without them.
         pub search: Mutex<Option<(String, String)>>,
@@ -3204,7 +3204,7 @@ pub(crate) mod tests {
                     r#"{"name":"url.default_page","value":"ermine://start"}"#.to_string()
                 }
                 ["--json", "version"] if self.search.lock().unwrap().is_some() => {
-                    r#"{"ermine":"3.8.0","features":["private-tabs","single-window","search-results"]}"#
+                    r#"{"ermine":"3.9.0","features":["private-tabs","single-window","search-results"]}"#
                         .to_string()
                 }
                 ["--json", "version"] => {

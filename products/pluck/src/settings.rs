@@ -504,7 +504,7 @@ impl Form {
     pub fn browser(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
         use crate::sources::browser::{check_template, confluence_template, with_confluence};
         heading(ui, "Browser");
-        // 3.39.0: Enter on a Google search shows text, or opens the page.
+        // 3.41.0: Enter on a Google search shows text, or opens the page.
         let mut text = cfg.browser_search != crate::config::BROWSER_SEARCH_PAGE;
         if ui
             .checkbox(&mut text, "Searches show text results")

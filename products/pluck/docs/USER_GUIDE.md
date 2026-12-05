@@ -509,8 +509,8 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   (your words percent-encoded), so Google is Google whatever Ermine's
   own default engine is. **Show Browser** (`browser_hotkey`, off by
   default) opens Browser ready to type: the hotkey, the words, `Enter`.
-- **Text results (3.39.0).** "can it instead show me a text layout of
-  top 10 results with an ai preview". With Ermine 3.8 or newer running,
+- **Text results (3.41.0).** "can it instead show me a text layout of
+  top 10 results with an ai preview". With Ermine 3.9 or newer running,
   `Enter` on `Search Google: …` stays in the panel: Ermine loads Google's
   results page out of sight (no tab, no history entry, your Google
   cookies) and Pluck lists what it read. `Shift+Enter` and `Ctrl+Enter`

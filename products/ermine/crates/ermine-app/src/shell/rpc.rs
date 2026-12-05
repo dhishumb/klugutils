@@ -1336,7 +1336,7 @@ impl Shell {
                 self.rpc_raise_window();
                 Ok(Json::Null)
             }
-            // Since 3.8 (feature `search-results`): a results page read out of sight.
+            // Since 3.9 (feature `search-results`): a results page read out of sight.
             "search.results" => self.rpc_search_results(&p, responder),
             "search.summary" => self.rpc_search_summary(&p, responder),
             "quit" => {

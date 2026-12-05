@@ -1,10 +1,10 @@
-//! 3.39.0: a Google search as text. "for pluck when i do a search on
+//! 3.41.0: a Google search as text. "for pluck when i do a search on
 //! browser it pulls up a google page with results. can it instead show me
 //! a text layout of top 10 results with an ai preview similar to what lynx
 //! does or googler does and then selecting it opens things in ermine", and
 //! "cant we get the ai summary too then" (the user). API keys, SearXNG,
 //! scraping from Pluck and lynx were turned down: "its our browser so we
-//! have some level of control". Ermine (3.8, feature `search-results`)
+//! have some level of control". Ermine (3.9, feature `search-results`)
 //! loads the results page out of sight and reads it (RPC `search.results`,
 //! then `search.summary` for the AI Overview); Pluck shows what it read.
 //! Pluck itself fetches nothing.
@@ -74,7 +74,7 @@ pub const TEXT_KEYS: &str =
     "Enter: text results · Shift+Enter: the page in a pane · Ctrl+Enter: private";
 /// The same when the Ermine running said it cannot.
 const NEEDS_NEWER_HINT: &str = "Enter: new tab (text results need a newer Ermine)";
-/// Why a search's text did not come: an Ermine from before 3.8.
+/// Why a search's text did not come: an Ermine from before 3.9.
 pub const NEEDS_NEWER: &str = "text results need a newer Ermine";
 /// Typing in the level searches after this long without a key.
 pub const PAUSE: Duration = Duration::from_millis(400);
@@ -759,7 +759,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// RPC `search.results`' answer as Ermine 3.8's docs/RPC.md gives it
+    /// RPC `search.results`' answer as Ermine 3.9's docs/RPC.md gives it
     /// (not a live read): two results, the overview to follow.
     const RESULTS: &str = r#"{"id":7,"status":"ok","results":[
         {"title":"Validating References with Lifetimes","url":"https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html","site":"doc.rust-lang.org","snippet":"Lifetimes are another kind of generic."},

@@ -159,7 +159,7 @@ pub fn run_env(
     run_full(bin, args, None, env, timeout, None, usize::MAX)
 }
 
-/// `run_env` that `cancel` stops (3.39.0: a text search a newer one
+/// `run_env` that `cancel` stops (3.41.0: a text search a newer one
 /// replaces).
 pub fn run_env_with(
     bin: &Path,

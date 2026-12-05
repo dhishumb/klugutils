@@ -167,7 +167,7 @@ pub struct Config {
     /// `https://` template with `{}` once, where the query goes
     /// (percent-encoded by Pluck, `sources::browser::search_url`).
     pub browser_engines: Vec<Engine>,
-    /// What Enter on a Google search row does (3.39.0): `text` (the
+    /// What Enter on a Google search row does (3.41.0): `text` (the
     /// default) shows the results and Google's AI Overview as text in the
     /// panel, read by Ermine out of sight (`sources::browser::text`);
     /// `page` opens the results page in Ermine, as before. Anything else
@@ -270,7 +270,7 @@ pub const SHORTCUT_PASSWORDS: &str = "Super+y";
 /// open compact.
 pub const EXPANDED_KINDS: [&str; 2] = ["code", "preview"];
 
-/// `browser_search`'s values (3.39.0): text results in the panel, or the
+/// `browser_search`'s values (3.41.0): text results in the panel, or the
 /// results page in Ermine.
 pub const BROWSER_SEARCH_TEXT: &str = "text";
 pub const BROWSER_SEARCH_PAGE: &str = "page";
@@ -632,7 +632,7 @@ impl Config {
         for e in &mut self.browser_engines {
             e.name = e.name.trim().to_string();
         }
-        // 3.39.0: `text` or `page`; anything else is the default.
+        // 3.41.0: `text` or `page`; anything else is the default.
         let search = self.browser_search.trim().to_lowercase();
         self.browser_search = if search == BROWSER_SEARCH_PAGE {
             search

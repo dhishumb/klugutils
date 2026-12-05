@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.9.0] — 2026-12-05
+
 ### Added
 
 - **RPC `search.results` and `search.summary`: a search results page read as text, never shown.** Pluck's Browser search opened Google's page in a tab; the user wanted the top results as text with Google's AI summary, and Ermine is the browser that can load the page for it. `search.results {url}` loads the page in a view of its own placed outside the window (no tab, no pane, no history entry, no focus, muted; popups, downloads, dialogs and permission prompts refused), reads it with one small extractor (`js/serp.js`, written against the page's structure, not its class names) and answers the first 10 results (`title`, `url`, `site`, `snippet`) as soon as they are there, or what the page is instead (`consent`, `captcha`, `signin`, `unrecognised`, `timeout`). `search.summary {id}` answers the AI Overview's text and sources once it stops changing (or `none`). One hidden page at a time; it closes when the overview is final, on a newer search, a closed window or quit, and lives at most the results' timeout plus 14 s. The page uses the profile's cookies, so Google sees the search as yours. `version`'s `features` names `search-results`. The extractor has been tested only against hand-written fixtures (`tools/testpages/serp/`, run under Node by `cargo test -p ermine-core --test serp_js`), not yet against a live Google page.
