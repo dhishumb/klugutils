@@ -388,6 +388,17 @@ fn copy_file(ctx: &Ctx, from: &Path, to: &Path) -> std::result::Result<String, S
     ))
 }
 
+/// Whether `p` is a place this run may look at for copies or change: any
+/// place on a real run; under a scratch run (KLUG_SCRATCH=1) only the
+/// scratch HOME and klug's root. A scratch HOME on the user's Mac shares
+/// /Applications, /usr/local/bin and /opt/homebrew/bin with the user, and
+/// the copies there are the user's real ones, never a scratch run's
+/// strays: found there, their bundles were "klug's" and would have been
+/// moved into the scratch root's aside folder.
+fn scratch_may_touch(ctx: &Ctx, p: &Path) -> bool {
+    !layout::scratch(ctx) || p.starts_with(&ctx.home) || p.starts_with(&ctx.klug_home)
+}
+
 /// A copy of the product found outside where klug installs it.
 #[derive(Clone, Debug)]
 struct Stray {
@@ -413,6 +424,7 @@ fn app_copies(
     if !dirs.iter().any(|d| d == app_dir) {
         dirs.push(app_dir.to_path_buf());
     }
+    dirs.retain(|d| scratch_may_touch(ctx, d));
     let (ids, old_names) = bundles(name);
     let mut v = Vec::new();
     for a in &t.apps {
@@ -487,7 +499,7 @@ fn bin_copies(ctx: &Ctx, t: &Tenant, app_dir: &Path) -> Vec<(PathBuf, Vec<Stray>
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     dirs.retain(|d| {
-        let new = !seen.contains(d);
+        let new = !seen.contains(d) && scratch_may_touch(ctx, d);
         seen.push(d.clone());
         new
     });
@@ -1203,6 +1215,16 @@ fn aside(
     path: &Path,
 ) -> Result<()> {
     let h = &ctx.home;
+    if !scratch_may_touch(ctx, path) {
+        r.left.push((
+            format!(
+                "{} (not moved: a scratch run changes nothing outside its HOME)",
+                f.what
+            ),
+            f.fix.clone(),
+        ));
+        return Ok(());
+    }
     let dir = aside_dir(ctx, &c.name);
     // Under the home, the path below it is kept (Tatami's two old folders
     // are both called `tatami`); anywhere else its name.
@@ -1400,6 +1422,11 @@ pub fn restart_ply(ctx: &Ctx, out: &mut dyn Write, pids: &[u32]) -> Result<()> {
 fn leave(ctx: &Ctx, left: &[(String, String)]) {
     let mut run = ctx.run.borrow_mut();
     for (what, fix) in left {
+        // Already said as it is (a product setup/update left alone because
+        // its files are still in its old folder: the fix is that line).
+        if run.has_need(fix) {
+            continue;
+        }
         run.need(&format!("{what}; fix: {fix}"));
     }
     // klug again, when that is the way (a restart to say yes to), else

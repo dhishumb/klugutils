@@ -469,12 +469,44 @@ fn an_old_folder_with_no_new_one_is_named_with_the_way_to_move_it() {
         "{end}"
     );
     assert!(end.contains(&format!("needs you: {pointer}\n")), "{end}");
+    // One needs-you line: the closing check's finding has the same fix.
+    assert_eq!(end.matches("needs you: ").count(), 1, "{end}");
     // A symlink where the old folder was (megabox's ~/.ply) is not one.
     std::fs::remove_dir_all(&old).unwrap();
     write(&data(&f, "yoink").join("vault.db"), "v\n");
     std::os::unix::fs::symlink(data(&f, "yoink"), &old).unwrap();
     let (_, out) = f.klug(&["check", "yoink"]);
     assert!(!out.contains("still in"), "{out}");
+}
+
+/// A scratch run (KLUG_SCRATCH=1) on the user's Mac shares /Applications
+/// with the user: the copies there are the user's own. It never names them
+/// as strays, and never moves one into its scratch root (whose teardown
+/// deletes it).
+#[test]
+fn a_scratch_run_never_touches_an_app_outside_its_home() {
+    let mut f = machine();
+    // "/Applications" outside the scratch HOME, holding a real-looking app.
+    let shared = f.root.join("SharedApplications");
+    let theirs = shared.join("Ermine.app/Contents/MacOS/ermine");
+    executable(&theirs, "#!/bin/sh\n");
+    f.manifest(&MANIFEST.replace(
+        "app_dirs = [\"~/Global\", \"~/Applications\"]",
+        &format!("app_dirs = [\"{}\", \"~/Applications\"]", shared.display()),
+    ));
+    f.commit("app_dirs outside HOME");
+    // A real run names it, and would move it aside.
+    let (code, out) = f.klug(&["check", "ermine"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("a second Ermine.app is at "), "{out}");
+    // A scratch run neither names nor moves it.
+    f.set_env("KLUG_SCRATCH", "1");
+    let (code, out) = f.klug(&["check", "ermine"]);
+    assert_eq!(code, 0, "{out}");
+    f.set_restart_yes();
+    let out = f.ok(&["update", "--no-pull", "--allow-unreleased"]);
+    assert!(theirs.is_file(), "{out}");
+    assert!(aside_of(&f, "ermine").is_empty(), "{out}");
 }
 
 /// `<root>/recovery.pub` missing while the old one is there: every product
