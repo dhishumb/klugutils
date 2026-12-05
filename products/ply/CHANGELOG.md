@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.18.0] — 2026-12-05
+
 ### Changed
 
 - **Ply's folder is always `~/.klugutils/data/ply`.** Ply used it only once it existed and fell back to `~/.ply` otherwise, which left machines half in one folder and half in the other. Now ply, plyd and ply-ai never look at `~/.ply` to decide where their files are (`PLY_STATE_DIR`, `XDG_DATA_HOME`, `PLY_CONFIG` and `XDG_RUNTIME_DIR` still come first); on a Mac whose `~/.ply` was never moved they start on the new, empty folder and say once, on the terminal and in plyd's log, `ply: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The pre-1.2 move of `~/.pyre` to `~/.ply` at start is gone.

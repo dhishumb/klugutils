@@ -393,7 +393,8 @@ klug() {   # klug <tree> <log> <args...>: that tree's ./klug, the scratch enviro
 has_line() { [[ -f "$1" ]] && grep -qx "$2" "$1"; }
 ppid_of() { ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '; }
 exe_of() { local e; e="$(readlink "/proc/$1/exe" 2>/dev/null)"; printf '%s\n' "${e% (deleted)}"; }
-key_of() { secret-tool lookup service "dev.dhishumb.$1" username "$2" 2>/dev/null; }
+# Ermine files its key under the attribute `account` (store.rs), the others under `username`.
+key_of() { local v; v="$(secret-tool lookup service "dev.dhishumb.$1" username "$2" 2>/dev/null)"; [[ -n "$v" ]] || v="$(secret-tool lookup service "dev.dhishumb.$1" account "$2" 2>/dev/null)"; printf '%s' "$v"; }
 pid_of_exe() {   # pid_of_exe <path> [first arg]: this scenario's process running it
     local p
     for p in /proc/[0-9]*; do

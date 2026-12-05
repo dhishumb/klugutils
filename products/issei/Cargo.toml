@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "3.4.1"
+version = "3.5.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."

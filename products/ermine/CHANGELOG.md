@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.8.0] — 2026-12-05
+
 - **Ermine's home directory is always `~/.klugutils/data/ermine`.** It was used only once it existed, with `~/.ermine` as the fallback, which left machines half in one folder and half in the other. The browser, `ermine-cli`, `ermine-extras` and the Python and Node SDKs no longer look at `~/.ermine` to find the folder or the socket (`ERMINE_DIR` and `ERMINE_RPC_SOCKET` still win); when `~/.ermine` was never moved, Ermine starts on the new, empty folder and says once, on the terminal and in its log, `ermine: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The recovery recipient is read only from `~/.klugutils/recovery.pub`.
 - **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `ermine: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.ermine` is a real folder and `~/.klugutils/data/ermine` is missing (`ERMINE_DIR` unset): that folder was never moved, and this build would not read it. `tests/migrate-scratch.sh` checks the refusals in a scratch HOME in seconds, with no bundle.
 

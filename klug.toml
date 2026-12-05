@@ -74,7 +74,7 @@ old_identities = ["hoarder-codesign", "pyre-codesign"]
 
 [tenant.ply]
 upstream = "https://github.com/dhishumb/plyterm.git"
-tag = "v3.17.1"
+tag = "v3.18.0"
 # scripts/install.sh: BIN_DIR=$PREFIX/bin (~/.local/bin); installs ply, plyd, ply-ai.
 binaries = ["~/.local/bin/ply", "~/.local/bin/plyd", "~/.local/bin/ply-ai"]
 version = ["~/.local/bin/ply", "--version"]
@@ -95,7 +95,7 @@ platforms = ["macos", "linux"]                   # linux: works (Secret Service,
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
-tag = "v8.10.2"
+tag = "v8.11.0"
 # scripts/install.sh installs kludge and links kl -> kludge. It stops and
 # starts the server itself, so nothing runs after it.
 binaries = ["~/.local/bin/kludge", "~/.local/bin/kl"]
@@ -110,7 +110,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
-tag = "v3.4.1"
+tag = "v3.5.0"
 binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
@@ -122,7 +122,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.7.3"
+tag = "v1.8.0"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
 # On Linux the same two binaries in ~/.local/bin; ~/.xinitrc starts tatamid,
 # so there is no agent or unit. A running one is swapped in place (exec);
@@ -149,7 +149,7 @@ platforms = ["macos", "linux"]                   # linux: the X11 window manager
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"
-tag = "v3.7.2"
+tag = "v3.8.0"
 # ~/.local/bin/ermine and ermine-cli are launchers into Ermine.app.
 binaries = ["~/.local/bin/ermine", "~/.local/bin/ermine-cli"]
 version = ["~/.local/bin/ermine", "--version"]
@@ -176,7 +176,7 @@ platforms = ["macos", "linux"]                   # linux: works on X11; needs a 
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = "v2.1.1"
+tag = "v2.2.0"
 # 2.0.0: scripts/install.sh builds, signs and installs ~/.local/bin/yoink
 # (no more `cargo install`), migrates a 1.x vault.yoink to vault.db +
 # vault.key on the way (the master password, twice), and removes the 1.x
@@ -195,7 +195,7 @@ platforms = ["macos", "linux"]                   # linux: the Secret Service, el
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.38.4"
+tag = "v3.39.0"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]

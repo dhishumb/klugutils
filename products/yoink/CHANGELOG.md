@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v2.2.0 (2026-12-05)
+
 - **The vault's folder is always `~/.klugutils/data/yoink`.** It was used
   only once it existed, with `~/.yoink` as the fallback, which left
   machines half in one folder and half in the other. Yoink no longer looks

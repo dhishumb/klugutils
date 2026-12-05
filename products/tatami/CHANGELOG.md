@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-05
+
 ### Changed
 
 - **Tatami's folders are always under `~/.klugutils/data/tatami`.** `config/`, `state/` and `run/` there were used only once the folder existed, with `~/.config/tatami` (or `~/.tatami`), `~/.local/state/tatami` and `~/.tatami/run` as the fallbacks, which left machines half in one place and half in the other. Tatami no longer looks at the old folders to decide where its config, state and socket are (`TATAMI_CONFIG`, `TATAMI_STATE_DIR`, `TATAMI_SOCK` and `XDG_RUNTIME_DIR` still come first); when they were never moved, tatamid starts on the new, empty folder and logs once `tatami: your files are still in <old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`.
