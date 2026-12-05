@@ -355,7 +355,9 @@ fn app_copies(
                 let hit = f == file
                     || old_names.iter().any(|o| f == *o)
                     || bundle_id(&p).is_some_and(|id| ids.contains(&id.as_str()));
-                if hit && !others.iter().any(|s| s.path == p) {
+                // A shell klug emptied (its Contents moved aside where the
+                // folder around it is not ours to change) opens nothing.
+                if hit && p.join("Contents").is_dir() && !others.iter().any(|s| s.path == p) {
                     others.push(Stray {
                         path: p,
                         ours: true,
@@ -494,10 +496,28 @@ fn copies(
                     tilde(installed, h)
                 )
             };
-            let by_hand = if s.ours {
+            // In a folder this user cannot change (/Applications without
+            // admin rights) a bundle the user owns is emptied instead:
+            // its Contents moved aside, the shell left, which opens nothing.
+            let inner = s.path.join("Contents");
+            let hollow = app
+                && s.ours
+                && !writable
+                && ctx.probe.writable(&s.path)
+                && ctx.probe.writable(&inner);
+            let by_hand = if hollow {
+                let to = aside.join(file_name(&s.path));
                 format!(
-                    "{}mv '{}' '{}/'",
-                    if writable { "" } else { "sudo " },
+                    "mkdir -p '{}' && mv '{}' '{}/'",
+                    to.display(),
+                    inner.display(),
+                    to.display()
+                )
+            } else if s.ours && writable {
+                format!("mv '{}' '{}/'", s.path.display(), aside.display())
+            } else if s.ours {
+                format!(
+                    "ask an administrator to remove it (klug cannot, and neither can you without admin rights): sudo mv '{}' '{}/'",
                     s.path.display(),
                     aside.display()
                 )
@@ -514,9 +534,9 @@ fn copies(
             } else {
                 format!("quit it (pid {}), then {by_hand}", join(&pids))
             };
-            let repair = if s.ours && writable && procs.is_some() {
+            let repair = if s.ours && (writable || hollow) && procs.is_some() {
                 Repair::Aside {
-                    path: s.path.clone(),
+                    path: if hollow { inner } else { s.path.clone() },
                     after: pids,
                 }
             } else {
@@ -1076,10 +1096,17 @@ fn aside(
     let dir = aside_dir(ctx, &c.name);
     // Under the home, the path below it is kept (Tatami's two old folders
     // are both called `tatami`); anywhere else its name.
-    let rel = path
-        .strip_prefix(h)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|_| PathBuf::from(file_name(path)));
+    // An emptied bundle's Contents keeps the bundle's name above it.
+    let shell = path
+        .parent()
+        .filter(|p| path.ends_with("Contents") && p.extension().is_some_and(|x| x == "app"));
+    let rel = match shell {
+        Some(p) => PathBuf::from(file_name(p)).join("Contents"),
+        None => path
+            .strip_prefix(h)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| PathBuf::from(file_name(path))),
+    };
     let to = dir.join(&rel);
     let made = match to.parent() {
         Some(p) => std::fs::create_dir_all(p).map_err(|e| e.to_string()),
@@ -1092,6 +1119,10 @@ fn aside(
                 .filter(|l| l.old.iter().any(|o| o.path == path))
                 .map(|l| format!("; {} uses {}", c.name, tilde(&l.new, h)))
                 .unwrap_or_default();
+            let uses = match shell {
+                Some(p) => format!("; the empty {} left there opens nothing", file_name(p)),
+                None => uses,
+            };
             let line = format!(
                 "{}: moved {} to {}{uses}",
                 c.name,

@@ -170,6 +170,11 @@ fn work_mac(f: &Fixture) -> PathBuf {
     std::os::unix::fs::symlink("work-mac-4242", old.join("cache/cef/SingletonLock")).unwrap();
     executable(&app(f, "Global"), "#!/bin/sh\n");
     f.fake.not_writable.borrow_mut().insert(h.join("Global"));
+    // Nor is the bundle this user's.
+    f.fake
+        .not_writable
+        .borrow_mut()
+        .insert(h.join("Global/Ermine.app"));
     f.fake.procs(&[(4242, &app(f, "Global"))]);
     old
 }
@@ -270,6 +275,49 @@ fn work_mac_a_stray_ermine_on_a_new_old_folder_is_quit_and_the_folder_moved_asid
         "{out}"
     );
     assert_eq!(f.fake.actions().len(), before);
+}
+
+/// The work Mac as it really was: no admin rights, so the system folder
+/// cannot be changed, but the old bundle in it is the user's own. klug
+/// empties it (no sudo, no question: nothing runs from it).
+#[test]
+fn an_owned_stray_app_in_a_folder_that_cannot_be_changed_is_emptied() {
+    let f = machine();
+    let h = f.home().to_path_buf();
+    executable(&app(&f, "Global"), "#!/bin/sh\n");
+    f.fake.not_writable.borrow_mut().insert(h.join("Global"));
+
+    let (code, out) = f.klug(&["check"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("a second Ermine.app is at ~/Global/Ermine.app"),
+        "{out}"
+    );
+    assert!(!out.contains("sudo"), "{out}");
+    assert!(out.contains("fix: mkdir -p "), "{out}");
+
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(!out.contains("sudo"), "{out}");
+    let put = aside_of(&f, "ermine");
+    assert_eq!(put.len(), 1, "{put:?}");
+    assert!(put[0].join("Ermine.app/Contents/MacOS/ermine").is_file());
+    assert!(h.join("Global/Ermine.app").is_dir());
+    assert!(!h.join("Global/Ermine.app/Contents").exists());
+    let end = ending(&out);
+    assert!(
+        end.contains("repaired: ermine: moved ~/Global/Ermine.app/Contents"),
+        "{end}"
+    );
+    assert!(
+        end.contains("the empty Ermine.app left there opens nothing"),
+        "{end}"
+    );
+    assert!(!end.contains("needs you"), "{end}");
+
+    // The shell left behind is not a second copy.
+    let (code, out) = f.klug(&["check"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("ermine   ok  3.7.2"), "{out}");
 }
 
 #[test]
