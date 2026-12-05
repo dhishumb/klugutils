@@ -3,6 +3,8 @@
 //! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
 
 pub mod backups;
+pub mod check;
+pub mod check_running;
 pub mod cleanup;
 pub mod doctor;
 pub mod grant;
@@ -211,10 +213,11 @@ klug: install the klugutils tenants, only what changed
 
 usage: klug <command> [args]
 
-  setup [t...]             the one command for a machine, first time: selects these
+  setup [t...] [--no-repair]
+                           the one command for a machine, first time: selects these
                            tenants, then does what update does. `./klug setup kludge
                            ermine yoink issei pluck` on a new or half-moved machine
-  update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased]
+  update [--no-pull] [--fetch] [--dry-run] [--no-repair] [--allow-unreleased]
                            every time after: on main with nothing uncommitted under
                            products/ or tools/, `git pull --ff-only` (offline: carries
                            on with what is here; diverged: stops; when klug's own
@@ -223,10 +226,33 @@ usage: klug <command> [args]
                            installs one chosen here but missing, upgrades one whose
                            code or pin changed, adopts one installed outside klug at
                            its pin; then status, and verify against a snapshot taken
-                           before. Stops at the first failure; run it again to carry
-                           on. Nothing changed: says so and exits 0. Linux: the login
-                           keyring step below runs inline when a tenant needs it, and
-                           a DISPLAY with no X server is replaced by the only one
+                           before; then check (below), and it puts right what it
+                           safely can. Stops at the first failure; run it again to
+                           carry on. Nothing changed: says so, checks, exits 0. A
+                           product whose old and new folders are both there is
+                           updated as usual (it uses the new one) and never holds up
+                           the others. Linux: the login keyring step below runs inline
+                           when a tenant needs it, and a DISPLAY with no X server is
+                           replaced by the only one
+  check [t...] [--json]    is this machine what klug installed? Per selected product:
+                           one copy (its commands on PATH and the usual places; macOS:
+                           its app in /Applications, ~/Applications, klug's app
+                           folder), what runs is the installed build (its own answer,
+                           or Linux's `(deleted)`; `cannot tell` where nothing says),
+                           no old folder beside <root>/data/<t>, the installed version
+                           is the pin. One line per product, each finding with a
+                           `fix:` line. Read-only; exit 0 clean, 1 with findings.
+                           As setup's and update's last phase it repairs: a leftover
+                           old folder (of a product klug moved) or a stray copy klug
+                           put there moves to <root>/aside/<t>-<date>-<time>/ (one
+                           rename, never deleted) once nothing runs on it; Tatami on
+                           Linux is switched in place by its installer; a stale plyd
+                           gets Ply's own restart question; anything else that must
+                           restart is asked about once, for all of them (Enter is yes
+                           when each comes back where it was; KLUG_RESTART=yes|no for
+                           a script; away from a terminal nothing restarts). What is
+                           left is in the ending with its command; the update's exit
+                           code stays its own. --no-repair: only report
   keyring [--check]        Linux: the login keyring the products keep their store keys
                            in (the session bus, the Secret Service, the default
                            collection, the daemons, a dialog up), read without
@@ -328,8 +354,9 @@ from a terminal, or run inside one of Ply's own shells, it ends no shell and
 says to run it again under klug and answer yes.
 
 setup, update, install and migrate end with a short block: one line per
-product (ok and its version, FAILED and why, waiting, not run), what needs
-you, and one `next:` line with the command to run (or: nothing more to do).
+product (ok and its version, FAILED and why, waiting, not run), what the
+check repaired, what still needs you, and one `next:` line with the command
+to run (or: nothing more to do).
 
 On macOS, update, install and migrate ask your login keychain password (usually
 your Mac login password) once, at the terminal, when a product they install keeps
@@ -457,6 +484,7 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             summary::finish(ctx, out, r)
         }
         "report" => report::command(ctx, out, rest),
+        "check" => check::command(ctx, out, rest),
         "keyring" => keyring::command(ctx, out, rest),
         "cleanup" => cleanup::command(ctx, out, rest),
         "privacy" => privacy::command(ctx, out, rest),

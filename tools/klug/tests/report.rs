@@ -139,10 +139,17 @@ fn macos_one_screenful_read_only() {
     let out = f.ok(&["report"]);
     assert!(out.starts_with("klug report  "), "{out}");
     assert!(
-        line_of(&out, "klug 0.8.0  checkout ").contains("  main @ "),
+        line_of(
+            &out,
+            concat!("klug ", env!("CARGO_PKG_VERSION"), "  checkout ")
+        )
+        .contains("  main @ "),
         "{out}"
     );
-    assert!(line_of(&out, "klug 0.8.0").ends_with("(clean)"), "{out}");
+    assert!(
+        line_of(&out, concat!("klug ", env!("CARGO_PKG_VERSION"))).ends_with("(clean)"),
+        "{out}"
+    );
     assert_eq!(line_of(&out, "os: "), "os: macOS 15.1 (24B83)");
     // Ply: old folder, plyd running, signed, its store asked.
     assert_eq!(

@@ -66,7 +66,9 @@ and the per-product `.pre-<version>` copies are what cover that.
    klug waits and says `Accessibility granted` for each.
 6. Check: `./klug status` (every product at its pin, state ok), `./klug
    privacy status` (both trusted, both started by launchd), `./klug
-   doctor` (silent). Then open each tool and look for your own data: a
+   doctor` (silent), `./klug check` (every product `ok`: one copy, running
+   what is installed, no old folder left; an Ermine.app IT put in
+   /Applications is named with the `sudo mv` that moves it aside). Then open each tool and look for your own data: a
    Kludge collection, an Issei story, a Pluck pin, a Yoink login, your
    Ply sessions.
 7. Restart the Mac once that day, on purpose, while you have time. After

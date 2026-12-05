@@ -19,6 +19,24 @@ pub const MIGRATE_ORDER: [&str; 7] = [
     "issei", "kludge", "ermine", "yoink", "tatami", "ply", "pluck",
 ];
 
+/// The products that use `<root>/data/<t>` when their old folder is there
+/// too, in their program and in their installer's `--upgrade`, so klug
+/// updates them as usual when both are (src/check.rs names the old one):
+/// - the programs find their folder through klug-paths' `data_dir`, the
+///   new folder once it is one (shared/klug-paths/src/lib.rs `data_dir_in`;
+///   ply-config paths.rs, kludge-core paths.rs, issei db/mod.rs, pluck
+///   paths.rs, yoink-desktop storage.rs, ermine-rpc `ermine_dir_in`,
+///   tatami's `tatami_*_dir`);
+/// - the installers: Ply `PLY_HOME_DIR=$NEW_DIR` once it is a folder,
+///   Kludge `KLUDGE_DIR`, Ermine and Pluck `DATA_DIR`, the same rule; Issei
+///   and Yoink ask the new build (`store where`), Tatami `tatami paths`.
+///
+/// Only their `--migrate` refuses both, and klug runs it only for a
+/// product whose new folder is not there yet.
+pub const NEW_WINS: [&str; 7] = [
+    "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck",
+];
+
 /// klug-paths' view of the environment: klug's HOME and root, and the
 /// other variables as klug sees them (`Ctx::var`). The password database's
 /// home is never consulted: klug decides no Keychain account.
@@ -231,15 +249,7 @@ pub fn runtime_dir(ctx: &Ctx) -> Option<PathBuf> {
         .then_some(d)
 }
 
-/// Whether this process may write in `dir` (access(2): nothing is written).
-fn writable(dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c` is a valid NUL-terminated path for the call.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
-}
+use crate::util::writable;
 
 /// The folder the `.app` bundles go in, and why:
 /// 1. `APP_DIR` when set;

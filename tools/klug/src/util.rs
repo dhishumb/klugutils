@@ -31,6 +31,16 @@ pub fn tilde(path: &Path, home: &Path) -> String {
     }
 }
 
+/// Whether this process may write in `dir` (access(2): nothing is written).
+pub fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path for the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// The sha256 of a file's bytes, in hex. Only binaries and config files are
 /// hashed; stores are never read.
 pub fn sha256_file(path: &Path) -> Result<String> {

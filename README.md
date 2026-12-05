@@ -23,11 +23,27 @@ Run from this checkout (`./klug help` lists everything). On any machine:
   source came in the new klug carries on. Then for every selected product:
   moves an old folder still there (`migrate`), installs one chosen here but
   missing, upgrades one whose code or pin changed; then `status`, and
-  `verify` against a snapshot taken first. It stops at the first failure
-  (run it again to carry on), and says "nothing to do" when nothing changed.
-  `--no-pull` skips the pull. On macOS it asks your login keychain password
-  once, at the terminal, so the new builds read their Keychain items with no
-  dialog (Enter on the empty line skips it).
+  `verify` against a snapshot taken first; then `check` (below), putting
+  right what it safely can. It stops at the first failure (run it again to
+  carry on), and says "nothing to do" when nothing changed. A product whose
+  old and new folders are both there is updated as usual (it uses the new
+  one) and never holds up the others. `--no-pull` skips the pull,
+  `--no-repair` leaves the check at reporting. On macOS it asks your login
+  keychain password once, at the terminal, so the new builds read their
+  Keychain items with no dialog (Enter on the empty line skips it).
+- `./klug check [products] [--json]`: is this machine what klug installed?
+  For each selected product: one copy of its commands and (macOS) its app,
+  what runs is the installed build, no old folder beside
+  `~/.klugutils/data/<t>`, the installed version is the pin. One line per
+  product; each finding says what is wrong and gives one `fix:` command.
+  Read-only, exit 1 when it finds something. At the end of `setup` and
+  `update` it repairs: a leftover old folder or a stray copy klug put there
+  moves to `~/.klugutils/aside/<t>-<date>-<time>/` (never deleted) once
+  nothing runs on it; a running build older than the installed one is
+  restarted the product's own way after one question for all of them
+  (Enter is yes when each reopens where it was; Ply keeps its own question;
+  Tatami on Linux is only switched in place). What it can't do is in the
+  ending with its command.
 - A release is `main`, or a `klug-*` tag, with nothing uncommitted under
   products/, tools/ or klug.toml; `setup`, `update` and `migrate` install
   nothing else without `--allow-unreleased`. Work in progress lives on
