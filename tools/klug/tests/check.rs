@@ -442,6 +442,81 @@ fn an_old_folder_klug_never_moved_is_only_named() {
     );
 }
 
+/// Files still in the old folder with no new one: moving them ended (the
+/// `last-migrate` tag). check names it with that pointer, update leaves
+/// the product alone (its installer never runs) and the others go on.
+#[test]
+fn an_old_folder_with_no_new_one_is_named_with_the_way_to_move_it() {
+    let f = machine();
+    std::fs::remove_dir_all(data(&f, "yoink")).unwrap();
+    let old = f.home().join(".yoink");
+    write(&old.join("vault.db"), "v\n");
+    let pointer = "yoink: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.";
+    let (code, out) = f.klug(&["check", "yoink"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("yoink's files are still in ~/.yoink and "),
+        "{out}"
+    );
+    assert!(out.contains(&format!("    fix: {pointer}\n")), "{out}");
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(old.join("vault.db").is_file());
+    assert!(!data(&f, "yoink").exists());
+    assert!(aside_of(&f, "yoink").is_empty());
+    let end = ending(&out);
+    assert!(
+        end.contains("  yoink    not run: its files are still in ~/.yoink\n"),
+        "{end}"
+    );
+    assert!(end.contains(&format!("needs you: {pointer}\n")), "{end}");
+    // A symlink where the old folder was (megabox's ~/.ply) is not one.
+    std::fs::remove_dir_all(&old).unwrap();
+    write(&data(&f, "yoink").join("vault.db"), "v\n");
+    std::os::unix::fs::symlink(data(&f, "yoink"), &old).unwrap();
+    let (_, out) = f.klug(&["check", "yoink"]);
+    assert!(!out.contains("still in"), "{out}");
+}
+
+/// `<root>/recovery.pub` missing while the old one is there: every product
+/// reads only the first now, so update copies it (its mode kept, the old
+/// one never removed); `--no-repair` and check by hand only say so.
+#[test]
+fn a_missing_root_recovery_pub_is_copied_from_the_old_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = machine();
+    let old = f.home().join(".config/dhishumb/recovery.pub");
+    let new = f.ctx.klug_home.join("recovery.pub");
+    write(&old, "age1recipient\n");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, out) = f.klug(&["check"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("recovery.pub:\n  "), "{out}");
+    assert!(out.contains("    fix: cp -p '"), "{out}");
+    assert!(!new.exists());
+    let out = f.ok(&["update", "--no-pull", "--no-repair"]);
+    assert!(!new.exists(), "{out}");
+    assert!(ending(&out).contains("needs you: "), "{out}");
+    let out = f.ok(&["update", "--no-pull"]);
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "age1recipient\n");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&new), 0o644, "{out}");
+    assert!(old.is_file(), "the old one is kept");
+    assert!(
+        ending(&out).contains("repaired: recovery.pub: copied ~/.config/dhishumb/recovery.pub to "),
+        "{out}"
+    );
+    assert_eq!(f.klug(&["check"]).0, 0);
+    // A 0600 one stays 0600; an existing root file is never replaced.
+    std::fs::remove_file(&new).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o600)).unwrap();
+    f.ok(&["update", "--no-pull"]);
+    assert_eq!(mode(&new), 0o600);
+    write(&new, "someone else\n");
+    assert_eq!(f.klug(&["check"]).0, 0);
+    f.ok(&["update", "--no-pull"]);
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "someone else\n");
+}
+
 // ---------------------------------------------------------------- case 2
 
 #[test]

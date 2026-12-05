@@ -18,7 +18,7 @@ tatami-state = { path = "crates/tatami-state" }
 tatami-platform = { path = "crates/tatami-platform" }
 tatami-x11 = { path = "crates/tatami-x11" }
 # Where every klugutils product keeps its files: ~/.klugutils/data/tatami
-# once it exists, else the three old folders (docs/plans/klug-migrate.md).
+# (docs/plans/klug-migrate.md).
 klug-paths = { path = "../../shared/klug-paths" }
 
 # Errors

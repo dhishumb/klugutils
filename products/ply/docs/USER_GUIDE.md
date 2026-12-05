@@ -111,8 +111,8 @@ The same installer, with these differences:
   so does the installer's own output. With no display to open one on,
   it says which windows to close and reopen.
 - **A daemon that can't switch** (older than 2.0.0, or still running a
-  build older than the last install) makes `--upgrade` and `--migrate`
-  install nothing and exit 75, saying how many shells it holds. Restart
+  build older than the last install) makes `--upgrade` install nothing
+  and exit 75, saying how many shells it holds. Restart
   it when you're ready (`restart now` in the palette, or
   `kill -TERM <pid>`) and run the installer again.
 - **A desktop entry**, `~/.local/share/applications/plyterm.desktop`

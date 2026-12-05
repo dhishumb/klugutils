@@ -185,6 +185,11 @@ fn run_daemon() {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
+    // Files never moved to ~/.klugutils/data/pluck: named, never moved;
+    // Pluck carries on with the new folder.
+    if let Some(line) = paths::unmigrated_line() {
+        say!("{line}");
+    }
     // Owner-only modes on what earlier versions (or launchd) created.
     if let Some(dir) = paths::dir() {
         let n = paths::tighten(&dir);

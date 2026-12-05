@@ -10,10 +10,14 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 
 ## Home directory
 
-`$ERMINE_DIR` when set, else `~/.klugutils/data/ermine/` once that folder exists
-(`$KLUG_HOME/data/ermine/` with `KLUG_HOME` set; since 3.5.0), else `~/.ermine/`. Not XDG.
-`install.sh --migrate` (`klug migrate`) moves `~/.ermine` there; nothing else does, and a
-machine that has not migrated keeps `~/.ermine`. Where this document and the others say
+`$ERMINE_DIR` when set, else `~/.klugutils/data/ermine/` whether or not it exists
+(`$KLUG_HOME/data/ermine/` with `KLUG_HOME` set). Not XDG. Moving `~/.ermine` there
+(`install.sh --migrate`) ended with klugutils tag `last-migrate`: `--migrate` now refuses,
+and every install mode refuses, changing nothing, while `~/.ermine` is a real folder and the
+new one is missing. Ermine never looks in `~/.ermine` to
+find its folder: on a machine that has not migrated it starts on the new, empty folder and
+logs one line naming `~/.ermine` (moving it: check out klugutils tag `last-migrate`, run
+`./klug update` there, then come back to main). Where this document and the others say
 `~/.ermine`, they mean this directory.
 
 | Path | What | Written by Ermine |
@@ -320,7 +324,8 @@ with neither `ERMINE_DIR` nor `KLUG_HOME` set: since 3.5.0 a directory named thr
 `ERMINE_DIR` has the hashed account, `ERMINE_DIR=~/.ermine` included. `KLUG_HOME` (the klugutils root in
 place of `~/.klugutils`) is read by the shared `klug-paths` crate, for scratch runs. Chromium's cookie key (macOS) is the same service's account `cookies`,
 or `cookies-<the same 12 hex>`. The recovery recipient is read from `$DHISHUMB_RECOVERY_PUB`, else
-`~/.klugutils/recovery.pub` when it exists (3.5.0), else `~/.config/dhishumb/recovery.pub`.
+`~/.klugutils/recovery.pub` (`klug migrate` copied the old `~/.config/dhishumb/recovery.pub`
+there).
 
 | Variable | Effect |
 |---|---|

@@ -57,7 +57,7 @@ fn main() -> ExitCode {
 }
 
 /// Where everything is, as this binary resolves it (the overrides, then
-/// `~/.klugutils/data/tatami` once it exists, then the old folders). One
+/// `~/.klugutils/data/tatami`, whether or not it exists). One
 /// `name path` pair a line, for people and for the installer's `--migrate`.
 fn paths() -> String {
     let state = service::tatami_state_dir();

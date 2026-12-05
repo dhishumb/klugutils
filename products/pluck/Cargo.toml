@@ -25,7 +25,7 @@ global-hotkey = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Where each klugutils product keeps its files (Pluck's own, Ermine's socket
 # and extras.toml, the shared recovery.pub) and the Keychain account rule:
-# ~/.klugutils/data/<t> once it exists, else the old folder.
+# ~/.klugutils/data/<t>.
 klug-paths = { path = "../../shared/klug-paths" }
 raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }

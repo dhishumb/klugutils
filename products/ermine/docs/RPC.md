@@ -16,11 +16,11 @@ breaking change is made.
 2. `<runtime>/ermine-<uid>/<hash>.sock` with `<runtime>` = `$XDG_RUNTIME_DIR`, else
    `$TMPDIR`, else `/tmp`, and `<hash>` the FNV-1a 64-bit hash (16 lowercase hex digits)
    of the UTF-8 bytes of the Ermine home directory: `$ERMINE_DIR` when set, else
-   `<root>/data/ermine` once that folder exists (`<root>` is `$KLUG_HOME` when set and
-   not empty, else `$HOME/.klugutils`; since 3.5.0), else `$HOME/.ermine`.
+   `<root>/data/ermine`, whether or not it exists (`<root>` is `$KLUG_HOME` when set and
+   not empty, else `$HOME/.klugutils`), never `$HOME/.ermine`.
 
-The socket's name changes when the home directory moves (`install.sh --migrate`), so a
-client must find the directory by this rule; the Rust, Python and Node SDKs and
+The socket's name follows the home directory (it changed when `~/.ermine` moved to
+`~/.klugutils/data/ermine`), so a client must find the directory by this rule; the Rust, Python and Node SDKs and
 `ermine-cli` do (`ermine-cli socket` prints the path).
 
 One socket per home directory, so a test profile under another `ERMINE_DIR` gets its own.

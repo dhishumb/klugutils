@@ -19,8 +19,8 @@ sqlite-vec = { path = "../../vendor/sqlite-vec" }
 kludge-profiles = { path = "../kludge-profiles" }
 # The free-text masker (`mask_text`); already in the tree (kludge-profiles).
 regex = "1"
-# 8.8.0: where the data dir is (`~/.klugutils/data/kludge` once it
-# exists, else `~/.kludge`), the Keychain account rule and the recovery
+# 8.8.0: where the data dir is (`~/.klugutils/data/kludge`), the Keychain
+# account rule and the recovery
 # recipient's file - klugutils' shared crate, one copy of the rules every
 # product follows (docs/plans/klug-migrate.md). Depends only on libc and
 # sha2, both already here.

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # identity-create.sh <name>: makes the self-signed code-signing identity
 # <name> (klugutils-codesign) in the login keychain and trusts it for code
-# signing. Run by `klug identity create` (and `klug migrate` / a first
-# `klug install` when it is missing); not meant to be run by hand.
+# signing. Run by `klug identity create` (and a first `klug install` or
+# `klug setup` when it is missing); not meant to be run by hand.
 #
 # The same steps as create_codesign_cert in the products'
 # scripts/codesign-lib.sh (products/kludge/scripts/codesign-lib.sh): an

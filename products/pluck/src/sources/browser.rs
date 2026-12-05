@@ -374,9 +374,9 @@ pub fn detect() -> Option<Found> {
 }
 
 /// Ermine's folder, as Ermine resolves it: `$ERMINE_DIR` (not empty),
-/// else `~/.klugutils/data/ermine` once it exists, else `$HOME/.ermine`
-/// (`klug_paths::data_dir`, 3.34.0). Its socket's name and `extras.toml`
-/// come from it.
+/// else `~/.klugutils/data/ermine`, whether or not it exists
+/// (`klug_paths::data_dir`). Its socket's name and `extras.toml` come
+/// from it.
 pub fn ermine_dir() -> Option<PathBuf> {
     ermine_dir_in(&klug_paths::System)
 }
@@ -4071,11 +4071,11 @@ pub(crate) mod tests {
         assert_eq!(host_of("https://u@a.example:8080/x?y"), "a.example");
     }
 
-    /// 3.34.0: Ermine's folder, socket and extras.toml are found in
-    /// `~/.klugutils/data/ermine` once it exists, else in `~/.ermine`;
-    /// `ERMINE_DIR` and `ERMINE_RPC_SOCKET` still win.
+    /// Ermine's folder, socket and extras.toml are in
+    /// `~/.klugutils/data/ermine` whether or not it exists, never in
+    /// `~/.ermine`; `ERMINE_DIR` and `ERMINE_RPC_SOCKET` still win.
     #[test]
-    fn ermine_is_found_in_data_ermine_once_it_exists_else_in_dot_ermine() {
+    fn ermine_is_found_in_data_ermine_never_in_dot_ermine() {
         use klug_paths::MapEnv;
         let t = std::env::temp_dir().join(format!("pluck-test-{}-ermine-dir", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
@@ -4093,14 +4093,11 @@ pub(crate) mod tests {
                 ))
         };
         let no_temp = || None;
-        let old = home.join(".ermine");
-        assert_eq!(ermine_dir_in(&env), Some(old.clone()));
-        assert_eq!(socket_path_in(&env, no_temp), Some(sock(&old)));
-        assert_eq!(
-            github::extras_path(&ermine_dir_in(&env).unwrap()),
-            old.join("extras.toml")
-        );
         let new = home.join(".klugutils/data/ermine");
+        // Only the old folder there: still the new one.
+        std::fs::create_dir_all(home.join(".ermine")).unwrap();
+        assert_eq!(ermine_dir_in(&env), Some(new.clone()));
+        assert_eq!(socket_path_in(&env, no_temp), Some(sock(&new)));
         std::fs::create_dir_all(&new).unwrap();
         assert_eq!(ermine_dir_in(&env), Some(new.clone()));
         assert_eq!(socket_path_in(&env, no_temp), Some(sock(&new)));

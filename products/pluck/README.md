@@ -394,13 +394,13 @@ the daemon starts or on the first paste. Until you allow it, a picked
 item lands on the clipboard and you press `Cmd+v`.
 
 Upgrade: `git pull && ./scripts/install.sh --upgrade` (restarts the
-daemon on the new build). Once, to move into klugutils' layout:
-`./scripts/install.sh --migrate` (3.34.0; `klug migrate` runs it) stops
-Pluck, renames `~/.pluck` to `~/.klugutils/data/pluck`, rewrites the
-LaunchAgent's plist, upgrades, checks the daemon on the moved folder, and
-puts everything back if anything fails; run again, it is `--upgrade`.
-Pluck reads `~/.klugutils/data/pluck` whenever that folder exists, else
-`~/.pluck`. Uninstall: `./scripts/uninstall.sh` (keeps
+daemon on the new build). Pluck's folder is `~/.klugutils/data/pluck`
+(`PLUCK_HOME` wins). Moving `~/.pluck` there (`--migrate`) ended with
+klugutils tag `last-migrate`: while `~/.pluck` is still a real folder and
+the new one is missing, every install mode refuses, changing nothing, and
+says `pluck: moving files from the old folder ended with klugutils tag
+last-migrate. Check out that tag, run ./klug update there, then come back
+to main.` Uninstall: `./scripts/uninstall.sh` (keeps
 the data folder); `--purge` also deletes the data, the old `~/.hoarder`,
 `/Applications/Hoarder.app` and the Secret values in the Keychain (asks
 first; `--yes` skips the question). `./scripts/make-dmg.sh` packs

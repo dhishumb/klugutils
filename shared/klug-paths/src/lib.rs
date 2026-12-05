@@ -2,9 +2,13 @@
 //! its store key is filed under (docs/plans/klug-migrate.md, wave 1).
 //!
 //! - **The root** is `$KLUG_HOME`, else `$HOME/.klugutils` ([`root`]).
-//! - **A product's folder** is `<root>/data/<name>` once that folder exists
-//!   ([`new_dir`]), else the folder it used before the move ([`legacy_dir`]),
-//!   so a machine that has not migrated keeps working ([`data_dir`]).
+//! - **A product's folder** is `<root>/data/<name>`, whether or not it
+//!   exists yet ([`data_dir`]): a running product never looks at the folder
+//!   it used before the move to decide where its files are. The old folders
+//!   ([`legacy_dir`] and the Tatami and recovery twins) are still named here
+//!   so klug and the installers can tell a machine whose files were never
+//!   moved (moving them ended with the klugutils tag `last-migrate`), and
+//!   for [`unmigrated`], the one line a product prints at start then.
 //! - **Sockets** stay inside the product's folder (`data/<t>/run/…`), after
 //!   `$XDG_RUNTIME_DIR` as each product honours it today ([`run_dir`],
 //!   [`socket_path`]).
@@ -270,8 +274,11 @@ pub fn new_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
     Some(root_in(env)?.join(DATA_DIR).join(p.name()))
 }
 
-/// The folder each product used before the move, exactly as it finds it
-/// today (its own override variable left out: that stays in the product):
+/// The folder each product used before the move, exactly as it found it
+/// (its own override variable left out: that stays in the product). Only
+/// klug (`check`, and `setup`/`update`/`install`, which leave a product
+/// whose files are still there alone) and [`unmigrated`] look here; no
+/// product resolves its folder to it any more:
 ///
 /// - **Ply:** `$XDG_DATA_HOME/ply` (any value `std::env::var` accepts, empty
 ///   included), else `$HOME/.ply` (`var_os`, empty included).
@@ -321,28 +328,67 @@ pub fn legacy_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
     }
 }
 
-/// [`new_dir`] when that folder exists, else [`legacy_dir`]. For Tatami,
-/// `None` until `data/tatami` exists: use [`tatami_config_dir`],
-/// [`tatami_state_dir`] and [`run_dir`] instead.
+/// The product's folder, `<root>/data/<name>`, whether or not it exists:
+/// the product creates it as it needs it. Never the old folder: a machine
+/// whose files were never moved starts empty here, and [`unmigrated`] says
+/// so. For Tatami use [`tatami_config_dir`], [`tatami_state_dir`] and
+/// [`run_dir`], its three folders under this one.
+///
+/// [`new_dir`], except for Kludge, Issei and Pluck with neither `$KLUG_HOME`
+/// nor a non-empty `$HOME`: those found their old folder under the password
+/// database's home then (the `dirs` crates' home), so their folder is
+/// `<passwd home>/.klugutils/data/<name>`. `None` with no home at all.
 pub fn data_dir(p: Product) -> Option<PathBuf> {
     data_dir_in(&System, p)
 }
 
 /// [`data_dir`] with the environment given.
 pub fn data_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
-    migrated_in(env, p).or_else(|| legacy_dir_in(env, p))
+    new_dir_in(env, p).or_else(|| match p {
+        Product::Kludge | Product::Issei | Product::Pluck => Some(
+            env.passwd_home()?
+                .join(ROOT_DIR)
+                .join(DATA_DIR)
+                .join(p.name()),
+        ),
+        _ => None,
+    })
 }
 
-/// `new_dir(p)` when it is a folder.
-fn migrated_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
-    new_dir_in(env, p).filter(|d| d.is_dir())
+/// The old folder still holding the product's files, when the move never
+/// happened on this machine: [`data_dir`] is not a folder and the old one
+/// ([`legacy_dir`]; for Tatami its old state or config folder) is. `None`
+/// otherwise, including once the new folder exists, whatever is left in the
+/// old one.
+///
+/// A product asks this at start, when its own override variable is not set,
+/// and prints one plain line naming the old folder (moving it ended with the
+/// klugutils tag `last-migrate`: check out that tag, run `./klug update`
+/// there), then carries on with the new folder. It never moves anything.
+pub fn unmigrated(p: Product) -> Option<PathBuf> {
+    unmigrated_in(&System, p)
+}
+
+/// [`unmigrated`] with the environment given.
+pub fn unmigrated_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
+    if data_dir_in(env, p)?.is_dir() {
+        return None;
+    }
+    let old = match p {
+        Product::Tatami => vec![
+            tatami_legacy_state_dir_in(env),
+            tatami_legacy_config_dir_in(env),
+        ],
+        _ => vec![legacy_dir_in(env, p)],
+    };
+    old.into_iter().flatten().find(|d| d.is_dir())
 }
 
 // ---------------------------------------------------------------------------
 // Sockets
 
-/// The folder holding the socket of Ply, Kludge or Tatami before the move,
-/// without `$XDG_RUNTIME_DIR` (that is applied by [`run_dir`]):
+/// The folder that held the socket of Ply, Kludge or Tatami before the move,
+/// without `$XDG_RUNTIME_DIR`; [`run_dir`] no longer looks here:
 ///
 /// - **Ply:** `$HOME/.ply/run` (`var_os`; not moved by `XDG_DATA_HOME`).
 ///   products/ply/crates/ply-daemon/src/sock.rs `socket_path`. With no
@@ -373,10 +419,9 @@ pub fn legacy_run_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
 /// 1. `$XDG_RUNTIME_DIR/<name>` as each reads it today: Ply any value
 ///    `std::env::var` accepts (empty included), Kludge only a non-empty one,
 ///    Tatami any value `var_os` gives (empty included);
-/// 2. else `data/<name>/run` once `data/<name>` exists;
-/// 3. else [`legacy_run_dir`].
+/// 2. else `<data_dir>/run`, whether or not it exists yet.
 ///
-/// `None` for the other products.
+/// `None` for the other products, and with no home.
 pub fn run_dir(p: Product) -> Option<PathBuf> {
     run_dir_in(&System, p)
 }
@@ -392,10 +437,7 @@ pub fn run_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
     if let Some(x) = xdg {
         return Some(x.join(p.name()));
     }
-    match migrated_in(env, p) {
-        Some(d) => Some(d.join("run")),
-        None => legacy_run_dir_in(env, p),
-    }
+    Some(data_dir_in(env, p)?.join("run"))
 }
 
 /// The product's Unix socket: `<run_dir>/sock` (Ply, Tatami),
@@ -474,36 +516,35 @@ pub fn tatami_legacy_run_dir_in(env: &dyn Env) -> Option<PathBuf> {
     legacy_run_dir_in(env, Product::Tatami)
 }
 
-/// `data/tatami/config` once `data/tatami` exists, else
-/// [`tatami_legacy_config_dir`].
+/// `data/tatami/config`, whether or not it exists. With neither `$KLUG_HOME`
+/// nor a non-empty `$HOME`, under the password database's home, as Tatami's
+/// config lookup (`dirs::home_dir`) found its old folder.
 pub fn tatami_config_dir() -> Option<PathBuf> {
     tatami_config_dir_in(&System)
 }
 
 /// [`tatami_config_dir`] with the environment given.
 pub fn tatami_config_dir_in(env: &dyn Env) -> Option<PathBuf> {
-    match migrated_in(env, Product::Tatami) {
-        Some(d) => Some(d.join("config")),
-        None => tatami_legacy_config_dir_in(env),
-    }
+    let root = root_in(env).or_else(|| Some(env.passwd_home()?.join(ROOT_DIR)))?;
+    Some(
+        root.join(DATA_DIR)
+            .join(Product::Tatami.name())
+            .join("config"),
+    )
 }
 
-/// `data/tatami/state` once `data/tatami` exists, else
-/// [`tatami_legacy_state_dir`].
+/// `data/tatami/state`, whether or not it exists.
 pub fn tatami_state_dir() -> Option<PathBuf> {
     tatami_state_dir_in(&System)
 }
 
 /// [`tatami_state_dir`] with the environment given.
 pub fn tatami_state_dir_in(env: &dyn Env) -> Option<PathBuf> {
-    match migrated_in(env, Product::Tatami) {
-        Some(d) => Some(d.join("state")),
-        None => tatami_legacy_state_dir_in(env),
-    }
+    Some(data_dir_in(env, Product::Tatami)?.join("state"))
 }
 
-/// `$XDG_RUNTIME_DIR/tatami`, else `data/tatami/run` once `data/tatami`
-/// exists, else `$HOME/.tatami/run`: [`run_dir`]`(Product::Tatami)`.
+/// `$XDG_RUNTIME_DIR/tatami`, else `data/tatami/run`:
+/// [`run_dir`]`(Product::Tatami)`.
 pub fn tatami_run_dir() -> Option<PathBuf> {
     tatami_run_dir_in(&System)
 }
@@ -617,25 +658,22 @@ pub fn canonical(path: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 // The shared recovery recipient
 
-/// The age recovery recipient's file: `<root>/recovery.pub` when it exists,
-/// else [`legacy_recovery_pub`]. `DHISHUMB_RECOVERY_PUB` stays in front, in
-/// each product (whose handling of an empty value differs).
+/// The age recovery recipient's file, `<root>/recovery.pub`, whether or not
+/// it exists (`klug check` copies the old one there). Never
+/// [`legacy_recovery_pub`]. `DHISHUMB_RECOVERY_PUB` stays in front, in each
+/// product (whose handling of an empty value differs).
 pub fn recovery_pub() -> Option<PathBuf> {
     recovery_pub_in(&System)
 }
 
 /// [`recovery_pub`] with the environment given.
 pub fn recovery_pub_in(env: &dyn Env) -> Option<PathBuf> {
-    if let Some(new) = root_in(env).map(|r| r.join(RECOVERY_PUB_FILE))
-        && new.is_file()
-    {
-        return Some(new);
-    }
-    legacy_recovery_pub_in(env)
+    Some(root_in(env)?.join(RECOVERY_PUB_FILE))
 }
 
 /// `$HOME/.config/dhishumb/recovery.pub` (`$HOME` not empty), where Ply,
-/// Kludge, Issei, Pluck and Ermine read it today
+/// Kludge, Issei, Pluck and Ermine read it before the move, and where
+/// `klug check` copies it from when the root has none
 /// (products/kludge/crates/kludge-storage/src/recovery.rs `recipient_path`).
 pub fn legacy_recovery_pub() -> Option<PathBuf> {
     legacy_recovery_pub_in(&System)

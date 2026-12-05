@@ -568,7 +568,7 @@ pub fn read_extras(path: &Path) -> Option<Extras> {
 
 /// Where Ermine's extras keep their settings: `extras.toml` in Ermine's
 /// folder (`browser::ermine_dir`: `$ERMINE_DIR`, else
-/// `~/.klugutils/data/ermine` once it exists, else `~/.ermine`).
+/// `~/.klugutils/data/ermine`).
 pub fn extras_path(ermine_dir: &Path) -> PathBuf {
     ermine_dir.join("extras.toml")
 }

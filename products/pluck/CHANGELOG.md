@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Pluck's folder is always `~/.klugutils/data/pluck`.** It was used only once it existed, with `~/.pluck` as the fallback, which left machines half in one folder and half in the other. Pluck no longer looks at `~/.pluck` to decide where its files are (`PLUCK_HOME` still wins), nor at `~/.ermine` for Ermine's socket and `extras.toml`; when `~/.pluck` was never moved, the daemon starts on the new, empty folder and logs once `pluck: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The recovery recipient is read only from `~/.klugutils/recovery.pub` (after `DHISHUMB_RECOVERY_PUB`), and `pluck recovery create` writes it there.
+- **`install.sh --migrate` (and `install-linux.sh --migrate`) has ended.** It refuses at once, changing nothing, and says `pluck: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.pluck` is a real folder and `~/.klugutils/data/pluck` is missing (`PLUCK_HOME` unset): that folder was never moved, and this build would not read it. `scripts/test-migrate-scratch.sh` checks the refusals for both installers in a scratch HOME in seconds, with no build.
+
 ## v3.38.4 — 2026-12-02
 
 - **Linux: an app launched over a fullscreen window is tiled beside it.** Before starting an app that opens a window (a desktop entry, the Terminal, the Browser), Pluck asks the window manager to take the window you were in out of fullscreen, so the new one is not hidden behind it holding the keyboard (dwm). Bounded at 500 ms; a failure is logged and the launch goes ahead. Entries opened inside Ply are left alone.

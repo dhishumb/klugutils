@@ -6,40 +6,34 @@
 # Two install modes:
 #
 #   default   Full install — build (or reuse) release binaries, install
-#             them, and ensure ~/.ply/ exists. Safe to re-run.
+#             them, and ensure ~/.klugutils/data/ply/ exists. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binaries and stop. No config
-#             touched. Use this when ~/.ply/ is already set up and
+#             touched. Use this when ply's folder is already set up and
 #             you just want fresher binaries on $PATH.
 #
-#   --migrate --upgrade, after moving ~/.ply to ~/.klugutils/data/ply
-#             (klug migrate runs it). It builds first, refuses when the
-#             state's Keychain account isn't the plain `db-key` (a
-#             PLY_STATE_DIR or XDG_DATA_HOME store), renames the folder
-#             while plyd runs (one rename(2): open files stay valid),
-#             leaves ~/.ply as a symlink to it for shells started before,
-#             installs, and hot-swaps plyd as --upgrade does: no shell
-#             ends, nothing is stopped. Then it checks the state opens
-#             with its key, the socket answers in the new folder and
-#             every shell from before is alive. Any failure puts the
-#             folder, the binaries and the daemon back and exits 1. Run
-#             again after a success, it is --upgrade.
-#             KLUG_MIGRATE_FAIL_AFTER=rename|install fails on purpose,
-#             for tests.
+#   --migrate Ended: it refuses at once, changing nothing, and says
+#             "ply: moving files from the old folder ended with klugutils
+#             tag last-migrate. Check out that tag, run ./klug update
+#             there, then come back to main."
+#
+# Every mode refuses the same way, changing nothing, while ~/.ply is a
+# real folder (a symlink to the new one is fine) and ~/.klugutils/data/ply
+# is missing (PLY_STATE_DIR and XDG_DATA_HOME unset). KLUG_GUARD_ONLY=1
+# stops right after that check ("ply: layout ok"), for tests.
 #
 # On Linux, a running plyd that can't switch builds in place (older than
 # 2.0.0, or already running something older than the last install) makes
-# --upgrade and --migrate stop before anything is installed, and exit 75:
-# there is no window to hold back for, and the first new `ply` to meet that
-# daemon would replace it, ending every shell. It says how many shells it
-# holds and how to restart it when you're ready. --migrate waits the same
-# way on macOS. Either way it prints one `klug-signal: ply-restart-needed
-# pid=… shells=… why=…` line: klug explains, asks, and on a yes runs
-# --upgrade with KLUG_PLY_RESTART=1 (install, have the new plyd read the
-# state's key, touch nothing running; the previous build goes back if it
-# can't), restarts the daemon itself and runs --migrate again. The Linux
-# install also puts plyterm.desktop and the icon in ~/.local/share, so
-# launchers list Plyterm.
+# --upgrade stop before anything is installed, and exit 75: there is no
+# window to hold back for, and the first new `ply` to meet that daemon
+# would replace it, ending every shell. It says how many shells it holds
+# and how to restart it when you're ready, and prints one `klug-signal:
+# ply-restart-needed pid=… shells=… why=…` line: klug explains, asks, and
+# on a yes runs --upgrade with KLUG_PLY_RESTART=1 (install, have the new
+# plyd read the state's key, touch nothing running; the previous build
+# goes back if it can't) and restarts the daemon itself. The Linux install
+# also puts plyterm.desktop and the icon in ~/.local/share, so launchers
+# list Plyterm.
 #
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
@@ -88,7 +82,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
-        --migrate) MODE="migrate" ;;
+        --migrate) MIGRATE_ASKED=1 ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -101,6 +95,14 @@ for arg in "$@"; do
     esac
 done
 
+# Moving ply's folder out of ~/.ply has ended (klugutils tag
+# last-migrate): --migrate refuses before anything is touched.
+MIGRATE_ENDED="ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+if [[ "${MIGRATE_ASKED:-0}" == "1" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -108,23 +110,28 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="${BIN_DIR:-$PREFIX/bin}"
 
 # KLUG_SCRATCH=1: an install into a scratch HOME (klug's and this repo's
-# migrate tests). Ad-hoc signing, no certificate made, nothing in
+# tests). Ad-hoc signing, no certificate made, nothing in
 # /Applications, and no window relaunched: the windows on this Mac are
 # the user's, whatever HOME says.
 SCRATCH="${KLUG_SCRATCH:-0}"
 
-# Ply's folder: ~/.klugutils/data/ply once it exists (klug migrate), else
-# ~/.ply; the same rule as ply's own (ply_config::paths). A new install on
-# a Mac already laid out by klug (~/.klugutils/data exists) starts there.
+# Ply's folder: ~/.klugutils/data/ply, as ply's own rule
+# (ply_config::paths) has it whether or not the folder exists.
 KLUG_ROOT="${KLUG_HOME:-$HOME/.klugutils}"
 NEW_DIR="$KLUG_ROOT/data/ply"
 OLD_DIR="$HOME/.ply"
-if [[ -d "$NEW_DIR" ]] || { [[ -d "$KLUG_ROOT/data" ]] && [[ ! -e "$OLD_DIR" ]]; }; then
-    PLY_HOME_DIR="$NEW_DIR"
-else
-    PLY_HOME_DIR="$OLD_DIR"
-fi
+PLY_HOME_DIR="$NEW_DIR"
 CONFIG_DIR="${PLY_CONFIG_DIR:-$PLY_HOME_DIR}"
+
+# A ~/.ply never moved (a real folder, and no new one): this ply would
+# not read it, so nothing is built or installed. A symlink there is a
+# moved one. PLY_STATE_DIR / XDG_DATA_HOME put the state elsewhere.
+if [[ -z "${PLY_STATE_DIR:-}" && -z "${XDG_DATA_HOME:-}" ]] \
+    && [[ -d "$OLD_DIR" && ! -L "$OLD_DIR" && ! -e "$NEW_DIR" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+if [[ "${KLUG_GUARD_ONLY:-}" == "1" ]]; then echo "ply: layout ok"; exit 0; fi
 
 # Where Plyterm.app goes: /Applications when this user can write there,
 # else ~/Applications (a managed Mac). A scratch install never uses
@@ -144,8 +151,7 @@ info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-# Daemon bookkeeping, defined before anything is built or moved: a
-# failed --migrate puts things back from an EXIT trap, at any step.
+# Daemon bookkeeping, defined before anything is built.
 
 # The plyd release installed last time, read before this install writes
 # its own: it is what a daemon started since then is running.
@@ -445,12 +451,6 @@ swap_back() {
 # version that install recorded), and that version hot-swaps. Anything
 # else returns 1 and the caller falls back to "restart when ready".
 # On success the daemon is no longer stale.
-#
-# Under --migrate the folder has to go back before the build does, so
-# this never puts the previous build back itself there: a key the new
-# build can't read returns 1, and a state the new daemon couldn't open
-# returns 3 (swapped, and to be swapped back), for the migrate's
-# rollback.
 hot_swap_daemon() {
     local running pid dir status i=0
     [[ -n "$PREV_PLYD_VERSION" ]] || return 1
@@ -462,7 +462,6 @@ hot_swap_daemon() {
         return 1   # running something older than the last install
     fi
     if ! check_new_build_key; then
-        [[ "$MODE" == "migrate" ]] && return 1
         if restore_previous_build; then
             unmark_stale "$pid"
             warn "this build was not installed: the previous one is back in $BIN_DIR"
@@ -499,7 +498,6 @@ hot_swap_daemon() {
             if "$BIN_DIR/ply" store status 2>/dev/null | grep -q '^state: locked'; then
                 warn "the new daemon couldn't open the session state:"
                 "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
-                [[ "$MODE" == "migrate" ]] && return 3
                 if swap_back "$pid" "$dir"; then
                     unmark_stale "$pid"
                     warn "switched back to plyd $PREV_PLYD_VERSION; every shell, layout and the state are as they were"
@@ -508,7 +506,7 @@ hot_swap_daemon() {
                 fi
                 warn "nothing is being saved until  ply store unlock"
             fi
-            [[ "$MODE" == "migrate" ]] || drop_legacy_state
+            drop_legacy_state
             return 0
             ;;
         failed\ *)
@@ -631,7 +629,7 @@ klug_restart_signal() { # pid shells why
 linux_wait_for_unswappable_daemon() {
     [[ "$(uname -s)" == "Linux" && -z "${PLY_NO_RELAUNCH:-}" ]] || return 0
     [[ "${KLUG_PLY_RESTART:-}" != "1" ]] || return 0
-    [[ "$MODE" == "upgrade" || "$MODE" == "migrate" || "$MODE" == "full" ]] || return 0
+    [[ "$MODE" == "upgrade" || "$MODE" == "full" ]] || return 0
     local running pid why count
     running="$(installed_daemons)"
     [[ -n "$running" ]] || return 0
@@ -654,267 +652,8 @@ linux_wait_for_unswappable_daemon() {
 }
 linux_wait_for_unswappable_daemon
 
-# 1b. --migrate: move ~/.ply to ~/.klugutils/data/ply under a running plyd.
-#
-# Nothing is stopped. The move is one rename(2) on one filesystem, so
-# every file plyd and the shells have open stays valid, and ~/.ply is
-# left as a symlink to the new folder: shells started before hold
-# ~/.ply paths (ZDOTDIR, PLY_SHELL_INTEGRATION) and keep working. The
-# install and the hot-swap below are --upgrade's; the new plyd then
-# resolves everything to the new folder. Any failure from the move on
-# puts the folder, the binaries and the daemon back (migrate_on_exit).
-MIGRATING=0         # the folder was moved by this run
-INSTALLED=0         # the new binaries are in $BIN_DIR
-SWAPPED=0           # the running plyd was swapped onto them
-SWAP_PID=""         # that plyd
-SHELLS_BEFORE=""    # its children (every pane's process) before the move
-MIGRATE_AT=""       # Unix seconds of the move
-MIGRATE_MADE=""     # the topmost folder the move had to create
-MIGRATE_OLD_ACCOUNT=""  # a scratch store's hashed account, re-filed after
-REFILED_KEY=""      # the scratch test-keystore copy made for the new account
-MIGRATE_DONE=0
-
-dev_of() {
-    if [[ "$(uname -s)" == "Darwin" ]]; then stat -f %d "$1"; else stat -c %d "$1"; fi
-}
-
-canon_dir() {
-    (cd -P "$1" 2>/dev/null && pwd)
-}
-
-migrate_refuse() {
-    warn "--migrate: $*"
-    warn "nothing was changed"
-    exit 1
-}
-
-# Everything that has to hold before anything is touched.
-migrate_preflight() {
-    if [[ -n "${PLY_STATE_DIR:-}" || -n "${XDG_DATA_HOME:-}" ]]; then
-        migrate_refuse "the session state isn't in ~/.ply (PLY_STATE_DIR or XDG_DATA_HOME is set); its key's Keychain account is a hashed one, which a move would strand"
-    fi
-    if [[ -L "$OLD_DIR" || ! -e "$OLD_DIR" ]]; then
-        if [[ -d "$NEW_DIR" ]]; then
-            info "ply's folder is already $NEW_DIR: nothing to move, upgrading"
-            MODE="upgrade"
-            return 0
-        fi
-        if [[ ! -L "$OLD_DIR" ]]; then
-            info "there is no $OLD_DIR to move: upgrading"
-            MODE="upgrade"
-            return 0
-        fi
-        migrate_refuse "$OLD_DIR is a symlink, but $NEW_DIR isn't a folder"
-    fi
-    [[ -d "$OLD_DIR" ]] || migrate_refuse "$OLD_DIR isn't a folder"
-    if [[ -e "$NEW_DIR" || -L "$NEW_DIR" ]]; then
-        migrate_refuse "both $OLD_DIR and $NEW_DIR exist; move one of them aside by hand first"
-    fi
-    # One filesystem, or `mv` would copy instead of rename: plyd's open
-    # files would then point at the old copy.
-    local anc
-    anc="$(dirname "$NEW_DIR")"
-    while [[ ! -e "$anc" ]]; do anc="$(dirname "$anc")"; done
-    if [[ "$(dev_of "$OLD_DIR")" != "$(dev_of "$anc")" ]]; then
-        migrate_refuse "$NEW_DIR would be on another filesystem than $OLD_DIR; the move has to be a rename"
-    fi
-    # The key: the real ~/.ply's is filed under `db-key`, and so is the
-    # new folder's (klug-paths' rule; the symlink resolves to it). Any
-    # other account is a hash of the folder's path, which the move
-    # changes: refused, but in a scratch install on a debug build, whose
-    # keys are files in the folder itself and are re-filed after the move.
-    local out account kind
-    out="$("$SOURCE_DIR/plyd" --key-account "$OLD_DIR")" \
-        || migrate_refuse "the new plyd couldn't say which account the state's key is under"
-    account="$(awk '$1 == "account" {print $2}' <<<"$out")"
-    kind="$(awk '$1 == "keystore" {print $2}' <<<"$out")"
-    if [[ "$account" != "db-key" ]]; then
-        if [[ "$SCRATCH" == "1" && "$kind" == "test" ]]; then
-            MIGRATE_OLD_ACCOUNT="$account"
-        else
-            migrate_refuse "the state's key is filed under $account, not db-key: this isn't your real ~/.ply (a scratch HOME, or KLUG_HOME set), and the move would strand the key"
-        fi
-    fi
-    # The running daemon has to switch builds in place: nothing is ever
-    # stopped, and the folder goes back only onto a build that can. One
-    # that can't makes this wait (exit 75, nothing changed), as on Linux:
-    # under klug the line klug_restart_signal prints lets klug restart it
-    # once the user says yes, then run this again.
-    local running pid b why count
-    running="$(installed_daemons)"
-    if [[ -n "$running" ]]; then
-        if [[ "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" != "1" ]]; then
-            migrate_refuse "more than one plyd runs $BIN_DIR/plyd"
-        fi
-        pid="$running"
-        why="$(cannot_switch_why "$running")"
-        if [[ -n "$why" ]]; then
-            count="$(daemon_shell_count "$running")"
-            warn "--migrate: the running plyd (pid $pid) can't switch to a new build in place ($why); it holds $count shell$([[ "$count" == 1 ]] || echo s), which end when it restarts"
-            warn "nothing was changed"
-            if [[ "${KLUG:-}" == "1" ]]; then
-                echo "  klug says what restarting it means and offers to do it."
-            else
-                echo "  Run --upgrade, type \`restart now\` in the palette when ready, then --migrate."
-            fi
-            klug_restart_signal "$pid" "$count" "$why"
-            exit "$WAIT_FOR_RESTART"
-        fi
-        for b in "${BINS[@]}"; do
-            [[ -x "$BIN_DIR/$b" ]] || migrate_refuse "no installed $BIN_DIR/$b to go back to if the move fails"
-        done
-    fi
-    return 0
-}
-
-migrate_fail() {
-    warn "--migrate failed: $*"
-    exit 1   # migrate_on_exit puts everything back
-}
-
-# Rename the folder, leave the symlink, re-file a scratch key.
-migrate_move() {
-    if [[ ! -d "$KLUG_ROOT" ]]; then
-        MIGRATE_MADE="$KLUG_ROOT"
-    elif [[ ! -d "$KLUG_ROOT/data" ]]; then
-        MIGRATE_MADE="$KLUG_ROOT/data"
-    fi
-    if [[ -n "$MIGRATE_MADE" ]]; then
-        mkdir -p "$KLUG_ROOT/data"
-        chmod 700 "$MIGRATE_MADE" "$KLUG_ROOT/data"
-    fi
-    SWAP_PID="$(installed_daemons)"
-    if [[ -n "$SWAP_PID" ]]; then
-        SHELLS_BEFORE="$(daemon_children "$SWAP_PID" | tr '\n' ' ')"
-    fi
-    MIGRATE_AT="$(date +%s)"
-    [[ ! -e "$NEW_DIR" && ! -L "$NEW_DIR" ]] || migrate_fail "$NEW_DIR appeared"
-    info "moving $OLD_DIR to $NEW_DIR (plyd keeps running; its open files stay valid)…"
-    mv "$OLD_DIR" "$NEW_DIR" || migrate_fail "couldn't rename $OLD_DIR to $NEW_DIR"
-    MIGRATING=1
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "rename" ]]; then
-        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=rename"
-    fi
-    ln -s "$NEW_DIR" "$OLD_DIR" || migrate_fail "couldn't link $OLD_DIR to $NEW_DIR"
-    ok "moved $OLD_DIR to $NEW_DIR; $OLD_DIR links to it for the shells already running"
-    if [[ -n "$MIGRATE_OLD_ACCOUNT" ]]; then
-        local out account store from
-        out="$("$SOURCE_DIR/plyd" --key-account "$NEW_DIR")" \
-            || migrate_fail "the new plyd couldn't name the new folder's account"
-        account="$(awk '$1 == "account" {print $2}' <<<"$out")"
-        store="$(awk '$1 == "keystore" {print $3}' <<<"$out")"
-        from="$store/$MIGRATE_OLD_ACCOUNT"
-        if [[ -n "$account" && "$account" != "$MIGRATE_OLD_ACCOUNT" && -f "$from" && ! -e "$store/$account" ]]; then
-            cp -p "$from" "$store/$account" || migrate_fail "couldn't re-file the scratch key"
-            REFILED_KEY="$store/$account"
-            info "scratch: the test key is re-filed from $MIGRATE_OLD_ACCOUNT to $account"
-        fi
-    fi
-    # When the move happened, for klug's cleanup: it removes the symlink
-    # once no shell from before then is alive (ply daemon shells --before).
-    (umask 077 && printf '%s\n' "$MIGRATE_AT" > "$NEW_DIR/migrated-at") \
-        || migrate_fail "couldn't write $NEW_DIR/migrated-at"
-}
-
-# After the install: swap plyd onto the new build, then check the state
-# opens with its key, the socket answers in the new folder and every
-# shell from before the move is alive.
-migrate_switch_and_check() {
-    local rc=0 out sock st db p ppid n
-    if [[ -n "$SWAP_PID" ]]; then
-        hot_swap_daemon && rc=0 || rc=$?
-        case "$rc" in
-            0) SWAPPED=1 ;;
-            3) SWAPPED=1; migrate_fail "the new plyd couldn't open the session state in $NEW_DIR" ;;
-            *) migrate_fail "plyd (pid $SWAP_PID) didn't switch to the new build" ;;
-        esac
-    else
-        info "no plyd is running; the next one starts in $NEW_DIR"
-    fi
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "install" ]]; then
-        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=install"
-    fi
-    if ! out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
-        migrate_fail "the state in $NEW_DIR doesn't open with its key: ${out#plyd: }"
-    fi
-    ok "$out"
-    [[ -n "$SWAP_PID" ]] || return 0
-    sock="$(ply_runtime_dir)/sock"
-    [[ -S "$sock" ]] || migrate_fail "no socket at $sock"
-    if [[ -z "${XDG_RUNTIME_DIR:-}" && "$(canon_dir "$(dirname "$sock")")" != "$(canon_dir "$NEW_DIR")/run" ]]; then
-        migrate_fail "the socket isn't in $NEW_DIR/run: $sock"
-    fi
-    st="$("$BIN_DIR/ply" store status --json 2>&1)" || migrate_fail "plyd doesn't answer at $sock: $st"
-    [[ "$st" == *'"state":"open"'* ]] || migrate_fail "the state isn't open after the switch: $st"
-    db="$(grep -o '"db":"[^"]*"' <<<"$st" | head -1 | cut -d'"' -f4)"
-    if [[ "$(canon_dir "$(dirname "$db")")" != "$(canon_dir "$NEW_DIR")" ]]; then
-        migrate_fail "plyd has the state open from $db, not from $NEW_DIR"
-    fi
-    ok "plyd answers at $sock with the state open from $NEW_DIR"
-    n=0
-    for p in $SHELLS_BEFORE; do
-        ppid="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
-        [[ "$ppid" == "$SWAP_PID" ]] || migrate_fail "pane process $p from before the move is gone"
-        n=$((n + 1))
-    done
-    ok "plyd (pid $SWAP_PID) kept all $n of its shells from before the move"
-}
-
-# EXIT trap of a migrate: unless it finished, put back what it changed,
-# in the order that leaves plyd consistent: the folder first, so the
-# build swapped back in resolves ~/.ply again.
-migrate_on_exit() {
-    local rc=$?
-    trap - EXIT
-    if [[ "$MIGRATE_DONE" == "1" ]]; then
-        exit "$rc"
-    fi
-    set +e
-    if [[ "$MIGRATING" == "1" || "$INSTALLED" == "1" ]]; then
-        warn "putting everything back as it was…"
-    fi
-    [[ -n "$REFILED_KEY" ]] && rm -f "$REFILED_KEY"
-    if [[ "$MIGRATING" == "1" ]]; then
-        rm -f "$NEW_DIR/migrated-at"
-        [[ -L "$OLD_DIR" ]] && rm -f "$OLD_DIR"
-        if [[ ! -e "$OLD_DIR" ]] && mv "$NEW_DIR" "$OLD_DIR"; then
-            ok "$OLD_DIR is back where it was"
-        else
-            warn "couldn't move $NEW_DIR back to $OLD_DIR: do that by hand"
-        fi
-    fi
-    if [[ -n "$MIGRATE_MADE" ]]; then
-        rmdir "$KLUG_ROOT/data" 2>/dev/null
-        [[ "$MIGRATE_MADE" == "$KLUG_ROOT" ]] && rmdir "$KLUG_ROOT" 2>/dev/null
-    fi
-    if [[ "$SWAPPED" == "1" ]]; then
-        if swap_back "$SWAP_PID" "$(ply_runtime_dir)"; then
-            unmark_stale "$SWAP_PID"
-            ok "plyd (pid $SWAP_PID) is back on plyd $PREV_PLYD_VERSION, every shell kept; the previous build is in $BIN_DIR"
-        else
-            warn "plyd (pid $SWAP_PID) didn't switch back; its shells are still running"
-        fi
-    elif [[ "$INSTALLED" == "1" ]]; then
-        if restore_previous_build; then
-            ok "the previous build is back in $BIN_DIR"
-        else
-            warn "there was no previous build to put back in $BIN_DIR"
-        fi
-    fi
-    exit 1
-}
-
-if [[ "$MODE" == "migrate" ]]; then
-    migrate_preflight
-fi
-if [[ "$MODE" == "migrate" ]]; then
-    trap migrate_on_exit EXIT
-    migrate_move
-fi
-
 # 2. Install binaries. Retire the pre-1.2 names (pyre / pyred / pyre-ai)
-# so two daemons never fight over the state file; the old daemon itself
-# is stopped by the first `ply` launch, which also moves ~/.pyre to ~/.ply.
+# so two daemons never fight over the state file.
 mkdir -p "$BIN_DIR"
 for old in pyre pyred pyre-ai; do
     if [[ -e "$BIN_DIR/$old" ]]; then
@@ -975,7 +714,6 @@ for b in "${BINS[@]}"; do
         ok "installed $BIN_DIR/$b (unchanged)"
     fi
 done
-INSTALLED=1
 
 # A plyd that was running when a different plyd was installed keeps
 # running the old code until it restarts, and the *next* install may
@@ -1436,9 +1174,7 @@ relaunch_running_app() {
         # running $BIN_DIR/plyd) still switches builds, as --upgrade's.
         # On Linux its own windows (running $BIN_DIR/ply) follow too.
         local scratch_swapped=0
-        if [[ "$MODE" == "migrate" ]]; then
-            [[ "$SWAPPED" == "1" ]] && scratch_swapped=1
-        elif [[ -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
+        if [[ -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
             hot_swap_daemon && scratch_swapped=1 || true
         fi
         if [[ "$scratch_swapped" == "1" && "$(uname -s)" == "Linux" ]]; then
@@ -1453,10 +1189,7 @@ relaunch_running_app() {
         return   # nothing running; the next launch picks up the new binaries
     fi
     local swapped=0 rc=1
-    if [[ "$MODE" == "migrate" ]]; then
-        # The migrate swapped (or found no daemon) already.
-        [[ "$SWAPPED" == "1" ]] && rc=0
-    elif [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
+    if [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
         hot_swap_daemon && rc=0 || rc=$?
     fi
     if [[ "$rc" == "0" ]]; then
@@ -1573,10 +1306,8 @@ klug_restart_check() {
 }
 
 # 3. Upgrade mode stops here — leave config alone (but still refresh
-# the Mac .app so its shim points at the new binary). A migrate is an
-# upgrade whose daemon swap (forced: the new build must resolve the new
-# folder) and checks decide whether the move stays.
-if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
+# the Mac .app so its shim points at the new binary).
+if [[ "$MODE" == "upgrade" ]]; then
     maybe_install_macapp
     maybe_install_desktop_entry
     case ":${PATH}:" in
@@ -1588,19 +1319,8 @@ if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
             ;;
     esac
     echo
-    if [[ "$MODE" == "migrate" ]]; then
-        migrate_switch_and_check
-        drop_legacy_state
-        MIGRATE_DONE=1
-        trap - EXIT
-        bold "ply migrated: its folder is now $NEW_DIR"
-        echo "  $OLD_DIR links there for the shells started before the move. klug"
-        echo "  removes the link once none of them is left:"
-        echo "    ply daemon shells --before $((MIGRATE_AT + 1))"
-    else
-        bold "ply upgraded."
-    fi
-    if [[ "$MODE" == "upgrade" && "${KLUG_PLY_RESTART:-}" == "1" ]]; then
+    bold "ply upgraded."
+    if [[ "${KLUG_PLY_RESTART:-}" == "1" ]]; then
         klug_restart_check
     fi
     relaunch_running_app

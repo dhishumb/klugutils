@@ -1,18 +1,21 @@
-//! `klug migrate`, `plan migrate`, `update`, `install` into the new layout,
-//! `identity` and `backups`, against the seven products faked in a temp
-//! repo. Each fake installer follows the wave 2 contract: `--migrate` moves
-//! its old folders into `$KLUG_HOME/data/<t>`, installs, and on an injected
-//! failure (KLUG_MIGRATE_FAIL_AFTER=rename|install) puts everything back and
-//! exits non-zero. Nothing here touches the real HOME, keychain or plyd.
+//! Moving old folders has ended (the `last-migrate` tag): `klug migrate`
+//! and `plan migrate` refuse; `setup`, `update`, `install` and `adopt`
+//! leave a product whose files are still in its old folder alone, with a
+//! `needs you:` line, and the others carry on. Also `install` into the new
+//! layout, `identity`, `backups`, `cleanup` of what an earlier migrate
+//! left, and the login keyring, against the seven products faked in a temp
+//! repo. Nothing here touches the real HOME, keychain or plyd.
 
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use common::*;
 use klug::registry::Registry;
+
+/// What `klug migrate` says now.
+const ENDED: &str = "klug: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.";
 
 /// (name, version, its MOVES: "<old folder under HOME> <sub-folder of
 /// data/<t>, or .>").
@@ -28,10 +31,6 @@ const PRODUCTS: [(&str, &str, &str); 7] = [
     ),
     ("ply", "3.12.0", ".ply ."),
     ("pluck", "3.34.0", ".pluck ."),
-];
-
-const ORDER: [&str; 7] = [
-    "issei", "kludge", "ermine", "yoink", "tatami", "ply", "pluck",
 ];
 
 /// The contract's installer, faked. Notes what it ran (`~/order`), whether
@@ -144,14 +143,11 @@ binaries = ["~/bin/{n}"]
 version = ["~/bin/{n}", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-build = ["sh", "-c", "mkdir -p target && echo built > target/built && [ \"${{FAKE_BUILD_FAIL:-}}\" != {n} ]"]
 old_identity = "{n}-codesign"
-backup_exclude = {excl}
 keychain = [["dev.test.{n}", "db-key"]]
 config = {cfg}
 {app}"#,
             cfg = config(n),
-            excl = if n == "kludge" { "[\"models\"]" } else { "[]" },
         ));
     }
     m
@@ -202,26 +198,8 @@ fn data(f: &Fixture, t: &str) -> PathBuf {
     root(f).join("data").join(t)
 }
 
-/// The products a `--migrate` ran for, in order.
-fn migrated_order(f: &Fixture) -> Vec<String> {
-    std::fs::read_to_string(f.home().join("order"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.strip_suffix(" migrate").map(str::to_string))
-        .collect()
-}
-
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
-}
-
-fn tar_list(tar: &Path) -> Vec<String> {
-    let out = Command::new("tar").arg("-tf").arg(tar).output().unwrap();
-    assert!(out.status.success());
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim_end_matches('/').to_string())
-        .collect()
 }
 
 fn backup_dirs(f: &Fixture) -> Vec<PathBuf> {
@@ -240,424 +218,27 @@ fn is_link(p: &Path) -> bool {
 // ---------------------------------------------------------------- migrate
 
 #[test]
-fn migrate_moves_each_product_in_order_backs_up_verifies_and_cleans_up() {
-    let f = fixture();
-    seed(&f);
-    let h = f.home().to_path_buf();
-    // Leftovers an installer can leave.
-    write(&h.join("bin/issei.prev"), "old issei\n");
-    write(&h.join("bin/.ply.prev"), "old ply\n");
-    write(
-        &h.join("Applications/.Pluck.app.prev/Contents/Info.plist"),
-        "<plist/>\n",
-    );
-    // Tatami's old socket folder, with a socket nobody listens on.
-    std::fs::create_dir_all(h.join(".tatami/run")).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(h.join(".tatami/run/sock")).unwrap());
-    // Pluck's source moved on: the migrate installs a newer build than the pin.
-    write(&f.product("pluck").join("VERSION"), "3.34.1");
-    f.commit("pluck 3.34.1");
-
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    assert_eq!(migrated_order(&f), ORDER, "{out}");
-
-    // Each folder is in data/<t>, Tatami's two as config/ and state/, and
-    // Kludge's model moved with it.
-    assert!(data(&f, "issei").join("issei.db").is_file());
-    assert!(
-        data(&f, "kludge")
-            .join("models/bge-small-en-v1.5/model.onnx")
-            .is_file()
-    );
-    assert!(data(&f, "tatami").join("config/config.toml").is_file());
-    assert!(data(&f, "tatami").join("state/state.json").is_file());
-    assert!(data(&f, "pluck").join("config.json").is_file());
-    for old in [".config/issei", ".kludge", ".ermine", ".yoink", ".pluck"] {
-        assert!(!h.join(old).exists(), "{old} is still there\n{out}");
-    }
-    assert!(!h.join(".config/tatami").exists() && !h.join(".local/state/tatami").exists());
-    // Ply's bridge stays while plyd's answer is unknown; it was asked about
-    // shells started before Ply's own move time, with klug.toml's ply.
-    assert!(is_link(&h.join(".ply")));
-    assert!(out.contains("couldn't ask plyd"), "{out}");
-    let moved: i64 = std::fs::read_to_string(data(&f, "ply").join("migrated-at"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert_eq!(*f.fake.ply_asked.borrow(), [(h.join("bin/ply"), moved + 1)]);
-
-    // One backup folder, mode 700, a tar per product, mode 600.
-    let dirs = backup_dirs(&f);
-    assert_eq!(dirs.len(), 1, "{dirs:?}");
-    let b = &dirs[0];
-    assert!(
-        b.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("migrate-20"),
-        "{b:?}"
-    );
-    assert_eq!(mode(&root(&f).join("backups")), 0o700);
-    assert_eq!(mode(b), 0o700);
-    for n in ORDER {
-        let tar = b.join(format!("{n}.tar"));
-        assert_eq!(mode(&tar), 0o600, "{n}");
-    }
-    let kludge = tar_list(&b.join("kludge.tar"));
-    assert!(
-        kludge.contains(&".kludge/kludge.db".to_string()),
-        "{kludge:?}"
-    );
-    assert!(
-        !kludge.iter().any(|p| p.contains("models")),
-        "the model was backed up: {kludge:?}"
-    );
-    let tatami = tar_list(&b.join("tatami.tar"));
-    assert!(
-        tatami.contains(&".config/tatami/config.toml".to_string()),
-        "{tatami:?}"
-    );
-    assert!(
-        tatami.contains(&".local/state/tatami/state.json".to_string()),
-        "{tatami:?}"
-    );
-    assert!(tar_list(&b.join("ply.tar")).contains(&".ply/shell/rc".to_string()));
-    // No stray file list left behind.
-    let names: Vec<String> = std::fs::read_dir(b)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(names.len(), 7, "{names:?}");
-
-    // recovery.pub: copied (mode 600), and the old one removed at the end.
-    let rec = root(&f).join("recovery.pub");
-    assert_eq!(std::fs::read_to_string(&rec).unwrap(), "age1recipient\n");
-    assert_eq!(mode(&rec), 0o600);
-    assert!(!h.join(".config/dhishumb").exists(), "{out}");
-
-    // Verify passed with the moves and klug's own new version expected;
-    // leftovers and the dead socket's folder went.
-    assert!(out.contains(" 0 failures"), "{out}");
-    assert!(out.contains("moved to"), "{out}");
-    assert!(
-        out.contains("pluck binary ~/bin/pluck: version 3.34.0 -> 3.34.1 (installed by klug)"),
-        "{out}"
-    );
-    assert!(out.contains("ok: pluck 3.34.1 in"), "{out}");
-    assert!(out.contains("klug.toml pins v3.34.0"), "{out}");
-    assert!(!h.join(".tatami").exists(), "{out}");
-    assert!(!h.join("bin/issei.prev").exists());
-    assert!(!h.join("bin/.ply.prev").exists());
-    assert!(!h.join("Applications/.Pluck.app.prev").exists());
-
-    // The installers got the one identity and the app folder; scratch makes
-    // no certificate.
-    assert_eq!(
-        std::fs::read_to_string(h.join("env-issei")).unwrap().trim(),
-        format!(
-            "SIGN_IDENTITY=klugutils-codesign APP_DIR={}",
-            h.join("Applications").display()
-        )
-    );
-    assert!(f.fake.created.borrow().is_empty());
-    // Builds were run first and removed after.
-    for n in ORDER {
-        assert!(!f.product(n).join("target").exists(), "{n}");
-    }
-
-    // Recorded: the run, a step per product with its backup and log.
-    let reg = Registry::open_read(root(&f)).unwrap();
-    let runs = reg.runs().unwrap();
-    assert_eq!(runs[0].command, "migrate");
-    assert_eq!(runs[0].result.as_deref(), Some("ok"));
-    let steps = reg.steps(runs[0].id).unwrap();
-    assert_eq!(steps.len(), 7);
-    assert!(
-        steps
-            .iter()
-            .all(|s| s.result == "ok" && s.backup_path.is_some())
-    );
-    assert!(
-        root(&f)
-            .join(format!("logs/{}/klug.log", runs[0].id))
-            .is_file()
-    );
-    assert!(
-        root(&f)
-            .join(format!("logs/{}/kludge.log", runs[0].id))
-            .is_file()
-    );
-    assert!(
-        root(&f)
-            .join(format!("logs/{}/kludge.build.log", runs[0].id))
-            .is_file()
-    );
-    drop(reg);
-
-    // Again: nothing left to move, nothing run.
-    let again = f.ok(&["migrate", "--allow-untagged"]);
-    assert_eq!(migrated_order(&f).len(), 7, "{again}");
-    assert!(
-        again.contains("every selected product is in the new layout already"),
-        "{again}"
-    );
-}
-
-#[test]
-fn an_injected_failure_stops_the_run_and_a_second_run_carries_on() {
-    let mut f = fixture();
-    seed(&f);
-    let h = f.home().to_path_buf();
-    f.set_env("KLUG_MIGRATE_FAIL_AFTER", "rename");
-    f.set_env("KLUG_MIGRATE_FAIL_AT", "yoink");
-    let (code, out) = f.klug(&["migrate", "--allow-untagged"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("klug migrate: yoink failed"), "{out}");
-    assert!(out.contains("its data is in ~/.yoink (as before)"), "{out}");
-    assert!(
-        out.contains("migrated and working: issei kludge ermine"),
-        "{out}"
-    );
-    assert!(out.contains("not run: tatami ply pluck"), "{out}");
-    assert!(
-        out.contains("`klug migrate` again carries on from yoink"),
-        "{out}"
-    );
-    assert_eq!(migrated_order(&f), ["issei", "kludge", "ermine", "yoink"]);
-    // The first three moved; the fourth is back; the rest untouched.
-    assert!(data(&f, "ermine").is_dir() && !h.join(".ermine").exists());
-    assert!(h.join(".yoink/vault.yoink").is_file() && !data(&f, "yoink").exists());
-    assert!(h.join(".pluck").is_dir());
-    // recovery.pub was copied, not moved: the unmigrated products still
-    // read the old one.
-    assert!(h.join(".config/dhishumb/recovery.pub").is_file());
-    assert!(root(&f).join("recovery.pub").is_file());
-    // Build folders of the products not reached are gone too.
-    assert!(!f.product("pluck").join("target").exists());
-    let reg = Registry::open_read(root(&f)).unwrap();
-    assert_eq!(reg.runs().unwrap()[0].result.as_deref(), Some("failed"));
-    assert_eq!(reg.tenant("yoink").unwrap().unwrap().state, "failed");
-    drop(reg);
-
-    f.clear_env("KLUG_MIGRATE_FAIL_AFTER");
-    f.clear_env("KLUG_MIGRATE_FAIL_AT");
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    // The moved three are skipped; it carries on from yoink.
-    assert_eq!(
-        migrated_order(&f),
-        [
-            "issei", "kludge", "ermine", "yoink", "yoink", "tatami", "ply", "pluck"
-        ],
-        "{out}"
-    );
-    assert!(out.contains("current: skipped"), "{out}");
-    assert!(data(&f, "yoink").join("vault.yoink").is_file());
-    assert!(!h.join(".config/dhishumb/recovery.pub").exists(), "{out}");
-    // The second run backed up only what it moved, in a folder of its own.
-    let dirs = backup_dirs(&f);
-    assert_eq!(dirs.len(), 2, "{dirs:?}");
-    assert!(dirs[1].to_string_lossy().ends_with("-2"), "{dirs:?}");
-    assert!(dirs[1].join("yoink.tar").is_file() && !dirs[1].join("issei.tar").exists());
-    // It verified against the first run's snapshot.
-    let reg = Registry::open_read(root(&f)).unwrap();
-    assert_eq!(reg.runs().unwrap()[0].result.as_deref(), Some("ok"));
-}
-
-#[test]
-fn a_failure_after_install_puts_the_old_binary_back() {
-    let mut f = fixture();
-    seed(&f);
-    f.set_env("KLUG_MIGRATE_FAIL_AFTER", "install");
-    let (code, out) = f.klug(&["migrate", "--allow-untagged"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("klug migrate: issei failed"), "{out}");
-    // The contract's rollback, as the fake installer does it.
-    let bin = std::fs::read_to_string(f.home().join("bin/issei")).unwrap();
-    assert!(bin.contains("outside klug"), "{bin}");
-    assert!(f.home().join(".config/issei/issei.db").is_file());
-    assert_eq!(migrated_order(&f), ["issei"]);
-}
-
-#[test]
-fn cleanup_waits_while_any_installed_product_is_unmigrated() {
-    let f = fixture();
-    seed(&f);
-    let h = f.home().to_path_buf();
-    let out = f.ok(&["migrate", "issei", "--allow-untagged"]);
-    assert_eq!(migrated_order(&f), ["issei"]);
-    assert!(
-        out.contains("cleanup waits: kludge ermine yoink tatami ply pluck still in the old layout"),
-        "{out}"
-    );
-    assert!(data(&f, "issei").join("issei.db").is_file());
-    // Nothing a product not yet moved reads was removed.
-    assert!(h.join(".config/dhishumb/recovery.pub").is_file());
-    assert!(h.join(".kludge").is_dir());
-    // Named products narrow detection to them.
-    assert!(!out.contains("kludge  8.8.0"), "{out}");
-}
-
-/// megabox, 2026-11-27: Ply moved while Kludge, not installed and
-/// deselected, still had its data in ~/.kludge. Cleanup ran (every
-/// installed product had moved) and told the user to remove ~/.kludge by
-/// hand. A product's old folder that holds its data and has no data/<t>
-/// is left alone: nothing pruned in it, no advice to delete it.
-#[test]
-fn cleanup_leaves_alone_the_data_of_a_product_not_moved() {
-    let f = fixture();
-    let h = f.home().to_path_buf();
-    write(&h.join(".ply/config.toml"), "ply = 1\n");
-    f.outside("ply", "3.12.0");
-    write(&h.join(".kludge/kludge.db"), "kludge store\n");
-    std::fs::create_dir_all(h.join(".kludge/models/empty")).unwrap();
-    std::fs::create_dir_all(h.join(".kludge/run")).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(h.join(".kludge/run/server.sock")).unwrap());
-    for t in ["kludge", "issei", "ermine", "yoink", "tatami", "pluck"] {
-        f.ok(&["deselect", t]);
-    }
-
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    assert_eq!(migrated_order(&f), ["ply"], "{out}");
-    assert!(out.contains("klug migrate: done"), "{out}");
-    assert!(
-        out.contains("  left alone ~/.kludge: kludge's data, not moved (`klug migrate kludge` installs kludge and moves it)"),
-        "{out}"
-    );
-    assert!(!out.contains("kept ~/.kludge"), "{out}");
-    assert!(!out.contains("remove it yourself"), "{out}");
-    // Nothing in it was pruned: the empty folder and the stale socket stay.
-    assert!(h.join(".kludge/kludge.db").is_file());
-    assert!(h.join(".kludge/models/empty").is_dir());
-    assert!(h.join(".kludge/run/server.sock").symlink_metadata().is_ok());
-    // And migrate moves it later, when asked.
-    f.ok(&["migrate", "kludge", "--allow-untagged"]);
-    assert!(data(&f, "kludge").join("kludge.db").is_file());
-    assert!(!h.join(".kludge").exists());
-}
-
-#[test]
-fn preflight_refuses_and_changes_nothing() {
-    let mut f = fixture();
-    seed(&f);
-    let h = f.home().to_path_buf();
-    let nothing_changed = |f: &Fixture| {
-        assert!(!root(f).join("data").exists());
-        assert!(!root(f).join("backups").exists());
-        assert!(!root(f).join("recovery.pub").exists());
-        assert!(h.join(".kludge/kludge.db").is_file());
-        assert!(migrated_order(f).is_empty());
-        for n in ORDER {
-            assert!(!f.product(n).join("target").exists(), "{n} build left");
-        }
-    };
-
-    // A feature branch is not what installs.
-    git_in(&f.ctx.repo, &h, &["checkout", "-q", "-b", "feature"]);
-    let (code, out) = f.klug(&["migrate"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(
-        out.contains("HEAD is on branch feature, not main: main is what installs (`git checkout main`); --allow-unreleased migrates it anyway; nothing was changed"),
-        "{out}"
-    );
-    nothing_changed(&f);
-
-    // Exactly at a klug-* tag is a release, whatever the branch.
-    git_in(&f.ctx.repo, &h, &["tag", "klug-2026.11.20"]);
-    f.set_env("FAKE_BUILD_FAIL", "kludge");
-    let (code, out) = f.klug(&["migrate"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("release: at klug-2026.11.20"), "{out}");
-    assert!(out.contains("kludge does not build"), "{out}");
-    nothing_changed(&f);
-    f.clear_env("FAKE_BUILD_FAIL");
-
-    // Uncommitted changes under products/ are not the tag.
-    write(&f.product("issei").join("VERSION"), "3.3.1");
-    let (code, out) = f.klug(&["migrate"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("with uncommitted changes"), "{out}");
-    write(&f.product("issei").join("VERSION"), "3.3.0");
-
-    // Both folders: klug won't guess.
-    std::fs::create_dir_all(data(&f, "kludge")).unwrap();
-    let (code, out) = f.klug(&["migrate"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("kludge: both folders exist"), "{out}");
-    std::fs::remove_dir_all(root(&f).join("data")).unwrap();
-
-    // A different recovery.pub in the root is never overwritten.
-    write(&root(&f).join("recovery.pub"), "someone else\n");
-    let (code, out) = f.klug(&["migrate"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("klug never overwrites it"), "{out}");
-    std::fs::remove_file(root(&f).join("recovery.pub")).unwrap();
-    nothing_changed(&f);
-
-    let reg = Registry::open_read(root(&f)).unwrap();
-    assert!(
-        reg.runs()
-            .unwrap()
-            .iter()
-            .all(|r| r.result.as_deref() == Some("preflight failed"))
-    );
-    drop(reg);
-    // Tagged and clean, it goes.
-    f.ok(&["migrate"]);
-    assert_eq!(migrated_order(&f), ORDER);
-}
-
-#[test]
-fn without_scratch_the_identity_is_made_first_and_signs_every_installer() {
-    let mut f = fixture();
-    seed(&f);
-    f.clear_env("KLUG_SCRATCH");
-    f.ok(&["migrate", "--allow-untagged"]);
-    assert_eq!(*f.fake.created.borrow(), ["klugutils-codesign"]);
-    for n in ORDER {
-        let env = std::fs::read_to_string(f.home().join(format!("env-{n}"))).unwrap();
-        assert!(
-            env.starts_with("SIGN_IDENTITY=klugutils-codesign "),
-            "{n}: {env}"
-        );
-    }
-    // Made once: a second run finds it.
-    f.ok(&["migrate", "--allow-untagged"]);
-    assert_eq!(f.fake.created.borrow().len(), 1);
-}
-
-#[test]
-fn a_product_with_no_folder_yet_starts_in_the_new_layout() {
-    let f = fixture();
-    seed(&f);
-    std::fs::remove_dir_all(f.home().join(".yoink")).unwrap();
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    assert!(out.contains("no folder yet"), "{out}");
-    assert_eq!(
-        std::fs::read_to_string(f.home().join("saw-new-yoink")).unwrap(),
-        "migrate\n"
-    );
-    assert!(!backup_dirs(&f)[0].join("yoink.tar").exists());
-}
-
-#[test]
 fn the_ply_symlink_goes_only_when_plyd_says_no_old_shell_is_left() {
     let f = fixture();
     seed(&f);
+    moved_by_hand(&f);
+    Registry::open(root(&f))
+        .unwrap()
+        .set_machine("ply_link", "waiting")
+        .unwrap();
     let link = f.home().join(".ply");
-    f.fake.ply_shells.set(Some(true));
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    assert!(
-        out.contains("shells from before the migrate still run"),
-        "{out}"
-    );
-    assert!(is_link(&link));
-
     // `klug update` asks again; still unknown keeps it.
     f.fake.ply_shells.set(None);
     let out = f.ok(&["update"]);
     assert!(out.contains("couldn't ask plyd"), "{out}");
+    assert!(is_link(&link));
+
+    f.fake.ply_shells.set(Some(true));
+    let out = f.ok(&["update"]);
+    assert!(
+        out.contains("shells from before the migrate still run"),
+        "{out}"
+    );
     assert!(is_link(&link));
 
     f.fake.ply_shells.set(Some(false));
@@ -692,140 +273,71 @@ fn tree(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
 }
 
 #[test]
-fn a_waiting_product_is_reported_the_others_move_and_the_next_run_moves_it() {
-    let mut f = fixture();
-    seed(&f);
-    let h = f.home().to_path_buf();
-    f.set_env("FAKE_WAIT", "ply");
-    let (code, out) = f.klug(&["migrate", "--allow-untagged"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(
-        out.contains(
-            "waiting: ply: its installer changed nothing and asks to be run again later (exit 75"
-        ),
-        "{out}"
-    );
-    // Its installer ran (and waited); the one after it still ran.
-    assert_eq!(migrated_order(&f), ORDER, "{out}");
-    assert!(data(&f, "pluck").join("config.json").is_file());
-    assert!(h.join(".ply").is_dir() && !is_link(&h.join(".ply")));
-    assert!(!data(&f, "ply").exists());
-    assert!(
-        out.contains("cleanup waits: ply still in the old layout"),
-        "{out}"
-    );
-    assert!(
-        out.contains("klug migrate: moved issei kludge ermine yoink tatami pluck; waiting: ply"),
-        "{out}"
-    );
-    // Nothing a product not yet moved reads was removed.
-    assert!(h.join(".config/dhishumb/recovery.pub").is_file());
-    let reg = Registry::open_read(root(&f)).unwrap();
-    let run = reg.runs().unwrap()[0].clone();
-    assert_eq!(run.result.as_deref(), Some("ok, waiting: ply"));
-    let steps = reg.steps(run.id).unwrap();
-    assert_eq!(
-        steps.iter().find(|s| s.tenant == "ply").unwrap().result,
-        "waiting"
-    );
-    drop(reg);
-    assert_eq!(f.state("ply").0, "waiting");
-
-    // Ready: the next run moves it, skips the moved ones, and cleans up.
-    f.clear_env("FAKE_WAIT");
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    assert!(data(&f, "ply").join("config.toml").is_file(), "{out}");
-    assert!(is_link(&h.join(".ply")));
-    let mut again = ORDER.to_vec();
-    again.push("ply");
-    assert_eq!(migrated_order(&f), again, "{out}");
-    assert!(out.contains("cleanup:"), "{out}");
-    assert!(!h.join(".config/dhishumb/recovery.pub").exists(), "{out}");
-    assert_eq!(f.state("ply").0, "ok");
-}
-
-#[test]
 fn on_linux_installers_get_the_session_and_no_signing() {
     let mut f = fixture();
-    seed(&f);
     f.ctx.os = "linux".to_string();
     let run = f.root.join("run").display().to_string();
     f.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
     f.set_env("DISPLAY", ":77");
-    let out = f.ok(&["plan", "migrate"]);
-    for want in [
-        format!(
-            "session: each installer gets XDG_RUNTIME_DIR={run} DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus DISPLAY=:77"
-        ),
-        "secret service: could not ask the session bus".to_string(),
-        "identity: skipped (KLUG_SCRATCH=1".to_string(),
-        "one whose installer asks to wait (exit 75) is reported and the rest go on".to_string(),
-        "(cd products/ply && KLUG=1 scripts/install.sh --migrate)".to_string(),
-    ] {
-        assert!(out.contains(&want), "missing {want:?} in:\n{out}");
-    }
-    assert!(
-        !out.contains("SIGN_IDENTITY") && !out.contains("APP_DIR"),
+    // Ply keeps a key file without the keyring; its install goes on.
+    let out = f.ok(&["install", "ply"]);
+    assert_eq!(
+        std::fs::read_to_string(f.home().join("env-ply"))
+            .unwrap()
+            .trim(),
+        "SIGN_IDENTITY= APP_DIR=",
         "{out}"
     );
-    assert!(!out.contains("display: none"), "{out}");
-    assert!(!out.contains("not installed here"), "{out}");
-
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    for n in ORDER {
-        assert_eq!(
-            std::fs::read_to_string(f.home().join(format!("env-{n}")))
-                .unwrap()
-                .trim(),
-            "SIGN_IDENTITY= APP_DIR=",
-            "{n}: {out}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(f.home().join(format!("session-{n}")))
-                .unwrap()
-                .trim(),
-            format!(
-                "XDG_RUNTIME_DIR={run} DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus DISPLAY=:77"
-            ),
-            "{n}"
-        );
-    }
+    assert_eq!(
+        std::fs::read_to_string(f.home().join("session-ply"))
+            .unwrap()
+            .trim(),
+        format!(
+            "XDG_RUNTIME_DIR={run} DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus DISPLAY=:77"
+        ),
+    );
     // No .app folder is recorded on Linux.
     let reg = Registry::open_read(root(&f)).unwrap();
     assert_eq!(reg.machine("app_dir").unwrap(), None);
-    drop(reg);
-
-    // No DISPLAY: the plan says what that means for a locked keyring.
-    f.clear_env("DISPLAY");
-    let out = f.ok(&["plan", "migrate"]);
-    assert!(out.contains("display: none (DISPLAY is unset"), "{out}");
 }
 
 #[test]
-fn adopt_points_an_old_layout_product_below_its_pin_at_migrate() {
+fn adopt_and_install_leave_a_product_in_its_old_folder_alone() {
     let f = fixture();
     seed(&f);
     f.outside("ply", "2.1.0");
     let (code, out) = f.klug(&["adopt", "ply"]);
     assert_eq!(code, 1, "{out}");
     assert!(
-        out.contains(&format!(
-            "ply: installed 2.1.0 is not the pin v3.12.0; not adopted (`klug migrate` upgrades it and moves ~/.ply into {})",
-            klug::util::tilde(&data(&f, "ply"), f.home())
-        )),
+        out.contains("ply: installed 2.1.0 is not the pin v3.12.0; not adopted (ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.)"),
         "{out}"
     );
-    // At the pin it is adopted; with no old folder the hint is install.
-    // plan migrate names what isn't installed and how to install it.
-    std::fs::remove_file(f.home().join("bin/pluck")).unwrap();
-    std::fs::remove_dir_all(f.home().join(".pluck")).unwrap();
-    let out = f.ok(&["plan", "migrate"]);
+    // install runs nothing for it, says why and carries on.
+    let (code, out) = f.klug(&["install", "ply"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!f.home().join("order").exists(), "an installer ran:\n{out}");
     assert!(
-        out.contains("then: pluck not installed here; `klug install pluck` installs it"),
+        out.contains("  left alone: ply: moving files from the old folder ended with klugutils tag last-migrate."),
         "{out}"
     );
-    let out = f.ok(&["adopt", "kludge"]);
-    assert!(out.contains("kludge: adopted 8.8.0"), "{out}");
+    assert!(
+        out.contains("  ply      not run: its files are still in ~/.ply\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  needs you: ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.\n"),
+        "{out}"
+    );
+    assert!(f.home().join(".ply/config.toml").is_file());
+    assert!(!data(&f, "ply").exists());
+    let out = f.ok(&["plan", "ply"]);
+    assert!(out.contains("left alone: ply: moving files"), "{out}");
+    // Once moved (here by hand), install goes ahead; with no old folder
+    // the adopt hint is install.
+    std::fs::create_dir_all(root(&f).join("data")).unwrap();
+    std::fs::rename(f.home().join(".ply"), data(&f, "ply")).unwrap();
+    f.ok(&["install", "ply"]);
+    assert!(f.ran("ply"));
     std::fs::remove_dir_all(f.home().join(".config/issei")).unwrap();
     f.outside("issei", "3.0.0");
     let (_, out) = f.klug(&["adopt", "issei"]);
@@ -833,51 +345,41 @@ fn adopt_points_an_old_layout_product_below_its_pin_at_migrate() {
         out.contains("not adopted (`klug install issei` installs the pin)"),
         "{out}"
     );
+    // A symlinked old folder (megabox's ~/.ply -> data/ply) is not one.
+    std::os::unix::fs::symlink(data(&f, "ply"), f.home().join(".ply")).unwrap();
+    let out = f.ok(&["plan", "ply"]);
+    assert!(!out.contains("left alone"), "{out}");
 }
 
 #[test]
-fn plan_migrate_prints_every_step_and_changes_nothing() {
+fn migrate_and_plan_migrate_say_it_ended_and_change_nothing() {
     let f = fixture();
     seed(&f);
-    git_in(&f.ctx.repo, f.home(), &["checkout", "-q", "-b", "feature"]);
     let before = tree(&f.root);
-    let out = f.ok(&["plan", "migrate"]);
-    assert_eq!(
-        tree(&f.root),
-        before,
-        "plan migrate changed something:\n{out}"
-    );
-    assert!(!root(&f).exists());
-    for want in [
-        "1. detect",
-        "kludge  8.8.0          moves ~/.kludge -> ",
-        "release: FAILS: HEAD is on branch feature, not main",
-        "build: (cd products/issei && sh -c",
-        "the backup needs about",
-        "identity: skipped (KLUG_SCRATCH=1",
-        "snapshot: would take migrate-20",
-        "3. recovery.pub: copy ~/.config/dhishumb/recovery.pub -> ",
-        "kludge.tar: ~/.kludge (",
-        "left out: models/",
-        "tatami.tar: ~/.config/tatami + ~/.local/state/tatami",
-        "1. issei",
-        "7. pluck",
-        "SIGN_IDENTITY=klugutils-codesign APP_DIR=",
-        "KLUG=1 scripts/install.sh --migrate",
-        "6. verify against migrate-20",
-        "remove ~/.kludge once it is empty",
-        "remove ~/.config/dhishumb/recovery.pub",
-        "the ~/.ply -> ",
-        "migrate would refuse: not a release (main, or a klug-* tag)",
+    for args in [
+        vec!["migrate"],
+        vec!["migrate", "kludge", "--allow-untagged"],
+        vec!["plan", "migrate"],
     ] {
-        assert!(out.contains(want), "missing {want:?} in:\n{out}");
+        let (code, out) = f.klug(&args);
+        assert_eq!(code, 1, "{args:?}: {out}");
+        assert_eq!(out, format!("{ENDED}\n"), "{args:?}");
     }
-    let out = f.ok(&["plan", "migrate", "kludge", "--allow-untagged"]);
+    // --help is honest, and not a failure.
+    let (code, out) = f.klug(&["migrate", "--help"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, format!("{ENDED}\n"));
+    assert_eq!(tree(&f.root), before, "migrate changed something");
+    assert!(!f.home().join("order").exists(), "an installer ran");
+    assert!(f.home().join(".kludge/kludge.db").is_file());
+    assert!(!root(&f).join("data").exists());
+    // The usage says so too.
+    let help = f.ok(&["help"]);
     assert!(
-        out.contains("it would wait: issei ermine yoink tatami ply pluck"),
-        "{out}"
+        help.contains("ended with klugutils tag last-migrate"),
+        "{help}"
     );
-    assert!(out.contains("klug plan migrate: ready"), "{out}");
+    assert!(!help.contains("plan migrate"), "{help}");
 }
 
 // ---------------------------------------------------------------- install
@@ -1117,6 +619,48 @@ fn day(days: i64) -> String {
     klug::util::add_days(&klug::util::local_date(), days).unwrap()
 }
 
+/// What an earlier `klug migrate` left on a machine, made by hand: each
+/// old folder renamed into `data/<t>`, Ply's `~/.ply` link and its
+/// `migrated-at`, today's migrate backup, the recovery recipient in the
+/// root, the move time recorded, every product adopted at its pin.
+fn moved_by_hand(f: &Fixture) {
+    let h = f.home().to_path_buf();
+    for (n, _, moves) in PRODUCTS {
+        for line in moves.lines() {
+            let (old, sub) = line.split_once(' ').unwrap();
+            let to = if sub == "." {
+                data(f, n)
+            } else {
+                data(f, n).join(sub)
+            };
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::rename(h.join(old), &to).unwrap();
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write(&data(f, "ply").join("migrated-at"), &format!("{now}\n"));
+    std::os::unix::fs::symlink(data(f, "ply"), h.join(".ply")).unwrap();
+    write(
+        &root(f)
+            .join("backups")
+            .join(format!("migrate-{}", day(0)))
+            .join("x.tar"),
+        "today",
+    );
+    std::fs::rename(
+        h.join(".config/dhishumb/recovery.pub"),
+        root(f).join("recovery.pub"),
+    )
+    .unwrap();
+    let reg = Registry::open(root(f)).unwrap();
+    reg.set_machine("migrated_at", &now.to_string()).unwrap();
+    drop(reg);
+    f.ok(&["adopt"]);
+}
+
 /// A migrated machine with what `klug cleanup` looks at: the migrate's own
 /// backup (today's), one 6 and one 7 days old; klugutils-codesign and two
 /// old identities, every binary on the new one; scratch and real Keychain
@@ -1124,7 +668,7 @@ fn day(days: i64) -> String {
 /// keychain is the fake's).
 fn migrated(f: &mut Fixture) {
     seed(f);
-    f.ok(&["migrate", "--allow-untagged"]);
+    moved_by_hand(f);
     assert!(is_link(&f.home().join(".ply")));
     let b = root(f).join("backups");
     write(&b.join(format!("migrate-{}", day(-6))).join("x.tar"), "six");
@@ -1407,15 +951,10 @@ fn cleanup_in_a_scratch_run_or_on_linux_leaves_the_keychain_alone() {
 }
 
 #[test]
-fn the_cleanup_reminder_comes_at_seven_days_and_migrate_says_when() {
+fn the_cleanup_reminder_comes_at_seven_days() {
     let f = fixture();
     seed(&f);
-    let out = f.ok(&["migrate", "--allow-untagged"]);
-    assert!(
-        out.contains(&format!("run `klug cleanup` on or after {}", day(7))),
-        "{out}"
-    );
-    assert!(!out.contains("cleanup: the migrate backup is"), "{out}");
+    moved_by_hand(&f);
     let b = root(&f).join("backups");
     for d in backup_dirs(&f) {
         std::fs::remove_dir_all(d).unwrap();
@@ -1437,7 +976,6 @@ fn the_cleanup_reminder_comes_at_seven_days_and_migrate_says_when() {
         "{out}"
     );
     assert!(out.ends_with("next: nothing more to do\n"), "{out}");
-    assert!(f.ok(&["migrate", "--allow-untagged"]).contains(line));
     // --json stays JSON.
     f.status();
 }
@@ -1489,93 +1027,61 @@ fn order_lines(f: &Fixture) -> Vec<String> {
 const FIVE: [&str; 6] = ["setup", "kludge", "ermine", "yoink", "issei", "pluck"];
 
 #[test]
-fn setup_on_linux_moves_the_old_folders_before_installing_the_rest() {
+fn setup_leaves_a_product_in_its_old_folder_alone_and_installs_the_rest() {
     let mut f = fixture();
-    // As klug.toml: Pluck requires Kludge and Issei (the table is last).
-    f.manifest(&format!(
-        "{}requires = {{ kludge = \">=8.8.0\", issei = \">=3.3.0\" }}\n",
-        manifest()
-    ));
-    f.commit("pluck requires kludge and issei");
     linux(&mut f);
     megabox(&f);
-    // Their Ply shells kept DISPLAY=:0; only X1 is there.
-    f.set_env("DISPLAY", ":0");
     let tatami = tatami_files(&f);
-
-    let out = f.ok(&FIVE);
+    let (code, out) = f.klug(&FIVE);
+    assert_eq!(code, 0, "{out}");
+    // Kludge and Ermine: their files are still in their old folders.
+    for (n, old) in [("kludge", "~/.kludge"), ("ermine", "~/.ermine")] {
+        assert!(
+            out.contains(&format!("  {n:<8} not run: its files are still in {old}\n")),
+            "{n}: {out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "  needs you: {n}: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.\n"
+            )),
+            "{n}: {out}"
+        );
+        assert!(!data(&f, n).exists(), "{n}");
+    }
+    assert!(f.home().join(".kludge/kludge.db").is_file());
+    assert!(f.home().join(".ermine/config.toml").is_file());
+    // The others are installed.
     assert_eq!(
-        order_lines(&f),
-        [
-            "ply install",
-            "kludge migrate",
-            "ermine migrate",
-            "issei install",
-            "yoink install",
-            "pluck install"
-        ],
+        order_lines(&f)[1..],
+        ["issei install", "yoink install", "pluck install"],
         "{out}"
     );
-    for want in [
-        "== 1. the code",
-        "pull: not pulling: main has no upstream branch",
-        "release: main at ",
-        "selected: kludge ermine yoink issei pluck",
-        "display: DISPLAY=:0 has no X server here (no /tmp/.X11-unix/X0); the installers get DISPLAY=:1, the only one",
-        "== 2. the plan",
-        "migrate: kludge ermine (old folder still there",
-        "== 3. the login keyring (kludge ermine issei pluck need it)",
-        "login keyring: unlocked",
-        "== 4. migrate kludge ermine",
-        "== 5. install and upgrade",
-        "== 6. status",
-        "== 7. verify against setup-20",
-        " 0 failures",
-        "klug setup: done; every selected product is current",
-    ] {
-        assert!(out.contains(want), "missing {want:?} in:\n{out}");
-    }
-    // Kludge moves first: the plan does not also show it as a fresh
-    // install "required by pluck".
-    let plan = &out[out.find("== 2. the plan").unwrap()..out.find("== 3.").unwrap()];
     assert!(
-        plan.contains("klug plan: 3 to install, in this order:\n  1. issei ")
-            && !plan.contains("kludge  none"),
-        "{plan}"
+        out.contains(
+            "klug setup: done; left alone: kludge ermine (its files are still in its old folder"
+        ),
+        "{out}"
     );
-    // The installers got the display that is there.
-    let session = std::fs::read_to_string(f.home().join("session-issei")).unwrap();
-    assert!(session.trim_end().ends_with("DISPLAY=:1"), "{session}");
-    // Moved, installed, and Tatami (never selected) untouched.
-    assert!(data(&f, "kludge").join("kludge.db").is_file());
-    assert!(data(&f, "ermine").join("config.toml").is_file());
-    assert!(!f.home().join(".kludge").exists());
-    assert_eq!(tatami_files(&f), tatami, "{out}");
-    assert!(!f.ran("tatami"));
-    for t in ["ply", "kludge", "ermine", "yoink", "issei", "pluck"] {
-        assert_eq!(f.state(t).0, "ok", "{t}");
-    }
-    assert_eq!(f.state("tatami").0, "never");
-
-    // Again: nothing to do, quickly; nothing runs, nothing is snapshot.
-    let snaps = std::fs::read_dir(root(&f).join("snapshots"))
-        .unwrap()
-        .count();
-    let again = f.ok(&["setup"]);
+    // Tatami, deselected, is never looked at.
+    assert_eq!(tatami_files(&f), tatami);
+    // klug check names the old folders with the same pointer.
+    let (code, out) = f.klug(&["check", "kludge"]);
+    assert_eq!(code, 1, "{out}");
     assert!(
-        again.contains("klug setup: nothing to do: every selected product is current"),
+        out.contains("kludge's files are still in ~/.kludge and "),
+        "{out}"
+    );
+    assert!(
+        out.contains("    fix: kludge: moving files from the old folder ended with klugutils tag last-migrate."),
+        "{out}"
+    );
+    // Again: the same, nothing new runs.
+    let again = f.ok(&["update"]);
+    assert!(
+        again.contains("  left alone: kludge: moving files"),
         "{again}"
     );
-    assert_eq!(order_lines(&f).len(), 6, "{again}");
-    assert_eq!(
-        std::fs::read_dir(root(&f).join("snapshots"))
-            .unwrap()
-            .count(),
-        snaps
-    );
-    let again = f.ok(&["update"]);
-    assert!(again.contains("klug update: nothing to do"), "{again}");
-    assert_eq!(tatami_files(&f), tatami);
+    assert_eq!(order_lines(&f).len(), 4, "{again}");
 }
 
 #[test]
@@ -1596,20 +1102,10 @@ fn without_the_login_keyring_no_installer_runs_and_klug_keyring_is_named() {
         out.ends_with("\n== klug install: the end\n  issei    not run: the login keyring isn't unlocked\n  pluck    not run: the login keyring isn't unlocked\nnext: ./klug keyring\n"),
         "{out}"
     );
+    // migrate has ended: it says so whatever the keyring.
     let (code, out) = f.klug(&["migrate", "kludge", "ermine"]);
     assert_eq!(code, 1, "{out}");
-    assert!(
-        out.contains("preflight: kludge ermine keep their store key in the login keyring, and there is none here (no default collection). `./klug keyring` makes or unlocks it"),
-        "{out}"
-    );
-    assert!(out.contains("nothing was changed"), "{out}");
-    assert!(out.ends_with("\nnext: ./klug keyring\n"), "{out}");
-    // A Yoink with a vault needs it too; one with none doesn't.
-    write(&f.home().join(".yoink/vault.yoink"), "vault\n");
-    let (code, out) = f.klug(&["migrate", "yoink"]);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("yoink keeps its store key"), "{out}");
-    std::fs::remove_dir_all(f.home().join(".yoink")).unwrap();
+    assert_eq!(out, format!("{ENDED}\n"));
 
     // setup asks for the password; no answer (Enter) changes nothing.
     let (code, out) = f.klug(&FIVE);
@@ -1623,9 +1119,10 @@ fn without_the_login_keyring_no_installer_runs_and_klug_keyring_is_named() {
         "{out}"
     );
     assert!(
-        out.contains("\n== klug setup: the end\n  stopped: the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why)\nnext: ./klug keyring\n"),
+        out.contains("  stopped: the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why)\n"),
         "{out}"
     );
+    assert!(out.ends_with("next: ./klug keyring\n"), "{out}");
     assert!(f.fake.unlocks.borrow().is_empty());
     assert_eq!(order_lines(&f), before, "an installer ran:\n{out}");
     assert!(f.home().join(".kludge/kludge.db").is_file());
@@ -1755,16 +1252,14 @@ fn a_setup_that_failed_carries_on_when_run_again() {
         out.contains("klug setup: stopped: the install did not finish (the lines above say why). Run `./klug setup` again once it is fixed"),
         "{out}"
     );
-    assert!(data(&f, "kludge").is_dir() && data(&f, "ermine").is_dir());
     f.clear_env("FAKE_FAIL");
     let out = f.ok(&["setup"]);
-    // The moved two are not moved again; it carries on from yoink (the
-    // failed run's yoink line is its installer starting, then failing).
+    // It carries on from yoink (the failed run's yoink line is its
+    // installer starting, then failing); kludge and ermine stay where they
+    // are, left alone.
     assert_eq!(
         order_lines(&f)[1..],
         [
-            "kludge migrate",
-            "ermine migrate",
             "issei install",
             "yoink install",
             "yoink install",
@@ -1772,41 +1267,6 @@ fn a_setup_that_failed_carries_on_when_run_again() {
         ],
         "{out}"
     );
+    assert!(!data(&f, "kludge").exists() && !data(&f, "ermine").exists());
     assert!(out.contains("klug setup: done"), "{out}");
-}
-
-/// megabox: its first migrate (Ply, 2026-11-27) took the snapshot every
-/// later migrate verifies against. A change made since outside klug fails
-/// that verify although Kludge and Ermine moved; setup goes on (its own
-/// verify, against the snapshot it took first, is the one that counts).
-#[test]
-fn setup_goes_on_when_only_migrates_old_snapshot_differs() {
-    let mut f = fixture();
-    linux(&mut f);
-    megabox(&f);
-    write(&data(&f, "ply").join("old-notes.txt"), "notes\n");
-    f.ok(&["migrate", "ply"]);
-    // Removed by hand since that snapshot: its verify fails on it.
-    std::fs::remove_file(data(&f, "ply").join("old-notes.txt")).unwrap();
-    let out = f.ok(&FIVE);
-    assert!(out.contains("verify found differences"), "{out}");
-    assert!(
-        out.contains("kludge ermine moved; migrate's verify, against the snapshot its first run took, found differences"),
-        "{out}"
-    );
-    assert!(out.contains("klug setup: done"), "{out}");
-    assert_eq!(f.state("pluck").0, "ok");
-
-    // A migrate that failed for real still stops setup.
-    let mut g = fixture();
-    linux(&mut g);
-    megabox(&g);
-    g.set_env("FAKE_FAIL", "ermine");
-    let (code, out) = g.klug(&FIVE);
-    assert_eq!(code, 1, "{out}");
-    assert!(
-        out.contains("klug setup: stopped: the migrate did not finish"),
-        "{out}"
-    );
-    assert!(!g.ran("issei"), "{out}");
 }

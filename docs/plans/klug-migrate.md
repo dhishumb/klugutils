@@ -1,5 +1,10 @@
 # klugutils as the only home: one repo, `klug migrate`, `klug update`, `klug install`
 
+> **Ended 2026-12-04** with the klugutils tag `last-migrate`: every machine
+> moved. On `main`, `klug migrate` and each installer's `--migrate` refuse
+> and point at that tag; the products never look in an old folder. This
+> plan is kept for the record.
+
 ## Goal
 The user (2026-11-20): "the idea is to use this repo as a single source for a complete install or install of singular products. the goal was also to move to a single signing cert … us working on 7 tabs and me doing 7 installs for simple fixes is tedious".
 

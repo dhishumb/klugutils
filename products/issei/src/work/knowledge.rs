@@ -446,8 +446,8 @@ pub async fn search_rich(
 }
 
 /// Where kludge's store is: the setting, else `$KLUDGE_DB_PATH`, else
-/// `kludge.db` in kludge's data folder (`~/.klugutils/data/kludge` once
-/// moved, else `~/.kludge`; klug-paths).
+/// `kludge.db` in kludge's data folder (`~/.klugutils/data/kludge`;
+/// klug-paths).
 pub fn kludge_db_path(setting: &str) -> PathBuf {
     if !setting.trim().is_empty() {
         return PathBuf::from(crate::tui::views::sidebar::shellexpand_home(setting.trim()));

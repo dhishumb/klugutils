@@ -72,11 +72,11 @@ pub fn default_db_path() -> PathBuf {
     default_data_dir().join("kludge.db")
 }
 
-/// Kludge's data dir (8.8.0, klug-paths): `~/.klugutils/data/kludge`
-/// (`$KLUG_HOME/data/kludge`) once that folder exists, else `~/.kludge`
-/// (`~` = `$HOME` when not empty, else the password database's home);
-/// `./.kludge` with no home at all. `$KLUDGE_DB_PATH` moves only the
-/// store, not this.
+/// Kludge's data dir (klug-paths): `~/.klugutils/data/kludge`
+/// (`$KLUG_HOME/data/kludge`), whether or not it exists yet (`~` = `$HOME`
+/// when not empty, else the password database's home); `./.kludge` with
+/// no home at all. Never the old `~/.kludge`. `$KLUDGE_DB_PATH` moves only
+/// the store, not this.
 pub fn default_data_dir() -> PathBuf {
     klug_paths::data_dir(klug_paths::Product::Kludge).unwrap_or_else(|| PathBuf::from(".kludge"))
 }

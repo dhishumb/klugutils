@@ -560,10 +560,13 @@ written, never required.
 
 ## Where things live
 
-`~/.klugutils/data/issei/` once that folder exists (`klug migrate`, or
-`./scripts/install.sh --migrate`, moves it there), else
-`~/.config/issei/` (`$XDG_CONFIG_HOME/issei`); `ISSEI_HOME` overrides
-both:
+`~/.klugutils/data/issei/` (the store moved there from `~/.config/issei/`
+or `$XDG_CONFIG_HOME/issei`; moving it ended with klugutils tag
+`last-migrate`); `ISSEI_HOME` overrides it. Issei never looks in the old
+folder to find its store: on a Mac whose store was never moved it starts
+on an empty new folder and says, once, where the old one is (the
+installer refuses there: check out klugutils tag `last-migrate`, run
+`./klug update` there, then come back to main):
 
 | Path | What |
 |---|---|

@@ -2221,9 +2221,8 @@ pub mod recovery {
     //! any Mac without this one's Keychain. One shape for every dhishumb product:
     //!
     //! - the recipient (`age1…`) in `$DHISHUMB_RECOVERY_PUB`, else
-    //!   `~/.klugutils/recovery.pub` when it exists, else
-    //!   `$HOME/.config/dhishumb/recovery.pub` (`klug_paths::recovery_pub`; unit tests read
-    //!   only the variable);
+    //!   `~/.klugutils/recovery.pub` (`klug_paths::recovery_pub`; unit tests read only the
+    //!   variable);
     //! - the sealed key at `<data dir>/db-key.age` (0600) with `db-key.age.recipient`
     //!   (0600) naming the recipient it was sealed to (an X25519 stanza does not);
     //! - a status: `sealed` (to the current recipient), `stale` (an old one) or `none`.

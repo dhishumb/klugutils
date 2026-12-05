@@ -24,6 +24,10 @@ pub struct Plan {
     /// Tenants looked at and left alone, with why.
     pub current: Vec<(String, String)>,
     pub warnings: Vec<String>,
+    /// Left alone: its files are still in its old folder and
+    /// `<root>/data/<t>` is not there (moving them ended with the
+    /// `last-migrate` tag; src/migrate.rs). (name, the old folders)
+    pub unmoved: Vec<(String, Vec<std::path::PathBuf>)>,
     /// Facts gathered on the way, for `install` to reuse.
     pub info: BTreeMap<String, Info>,
 }
@@ -107,6 +111,10 @@ pub fn make(ctx: &Ctx, m: &Manifest, reg: &Registry, only: &[String]) -> Result<
 
     let mut chosen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in &candidates {
+        if let Some(olds) = crate::migrate::unmoved(ctx, n) {
+            plan.unmoved.push((n.clone(), olds));
+            continue;
+        }
         let pin = m.get(n)?.pin().to_string();
         match reason(&plan.info[n], &pin) {
             Ok(r) => {
@@ -137,6 +145,12 @@ pub fn make(ctx: &Ctx, m: &Manifest, reg: &Registry, only: &[String]) -> Result<
             if let Some(v) = &have
                 && satisfies(v, req)?
             {
+                continue;
+            }
+            if crate::migrate::unmoved(ctx, dep).is_some() {
+                plan.warnings.push(format!(
+                    "{n} requires {dep} {req}, whose files are still in its old folder; {dep} is left alone"
+                ));
                 continue;
             }
             let have_text = have

@@ -190,9 +190,12 @@ ERMINE_BUNDLE=. ./scripts/install.sh            # or --upgrade
 
 ## Where your data lives
 
-Everything Ermine keeps is in `~/.ermine/` (`~/.klugutils/data/ermine/` once
-`install.sh --migrate` or `klug migrate` has moved it, and on a first install since 3.5.0),
-or in `$ERMINE_DIR` if you set it: `config.toml`
+Everything Ermine keeps is in `~/.klugutils/data/ermine/`, or in `$ERMINE_DIR` if you set
+it. (Moving an old `~/.ermine/` there, `install.sh --migrate`, ended with klugutils tag
+`last-migrate`: while `~/.ermine/` is a real folder and the new one is missing, every
+install mode refuses, changing nothing, and says `ermine: moving files from the old folder
+ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then
+come back to main.`) In it: `config.toml`
 and `autoconfig.toml`, `bookmarks.toml`, `quickmarks`, `store.db` (history and sessions,
 encrypted; the key is in your keychain), `userscripts/`, `greasemonkey/`, `ermine.log`, and
 Chromium's profile (cookies, storage, cache) under `cache/`. It is not XDG. Upgrades never

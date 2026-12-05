@@ -11,6 +11,11 @@ fn main() {
         libc::umask(0o077);
     }
     let args = cli::Cli::parse();
+    // A vault never moved to ~/.klugutils/data/yoink: say where it is,
+    // once, and carry on with the new folder (nothing is moved here).
+    if let Some(line) = yoink_desktop::storage::unmigrated_line() {
+        eprintln!("{line}");
+    }
     let code = match real_main(args) {
         Ok(()) => 0,
         Err(e) => {

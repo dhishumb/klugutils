@@ -1,5 +1,8 @@
 # klugutils: one repo, one installer, one certificate
 
+> **2026-12-04:** moving old folders ended with the klugutils tag
+> `last-migrate`; `klug migrate` (below) now refuses and points at that tag.
+>
 > **Direction changed 2026-11-20:** see docs/plans/klug-migrate.md. klugutils
 > becomes the only home now: development moves in first, then one certificate,
 > each product's folder under `~/.klugutils/data/<t>`, and `klug migrate`

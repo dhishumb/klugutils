@@ -6,6 +6,11 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Ply's folder is always `~/.klugutils/data/ply`.** Ply used it only once it existed and fell back to `~/.ply` otherwise, which left machines half in one folder and half in the other. Now ply, plyd and ply-ai never look at `~/.ply` to decide where their files are (`PLY_STATE_DIR`, `XDG_DATA_HOME`, `PLY_CONFIG` and `XDG_RUNTIME_DIR` still come first); on a Mac whose `~/.ply` was never moved they start on the new, empty folder and say once, on the terminal and in plyd's log, `ply: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The pre-1.2 move of `~/.pyre` to `~/.ply` at start is gone.
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.ply` is a real folder (a symlink to the new one, as the move left it, is fine) and `~/.klugutils/data/ply` is missing (`PLY_STATE_DIR` and `XDG_DATA_HOME` unset): that folder was never moved, and this build would not read it. `scripts/test-migrate.sh` checks the refusals in a scratch HOME in seconds, with no build; `scripts/test-adopt-old.sh` loses its two `--migrate` cases.
+
 ## [3.17.1] — 2026-12-03
 
 ### Fixed

@@ -194,7 +194,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$PLUCK_HOME`), `install` (records `autostart` in config.json, then writes and loads the plist; the registered path is the canonical binary, never the `~/.local/bin` symlink) / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`, `legacy_agent_loaded`; the `control_start/stop/restart` used by `pluck daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
 | `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.pluck/pluck.log`, appended (0600), every line timestamped to the ms; retention (a thread: at start, then every 5 min) trims `pluck.log` and `launchd.log` in place to the last hour, ERROR and panic records to 24 h, and deletes `*.log.N`; `flush()` before `_exit`/abort; `starts()` counts daemon starts for `status` |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files. 3.17.0: the key in the login keychain (`KEY_SERVICE` `dev.dhishumb.pluck`, account from `paths::key_account`): the `Vault` trait (`Keychain`, test fakes), `resolve` (every case: the item, the one-time move of `.key` proved against `probes` before deleting it, a fresh key only for an empty dir and only in `Mode::Owner`, closed with `no_item_line` / `wrong_item_line`, never a new key over data), `init`/`state`/`available`, `KeyState` (a `Debug` that hides the key), `PLUCK_TEST_KEY` (debug builds with `$PLUCK_HOME` only; 3.17.1: proved against the files like the Keychain's), `cfg(test)` fixed key; `parse_key` / `key_file_text` / `random_key`. 3.17.1: the data key's Keychain calls run with dialogs off (`SecKeychain::disable_user_interaction`, held for that call only) on a thread bounded by `QUIET_BOUND` (5 s; `bounded`/`bounded_for`); any failure is `KeyState::locked` (`LOCKED_LINE`, the Keychain's words in `why`); only `pluck store unlock` turns dialogs on (`allow_keychain_ui`); Secret values (service `Pluck`) are read as before; `closed_line` for the panel |
-| `recovery.rs`    | 3.17.0: the master recovery key (age X25519): `recipient_path` (`$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` when it exists, else `~/.config/dhishumb/recovery.pub`; a temp path under `cargo test`), `create_at` (create / rotate), `Status` (the shared `sealed`/`stale`/`none` shape, `line`), `seal_into`/`reseal`/`seal_on_start`, `unseal` (`UnsealError`) |
+| `recovery.rs`    | 3.17.0: the master recovery key (age X25519): `recipient_path` (`$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub`; a temp path under `cargo test`), `create_at` (create / rotate), `Status` (the shared `sealed`/`stale`/`none` shape, `line`), `seal_into`/`reseal`/`seal_on_start`, `unseal` (`UnsealError`) |
 | `transfer.rs`    | 3.17.0: `pluck store export` / `import`: the `PLUCK-EXPORT1` file (Argon2id `KDF` in the header, XChaCha20-Poly1305 with the header as AAD), `export`, `import` (staging dir, Secret values into the Keychain with undo, `--replace` keeps `before-import-<stamp>/` with `secret-values.json`), `Counts`, `SecretPlace` (`Here`), `FakeVault` for tests |
 | `storecli.rs`    | 3.17.0: `pluck doctor`, `pluck store export|import|seal|recover|forget-keychain`, `pluck recovery create|rotate|status` (the instance lock for import/recover, Kludge/Issei seal status by version, `status_lines` shared with Settings), `daemon_doctor`. 3.17.1: `store unlock` (one read with dialogs allowed, then one without: "Allow" is told from "Always Allow"), `store backup LABEL`, `doctor --json` (`DaemonSeen`, `read_daemon_doctor`), Ply's seal (`ply_seal_word`, `store status --json`'s `recovery` and `state` only), Ermine pending, each product's version, a closed Kludge or Issei store as its hint |
 | `backup.rs`      | 3.17.1: `pluck store backup LABEL` (the installer's `pre-<version>`): `take` copies the data files and the sealed key into `backup/<label>/` (0700/0600) via `.<label>.tmp`, encrypted files as they are (each proved with the key, `unreadable`), a plaintext one encrypted; `prune` keeps the newest `KEPT` (2); `valid_label` |
@@ -202,7 +202,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `settings_security.rs` | 3.17.0: Settings › Security: create / rotate (press twice) / status; the secret's masked view (`Ctrl+e`, `Ctrl+c` without history, cleared on close) |
 | `x11.rs`         | (3.38.0, Linux) One shared X connection (`with`, made again after an error): `pointer_and_monitors` (QueryPointer, RandR `GetMonitors`, the root as one monitor without them), `monitor_at` (pure), `xft_scale`/`xft_dpi`, `active_window` (the input focus, else `_NET_ACTIVE_WINDOW`), `window_class`/`parse_wm_class` (up the tree to a `WM_CLASS`), `activate` (`_NET_ACTIVE_WINDOW` from a pager), `viewable`, `take_focus` (raise and `SetInputFocus`), `modifiers_held`, `return_is_down`; `leave_fullscreen_for_launch` (a connection of its own on a thread, bounded by `fullscreen::BOUND`: the window before the panel leaves `_NET_WM_STATE_FULLSCREEN` before an app starts) |
 | `fullscreen.rs`  | (Linux) An app started from the panel must not open under a fullscreen window (dwm focuses it there, unseen): `verdict` (pure: only a managed, fullscreen window that is not the panel), `remove_request` (EWMH remove, source 2), `before_launch` (called by `apps::spawn_window` and the browser's `Spawn`; never fails a launch) |
-| `paths.rs`       | All persistence paths in the data folder: `$PLUCK_HOME`, else `~/.klugutils/data/pluck` once it exists, else `~/.pluck/` (3.34.0, through `shared/klug-paths`; a temp dir under `cargo test`); `KLUG_SCRATCH` / `klug_scratch` and `test_key_allowed` (3.34.0), `blobs/`, the socket name; `atomic_write` (tmp, 0600 even over a stale tmp → fsync → rename); 3.17.0: `create_private_dir` (0700), `tighten` (dirs 0700, files 0600), `default_dir`, `dir_tag` / `key_account` (the account rule; since 3.34.0 `klug_paths::key_account`: `db-key` for the old or the new real folder under the password database's home, no `PLUCK_HOME` or `KLUG_HOME`) |
+| `paths.rs`       | All persistence paths in the data folder: `$PLUCK_HOME`, else `~/.klugutils/data/pluck` whether or not it exists, never `~/.pluck/` (through `shared/klug-paths`; `unmigrated_line`, logged at start, names a `~/.pluck` that was never moved; a temp dir under `cargo test`); `KLUG_SCRATCH` / `klug_scratch` and `test_key_allowed` (3.34.0), `blobs/`, the socket name; `atomic_write` (tmp, 0600 even over a stale tmp → fsync → rename); 3.17.0: `create_private_dir` (0700), `tighten` (dirs 0700, files 0600), `default_dir`, `dir_tag` / `key_account` (the account rule; since 3.34.0 `klug_paths::key_account`: `db-key` for the old or the new real folder under the password database's home, no `PLUCK_HOME` or `KLUG_HOME`) |
 
 ## Key dependencies
 
@@ -260,19 +260,14 @@ cargo check --target x86_64-pc-windows-gnu
 ./scripts/audit.sh          # cargo audit --deny warnings; ignores only what .cargo/audit.toml lists, with a reason
 ```
 
-`./scripts/test-migrate-scratch.sh` (3.34.0, macOS GUI session) is the
-scratch-HOME test of `install.sh --migrate`: `KLUG_SCRATCH=1` (ad-hoc
-signing, no certificate, no launchctl, no `/Applications`), no
-`PLUCK_HOME`, a debug build on `PLUCK_TEST_KEY`, a short `/tmp/pkm.*`
-root (the socket's path must stay under 104 bytes) and the system's PATH
-only. It installs as today into `~/.pluck` with three items, fails
-`--migrate` on purpose after the rename and after the install
-(`KLUG_MIGRATE_FAIL_AFTER`) and checks each time that the folder, the
-plist, the app and the daemon are back, migrates (history read from
-`data/pluck`, the plist naming `data/pluck/launchd.log`, `pluck show`
-over the socket), migrates again (nothing moves), and on the way out
-stops only its own processes and checks no `db-key-<hash>` item exists
-for either folder. `KEEP_LOGS=<dir>` keeps each installer run's output.
+`./scripts/test-migrate-scratch.sh` (macOS or Linux, seconds, nothing
+built) tests that moving `~/.pluck` has ended (klugutils tag
+`last-migrate`), in scratch HOMEs with `KLUG_SCRATCH=1`, for both
+`install.sh` and `install-linux.sh`: `--migrate` refuses with the pointer
+line and changes nothing; every other mode refuses the same way while
+`~/.pluck` is a real folder and `data/pluck` is missing; a `~/.pluck`
+symlinked to `data/pluck`, a migrated layout and `PLUCK_HOME` pass the
+check (`KLUG_GUARD_ONLY=1` stops right after it).
 
 `cargo test --test keychain_scratch -- --ignored` (3.17.0, macOS GUI
 session) runs the store verbs against the real login keychain under

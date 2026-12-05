@@ -98,9 +98,8 @@ fn log_filter(rust_log: Option<&str>) -> String {
     }
 }
 
-/// Ermine's home directory: `$ERMINE_DIR`, else `~/.klugutils/data/ermine` once that folder
-/// exists, else `~/.ermine` (`ermine_rpc::ermine_dir`, the one rule for the browser and its
-/// clients). Holds `config.toml`, the Chromium profile under `cache/`, logs and sessions.
+/// Ermine's home directory: `$ERMINE_DIR`, else `~/.klugutils/data/ermine`, whether or not
+/// it exists (`ermine_rpc::ermine_dir`, the one rule for the browser and its clients). Holds `config.toml`, the Chromium profile under `cache/`, logs and sessions.
 pub fn ermine_dir() -> PathBuf {
     ermine_rpc::ermine_dir()
 }
@@ -281,8 +280,7 @@ fn handle_cli_flags() {
             println!(
                 "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
                  While Ermine runs, `ermine URL` opens the URL in it.\n\
-                 ERMINE_DIR overrides the home directory (default ~/.klugutils/data/ermine\n\
-                 once it exists, else ~/.ermine).\n\
+                 ERMINE_DIR overrides the home directory (default ~/.klugutils/data/ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
             );
             std::process::exit(0);
@@ -604,13 +602,25 @@ fn main() {
     handle_cli_flags();
     forward_to_running_instance();
     refuse_without_display();
-    if !std::env::args()
+    // Files never moved to ~/.klugutils/data/ermine: asked before the folder is made just
+    // below; said on the terminal now (the detached copy started next finds the folder
+    // made) and logged once the log is up. Ermine carries on with the new folder.
+    let unmigrated = if !std::env::args()
         .nth(1)
         .is_some_and(|a| a.starts_with("--type="))
     {
+        let line = ermine_rpc::unmigrated_line();
+        if let Some(l) = &line
+            && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        {
+            eprintln!("{l}");
+        }
         let _ = make_private_dir(&ermine_dir());
         write_config_template();
-    }
+        line
+    } else {
+        None
+    };
     detach_from_terminal();
     let subprocess = std::env::args()
         .nth(1)
@@ -651,6 +661,9 @@ fn main() {
             "ermine {VERSION} starting (Chromium's own log: {})",
             ermine_dir().join("cache").join("cef").join("cef.log").display()
         );
+        if let Some(line) = unmigrated {
+            tracing::warn!(target: NOTICE, "{line}");
+        }
         startup::begin();
         // A start that never gets its window up ends instead of staying half-started.
         #[cfg(target_os = "linux")]

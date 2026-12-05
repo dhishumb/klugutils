@@ -139,6 +139,14 @@ fn main() {
         }
     }
 
+    // Folders never moved to ~/.klugutils/data/tatami: named, never
+    // moved; tatamid carries on with the new folder.
+    if adopt.is_none()
+        && let Some(line) = tatami_state::paths::unmigrated_line()
+    {
+        tracing::warn!("{line}");
+    }
+
     let main_loop = os::main_loop();
     let wake = main_loop.waker();
     let (tx, rx) = channel::<MainMsg>();
@@ -383,15 +391,10 @@ fn tighten_modes() {
     if std::env::var_os("TATAMI_SOCK").is_none() {
         tighten(&tatami_protocol::socket_dir());
     }
-    // The folder above the socket's: `~/.klugutils/data/tatami` once
-    // migrated (it holds all three), else `~/.tatami`.
-    match klug_paths::new_dir(klug_paths::Product::Tatami).filter(|d| d.is_dir()) {
-        Some(dir) => tighten(&dir),
-        None => {
-            if let Some(home) = std::env::var_os("HOME") {
-                tighten(&PathBuf::from(home).join(".tatami"));
-            }
-        }
+    // The folder above the socket's: `~/.klugutils/data/tatami` (it holds
+    // all three).
+    if let Some(dir) = klug_paths::data_dir(klug_paths::Product::Tatami) {
+        tighten(&dir);
     }
 }
 

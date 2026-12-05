@@ -90,8 +90,8 @@ pub fn tighten(root: &Path) {
 /// Every directory ply writes its own data to, for this environment.
 pub fn dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    // Ply's folder: ~/.klugutils/data/ply once migrated (its `~/.ply`
-    // symlink is left alone by `tighten`), else ~/.ply.
+    // Ply's folder: ~/.klugutils/data/ply (a `~/.ply` symlink to it is
+    // left alone by `tighten`).
     if let Some(home) = crate::paths::home() {
         out.push(home);
     }

@@ -52,22 +52,10 @@ pub struct Tenant {
     pub install: Vec<String>,
     pub upgrade: Option<Vec<String>>,
     pub build_dirs: Option<Vec<String>>,
-    /// The build `klug migrate` runs in products/<t> before anything moves,
-    /// so every selected product is known to build first. None: its
-    /// installer's own build (which runs before it touches anything) is it.
-    pub build: Option<Vec<String>>,
-    /// The first install on the new layout (default `scripts/install.sh
-    /// --migrate`, the installer contract).
-    pub migrate: Option<Vec<String>>,
     /// Stale files an installer can leave besides `<bin>.prev`,
-    /// `.<bin>.prev`, `<app>.prev` and `.<app>.prev` (migrate's cleanup).
+    /// `.<bin>.prev`, `<app>.prev` and `.<app>.prev` (`klug check`).
     #[serde(default)]
     pub leftovers: Vec<String>,
-    /// What `klug migrate`'s backup leaves out, relative to each old folder
-    /// (Kludge: `models`, which moves with the folder and can be fetched
-    /// again).
-    #[serde(default)]
-    pub backup_exclude: Vec<String>,
     /// Files its installer converts into another, as [old, new] names in
     /// its folder (Ply 3.x turns 2.x's plaintext `state.redb` into the
     /// encrypted `state.db`): verify expects the old one gone once the new
@@ -135,13 +123,6 @@ impl Tenant {
         }
     }
 
-    /// The `--migrate` command.
-    pub fn migrate_command(&self) -> Vec<String> {
-        self.migrate
-            .clone()
-            .unwrap_or_else(|| vec!["scripts/install.sh".to_string(), "--migrate".to_string()])
-    }
-
     pub fn build_dirs(&self) -> Vec<String> {
         self.build_dirs
             .clone()
@@ -183,14 +164,8 @@ impl Manifest {
                     "klug.toml: tenant {name} needs `version` and `install`"
                 ));
             }
-            for (field, cmd) in [
-                ("upgrade", &t.upgrade),
-                ("build", &t.build),
-                ("migrate", &t.migrate),
-            ] {
-                if cmd.as_ref().is_some_and(|c| c.is_empty()) {
-                    return Err(format!("klug.toml: tenant {name} has an empty `{field}`"));
-                }
+            if t.upgrade.as_ref().is_some_and(|c| c.is_empty()) {
+                return Err(format!("klug.toml: tenant {name} has an empty `upgrade`"));
             }
             if let Some(c) = t
                 .keychain_internet_creators

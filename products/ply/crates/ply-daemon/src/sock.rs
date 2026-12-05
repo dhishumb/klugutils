@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 /// Where the daemon socket lives: $XDG_RUNTIME_DIR/ply, else the `run`
-/// folder in ply's folder (`~/.klugutils/data/ply/run` once migrated, else
-/// `~/.ply/run`), then /tmp: [`ply_config::paths::run_dir`].
+/// folder in ply's folder (`~/.klugutils/data/ply/run`), then /tmp:
+/// [`ply_config::paths::run_dir`].
 pub fn socket_path() -> Result<PathBuf> {
     let dir = ply_config::paths::run_dir();
     fs::create_dir_all(&dir).with_context(|| format!("create_dir_all {dir:?}"))?;
