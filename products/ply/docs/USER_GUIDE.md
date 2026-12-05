@@ -381,6 +381,11 @@ in:
   key cancels`; only `y` closes it, and Enter, Esc or any other key
   keeps it. A tab at a prompt closes at once. Another session's only
   tab is refused (`that is its only tab; delete the session instead`).
+  The sidebar stays up after a close, the highlight on the tab that
+  took the closed one's place (or the one before it, if it was the
+  last), so `x x x` closes three tabs; Esc closes the sidebar. Closing
+  this window's only tab puts a fresh one in its place and closes the
+  sidebar, as before.
   On a session's row the same keys delete the session, after its own
   question (see [Working with sessions](#working-with-sessions)).
 - `r` renames the highlighted row in place, a tab or a session, any

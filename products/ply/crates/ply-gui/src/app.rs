@@ -1082,8 +1082,8 @@ struct State {
     sidebar_pinned: bool,
     /// Start the sidebar's search when `sync_sidebar` next has one up.
     sidebar_search: bool,
-    /// A tab action asked the sidebar a question or opened its edit
-    /// field: the rest of the key's binding (its "normal") waits.
+    /// A tab action asked the sidebar a question, opened its edit field
+    /// or closed a tab: the rest of the key's binding (its "normal") waits.
     sidebar_hold: bool,
     /// When the open sidebar last asked for the session list: it polls,
     /// so a tab's program and busy state are live while it is up.
@@ -4078,9 +4078,10 @@ impl State {
             // The sidebar is up: the highlighted row, not the active tab.
             Action::CloseTab | Action::RenameTab | Action::MoveTab(_) if self.sidebar.is_some() => {
                 if let Some(o) = sidebar_tab_action(&action, self.sidebar.as_mut()) {
-                    // A question, an edit field or a refusal keeps the
-                    // group (and so the sidebar) up: the rest of the
-                    // binding, its "normal", waits (`dispatch_keymap`).
+                    // A question, an edit field, a refusal or a closed
+                    // tab keeps the group (and so the sidebar) up: the
+                    // rest of the binding, its "normal", waits
+                    // (`dispatch_keymap`, `Sidebar::holds`).
                     self.sidebar_hold = self.sidebar.as_ref().is_some_and(|sb| sb.holds());
                     self.apply_sidebar_outcome(o);
                 }
@@ -4910,9 +4911,9 @@ impl State {
                     if let Some(err) = self.run_action(a) {
                         tracing::info!(%err, "action");
                     }
-                    // The sidebar asked a question or opened an edit
-                    // field: the group stays for the answer, so the
-                    // binding's trailing "normal" doesn't run.
+                    // The sidebar asked a question, opened an edit field
+                    // or closed a tab: the group stays for the next key,
+                    // so the binding's trailing "normal" doesn't run.
                     if std::mem::take(&mut self.sidebar_hold) {
                         break;
                     }
@@ -8747,6 +8748,9 @@ mod tests {
                 "{preset}: the highlighted tab, not the current one"
             );
             // Rename opens the row's field; Enter sends the indexed rename.
+            // (A fresh sidebar: this one waits to see that tab go.)
+            let mut sb = sidebar_with_tabs(&mut f);
+            sb.key(Key::Down, false, &mut f);
             assert_eq!(
                 sidebar_tab_action(&rename, Some(&mut sb)),
                 Some(Outcome::Handled)
@@ -8822,6 +8826,55 @@ mod tests {
             format!("{:?}", sidebar_msg(&sb.key(Key::Char('y'), true, &mut f))),
             want(ClientMsg::CloseWindow { index: Some(2) })
         );
+    }
+
+    /// "on ply when i open the tab bar and hit x it closes the tab but the
+    /// panel too": `x` in the group is `["close tab", "normal"]`, and the
+    /// "normal" took the sidebar down. With the sidebar up a close holds
+    /// the group (`dispatch_keymap` stops before the "normal"), in both
+    /// presets, a busy tab's after `y` too; Esc still leaves.
+    #[test]
+    fn closing_a_tab_from_the_sidebar_keeps_the_group_up() {
+        use crate::sidebar::{Key, Outcome};
+        let want = |m: ClientMsg| format!("{:?}", Some(m));
+        let normal = Action::Mode("normal".into());
+        let mut f = Finder::new();
+        for (preset, mode) in [("ply", "tabs"), ("zellij", "tab")] {
+            let km = Keymap::preset(preset);
+            let x = km
+                .lookup(Some(mode), &KeyChord::parse("x").unwrap())
+                .unwrap()
+                .to_vec();
+            assert_eq!(x, [Action::CloseTab, normal.clone()], "{preset}");
+            assert_eq!(
+                km.lookup(Some(mode), &KeyChord::parse("esc").unwrap()),
+                Some(&[normal.clone()][..]),
+                "{preset}: Esc leaves the group"
+            );
+            let mut sb = sidebar_with_tabs(&mut f);
+            sb.key(Key::Down, false, &mut f);
+            let sent = sidebar_tab_action(&x[0], Some(&mut sb));
+            assert_eq!(
+                format!("{:?}", sent.as_ref().and_then(sidebar_msg)),
+                want(ClientMsg::CloseWindow { index: Some(1) })
+            );
+            assert!(sb.holds(), "{preset}: the sidebar stays for the next x");
+            assert_eq!(sb.key(Key::Esc, true, &mut f), Outcome::Pass, "{preset}");
+            // A busy tab asks; `y` closes it and the group is still up.
+            let mut sb = sidebar_with_tabs(&mut f);
+            sb.key(Key::Down, false, &mut f);
+            sb.key(Key::Down, false, &mut f);
+            assert_eq!(
+                sidebar_tab_action(&x[0], Some(&mut sb)),
+                Some(Outcome::Handled)
+            );
+            assert!(sb.confirming() && sb.holds(), "{preset}");
+            assert_eq!(
+                format!("{:?}", sidebar_msg(&sb.key(Key::Char('y'), true, &mut f))),
+                want(ClientMsg::CloseWindow { index: Some(2) })
+            );
+            assert!(sb.holds(), "{preset}: still up after y");
+        }
     }
 
     #[test]

@@ -6,6 +6,10 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Closing a tab from the sidebar leaves the sidebar up.** ⌘t `x` (Ctrl+t `x` in the zellij preset) closed the highlighted tab and the sidebar with it, so closing several tabs meant ⌘t again for each; Backspace already kept it up. Every close now does: the highlight moves to the tab that took the closed one's place (the one before it, when it was the last, rather than on to the next session's first tab), so `x x x` closes three tabs, a busy one still after `y`, and Esc closes the sidebar. Each close waits until the sidebar has seen the last one gone and knows what runs in the tab that slid into its place, so a held or typed-ahead `x` never closes a running program without asking. Closing this window's only tab works as before: a fresh tab takes its place and the sidebar closes. The other tab keys (new, rename, move, go to a tab) are unchanged.
+
 ## [3.17.1] — 2026-12-03
 
 ### Fixed
