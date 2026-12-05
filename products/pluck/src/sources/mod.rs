@@ -560,6 +560,41 @@ pub trait Source {
     }
 }
 
+/// A level whose rows can be code hits, shown in the preview pane under
+/// the cursor (3.21.0: Kludge's `kg` hits; 3.40.0: Repos' code search).
+/// Built from what the hit holds, never by a call per cursor move.
+pub trait Hits {
+    /// Whether row `id` is a hit (the pane shows while the list has one).
+    fn is_hit(&self, id: u64) -> bool;
+    /// Hit `id`'s preview.
+    fn hit_preview(&self, id: u64) -> Option<kludge::code::Preview>;
+    /// Whether its fuller lines are here (the pane is built again when
+    /// they arrive).
+    fn has_lines(&self, _id: u64) -> bool {
+        false
+    }
+    /// Whether, at rest under the cursor, it is worth one call for its
+    /// lines (`open_detail`).
+    fn wants_lines(&self, _id: u64) -> bool {
+        false
+    }
+}
+
+impl Hits for KludgeSource {
+    fn is_hit(&self, id: u64) -> bool {
+        KludgeSource::is_hit(self, id)
+    }
+    fn hit_preview(&self, id: u64) -> Option<kludge::code::Preview> {
+        KludgeSource::hit_preview(self, id)
+    }
+    fn has_lines(&self, id: u64) -> bool {
+        KludgeSource::has_lines(self, id)
+    }
+    fn wants_lines(&self, id: u64) -> bool {
+        KludgeSource::wants_lines(self, id)
+    }
+}
+
 /// The sources in root order: Clipboard, Notes, Passwords (when `yoink` was
 /// found; 3.35.0), Processes, Tatami (when its
 /// CLI was found), Containers (when Podman or Docker was found), Kludge,
@@ -691,6 +726,16 @@ impl Registry {
             SourceId::Repos => self.repos.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Apps => self.apps.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
+        }
+    }
+
+    /// The source whose code hits the preview pane shows (3.40.0): Kludge's
+    /// and HTTP's `kg` hits, Repos' code search.
+    pub fn hits_of(&self, id: SourceId) -> Option<&dyn Hits> {
+        match id {
+            SourceId::Kludge | SourceId::Http => self.kludge_of(id).map(|k| k as &dyn Hits),
+            SourceId::Repos => self.repos.as_ref().map(|r| r as &dyn Hits),
+            _ => None,
         }
     }
 

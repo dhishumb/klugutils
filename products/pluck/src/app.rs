@@ -6171,6 +6171,14 @@ impl PluckApp {
                 // What was typed before the field took it (a link, 3.24.0).
                 self.query = back.unwrap_or_default();
                 self.value_shown = false;
+            } else if self.open_source() == Some(SourceId::Repos)
+                && self.depth() > 0
+                && sources::repos::code_query(&self.query).is_some()
+            {
+                // 3.40.0: Esc leaves a code search (as Ermine's `/` line):
+                // the tree as it was, its row put back (`track_query`).
+                self.query.clear();
+                self.focus_search = true;
             } else {
                 self.back_or_close(ctx);
                 return;
@@ -12345,6 +12353,114 @@ mod tests {
         // A key that moves the cursor brings its line back.
         press(&mut app, Key::ArrowDown, 1);
         assert_eq!(v(&app).0, 1);
+    }
+
+    /// 3.40.0: "the search is mostly going to be on a single repo and a
+    /// word search is fine" (the user). In a repository the field's hint
+    /// says what `/` does; `/route_layer` lists the files GitHub's code
+    /// search found, the preview pane shows the highlighted one's
+    /// fragments, Enter opens the file at the line that matched, Esc comes
+    /// back to the results and Esc again gives the tree back as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_slash_search_in_repos_previews_fragments_opens_at_the_line_and_esc_gives_the_tree_back() {
+        use crate::sources::repos::tests as rt;
+        let ctx = egui::Context::default();
+        let mut routes = vec![
+            (
+                "api -X GET search/code *".to_string(),
+                rt::Answer::Out(
+                    include_bytes!("sources/testdata/gh-spec-api-search-code.json").to_vec(),
+                ),
+            ),
+            (
+                "api repos/tokio-rs/axum/contents/axum/src/routing/mod.rs?ref=main \
+                 -H Accept: application/vnd.github.raw"
+                    .to_string(),
+                rt::Answer::Out(b"//! Routing\n\nuse x;\n\npub fn route_layer() {}\n".to_vec()),
+            ),
+        ];
+        routes.extend(rt::axum_routes());
+        let gh = rt::FakeGh::new("app-repos-code", routes);
+        let (r, _) = rt::source(Some(&gh), None);
+        let (mut reg, _, _) = full_registry();
+        reg.repos = Some(r);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        let t = app
+            .registry
+            .repos
+            .as_ref()
+            .unwrap()
+            .intern(sources::repos::Target::top("tokio-rs", "axum"));
+        app.open_repos_at(t);
+        frames_until(&mut app, &ctx, |a| {
+            texts(a).first().is_some_and(|x| x == "assets/")
+        });
+        let hint = super::hint_text(&app.view, &app.registry, app.mode);
+        assert!(
+            hint.ends_with(" · /word searches inside the files"),
+            "{hint}"
+        );
+        app.selected = texts(&app).iter().position(|x| x == "Cargo.toml").unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.previewing(), "the tree: no pane");
+        type_in(&mut app, &ctx, "/route_layer");
+        assert_eq!(texts(&app)[0], "axum/src/routing/mod.rs");
+        assert_eq!(app.selected, 0, "a search starts at its first row");
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.previewing());
+        let p = app.preview().expect("the first file's fragments");
+        assert!(p.bare);
+        assert_eq!((p.symbol.as_str(), p.lines.len()), ("mod.rs", 6));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        assert_eq!(app.preview().unwrap().symbol, "route_layer.md");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowUp, Modifiers::NONE)],
+        );
+        // Enter: the file, at the line that matched; no pane over it.
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+        assert_eq!(app.code_view().unwrap().hit, 5);
+        assert!(!app.previewing());
+        // Esc: back to the results, the search as it was.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.query, "/route_layer");
+        assert_eq!(texts(&app)[0], "axum/src/routing/mod.rs");
+        assert!(app.previewing());
+        // Esc again: the tree as it was, the row put back, still in the
+        // repository.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.query, "");
+        assert_eq!(path(&app), [t]);
+        assert_eq!(texts(&app)[app.selected], "Cargo.toml");
+        assert!(!app.previewing());
+        let calls = gh.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("search/code")).count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.ends_with("?recursive=1")),
+            "no path list: {calls:?}"
+        );
     }
 
     /// 3.31.1: the JSON viewer is the same view (`draw_json`) and had the

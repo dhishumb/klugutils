@@ -2092,6 +2092,47 @@ each:
     are live reads of a debug 8.9.0 on a scratch store; the live test
     (`scripts/live-kludge-flows.sh`, now finding Kludge at
     `../kludge` in the monorepo) also walks HTTP › Flows.
+54. **Repos' code search (3.40.0, `repos.rs`, `github.rs`,
+    `app/preview.rs`).** "the search is mostly going to be on a single
+    repo and a word search is fine. local search i can just use kludge
+    search" (the user). Inside a repository, text with `/` first
+    (`CODE_PREFIX`; `code_query`) is GitHub's code search, not a path
+    filter: `/` is find-in-page in Ermine, a leading `/` matches no path
+    of a tree (they have none), `?` is a pending Browser branch's and
+    `#` / `@` / `:` / `-` are taken (pull request numbers, Jira people,
+    Ermine's commands). `Gh::search_code` runs `gh api -X GET search/code
+    -f q='<scoped_words> repo:<o>/<r>' -f per_page=30 -H <TEXT_MATCH>`
+    (one raw field, so an `@` is not a file; `repo:`/`org:`/`user:`
+    dropped), capped at 4 MB; `parse_code` reads only `items[].path` and
+    `text_matches[].{property, fragment, matches[].{text, indices}}`
+    (`content` only), `total_count`, `incomplete_results`, and places
+    each match by its `indices` as characters, then as bytes, when the
+    text there is the match's, else by looking for its text. The debounce
+    the top had is now `Pause` (typed, at, running), one each for the
+    top (`top`) and the code search (`code_pause`); neither starts while
+    the other's process is alive, so `peak` stays 1 across both. A code
+    search's answer is kept by target and words (`Code`); its rows are
+    `CODE_ID | t << 32 | i` (never a tree entry: the lazy tree may not
+    hold the file, and a hit is at the default branch), resolved by
+    `hit_of`; `FileAt` (`file_at`) makes a tree file and a hit one thing
+    for `detail`, `open_detail`, `code_view` (its `hit` the first line
+    holding the match), `raw_link`, `copy_contents` and `page_op` (with
+    `#L<n>` once the text is in). A new answer drops the hits' previews
+    (their ids are places in the answer). `drive_code` knows the searched
+    branch when the target opened at its default, else from `repos`
+    (`Cache`), else asks `repos/o/r` on the search's thread first and
+    keeps the answer. `RateLimited` (now also HTTP 429) sets `code_hold`
+    for `CODE_HOLD` from the search's thread, which wakes the panel once
+    it is over; words with an answer, limited or not, are never asked
+    again until Ctrl+r (`reload` drops it). `sources::Hits` (Kludge's
+    `is_hit`/`hit_preview`/`has_lines`/`wants_lines`, and Repos') lets
+    `sync_preview` show either through `Registry::hits_of`; Repos'
+    `Preview` is `bare` (fragments have no line numbers: no gutter). Esc
+    with a `/` query in a repository clears the field (`track_query`
+    puts the row back) instead of going up. Fixture
+    `gh-spec-api-search-code.json` is GitHub's documented shape, not a
+    live read; the fake `gh` gained `Answer::Fail` (stderr and an exit
+    code) and `calls_on` (each call's `GH_HOST`).
 
 ## Linux (3.38.0)
 

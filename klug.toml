@@ -195,7 +195,7 @@ platforms = ["macos", "linux"]                   # linux: the Secret Service, el
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.39.0"
+tag = "v3.40.0"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]

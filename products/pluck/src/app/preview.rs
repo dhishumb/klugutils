@@ -19,6 +19,11 @@
 //! source) asks for its lines once, after the cursor has rested on it
 //! for `REST` (`wants_lines`); they are kept, so coming back asks
 //! nothing.
+//!
+//! 3.40.0: Repos' code search (`/words` in a repository) shows here too
+//! (`sources::Hits`, `Registry::hits_of`): the file's name, its folder
+//! dim, then every fragment GitHub sent, the matched text in the accent,
+//! a dim `⋯` between fragments and no line numbers (`Preview::bare`).
 
 use super::*;
 use crate::sources::Span;
@@ -50,7 +55,7 @@ impl PluckApp {
     /// cursor changes (or its lines arrive).
     pub(super) fn sync_preview(&mut self, ctx: &egui::Context, items: &Rows) {
         let sid = match self.open_tree() {
-            Some(s @ (SourceId::Kludge | SourceId::Http))
+            Some(s @ (SourceId::Kludge | SourceId::Http | SourceId::Repos))
                 if self.detail.is_none() && self.mode == Mode::Search =>
             {
                 s
@@ -60,7 +65,8 @@ impl PluckApp {
                 return;
             }
         };
-        let Some(k) = self.registry.kludge_of(sid) else {
+        // 3.40.0: Repos' code search too (its fragments, no call).
+        let Some(k) = self.registry.hits_of(sid) else {
             self.preview = None;
             return;
         };
@@ -248,12 +254,15 @@ impl PluckApp {
                 wrap: TextWrapping::truncate_at_width(inner.width()),
                 ..Default::default()
             };
-            let num = (p.first as usize + i).to_string();
-            job.append(
-                &format!("{num:>gutter$}  "),
-                0.0,
-                egui::TextFormat::simple(mono.clone(), if lit { pal.accent } else { pal.dim }),
-            );
+            // 3.40.0: Repos' fragments have no line numbers.
+            if !p.bare {
+                let num = (p.first as usize + i).to_string();
+                job.append(
+                    &format!("{num:>gutter$}  "),
+                    0.0,
+                    egui::TextFormat::simple(mono.clone(), if lit { pal.accent } else { pal.dim }),
+                );
+            }
             append_spans(&mut job, pieces, 0.0, &mono, pal);
             let g = ui.fonts_mut(|f| f.layout_job(job));
             painter.galley(egui::pos2(inner.left(), y), g, pal.fg);

@@ -54,6 +54,16 @@
 //! argument. A 404 is `NotFound` ("not found, or no access on <host>").
 //! The log has `api <what>` (repo, tree, contents, pull, refs), the exit
 //! code and the time: never a path, a ref or a repository.
+//!
+//! 3.40.0 (Repos' code search): "the search is mostly going to be on a
+//! single repo and a word search is fine" (the user). `gh api -X GET
+//! search/code -f q='<words> repo:<o>/<r>' -f per_page=30 -H 'Accept:
+//! application/vnd.github.text-match+json'` (`search_code_args`; a typed
+//! `repo:`, `org:` or `user:` is dropped so it stays in the repository),
+//! one page of 30 files at most, each with its matching fragments
+//! (`parse_code`). GitHub limits code search to about 10 a minute; its
+//! `rate limit` (or HTTP 429) is `RateLimited`. Logged as `search code`,
+//! the exit code and the time, never the words.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -816,7 +826,7 @@ pub fn classify(code: Option<i32>, f: &Failure) -> GhError {
             let low = err.to_ascii_lowercase();
             if code == Some(4) || low.contains("gh auth login") || low.contains("http 401") {
                 GhError::LoggedOut
-            } else if low.contains("rate limit") {
+            } else if low.contains("rate limit") || low.contains("http 429") {
                 GhError::RateLimited
             } else if low.contains("http 404") {
                 GhError::NotFound
@@ -1252,6 +1262,229 @@ pub fn search_repos_args(words: &str) -> Vec<String> {
     .collect();
     a.extend(words.split_whitespace().map(str::to_string));
     a
+}
+
+// ───────────────────────── code search (3.40.0) ─────────────────────────
+
+/// A code search lists at most this many files (one page; no paging).
+pub const CODE_MAX: usize = 30;
+/// GitHub's text-match media type: each file comes with its matching
+/// fragments.
+pub const TEXT_MATCH: &str = "Accept: application/vnd.github.text-match+json";
+/// The most a code search's answer may be (30 files' fragments are tens
+/// of KB).
+const CODE_CAP: usize = 4 * 1024 * 1024;
+
+/// The words a code search sends: what was typed, without a `repo:`,
+/// `org:` or `user:` qualifier, so the search stays in the open
+/// repository (GitHub ORs a second `repo:`).
+pub fn scoped_words(words: &str) -> String {
+    words
+        .split_whitespace()
+        .filter(|w| {
+            let l = w.to_ascii_lowercase();
+            !["repo:", "org:", "user:"].iter().any(|q| l.starts_with(q))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `gh api -X GET search/code -f q=<words> repo:<o>/<r> -f per_page=30
+/// -H <TEXT_MATCH>`: the words and the qualifier one `-f` value (a raw
+/// field: an `@` is not a file), never a flag of gh's.
+pub fn search_code_args(owner: &str, repo: &str, words: &str) -> Vec<String> {
+    vec![
+        "api".into(),
+        "-X".into(),
+        "GET".into(),
+        "search/code".into(),
+        "-f".into(),
+        format!("q={} repo:{owner}/{repo}", scoped_words(words)),
+        "-f".into(),
+        format!("per_page={CODE_MAX}"),
+        "-H".into(),
+        TEXT_MATCH.into(),
+    ]
+}
+
+/// A piece of a file around what matched: its text (lines of the file),
+/// and where each match is in it (byte ranges).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    pub text: String,
+    pub marks: Vec<(usize, usize)>,
+}
+
+/// A file a code search found: its path and its fragments (none when it
+/// matched by its path only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeHit {
+    pub path: String,
+    pub fragments: Vec<Fragment>,
+}
+
+impl CodeHit {
+    /// The line of its first fragment that holds the first match, trimmed,
+    /// and where the match is in that line. None: it matched by its path
+    /// only.
+    pub fn first_line(&self) -> Option<(String, Option<(usize, usize)>)> {
+        let f = self.fragments.first()?;
+        let at = f.marks.first().map_or(0, |m| m.0);
+        let start = f.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = f.text[at..].find('\n').map_or(f.text.len(), |i| at + i);
+        let raw = f.text[start..end].trim_end_matches('\r');
+        let lead = raw.len() - raw.trim_start().len();
+        let line = raw.trim().to_string();
+        let mark = f.marks.first().and_then(|&(a, b)| {
+            let (a, b) = (a.checked_sub(start + lead)?, b.checked_sub(start + lead)?);
+            (b <= line.len()).then_some((a, b))
+        });
+        Some((line, mark))
+    }
+
+    /// The text of its first match (what the preview's line is found by).
+    pub fn first_match(&self) -> Option<String> {
+        let f = self.fragments.first()?;
+        let &(a, b) = f.marks.first()?;
+        Some(f.text[a..b].to_string())
+    }
+}
+
+/// What a code search found: at most `CODE_MAX` files, how many GitHub
+/// counted in all, and whether it gave up early (`incomplete_results`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeFound {
+    pub hits: Vec<CodeHit>,
+    pub total: u64,
+    pub incomplete: bool,
+}
+
+#[derive(Deserialize)]
+struct RawCode {
+    #[serde(default)]
+    total_count: u64,
+    #[serde(default)]
+    incomplete_results: bool,
+    #[serde(default)]
+    items: Vec<RawCodeItem>,
+}
+
+#[derive(Deserialize)]
+struct RawCodeItem {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    text_matches: Vec<RawTextMatch>,
+}
+
+#[derive(Deserialize)]
+struct RawTextMatch {
+    #[serde(default)]
+    property: Option<String>,
+    #[serde(default)]
+    fragment: Option<String>,
+    #[serde(default)]
+    matches: Vec<RawMatch>,
+}
+
+#[derive(Deserialize)]
+struct RawMatch {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    indices: Vec<usize>,
+}
+
+/// `search/code`'s answer with text matches: each file's path and its
+/// `content` fragments (a `path` match is not a fragment of the file).
+/// Only `items[].path`, `items[].text_matches[].{property, fragment,
+/// matches[].text, matches[].indices}`, `total_count` and
+/// `incomplete_results` are read.
+pub fn parse_code(json: &str) -> Result<CodeFound, String> {
+    let raw: RawCode =
+        serde_json::from_str(json).map_err(|e| format!("couldn't read gh's answer ({e})"))?;
+    let hits = raw
+        .items
+        .into_iter()
+        .filter_map(|it| {
+            let path = it.path.filter(|p| !p.is_empty())?;
+            let fragments = it
+                .text_matches
+                .into_iter()
+                .filter(|m| m.property.as_deref().is_none_or(|p| p == "content"))
+                .filter_map(|m| {
+                    let text = m.fragment.filter(|f| !f.trim().is_empty())?;
+                    let marks = marks_of(&text, &m.matches);
+                    Some(Fragment { text, marks })
+                })
+                .collect();
+            Some(CodeHit { path, fragments })
+        })
+        .take(CODE_MAX)
+        .collect();
+    Ok(CodeFound {
+        hits,
+        total: raw.total_count,
+        incomplete: raw.incomplete_results,
+    })
+}
+
+/// Where `matches` are in `fragment`, as byte ranges, in order and not
+/// overlapping. GitHub's `indices` are taken as characters, then as
+/// bytes, and kept only when the text there is the match's; otherwise
+/// the match's text is looked for (ignoring ASCII case).
+fn marks_of(fragment: &str, matches: &[RawMatch]) -> Vec<(usize, usize)> {
+    let lower = fragment.to_ascii_lowercase();
+    let same = |a: usize, b: usize, text: &str| {
+        a < b
+            && b <= fragment.len()
+            && fragment.is_char_boundary(a)
+            && fragment.is_char_boundary(b)
+            && (text.is_empty() || fragment[a..b].eq_ignore_ascii_case(text))
+    };
+    let byte_of = |c: usize| {
+        fragment
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(fragment.len()))
+            .nth(c)
+    };
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for m in matches {
+        let by_index = match m.indices[..] {
+            [a, b, ..] => match (byte_of(a), byte_of(b)) {
+                (Some(x), Some(y)) if same(x, y, &m.text) => Some((x, y)),
+                _ if same(a, b, &m.text) => Some((a, b)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let found = by_index.or_else(|| {
+            if m.text.is_empty() {
+                return None;
+            }
+            let t = m.text.to_ascii_lowercase();
+            let from = out.last().map_or(0, |l| l.1);
+            let at = lower
+                .get(from..)
+                .and_then(|s| s.find(&t))
+                .map(|i| i + from)
+                .or_else(|| lower.find(&t))?;
+            Some((at, at + t.len()))
+        });
+        if let Some(r) = found {
+            out.push(r);
+        }
+    }
+    out.sort();
+    out.dedup();
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for r in out {
+        if kept.last().is_none_or(|l| r.0 >= l.1) {
+            kept.push(r);
+        }
+    }
+    kept
 }
 
 /// A file's raw link: `raw.githubusercontent.com/o/r/<ref>/<path>` on
@@ -1733,6 +1966,36 @@ impl Gh {
         );
         match out {
             Ok(o) => parse_found(&String::from_utf8_lossy(&o.bytes)).map_err(GhError::Failed),
+            Err(f) => Err(classify(code, &f)),
+        }
+    }
+
+    /// 3.40.0: GitHub's code search for `words` in `owner/repo`
+    /// (`search_code_args`), logged as its verb, the exit code and the
+    /// time (never the words or the repository).
+    pub fn search_code(
+        &self,
+        owner: &str,
+        repo: &str,
+        words: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CodeFound, GhError> {
+        let args = search_code_args(owner, repo, words);
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env = [
+            ("GH_HOST".to_string(), self.host.clone()),
+            ("GH_PROMPT_DISABLED".to_string(), "1".to_string()),
+        ];
+        let t = Instant::now();
+        let (code, out) = command::run_bytes(&self.bin, &a, &env, SEARCH_TIMEOUT, cancel, CODE_CAP);
+        say!(
+            "github: search code exit {} in {} ms",
+            code.map_or("-".to_string(), |c| c.to_string()),
+            t.elapsed().as_millis()
+        );
+        match out {
+            Ok(o) if o.truncated => Err(GhError::Failed("GitHub's answer was too big".into())),
+            Ok(o) => parse_code(&String::from_utf8_lossy(&o.bytes)).map_err(GhError::Failed),
             Err(f) => Err(classify(code, &f)),
         }
     }
@@ -2311,5 +2574,107 @@ mod tests {
             },
             t.elapsed().as_millis()
         );
+    }
+
+    /// 3.40.0: GitHub's documented `search/code` answer with text matches
+    /// (`Accept: application/vnd.github.text-match+json`): spec, not a
+    /// live read (no real GitHub from tests). The rows are made up.
+    const CODE: &str = include_str!("testdata/gh-spec-api-search-code.json");
+
+    #[test]
+    fn a_code_search_reads_each_files_fragments_and_where_they_matched() {
+        let f = parse_code(CODE).unwrap();
+        assert_eq!((f.total, f.incomplete), (41, false));
+        let paths: Vec<&str> = f.hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "axum/src/routing/mod.rs",
+                "axum/src/docs/routing/route_layer.md",
+                "axum/src/routing/tests/route_layer_tests.rs"
+            ]
+        );
+        // Indices as characters (ASCII: the same as bytes).
+        let m = &f.hits[0].fragments[0];
+        assert_eq!(m.marks, [(31, 42)]);
+        assert_eq!(&m.text[31..42], "route_layer");
+        // After `ö` and `ß` (two bytes each) GitHub's 11..22 are
+        // characters: bytes 13..24.
+        let m = &f.hits[0].fragments[1];
+        assert_eq!(m.marks, [(13, 24)]);
+        assert_eq!(&m.text[13..24], "route_layer");
+        // A `path` match is not a fragment of the file; indices that do
+        // not hold the match: the text is looked for, ignoring case.
+        let md = &f.hits[1];
+        assert_eq!(md.fragments.len(), 1);
+        let (a, b) = md.fragments[0].marks[0];
+        assert_eq!(&md.fragments[0].text[a..b], "Route_Layer");
+        assert!(f.hits[2].fragments.is_empty(), "matched by its path only");
+        // A row's line: the one holding the first match, trimmed, the
+        // mark moved with it; the text the preview looks for.
+        let (line, mark) = f.hits[0].first_line().unwrap();
+        assert_eq!(line, "pub fn route_layer<L>(self, layer: L) -> Self");
+        let (a, b) = mark.unwrap();
+        assert_eq!(&line[a..b], "route_layer");
+        assert_eq!(f.hits[0].first_match().as_deref(), Some("route_layer"));
+        assert_eq!(
+            f.hits[1].first_line().unwrap().0,
+            "Use `Router::Route_Layer` to add middleware"
+        );
+        assert_eq!(f.hits[2].first_line(), None);
+        // One page at most; nothing at all; not JSON.
+        let many = serde_json::json!({
+            "total_count": 500,
+            "items": (0..40)
+                .map(|i| serde_json::json!({ "path": format!("f{i}.rs") }))
+                .collect::<Vec<_>>()
+        });
+        let f = parse_code(&many.to_string()).unwrap();
+        assert_eq!((f.hits.len(), f.total), (CODE_MAX, 500));
+        assert!(
+            parse_code(r#"{"total_count":0,"items":[]}"#)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert!(parse_code("<html>").is_err());
+    }
+
+    #[test]
+    fn a_code_search_stays_in_the_repository_and_is_one_raw_field() {
+        assert_eq!(
+            search_code_args("tokio-rs", "axum", "  route_layer   Router "),
+            [
+                "api",
+                "-X",
+                "GET",
+                "search/code",
+                "-f",
+                "q=route_layer Router repo:tokio-rs/axum",
+                "-f",
+                "per_page=30",
+                "-H",
+                "Accept: application/vnd.github.text-match+json",
+            ]
+        );
+        // Another repository, an org or a user typed: dropped (GitHub ORs
+        // a second `repo:`); other qualifiers stay; `-x` and `@file` are
+        // words inside the one value.
+        assert_eq!(
+            scoped_words("fn Repo:other/x org:acme user:me path:src -x @etc/passwd"),
+            "fn path:src -x @etc/passwd"
+        );
+        // GitHub's limits: the documented 403 messages, and HTTP 429.
+        for err in [
+            "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+            "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+            "gh: Too Many Requests (HTTP 429)",
+        ] {
+            assert_eq!(
+                classify(Some(1), &Failure::Exit(err.into())),
+                GhError::RateLimited,
+                "{err}"
+            );
+        }
     }
 }

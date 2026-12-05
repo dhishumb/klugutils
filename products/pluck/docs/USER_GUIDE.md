@@ -601,13 +601,16 @@ Repos                type owner/repo, a GitHub link, or words to search GitHub
 typed "axum"         tokio-rs/axum  HTTP routing and …  ★ 28k · 2d
                      (after you stop typing)
 
-Search Repos › tokio-rs/axum @ main /
+Search Repos › tokio-rs/axum @ main / · /word searches inside the files
   ▸ axum/                                               folder
   ▸ examples/                                           folder
   Cargo.toml                                            1.6 KB
   README.md  symlink (can't be grabbed)                 (grey)
 typed "rout mod"     axum/src/routing/mod.rs
                      axum/src/routing/tests/mod.rs
+typed "/route_layer" axum/src/routing/mod.rs  pub fn route_layer<L>(self, layer: L) -> Self
+                     axum/src/docs/routing/route_layer.md  Use `Router::route_layer` to …
+                     (after you stop typing; the preview pane shows each file's fragments)
 ```
 
 - **The top:** `From clipboard: …` when the newest clip is a GitHub link
@@ -646,6 +649,42 @@ typed "rout mod"     axum/src/routing/mod.rs
   rule: folders open one at a time and the search says it covers only
   those. `Enter` on a folder found goes into it;
   `Left` comes back to the search.
+- **`/word` searches inside the files** (3.40.0): "the search is mostly
+  going to be on a single repo and a word search is fine. local search i
+  can just use kludge search". Typed with `/` first (as Ermine's find on
+  a page), the text goes to GitHub's code search for that repository
+  (`gh api -X GET search/code -f q='<words> repo:<owner>/<repo>'`, on
+  the same host and login): nothing is cloned or downloaded, and the
+  path list is not fetched.
+  - It runs once you stop typing for 400 ms, with 3 characters or more
+    after the `/`; typing on cancels the search running, and only one
+    `gh` runs at a time (the top's repository search included). A
+    `repo:`, `org:` or `user:` you type is left out, so it stays in this
+    repository; other qualifiers (`path:src`, `language:rust`) pass.
+  - One row per file, 30 at most (`30 of N files shown · type more to
+    narrow it` past that): its path, and the line that matched with the
+    match in the accent. The preview pane (below the list, or beside it
+    on a wide panel) shows every fragment GitHub sent for the highlighted
+    file, the matches in the accent, a `⋯` between fragments; GitHub
+    gives no line numbers, so none are shown.
+  - `Enter` previews the file as from the tree, at the first line that
+    matched; `Ctrl+c` copies its text, `Ctrl+p` its raw link,
+    `Shift+Enter` opens it on GitHub at that line. Files found are not
+    marked or saved from here (open their folder in the tree for that).
+  - `Esc` (or clearing the field) gives the tree back as it was, its row
+    highlighted. `Ctrl+r` asks GitHub again.
+  - GitHub searches only a repository's default branch. Opened at
+    another branch, tag or pull request, the rows say `@ <branch>`, a
+    note at the end says so, and `Enter` opens the file from the default
+    branch (Repos asks `repos/<owner>/<repo>` for it once when it does
+    not know it yet).
+  - GitHub allows about 10 code searches a minute. Past that the list is
+    one grey row, `GitHub's code search limit (about 10 a minute) · wait
+    a minute, then Ctrl+r`; nothing retries by itself and no other code
+    search starts for a minute (what you typed meanwhile runs then).
+    Without `gh`, without a login, for a repository GitHub will not
+    search (HTTP 422), or with an answer Pluck cannot read, the list is
+    one grey row saying so, and the tree is untouched.
 - **Preview:** `Enter` on a file shows it in the code view (coloured,
   expanded; `Ctrl+f` find, `Ctrl+y` a line). Files over 1 MB, binary
   files and Git LFS pointers say what they are instead. `Esc` comes back
@@ -2061,6 +2100,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` · `Ctrl+Backspace` (Repos' top) | Open the repository · forget a recent one (3.29.0) |
 | `Enter` · `Left` or `Backspace` · `Space` (Repos, a repository) | Open a folder or preview a file · back up (with nothing typed) · mark a file or folder (with nothing typed) |
 | `Ctrl+s` · `Ctrl+c` · `Ctrl+p` · `Shift+Enter` (Repos, a file or folder) | Save what is marked, or the row · copy the file's text · copy its raw link (a folder: its page) · open it on GitHub in a pane |
+| `/word` · `Enter` · `Esc` (Repos, a repository) | Search inside its files with GitHub's code search (after a pause, 30 files at most) · preview the file found at the line that matched · back to the tree as it was (3.40.0) |
 | `Enter` · `Ctrl+Enter` · `Left` `Right` · `Esc` (Repos' save form) | Save (done: open the folder) · save, overwriting · the destination's choices · stop a save, or close the form |
 | `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
