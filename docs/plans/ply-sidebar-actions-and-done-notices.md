@@ -8,6 +8,15 @@ The user, 2026-11-24:
 
 3.13.0 removed the centre session finder (`docs/plans/ply-sidebar-only-no-bands.md`), and the sidebar kept only search, move and jump.
 
+## Status (2026-12-06)
+
+**Part 2 (finished-task notices) shipped in Ply 3.19.0, the core of it:**
+- plyd notices for every pane of every session: `OSC 133 C`→`D` (exit, time, command line), the bell, `OSC 9`, `OSC 777;notify`, `OSC 99` (`ply-daemon/src/notices.rs`). Protocol 28: `ClientMsg::WindowFocus`, `ServerMsg::Marks` (every mark, to every window), `ServerMsg::Notice` (to one window). The hot-swap manifest carries each pane's running command and mark.
+- Marks ✓ ✗ • on the tab bar's tabs, the sidebar's tab rows and session rows (a count, "✗ 2✓": sessions don't collapse in the sidebar, so the count is always on the session row), and the corner badge (every mark in every session, any tab bar). Never on a pane a focused window shows; cleared when one does.
+- Desktop: macOS `osascript display notification` only (no UserNotifications route; nothing new to sign); Linux `notify-send` when present. `[notify] enabled / min_seconds / desktop / sound`, palette `notify on|off`.
+
+**Not built:** `[notify] when` (it behaves as `"hidden"`, counting an unfocused window as hidden); clicking a notification to focus the pane; grouping a burst into one notification (a rate limit of six a minute instead); "went quiet" for full-screen panes and its config; quiet hours; the OSC 9 emitters in Kludge and Issei; the Ply answer-queries work for Claude Code's "auto" channel (Ply panes already say `TERM_PROGRAM=ghostty`, which Claude Code maps to `OSC 777`). Part 1 is untouched by this.
+
 ## Design
 
 1. **The sidebar's actions** (`crates/ply-gui/src/sidebar.rs`). These come back from the old finder, whose footer was "Enter go · Tab panes · ⌘n new · ⌘r rename · ⌘⌫ delete". Its code is in the diff of commit 0ca79505 (ply 3.13.0): `rebuild_session_rows`, `SessionRowKind`, `preview`.

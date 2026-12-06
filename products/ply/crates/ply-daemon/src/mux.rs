@@ -93,6 +93,13 @@ pub enum SessionEvent {
     /// The session's last shell exited and the session is gone, from the
     /// mux and from disk (`end_session`). Its windows close.
     Ended,
+    /// The pane's program finished a command, rang the bell or sent a
+    /// notification. The supervisor decides what it becomes
+    /// (`notices`); clients don't see this event itself.
+    Notice {
+        pane: PaneId,
+        what: crate::notices::Happened,
+    },
 }
 
 /// A pane's screen as `Term::dump_state` renders it, with the size it was
@@ -185,6 +192,10 @@ fn start_reader(
                         // state, so drop those side channels.
                         let _ = t.take_responses();
                         let _ = t.drain_kitty_images();
+                        let notices = t.take_notices();
+                        // However many in this chunk, one bell: it is
+                        // the same "come and look".
+                        let bell = t.take_bells() > 0;
                         let seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
                         send_event(
                             &events,
@@ -194,6 +205,10 @@ fn start_reader(
                                 bytes: chunk,
                             },
                         );
+                        let bell = bell.then_some(crate::notices::Happened::Bell);
+                        for what in notices.into_iter().map(Into::into).chain(bell) {
+                            send_event(&events, SessionEvent::Notice { pane: id, what });
+                        }
                     }
                     Err(_) => break,
                 }
@@ -498,9 +513,12 @@ impl Pane {
             let _ = t.take_responses();
             let _ = t.drain_kitty_images();
         }
-        // After the replay: only commands this shell runs are history.
+        // After the replay: only commands this shell runs are history, and
+        // only what it does now is news.
         if let Ok(mut t) = term.lock() {
+            let _ = t.take_bells();
             t.record_commands(true);
+            t.record_notices(true);
         }
         let child_slot: ChildSlot = Arc::new(std::sync::Mutex::new(Some(child)));
         let events = Arc::new(std::sync::Mutex::new(events_tx));
@@ -549,7 +567,15 @@ impl Pane {
         term.feed(&entry.screen);
         let _ = term.take_responses();
         let _ = term.drain_kitty_images();
+        let _ = term.take_bells();
         term.record_commands(true);
+        term.record_notices(true);
+        // The screen can't say a command is running; the manifest can, so
+        // one that ran across the swap still reports when it ends.
+        if entry.running_ms > 0 {
+            let cmd = Some(entry.running_cmd.clone()).filter(|c| !c.is_empty());
+            term.set_running_command(Some((entry.running_ms, cmd)));
+        }
         let term = Arc::new(std::sync::Mutex::new(term));
 
         let events = Arc::new(std::sync::Mutex::new(events_tx));
@@ -933,6 +959,26 @@ impl Window {
         self.all_panes().contains(&pane)
     }
 
+    /// The panes a window on this tab has on screen: the zoomed one
+    /// alone, else every tiled pane but a stack's collapsed members; the
+    /// floats while their layer is up. What "looking at" means for a
+    /// notice (`notices`).
+    pub fn shown_panes(&self) -> Vec<PaneId> {
+        let mut v: Vec<PaneId> = match self.zoomed {
+            Some(z) => vec![z],
+            None => self
+                .tree
+                .layout(Rect::new(0, 0, 200, 100))
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect(),
+        };
+        if self.floating_visible {
+            v.extend(self.floating.iter().map(|f| f.pane));
+        }
+        v
+    }
+
     fn is_floating(&self, pane: PaneId) -> bool {
         self.floating.iter().any(|f| f.pane == pane)
     }
@@ -1072,6 +1118,47 @@ impl Session {
     pub fn win_for_mut(&mut self, conn: u64) -> &mut Window {
         let i = self.active_for(conn);
         &mut self.windows[i]
+    }
+
+    /// Whether a window with the keyboard focus has `pane` on screen.
+    pub fn seen(&self, pane: PaneId, notices: &crate::notices::Notices) -> bool {
+        self.client_sizes
+            .keys()
+            .any(|c| notices.is_focused(*c) && self.win_for(*c).shown_panes().contains(&pane))
+    }
+
+    /// Clear the marks of every pane a focused window on this session
+    /// shows: they have been seen.
+    pub fn clear_seen(&self, notices: &crate::notices::Notices) {
+        let shown: Vec<PaneId> = self
+            .client_sizes
+            .keys()
+            .filter(|c| notices.is_focused(**c))
+            .flat_map(|c| self.win_for(*c).shown_panes())
+            .collect();
+        if !shown.is_empty() {
+            notices.clear(&shown);
+        }
+    }
+
+    /// A desktop notice for `pane` of this session, with where it is.
+    pub fn notice_for(
+        &self,
+        pane: PaneId,
+        kind: ply_protocol::NoticeKind,
+    ) -> Option<ply_protocol::Notice> {
+        let wi = self.window_of(pane)?;
+        let w = &self.windows[wi];
+        let index = w.all_panes().iter().position(|p| *p == pane)?;
+        Some(ply_protocol::Notice {
+            session: self.name.clone(),
+            tab: wi as u32,
+            tab_name: w.name.clone(),
+            pane,
+            pane_index: index as u32 + 1,
+            pane_name: self.pane_names.get(&pane).cloned().unwrap_or_default(),
+            kind,
+        })
     }
 
     /// Focus `pane` for this client; the session default follows.
@@ -1438,6 +1525,8 @@ pub struct Mux {
     /// supervisor to take an ended session out of it. Dangling for a bare
     /// `Mux::new`, as in unit tests: an ended session then stays listed.
     me: std::sync::Weak<Mutex<Mux>>,
+    /// Pane marks and desktop notices, across every session.
+    notices: Arc<crate::notices::Notices>,
 }
 
 /// The binary this daemon is running and the socket it listens on: what
@@ -1505,6 +1594,7 @@ impl Mux {
             storage,
             image,
             me: std::sync::Weak::new(),
+            notices: Arc::new(crate::notices::Notices::new()),
         }
     }
 
@@ -1520,6 +1610,17 @@ impl Mux {
 
     pub fn image(&self) -> SelfImage {
         self.image.clone()
+    }
+
+    pub fn notices(&self) -> Arc<crate::notices::Notices> {
+        self.notices.clone()
+    }
+
+    /// Notices that don't read the user's config file (tests).
+    #[cfg(test)]
+    fn with_notices(mut self, notices: crate::notices::Notices) -> Self {
+        self.notices = Arc::new(notices);
+        self
     }
 
     pub fn alloc_pane_id(&self) -> PaneId {
@@ -1624,7 +1725,13 @@ impl Mux {
         // Supervisor: listens for PaneExit and closes the pane in the tree.
         let supervisor_arc = arc.clone();
         let storage = self.storage.clone();
-        tokio::spawn(supervisor(supervisor_arc, self.me.clone(), storage, sup_rx));
+        tokio::spawn(supervisor(
+            supervisor_arc,
+            self.me.clone(),
+            storage,
+            self.notices.clone(),
+            sup_rx,
+        ));
 
         // Periodic scrollback flush so reattach after a daemon crash sees recent
         // output, not just state from the last layout mutation.
@@ -1859,11 +1966,17 @@ impl Mux {
         for (name, saved) in layouts {
             let (events_tx, sup_rx) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
             let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
+            let notices = self.notices.clone();
             let mut take = |id: PaneId, entry: &HandoffPane, panes: &mut HashMap<_, _>| {
                 match Pane::adopt(id, events_tx.clone(), entry) {
                     Ok(p) => {
                         adopted += 1;
                         panes.insert(id, Arc::new(p));
+                        // Its mark, as the old image had it: a finished
+                        // build stays marked across the swap.
+                        if let Some(m) = crate::notices::mark_from_byte(entry.mark) {
+                            notices.set_mark(id, m);
+                        }
                     }
                     Err(e) => {
                         // One bad pane must not take the session with it:
@@ -2419,15 +2532,61 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
     }
 }
 
+/// What a pane's notice becomes (`notices::decide`): a mark when nobody
+/// is looking at the pane, and a desktop notice for one window when
+/// `[notify]` wants one. The config is read before the session is locked.
+async fn on_notice(
+    session: &Arc<Mutex<Session>>,
+    notices: &crate::notices::Notices,
+    pane: PaneId,
+    what: crate::notices::Happened,
+) {
+    use crate::notices::Happened;
+    let cfg = notices.config();
+    if !cfg.enabled {
+        return;
+    }
+    let s = session.lock().await;
+    // Gone, or moved on since (its later notices arrive on its new
+    // session's bus).
+    if s.window_of(pane).is_none() {
+        return;
+    }
+    let seen = s.seen(pane, notices);
+    let attention = !matches!(what, Happened::Done { .. });
+    let due =
+        attention && !seen && cfg.desktop && notices.attention_due(pane, std::time::Instant::now());
+    let v = crate::notices::decide(&cfg, &what, seen, due);
+    if let Some(m) = v.mark {
+        notices.set_mark(pane, m);
+    }
+    if v.desktop
+        && let Some(to) = notices.lead()
+        && let Some(n) = s.notice_for(pane, what.kind())
+    {
+        notices.desktop(to, n);
+    }
+}
+
 async fn supervisor(
     session_arc: Arc<Mutex<Session>>,
     mux: std::sync::Weak<Mutex<Mux>>,
     storage: Arc<Storage>,
+    notices: Arc<crate::notices::Notices>,
     mut rx: broadcast::Receiver<SessionEvent>,
 ) {
     loop {
         match rx.recv().await {
+            Ok(SessionEvent::Notice { pane, what }) => {
+                on_notice(&session_arc, &notices, pane, what).await;
+            }
+            // A focus, tab or zoom change can put a marked pane in front
+            // of someone.
+            Ok(SessionEvent::Layout) => {
+                session_arc.lock().await.clear_seen(&notices);
+            }
             Ok(SessionEvent::PaneExit(id, _)) => {
+                notices.clear(&[id]);
                 let mut s = session_arc.lock().await;
                 // Its last commands go before the pane does.
                 let live = match s.panes.get(&id) {
@@ -2650,7 +2809,10 @@ async fn hot_swap_inner(
             panes,
         });
     }
-    let next_pane_id = mux.lock().await.next_pane.load(Ordering::SeqCst);
+    let (next_pane_id, notices) = {
+        let m = mux.lock().await;
+        (m.next_pane.load(Ordering::SeqCst), m.notices())
+    };
     let manifest_path = crate::handoff::path()?;
     // Holding the `Arc<Pane>`s keeps every master fd open until the exec,
     // whatever closes in the meantime: a number in the manifest must not
@@ -2664,6 +2826,7 @@ async fn hot_swap_inner(
         listen_fd,
         next_pane_id,
         &gathered,
+        &notices,
         key,
     ))
 }
@@ -2756,6 +2919,7 @@ fn freeze_and_exec(
     listen_fd: std::os::fd::RawFd,
     next_pane_id: u64,
     gathered: &[Gathered],
+    notices: &crate::notices::Notices,
     key: Option<crate::keystore::Key>,
 ) -> anyhow::Error {
     use std::os::unix::ffi::OsStrExt;
@@ -2775,6 +2939,10 @@ fn freeze_and_exec(
                 Err(p) => p.into_inner(),
             };
             let (rows, cols) = t.size();
+            let (running_ms, running_cmd) =
+                t.running_command().map_or((0, String::new()), |(ms, cmd)| {
+                    (ms, cmd.unwrap_or_default().to_string())
+                });
             entries.push(Framed(HandoffPane {
                 id: pane.id.0,
                 master_fd: *fd,
@@ -2783,6 +2951,9 @@ fn freeze_and_exec(
                 cols,
                 screen: t.dump_state(),
                 seq: pane.seq.load(Ordering::Acquire),
+                running_ms,
+                running_cmd,
+                mark: crate::notices::mark_to_byte(notices.mark_of(pane.id)),
             }));
             guards.push(t);
         }
@@ -4726,6 +4897,9 @@ mod tests {
                 cols: 40,
                 screen: Vec::new(),
                 seq: 1,
+                running_ms: 0,
+                running_cmd: String::new(),
+                mark: 0,
             })
         };
         let manifest = Manifest {
@@ -4819,6 +4993,9 @@ mod tests {
                 cols: 40,
                 screen: Vec::new(),
                 seq: 1,
+                running_ms: 0,
+                running_cmd: String::new(),
+                mark: 0,
             })
         };
         let manifest = Manifest {
@@ -5203,6 +5380,9 @@ mod tests {
                 cols: 40,
                 screen: b"\x1bcbefore the swap".to_vec(),
                 seq: 7,
+                running_ms: 0,
+                running_cmd: String::new(),
+                mark: 0,
             })
         };
         let manifest = Manifest {
@@ -5250,5 +5430,215 @@ mod tests {
         // first gets the status.
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// A pty whose program runs `script` with `sh` (it waits for a line
+    /// on its stdin first, so the test says when it prints).
+    fn scripted_pty(script: &str) -> (i32, std::process::Child) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        let (mut master, mut slave) = (0, 0);
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        (master, cmd.spawn().unwrap())
+    }
+
+    /// The notice state across a hot-swap, and the rules once adopted:
+    /// a build that was running when the swap came reports its whole time
+    /// and command line when it ends; a mark the old image held comes
+    /// back and clears when a focused window shows its pane; and a bell
+    /// from the pane that window shows marks nothing. Real escape
+    /// sequences, through real ptys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notices_cross_a_swap_and_follow_the_focus() {
+        use crate::notices::{Notices, Push};
+        use ply_protocol::{Mark, NoticeKind};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let (build, other) = (PaneId(1), PaneId(2));
+        let window = |name: &str, pane: PaneId| ply_protocol::WindowSnapshot {
+            name: name.into(),
+            tree: to_wire(&PaneTree::single(pane)),
+            focused: pane,
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            master: false,
+            masters: 1,
+        };
+        let layout = LayoutSnapshot {
+            tree: to_wire(&PaneTree::single(build)),
+            focused: build,
+            cols: 80,
+            rows: 24,
+            pane_names: HashMap::new(),
+            cwds: HashMap::new(),
+            windows: vec![window("1", build), window("2", other)],
+            active: 0,
+            protocol: PROTOCOL_VERSION,
+        };
+        storage.save_layout("work", &layout).unwrap();
+
+        let (mb, mut cb) = scripted_pty(r"read x; printf '\033]133;D;3\033\\'; sleep 30");
+        let (mo, mut co) = scripted_pty(r"read x; printf '\007'; sleep 30");
+        let (wb, wo) = unsafe { (libc::dup(mb), libc::dup(mo)) };
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 40_000;
+        let pane = |id: PaneId, fd, pid, running_ms, mark| {
+            Framed(HandoffPane {
+                id: id.0,
+                master_fd: fd,
+                child_pid: pid,
+                rows: 24,
+                cols: 80,
+                screen: b"\x1bc$ make\r\n".to_vec(),
+                seq: 7,
+                running_ms,
+                running_cmd: if running_ms > 0 {
+                    "make".into()
+                } else {
+                    String::new()
+                },
+                mark,
+            })
+        };
+        let manifest = Manifest {
+            version: "3.18.9".into(),
+            listen_fd: -1,
+            next_pane_id: 3,
+            sessions: vec![Framed(HandoffSession {
+                layout: Vec::new(),
+                name: "work".into(),
+                panes: vec![
+                    pane(build, mb, cb.id() as i32, started, 0),
+                    pane(other, mo, co.id() as i32, 0, 2),
+                ],
+            })],
+        };
+        let mut mux = Mux::new(storage, test_image())
+            .with_notices(Notices::pinned(ply_config::Notify::default()));
+        assert_eq!(mux.adopt_from_manifest(manifest), (2, 1));
+        let notices = mux.notices();
+        let sess = mux.snapshot_handles().pop().unwrap().1;
+        assert_eq!(
+            notices.mark_of(other),
+            Some(Mark::Failed),
+            "the old image's mark"
+        );
+        {
+            let s = sess.lock().await;
+            let t = s.panes[&build].term.lock().unwrap();
+            assert_eq!(t.running_command(), Some((started, Some("make"))));
+        }
+
+        // A window, focused, on tab 2: `other` is seen, its mark goes.
+        let mut rx = notices.subscribe();
+        notices.window_attached(1);
+        notices.set_focus(1, true);
+        {
+            let mut s = sess.lock().await;
+            s.set_client_size(1, 80, 24);
+            assert!(s.set_active(1, 1));
+            s.clear_seen(&notices);
+            assert!(s.seen(other, &notices) && !s.seen(build, &notices));
+        }
+        assert_eq!(notices.mark_of(other), None, "cleared on view");
+
+        // The bell in the pane the window shows: nothing. Wait until its
+        // reader has fed the chunk (and so published the notice) before
+        // the build finishes, so the supervisor sees them in that order.
+        let line = b"\n";
+        assert_eq!(unsafe { libc::write(wo, line.as_ptr().cast(), 1) }, 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let fed = {
+                let s = sess.lock().await;
+                let p = &s.panes[&other];
+                let _t = p.term.lock().unwrap();
+                p.seq.load(Ordering::Acquire) > 7
+            };
+            if fed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the bell never arrived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // The build, in the tab nobody is looking at, ends with exit 3.
+        assert_eq!(unsafe { libc::write(wb, line.as_ptr().cast(), 1) }, 1);
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(Push::Desktop { to, notice }) => break (to, notice),
+                    Ok(Push::Marks) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+        })
+        .await
+        .expect("a desktop notice for the build");
+        assert_eq!(notice.0, 1, "to the one window");
+        let n = notice.1;
+        assert_eq!(
+            (n.session.as_str(), n.tab, n.pane, n.pane_index),
+            ("work", 0, build, 1)
+        );
+        let NoticeKind::Done { exit, secs, cmd } = n.kind else {
+            panic!("{n:?}")
+        };
+        assert_eq!((exit, cmd.as_str()), (Some(3), "make"));
+        assert!(
+            (40..60).contains(&secs),
+            "the time from before the swap: {secs}"
+        );
+        assert_eq!(notices.mark_of(build), Some(Mark::Failed));
+        assert_eq!(
+            notices.mark_of(other),
+            None,
+            "the seen pane's bell marked nothing"
+        );
+
+        // Showing the build's tab clears it.
+        {
+            let mut s = sess.lock().await;
+            assert!(s.set_active(1, 0));
+            s.clear_seen(&notices);
+        }
+        assert!(notices.marks().is_empty());
+        unsafe {
+            libc::close(wb);
+            libc::close(wo);
+        }
+        for c in [&mut cb, &mut co] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }

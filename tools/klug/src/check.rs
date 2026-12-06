@@ -166,8 +166,10 @@ fn bundles(name: &str) -> (&'static [&'static str], &'static [&'static str]) {
 /// tatamid restores its layout from state.json (tatamid signals.rs) and
 /// the windows are other apps'; Pluck's daemon comes back on its store, as
 /// on every upgrade (install.sh `daemon restart`); Kludge's server restart
-/// ends its sessions (install.sh `migrate_move`: "unsaved editor buffers
-/// are lost").
+/// ends its sessions (install.sh `decide_restart`: "unsaved editor buffers
+/// are lost"), so its default is no. Since kludge 8.11.1 its installer
+/// leaves a server with sessions running under klug and this question is
+/// the one place it is asked.
 pub fn restart_cost(name: &str) -> (bool, &'static str) {
     match name {
         "ermine" => (true, "it reopens where it was; private tabs close"),
@@ -1105,7 +1107,7 @@ fn restart(
             How::Command(argv) => match ctx.probe.run_bounded(argv, &env, QUIT_LIMIT * 2) {
                 Some(_) => Ok(format!("{}: restarted (`{}`)", c.name, shown(argv, h))),
                 None => Err(format!(
-                    "`{}` did not finish within {}s",
+                    "`{}` failed or did not finish within {}s",
                     shown(argv, h),
                     (QUIT_LIMIT * 2).as_secs()
                 )),

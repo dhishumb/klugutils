@@ -146,6 +146,17 @@ struct State {
     at_prompt: bool,
     /// Bell strikes since the GUI last consumed them — used to drive visual bell.
     bell_pending: u32,
+    /// Opt-in queue of what the program wants the user told (`Notice`):
+    /// the daemon's terms turn it on and drain it after every feed; the
+    /// GUI's replicas leave it off.
+    notices: Option<Vec<Notice>>,
+    /// The command running since its `OSC 133 C`: Unix ms at the `C`, and
+    /// its command line when known. Taken by the `D` that ends it, so a
+    /// second `D` (or one with no `C`, as at a shell's first prompt) says
+    /// nothing. A hot-swap carries it to the next image's term.
+    running: Option<(u64, Option<String>)>,
+    /// A kitty notification (`OSC 99`) still arriving in chunks (`d=0`).
+    osc99: Option<Osc99>,
 
     /// Monotonically bumped every time visible content changes. Renderers can
     /// cache shaped output against this and skip reshape on blink-only frames.
@@ -296,6 +307,126 @@ pub struct FinishedCommand {
     pub dest: Option<String>,
     pub cmd: String,
     pub exit: Option<i32>,
+}
+
+/// Most notices a term holds between drains; past it the oldest go.
+const NOTICES_CAP: usize = 64;
+/// A notice's title or body is cut to this many chars: it is a line on a
+/// tab and a desktop banner, not a document.
+const NOTICE_TEXT_MAX: usize = 240;
+
+/// What a pane's program wants the user told, for `take_notices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A command ran from its `OSC 133 C` to its `D`: its exit status,
+    /// how long it took, and its command line when the shell said.
+    Done {
+        exit: Option<i32>,
+        ms: u64,
+        cmd: Option<String>,
+    },
+    /// A program asked for attention with words: `OSC 9 ; text` (iTerm2),
+    /// `OSC 777 ; notify ; title ; body` (rxvt, Ghostty), or `OSC 99`
+    /// (kitty). Either part may be empty.
+    Message { title: String, body: String },
+}
+
+/// A kitty notification being put together from its chunks.
+#[derive(Debug, Clone, Default)]
+struct Osc99 {
+    id: String,
+    title: String,
+    body: String,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A program's notice text, made safe to put on a tab or in a desktop
+/// banner: control characters and runs of whitespace become one space,
+/// and it is cut to `NOTICE_TEXT_MAX` chars.
+fn notice_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    let mut space = false;
+    for c in raw.chars() {
+        if c.is_control() || c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if n >= NOTICE_TEXT_MAX {
+            break;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+            n += 1;
+        }
+        out.push(c);
+        n += 1;
+    }
+    out
+}
+
+/// OSC params from `from` on, joined back with the `;` vte split them on:
+/// a notice's text may contain one.
+fn osc_text(params: &[&[u8]], from: usize) -> String {
+    let parts: Vec<String> = params
+        .iter()
+        .skip(from)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    notice_text(&parts.join(";"))
+}
+
+/// ConEmu's `OSC 9 ; N ; …` commands (`9;4` is a progress bar, which
+/// several CLIs send many times a second) share the code with iTerm2's
+/// notification; a small number first is ConEmu's, anything else text.
+fn conemu_osc9(first: &[u8]) -> bool {
+    !first.is_empty()
+        && first.len() <= 2
+        && first.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(first)
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|n| (1..=12).contains(&n))
+}
+
+/// Standard base64 (padded or not), for kitty's `e=1` payloads. `None`
+/// for anything that isn't.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= val(c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Whether input is the terminal answering a query rather than a key:
@@ -976,6 +1107,9 @@ impl Term {
                 c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
+                notices: None,
+                running: None,
+                osc99: None,
                 revision: 0,
                 pending_response: Vec::new(),
                 palette_fg_rgb: [0xdc, 0xdc, 0xdc],
@@ -1536,6 +1670,36 @@ impl Term {
         {
             st.input_at = Some((abs - a, st.cursor.col));
         }
+    }
+
+    /// Start (or stop) queueing what the program wants the user told
+    /// (`Notice`), for `take_notices`. Off by default: the GUI's replicas
+    /// never drain it; the daemon's terms do, after every feed.
+    pub fn record_notices(&mut self, on: bool) {
+        self.state.notices = on.then(Vec::new);
+    }
+
+    /// The notices since the last call, oldest first.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        self.state
+            .notices
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// The command running since its `OSC 133 C`, if one is: Unix ms at
+    /// the `C`, and its command line when the shell gave it. A hot-swap
+    /// hands it to the next image, whose term is rebuilt from the screen
+    /// alone and would otherwise not know a command was running.
+    pub fn running_command(&self) -> Option<(u64, Option<&str>)> {
+        self.state.running.as_ref().map(|(t, c)| (*t, c.as_deref()))
+    }
+
+    /// Say a command has been running since `started_ms` Unix ms (see
+    /// `running_command`); its `D` then reports how long it took.
+    pub fn set_running_command(&mut self, running: Option<(u64, Option<String>)>) {
+        self.state.running = running;
     }
 
     /// The commands finished since the last call, oldest first.
@@ -2858,6 +3022,72 @@ where
     }
 }
 
+impl State {
+    /// Queue `n` for `take_notices` when the queue is on.
+    fn push_notice(&mut self, n: Notice) {
+        if let Some(q) = self.notices.as_mut() {
+            if q.len() >= NOTICES_CAP {
+                q.remove(0);
+            }
+            q.push(n);
+        }
+    }
+
+    /// kitty's notification protocol, the part a terminal needs to show
+    /// one: `i` (id), `d` (0 = more chunks follow), `p` (`title` or
+    /// `body`; queries and other payload types are ignored) and `e` (1 =
+    /// base64 payload). Chunks with the same id add up until `d=1`.
+    fn osc99(&mut self, params: &[&[u8]]) {
+        let meta = String::from_utf8_lossy(params[1]).into_owned();
+        let mut id = String::new();
+        let mut done = true;
+        let mut part = "title".to_string();
+        let mut b64 = false;
+        for kv in meta.split(':') {
+            match kv.split_once('=') {
+                Some(("i", v)) => id = v.to_string(),
+                Some(("d", v)) => done = v != "0",
+                Some(("p", v)) => part = v.to_string(),
+                Some(("e", v)) => b64 = v == "1",
+                _ => {}
+            }
+        }
+        let raw = params
+            .iter()
+            .skip(2)
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect::<Vec<_>>()
+            .join(";");
+        let text = if b64 {
+            base64_decode(raw.trim())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        } else {
+            raw
+        };
+        if self.osc99.as_ref().is_some_and(|p| p.id != id) {
+            self.osc99 = None;
+        }
+        let pending = self.osc99.get_or_insert_with(|| Osc99 {
+            id,
+            ..Default::default()
+        });
+        // A title or body sent in chunks can't grow without bound.
+        let room = |s: &String| s.len() < NOTICE_TEXT_MAX * 4;
+        match part.as_str() {
+            "title" if room(&pending.title) => pending.title.push_str(&text),
+            "body" if room(&pending.body) => pending.body.push_str(&text),
+            _ => {}
+        }
+        if done && let Some(p) = self.osc99.take() {
+            let (title, body) = (notice_text(&p.title), notice_text(&p.body));
+            if !title.is_empty() || !body.is_empty() {
+                self.push_notice(Notice::Message { title, body });
+            }
+        }
+    }
+}
+
 impl Perform for State {
     fn print(&mut self, c: char) {
         let c = if self.g0_charset == Charset::DecSpecialGraphics {
@@ -3197,6 +3427,7 @@ impl Perform for State {
                     if self.finished.is_some() {
                         self.command_cwd = self.cwd.clone();
                     }
+                    self.running = Some((now_ms(), self.last_command.clone()));
                 }
                 b'D' => {
                     self.marks.push((abs, b'D'));
@@ -3204,6 +3435,13 @@ impl Perform for State {
                         .get(2)
                         .and_then(|e| std::str::from_utf8(e).ok())
                         .and_then(|e| e.trim().parse::<i32>().ok());
+                    if let Some((t0, cmd)) = self.running.take() {
+                        self.push_notice(Notice::Done {
+                            exit: self.last_exit,
+                            ms: now_ms().saturating_sub(t0),
+                            cmd,
+                        });
+                    }
                     let open = std::mem::take(&mut self.command_open);
                     if open
                         && let Some(log) = self.finished.as_mut()
@@ -3232,6 +3470,39 @@ impl Perform for State {
             if self.marks.len() > 4096 {
                 self.marks.drain(..self.marks.len() - 4096);
             }
+            return;
+        }
+        // OSC 9 (iTerm2): `9 ; text`, a program asking to be noticed —
+        // unless it is one of ConEmu's numbered commands.
+        if code == b"9" {
+            if !conemu_osc9(params[1]) {
+                let body = osc_text(params, 1);
+                if !body.is_empty() {
+                    self.push_notice(Notice::Message {
+                        title: String::new(),
+                        body,
+                    });
+                }
+            }
+            return;
+        }
+        // OSC 777 (rxvt-unicode, Ghostty): `777 ; notify ; title ; body`.
+        if code == b"777" {
+            if params[1] == b"notify" {
+                let title = params
+                    .get(2)
+                    .map(|t| notice_text(&String::from_utf8_lossy(t)))
+                    .unwrap_or_default();
+                let body = osc_text(params, 3);
+                if !title.is_empty() || !body.is_empty() {
+                    self.push_notice(Notice::Message { title, body });
+                }
+            }
+            return;
+        }
+        // OSC 99 (kitty): `99 ; key=value:… ; payload`, possibly in chunks.
+        if code == b"99" {
+            self.osc99(params);
             return;
         }
         // OSC 10/11/12 with `?` ask the terminal to report its fg/bg/cursor
@@ -3509,6 +3780,138 @@ mod tests {
         assert_eq!(t.link_at(0, 0), Some("https://x.test/a"));
         assert_eq!(t.link_at(0, 3), Some("https://x.test/a"));
         assert_eq!(t.link_at(0, 5), None);
+    }
+
+    fn noticing() -> Term {
+        let mut t = Term::new(4, 40);
+        t.record_notices(true);
+        t
+    }
+
+    /// A `C` starts the clock and the `D` reports exit, time and command
+    /// line, once; a `D` with no `C` before it (a shell's first prompt,
+    /// an empty Enter) and a second `D` say nothing.
+    #[test]
+    fn osc133_d_reports_the_command_that_finished() {
+        let mut t = noticing();
+        t.feed(b"\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ ");
+        assert!(t.take_notices().is_empty(), "no C, no command");
+        t.feed(b"\x1b]133;C;cmdline_url=cargo%20test\x1b\\");
+        let (started, cmd) = t.running_command().expect("running after C");
+        assert_eq!(cmd, Some("cargo test"));
+        // As if it had started 75 s ago.
+        t.set_running_command(Some((started - 75_000, Some("cargo test".into()))));
+        t.feed(b"out\r\n\x1b]133;D;1\x1b\\\x1b]133;D;1\x1b\\");
+        let n = t.take_notices();
+        assert_eq!(n.len(), 1, "{n:?}");
+        let Notice::Done { exit, ms, cmd } = &n[0] else {
+            panic!("{n:?}")
+        };
+        assert_eq!((*exit, cmd.as_deref()), (Some(1), Some("cargo test")));
+        assert!((75_000..80_000).contains(ms), "{ms}");
+        assert!(t.running_command().is_none());
+        assert!(t.take_notices().is_empty(), "drained");
+        // A bare C: no command line, still timed.
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\\x1b]133;D;0\x1b\\");
+        assert!(matches!(
+            t.take_notices().as_slice(),
+            [Notice::Done { exit: Some(0), .. }]
+        ));
+    }
+
+    /// The GUI's replicas parse the same bytes and must not queue a thing.
+    #[test]
+    fn notices_are_off_unless_asked_for() {
+        let mut t = Term::new(4, 40);
+        t.feed(b"\x1b]133;C\x1b\\\x1b]133;D;0\x1b\\\x1b]9;hi\x07\x07");
+        assert!(t.take_notices().is_empty());
+        assert_eq!(t.take_bells(), 1, "the bell still counts for the flash");
+        // A BEL that ends an OSC (every shell's title update) is not one.
+        t.feed(b"\x1b]0;~/src\x07\x1b]2;vim\x07");
+        assert_eq!(t.take_bells(), 0);
+    }
+
+    #[test]
+    fn osc9_is_a_notice_but_conemu_commands_are_not() {
+        let mut t = noticing();
+        t.feed(b"\x1b]9;Claude needs your permission; to run ls\x07");
+        assert_eq!(
+            t.take_notices(),
+            vec![Notice::Message {
+                title: String::new(),
+                body: "Claude needs your permission; to run ls".into()
+            }]
+        );
+        // Progress bars and the other numbered ConEmu commands.
+        t.feed(b"\x1b]9;4;1;50\x07\x1b]9;4;0\x1b\\\x1b]9;1;500\x07\x1b]9;\x07");
+        assert!(t.take_notices().is_empty());
+        // A number past ConEmu's is text.
+        t.feed(b"\x1b]9;42\x07");
+        assert_eq!(t.take_notices().len(), 1);
+    }
+
+    #[test]
+    fn osc777_notify_has_a_title_and_body() {
+        let mut t = noticing();
+        t.feed(b"\x1b]777;notify;Claude Code;Claude is waiting for your input\x1b\\");
+        t.feed(b"\x1b]777;preexec\x07\x1b]777;notify;;\x07");
+        assert_eq!(
+            t.take_notices(),
+            vec![Notice::Message {
+                title: "Claude Code".into(),
+                body: "Claude is waiting for your input".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn osc99_assembles_chunks_and_decodes_base64() {
+        let mut t = noticing();
+        // One shot: the payload is the title by default.
+        t.feed(b"\x1b]99;;Build finished\x1b\\");
+        // Chunked: title, then body, done on the last.
+        t.feed(b"\x1b]99;i=1:d=0;Hello\x1b\\\x1b]99;i=1:d=0:p=body;from \x1b\\");
+        assert_eq!(t.take_notices().len(), 1, "the chunked one isn't done yet");
+        t.feed(b"\x1b]99;i=1:p=body;kitty\x1b\\");
+        // Base64: "Done"; and a query, which is not a notice.
+        t.feed(b"\x1b]99;e=1;RG9uZQ==\x1b\\\x1b]99;i=2:p=?;\x1b\\");
+        assert_eq!(
+            t.take_notices(),
+            vec![
+                Notice::Message {
+                    title: "Hello".into(),
+                    body: "from kitty".into()
+                },
+                Notice::Message {
+                    title: "Done".into(),
+                    body: String::new()
+                },
+            ]
+        );
+    }
+
+    /// Escapes and newlines in a program's text can't reach a tab or a
+    /// banner, and it can't be a novel.
+    #[test]
+    fn notice_text_is_one_short_clean_line() {
+        let mut t = noticing();
+        t.feed(b"\x1b]9;  a\tb  \xc2\x85c\x1b[31m\x07");
+        let long = format!("\x1b]9;{}\x07", "x".repeat(5000));
+        t.feed(long.as_bytes());
+        let n = t.take_notices();
+        let Notice::Message { body, .. } = &n[0] else {
+            panic!()
+        };
+        // vte drops C0 controls inside an OSC and ends it at the ESC, so
+        // the tab and the CSI never reach it; a C1 control (NEL) does,
+        // and spaces fold.
+        assert_eq!(body, "ab c");
+        let Notice::Message { body, .. } = &n[1] else {
+            panic!()
+        };
+        assert_eq!(body.chars().count(), NOTICE_TEXT_MAX);
+        assert_eq!(base64_decode("aGk"), Some(b"hi".to_vec()));
+        assert_eq!(base64_decode("a"), None);
     }
 
     #[test]

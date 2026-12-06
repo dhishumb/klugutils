@@ -55,6 +55,82 @@ fn w(e: std::io::Error) -> String {
     e.to_string()
 }
 
+// ------------------------------------------------------ a locked keychain
+
+/// What a run does about the login keychain's lock before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// Unlocked, or macOS doesn't say: go on.
+    Go,
+    /// Locked, with a person at the terminal: unlock it there first.
+    Unlock,
+    /// Locked and nobody to ask: start nothing.
+    Stop,
+}
+
+/// A locked login keychain makes macOS show a password window for every
+/// step that uses it (git's credential helper, codesign, each product's
+/// own keys), and they queue up. So it is settled before the run starts.
+pub fn lock_plan(locked: Option<bool>, terminal: bool) -> Lock {
+    match (locked, terminal) {
+        (Some(true), true) => Lock::Unlock,
+        (Some(true), false) => Lock::Stop,
+        _ => Lock::Go,
+    }
+}
+
+/// Why a run with nobody at the terminal starts nothing.
+pub const LOCKED_STOP: &str = "the login keychain is locked, so nothing was started: macOS would show a password window for every step. Unlock it (`security unlock-keychain`: one password, in the terminal) and run this again";
+
+/// Why a run stops when the unlock at the terminal did not take.
+pub const STILL_LOCKED: &str = "the login keychain is still locked, so nothing was started. `security unlock-keychain` asks its password again; then run this again";
+
+/// Settles the login keychain's lock before a run that uses the Keychain.
+/// Some(why) means stop. At a terminal a locked keychain is unlocked by
+/// `security unlock-keychain`, which asks the password itself on the
+/// terminal: klug never sees it. Not on other systems or in a scratch run.
+pub fn unlocked_first(ctx: &Ctx, out: &mut dyn Write) -> Result<Option<String>> {
+    if !cfg!(target_os = "macos") || ctx.os != "macos" || layout::scratch(ctx) {
+        return Ok(None);
+    }
+    let Ok(path) = keychain::login_keychain() else {
+        return Ok(None);
+    };
+    let Ok(kc) = Keychain::open(&path) else {
+        return Ok(None);
+    };
+    match lock_plan(kc.locked(), ctx.answers.terminal()) {
+        Lock::Go => Ok(None),
+        Lock::Stop => Ok(Some(LOCKED_STOP.to_string())),
+        Lock::Unlock => {
+            writeln!(
+                out,
+                "  keychain: the login keychain is locked. Unlocking it here takes one password (usually your Mac login password) and keeps macOS from showing password windows during this run."
+            )
+            .map_err(w)?;
+            out.flush().map_err(w)?;
+            let ok = std::process::Command::new("/usr/bin/security")
+                .arg("unlock-keychain")
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return Ok(Some(STILL_LOCKED.to_string()));
+            }
+            if kc.locked() == Some(true) {
+                writeln!(
+                    out,
+                    "  keychain: macOS took the password but still reports it locked; going on"
+                )
+                .map_err(w)?;
+            } else {
+                writeln!(out, "  keychain: unlocked").map_err(w)?;
+            }
+            Ok(None)
+        }
+    }
+}
+
 // ------------------------------------------------------------ the password
 
 /// Whether this run asks the password: macOS, not a scratch run, a person
@@ -686,11 +762,7 @@ impl Scope {
         }
         let need: BTreeSet<String> = self.untrusted.difference(&self.covered).cloned().collect();
         if !need.is_empty() {
-            v.push(format!(
-                "keychain: {t}: macOS will ask once for {} when {t} next uses {}; click Always Allow, not Allow (nothing is wrong; later updates will not ask)",
-                join(&need),
-                if need.len() == 1 { "it" } else { "them" }
-            ));
+            v.push(untrusted_line(t, &need.into_iter().collect::<Vec<_>>()));
         }
         for f in &self.failed {
             v.push(format!("keychain: {t}: {f}"));
@@ -701,6 +773,459 @@ impl Scope {
 
 fn join(items: &BTreeSet<String>) -> String {
     items.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
+// ------------------------------------------------------------ what is owed
+
+/// The one command that settles what a run without the password left
+/// owed (0.11.0).
+pub const FIX: &str = "./klug grant --fix";
+
+/// One installed build klug may grant: signed with klug's identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Build {
+    pub path: PathBuf,
+    pub id: String,
+    pub cdhash: String,
+}
+
+impl Build {
+    fn who(&self) -> String {
+        format!("{} ({})", self.id, &self.cdhash[..self.cdhash.len().min(8)])
+    }
+
+    fn pid(&self) -> String {
+        format!("cdhash:{}", self.cdhash)
+    }
+}
+
+/// One of a product's items as found: its partition list, which installed
+/// builds its access list trusts (indices into the builds), whether
+/// `security` can name it alone, and what it trusts (for `--list`).
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub item: Item,
+    pub partitions: Option<Vec<String>>,
+    pub trusts: Vec<usize>,
+    pub writable: bool,
+    pub requirements: Vec<String>,
+}
+
+/// One item's grant: the whole new list, the IDs it adds, for whom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub item: Item,
+    pub list: Vec<String>,
+    pub adds: Vec<String>,
+    pub who: Vec<String>,
+}
+
+/// What one product's installed builds are owed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Owed {
+    pub tenant: String,
+    pub wanted: Wanted,
+    /// Items a trusted installed build may not read yet: the password
+    /// adds it.
+    pub due: Vec<Due>,
+    /// Items every installed build their access list trusts may read.
+    pub allowed: Vec<String>,
+    /// Items whose access list trusts no installed build (an older
+    /// certificate only). The password cannot add a trusted app (a
+    /// scratch keychain, macOS 27, 2026-12-06: errSecAuthFailed for the
+    /// right password), so only one Always Allow fixes each.
+    pub untrusted: Vec<String>,
+    /// What could not be read or written.
+    pub failed: Vec<String>,
+}
+
+impl Owed {
+    /// The names of the items due.
+    pub fn due_names(&self) -> String {
+        self.due
+            .iter()
+            .map(|d| d.item.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// What `builds` are owed by `seen`, one product's items. No builds (the
+/// product isn't installed here) owe nothing.
+pub fn owed_of(tenant: &str, builds: &[Build], seen: &[Seen]) -> Owed {
+    let mut o = Owed {
+        tenant: tenant.to_string(),
+        ..Owed::default()
+    };
+    if builds.is_empty() {
+        return o;
+    }
+    for s in seen {
+        let name = s.item.name();
+        if s.trusts.is_empty() {
+            o.untrusted.push(name);
+            continue;
+        }
+        // No partition list: no partition check (macOS writes one, with
+        // the first reader's cdhash, at its first read).
+        let Some(list) = &s.partitions else {
+            o.allowed.push(name);
+            continue;
+        };
+        let mut adds: Vec<String> = Vec::new();
+        let mut who: Vec<String> = Vec::new();
+        for &i in &s.trusts {
+            let Some(b) = builds.get(i) else { continue };
+            let pid = b.pid();
+            if !list.contains(&pid) && !adds.contains(&pid) {
+                adds.push(pid);
+                who.push(b.who());
+            }
+        }
+        if adds.is_empty() {
+            o.allowed.push(name);
+        } else if !s.writable {
+            o.failed.push(format!(
+                "{name}: left alone (another internet password has the same server, account, protocol, port and path)"
+            ));
+        } else {
+            let add: Vec<&str> = adds.iter().map(String::as_str).collect();
+            o.due.push(Due {
+                item: s.item.clone(),
+                list: keychain::with_partitions(list, &add),
+                adds,
+                who,
+            });
+        }
+    }
+    o
+}
+
+/// Where a product's builds are installed: its binaries and apps (links
+/// followed), and every program in an app's `Contents/MacOS`.
+pub fn build_paths(ctx: &Ctx, t: &Tenant, app_dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if let Ok(c) = p.canonicalize()
+            && !v.contains(&c)
+        {
+            v.push(c);
+        }
+    };
+    for p in t.binaries.iter().chain(&t.apps) {
+        let p = layout::path(ctx, p, app_dir);
+        if p.is_dir() {
+            let mut inside: Vec<PathBuf> = std::fs::read_dir(p.join("Contents/MacOS"))
+                .map(|d| d.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            inside.sort();
+            add(p);
+            for i in inside.into_iter().filter(|i| i.is_file()) {
+                add(i);
+            }
+        } else if p.exists() {
+            add(p);
+        }
+    }
+    v
+}
+
+/// The installed builds signed with `leaf` (others, scripts and foreign
+/// builds, are never granted), with their code for the access checks. A
+/// bundle and its main program are one build (one cdhash).
+fn installed(ctx: &Ctx, t: &Tenant, app_dir: &Path, leaf: &str) -> (Vec<Build>, Vec<Code>) {
+    let (mut builds, mut codes): (Vec<Build>, Vec<Code>) = (Vec::new(), Vec::new());
+    for path in build_paths(ctx, t, app_dir) {
+        let Ok(code) = Code::open(&path) else {
+            continue;
+        };
+        if code.check_leaf(leaf).is_err() {
+            continue;
+        }
+        let Ok((id, cdhash)) = code.info() else {
+            continue;
+        };
+        if builds.iter().any(|b| b.cdhash == cdhash) {
+            continue;
+        }
+        builds.push(Build { path, id, cdhash });
+        codes.push(code);
+    }
+    (builds, codes)
+}
+
+/// `t`'s items in `kc`, as [`Seen`] against `codes` (attributes and access
+/// only: no password, no secret, no dialog).
+fn seen_of(kc: &Keychain, t: &Tenant, codes: &[Code]) -> (Vec<Seen>, Vec<String>) {
+    let (mut seen, mut failed) = (Vec::new(), Vec::new());
+    let found = match kc.find(&Wanted::of(t)) {
+        Ok(f) => f,
+        Err(e) => return (seen, vec![format!("could not read the Keychain ({e})")]),
+    };
+    for f in found {
+        let access = match f.access() {
+            Ok(a) => a,
+            Err(e) => {
+                failed.push(format!("{}: {e}", f.item.name()));
+                continue;
+            }
+        };
+        let trusts = (0..codes.len())
+            .filter(|&i| access.trusts(&codes[i]))
+            .collect();
+        let writable = f.item.kind == Kind::Generic || matches!(kc.internet_alike(&f.item), Ok(1));
+        seen.push(Seen {
+            requirements: access.requirements(),
+            item: f.item,
+            partitions: access.partitions,
+            trusts,
+            writable,
+        });
+    }
+    (seen, failed)
+}
+
+/// What each of `tenants`' installed builds is owed by its items in `kc`.
+pub fn survey(
+    ctx: &Ctx,
+    kc: &Keychain,
+    m: &Manifest,
+    app_dir: &Path,
+    leaf: &str,
+    tenants: &[String],
+) -> Vec<Owed> {
+    let mut v = Vec::new();
+    for n in tenants {
+        let Ok(t) = m.get(n) else { continue };
+        if !t.has_keychain_items() {
+            continue;
+        }
+        let (builds, codes) = installed(ctx, t, app_dir, leaf);
+        let (seen, failed) = seen_of(kc, t, &codes);
+        let mut o = owed_of(n, &builds, &seen);
+        o.wanted = Wanted::of(t);
+        if !builds.is_empty() {
+            o.failed.extend(failed);
+        }
+        v.push(o);
+    }
+    v
+}
+
+/// Writes every due item's list with `security -i` and reads them back:
+/// what to say, and whether every one took.
+fn grant_owed(keychain: &Path, password: &str, owed: &[Owed]) -> (Vec<String>, bool) {
+    let (mut lines, mut all) = (Vec::new(), true);
+    for o in owed.iter().filter(|o| !o.due.is_empty()) {
+        let todo: Vec<(Item, Vec<String>, Vec<String>)> = o
+            .due
+            .iter()
+            .map(|d| (d.item.clone(), d.list.clone(), d.adds.clone()))
+            .collect();
+        let (granted, failed, why) = write_lists(keychain, password, &todo, &o.wanted);
+        let mut who: Vec<String> = Vec::new();
+        for d in &o.due {
+            for w in &d.who {
+                if !who.contains(w) {
+                    who.push(w.clone());
+                }
+            }
+        }
+        if !granted.is_empty() {
+            lines.push(format!(
+                "keychain: {}: granted {} to {} (no Keychain dialog for {})",
+                o.tenant,
+                join(&granted),
+                who.join(", "),
+                if granted.len() == 1 { "it" } else { "them" }
+            ));
+        }
+        if !failed.is_empty() {
+            all = false;
+            lines.push(format!(
+                "keychain: {}: could not grant {} ({why})",
+                o.tenant,
+                join(&failed)
+            ));
+        }
+    }
+    (lines, all)
+}
+
+/// Sets each item's new list with `security -i`, then reads every list
+/// back: (granted, not granted, why). An item counts as granted when its
+/// list now holds every ID of its third field.
+fn write_lists(
+    keychain: &Path,
+    password: &str,
+    todo: &[(Item, Vec<String>, Vec<String>)],
+    wanted: &Wanted,
+) -> (BTreeSet<String>, BTreeSet<String>, String) {
+    let mut lines = Vec::new();
+    let mut why = Vec::new();
+    for (item, list, _) in todo {
+        match SecurityLine::partitions(item, list, keychain) {
+            Ok(l) => lines.push(l),
+            Err(e) => why.push(e),
+        }
+    }
+    match keychain::run_security(&lines, password) {
+        Ok(r) => {
+            let f = keychain::write_failure(&r);
+            if !f.is_empty() {
+                why.push(f);
+            }
+        }
+        Err(e) => why.push(e),
+    }
+    let now = Keychain::open(keychain).and_then(|kc| kc.find(wanted));
+    let (mut granted, mut failed) = (BTreeSet::new(), BTreeSet::new());
+    for (item, _, must) in todo {
+        let ok = now.as_ref().is_ok_and(|found| {
+            found.iter().any(|f| {
+                f.item == *item
+                    && f.access()
+                        .ok()
+                        .and_then(|a| a.partitions)
+                        .is_some_and(|l| must.iter().all(|p| l.contains(p)))
+            })
+        });
+        if ok {
+            granted.insert(item.name());
+        } else {
+            failed.insert(item.name());
+        }
+    }
+    if why.is_empty() {
+        why.push("the list did not change".to_string());
+    }
+    (granted, failed, why.join("; "))
+}
+
+/// What the ending says for a product whose installed build may not read
+/// its items yet, when the run had no password: one command fixes it
+/// before macOS asks.
+pub fn owed_line(o: &Owed) -> String {
+    format!(
+        "keychain: {}: its installed build may not read {} yet, so macOS would ask when {} next reads {}; run `{FIX}` in a terminal before that (your login password once, no dialog)",
+        o.tenant,
+        o.due_names(),
+        o.tenant,
+        if o.due.len() == 1 { "it" } else { "them" }
+    )
+}
+
+/// What the ending says for items that trust only an older certificate:
+/// the one case the password can't fix.
+pub fn untrusted_line(tenant: &str, items: &[String]) -> String {
+    format!(
+        "keychain: {tenant}: {} {} only an older certificate, so macOS will ask once when {tenant} next reads {}: click Always Allow, not Allow (the password can't do this one; after it, updates grant {} with no dialog)",
+        items.join(", "),
+        if items.len() == 1 { "trusts" } else { "trust" },
+        if items.len() == 1 { "it" } else { "them" },
+        if items.len() == 1 { "it" } else { "them" },
+    )
+}
+
+/// After a run's installers (update, setup, install): every installed
+/// build of `tenants` that may not read its items yet (built by a run
+/// that had no password, or a program its installer didn't send) gets
+/// them with the run's password; with none, the password is asked once
+/// when `may_ask` and a person is at the terminal; else the ending says
+/// the one command that settles it. Silent when nothing is owed.
+pub fn settle(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    m: &Manifest,
+    reg: &Registry,
+    tenants: &[String],
+    grants: Option<&Grants>,
+    may_ask: bool,
+) {
+    if !cfg!(target_os = "macos") || ctx.os != "macos" || layout::scratch(ctx) {
+        return;
+    }
+    let name = m.identity();
+    let Some(leaf) = ctx.probe.identity_sha1(&name) else {
+        return;
+    };
+    let Ok(path) = keychain::login_keychain() else {
+        return;
+    };
+    let Ok(kc) = Keychain::open(&path) else {
+        return;
+    };
+    let (app_dir, _) = layout::app_dir(ctx, m, reg);
+    let owed: Vec<Owed> = survey(ctx, &kc, m, &app_dir, &leaf, tenants)
+        .into_iter()
+        .filter(|o| !o.due.is_empty())
+        .collect();
+    if owed.is_empty() {
+        return;
+    }
+    let asked;
+    let (keychain, pw): (&Path, &str) = match grants {
+        Some(g) => (g.shared.keychain.as_path(), g.shared.password.as_str()),
+        None if may_ask && ctx.answers.terminal() => {
+            let _ = writeln!(
+                out,
+                "  keychain: {} may not read {} Keychain items yet (installed by a run without your password)",
+                owed.iter()
+                    .map(|o| o.tenant.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if owed.len() == 1 { "its" } else { "their" }
+            );
+            let key = Some((leaf.as_str(), name.as_str()));
+            let as_before = format!("`{FIX}` grants them later");
+            match ask_checked_or(
+                ctx,
+                out,
+                PROMPT,
+                &kc,
+                key,
+                &items_of(m, tenants),
+                &as_before,
+            ) {
+                Some((p, _)) => {
+                    asked = p;
+                    (path.as_path(), asked.as_str())
+                }
+                None => {
+                    owed_needs(ctx, &owed);
+                    return;
+                }
+            }
+        }
+        None => {
+            owed_needs(ctx, &owed);
+            return;
+        }
+    };
+    let (lines, all) = grant_owed(keychain, pw, &owed);
+    for l in &lines {
+        let _ = writeln!(out, "  {l}");
+    }
+    if !all {
+        let mut run = ctx.run.borrow_mut();
+        for l in lines.iter().filter(|l| l.contains("could not grant")) {
+            run.need(l.strip_prefix("keychain: ").unwrap_or(l));
+        }
+        run.next(crate::summary::NEXT_KEYCHAIN, FIX);
+    }
+}
+
+/// Into the ending: each product owed, and the one command.
+fn owed_needs(ctx: &Ctx, owed: &[Owed]) {
+    let mut run = ctx.run.borrow_mut();
+    for o in owed {
+        let l = owed_line(o);
+        run.need(l.strip_prefix("keychain: ").unwrap_or(&l));
+    }
+    run.next(
+        crate::summary::NEXT_KEYCHAIN,
+        &format!("{FIX}   (in a terminal: your login password once, no Keychain dialog)"),
+    );
 }
 
 // ------------------------------------------------------------ the service
@@ -964,7 +1489,12 @@ impl Shared {
         }
         let mut lines = Vec::new();
         if !todo.is_empty() {
-            let (granted, failed, why) = self.write(&todo, &pid, &scope.wanted);
+            let todo: Vec<(Item, Vec<String>, Vec<String>)> = todo
+                .into_iter()
+                .map(|(i, l)| (i, l, vec![pid.clone()]))
+                .collect();
+            let (granted, failed, why) =
+                write_lists(&self.keychain, &self.password, &todo, &scope.wanted);
             if !granted.is_empty() {
                 lines.push(format!("klug grant: {who}: granted {}", join(&granted)));
             }
@@ -992,55 +1522,6 @@ impl Shared {
             ));
         }
         lines
-    }
-
-    /// Sets each item's new list with `security -i`, then reads every
-    /// list back: (granted, not granted, why).
-    fn write(
-        &self,
-        todo: &[(Item, Vec<String>)],
-        pid: &str,
-        wanted: &Wanted,
-    ) -> (BTreeSet<String>, BTreeSet<String>, String) {
-        let mut lines = Vec::new();
-        let mut why = Vec::new();
-        for (item, list) in todo {
-            match SecurityLine::partitions(item, list, &self.keychain) {
-                Ok(l) => lines.push(l),
-                Err(e) => why.push(e),
-            }
-        }
-        match keychain::run_security(&lines, &self.password) {
-            Ok(r) => {
-                let f = keychain::write_failure(&r);
-                if !f.is_empty() {
-                    why.push(f);
-                }
-            }
-            Err(e) => why.push(e),
-        }
-        let now = Keychain::open(&self.keychain).and_then(|kc| kc.find(wanted));
-        let (mut granted, mut failed) = (BTreeSet::new(), BTreeSet::new());
-        for (item, _) in todo {
-            let ok = now.as_ref().is_ok_and(|found| {
-                found.iter().any(|f| {
-                    f.item == *item
-                        && f.access()
-                            .ok()
-                            .and_then(|a| a.partitions)
-                            .is_some_and(|l| l.iter().any(|p| p == pid))
-                })
-            });
-            if ok {
-                granted.insert(item.name());
-            } else {
-                failed.insert(item.name());
-            }
-        }
-        if why.is_empty() {
-            why.push("the list did not change".to_string());
-        }
-        (granted, failed, why.join("; "))
     }
 }
 
@@ -1091,12 +1572,13 @@ pub fn client(sock: Option<String>, paths: &[String], out: &mut dyn Write) -> i3
     0
 }
 
-/// `klug grant …`: `--list`, `--setup`, the test-only `--serve`, else the
-/// client.
+/// `klug grant …`: `--list`, `--setup`, `--fix`, the test-only `--serve`,
+/// else the client.
 pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     match rest.first().map(String::as_str) {
         Some("--list") => list(ctx, out),
         Some("--setup") => setup(ctx, out, &rest[1..]),
+        Some("--fix") => fix(ctx, out, &rest[1..]),
         Some("--serve") => serve(ctx, out, &rest[1..]),
         _ => Ok(client(ctx.var(ENV_SOCK), rest, out)),
     }
@@ -1246,45 +1728,257 @@ fn list(ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
         };
         writeln!(out, "{name}'s key: {state}").map_err(w)?;
     }
+    let locked = kc.locked() == Some(true);
+    if locked {
+        writeln!(
+            out,
+            "the login keychain is locked: macOS shows no item's access until it is unlocked (logging in, or any app that asks), so what is owed can't be told now"
+        )
+        .map_err(w)?;
+    }
+    let app_dir = app_dir_of(ctx, &m);
+    let mut owed: Vec<Owed> = Vec::new();
+    let mut unread = 0;
     for n in m.names() {
         let t = m.get(&n)?;
-        let want = Wanted::of(t);
-        if want.is_empty() {
+        if !t.has_keychain_items() {
             continue;
         }
-        let found = kc.find(&want)?;
-        if found.is_empty() {
+        let (builds, codes) = match &sha1 {
+            Some(h) => installed(ctx, t, &app_dir, h),
+            None => (Vec::new(), Vec::new()),
+        };
+        let (seen, failed) = seen_of(&kc, t, &codes);
+        unread += failed.len();
+        for f in &failed {
+            writeln!(out, "{n}: {f}").map_err(w)?;
+        }
+        if seen.is_empty() && failed.is_empty() {
             writeln!(out, "{n}: no items").map_err(w)?;
         }
-        for f in found {
-            let a = f.access()?;
-            let parts = match &a.partitions {
+        for s in &seen {
+            let parts = match &s.partitions {
                 Some(l) if l.len() == 1 => "1 partition ID".to_string(),
                 Some(l) => format!("{} partition IDs", l.len()),
                 None => "no partition list".to_string(),
             };
-            let reqs = a.requirements();
             let ours = sha1.as_ref().is_some_and(|h| {
-                reqs.iter()
+                s.requirements
+                    .iter()
                     .any(|r| r.to_ascii_lowercase().contains(&format!("h\"{h}\"")))
             });
             writeln!(
                 out,
                 "{n}: {}  ({parts}; {})",
-                f.item.name(),
+                s.item.name(),
                 if ours {
                     "klug grants it to new builds"
                 } else {
-                    "needs one Always Allow from a new build first"
+                    "trusts only an older certificate: one Always Allow from a new build, once"
                 }
             )
             .map_err(w)?;
-            for r in reqs {
+            for r in &s.requirements {
                 writeln!(out, "    trusts: {r}").map_err(w)?;
             }
+            for &i in &s.trusts {
+                let b = &builds[i];
+                let may = s.partitions.as_ref().is_none_or(|l| l.contains(&b.pid()));
+                writeln!(
+                    out,
+                    "    installed {}: {}",
+                    b.who(),
+                    if may {
+                        "may read it with no dialog".to_string()
+                    } else {
+                        format!("not allowed yet: macOS would ask (`{FIX}` adds it)")
+                    }
+                )
+                .map_err(w)?;
+            }
+            if s.trusts.is_empty() && !builds.is_empty() {
+                writeln!(
+                    out,
+                    "    no installed build of {n} is trusted: macOS asks when it reads this; click Always Allow"
+                )
+                .map_err(w)?;
+            }
         }
+        owed.push(owed_of(&n, &builds, &seen));
+    }
+    let due: Vec<&Owed> = owed.iter().filter(|o| !o.due.is_empty()).collect();
+    if due.is_empty() && unread > 0 {
+        writeln!(
+            out,
+            "owed: unknown; {unread} item{} could not be read{}",
+            if unread == 1 { "" } else { "s" },
+            if locked {
+                " (the login keychain is locked)"
+            } else {
+                ""
+            }
+        )
+        .map_err(w)?;
+    } else if due.is_empty() {
+        writeln!(
+            out,
+            "owed: nothing; every installed build may read the items its access list trusts it for"
+        )
+        .map_err(w)?;
+    } else {
+        for o in &due {
+            writeln!(out, "owed: {}: {}", o.tenant, o.due_names()).map_err(w)?;
+        }
+        writeln!(
+            out,
+            "`{FIX}` in a terminal grants them (your login password once, no dialog)"
+        )
+        .map_err(w)?;
     }
     Ok(0)
+}
+
+/// Where apps go, for the read-only commands: as a run would put them, or
+/// APP_DIR, else /Applications when there is no registry yet.
+fn app_dir_of(ctx: &Ctx, m: &Manifest) -> PathBuf {
+    match Registry::open_read(&ctx.klug_home) {
+        Ok(reg) => layout::app_dir(ctx, m, &reg).0,
+        Err(_) => ctx
+            .var("APP_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/Applications")),
+    }
+}
+
+/// `klug grant --fix [t…]`: grants every installed build of klug's
+/// products (or of `t…`) the items it may not read yet, with the login
+/// password asked once, at a terminal; the one command a run without the
+/// password names. Says, and leaves to one Always Allow, an item that
+/// trusts only an older certificate. `--keychain <file> --identity
+/// <sha1>` are for tools/klug/scripts/grant-test.sh (a scratch keychain,
+/// never the login one; the password from stdin).
+fn fix(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
+    let m = Manifest::load(&ctx.repo)?;
+    let scratch_kc = opt(args, "--keychain");
+    let mut names: Vec<String> = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+        } else if a == "--keychain" || a == "--identity" {
+            skip = true;
+        } else if a.starts_with('-') {
+            return Err(format!(
+                "usage: klug grant --fix [product...]; unknown option {a}"
+            ));
+        } else {
+            m.get(a)?;
+            names.push(a.clone());
+        }
+    }
+    if names.is_empty() {
+        names = m.names();
+    }
+    let (path, sha1, name) = match &scratch_kc {
+        Some(p) => (
+            scratch_keychain(p, "grant --fix")?,
+            Some(opt(args, "--identity").ok_or(
+                "usage: klug grant --fix --keychain <file> --identity <sha1> [product...]",
+            )?),
+            "test identity".to_string(),
+        ),
+        None => {
+            if !cfg!(target_os = "macos") || ctx.os != "macos" {
+                writeln!(out, "klug grant --fix: no Keychain on {}", ctx.os).map_err(w)?;
+                return Ok(0);
+            }
+            if layout::scratch(ctx) {
+                writeln!(
+                    out,
+                    "klug grant --fix: KLUG_SCRATCH=1: no password, no grants"
+                )
+                .map_err(w)?;
+                return Ok(1);
+            }
+            let name = m.identity();
+            (
+                keychain::login_keychain()?,
+                ctx.probe.identity_sha1(&name),
+                name,
+            )
+        }
+    };
+    let Some(sha1) = sha1 else {
+        writeln!(
+            out,
+            "klug grant --fix: no valid {name} here, so there is nothing klug can grant (`klug identity create` makes it)"
+        )
+        .map_err(w)?;
+        return Ok(1);
+    };
+    let kc = Keychain::open(&path)?;
+    if kc.locked() == Some(true) {
+        writeln!(
+            out,
+            "klug grant --fix: the keychain is locked, so no item's access can be read; nothing granted. Unlock it (log in, or open Keychain Access) and run `{FIX}` again"
+        )
+        .map_err(w)?;
+        return Ok(1);
+    }
+    let app_dir = app_dir_of(ctx, &m);
+    let owed = survey(ctx, &kc, &m, &app_dir, &sha1, &names);
+    for o in &owed {
+        if !o.untrusted.is_empty() {
+            writeln!(out, "  {}", untrusted_line(&o.tenant, &o.untrusted)).map_err(w)?;
+        }
+        for f in &o.failed {
+            writeln!(out, "  keychain: {}: {f}", o.tenant).map_err(w)?;
+        }
+    }
+    let due: Vec<Owed> = owed.into_iter().filter(|o| !o.due.is_empty()).collect();
+    if due.is_empty() {
+        writeln!(
+            out,
+            "klug grant --fix: nothing owed; every installed build may already read its items"
+        )
+        .map_err(w)?;
+        return Ok(0);
+    }
+    for o in &due {
+        writeln!(out, "  owed: {}: {}", o.tenant, o.due_names()).map_err(w)?;
+    }
+    if scratch_kc.is_none() && !ctx.answers.terminal() {
+        writeln!(
+            out,
+            "klug grant --fix: not a terminal, so no password is asked; run `{FIX}` in Terminal"
+        )
+        .map_err(w)?;
+        return Ok(1);
+    }
+    let key = Some((sha1.as_str(), name.as_str()));
+    let as_before = "nothing granted; macOS asks when each build first reads its items";
+    let Some((pw, _)) =
+        ask_checked_or(ctx, out, PROMPT, &kc, key, &items_of(&m, &names), as_before)
+    else {
+        writeln!(out, "klug grant --fix: nothing granted").map_err(w)?;
+        return Ok(1);
+    };
+    let (lines, all) = grant_owed(&path, &pw, &due);
+    for l in &lines {
+        writeln!(out, "  {l}").map_err(w)?;
+    }
+    writeln!(
+        out,
+        "klug grant --fix: {}",
+        if all {
+            "done; no Keychain dialog for these builds"
+        } else {
+            "not everything was granted (above)"
+        }
+    )
+    .map_err(w)?;
+    Ok(if all { 0 } else { 1 })
 }
 
 /// `klug grant --serve --keychain <file> --identity <sha1> --tenant <t>
@@ -1404,7 +2098,7 @@ pub fn main_client(argv0: &str, args: &[String]) -> Option<i32> {
     } else if args.first().map(String::as_str) == Some("grant")
         && !matches!(
             args.get(1).map(String::as_str),
-            Some("--list" | "--setup" | "--serve")
+            Some("--list" | "--setup" | "--fix" | "--serve")
         )
     {
         &args[1..]
@@ -1657,7 +2351,7 @@ mod tests {
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("granted dev.dhishumb.pluck db-key"), "{v:?}");
         assert!(
-            v[1].contains("macOS will ask once for Pluck 2, Pluck 995 when pluck next uses them; click Always Allow, not Allow"),
+            v[1].contains("Pluck 2, Pluck 995 trust only an older certificate, so macOS will ask once when pluck next reads them: click Always Allow, not Allow"),
             "{v:?}"
         );
         let none = Scope::default();
@@ -1677,5 +2371,180 @@ mod tests {
             0
         );
         assert!(String::from_utf8(out).unwrap().contains("nothing granted"));
+    }
+
+    fn build(id: &str, c: char) -> Build {
+        Build {
+            path: PathBuf::from(format!("/x/{id}")),
+            id: id.to_string(),
+            cdhash: c.to_string().repeat(40),
+        }
+    }
+
+    fn seen(item: Item, partitions: Option<&[&str]>, trusts: &[usize]) -> Seen {
+        Seen {
+            item,
+            partitions: partitions.map(|l| l.iter().map(|p| p.to_string()).collect()),
+            trusts: trusts.to_vec(),
+            writable: true,
+            requirements: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_installed_builds_are_owed() {
+        let app = build("com.dhishumb.pluck", 'a');
+        let old = format!("cdhash:{}", "9".repeat(40));
+        let mine = app.pid();
+        let mut inet = Item::generic("example.com", "me");
+        inet.kind = Kind::Internet;
+        let mut unwritable = seen(inet, Some(&["apple-tool:"]), &[0]);
+        unwritable.writable = false;
+        let items = [
+            // A run with no password installed this build: owed.
+            seen(
+                Item::generic("dev.dhishumb.pluck", "db-key"),
+                Some(&["apple-tool:", &old]),
+                &[0],
+            ),
+            // Already granted.
+            seen(
+                Item::generic("dev.dhishumb.pluck", "other"),
+                Some(&[&old, &mine]),
+                &[0],
+            ),
+            // Trusts only an older certificate: the Always Allow case.
+            seen(Item::generic("Pluck", "2"), Some(&[&old]), &[]),
+            // No partition list: no partition check.
+            seen(Item::generic("Pluck", "3"), None, &[0]),
+            unwritable,
+        ];
+        let o = owed_of("pluck", std::slice::from_ref(&app), &items);
+        assert_eq!(o.due.len(), 1, "{o:?}");
+        let d = &o.due[0];
+        assert_eq!(d.item.name(), "dev.dhishumb.pluck db-key");
+        // The whole list is kept, in order, with the build's ID added.
+        assert_eq!(
+            d.list,
+            vec!["apple-tool:".to_string(), old.clone(), mine.clone()]
+        );
+        assert_eq!(d.adds, vec![mine.clone()]);
+        assert_eq!(
+            d.who,
+            vec![format!("com.dhishumb.pluck ({})", "a".repeat(8))]
+        );
+        assert_eq!(o.allowed, ["dev.dhishumb.pluck other", "Pluck 3"]);
+        assert_eq!(o.untrusted, ["Pluck 2"]);
+        assert_eq!(o.failed.len(), 1);
+        assert!(
+            o.failed[0].starts_with("example.com me: left alone"),
+            "{o:?}"
+        );
+        assert_eq!(o.due_names(), "dev.dhishumb.pluck db-key");
+
+        // Not installed here: nothing owed, nothing to click.
+        let none = owed_of("pluck", &[], &items);
+        assert!(none.due.is_empty() && none.untrusted.is_empty() && none.allowed.is_empty());
+
+        // Two trusted builds (an app and a helper) missing from one item:
+        // one write adds both, each once.
+        let helper = build("ermine-cli", 'b');
+        let both = [seen(
+            Item::generic("dev.dhishumb.ermine", "db-key"),
+            Some(&[]),
+            &[0, 1, 0],
+        )];
+        let o = owed_of("ermine", &[app.clone(), helper.clone()], &both);
+        assert_eq!(o.due[0].adds, vec![app.pid(), helper.pid()]);
+        assert_eq!(o.due[0].list, vec![app.pid(), helper.pid()]);
+        // A trust index past the builds is ignored, never a panic.
+        let stray = [seen(Item::generic("s", "a"), Some(&[]), &[7])];
+        assert_eq!(
+            owed_of("t", std::slice::from_ref(&app), &stray).allowed,
+            ["s a"]
+        );
+    }
+
+    #[test]
+    fn the_ending_names_one_command_for_owed_and_always_allow_only_for_old_certificates() {
+        let o = Owed {
+            tenant: "pluck".into(),
+            due: vec![Due {
+                item: Item::generic("dev.dhishumb.pluck", "db-key"),
+                list: vec![],
+                adds: vec![],
+                who: vec![],
+            }],
+            ..Owed::default()
+        };
+        let l = owed_line(&o);
+        assert!(l.contains("run `./klug grant --fix` in a terminal"), "{l}");
+        assert!(l.contains("dev.dhishumb.pluck db-key"), "{l}");
+        assert!(!l.contains("Always Allow"), "{l}");
+        let one = untrusted_line("pluck", &["Pluck 2".to_string()]);
+        assert!(
+            one.contains("Pluck 2 trusts only an older certificate"),
+            "{one}"
+        );
+        assert!(one.contains("click Always Allow, not Allow"), "{one}");
+        let two = untrusted_line("pluck", &["Pluck 2".into(), "Pluck 995".into()]);
+        assert!(two.contains("Pluck 2, Pluck 995 trust only"), "{two}");
+        assert!(two.contains("next reads them"), "{two}");
+
+        // With no password the ending gets the need and the one command.
+        let c = ctx(&[], false);
+        owed_needs(&c, std::slice::from_ref(&o));
+        let run = c.run.borrow();
+        assert!(run.has_need(l.strip_prefix("keychain: ").unwrap()));
+        let lines = run.lines(&|_| None, 0).join("\n");
+        assert!(lines.contains("next: ./klug grant --fix"), "{lines}");
+    }
+
+    #[test]
+    fn settle_does_nothing_off_macos_or_in_a_scratch_run() {
+        let m = Manifest::parse(MANIFEST).unwrap();
+        let reg_dir =
+            std::env::temp_dir().join(format!("klug-grant-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&reg_dir);
+        let reg = Registry::open(&reg_dir).unwrap();
+        let a = vec!["a".to_string()];
+        let mut c = ctx(&["typed"], true);
+        c.env.push(("KLUG_SCRATCH".into(), "1".into()));
+        let mut out = Vec::new();
+        settle(&c, &mut out, &m, &reg, &a, None, true);
+        let mut c = ctx(&["typed"], true);
+        c.os = "linux".into();
+        settle(&c, &mut out, &m, &reg, &a, None, true);
+        assert!(out.is_empty());
+        assert_eq!(
+            c.answers.line().as_deref(),
+            Some("typed"),
+            "nothing was asked"
+        );
+        let _ = std::fs::remove_dir_all(&reg_dir);
+    }
+
+    #[test]
+    fn a_locked_keychain_is_unlocked_at_a_terminal_and_stops_a_run_without_one() {
+        assert_eq!(lock_plan(Some(true), true), Lock::Unlock);
+        assert_eq!(lock_plan(Some(true), false), Lock::Stop);
+        for terminal in [true, false] {
+            assert_eq!(lock_plan(Some(false), terminal), Lock::Go);
+            assert_eq!(lock_plan(None, terminal), Lock::Go, "macOS doesn't say");
+        }
+        assert!(LOCKED_STOP.contains("security unlock-keychain"));
+        assert!(STILL_LOCKED.contains("security unlock-keychain"));
+    }
+
+    #[test]
+    fn the_lock_is_not_looked_at_off_macos_or_in_a_scratch_run() {
+        let mut c = ctx(&["typed"], true);
+        c.env.push(("KLUG_SCRATCH".into(), "1".into()));
+        let mut out = Vec::new();
+        assert_eq!(unlocked_first(&c, &mut out), Ok(None));
+        let mut c = ctx(&["typed"], true);
+        c.os = "linux".into();
+        assert_eq!(unlocked_first(&c, &mut out), Ok(None));
+        assert!(out.is_empty());
     }
 }

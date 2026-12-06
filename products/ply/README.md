@@ -75,6 +75,10 @@ Features at a glance:
 - **Shell integration** — automatic for zsh: prompt jumps, copy last
   output, pickers in the pane's directory, `⌘`-click on paths and
   links.
+- **Finished-task notices** — a command that finishes, or a program
+  (Claude Code) that asks for you, in a tab or session you aren't
+  looking at marks its tab ✓ / ✗ / • and, past 10 seconds, puts up a
+  desktop notification.
 - **AI sidecar** — `⌘i` opens a streaming chat pane that sees the
   pane's directory, last command output and screen, and can type or
   run its answers back into the pane. Selection in copy mode rides
@@ -606,6 +610,13 @@ give you:
   sitting at a prompt, and only if the program is installed.
 - `⌘`-click a URL, an OSC 8 hyperlink, or a `path:line` token to open
   it (files open in `$EDITOR` at that line).
+- Finished-task notices: a command finishing in a pane you aren't
+  looking at (another tab, another session, or Ply in the background)
+  marks its tab ✓ or ✗, and one that ran 10 seconds or more puts up a
+  desktop notification. The bell and programs' own notifications
+  (`OSC 9`, `777`, `99`: Claude Code's) mark it • and notify at once.
+  The corner badge counts the marks in every session; looking at the
+  pane clears its mark. See the user guide.
 
 Turn it off with `[shell] integration = false`, or source
 `~/.ply/shell/ply.zsh` yourself from another shell setup. `[shell]
@@ -745,6 +756,12 @@ lines = 10000
 [bell]
 visual  = true                 # flash a border round the window
 audible = false                # system alert sound
+
+[notify]                       # what finishes where you aren't looking
+enabled = true                 # ✓ ✗ • marks + desktop notices (`notify off`)
+min_seconds = 10               # a finished command notifies from this long
+desktop = true                 # false: marks only
+sound = false                  # the notification plays a sound
 
 [mouse]
 enabled = true                 # drag-select, click-to-focus, divider drag

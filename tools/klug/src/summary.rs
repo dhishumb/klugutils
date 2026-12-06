@@ -38,6 +38,9 @@ pub const NEXT_KEYRING: u8 = 40;
 pub const NEXT_PLY: u8 = 30;
 /// What the closing check could not put right by itself.
 pub const NEXT_CHECK: u8 = 20;
+/// A build that may not read its Keychain items yet (`./klug grant
+/// --fix`, src/grant.rs): before the privacy repair, which needs a click.
+pub const NEXT_KEYCHAIN: u8 = 15;
 pub const NEXT_PRIVACY: u8 = 10;
 
 /// What a run did, for its ending.

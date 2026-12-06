@@ -109,6 +109,9 @@ pub struct Row {
     /// a moment after a tab closes each row has its right-hand
     /// neighbour's programs.
     pub synced: bool,
+    /// What happened while nobody looked (`marks`): a tab's one mark, a
+    /// session's count. Empty for none; filled by `mark_rows`.
+    pub marks: Vec<(String, ply_protocol::Mark)>,
 }
 
 /// A tab of some session, for the actions that reach it.
@@ -272,6 +275,7 @@ pub fn build_rows(
             process: String::new(),
             busy: None,
             synced,
+            marks: Vec::new(),
         });
         for (i, (tab, on)) in tabs.into_iter().enumerate() {
             let unnamed = tab.is_empty() || tab == (i + 1).to_string();
@@ -298,6 +302,7 @@ pub fn build_rows(
                 process,
                 busy,
                 synced,
+                marks: Vec::new(),
             });
         }
     }
@@ -321,6 +326,53 @@ pub fn build_rows(
         }
     }
     rows
+}
+
+/// Put the pane marks on the rows `build_rows` made: each tab its most
+/// urgent pane's, each session the count of all of its panes'. The
+/// attached session's tabs are the live layout's (`live`, one pane list
+/// per tab, as `build_rows` took its names); any other session's come
+/// from the list.
+pub fn mark_rows(
+    rows: &mut [Row],
+    sessions: &[ply_protocol::SessionInfo],
+    current: Option<&str>,
+    live: &[Vec<ply_protocol::PaneId>],
+    marks: &crate::marks::Marks,
+) {
+    use crate::marks::{Tally, symbol, worst};
+    if marks.is_empty() {
+        return;
+    }
+    let tab_panes = |session: &str, tab: usize| -> Vec<ply_protocol::PaneId> {
+        if Some(session) == current {
+            return live.get(tab).cloned().unwrap_or_default();
+        }
+        sessions
+            .iter()
+            .find(|s| s.name == session)
+            .and_then(|s| s.windows.get(tab))
+            .map(|w| w.panes.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    };
+    let session_panes = |session: &str| -> Vec<ply_protocol::PaneId> {
+        if Some(session) == current {
+            return live.iter().flatten().copied().collect();
+        }
+        sessions
+            .iter()
+            .find(|s| s.name == session)
+            .map(|s| s.panes.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    };
+    for r in rows.iter_mut() {
+        r.marks = match r.tab {
+            Some(t) => worst(&tab_panes(&r.session, t), marks)
+                .map(|m| vec![(symbol(m).to_string(), m)])
+                .unwrap_or_default(),
+            None => Tally::of(&session_panes(&r.session), marks).parts(),
+        };
+    }
 }
 
 /// What a tab's row says runs in it, and what is running if anything:
@@ -2246,5 +2298,64 @@ mod tests {
         assert!(!sb.confirming());
         assert_eq!(sb.message(), None);
         assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
+    }
+
+    /// Marks reach the rows: the attached session's tabs by the live
+    /// layout's panes, any other's by the list; a tab gets its most
+    /// urgent mark, a session the count; unmarked rows nothing.
+    #[test]
+    fn rows_carry_the_marks_of_their_panes() {
+        use ply_protocol::{Mark, PaneId};
+        let with_id = |id: u64| ply_protocol::PaneSummary {
+            id: PaneId(id),
+            ..pane("zsh", true, false)
+        };
+        let mut work = session("work", &["1", "logs"]);
+        work.windows[0].panes = vec![with_id(10)];
+        work.windows[1].panes = vec![with_id(11), with_id(12)];
+        work.panes = vec![with_id(10), with_id(11), with_id(12)];
+        let list = [session("main", &["1"]), work];
+        let mut rows = build_rows(&list, Some("main"), &names(&["1", "vim"]), 0);
+        // main's live tabs: tab 1 has pane 1, tab 2 panes 2 and 3.
+        let live = vec![vec![PaneId(1)], vec![PaneId(2), PaneId(3)]];
+        let marks: crate::marks::Marks = [
+            (PaneId(3), Mark::Done),
+            (PaneId(11), Mark::Done),
+            (PaneId(12), Mark::Failed),
+            (PaneId(10), Mark::Attention),
+        ]
+        .into_iter()
+        .collect();
+        mark_rows(&mut rows, &list, Some("main"), &live, &marks);
+        let shown: Vec<(String, Vec<String>)> = rows
+            .iter()
+            .map(|r| {
+                let at = match r.tab {
+                    None => r.session.clone(),
+                    Some(t) => format!("{}/{}", r.session, t + 1),
+                };
+                (at, r.marks.iter().map(|(s, _)| s.clone()).collect())
+            })
+            .collect();
+        let want = |v: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            v.iter()
+                .map(|(a, m)| (a.to_string(), m.iter().map(|s| s.to_string()).collect()))
+                .collect()
+        };
+        assert_eq!(
+            shown,
+            want(&[
+                ("main", &["✓"]),
+                ("main/1", &[]),
+                ("main/2", &["✓"]),
+                ("work", &["✗", "•", "✓"]),
+                ("work/1", &["•"]),
+                ("work/2", &["✗"]),
+            ])
+        );
+        // No marks at all: nothing changes.
+        let mut plain = build_rows(&list, Some("main"), &names(&["1", "vim"]), 0);
+        mark_rows(&mut plain, &list, Some("main"), &live, &Default::default());
+        assert!(plain.iter().all(|r| r.marks.is_empty()));
     }
 }

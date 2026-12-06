@@ -10,6 +10,24 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 - **macOS permissions are granted once and stay granted.** Everything in a pane is plyd's child, so macOS asks for a permission (Screen Recording, Automation, Accessibility, Camera, …) on behalf of the process responsible for plyd. That was whatever started it, for as long as it ran: the first window (or the terminal that ran `ply`), often gone for weeks. And `Plyterm.app` was a shell script signed `com.dhishumb.plyterm` that exec'd `~/.local/bin/ply`, signed `ply`, beside a bare `plyd`: System Settings showed Plyterm, ply or plyd switched on, and the process that asked matched none of them, so the prompt kept coming back. Now `Plyterm.app` is the real app: ply, plyd and ply-ai live in `Contents/MacOS`, `~/.local/bin/{ply,plyd,ply-ai}` are links into it (as Pluck's and Ermine's are), every code object in it carries one designated requirement (the signing certificate and any of its three identifiers), and the window starts plyd responsible for itself, so programs in panes ask as Plyterm, and a grant made once matches every later build. plyd and ply-ai keep their signing identifiers, so the session state's Keychain item still trusts plyd with no prompt. Each install builds the app, renames it into place and keeps the one it replaced as `.Plyterm.app.prev` (put back if the new plyd can't read the state's key); the first one keeps the bare binaries as `~/.local/bin/.<bin>.prev`. A running plyd swaps onto the app's in place as before, every shell kept; its panes ask as Plyterm from its next restart (`restart now`, or the next login), because a running process keeps whoever is responsible for it. Plyterm is new to macOS once: grant it what your panes ask for, and remove the old Plyterm, ply and plyd entries with − (or `tccutil reset All com.dhishumb.plyterm`, which touches only Plyterm). `PLY_NO_APP=1` installs bare binaries; `PLY_SKIP_MACAPP` no longer applies. The app's icon is shown again (its Info.plist named a file that wasn't there). `scripts/test-app.sh` checks the installer and the app in scratch HOMEs.
 
+## [3.19.0] — 2026-12-06
+
+### Added
+
+- **Ply tells you when something finishes where you aren't looking.** Before, the only signal was the bell: a 120 ms flash of the whole window's edge and an optional beep, from whichever pane rang, gone at once, and nothing at all from a session no window was on. A command finishing in another tab or session was silent; the shell integration's prompt marks were parsed but nothing came of a command ending, and programs' own notifications (`OSC 9`, `OSC 777`, `OSC 99`, how Claude Code says it is waiting) were dropped. Now plyd notices, for every pane of every session, attached or not, and a pane you aren't looking at (another tab, another session, or Ply's window in the background) gets:
+  - **A mark** on its tab: green ✓ for a command that exited 0, red ✗ for one that didn't, yellow • for the bell or a program's notification. It shows on the tab in the tab bar (`tab_bar = "top"` / `"bottom"`), on the tab's row in the ⌘t / ⌘s sidebar, and as a count on the session's row ("✗ 2✓"); the corner badge counts every mark in every session, whatever the tab bar, so a hidden bar still tells you. Looking at the pane clears it: its tab, its session, or Ply coming back to the front. Marks survive an in-place daemon upgrade.
+  - **A desktop notification** for a command that ran at least `[notify] min_seconds` (10): "✓ cargo test (3m 12s)" or "✗ cargo test — exit 1 (3m 12s)", over "work · tab 2 · pane 1". The bell and programs' notifications go up whatever they took ("• Claude Code" and its own words), at most once per pane every 10 seconds. One window puts it up however many are open. macOS uses `osascript` (Notification Center files it under Script Editor, and may ask once whether Script Editor may notify); Linux uses `notify-send` when it is installed. At most six a minute, never blocking the window; without a notifier there are only the marks.
+  - `[notify]` (`enabled`, `min_seconds`, `desktop`, `sound`) and `notify on` / `notify off` in the palette, which saves it. A command running across an in-place upgrade still reports its whole time.
+
+### Changed
+
+- **Protocol 28** (`WindowFocus`, `Marks`, `Notice`). As with every protocol change, a window and a daemon of different protocols don't talk: the installer's in-place swap moves plyd, and windows follow it to the new build as before.
+- **The tab bar places tabs by column.** A tab name cut with `…` (or a mark) put every later tab's pill two cells off its label, because pills were placed by byte.
+
+### Known limitations
+
+- A full-screen program that sends none of these (vim, a TUI that never rings) gives nothing when it goes quiet; only shells with the integration give command marks.
+
 ## [3.18.2] — 2026-12-05
 
 ### Fixed

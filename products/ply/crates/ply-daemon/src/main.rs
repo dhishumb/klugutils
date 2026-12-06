@@ -11,6 +11,7 @@ mod connection;
 mod handoff;
 mod keystore;
 mod mux;
+mod notices;
 mod pty_adopt;
 mod secret_service;
 mod shell_integration;

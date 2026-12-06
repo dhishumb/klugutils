@@ -151,6 +151,75 @@ The fix:
   before the write. Only the login keychain shows the quirk, and no test
   may touch it.
 
+## 0.11.0: what a run without the password leaves owed
+
+The user, 2026-12-06: "why am i again getting the always allow popups? is
+it going to be with every install". Measured that day:
+
+- **Runs 22 and 23** (09:39, 10:19) ran with no terminal, so no password
+  and no grant (their logs have no `klug grant:` line). Ermine's, Pluck's
+  and Yoink's installers then run `<new build> store unlock` with dialogs
+  allowed, so macOS asked **during** the run, once per item per rebuilt
+  product. Run 24 (12:09, at a terminal) granted every new build: no
+  dialog.
+- **Every ending since 0.10.1** has said "macOS will ask once for Pluck 2,
+  Pluck 995". Those two Secrets (service `Pluck`) trust only Pluck's old
+  certificate (`262f528a…`). That is the one case the password can't fix.
+- **Proved on a scratch keychain** (under `*/Library/Keychains/`, macOS 27,
+  2026-12-06): `SecKeychainItemSetAccessWithPassword` with the right
+  password changes the partition list but refuses (errSecAuthFailed) any
+  change to the trusted-application list, even adding a build of a
+  certificate the item already trusts. Removing the partition list does
+  not help either: the next reader the access list trusts gets in, and
+  macOS writes a new list holding only that build's cdhash. The public
+  `SecKeychainItemSetAccess` ignores "interaction off" and waits on a
+  dialog. Never call it.
+
+What 0.11.0 does:
+- `klug grant --fix [t…]` compares each installed build (binaries, apps
+  and every program in an app's `Contents/MacOS`, links followed, signed
+  with klugutils-codesign only) with the access of its product's items.
+  For each item whose access list trusts a build missing from its
+  partition list, it asks the password once (only at a terminal) and adds
+  the build. It names, and leaves to one Always Allow, an item that trusts
+  no installed build. It refuses a locked keychain, since a locked one
+  shows no item's access.
+- After the installers, `setup`, `update` and `install` do the same for
+  the selected products (`grant::settle`). They use the run's password,
+  else ask it once at a terminal when the installers didn't. With no
+  terminal, the ending says "run `./klug grant --fix` in a terminal before
+  that" and `next:` names it.
+- `grant --list` shows, per item, whether each installed build may read
+  it, and what is owed.
+- **Still open** (a decision, not built): with no terminal, the three
+  installers above still put the dialog up during the run. The fix is
+  for klug to hold those products back when it has no password, as Linux
+  holds back products that need the login keyring. That would stop an
+  agent's unattended `./klug update` from installing them.
+
+### Designs that would end the per-build grant (not built)
+
+- **A Team ID** (Apple Developer ID, 99 USD a year): partition lists hold
+  `teamid:`, and every build matches. No grant, no password, ever.
+  As I read Apple's securityd source, it gives a `teamid:` partition only
+  to code anchored at Apple's CA, so a self-signed certificate can't get
+  one. Not tested here.
+- **A key broker** (`klug-keyd`): one small signed program, rebuilt only
+  when its own source changes, owns every product's store key. Products
+  ask it over a Unix socket in a 0700 folder. It checks the peer
+  (`getpeereid`, then the peer's code against `identifier X and
+  certificate leaf = H"<klugutils>"` with `SecCodeCopyGuestWithAttributes`
+  on the peer's audit token) and hands over only that product's key. Its
+  cdhash stays in each item's list, so product rebuilds need no grant.
+  - Cost: a migration of every product's key read (7 products, plus their
+    installers' prove steps), a LaunchAgent, and the broker's own grant
+    when it does change.
+  - Risk: a second place that can hand out every key; a bug there
+    exposes all of them.
+  - Size: about 2–3 weeks with the products' changes and tests. Not
+    worth it unless the Team ID is ruled out and the one password per
+    update is still too much.
+
 ## Files
 
 - `tools/klug/src/{grant.rs (new), keychain.rs (new: FFI, item

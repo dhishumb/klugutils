@@ -1,6 +1,6 @@
 [package]
 name = "klug"
-version = "0.10.1"
+version = "0.11.1"
 description = "klugutils installer: the tenant registry, intelligent install, migrate and update, snapshot and verify"
 license = "MIT"
 publish = false

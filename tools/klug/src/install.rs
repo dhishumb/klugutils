@@ -501,12 +501,16 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
         sum.next(crate::summary::NEXT_KEYRING, "./klug keyring");
         return Ok(1);
     }
+    let asked = grant::wanted(ctx, &m, &tenants);
     let grants = grant::begin(ctx, out, &m, &reg, &tenants);
     let mut env = installer_env(ctx, &m, &reg, false)?;
     if let Some(g) = &grants {
         env.extend(g.env());
     }
     let code = execute(ctx, out, &m, &reg, &plan, &command, &env, grants.as_ref());
+    // The products this run installed: a program their installers didn't
+    // send, or a run with no terminal (the ending names `klug grant --fix`).
+    grant::settle(ctx, out, &m, &reg, &tenants, grants.as_ref(), !asked);
     drop(grants);
     // An install that ends untrusted is not finished (grant-once.md).
     crate::privacy::after_run(ctx, out);

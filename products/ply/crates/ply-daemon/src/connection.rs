@@ -105,6 +105,14 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
         conn: conn_id,
         session: None,
     };
+    // A window (a connection that attaches) hears about marks and desktop
+    // notices from then on; a one-shot CLI connection never does.
+    let notices = mux.lock().await.notices();
+    let mut watching = Watching {
+        notices: notices.clone(),
+        conn: conn_id,
+        task: None,
+    };
 
     loop {
         let msg: ClientMsg = match read_frame(&mut reader).await {
@@ -181,7 +189,27 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     floor,
                 )));
 
+                if watching.task.is_none() {
+                    notices.window_attached(conn_id);
+                    watching.task = Some(tokio::spawn(pump_notices(
+                        notices.subscribe(),
+                        writer.clone(),
+                        notices.clone(),
+                        conn_id,
+                    )));
+                }
+                // What this window shows now has been seen, if it has
+                // the focus (it says so after every attach, too).
+                sess.lock().await.clear_seen(&notices);
+
                 session = Some(sess);
+            }
+
+            ClientMsg::WindowFocus { focused } => {
+                notices.set_focus(conn_id, focused);
+                if focused && let Some(s) = &session {
+                    s.lock().await.clear_seen(&notices);
+                }
             }
 
             ClientMsg::SendInput { pane, bytes } => {
@@ -906,6 +934,58 @@ impl Drop for Counted {
     }
 }
 
+/// A window's place in the notices (`crate::notices`): its forwarding
+/// task, and its entry in the focus table. Dropped with the connection,
+/// however that ends, so a closed window is never chosen for a desktop
+/// notice nor counted as looking at anything.
+struct Watching {
+    notices: Arc<crate::notices::Notices>,
+    conn: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+            self.notices.window_gone(self.conn);
+        }
+    }
+}
+
+/// Forward marks (to every window) and desktop notices (to this one when
+/// it was chosen) until the connection goes. Starts with the marks as
+/// they are, so a window that attaches sees what happened before it.
+async fn pump_notices(
+    mut rx: broadcast::Receiver<crate::notices::Push>,
+    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    notices: Arc<crate::notices::Notices>,
+    conn_id: u64,
+) {
+    use crate::notices::Push;
+    // A window starts with none; it hears of an empty set only when one
+    // it was told of clears.
+    let now = notices.marks();
+    if !now.is_empty() && send(&writer, &ServerMsg::Marks(now)).await.is_err() {
+        return;
+    }
+    loop {
+        let msg = match rx.recv().await {
+            // Lagged: some change was missed; the set as it is now covers
+            // it. A desktop notice missed that way is not resent.
+            Ok(Push::Marks) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                ServerMsg::Marks(notices.marks())
+            }
+            Ok(Push::Desktop { to, notice }) if to == conn_id => ServerMsg::Notice(notice),
+            Ok(Push::Desktop { .. }) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if send(&writer, &msg).await.is_err() {
+            return;
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Serve,
@@ -1041,6 +1121,9 @@ async fn pump_events(
                     break;
                 }
             }
+            // The supervisor turns these into marks and desktop notices,
+            // which reach windows through `pump_notices`.
+            Ok(SessionEvent::Notice { .. }) => {}
             // Its last shell exited: the window closes on this. The
             // connection stays up; a hang-up would read as a daemon
             // restart, and the window would reconnect to a new session.

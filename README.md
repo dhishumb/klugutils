@@ -45,9 +45,11 @@ Run from this checkout (`./klug help` lists everything). On any machine:
   moves to `~/.klugutils/aside/<t>-<date>-<time>/` (never deleted) once
   nothing runs on it; a running build older than the installed one is
   restarted the product's own way after one question for all of them
-  (Enter is yes when each reopens where it was; Ply keeps its own question;
-  Tatami on Linux is only switched in place). What it can't do is in the
-  ending with its command.
+  (Enter is yes when each reopens where it was, no when one ends sessions,
+  as Kludge's server does; Ply keeps its own question; Tatami on Linux is
+  only switched in place). An installer never asks that question itself
+  under klug: Kludge's leaves a server with sessions running for it. What
+  it can't do is in the ending with its command.
 - A release is `main`, or a `klug-*` tag, with nothing uncommitted under
   products/, tools/ or klug.toml; `setup` and `update` install
   nothing else without `--allow-unreleased`. Work in progress lives on

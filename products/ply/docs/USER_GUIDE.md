@@ -20,6 +20,7 @@ first. Everything here assumes plyterm 1.5.0 or newer.
 - [Selecting and yanking](#selecting-and-yanking)
 - [Reading diffs](#reading-diffs)
 - [Shell integration](#shell-integration)
+- [Finished-task notices](#finished-task-notices)
 - [The command palette](#the-command-palette)
 - [The AI sidecar](#the-ai-sidecar)
 - [Configuration recipes](#configuration-recipes)
@@ -764,6 +765,62 @@ history alone, since the commands aren't the panes they ran in. The
 history is part of the state, so `ply store export` carries it (see
 [the encrypted state](#the-encrypted-state-ply-store) for how an
 import treats it).
+
+## Finished-task notices
+
+Ply tells you when something happens in a pane you aren't looking at:
+a command finishes, or a program rings the bell or asks for you with a
+notification. "Not looking" means the pane is in another tab, in
+another session, or Ply's window doesn't have the keyboard. The pane
+in front of you never gets one.
+
+- **Marks.** The pane's tab gets a mark: a green **✓** when the command
+  exited 0, a red **✗** when it failed, a yellow **•** when a program
+  wants you. It shows on the tab in the tab bar (`tab_bar = "top"` or
+  `"bottom"`), on the tab's row in the ⌘t / ⌘s sidebar, and the
+  session's row there counts its tabs' marks ("✗ 2✓"). The corner badge,
+  bottom right, counts every mark in every session, whatever the tab
+  bar. A tab with several marked panes shows the most urgent (✗, then
+  •, then ✓); a newer mark on a pane replaces its older one. Looking at
+  the pane clears its mark: switch to its tab or session, or bring
+  Ply's window back to the front. Marks survive plyd's in-place
+  upgrades; they don't survive a restart.
+- **Desktop notices.** A command that ran at least `[notify]
+  min_seconds` (10) also puts up a notification: "✓ cargo test (3m
+  12s)" or "✗ cargo test — exit 1 (3m 12s)", under it "work · tab 2 ·
+  pane 1" (the tab's and pane's names when you gave them some). A bell
+  or a program's notification goes up whatever it took ("• Claude
+  Code", with the program's own text), at most once every 10 seconds
+  per pane. With several Ply windows open, one shows it. On macOS it is
+  `osascript`'s notification, which Notification Center files under
+  Script Editor: macOS may ask once whether Script Editor may send
+  notifications. On Linux it is `notify-send`, when installed; without
+  it there are only the marks.
+
+Where they come from:
+
+- **Commands:** the shell integration's prompt marks (`OSC 133`). A
+  shell without the integration gives no command marks.
+- **Programs:** the bell, `OSC 9` (iTerm2's notification), `OSC 777 ;
+  notify ; title ; body` (Ghostty's, rxvt's) and `OSC 99` (kitty's).
+  Panes say `TERM_PROGRAM=ghostty`, so Claude Code's default
+  notification channel picks Ghostty's, `OSC 777`: when it finishes or
+  waits for your permission or input in another tab, its tab gets a •
+  and the desktop says what it said.
+
+Not covered yet: a full-screen program that emits none of these (vim,
+a TUI that never rings) gets nothing when it goes quiet.
+
+```toml
+[notify]
+enabled = true       # marks and desktop notices; `notify off` in the palette
+min_seconds = 10     # a finished command goes to the desktop from this long
+desktop = true       # false: marks only
+sound = false        # the notification plays the system sound
+```
+
+`notify on` / `notify off` in the palette switches it and saves it to
+`config.toml`. Every window and plyd follow an edit within seconds.
 
 ## The command palette
 

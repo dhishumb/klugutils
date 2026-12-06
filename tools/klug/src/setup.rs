@@ -137,6 +137,13 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         ctx.run.borrow_mut().started = true;
     }
 
+    // A locked login keychain is settled first: everything below uses it.
+    if !o.dry
+        && let Some(why) = crate::grant::unlocked_first(ctx, out)?
+    {
+        return stop(ctx, out, verb, &why);
+    }
+
     // 1. the code
     ph.next(out, "the code")?;
     let mut pulled = false;
@@ -279,6 +286,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         .map_err(w)?;
         ctx.run.borrow_mut().current(&selected);
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
+        grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
         closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
         return Ok(0);
@@ -327,6 +335,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     let after = Work::find(ctx, &m, &reg, &selected, &explicit)?;
     if after.plan.steps.is_empty() {
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
+        grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
     } else {
         if ctx.os == "macos" && !layout::scratch(ctx) && after.plan.steps.iter().any(|s| !s.upgrade)
@@ -335,7 +344,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             // install` on a new machine does.
             crate::identity::ensure(ctx, out, &m)?;
         }
-        let code = apply(ctx, out, &m, &reg, &after.plan, verb)?;
+        let code = apply(ctx, out, &m, &reg, &after.plan, verb, &selected)?;
         if code != 0 {
             return stop(
                 ctx,
@@ -550,7 +559,7 @@ fn closing_check(
             f.swap.join(" ")
         )
         .map_err(w)?;
-        if apply(ctx, out, m, &reg, &p, o.verb)? == 0 {
+        if apply(ctx, out, m, &reg, &p, o.verb, selected)? == 0 {
             let mut run = ctx.run.borrow_mut();
             for n in &f.swap {
                 if matches!(run.outcome(n), Some(crate::summary::Outcome::Ok(_))) {
@@ -575,14 +584,20 @@ fn apply(
     reg: &Registry,
     p: &Plan,
     verb: &str,
+    selected: &[String],
 ) -> Result<i32> {
     let tenants: Vec<String> = p.steps.iter().map(|s| s.tenant.clone()).collect();
+    let asked = grant::wanted(ctx, m, &tenants);
     let grants = grant::begin(ctx, out, m, reg, &tenants);
     let mut env = installer_env(ctx, m, reg, false)?;
     if let Some(g) = &grants {
         env.extend(g.env());
     }
     let code = execute(ctx, out, m, reg, p, verb, &env, grants.as_ref())?;
+    // What an earlier run without the password (or a program no installer
+    // sent) left owed, with this run's password; asked here only when the
+    // installers' step didn't ask it.
+    grant::settle(ctx, out, m, reg, selected, grants.as_ref(), !asked);
     drop(grants);
     migrate::ply_link_retry(ctx, out, m, reg)?;
     // An install that ends untrusted is not finished (grant-once.md).
