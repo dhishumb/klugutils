@@ -9,6 +9,10 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`search.results` reads Google's real results page.** Its first real use answered `unrecognised` after 6.3 s on an ordinary results page with an AI Overview, and Pluck fell back to opening the page. The extractor had been written against hand-made fixtures, and Google's page differs from them where it matters: every result's link is Google's own `/goto?url=<opaque token>` redirect (the real address is nowhere in the page), which the extractor took for one of Google's pages and dropped, so it found no result at all; and the overview's text sits in a conversation panel with its sources in a side panel and most of the text hidden from screen readers (`aria-hidden`) until "Show more", so what it did read of it began with "AI Mode Conversation" and lost every list. It now keeps a redirect link as the result's `url` (the link a click on the page follows) and takes the `site` from the address the result shows (`rust-lang.org`) or its site name (`Reddit · r/rust`). The overview is read from its heading on, leaving out what Google's own Copy leaves out (`data-ignore-copy`), buttons, dialogs, feedback, the source chips and the disclaimer with what follows it, and including the collapsed part; its sources are the side panel's cards, titled as there. Results are counted while the page still parses once the parser is past them, the page is read every 100 ms until they are in (250 ms before), and a finished page with no result the extractor knows is answered `unrecognised` 1.5 s after it finished, not 3 s. The tests now run on a sanitised copy of the real page (`tools/testpages/serp/google-2026-12.html`: structure kept, account, scripts, tokens and prose taken out); the hand-written fixtures that described invented markup are gone.
+
 ## [3.9.0] — 2026-12-05
 
 ### Added

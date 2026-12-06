@@ -2,33 +2,57 @@
 // `search.results`): its first 10 results, the AI Overview when the page has one, and
 // what the page is when it is not a results page. This file is the whole extractor, so
 // it can be fixed alone when Google changes its markup; `ermine_core::serp` checks and
-// caps what it returns, and `tools/testpages/serp/` holds the synthetic fixtures it is
-// tested against (`node tools/testpages/serp/run.js`, run by `cargo test -p ermine-core`).
+// caps what it returns. `tools/testpages/serp/` holds the fixtures it is tested against
+// (`node tools/testpages/serp/run.js`, run by `cargo test -p ermine-core`), among them a
+// sanitised copy of a real Google page (`google-2026-12.html`).
 //
-// It reads structure, never Google's generated class names:
+// It reads structure, ARIA and a few data attributes, never Google's generated class
+// names, which change. What a real page (December 2026) showed and what is read:
 // - a result is an `<a href>` holding an `<h3>` (its title), inside `#rso` (else
 //   `#search`, `[role=main]`, the body);
+// - its link: a plain address; Google's `/url?q=` redirect taken off; Google's
+//   `/goto?url=<token>` redirect, whose token is opaque (the real address is nowhere in
+//   the page), kept as it is: it is the link the page itself follows. Google's own pages
+//   (another search, maps, sign-in) and ad clicks (`/aclk`) are skipped;
+// - its site: the address's host; for a redirect, the host its `<cite>` shows
+//   (`https://www.rust-lang.org › en-US`), else the site name the link shows besides its
+//   title and cite (`Reddit · r/rust`);
+// - its snippet: the `[data-sncf]` text of its block (the largest element holding no
+//   other result), links left out ("Read more"), else the longest text there that is not
+//   its title or its address;
 // - not one in an ad (`#tads`, `#tadsb`, `#bottomads`, `[data-text-ad]`, an `aria-label`
 //   of "Ads" or "Sponsored"), a carousel (`<g-scrolling-carousel>`), or a block headed
-//   "People also ask", "Videos", "Images", "Related searches" and the like;
-// - its link with Google's `/url?q=` redirect taken off; Google's own pages skipped;
-// - its snippet: the `[data-sncf]` text of its block (the largest element holding no
-//   other result), else the longest text there that is not its title or its address;
-// - the overview: the element labelled "AI Overview" (`aria-label`), else the text
-//   "AI Overview" as a heading; its block climbs from there to the largest ancestor
-//   holding no result; its text is that block's, line by line, without its links (which
-//   are its sources) and without the buttons' words; "pending" while it says it is
-//   generating, is `aria-busy`, or holds almost nothing yet.
+//   "People also ask", "Videos", "Discussions and forums" and the like; one result per
+//   address and per title and site;
+// - while the document is still parsing, results count once the parser is past their
+//   container (an element follows it), so a half-streamed list is never answered;
+// - the overview: the heading (`<h1>`-`<h6>`, `role=heading`) "AI Overview", else those
+//   words on their own (not in an `aria-hidden` echo); its block climbs from there to the
+//   largest ancestor holding no result (and not `[role=main]`). Its text is read from the
+//   heading on, line by line: block elements break lines, list items get a bullet,
+//   inline links keep their words, and these are left out: what Google's own "Copy"
+//   leaves out (`[data-ignore-copy]`: the "AI Mode reply for" heading, the sources
+//   panel), buttons, dialogs, status and feedback regions, form fields, source chips (a
+//   link with no words or holding blocks), and `aria-hidden` elements, except those
+//   hidden by the collapsed overview (`aria-hidden` with Google's `ahbak` mark), whose
+//   text is the rest of the overview; the disclaimer ("AI can make mistakes") and what
+//   follows it end the text. Its sources are the links outside that text (the
+//   sources panel's cards, title from their `aria-label`), else the links inside it (the
+//   chips); "pending" while it says it is generating, is `aria-busy`, or holds almost
+//   nothing yet.
 // - not a results page: `consent.` hosts or a "Before you continue" page (consent),
-//   `/sorry/`, a reCAPTCHA or "unusual traffic" (captcha), `accounts.google.com`
-//   (signin), no results (unrecognised); about:blank or a document still parsing is
-//   "loading".
+//   `/sorry/`, a reCAPTCHA or "unusual traffic" (captcha), `accounts.google.com`, a
+//   sign-in form posting there, or a "Sign in" title that is not a results page's
+//   (signin; a results page's own "Sign in" link is not one), no results (unrecognised);
+//   about:blank, or a document still parsing with no result counted yet, is "loading".
 //
 // Only these DOM calls are used, so the fixtures run under a small DOM in Node:
 // `document.getElementById`, `.body`, `.readyState`, `.title`, `location.href`, and on nodes
 // `nodeType`, `nodeValue`, `childNodes`, `parentNode`, `tagName`, `getAttribute`,
 // `setAttribute`, `click`. It leaves no global behind. `opts.expand`: click a collapsed
-// overview's "Show more" once (marked `data-ermine-expanded` so it is not clicked twice).
+// overview's "Show more" once (the button whose `aria-controls` holds the overview, else
+// one that says so; marked `data-ermine-expanded` so it is not clicked twice). The real
+// page holds the collapsed text already, so the click only matters where it does not.
 // The shell calls it as `(this file)(opts)`.
 (function (opts) {
     "use strict";
@@ -45,9 +69,10 @@
         return { v: 1, status: "loading", ready: "", url: here, results: [], summary: null };
     }
     const ready = String(document.readyState || "");
-    if (!/^https?:$/.test(page.protocol) || ready === "loading" || !document.body) {
+    if (!/^https?:$/.test(page.protocol) || !document.body) {
         return { v: 1, status: "loading", ready, url: here, results: [], summary: null };
     }
+    const parsing = ready === "loading";
 
     const tag = (n) => (n && n.nodeType === 1 ? String(n.tagName).toUpperCase() : "");
     const attr = (n, a) => (n && n.nodeType === 1 ? n.getAttribute(a) : null);
@@ -80,13 +105,13 @@
         UL: 1,
     };
     const squash = (s) => String(s || "").replace(/\s+/g, " ").trim();
-    // The text of `n`, on one line (no script or style).
-    const text = (n) => {
+    // The text of `n`, on one line (no script or style, nor what `skip` refuses).
+    const text = (n, skip) => {
         const parts = [];
         const walk = (m) => {
             for (const c of Array.prototype.slice.call(m.childNodes || [])) {
                 if (c.nodeType === 3) parts.push(c.nodeValue || "");
-                else if (c.nodeType === 1 && !SILENT[tag(c)]) {
+                else if (c.nodeType === 1 && !SILENT[tag(c)] && !(skip && skip(c))) {
                     walk(c);
                     if (BLOCK[tag(c)]) parts.push(" ");
                 }
@@ -96,10 +121,12 @@
         return squash(parts.join(""));
     };
     const cut = (s, max) => (s.length > max ? s.slice(0, max - 1).trimEnd() + "…" : s);
+    const isHeadingTag = (n) => /^H[1-6]$/.test(tag(n));
 
     const isGoogle = (host) => /(^|\.)google\.[a-z.]+$/i.test(host) || /(^|\.)googleadservices\.com$/i.test(host);
-    // The page a link leads to: absolute, Google's `/url?q=` redirect taken off; null for
-    // Google's own pages (another search, an image search, a sign-in) and anything not
+    const siteOf = (u) => u.hostname.replace(/^www\./i, "");
+    // Where a link leads: `{url, real}`, `real` false for Google's opaque `/goto` redirect
+    // (kept as the page has it); null for Google's own pages, ad clicks and anything not
     // http(s).
     const target = (a) => {
         const raw = attr(a, "href");
@@ -110,19 +137,38 @@
         } catch (_) {
             return null;
         }
-        if (isGoogle(u.hostname) && u.pathname === "/url") {
-            const q = u.searchParams.get("q") || u.searchParams.get("url");
-            if (!q) return null;
+        if (!/^https?:$/.test(u.protocol)) return null;
+        if (!isGoogle(u.hostname)) return { url: u.href, real: true, host: siteOf(u) };
+        if (u.pathname !== "/url" && u.pathname !== "/goto") return null;
+        let opaque = false;
+        for (const k of ["q", "url"]) {
+            const v = u.searchParams.get(k);
+            if (!v) continue;
+            if (!/^https?:\/\//i.test(v)) {
+                opaque = true;
+                continue;
+            }
+            let r;
             try {
-                u = new URL(q);
+                r = new URL(v);
             } catch (_) {
                 return null;
             }
+            return isGoogle(r.hostname) ? null : { url: r.href, real: true, host: siteOf(r) };
         }
-        if (!/^https?:$/.test(u.protocol) || isGoogle(u.hostname)) return null;
-        return u;
+        return opaque && u.pathname === "/goto" ? { url: u.href, real: false, host: "" } : null;
     };
-    const siteOf = (u) => u.hostname.replace(/^www\./i, "");
+    // The host a breadcrumb shows (`https://www.rust-lang.org › en-US`, `docs.rs › x`).
+    const hostIn = (s) => {
+        const m = /^(?:https?:\/\/)?((?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*)(?=$|[\s/›:])/i.exec(squash(s));
+        return m ? m[1].toLowerCase().replace(/^www\./, "") : "";
+    };
+    // A site name: separators at its ends gone, ` · ` between its parts (spans with no space
+    // between them, spaced by CSS, read "Reddit·r/rust").
+    const trimSeps = (s) =>
+        squash(s)
+            .replace(/^[\s·›|•-]+|[\s·›|•-]+$/g, "")
+            .replace(/\s*·\s*/g, " · ");
 
     const root =
         document.getElementById("rso") ||
@@ -132,18 +178,21 @@
 
     // ---- what the page is, when it is not a results page ---------------------------------
     const host = page.hostname;
-    const bodyText = () => text(document.body);
     const notResults = () => {
         if (/^consent\./i.test(host)) return "consent";
         if (/^accounts\.google\./i.test(host)) return "signin";
         if (/^\/sorry\//.test(page.pathname) || document.getElementById("captcha-form")) return "captcha";
         const els = all(document.body);
         if (els.some((n) => /(^|\s)g-recaptcha(\s|$)/.test(attr(n, "class") || ""))) return "captcha";
-        if (els.some((n) => /consent\.google\./i.test(attr(n, "action") || ""))) return "consent";
-        const t = bodyText();
+        if (els.some((n) => tag(n) === "FORM" && /consent\.google\./i.test(attr(n, "action") || ""))) return "consent";
+        if (els.some((n) => tag(n) === "FORM" && /^https?:\/\/accounts\.google\./i.test(attr(n, "action") || "")))
+            return "signin";
+        const t = text(document.body);
         if (/unusual traffic from your computer network/i.test(t)) return "captcha";
         if (/before you continue to google/i.test(t)) return "consent";
-        if (/^sign in\b/i.test(squash(document.title || ""))) return "signin";
+        // "Sign in - Google Accounts", never "sign in to x - Google Search".
+        const title = squash(document.title || "");
+        if (/^sign in\b/i.test(title) && !/google search$/i.test(title)) return "signin";
         return "unrecognised";
     };
 
@@ -197,17 +246,32 @@
         }
         return false;
     };
+    // Whether the parser is past `n` (an element follows it in document order).
+    const closed = (n) => {
+        for (let p = n; p && p !== document.body; p = up(p)) {
+            const q = up(p);
+            if (!q) return false;
+            const k = kids(q);
+            if (k.indexOf(p) < k.length - 1) return true;
+        }
+        return false;
+    };
 
     // ---- the AI Overview -----------------------------------------------------------------
     const OVERVIEW = /^ai overview$/i;
+    // `aria-hidden`, except the collapsed overview's (Google marks those `ahbak`).
+    const hidden = (n) => attr(n, "aria-hidden") === "true" && attr(n, "ahbak") === null;
     const overviewHead = () => {
         const els = all(document.body);
-        const labelled = els.find((n) => OVERVIEW.test(squash(attr(n, "aria-label"))));
-        if (labelled) return labelled;
+        const heading = els.find((n) => (isHeadingTag(n) || attr(n, "role") === "heading") && OVERVIEW.test(text(n)));
+        if (heading) return heading;
         for (const n of els) {
             if (SILENT[tag(n)]) continue;
             for (const c of Array.prototype.slice.call(n.childNodes || [])) {
-                if (c.nodeType === 3 && OVERVIEW.test(squash(c.nodeValue))) return n;
+                if (c.nodeType !== 3 || !OVERVIEW.test(squash(c.nodeValue))) continue;
+                let shown = true;
+                for (let p = n; p; p = up(p)) if (hidden(p)) shown = false;
+                if (shown) return n;
             }
         }
         return null;
@@ -217,7 +281,8 @@
         let box = head;
         for (;;) {
             const p = up(box);
-            if (!p || p === document.body || BOUNDARY[attr(p, "id") || ""] || tag(p) === "MAIN") break;
+            if (!p || p === document.body || BOUNDARY[attr(p, "id") || ""]) break;
+            if (tag(p) === "MAIN" || attr(p, "role") === "main") break;
             if (anchors.some((a) => inside(a, p) && !inside(a, box))) break;
             box = p;
         }
@@ -229,89 +294,145 @@
         /ai overview/gi, /show (more|all|less)/gi, /learn more/gi, /listen/gi, /share/gi,
         /copy/gi, /(positive |negative )?feedback/gi, /thank you[^.]*\.?/gi,
         /dive deeper in ai mode/gi, /ai responses may include mistakes[^.]*\.?/gi,
+        /ai can make mistakes[^.]*\.?/gi,
         /generative ai is experimental[^.]*\.?/gi, /an ai overview is not available[^.]*\.?/gi,
         /\+\s*\d+/g, /\b\d+ sites?\b/gi, /\bmore\b/gi,
     ];
     const chromeOnly = (l) => !CHROME.reduce((s, re) => s.replace(re, " "), l).replace(/[\s.·|•]+/g, "");
+    // Screen-reader marks around the highlighted first sentence.
+    const MARKS = /\[highlight (start|end)\]/gi;
     const PENDING = /^(generating|searching|thinking|loading)\b/i;
-    // The block's text line by line: block elements break lines, list items get a bullet,
-    // links (the sources) and buttons are left out.
-    const overviewLines = (box) => {
+    // The disclaimer under the answer: it and what follows (feedback, sharing) are not the
+    // overview.
+    const END = /^(ai can make mistakes|ai responses may include mistakes|generative ai is experimental)/i;
+    const QUIET_ROLES = {
+        button: 1, dialog: 1, alertdialog: 1, status: 1, alert: 1, region: 1, progressbar: 1,
+        menu: 1, menuitem: 1, tooltip: 1, navigation: 1, search: 1, img: 1,
+    };
+    const FIELDS = { BUTTON: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, FORM: 1, LABEL: 1 };
+    // Not part of the overview's text (`n` below its block).
+    const quiet = (n) =>
+        SILENT[tag(n)] || FIELDS[tag(n)] || QUIET_ROLES[attr(n, "role") || ""] ||
+        attr(n, "data-ignore-copy") !== null || hidden(n);
+    // A link that is a card or a chip, not words in a sentence.
+    const isCard = (a) => !text(a) || all(a).some((n) => n !== a && (BLOCK[tag(n)] || isHeadingTag(n)));
+    // The block's text line by line from `head` on, and the links met in it.
+    const overviewRead = (box, head) => {
         const lines = [];
+        const met = [];
         let line = "";
+        let on = head === box;
         const flush = () => {
-            const s = squash(line);
+            const s = squash(line.replace(MARKS, " "));
             if (s) lines.push(s);
             line = "";
         };
         const walk = (m) => {
             for (const c of Array.prototype.slice.call(m.childNodes || [])) {
                 if (c.nodeType === 3) {
-                    line += c.nodeValue || "";
+                    if (on) line += c.nodeValue || "";
                     continue;
                 }
                 if (c.nodeType !== 1) continue;
+                if (c === head) on = true;
+                if (quiet(c)) continue;
                 const t = tag(c);
-                const role = attr(c, "role");
-                if (SILENT[t] || t === "A" || t === "BUTTON" || role === "button") continue;
-                if (attr(c, "aria-hidden") === "true") continue;
-                if (BLOCK[t]) flush();
-                if (t === "LI") line += "• ";
+                if (t === "A") {
+                    if (on) met.push(c);
+                    if (isCard(c)) continue;
+                }
+                const brk = BLOCK[t] || attr(c, "role") === "heading" || attr(c, "role") === "listitem";
+                if (brk && on) flush();
+                if (on && (t === "LI" || attr(c, "role") === "listitem")) line += "• ";
                 walk(c);
-                if (BLOCK[t]) flush();
+                if (brk && on) flush();
             }
         };
         walk(box);
         flush();
         const out = [];
         for (const l of lines) {
+            if (END.test(l)) break;
             if (chromeOnly(l) || l === out[out.length - 1]) continue;
             out.push(l);
         }
-        return out;
+        return { lines: out, met };
     };
-    const expandOnce = (box) => {
-        if (!opts.expand) return false;
-        for (const n of all(box)) {
-            const t = tag(n);
-            if (t !== "BUTTON" && attr(n, "role") !== "button") continue;
-            if (attr(n, "aria-expanded") === "true" || attr(n, "data-ermine-expanded") !== null) continue;
-            if (!/^(show more|show all)$/i.test(text(n))) continue;
-            n.setAttribute("data-ermine-expanded", "1");
-            try {
-                n.click();
-            } catch (_) {
-                return false;
-            }
-            return true;
+    // A source's site when its link is a redirect: the words before its title in its card
+    // ("Reddit · r/rust"), else its label when the link has no words (a chip names the site).
+    const siteNear = (a, title) => {
+        let card = up(a);
+        for (let i = 0; card && i < 3 && !text(card); i++) card = up(card);
+        if (card) {
+            const t = text(card, (n) => n === a);
+            const key = title.slice(0, 20);
+            // After the start: a card may name its site with the title's first word.
+            const at = key ? t.indexOf(key, 1) : -1;
+            if (at > 0 && at <= 60) return trimSeps(t.slice(0, at));
         }
-        return false;
+        return text(a) ? "" : squash(attr(a, "aria-label"));
+    };
+    const expandOnce = (box, head) => {
+        if (!opts.expand) return false;
+        const buttons = all(box).filter(
+            (n) =>
+                (tag(n) === "BUTTON" || attr(n, "role") === "button") &&
+                attr(n, "aria-expanded") !== "true" &&
+                attr(n, "data-ermine-expanded") === null,
+        );
+        // The one that controls the overview, else the one that says "Show more".
+        const controls = (n) => {
+            const id = attr(n, "aria-controls");
+            const el = id && document.getElementById(id);
+            return !!el && (inside(head, el) || inside(el, box));
+        };
+        const says = (n) => /^show more\b/i.test(text(n)) || /^show more\b/i.test(squash(attr(n, "aria-label")));
+        const n = buttons.find((b) => controls(b) && says(b)) || buttons.find(says);
+        if (!n) return false;
+        n.setAttribute("data-ermine-expanded", "1");
+        try {
+            n.click();
+        } catch (_) {
+            return false;
+        }
+        return true;
     };
     const summary = (() => {
         const head = overviewHead();
         if (!head) return null;
         const box = overviewBlock(head);
-        const expanded = expandOnce(box);
-        const lines = overviewLines(box);
-        const body = lines.join("\n");
+        const expanded = expandOnce(box, head);
+        const read = overviewRead(box, head);
+        const body = read.lines.join("\n");
         const busy = all(box).some((n) => attr(n, "aria-busy") === "true");
-        const sources = [];
-        const seen = {};
-        for (const a of all(box)) {
-            if (tag(a) !== "A") continue;
-            const u = target(a);
-            if (!u || seen[u.href]) continue;
-            seen[u.href] = 1;
-            // Its label, else its heading, else its first words (a card says the site after
-            // the title).
-            const h = all(a).find((n) => /^H[1-6]$/.test(tag(n)));
-            const first = firstText(a);
-            const title =
-                squash(attr(a, "aria-label")) || (h && text(h)) || (first && squash(first.nodeValue)) || siteOf(u);
-            sources.push({ title: cut(title, 160), url: u.href, site: siteOf(u) });
-            if (sources.length >= SOURCES_MAX) break;
-        }
-        const pending = busy || body.length < 60 || PENDING.test(lines[0] || "");
+        // The sources panel (links outside the text), else the links in the text.
+        const inBox = all(box);
+        const dialogs = inBox.filter((n) => attr(n, "role") === "dialog");
+        const outside = inBox.filter(
+            (n) => tag(n) === "A" && read.met.indexOf(n) < 0 && !dialogs.some((d) => inside(n, d)),
+        );
+        const sourcesOf = (links) => {
+            const out = [];
+            const seen = {};
+            for (const a of links) {
+                const u = target(a);
+                if (!u || seen[u.url]) continue;
+                // Its label, else its heading, else its first words.
+                const h = all(a).find((n) => isHeadingTag(n));
+                const first = firstText(a);
+                const title = squash(attr(a, "aria-label")) || (h && text(h)) || (first && squash(first.nodeValue)) || u.host;
+                if (!title || seen["t:" + title.toLowerCase()]) continue;
+                seen[u.url] = 1;
+                seen["t:" + title.toLowerCase()] = 1;
+                const site = u.real ? u.host : siteNear(a, title);
+                out.push({ title: cut(title, 160), url: u.url, site });
+                if (out.length >= SOURCES_MAX) break;
+            }
+            return out;
+        };
+        let sources = sourcesOf(outside);
+        if (!sources.length) sources = sourcesOf(read.met);
+        const pending = busy || body.length < 60 || PENDING.test(read.lines[0] || "");
         return {
             state: pending ? "pending" : "ready",
             text: cut(body, SUMMARY_MAX),
@@ -325,16 +446,16 @@
 
     const results = [];
     const seen = {};
-    for (const a of anchors) {
+    const counted = !parsing || closed(root);
+    for (const a of counted ? anchors : []) {
         if (results.length >= MAX) break;
         if (overviewBox && inside(a, overviewBox)) continue;
         if (excluded(a)) continue;
         const u = target(a);
-        if (!u || seen[u.href]) continue;
+        if (!u || seen[u.url]) continue;
         const h3 = all(a).find((n) => tag(n) === "H3");
         const title = text(h3);
         if (!title) continue;
-        seen[u.href] = 1;
         // The result's block: the largest ancestor holding no other result.
         let block = a;
         for (;;) {
@@ -343,26 +464,34 @@
             if (anchors.some((o) => o !== a && inside(o, p) && !inside(o, a))) break;
             block = p;
         }
+        const cite = all(block).find((n) => tag(n) === "CITE");
+        const named = trimSeps(text(a, (n) => tag(n) === "H3" || tag(n) === "CITE"));
+        const site = u.real ? u.host : hostIn(cite ? text(cite) : "") || named;
+        const key = "t:" + title.toLowerCase() + "|" + site.toLowerCase();
+        if (seen[key]) continue;
+        seen[u.url] = 1;
+        seen[key] = 1;
         let snippet = "";
         const own = all(block).filter((n) => !inside(n, a) && !inside(a, n));
         const marked = own.find((n) => attr(n, "data-sncf") !== null && text(n).length >= 20);
         if (marked) {
-            snippet = text(marked);
+            snippet = text(marked, (n) => tag(n) === "A" || QUIET_ROLES[attr(n, "role") || ""]);
         } else {
-            const addr = new RegExp("^(https?://)?(www\\.)?" + siteOf(u).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+            const addr = site ? new RegExp("^(https?://)?(www\\.)?" + site.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : null;
             for (const n of own) {
                 const t = tag(n);
                 if (t === "CITE" || SILENT[t] || (t !== "DIV" && t !== "SPAN" && t !== "P")) continue;
+                if (QUIET_ROLES[attr(n, "role") || ""]) continue;
                 const s = text(n);
-                if (s.length < 25 || addr.test(s) || s === title) continue;
+                if (s.length < 25 || (addr && addr.test(s)) || s === title) continue;
                 // The deepest element holding the text: none of its children holds most of it.
                 if (kids(n).some((k) => text(k).length >= s.length * 0.8)) continue;
                 if (s.length > snippet.length) snippet = s;
             }
         }
-        results.push({ title: cut(title, 200), url: u.href, site: siteOf(u), snippet: cut(snippet, SNIPPET_MAX) });
+        results.push({ title: cut(title, 200), url: u.url, site, snippet: cut(snippet, SNIPPET_MAX) });
     }
 
-    const status = results.length ? "ok" : notResults();
+    const status = results.length ? "ok" : parsing ? "loading" : notResults();
     return { v: 1, status, ready, url: here, results, summary };
 })

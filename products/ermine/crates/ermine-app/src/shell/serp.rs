@@ -12,8 +12,10 @@
 //! shares the profile's cookies (the user's consent and sign-in, which is what makes the
 //! page a results page), and Google sees the search as the user's.
 //!
-//! Every `POLL` the extractor (`js/serp.js`) reads it through DevTools `Runtime.evaluate`
-//! in the page's own world; `ermine_core::serp` checks the answer and decides
+//! Every `POLL_RESULTS` (100 ms) until the results are answered, then every `POLL`, the
+//! extractor (`js/serp.js`) reads it through DevTools `Runtime.evaluate` in the page's own
+//! world (while the document still parses too: the extractor counts results once the
+//! parser is past them); `ermine_core::serp` checks the answer and decides
 //! (`Watch::step`): the results are answered as soon as there are some, the overview once
 //! its text stops changing, and a page that is not a results page (consent, CAPTCHA,
 //! sign-in, unknown) or that takes too long is answered with its status. The page closes
@@ -29,7 +31,10 @@ use serde_json::{Map, Value as Json, json};
 
 /// The extractor (`(this file)(opts)`).
 const SERP_JS: &str = include_str!("../js/serp.js");
-/// How often the page is read.
+/// How often the page is read until its results are answered (a reading of a real results
+/// page costs a few milliseconds).
+const POLL_RESULTS: Duration = Duration::from_millis(100);
+/// How often it is read after that, while the overview is awaited.
 const POLL: Duration = Duration::from_millis(250);
 /// A finished overview is kept this long for a late `search.summary`.
 const KEEP_DONE: Duration = Duration::from_secs(60);
@@ -129,7 +134,7 @@ impl Shell {
             reading: false,
             closing: false,
         });
-        self.call_after(POLL, move |s| s.serp_poll(id));
+        self.call_after(POLL_RESULTS, move |s| s.serp_poll(id));
         Ok(Json::Null)
     }
 
@@ -206,8 +211,13 @@ impl Shell {
             self.serp_finish(id, Some(Status::Timeout), last);
             return;
         }
+        let poll = if serp.watch.answered() {
+            POLL
+        } else {
+            POLL_RESULTS
+        };
         if serp.reading {
-            self.call_after(POLL, move |s| s.serp_poll(id));
+            self.call_after(poll, move |s| s.serp_poll(id));
             return;
         }
         let Some(host) = serp.browser.host() else {
@@ -253,13 +263,18 @@ impl Shell {
         };
         serp.reading = false;
         let step = serp.watch.step(now, page.as_ref());
+        let poll = if serp.watch.answered() {
+            POLL
+        } else {
+            POLL_RESULTS
+        };
         let ms = now.saturating_duration_since(serp.started).as_millis() as u64;
         let waiter = match step {
             Step::Results => serp.waiter.take(),
             _ => None,
         };
         match step {
-            Step::Wait => self.call_after(POLL, move |s| s.serp_poll(id)),
+            Step::Wait => self.call_after(poll, move |s| s.serp_poll(id)),
             Step::Results => {
                 let page = page.as_ref();
                 let n = page.map_or(0, |p| p.results.len());
