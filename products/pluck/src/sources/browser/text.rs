@@ -14,14 +14,13 @@
 //! typed "?why is the sky"  Ask Google: why is the sky       (a question)
 //!
 //! Browser › Google         (the field holds the words; typing searches again)
-//!   AI Overview                                  Enter: the whole answer   Ctrl+c copies
-//!   In Rust, a lifetime is the scope for which a reference is valid. The
-//!   borrow checker compares lifetimes to make sure no reference outlives …
-//!       The Rust Book · doc.rust-lang.org                               source
-//!   ──
-//!   Validating References with Lifetimes   Lifetimes are another kind…   doc.rust-lang.org
-//!   … ten at most
-//!   Open the results page: rust lifetimes      Enter: new tab · Shift+Enter: new pane · …
+//!   (3.44.0: answer blocks first: a table, facts, a list, text)       │ the pane: the
+//!   AI Overview     In Rust, a lifetime is the scope for which…  ⌘c   │ highlighted row
+//!       The Rust Book · doc.rust-lang.org                     source  │ whole
+//!   ──                                                                │
+//!   Validating References with Lifetimes   Lifetimes are…  doc.rust…  │
+//!   … ten at most                                                     │
+//!   Open the results page: rust lifetimes                             │
 //! ```
 //!
 //! Enter on `Search Google: …` opens the level and searches at once; text
@@ -76,6 +75,16 @@
 //! before, window and all: then the panel takes the focus back as above.
 //! Asking the version decides which, so there is no probe of the app first
 //! and never a second start.
+//!
+//! 3.44.0: "nfl games tomorrow" showed the links and the overview while
+//! Google's page answered with a table of the games. Ermine 3.11
+//! (`search-answers`) reads those answer blocks (`answers`: a table, a
+//! list, facts, text); they lead the level (a question's overview leads
+//! instead), the overview is one row, and the level is a hit list with
+//! the preview pane beside it (Repos' `/word` layout, `app/preview.rs`;
+//! `impl Hits for BrowserSource`), the highlighted row whole there
+//! (`pane.rs`). Enter on a block opens the page it quotes, else the
+//! results page; Ctrl+c on it copies it.
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -86,13 +95,14 @@ pub const SEARCH_RESULTS: &str = "search-results";
 pub const TOP_RESULTS: usize = 2;
 /// A result (its index below).
 pub(super) const RESULT_ID: u64 = 1 << 49;
-/// A line of the overview's card (its index below).
-pub(super) const LINE_ID: u64 = 1 << 48;
+/// 3.44.0: an answer block (its index below; 3.41.0's card lines had this
+/// bit, which the pane replaced).
+pub(super) const BLOCK_ID: u64 = 1 << 48;
 /// A source of the overview (its index below).
 pub(super) const SOURCE_ID: u64 = 1 << 47;
 /// `Open the results page: <words>`.
 pub(super) const PAGE_ID: u64 = TOP_ID | 5;
-/// The card's first row, and the detail view of the whole answer.
+/// The AI Overview's row, and the detail view of the whole answer.
 pub(super) const ANSWER_ID: u64 = TOP_ID | 6;
 /// A question's row: `Ask Google: …`.
 pub(super) const ASK: &str = "Ask";
@@ -116,11 +126,18 @@ const RESULTS_TIMEOUT: Duration = Duration::from_secs(15);
 /// `ermine-cli` for it.
 const SUMMARY_MS: u64 = 15_000;
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(20);
-/// The card's lines, and a question's.
-const CARD_LINES: usize = 3;
-const ASK_LINES: usize = 14;
-/// The card's sources (a question lists all).
+/// The overview's sources listed under it (a question lists all; the pane
+/// shows all).
 const CARD_SOURCES: usize = 3;
+/// Answer blocks kept at most, and a table's rows and columns, a list's
+/// items and facts, a cell's or a text's characters (Ermine caps them
+/// too; these hold against any answer).
+const BLOCKS_MAX: usize = 6;
+const BLOCK_ROWS_MAX: usize = 60;
+const BLOCK_COLS_MAX: usize = 16;
+const BLOCK_ITEMS_MAX: usize = 40;
+const CELL_MAX: usize = 200;
+const BLOCK_TEXT_MAX: usize = 4000;
 /// Starts Ermine without its window (Ermine's `--hidden`); an Ermine
 /// without it ignores it (an argument starting with `-` is no URL).
 pub const HIDDEN_FLAG: &str = "--hidden";
@@ -174,6 +191,246 @@ enum Overview {
     None,
 }
 
+/// 3.44.0: a block of the results page that answers the search (Ermine
+/// 3.11's `answers`, feature `search-answers`): a schedule or a standings
+/// table, the weather, a conversion, a clock, a knowledge panel's facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub title: String,
+    pub body: Body,
+    /// The page it quotes (a description's Wikipedia).
+    pub source: Option<Cited>,
+}
+
+/// What a block holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// Its header (may be empty) and rows, ragged as the page has them.
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    List(Vec<String>),
+    Facts(Vec<(String, String)>),
+    Text(String),
+}
+
+impl Block {
+    /// The word for it in the list's tag.
+    fn word(&self) -> &'static str {
+        match self.body {
+            Body::Table { .. } => "table",
+            Body::List(_) => "list",
+            Body::Facts(_) => "facts",
+            Body::Text(_) => "answer",
+        }
+    }
+
+    /// Its row's text: its title, else what it is.
+    fn label(&self) -> String {
+        if !self.title.trim().is_empty() {
+            return self.title.clone();
+        }
+        match self.body {
+            Body::Table { .. } => "Table",
+            Body::List(_) => "List",
+            Body::Facts(_) => "Facts",
+            Body::Text(_) => "Answer",
+        }
+        .to_string()
+    }
+
+    /// Its row's secondary text: the start of what it says.
+    fn digest(&self) -> String {
+        match &self.body {
+            Body::Table { rows, .. } => {
+                let first = rows.first().map_or(String::new(), |r| {
+                    r.iter()
+                        .filter(|c| !c.is_empty())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                let n = rows.len();
+                format!("{n} {} · {first}", if n == 1 { "row" } else { "rows" })
+            }
+            Body::List(items) => items.join(" · "),
+            Body::Facts(f) => f
+                .iter()
+                .map(|(l, v)| format!("{l}: {v}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+            Body::Text(t) => t.lines().collect::<Vec<_>>().join(" · "),
+        }
+    }
+
+    /// The block as text (Ctrl+c on its row): a table's cells tab-separated.
+    fn as_text(&self) -> String {
+        let mut out = String::new();
+        if !self.title.trim().is_empty() {
+            out.push_str(self.title.trim());
+            out.push('\n');
+        }
+        match &self.body {
+            Body::Table { columns, rows } => {
+                for r in std::iter::once(columns)
+                    .filter(|c| !c.is_empty())
+                    .chain(rows)
+                {
+                    out.push_str(&r.join("\t"));
+                    out.push('\n');
+                }
+            }
+            Body::List(items) => {
+                for i in items {
+                    out.push_str(&format!("• {i}\n"));
+                }
+            }
+            Body::Facts(f) => {
+                for (l, v) in f {
+                    out.push_str(&format!("{l}: {v}\n"));
+                }
+            }
+            Body::Text(t) => {
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+        if let Some(s) = &self.source {
+            out.push_str(&format!("{}\n", s.url));
+        }
+        out
+    }
+}
+
+/// `s` with control characters gone and cut to `max` characters.
+fn tidy(s: &str, max: usize, lines: bool) -> String {
+    let kept: String = s
+        .chars()
+        .map(|c| if c == '\t' || c == '\r' { ' ' } else { c })
+        .filter(|c| !c.is_control() || (lines && *c == '\n'))
+        .collect();
+    let kept = kept.trim();
+    if kept.chars().count() <= max {
+        return kept.to_string();
+    }
+    let mut out: String = kept.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The strings of a JSON array (anything else in it an empty string), at
+/// most `keep`.
+fn strings(v: Option<&serde_json::Value>, keep: usize) -> Vec<String> {
+    v.and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(keep)
+        .map(|s| tidy(s.as_str().unwrap_or(""), CELL_MAX, false))
+        .collect()
+}
+
+/// The answer blocks of `search.results`' or `search.summary`'s answer
+/// (`answers`), read defensively: an unknown kind, an empty block or a
+/// value of the wrong type is left out, never an error; an Ermine before
+/// 3.11 says none.
+pub fn parse_answers(out: &str) -> Vec<Block> {
+    use serde_json::Value;
+    let Ok(v) = serde_json::from_str::<Value>(out) else {
+        return Vec::new();
+    };
+    let mut blocks: Vec<Block> = Vec::new();
+    for a in v
+        .get("answers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+        let body = match s("kind") {
+            "table" => {
+                let rows: Vec<Vec<String>> = a
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|r| strings(Some(r), BLOCK_COLS_MAX))
+                    .filter(|r| r.iter().any(|c| !c.is_empty()))
+                    .take(BLOCK_ROWS_MAX)
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                Body::Table {
+                    columns: strings(a.get("columns"), BLOCK_COLS_MAX),
+                    rows,
+                }
+            }
+            "list" => {
+                let items: Vec<String> = strings(a.get("items"), BLOCK_ITEMS_MAX)
+                    .into_iter()
+                    .filter(|i| !i.is_empty())
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                Body::List(items)
+            }
+            "facts" => {
+                let facts: Vec<(String, String)> = a
+                    .get("facts")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| {
+                        let f = strings(Some(f), 2);
+                        let (l, v) = (f.first()?.clone(), f.get(1)?.clone());
+                        (!v.is_empty()).then_some((l, v))
+                    })
+                    .take(BLOCK_ITEMS_MAX)
+                    .collect();
+                if facts.is_empty() {
+                    continue;
+                }
+                Body::Facts(facts)
+            }
+            "text" => {
+                let t = tidy(s("text"), BLOCK_TEXT_MAX, true);
+                if t.is_empty() {
+                    continue;
+                }
+                Body::Text(t)
+            }
+            _ => continue,
+        };
+        let source = a.get("source").and_then(|c| {
+            let url = c.get("url")?.as_str()?.trim().to_string();
+            web(&url).then(|| Cited {
+                title: tidy(
+                    c.get("title").and_then(Value::as_str).unwrap_or(""),
+                    CELL_MAX,
+                    false,
+                ),
+                site: tidy(
+                    c.get("site").and_then(Value::as_str).unwrap_or(""),
+                    CELL_MAX,
+                    false,
+                ),
+                url,
+            })
+        });
+        blocks.push(Block {
+            title: tidy(s("title"), CELL_MAX, false),
+            body,
+            source,
+        });
+        if blocks.len() == BLOCKS_MAX {
+            break;
+        }
+    }
+    blocks
+}
+
 /// One search: the field text it is for, its page, and what came back.
 #[derive(Clone, Debug)]
 struct Search {
@@ -186,6 +443,8 @@ struct Search {
     /// None while it runs; Err: why there are no results.
     got: Option<Result<Vec<Hit>, String>>,
     overview: Overview,
+    /// 3.44.0: the page's answer blocks (none from an Ermine before 3.11).
+    answers: Vec<Block>,
 }
 
 /// The Browser's text results.
@@ -222,6 +481,9 @@ pub(super) struct State {
     /// The Ermine started came up hidden: it took no focus, so the panel
     /// never asks for it back.
     hidden: bool,
+    /// 3.44.0: changes whenever what the level shows changes (the preview
+    /// pane is built again: `Hits::stamp`).
+    stamp: u64,
 }
 
 /// Starting Ermine for a search row's Enter.
@@ -261,12 +523,12 @@ pub fn is_google(template: &str) -> bool {
     h == "google.com" || h.starts_with("google.") || h.contains(".google.")
 }
 
-/// Whether `id` is the overview's card (its first row or a line).
+/// Whether `id` is the overview's row.
 pub(super) fn is_answer_row(id: u64) -> bool {
-    id == ANSWER_ID || is_kind(id, LINE_ID)
+    id == ANSWER_ID
 }
 
-/// Whether `id` is a row of `kind` (`RESULT_ID`, `LINE_ID`, `SOURCE_ID`):
+/// Whether `id` is a row of `kind` (`RESULT_ID`, `BLOCK_ID`, `SOURCE_ID`):
 /// their ids have no bit from 50 up, which the dim notes (`INFO_ID`) and
 /// Bookmarks' folder rows (`INFO_ID - 1`) have.
 fn is_kind(id: u64, kind: u64) -> bool {
@@ -277,39 +539,6 @@ fn is_kind(id: u64, kind: u64) -> bool {
 fn web(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-/// `text` in lines of at most `width` characters, broken at spaces (a
-/// longer word is cut), its own line breaks kept.
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(10);
-    let mut out = Vec::new();
-    for para in text.lines() {
-        let mut line = String::new();
-        for word in para.split_whitespace() {
-            let mut word = word.to_string();
-            while word.chars().count() > width {
-                if !line.is_empty() {
-                    out.push(std::mem::take(&mut line));
-                }
-                let head: String = word.chars().take(width).collect();
-                word = word.chars().skip(width).collect();
-                out.push(head);
-            }
-            let n = line.chars().count();
-            if n > 0 && n + 1 + word.chars().count() > width {
-                out.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(&word);
-        }
-        if !line.is_empty() {
-            out.push(line);
-        }
-    }
-    out
 }
 
 /// Why a page was not a results page, in a few words (`search.results`'
@@ -390,6 +619,15 @@ fn run(
     );
     let stopped = || cancel.load(Ordering::Relaxed);
     if !stopped() {
+        // 3.44.0: the answer blocks first, so the level never shows the
+        // results without them for a frame.
+        let blocks = match &first {
+            Called::Ok(out) => parse_answers(out),
+            _ => Vec::new(),
+        };
+        if !blocks.is_empty() {
+            let _ = tx.send(Done::Answers(typed.clone(), blocks));
+        }
         let got = match first {
             Called::Ok(out) => parse_results(&out),
             Called::Down => Err(NOT_RUNNING
@@ -421,7 +659,14 @@ fn run(
             let params = serde_json::json!({"id": id, "timeout_ms": SUMMARY_MS}).to_string();
             let ask = args(&["call", "search.summary", &params]);
             let answer = match call_with(r.as_ref(), &ask, SUMMARY_TIMEOUT, Some(&cancel)) {
-                Called::Ok(out) => parse_summary(&out),
+                Called::Ok(out) => {
+                    // A block that came after the results.
+                    let blocks = parse_answers(&out);
+                    if !blocks.is_empty() && !stopped() {
+                        let _ = tx.send(Done::Answers(typed.clone(), blocks));
+                    }
+                    parse_summary(&out)
+                }
                 _ => None,
             };
             if !stopped() {
@@ -698,6 +943,7 @@ impl BrowserSource {
             started: true,
             got: None,
             overview: Overview::Waiting,
+            answers: Vec::new(),
         });
         self.text_got(&q, Err(why));
     }
@@ -739,7 +985,9 @@ impl BrowserSource {
             started: std::mem::take(&mut self.text.cold),
             got: None,
             overview: Overview::Waiting,
+            answers: Vec::new(),
         });
+        self.text.stamp += 1;
         let (tx, wake) = (self.tx.clone(), wake.clone());
         std::thread::spawn(move || run(r, url, q, cancel, tx, wake));
     }
@@ -748,6 +996,7 @@ impl BrowserSource {
         let Some(s) = self.text.search.as_mut().filter(|s| s.typed == typed) else {
             return;
         };
+        self.text.stamp += 1;
         match &r {
             Err(why) => {
                 s.overview = Overview::None;
@@ -770,6 +1019,19 @@ impl BrowserSource {
     pub(super) fn text_overview(&mut self, typed: &str, a: Option<Answer>) {
         if let Some(s) = self.text.search.as_mut().filter(|s| s.typed == typed) {
             s.overview = a.map_or(Overview::None, Overview::Ready);
+            self.text.stamp += 1;
+        }
+    }
+
+    /// 3.44.0: the search's answer blocks (with its results, and again
+    /// with its overview: a block may come after the results).
+    pub(super) fn text_answers(&mut self, typed: &str, blocks: Vec<Block>) {
+        if let Some(s) = self.text.search.as_mut().filter(|s| s.typed == typed)
+            && !blocks.is_empty()
+            && s.answers != blocks
+        {
+            s.answers = blocks;
+            self.text.stamp += 1;
         }
     }
 
@@ -791,6 +1053,7 @@ impl BrowserSource {
         self.text.typed.clear();
         self.text.typed_at = None;
         self.text.entry = false;
+        self.text.stamp += 1;
     }
 
     /// Ctrl+r at the level: the same words again.
@@ -817,8 +1080,23 @@ impl BrowserSource {
         }
     }
 
-    /// `Ctrl+c` at the level: the overview's text. The footer's line.
-    pub fn copy_answer(&self) -> String {
+    /// The answer block on row `id`.
+    fn block(&self, id: u64) -> Option<&Block> {
+        if !is_kind(id, BLOCK_ID) {
+            return None;
+        }
+        self.shown()?.answers.get((id & !KINDS) as usize)
+    }
+
+    /// `Ctrl+c` at the level: the overview's text, or (3.44.0) the answer
+    /// block on the highlighted row `id`. The footer's line.
+    pub fn copy_answer(&self, id: Option<u64>) -> String {
+        if let Some(b) = id.and_then(|id| self.block(id)) {
+            return match crate::paste::copy_text(&b.as_text(), true) {
+                Ok(()) => format!("copied {}", b.label()),
+                Err(e) => e,
+            };
+        }
         match self.answer() {
             Some(a) => match crate::paste::copy_text(&a.text, true) {
                 Ok(()) => "copied the AI Overview".into(),
@@ -862,9 +1140,33 @@ impl BrowserSource {
                 None => out.push(self.info(&searching)),
                 Some(Err(why)) => out.push(self.info(&format!("no text results: {why}"))),
                 Some(Ok(hits)) => {
-                    let card = self.answer_rows(s, question(q).is_some());
-                    let had = !card.is_empty();
-                    out.extend(card);
+                    // 3.44.0: the answer blocks, then the overview (a
+                    // question's overview first); each shown whole in
+                    // the pane beside the list.
+                    let ask = question(q).is_some();
+                    let blocks: Vec<Row> = s
+                        .answers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| Row::Node {
+                            source: SourceId::Browser,
+                            text: b.label(),
+                            hint: b.digest(),
+                            tag: b.word().into(),
+                            id: BLOCK_ID | i as u64,
+                            child: None,
+                            dim: false,
+                        })
+                        .collect();
+                    let card = self.answer_rows(s, ask);
+                    let had = !card.is_empty() || !blocks.is_empty();
+                    if ask {
+                        out.extend(card);
+                        out.extend(blocks);
+                    } else {
+                        out.extend(blocks);
+                        out.extend(card);
+                    }
                     if had {
                         out.push(self.info(SEPARATOR));
                     }
@@ -891,9 +1193,9 @@ impl BrowserSource {
         out
     }
 
-    /// The overview's card: its first row, its first lines (a question's:
-    /// more), its sources (a question's: all). While it is on its way, a
-    /// note; none, nothing (a question: a note).
+    /// The overview's row (its text whole in the pane; 3.41.0's card of
+    /// three lines before 3.44.0), its sources (a question's: all). While
+    /// it is on its way, a note; none, nothing (a question: a note).
     fn answer_rows(&self, s: &Search, ask: bool) -> Vec<Row> {
         let a = match &s.overview {
             Overview::Waiting => return vec![self.info("AI Overview: waiting for Google…")],
@@ -906,29 +1208,12 @@ impl BrowserSource {
         let mut out = vec![Row::Node {
             source: SourceId::Browser,
             text: "AI Overview".into(),
-            hint: "Enter: the whole answer".into(),
+            hint: a.text.lines().next().unwrap_or_default().to_string(),
             tag: format!("{}c copies", crate::platform::MOD_LABEL),
             id: ANSWER_ID,
             child: None,
             dim: false,
         }];
-        let lines = wrap(&a.text, self.text.width());
-        let max = if ask { ASK_LINES } else { CARD_LINES };
-        for (i, l) in lines.iter().take(max).enumerate() {
-            let mut t = l.clone();
-            if i + 1 == max && lines.len() > max {
-                t.push_str(" …");
-            }
-            out.push(Row::Node {
-                source: SourceId::Browser,
-                text: t,
-                hint: String::new(),
-                tag: String::new(),
-                id: LINE_ID | i as u64,
-                child: None,
-                dim: false,
-            });
-        }
         let n = if ask {
             a.sources.len()
         } else {
@@ -971,6 +1256,15 @@ impl BrowserSource {
         if is_kind(id, SOURCE_ID) {
             return open(&self.answer()?.sources.get(low)?.url);
         }
+        // 3.44.0: an answer block: the page it quotes, else the results
+        // page, where Google shows it.
+        if let Some(b) = self.block(id) {
+            if let Some(c) = &b.source {
+                return open(&c.url);
+            }
+            let url = self.shown()?.url.clone();
+            return Some(self.page(to, Op::Search { url, to }));
+        }
         if id == PAGE_ID {
             let w = text.strip_prefix(PAGE_PRE)?;
             let url = search_url(&self.engines.get(self.text.engine)?.url, w)?;
@@ -1002,6 +1296,16 @@ impl BrowserSource {
             ]);
         }
         let ours = is_kind(id, RESULT_ID | SOURCE_ID) || id == PAGE_ID;
+        // 3.44.0: an answer block's row copies itself.
+        if is_kind(id, BLOCK_ID) && self.installed() {
+            let mut v: Vec<String> = Where::ALL
+                .iter()
+                .zip(["new tab", "new pane", "private"])
+                .map(|(w, what)| format!("{} {what}", w.key()))
+                .collect();
+            v.push(format!("{}c copy it", crate::platform::MOD_LABEL));
+            return Some(v);
+        }
         if ours && self.answer().is_some() && self.installed() {
             let mut v: Vec<String> = Where::ALL
                 .iter()
@@ -1032,6 +1336,146 @@ impl BrowserSource {
                 truncated: false,
             },
         })
+    }
+}
+
+// ───────────────────────── the preview pane (3.44.0) ─────────────────────────
+
+use super::pane;
+use crate::sources::kludge::code::Preview;
+use crate::sources::{Hits, Span};
+
+/// A pane's preview: a header (`symbol` in the accent, `kind` dim) over
+/// `lines`, all shown (`bare`: no line numbers).
+fn pane_of(symbol: &str, kind: &str, lines: Vec<Vec<Span>>) -> Preview {
+    Preview {
+        symbol: symbol.trim().to_string(),
+        kind: kind.to_string(),
+        at: String::new(),
+        place: String::new(),
+        first: 1,
+        total: lines.len(),
+        lines,
+        lit: None,
+        bare: true,
+    }
+}
+
+impl BrowserSource {
+    /// What the pane shows for row `id` of the level, laid out for `cols`
+    /// characters: an answer block whole, the AI Overview's text and its
+    /// sources, a source, a result's title, site, snippet and address.
+    /// None for any other row.
+    fn text_preview(&self, id: u64, cols: usize) -> Option<Preview> {
+        let s = self.shown()?;
+        let hits = s.got.as_ref()?.as_ref().ok()?;
+        let low = (id & !KINDS) as usize;
+        let blank = || Vec::<Span>::new();
+        let addr = |url: &str| vec![Span::dim(pane::cut(url, cols))];
+        if let Some(b) = self.block(id) {
+            let (kind, mut lines) = match &b.body {
+                Body::Table { columns, rows } => (
+                    format!(
+                        "table · {} {}",
+                        rows.len(),
+                        if rows.len() == 1 { "row" } else { "rows" }
+                    ),
+                    pane::table(columns, rows, cols),
+                ),
+                Body::List(items) => ("list".to_string(), pane::list(items, cols)),
+                Body::Facts(f) => ("facts".to_string(), pane::facts(f, cols)),
+                Body::Text(t) => ("answer".to_string(), pane::prose(t, cols)),
+            };
+            if let Some(c) = &b.source {
+                lines.push(blank());
+                let who = if c.site.is_empty() || c.site == c.title {
+                    c.title.clone()
+                } else {
+                    format!("{} · {}", c.title, c.site)
+                };
+                lines.push(vec![Span::dim("From "), Span::plain(pane::cut(&who, cols))]);
+                lines.push(addr(&c.url));
+            }
+            return Some(pane_of(&b.label(), &kind, lines));
+        }
+        if id == ANSWER_ID {
+            let a = self.answer()?;
+            let mut lines = pane::prose(&a.text, cols);
+            if !a.sources.is_empty() {
+                lines.push(blank());
+                lines.push(vec![Span::dim("Sources")]);
+                for c in &a.sources {
+                    let who = place(&None, &c.title, &c.url);
+                    let who = if c.site.is_empty() || who.contains(&c.site) {
+                        who
+                    } else {
+                        format!("{} · {}", c.title.trim(), c.site)
+                    };
+                    lines.push(vec![
+                        Span::dim("• "),
+                        Span::plain(pane::cut(&who, cols.saturating_sub(2))),
+                    ]);
+                }
+            }
+            return Some(pane_of("AI Overview", words(&s.typed), lines));
+        }
+        if is_kind(id, SOURCE_ID) {
+            let c = self.answer()?.sources.get(low)?;
+            let lines = vec![
+                vec![Span::dim("A source of the AI Overview")],
+                blank(),
+                addr(&c.url),
+            ];
+            return Some(pane_of(&c.title, &c.site, lines));
+        }
+        if is_kind(id, RESULT_ID) {
+            let h = hits.get(low)?;
+            let mut lines = pane::prose(&h.snippet, cols);
+            if !lines.is_empty() {
+                lines.push(blank());
+            }
+            lines.push(addr(&h.url));
+            return Some(pane_of(&h.title, &h.site, lines));
+        }
+        None
+    }
+}
+
+impl Hits for BrowserSource {
+    fn is_hit(&self, id: u64) -> bool {
+        let Some(hits) = self
+            .shown()
+            .and_then(|s| s.got.as_ref())
+            .and_then(|g| g.as_ref().ok())
+        else {
+            return false;
+        };
+        let low = (id & !KINDS) as usize;
+        if id == ANSWER_ID {
+            self.answer().is_some()
+        } else if is_kind(id, BLOCK_ID) {
+            self.block(id).is_some()
+        } else if is_kind(id, SOURCE_ID) {
+            self.answer().is_some_and(|a| low < a.sources.len())
+        } else {
+            is_kind(id, RESULT_ID) && low < hits.len()
+        }
+    }
+
+    fn hit_preview(&self, id: u64) -> Option<Preview> {
+        self.text_preview(id, self.text.width())
+    }
+
+    fn hit_preview_in(&self, id: u64, cols: usize) -> Option<Preview> {
+        self.text_preview(id, cols)
+    }
+
+    fn by_width(&self) -> bool {
+        true
+    }
+
+    fn stamp(&self) -> u64 {
+        self.text.stamp
     }
 }
 
@@ -1229,7 +1673,7 @@ mod tests {
     }
 
     #[test]
-    fn the_level_shows_results_then_the_overview_card_and_opens_each_row() {
+    fn the_level_lists_the_overview_then_the_results_and_opens_each_row() {
         let (mut b, cli) = source(Ok(RESULTS), Duration::ZERO);
         b.begin_text(0, "rust lifetimes");
         let rows = settle(&mut b, "rust lifetimes", |r| {
@@ -1237,31 +1681,27 @@ mod tests {
                 .any(|r| matches!(r, Row::Node { text, .. } if text == "AI Overview"))
         });
         let t = texts(&rows);
-        assert_eq!(t[0], "AI Overview");
-        assert!(
-            t[1].chars().count() <= 82,
-            "wrapped to the panel (640 px: 82 characters): {}",
-            t[1]
-        );
-        assert!(t[1].starts_with("In Rust, a lifetime is the scope"));
-        assert!(
-            t[3].ends_with(" …"),
-            "three lines, the rest behind Enter: {t:?}"
-        );
-        assert_eq!(t[4], "    The Rust Book · doc.rust-lang.org");
-        assert_eq!(t[6], "    Forum · users.rust-lang.org");
-        assert_eq!(t[7], format!("({SEPARATOR})"));
+        // 3.44.0: one row for the overview (its first line beside it), its
+        // text whole in the pane; no card lines in the list.
         assert_eq!(
-            &t[8..],
+            t,
             [
+                "AI Overview",
+                "    The Rust Book · doc.rust-lang.org",
+                "    Blog · blog.example.net",
+                "    Forum · users.rust-lang.org",
+                &format!("({SEPARATOR})"),
                 "Validating References with Lifetimes",
                 "Lifetimes explained",
                 "Open the results page: rust lifetimes"
             ]
         );
+        assert!(
+            matches!(&rows[0], Row::Node { hint, .. } if hint.starts_with("In Rust, a lifetime is the scope"))
+        );
         // The result's site and snippet are its secondary text.
         assert!(
-            matches!(&rows[8], Row::Node { hint, tag, .. } if hint == "Lifetimes are another kind of generic." && tag == "doc.rust-lang.org")
+            matches!(&rows[5], Row::Node { hint, tag, .. } if hint == "Lifetimes are another kind of generic." && tag == "doc.rust-lang.org")
         );
         // One call each, the URL in the params, never on a command line.
         let calls = cli.calls.lock().unwrap().clone();
@@ -1276,14 +1716,14 @@ mod tests {
         );
         // Enter opens a result, a source and the page where the key says.
         assert_eq!(
-            b.op(&rows[8], Where::Tab),
+            b.op(&rows[5], Where::Tab),
             Some(Op::Page {
                 url: "https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html".into(),
                 to: Where::Tab
             })
         );
         assert_eq!(
-            b.op(&rows[4], Where::Pane),
+            b.op(&rows[1], Where::Pane),
             Some(Op::Page {
                 url: "https://doc.rust-lang.org/book/".into(),
                 to: Where::Pane
@@ -1296,15 +1736,13 @@ mod tests {
                 to: Where::Tab
             })
         );
-        // The card opens the whole answer, sources after it.
+        // The overview's row opens the whole answer, sources after it.
         assert_eq!(b.activate(&rows[0]), Action::Detail(ANSWER_ID));
-        assert_eq!(b.activate(&rows[2]), Action::Detail(ANSWER_ID));
         let d = b.detail(ANSWER_ID).unwrap();
         assert_eq!(d.title, "AI Overview · rust lifetimes");
         let super::super::super::Body::Text { text, .. } = d.body else {
             panic!("text")
         };
-        assert!(text.starts_with("In Rust, a lifetime"));
         assert!(text.contains(
             "A fourth line.\n\nSources\n• The Rust Book\n  https://doc.rust-lang.org/book/\n"
         ));
@@ -1316,22 +1754,305 @@ mod tests {
             ]
         );
         assert_eq!(b.crumbs(&[TOP_RESULTS]), ["Browser", "Google"]);
+        // Every row but the notes is a hit with a pane; the pane holds the
+        // overview whole and its sources.
+        for (i, r) in rows.iter().enumerate() {
+            let Row::Node { id, .. } = r else { continue };
+            let want = i != 4 && i != 7;
+            assert_eq!(b.is_hit(*id), want, "row {i} {t:?}");
+        }
+        let p = b.hit_preview_in(ANSWER_ID, 60).unwrap();
+        let shown = pane::plain(&p, 40);
+        println!("--- the AI Overview, 60 columns ---\n{shown}");
+        assert!(shown.starts_with("AI Overview  rust lifetimes\n"));
+        assert!(shown.contains("A fourth line.\n\nSources\n• The Rust Book · doc.rust-lang.org\n"));
+        assert!(shown.lines().all(|l| pane::width(l) <= 60), "{shown}");
+        let p = b.hit_preview_in(RESULT_ID, 60).unwrap();
+        let shown = pane::plain(&p, 40);
+        println!("--- a result, 60 columns ---\n{shown}");
+        assert_eq!(
+            shown,
+            "Validating References with Lifetimes  doc.rust-lang.org\n\
+             Lifetimes are another kind of generic.\n\
+             \n\
+             https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html\n"
+        );
+        let p = b.hit_preview_in(SOURCE_ID | 2, 60).unwrap();
+        assert_eq!(
+            pane::plain(&p, 10),
+            "Forum  users.rust-lang.org\nA source of the AI Overview\n\nhttps://users.rust-lang.org/t/1\n"
+        );
+        // An older Ermine: no answer blocks, nothing else changes.
+        assert!(b.shown().unwrap().answers.is_empty());
     }
 
     #[test]
-    fn a_question_leads_with_the_whole_overview_and_all_its_sources() {
-        let (mut b, _) = source(Ok(RESULTS), Duration::ZERO);
+    fn a_question_leads_with_its_overview_and_all_its_sources() {
+        let (mut b, _) = source(Ok(&with_answers("time in tokyo")), Duration::ZERO);
         b.begin_text(0, "?rust lifetimes");
         let rows = settle(&mut b, "?rust lifetimes", |r| {
             r.iter()
                 .any(|r| matches!(r, Row::Node { text, .. } if text == "AI Overview"))
         });
         let t = texts(&rows);
-        assert!(!t.iter().any(|l| l.ends_with(" …")), "all of it: {t:?}");
-        assert!(t.contains(&"A fourth line.".to_string()));
+        assert_eq!(t[0], "AI Overview", "a question's answer leads: {t:?}");
         assert!(t.contains(&"    Fourth · four.example".to_string()));
+        let clock = t.iter().position(|l| l.contains("PM")).expect("the clock");
+        assert_eq!(
+            clock, 5,
+            "the answer blocks after the overview and all its sources"
+        );
         assert_eq!(t.last().unwrap(), "Open the results page: rust lifetimes");
         assert_eq!(b.crumbs(&[TOP_RESULTS]), ["Browser", "Ask Google"]);
+    }
+
+    /// The answer blocks Ermine 3.11 really returned for these searches
+    /// (6 December 2026, a scratch profile, `search.results`' `answers`;
+    /// the Eiffel Tower's through the final reader on its sanitised page).
+    const REAL_ANSWERS: &str = include_str!("../testdata/search-answers-2026-12.json");
+
+    /// `RESULTS` with the real answer blocks of search `q`.
+    fn with_answers(q: &str) -> String {
+        let all: serde_json::Value = serde_json::from_str(REAL_ANSWERS).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(RESULTS).unwrap();
+        v["answers"] = all[q].clone();
+        assert!(v["answers"].is_array(), "{q}");
+        v.to_string()
+    }
+
+    /// The level for search `q` with Ermine's real answers, settled.
+    fn level(q: &str) -> (BrowserSource, Vec<Row>) {
+        let (mut b, _) = source(Ok(&with_answers(q)), Duration::ZERO);
+        b.begin_text(0, q);
+        let rows = settle(&mut b, q, |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "AI Overview"))
+        });
+        (b, rows)
+    }
+
+    #[test]
+    fn answer_blocks_lead_the_level_and_the_pane_shows_each_whole() {
+        let (b, rows) = level("nfl games tomorrow");
+        let t = texts(&rows);
+        assert_eq!(t[0], "Sports Results · Matches");
+        assert_eq!(t[1], "AI Overview");
+        assert!(
+            matches!(&rows[0], Row::Node { hint, tag, id, .. } if hint == "6 rows · Today 1:00 PM Bengals Browns" && tag == "table" && *id == BLOCK_ID)
+        );
+        let p = b.hit_preview_in(BLOCK_ID, 60).unwrap();
+        let shown = pane::plain(&p, 20);
+        println!("--- nfl games tomorrow: the match table, 60 columns ---\n{shown}");
+        assert_eq!(
+            shown,
+            "Sports Results · Matches  table · 6 rows\n\
+             Today  1:00 PM  Bengals     Browns\n\
+             Today  1:00 PM  Lions       Falcons\n\
+             Today  1:00 PM  Chargers    Buccaneers\n\
+             Today  1:00 PM  Packers     Saints\n\
+             Today  1:00 PM  Jaguars     Bears\n\
+             Today  1:00 PM  Commanders  Titans\n"
+        );
+
+        let (b, rows) = level("weather in seattle");
+        let t = texts(&rows);
+        assert_eq!(&t[..3], ["Weather", "Forecast", "AI Overview"]);
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 60).unwrap(), 20);
+        println!("--- weather in seattle: facts, 60 columns ---\n{shown}");
+        assert!(
+            shown.starts_with(
+                "Weather  facts\nTemperature:    43°F (6°C)\nConditions:     Cloudy\n"
+            )
+        );
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID | 1, 60).unwrap(), 20);
+        println!("--- weather in seattle: the forecast, 60 columns ---\n{shown}");
+        assert!(
+            shown.contains("Day        Conditions     High         Low\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Monday     Light rain     49°F (9°C)   46°F (8°C)\n"),
+            "{shown}"
+        );
+
+        let (b, _) = level("100 usd in eur");
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 60).unwrap(), 20);
+        println!("--- 100 usd in eur: text, 60 columns ---\n{shown}");
+        assert_eq!(
+            shown,
+            "Currency Converter  answer\n\
+             100 United States Dollar equals\n\
+             92.32 Euro\n\
+             Dec 6, 5:41 AM UTC · From Morningstar\n"
+        );
+
+        let (b, rows) = level("premier league table");
+        assert!(matches!(&rows[1], Row::Node { text, .. } if text == "Stat Leaders · Goals"));
+        let wide = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 8);
+        println!("--- premier league table: standings, 100 columns, 8 rows of pane ---\n{wide}");
+        let lines: Vec<&str> = wide.lines().collect();
+        assert_eq!(lines[0], "Standings  table · 20 rows");
+        assert_eq!(
+            lines[1],
+            "Rank  Club          MP  W  D   L  GF  GA   GD  Pts  Last 5"
+        );
+        assert_eq!(
+            lines[3],
+            "   1  Arsenal       13  9  3   1  20  10   10   30  Win · Win · Draw · Draw · Draw",
+            "numbers right-aligned, the rank without its zone's name"
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            &"… 15 more lines",
+            "the pane's rows, then the count"
+        );
+        // Narrower: the widest column gives way first (Last 5), the clubs
+        // stay whole, nothing wider than the pane.
+        let narrow = pane::plain(&b.hit_preview_in(BLOCK_ID, 64).unwrap(), 8);
+        println!("--- premier league table: standings, 64 columns ---\n{narrow}");
+        assert!(
+            narrow.lines().skip(1).all(|l| pane::width(l) <= 64),
+            "{narrow}"
+        );
+        assert!(
+            narrow.contains("  Arsenal  ") && narrow.contains("Win · Win ·…"),
+            "{narrow}"
+        );
+        // Narrower than its columns can go: cut to their least, the pane
+        // clips the rest; never a panic.
+        let tight = pane::plain(&b.hit_preview_in(BLOCK_ID, 44).unwrap(), 8);
+        println!("--- premier league table: standings, 44 columns ---\n{tight}");
+        assert!(tight.contains("   1  Ars…  13"), "{tight}");
+
+        let (b, rows) = level("eiffel tower");
+        let t = texts(&rows);
+        assert_eq!(
+            &t[..4],
+            ["Eiffel Tower", "Eiffel Tower", "Hours", "AI Overview"]
+        );
+        assert!(matches!(&rows[0], Row::Node { tag, .. } if tag == "answer"));
+        assert!(matches!(&rows[1], Row::Node { tag, .. } if tag == "facts"));
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 60).unwrap(), 20);
+        println!("--- eiffel tower: the description, 60 columns ---\n{shown}");
+        assert!(
+            shown.contains(
+                "\nFrom Wikipedia\nhttps://www.google.com/goto?url=fixture-opaque-token-14\n"
+            ),
+            "{shown}"
+        );
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID | 1, 60).unwrap(), 20);
+        println!("--- eiffel tower: facts, 60 columns ---\n{shown}");
+        assert!(
+            shown.contains("Height:                984′, 1,083′ to tip\n"),
+            "{shown}"
+        );
+        let narrow = pane::plain(&b.hit_preview_in(BLOCK_ID | 1, 30).unwrap(), 30);
+        println!("--- eiffel tower: facts, 30 columns ---\n{narrow}");
+        assert!(
+            narrow.contains("Height:\n  984′, 1,083′ to tip\n"),
+            "{narrow}"
+        );
+    }
+
+    #[test]
+    fn an_answer_block_opens_its_source_or_the_results_page_and_copies_as_text() {
+        let (b, rows) = level("eiffel tower");
+        // The description quotes Wikipedia: Enter opens that link.
+        assert_eq!(
+            b.op(&rows[0], Where::Tab),
+            Some(Op::Page {
+                url: "https://www.google.com/goto?url=fixture-opaque-token-14".into(),
+                to: Where::Tab
+            })
+        );
+        // A block without a page of its own: the results page, where
+        // Google shows it.
+        assert_eq!(
+            b.op(&rows[2], Where::Pane),
+            Some(Op::Search {
+                url: "https://www.google.com/search?q=eiffel%20tower".into(),
+                to: Where::Pane
+            })
+        );
+        assert_eq!(
+            b.activate(&rows[2]),
+            Action::Browser(Op::Search {
+                url: "https://www.google.com/search?q=eiffel%20tower".into(),
+                to: Where::Tab
+            })
+        );
+        let keys = b.keys(Some(&rows[2]));
+        assert_eq!(
+            keys.last().unwrap(),
+            &format!("{}c copy it", crate::platform::MOD_LABEL)
+        );
+        assert_eq!(keys.len(), 4);
+        // What Ctrl+c copies (the clipboard itself is not touched here).
+        let hours = b.block(BLOCK_ID | 2).unwrap();
+        assert!(
+            hours
+                .as_text()
+                .starts_with("Hours\nSunday\t9 AM–12 AM\nMonday\t")
+        );
+        let facts = b.block(BLOCK_ID | 1).unwrap().as_text();
+        assert!(facts.contains("\nHeight: 984′, 1,083′ to tip\n"), "{facts}");
+    }
+
+    #[test]
+    fn answer_blocks_are_read_defensively() {
+        // Before Ermine 3.11: no key.
+        assert!(parse_answers(RESULTS).is_empty());
+        assert!(parse_answers("nope").is_empty());
+        assert!(parse_answers(r#"{"answers": "x"}"#).is_empty());
+        let a = parse_answers(
+            r#"{"answers": [
+                {"kind": "table", "title": 7, "columns": ["A", 2], "rows": [["1", null, "3", "4"], [], "x", [{"y": 1}]]},
+                {"kind": "table", "rows": []},
+                {"kind": "facts", "facts": [["L", "V"], ["only"], [1, 2], "x", ["E", ""]]},
+                {"kind": "list", "items": ["", "a", 3]},
+                {"kind": "text", "text": "a\u0007b", "source": {"url": "javascript:1"}},
+                {"kind": "chart"},
+                5
+            ]}"#,
+        );
+        assert_eq!(a.len(), 4, "{a:#?}");
+        assert_eq!(a[0].title, "", "a title that is not text is none");
+        assert_eq!(
+            a[0].body,
+            Body::Table {
+                columns: vec!["A".into(), String::new()],
+                rows: vec![vec!["1".into(), String::new(), "3".into(), "4".into()]],
+            },
+            "a cell that is not text is empty; an empty or odd row goes"
+        );
+        assert_eq!(a[1].body, Body::Facts(vec![("L".into(), "V".into())]));
+        assert_eq!(a[2].body, Body::List(vec!["a".into()]));
+        assert_eq!(a[3].body, Body::Text("ab".into()));
+        assert_eq!(a[3].source, None, "not a web link");
+        // The ragged table lays out without a panic at any width.
+        let (b, _) = level("premier league table");
+        for cols in [0, 1, 5, 12, 300] {
+            let p = b.hit_preview_in(BLOCK_ID, cols).unwrap();
+            assert!(!p.lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_block_that_comes_with_the_overview_joins_the_level() {
+        let (mut b, cli) = source(Ok(RESULTS), Duration::ZERO);
+        let mut s: serde_json::Value = serde_json::from_str(SUMMARY).unwrap();
+        s["answers"] =
+            serde_json::from_str::<serde_json::Value>(REAL_ANSWERS).unwrap()["100 usd in eur"]
+                .clone();
+        *cli.summary.lock().unwrap() = Ok(s.to_string());
+        b.begin_text(0, "100 usd in eur");
+        let stamp = b.stamp();
+        let rows = settle(&mut b, "100 usd in eur", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "Currency Converter"))
+        });
+        assert_eq!(texts(&rows)[..2], ["Currency Converter", "AI Overview"]);
+        assert!(b.stamp() > stamp, "the pane is built again");
     }
 
     #[test]
@@ -1492,16 +2213,18 @@ mod tests {
             assert!(!is_kind(id, RESULT_ID) && !is_kind(id, SOURCE_ID));
         }
         assert!(is_kind(RESULT_ID | 9, RESULT_ID));
-        assert!(is_answer_row(LINE_ID | 2) && is_answer_row(ANSWER_ID));
+        assert!(is_kind(BLOCK_ID | 2, BLOCK_ID) && !is_kind(INFO_ID, BLOCK_ID));
+        assert!(is_answer_row(ANSWER_ID) && !is_answer_row(BLOCK_ID | 2));
     }
 
     #[test]
     fn wrapping_breaks_at_spaces_and_cuts_a_long_word() {
+        use super::pane::wrap;
         assert_eq!(
             wrap("a bb ccc dddd eeeee ffffff", 10),
             ["a bb ccc", "dddd eeeee", "ffffff"]
         );
-        assert_eq!(wrap("short", 3), ["short"], "never under 10 a line");
+        assert_eq!(wrap("short", 3), ["short"], "never under 8 a line");
         assert_eq!(wrap("one\n\ntwo", 10), ["one", "two"]);
         assert_eq!(
             wrap(&"x".repeat(25), 10),

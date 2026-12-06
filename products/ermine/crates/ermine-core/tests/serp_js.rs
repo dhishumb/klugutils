@@ -9,8 +9,13 @@
 //! prose placeholder text. The small fixtures are hand-written: consent, CAPTCHA and
 //! sign-in pages by their addresses and words, a blank and a half-parsed page, and an
 //! overview still being written (never captured from a real page).
+//!
+//! 3.11.0: the answer blocks, on `google-2026-12-{sports,weather,currency,clock,standings,
+//! panel,population}.html`, sanitised copies of real pages a never-signed-in scratch
+//! profile was shown on 6 December 2026 (saved with the debug-only
+//! `ERMINE_TEST_SERP_DUMP`); the boxes keep their own words.
 
-use ermine_core::serp::{self, Overview, Page, Status};
+use ermine_core::serp::{self, Answer, Body, Overview, Page, Status};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -246,6 +251,222 @@ fn a_generating_overview_is_pending() {
     assert_eq!(p.overview, Overview::Pending);
     assert_eq!(p.results[0].site, "science.example.edu");
     assert!(p.results[0].snippet.starts_with("Sunlight is scattered"));
+}
+
+// ---- 3.11.0: answer blocks, on sanitised copies of real pages (6 December 2026, a scratch
+// profile never signed in; each fixture's comment says what was kept).
+
+fn answers(fixture: &str) -> Option<Vec<Answer>> {
+    let p = page(fixture)?;
+    assert_eq!(p.status, Status::Ok, "{fixture}: still a results page");
+    assert!(!p.results.is_empty(), "{fixture}: its results still read");
+    Some(p.answers)
+}
+
+fn table(a: &Answer) -> (&[String], &[Vec<String>]) {
+    match &a.body {
+        Body::Table { columns, rows } => (columns, rows),
+        other => panic!("a table: {other:?}"),
+    }
+}
+
+#[test]
+fn a_real_sports_box_is_a_table_of_its_match_cards() {
+    let Some(a) = answers("google-2026-12-sports.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].title, "Sports Results · Matches");
+    let (columns, rows) = table(&a[0]);
+    assert!(columns.is_empty(), "match cards have no header");
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0], ["Today", "1:00 PM", "Bengals", "Browns"]);
+    assert_eq!(rows[5], ["Today", "1:00 PM", "Commanders", "Titans"]);
+    // The team names' visual echoes and the video lengths (aria-hidden) are not cells.
+    for r in rows {
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert!(!r.iter().any(|c| c.contains('►')), "{r:?}");
+    }
+}
+
+#[test]
+fn a_real_weather_box_is_facts_and_a_forecast() {
+    let Some(a) = answers("google-2026-12-weather.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 2, "{a:#?}");
+    let Body::Facts(f) = &a[0].body else {
+        panic!("facts: {:?}", a[0])
+    };
+    let f: Vec<(&str, &str)> = f.iter().map(|(l, v)| (l.as_str(), v.as_str())).collect();
+    assert_eq!(
+        f,
+        [
+            ("Temperature", "43°F (6°C)"),
+            ("Conditions", "Cloudy"),
+            ("Precipitation", "10%"),
+            ("Humidity", "89%"),
+            ("Wind", "2 mph (3 km/h)"),
+            ("As of", "Saturday 9:00 PM"),
+        ],
+        "the two units told apart by their values, not by the page's style"
+    );
+    assert_eq!(a[1].title, "Forecast");
+    let (columns, rows) = table(&a[1]);
+    assert_eq!(columns, ["Day", "Conditions", "High", "Low"]);
+    assert_eq!(rows.len(), 8);
+    assert_eq!(
+        rows[2],
+        ["Monday", "Light rain", "49°F (9°C)", "46°F (8°C)"]
+    );
+}
+
+#[test]
+fn a_real_converter_and_a_real_clock_are_text() {
+    let Some(a) = answers("google-2026-12-currency.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].title, "Currency Converter");
+    assert_eq!(
+        a[0].body,
+        Body::Text(
+            "100 United States Dollar equals\n92.32 Euro\nDec 6, 5:41 AM UTC · From Morningstar"
+                .into()
+        ),
+        "no currency menu, feedback dialog, Disclaimer or AI Mode link"
+    );
+    let a = answers("google-2026-12-clock.html").expect("node ran above");
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].title, "2:51:45 PM");
+    assert_eq!(
+        a[0].body,
+        Body::Text("Sunday, December 6, 2026 (GMT+9)\nTokyo, Japan".into()),
+        "no Feedback"
+    );
+}
+
+#[test]
+fn a_real_standings_table_and_the_selected_stat_table() {
+    let Some(a) = answers("google-2026-12-standings.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 2, "{a:#?}");
+    assert_eq!(a[0].title, "Standings");
+    let (columns, rows) = table(&a[0]);
+    assert_eq!(
+        columns,
+        [
+            "Rank", "Club", "MP", "W", "D", "L", "GF", "GA", "GD", "Pts", "Last 5"
+        ],
+        "the short labels the page shows; the empty edge columns gone"
+    );
+    assert_eq!(
+        rows.len(),
+        20,
+        "the second copy of the first rows is not repeated"
+    );
+    assert_eq!(
+        rows[0],
+        [
+            "1",
+            "Arsenal",
+            "13",
+            "9",
+            "3",
+            "1",
+            "20",
+            "10",
+            "10",
+            "30",
+            "Win · Win · Draw · Draw · Draw"
+        ],
+        "the rank without its zone's name (UEFA Champions League group stage)"
+    );
+    assert_eq!(rows[19][..3], ["20", "Palace", "14"]);
+    assert_eq!(rows[13][8], "-11", "a negative number stays negative");
+    // The side panel: the Goals tab (selected), not Assists or the cards (hidden tabs).
+    assert_eq!(a[1].title, "Stat Leaders · Goals");
+    let (columns, rows) = table(&a[1]);
+    assert_eq!(columns, ["Rank", "Player", "Goals"]);
+    assert_eq!(rows[0], ["1", "Erling Haaland · Man City", "11"]);
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn a_real_knowledge_panel_is_its_description_facts_and_hours() {
+    let Some(a) = answers("google-2026-12-panel.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 3, "{a:#?}");
+    assert_eq!(a[0].title, "Eiffel Tower");
+    let Body::Text(t) = &a[0].body else {
+        panic!("the description: {:?}", a[0])
+    };
+    assert!(t.starts_with("The Eiffel Tower is a lattice tower"), "{t}");
+    assert!(
+        !t.contains("Description") && !t.ends_with("Wikipedia"),
+        "{t}"
+    );
+    let s = a[0].source.as_ref().expect("the page it quotes");
+    assert_eq!(
+        (s.title.as_str(), s.site.as_str()),
+        ("Wikipedia", "Wikipedia")
+    );
+    assert!(s.url.starts_with(GOTO), "{}", s.url);
+    let Body::Facts(f) = &a[1].body else {
+        panic!("facts: {:?}", a[1])
+    };
+    let labels: Vec<&str> = f.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Located in",
+            "Address",
+            "Height",
+            "Floors",
+            "Architects",
+            "Construction started",
+            "Contractor",
+            "Opened",
+            "Architecture firm"
+        ],
+        "not Hours (its value is a table), reviews or events"
+    );
+    assert_eq!(f[2].1, "984′, 1,083′ to tip");
+    assert_eq!(a[2].title, "Hours");
+    let (columns, rows) = table(&a[2]);
+    assert!(columns.is_empty());
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0], ["Sunday", "9 AM–12 AM"]);
+}
+
+#[test]
+fn pages_without_a_box_have_no_answer() {
+    for fixture in [
+        "google-2026-12-population.html",
+        REAL,
+        "google-2026-12-no-overview.html",
+        "overview-pending.html",
+    ] {
+        let Some(a) = answers(fixture) else {
+            return;
+        };
+        assert!(a.is_empty(), "{fixture}: {a:#?}");
+    }
+    // Not a results page: none either.
+    let v = raw("google-2026-12-no-results.html", &[]).expect("node ran above");
+    assert_eq!(v["answers"], serde_json::json!([]));
+}
+
+#[test]
+fn while_parsing_a_box_counts_once_the_parser_is_past_it() {
+    let Some(p) = raw("google-2026-12-sports.html", &["--ready=loading"]).map(|v| serp::read(&v))
+    else {
+        return;
+    };
+    assert_eq!(p.answers.len(), 1, "results follow the box");
+    assert_eq!(table(&p.answers[0]).1.len(), 6);
 }
 
 #[test]

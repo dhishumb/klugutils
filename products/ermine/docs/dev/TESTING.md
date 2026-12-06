@@ -50,10 +50,18 @@ a real Google results page (December 2026, with a collapsed AI Overview; the 3.9
 extractor, written against hand-made markup, read none of it), and its `-no-overview` and
 `-no-results` variants are cut from it; each file's comment says what was kept, removed
 and changed by hand. The small fixtures (consent, CAPTCHA, sign-in, blank, loading, a
-pending overview) are hand-written.
+pending overview) are hand-written. Since 3.11.0 the answer blocks (`answers`) are tested
+on sanitised copies of real pages saved from a never-signed-in scratch profile
+(6 December 2026): `-sports` (a schedule's match cards), `-weather`, `-currency`,
+`-clock`, `-standings` (a league table and the side panel's stat tabs), `-panel` (a
+knowledge panel: description, facts, hours) and `-population` (no box); their comments
+say what was kept.
 
 When Google changes its page again, save the live DOM of a results page from a test
-profile (`ermine-cli html` on a tab showing it), run `run.js` on it outside the
+profile: a debug build started with `ERMINE_TEST_SERP_DUMP=<dir>` (and a scratch
+`ERMINE_DIR`, `ERMINE_TEST_MOCK_KEYCHAIN=1`, `--hidden`: no window) writes each reading
+of the hidden page to `<dir>/serp-<id>.html`, or use `ermine-cli html` on a tab showing
+it. Run `run.js` on it outside the
 repository (it parses a 2 MB page in under a second), fix the extractor, and add a new
 reduced copy only after taking out everything personal: the account, scripts and inline
 JSON, `ved`/`ei`/session parameters and token-bearing ids, images, and the prose. A saved

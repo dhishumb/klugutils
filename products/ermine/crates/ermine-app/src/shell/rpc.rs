@@ -1366,6 +1366,7 @@ const FEATURES: &[&str] = &[
     "single-window",
     "search-results",
     "hidden-start",
+    "search-answers",
 ];
 
 fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32) -> Json {

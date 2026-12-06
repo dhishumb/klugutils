@@ -6,7 +6,9 @@
 //! The extractor's answer is the page's own data: every string is trimmed, stripped of
 //! control characters and cut to a length, every link must be http(s) and parse, at most
 //! `MAX_RESULTS` results and `SOURCES_MAX` sources pass, and an unknown status is
-//! `Unrecognised`.
+//! `Unrecognised`. Since 3.11.0 the page's answer blocks (`read_answers`: a table, a
+//! list, facts, a few lines of text; `ANSWERS_MAX` of them, each capped) come with it; a
+//! block of a kind this does not know, or with nothing in it, is left out.
 
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -106,12 +108,63 @@ pub enum Overview {
     Ready(Summary),
 }
 
+/// Answer blocks kept at most (3.11.0).
+pub const ANSWERS_MAX: usize = 4;
+const ROWS_MAX: usize = 40;
+const COLS_MAX: usize = 12;
+const CELL_MAX: usize = 120;
+const ITEMS_MAX: usize = 30;
+const FACTS_MAX: usize = 24;
+const LABEL_MAX: usize = 80;
+const ANSWER_TEXT_MAX: usize = 1500;
+
+/// What an answer block holds (3.11.0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// A table: its header (may be empty) and its rows, as the page has them (a row
+    /// may have fewer or more cells than the header).
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    /// A list, item by item.
+    List(Vec<String>),
+    /// Label and value pairs.
+    Facts(Vec<(String, String)>),
+    /// A few lines of text (joined with `\n`).
+    Text(String),
+}
+
+impl Body {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Body::Table { .. } => "table",
+            Body::List(_) => "list",
+            Body::Facts(_) => "facts",
+            Body::Text(_) => "text",
+        }
+    }
+}
+
+/// A block of the page that answers the search above the results (3.11.0): a
+/// schedule or a standings table, a weather or a conversion box, a fact list, a
+/// featured snippet. Information only, never an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub title: String,
+    pub body: Body,
+    /// The page it quotes, when it names one (a featured snippet's).
+    pub source: Option<Link>,
+}
+
 /// One reading of the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub status: Status,
     pub results: Vec<Hit>,
     pub overview: Overview,
+    /// The answer blocks, in page order (3.11.0).
+    pub answers: Vec<Answer>,
     /// `document.readyState` is `complete`.
     pub complete: bool,
 }
@@ -240,8 +293,147 @@ pub fn read(v: &Value) -> Page {
         status,
         results,
         overview,
+        answers: read_answers(v.get("answers")),
         complete: str_at(v, "ready") == "complete",
     }
+}
+
+/// A link the extractor gave (`{title, url, site}`), checked; None when it is not one.
+fn read_link(v: Option<&Value>) -> Option<Link> {
+    let v = v.filter(|v| v.is_object())?;
+    let url = web_url(str_at(v, "url"))?;
+    let site = site_of(&url, str_at(v, "site"));
+    let title = clean(str_at(v, "title"), TITLE_MAX, false);
+    Some(Link {
+        title: if title.is_empty() {
+            site.clone()
+        } else {
+            title
+        },
+        url,
+        site,
+    })
+}
+
+/// The strings of an array, each cleaned and cut to `max`; empty ones kept as empty
+/// (a table's empty cell stays in its column).
+fn strings(v: Option<&Value>, max: usize, keep: usize) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(keep)
+        .map(|s| clean(s.as_str().unwrap_or(""), max, false))
+        .collect()
+}
+
+/// The answer blocks: known kinds with something in them, capped; anything else is
+/// left out (never an error).
+pub fn read_answers(v: Option<&Value>) -> Vec<Answer> {
+    let mut out: Vec<Answer> = Vec::new();
+    for a in v.and_then(Value::as_array).into_iter().flatten() {
+        if !a.is_object() {
+            continue;
+        }
+        let body = match str_at(a, "kind") {
+            "table" => {
+                let columns = strings(a.get("columns"), CELL_MAX, COLS_MAX);
+                let rows: Vec<Vec<String>> = a
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|r| strings(Some(r), CELL_MAX, COLS_MAX))
+                    .filter(|r| r.iter().any(|c| !c.is_empty()))
+                    .take(ROWS_MAX)
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let columns = if columns.iter().all(String::is_empty) {
+                    Vec::new()
+                } else {
+                    columns
+                };
+                Body::Table { columns, rows }
+            }
+            "list" => {
+                let items: Vec<String> = strings(a.get("items"), SNIPPET_MAX, ITEMS_MAX)
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                Body::List(items)
+            }
+            "facts" => {
+                let facts: Vec<(String, String)> = a
+                    .get("facts")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| {
+                        let f = f.as_array()?;
+                        let label = clean(f.first()?.as_str()?, LABEL_MAX, false);
+                        let value = clean(f.get(1)?.as_str()?, SNIPPET_MAX, false);
+                        (!value.is_empty()).then_some((label, value))
+                    })
+                    .take(FACTS_MAX)
+                    .collect();
+                if facts.is_empty() {
+                    continue;
+                }
+                Body::Facts(facts)
+            }
+            "text" => {
+                let text = clean(str_at(a, "text"), ANSWER_TEXT_MAX, true);
+                if text.is_empty() {
+                    continue;
+                }
+                Body::Text(text)
+            }
+            _ => continue,
+        };
+        let answer = Answer {
+            title: clean(str_at(a, "title"), TITLE_MAX, false),
+            body,
+            source: read_link(a.get("source")),
+        };
+        if out.contains(&answer) {
+            continue;
+        }
+        out.push(answer);
+        if out.len() == ANSWERS_MAX {
+            break;
+        }
+    }
+    out
+}
+
+/// An answer block as RPC answers it: `{kind, title, source?}` and, by kind,
+/// `columns` and `rows`, `items`, `facts` (`[label, value]` pairs) or `text`.
+pub fn answer_json(a: &Answer) -> Value {
+    let mut v = json!({"kind": a.body.kind(), "title": a.title});
+    match &a.body {
+        Body::Table { columns, rows } => {
+            v["columns"] = json!(columns);
+            v["rows"] = json!(rows);
+        }
+        Body::List(items) => v["items"] = json!(items),
+        Body::Facts(facts) => {
+            v["facts"] = facts.iter().map(|(l, x)| json!([l, x])).collect();
+        }
+        Body::Text(text) => v["text"] = json!(text),
+    }
+    if let Some(s) = &a.source {
+        v["source"] = json!({"title": s.title, "url": s.url, "site": s.site});
+    }
+    v
+}
+
+/// The answer blocks as RPC answers them.
+pub fn answers_json(answers: &[Answer]) -> Value {
+    Value::Array(answers.iter().map(answer_json).collect())
 }
 
 /// How long each part may take.
@@ -489,6 +681,7 @@ mod tests {
                 snippet: String::new(),
             }],
             overview,
+            answers: Vec::new(),
             complete,
         }
     }
@@ -498,8 +691,115 @@ mod tests {
             status,
             results: Vec::new(),
             overview: Overview::Absent,
+            answers: Vec::new(),
             complete,
         }
+    }
+
+    #[test]
+    fn answers_are_known_kinds_with_something_in_them_capped() {
+        let long = "x".repeat(500);
+        let rows: Vec<Value> = (0..60).map(|i| json!([format!("r{i}"), "", "c"])).collect();
+        let v = json!([
+            {"kind": "table", "title": " Standings ", "columns": ["Rank", "Club", 3], "rows": rows},
+            {"kind": "table", "title": "empty", "rows": [["", ""], []]},
+            {"kind": "table", "title": "ragged", "rows": [["a"], ["b", "c", "d"], "not a row"]},
+            {"kind": "list", "title": "l", "items": ["one", "", 2, "two"]},
+            {"kind": "facts", "title": "f", "facts": [["Height", "8,849 m"], ["Empty", ""], ["only one"], "x", ["Label", long]]},
+            {"kind": "text", "title": "t", "text": "line 1\nline\u{0007} 2"},
+            {"kind": "chart", "title": "no such kind", "text": "x"},
+            "nonsense",
+        ]);
+        let a = read_answers(Some(&v));
+        assert_eq!(a.len(), ANSWERS_MAX, "{a:#?}");
+        let Body::Table { columns, rows } = &a[0].body else {
+            panic!("a table")
+        };
+        assert_eq!(a[0].title, "Standings");
+        assert_eq!(
+            columns,
+            &["Rank", "Club", ""],
+            "a cell that is not text is empty"
+        );
+        assert_eq!(rows.len(), ROWS_MAX);
+        assert_eq!(rows[0], ["r0", "", "c"], "an empty cell keeps its column");
+        let Body::Table { columns, rows } = &a[1].body else {
+            panic!("the ragged table: {:?}", a[1])
+        };
+        assert!(columns.is_empty());
+        assert_eq!(
+            rows,
+            &[
+                vec!["a".to_string()],
+                vec!["b".into(), "c".into(), "d".into()]
+            ]
+        );
+        assert_eq!(a[2].body, Body::List(vec!["one".into(), "two".into()]));
+        let Body::Facts(f) = &a[3].body else {
+            panic!("facts")
+        };
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0], ("Height".to_string(), "8,849 m".to_string()));
+        assert!(f[1].1.ends_with('…'));
+        // Nothing, a missing key or not an array: none.
+        assert!(read_answers(None).is_empty());
+        assert!(read_answers(Some(&json!({"kind": "text"}))).is_empty());
+        assert_eq!(page(json!({"status": "ok"})).answers, Vec::new());
+        // The text block, its control character gone, and a source checked.
+        let t = read_answers(Some(&json!([
+            {"kind": "text", "title": "", "text": "a\nb\u{0007}c", "source": {"title": "", "url": "https://src.example/x", "site": ""}},
+            {"kind": "text", "title": "", "text": "d", "source": {"url": "javascript:1"}},
+        ])));
+        assert_eq!(t[0].body, Body::Text("a\nbc".into()));
+        assert_eq!(
+            t[0].source.as_ref().map(|s| s.title.as_str()),
+            Some("src.example")
+        );
+        assert_eq!(t[1].source, None);
+    }
+
+    #[test]
+    fn answers_json_shape() {
+        let a = vec![
+            Answer {
+                title: "T".into(),
+                body: Body::Table {
+                    columns: vec!["A".into()],
+                    rows: vec![vec!["1".into(), "2".into()]],
+                },
+                source: None,
+            },
+            Answer {
+                title: "F".into(),
+                body: Body::Facts(vec![("L".into(), "V".into())]),
+                source: Some(Link {
+                    title: "S".into(),
+                    url: "https://s/".into(),
+                    site: "s".into(),
+                }),
+            },
+            Answer {
+                title: "".into(),
+                body: Body::List(vec!["i".into()]),
+                source: None,
+            },
+            Answer {
+                title: "".into(),
+                body: Body::Text("x".into()),
+                source: None,
+            },
+        ];
+        assert_eq!(
+            answers_json(&a),
+            json!([
+                {"kind": "table", "title": "T", "columns": ["A"], "rows": [["1", "2"]]},
+                {"kind": "facts", "title": "F", "facts": [["L", "V"]], "source": {"title": "S", "url": "https://s/", "site": "s"}},
+                {"kind": "list", "title": "", "items": ["i"]},
+                {"kind": "text", "title": "", "text": "x"},
+            ])
+        );
+        // What it writes reads back the same.
+        assert_eq!(read_answers(Some(&answers_json(&a))), a);
     }
 
     fn summary(t: &str) -> Summary {

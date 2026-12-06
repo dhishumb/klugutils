@@ -517,21 +517,32 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   on the row open the page in a pane or privately, as before.
 
   ```
-  Browser › Google                       (the field holds the words; type to search again)
-    AI Overview                          Enter: the whole answer        Ctrl+c copies
-    In Rust, a lifetime is the scope for which a reference is valid. The
-    borrow checker compares lifetimes to make sure no reference …
-        The Rust Book · doc.rust-lang.org                                source
-    ──
-    Validating References with Lifetimes   Lifetimes are another kind…   doc.rust-lang.org
-    …                                      (ten at most)
-    Open the results page: rust lifetimes
+  Browser › Google          (the field holds the words)  │ Sports Results · Matches  table · 6 rows
+    Sports Results · Matches  6 rows · Today 1:00 PM…     │ Today  1:00 PM  Bengals     Browns
+    AI Overview               There are no NFL games…     │ Today  1:00 PM  Lions       Falcons
+        NFL.com · nfl.com                       source     │ Today  1:00 PM  Chargers    Buccaneers
+    ──                                                     │ …
+    NFL Schedules: Games, Times…   NFL.com                 │
+    Open the results page: nfl games tomorrow              │
   ```
 
-  The results come first; Google's AI Overview follows when the page has
-  one (three lines; `Enter` on it shows it all with its sources, `Ctrl+c`
-  anywhere in the level copies its text). A result, a source and `Open
-  the results page` open with `Enter` (new tab), `Shift+Enter` (pane) and
+  **3.44.0: the list and the pane.** The level is laid out as Repos'
+  `/word` code search: the list on the left, and on the right the
+  highlighted row whole. First come Google's answers to the search, when
+  its page has any (Ermine 3.11, `search-answers`): a sports schedule or
+  a league table as aligned columns, the weather as `label: value` facts
+  with the days ahead as a table, a conversion or a clock as text, a
+  knowledge panel's description, facts and opening hours. Information
+  only, never graphics. Then the AI Overview (its whole text and sources
+  in the pane), then the results (title, site, the full snippet and the
+  address). A table's columns fit the pane (the widest gives way first,
+  a cut cell ends in `…`); prose wraps to it. With an older Ermine the
+  level simply has no answer rows. `Enter` on the overview shows it all
+  with its sources, `Ctrl+c` copies it (on an answer's row, that answer,
+  a table's cells tab-separated); `Enter` on an answer opens the page it
+  quotes, else the results page, where Google shows it. A result, a
+  source and `Open the results page` open with `Enter` (new tab),
+  `Shift+Enter` (pane) and
   `Ctrl+Enter` (private). Typing in the level searches again after a
   short pause. **Ask:** start with `?` (`?why is the sky blue`): the row
   is `Ask Google: …` and the answer leads, all of it with all its

@@ -1,7 +1,9 @@
 //! A Google search as text in the panel (3.41.0, `sources::browser::text`):
 //! Enter on a search row opens Browser's results level with the words in
 //! the field, a search row's search that came back without results opens
-//! the page, and `Ctrl+c` at the level copies the AI Overview.
+//! the page, and `Ctrl+c` at the level copies the AI Overview (3.44.0: or
+//! the highlighted answer block). 3.44.0: the level is a hit list with the
+//! preview pane beside it (`app/preview.rs`, `sources::browser::pane`).
 
 use super::*;
 
@@ -69,14 +71,18 @@ impl PluckApp {
         }
     }
 
-    /// `Ctrl+c` at the results level: the AI Overview's text. True when
-    /// it acted.
+    /// `Ctrl+c` at the results level: the AI Overview's text (3.44.0: on
+    /// an answer block's row, that block). True when it acted.
     pub(super) fn text_results_chords(&mut self, chord: &impl Fn(Key) -> bool) -> bool {
         if !self.at_text_results() || !chord(Key::C) {
             return false;
         }
+        let id = match self.rows().get(self.selected) {
+            Some(Row::Node { id, .. }) => Some(*id),
+            _ => None,
+        };
         if let Some(b) = self.registry.browser.as_ref() {
-            self.status = Some((b.copy_answer(), Instant::now()));
+            self.status = Some((b.copy_answer(id), Instant::now()));
         }
         true
     }

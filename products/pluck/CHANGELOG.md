@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## v3.44.0 — 2026-12-06
+
+### Added
+
+- **Browser: Google's own answer in the text results, and a list beside a preview pane.** You searched "nfl games tomorrow" and got only part of it: Google's page answers with a table of the games, and Pluck showed the links and the AI Overview. "i dont expect it to have full graphical views. just information is the point right. having it showin in presentable view just is leaps and bounds ahead of just showing one part of it", and "when rendering results maybe use the same background as git repo word search. it gives more room to present results". With Ermine 3.11 (`search-answers`), Browser › Google now lists Google's answers first: a sports schedule or a league table, the weather, a conversion, a clock, a knowledge panel's description, facts and opening hours; then the AI Overview as one row (its first line beside it) with its sources; then the results. The level is laid out as Repos' `/word` search, in the same expanded viewer: the list on the left and the highlighted row whole on the right. A table shows as aligned columns (by display width, numbers right-aligned; when it does not fit, the widest column gives way first and a cut cell ends in `…`; a ragged row never breaks it), facts as `label: value` (the value under its label in a narrow pane), a list as `•` lines, the overview's whole text and its sources, and a result's title, site, full snippet and address. The pane is laid out again when it changes width, and again when the overview or a later answer arrives (Ermine answers the blocks again with the overview, e.g. all 20 rows of the standings where the first answer had 5). `Enter` keeps its meaning: a result or a source opens in Ermine; an answer opens the page it quotes, else the results page, where Google shows it; the overview shows its whole text. `Ctrl+c` on an answer copies it (a table's cells tab-separated), elsewhere the overview. With an older Ermine nothing else changes: no answer rows. The overview's three card lines in the list are gone (its text is in the pane).
+
 ## v3.43.0 — 2026-12-06
 
 ### Changed

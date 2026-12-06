@@ -181,6 +181,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+mod pane;
 mod text;
 pub use text::{Answer, TOP_RESULTS};
 
@@ -286,7 +287,7 @@ const KINDS: u64 = TOP_ID
     | REPO_ID
     | GH_SEARCH_ID
     | text::RESULT_ID
-    | text::LINE_ID
+    | text::BLOCK_ID
     | text::SOURCE_ID;
 /// `issei settings get jira-url --json`: the store opens without the
 /// Keychain asking.
@@ -1524,6 +1525,9 @@ enum Done {
     Text(String, Result<Vec<text::Hit>, String>),
     /// Its AI Overview (None: none).
     Overview(String, Option<Answer>),
+    /// 3.44.0: its answer blocks (a table, facts, a list, text), as the
+    /// results brought them and again with the overview.
+    Answers(String, Vec<text::Block>),
     /// Its thread ended (the next search may start).
     TextEnded(String),
     /// Ermine, started for a search row's Enter, answered with its
@@ -2633,6 +2637,7 @@ impl BrowserSource {
                 }
                 Done::Text(typed, r) => self.text_got(&typed, r),
                 Done::Overview(typed, a) => self.text_overview(&typed, a),
+                Done::Answers(typed, b) => self.text_answers(&typed, b),
                 Done::TextEnded(typed) => self.text_ended(&typed),
                 Done::Started(wait, r) => self.text_started(wait, r),
             }
@@ -2738,7 +2743,14 @@ impl BrowserSource {
     /// Whether `id` is a row that opens a page.
     fn opens(&self, id: u64) -> bool {
         id != INFO_ID
-            && (id & (ENGINE_ID | MARK_ID | JIRA_ID | PR_ID | text::RESULT_ID | text::SOURCE_ID)
+            && (id
+                & (ENGINE_ID
+                    | MARK_ID
+                    | JIRA_ID
+                    | PR_ID
+                    | text::RESULT_ID
+                    | text::SOURCE_ID
+                    | text::BLOCK_ID)
                 != 0
                 || id == OPEN_ID
                 || id == text::PAGE_ID

@@ -366,7 +366,9 @@ instead of a login Keychain item on macOS, its fixed key instead of a Secret Ser
 on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
 `ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused),
 `ERMINE_HIDDEN_IDLE_SECS` (seconds before an `ermine --hidden` never shown quits; 300 by
-default) (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
+default), `ERMINE_TEST_SERP_DUMP` (a directory where each reading of `search.results`'
+hidden page also saves its DOM as `serp-<id>.html`, to make extractor fixtures from real
+pages; debug builds only) (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), `ERMINE_STARTUP_TIMEOUT` (Linux: seconds the
 start may take before its watchdog ends it, `0` = off), and `RUST_LOG` filters.

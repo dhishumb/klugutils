@@ -45,6 +45,29 @@
 //   sign-in form posting there, or a "Sign in" title that is not a results page's
 //   (signin; a results page's own "Sign in" link is not one), no results (unrecognised);
 //   about:blank, or a document still parsing with no result counted yet, is "loading".
+// - answer blocks (3.11.0, `answers`; real pages, a scratch profile, 6 December 2026):
+//   the parts of the results' column and of the side panel (`#rhs`) that hold no result,
+//   no overview, no skipped block and no advert, each counted once the parser is past
+//   it. Out of sight is left out: `hidden`, `display: none`, `aria-hidden` (not `ahbak`),
+//   a tab panel whose tab (`aria-labelledby`) is not `aria-selected`; so are tabs,
+//   buttons, dialogs, form fields and the words a box says about itself ("Feedback",
+//   "Disclaimer", "Loading", "Something went wrong", "Try again"). In each part: the
+//   weather box by the ids Google has kept for years (`wob_tm`, `wob_ttm`, `wob_dc`,
+//   `wob_pp`, `wob_hm`, `wob_ws`, `wob_dts`, `wob_dp`; the two temperatures told apart by
+//   their values) as facts and a table of the days ahead (an icon's `alt` is its
+//   conditions); a knowledge panel (a `data-attrid` `title`, or `kc:/…` rows) as its
+//   `description` (text, with the page it quotes) and its `Label: value` rows (`kc:/`,
+//   `ss:/`, `hw:/` attrids, `data-local-attribute`, `data-md`) as facts; every visible
+//   outermost `<table>` (or `role=table|grid`): a header row of `th`/`columnheader`
+//   cells (a cell's shorter label: `MP` beside its spoken "Matches played"), its rows'
+//   cells line by line joined with ` · `, columns empty everywhere dropped, a column of
+//   numbers keeping the number of a cell that adds a note ("UEFA Champions League group
+//   stage 1"), the same rows twice once; a table whose cells hold tables (match cards) is
+//   a row per inner table, its lines the cells; titled by its caption or `aria-label`, a
+//   panel row's label ("Hours:"), else the heading before it; a short box before the
+//   first result with a heading (a clock, a converter) as text, its first line the
+//   title, a line that is all one link left out, mostly links (a carousel) not one. Any
+//   error in this part is no answer, never a broken page.
 //
 // Only these DOM calls are used, so the fixtures run under a small DOM in Node:
 // `document.getElementById`, `.body`, `.readyState`, `.title`, `location.href`, and on nodes
@@ -444,6 +467,367 @@
     const overviewBox = summary ? summary._box : null;
     if (summary) delete summary._box;
 
+    // A result's block: the largest ancestor holding no other result.
+    const blockOf = (a) => {
+        let block = a;
+        for (;;) {
+            const p = up(block);
+            if (!p || p === root || p === document.body) break;
+            if (anchors.some((o) => o !== a && inside(o, p) && !inside(o, a))) break;
+            block = p;
+        }
+        return block;
+    };
+
+    // ---- answer blocks (3.11.0) ---------------------------------------------------------
+    // What the page answers above the results, read as information: a table, a list,
+    // label and value facts, or a few lines of text. Any failure is no answer, never a
+    // broken results page.
+    const answers = (() => {
+        try {
+            return readAnswers();
+        } catch (_) {
+            return [];
+        }
+    })();
+
+    function readAnswers() {
+        const ANSWERS_MAX = 4;
+        const ROWS_MAX = 40;
+        const COLS_MAX = 12;
+        const CELL_MAX = 120;
+        const LINES_MAX = 12;
+        const TEXT_MAX = 600;
+        const blocks = anchors.map(blockOf);
+        // Out of sight: `hidden`, `display: none`, `aria-hidden` (not the collapsed
+        // overview's), or a tab panel whose tab is not the selected one.
+        const hid = new Map();
+        const concealed = (n) => {
+            if (!n || n === document.body) return false;
+            if (hid.has(n)) return hid.get(n);
+            let out = attr(n, "hidden") !== null || hidden(n) || /display\s*:\s*none/i.test(attr(n, "style") || "");
+            if (!out && attr(n, "role") === "tabpanel") {
+                const id = attr(n, "aria-labelledby");
+                const t = id && document.getElementById(id);
+                out = !!t && attr(t, "aria-selected") === "false";
+            }
+            out = out || concealed(up(n));
+            hid.set(n, out);
+            return out;
+        };
+        const TABS = { tab: 1, tablist: 1 };
+        const TD = { TD: 1, TH: 1 };
+        const mute = (n) => quiet(n) || TABS[attr(n, "role") || ""] || concealed(n);
+        // `n`'s text line by line (block elements break lines), out-of-sight and
+        // control parts left out.
+        const linesOf = (n) => {
+            const out = [];
+            let line = "";
+            const flush = () => {
+                const s = squash(line);
+                if (s) out.push(s);
+                line = "";
+            };
+            const walk = (m) => {
+                for (const c of Array.prototype.slice.call(m.childNodes || [])) {
+                    if (c.nodeType === 3) {
+                        line += c.nodeValue || "";
+                        continue;
+                    }
+                    if (c.nodeType !== 1 || mute(c)) continue;
+                    const brk = BLOCK[tag(c)] || TD[tag(c)] || attr(c, "role") === "heading";
+                    if (brk) flush();
+                    walk(c);
+                    if (brk) flush();
+                }
+            };
+            walk(n);
+            flush();
+            return out;
+        };
+        // Words a box says about itself, not information.
+        const NOISE = /^(feedback|share|disclaimer|loading\.*|something went wrong\.?|try again|more|see more|show more|show less|learn more|more info|about this result|\+\s*\d+|·)$/i;
+        const kept = (lines) =>
+            lines
+                .map((l) =>
+                    l
+                        .split(/\s+·\s+/)
+                        .filter((p) => !NOISE.test(p))
+                        .join(" · ")
+                        .replace(/^[\s·]+|[\s·]+$/g, ""),
+                )
+                .filter((l) => l && !NOISE.test(l));
+        const isHead = (n) => (isHeadingTag(n) || attr(n, "role") === "heading") && !concealed(n);
+
+        // ---- where answers are: the parts of the results' column (and the side panel)
+        // that hold no result, no overview, no skipped block ("People also ask") and no
+        // advert, largest first.
+        const holds = (n, set) => set.some((b) => inside(b, n));
+        const within = (n, set) => set.some((b) => inside(n, b));
+        const rhs = document.getElementById("rhs");
+        const roots = [root];
+        if (rhs && !inside(rhs, root) && !inside(root, rhs)) roots.push(rhs);
+        const boxes = [];
+        const visit = (n) => {
+            if (SILENT[tag(n)] || FIELDS[tag(n)]) return;
+            if (within(n, blocks) || within(n, skipped)) return;
+            if (overviewBox && inside(n, overviewBox)) return;
+            if (AD_IDS[attr(n, "id") || ""] || attr(n, "data-text-ad") !== null) return;
+            if (/^(ads|sponsored)\b/i.test(attr(n, "aria-label") || "")) return;
+            if (tag(n) === "G-SCROLLING-CAROUSEL" || concealed(n)) return;
+            if (holds(n, blocks) || holds(n, skipped) || (overviewBox && inside(overviewBox, n))) {
+                for (const c of kids(n)) visit(c);
+                return;
+            }
+            if (!parsing || closed(n)) boxes.push(n);
+        };
+        for (const r of roots) for (const c of kids(r)) visit(c);
+        const firstResult = anchors.find((a) => !excluded(a) && !(overviewBox && inside(a, overviewBox)));
+        // Before the first result in document order.
+        const before = (n) => {
+            if (!firstResult) return true;
+            const order = all(document.body);
+            return order.indexOf(n) < order.indexOf(firstResult);
+        };
+
+        const out = [];
+        const seenRows = {};
+        const add = (a) => {
+            if (out.length < ANSWERS_MAX) out.push(a);
+        };
+        const clip = (s) => cut(squash(s), CELL_MAX);
+
+        // ---- the weather box: Google's `wob_*` ids (the same for many years)
+        const weather = (box) => {
+            const els = all(box);
+            const id = (k) => els.find((n) => attr(n, "id") === k);
+            const said = (k) => {
+                const n = id(k);
+                return n ? squash(text(n)) : "";
+            };
+            const tm = said("wob_tm");
+            if (!tm) return false;
+            // Two units side by side (one shown by the page's style): which is which.
+            const both = (a, b) => {
+                const x = parseFloat(a);
+                const y = parseFloat(b);
+                if (!isFinite(x)) return "";
+                if (!isFinite(y)) return a + "°";
+                if (Math.abs(((x - 32) * 5) / 9 - y) <= 1.5) return `${a}°F (${b}°C)`;
+                if (Math.abs((x * 9) / 5 + 32 - y) <= 1.5) return `${a}°C (${b}°F)`;
+                return a + "°";
+            };
+            const facts = [];
+            const fact = (l, v) => {
+                if (squash(v)) facts.push([l, clip(v)]);
+            };
+            fact("Temperature", both(tm, said("wob_ttm")));
+            fact("Conditions", said("wob_dc"));
+            fact("Precipitation", said("wob_pp"));
+            fact("Humidity", said("wob_hm"));
+            const ws = said("wob_ws");
+            const tws = said("wob_tws");
+            fact("Wind", ws && tws ? `${ws} (${tws})` : ws || tws);
+            fact("As of", said("wob_dts"));
+            const place = said("wob_loc");
+            if (facts.length) add({ kind: "facts", title: place || "Weather", facts });
+            // The days ahead: day, conditions (the icon's words), high, low.
+            const days = id("wob_dp");
+            const rows = [];
+            for (const d of days ? kids(days) : []) {
+                const nums = all(d).filter((n) => tag(n) === "SPAN" && /^-?\d+$/.test(squash(text(n))));
+                const name = all(d).find((n) => attr(n, "aria-label") && !kids(n).length);
+                const img = all(d).find((n) => tag(n) === "IMG" && attr(n, "alt"));
+                if (!name || nums.length < 4) continue;
+                const v = nums.map((n) => squash(text(n)));
+                rows.push([squash(attr(name, "aria-label")), img ? clip(attr(img, "alt")) : "", both(v[0], v[1]), both(v[2], v[3])]);
+            }
+            if (rows.length) add({ kind: "table", title: "Forecast", columns: ["Day", "Conditions", "High", "Low"], rows });
+            return true;
+        };
+
+        // ---- tables: a header row (`th`, `columnheader`) and rows of cells; a table
+        // whose cells hold tables (a grid of match cards) is one row per inner table, its
+        // lines the row's cells.
+        const tableOf = (n) => {
+            for (let p = up(n); p; p = up(p)) if (tag(p) === "TABLE" || /^(table|grid)$/.test(attr(p, "role") || "")) return p;
+            return null;
+        };
+        const isTable = (n) => tag(n) === "TABLE" || /^(table|grid)$/.test(attr(n, "role") || "");
+        const rowsOf = (t) => all(t).filter((n) => (tag(n) === "TR" || attr(n, "role") === "row") && tableOf(n) === t);
+        const cellsOf = (r) =>
+            kids(r).filter((c) => TD[tag(c)] || /^(cell|gridcell|columnheader|rowheader)$/.test(attr(c, "role") || ""));
+        const isHeadCell = (c) => tag(c) === "TH" || attr(c, "role") === "columnheader";
+        // A header cell's label: the shorter of what it says and what it shows (`MP`
+        // beside its spoken `Matches played`).
+        const headText = (c) => {
+            const said = kept(linesOf(c)).join(" ");
+            const visual = all(c)
+                .filter((n) => attr(n, "aria-hidden") === "true")
+                .map((n) => squash(text(n)))
+                .filter(Boolean)
+                .join(" ");
+            const pick = [said, visual].filter(Boolean).sort((a, b) => a.length - b.length)[0];
+            return clip(pick || "");
+        };
+        const cellText = (c) => clip(kept(linesOf(c)).join(" · "));
+        const NUM = /^[-+−]?\d[\d.,]*%?$/;
+        const titleFor = (t, box) => {
+            const cap = all(t).find((n) => tag(n) === "CAPTION");
+            const label = (cap && squash(text(cap))) || squash(attr(t, "aria-label"));
+            // A panel row's label before it ("Hours:").
+            let row = "";
+            for (let p = up(t), i = 0; p && i < 8 && !row; p = up(p), i++) {
+                const m = /^(.{1,30}?)\s*:$/.exec(kept(linesOf(p))[0] || "");
+                if (m) row = m[1];
+                if (p === box) break;
+            }
+            if (row) return [row, label].filter((s, i, a) => s && a.indexOf(s) === i).join(" · ");
+            const order = all(box);
+            const at = order.indexOf(t);
+            let head = "";
+            for (let i = at - 1; i >= 0; i--) {
+                if (isHead(order[i]) && !inside(t, order[i])) {
+                    head = kept(linesOf(order[i])).join(" ");
+                    if (head) break;
+                }
+            }
+            return [head, label].filter((s, i, a) => s && a.indexOf(s) === i).join(" · ");
+        };
+        const table = (t, box) => {
+            let columns = [];
+            let rows = [];
+            const cells = rowsOf(t).map(cellsOf);
+            const nested = cells.some((r) => r.some((c) => all(c).some((n) => n !== c && isTable(n))));
+            if (nested) {
+                // Cards: each innermost table is a row.
+                const cards = all(t).filter((n) => n !== t && isTable(n) && !all(n).some((m) => m !== n && isTable(m)));
+                for (const c of cards) {
+                    if (concealed(c)) continue;
+                    const r = kept(linesOf(c)).map(clip);
+                    if (r.length) rows.push(r.slice(0, COLS_MAX));
+                }
+            } else {
+                let start = 0;
+                if (cells.length && cells[0].length && cells[0].every(isHeadCell)) {
+                    columns = cells[0].map(headText);
+                    start = 1;
+                }
+                for (const r of cells.slice(start)) {
+                    const row = r.filter((c) => !concealed(c) || attr(c, "aria-hidden") === "true").map((c) => (concealed(c) ? "" : cellText(c)));
+                    if (row.some(Boolean)) rows.push(row);
+                }
+                // Columns empty in every row (and the header) go.
+                const width = Math.max(columns.length, ...rows.map((r) => r.length));
+                const keep = [];
+                for (let i = 0; i < width; i++) if (columns[i] || rows.some((r) => r[i])) keep.push(i);
+                columns = columns.length ? keep.map((i) => columns[i] || "") : [];
+                rows = rows.map((r) => keep.map((i) => r[i] || ""));
+                // A column of numbers: a cell that adds a note before its number keeps
+                // the number (a rank with its qualification zone's name).
+                for (let i = 0; i < keep.length; i++) {
+                    const vals = rows.map((r) => r[i]).filter(Boolean);
+                    if (vals.filter((v) => NUM.test(v)).length * 10 < vals.length * 6) continue;
+                    for (const r of rows) {
+                        const m = /(?:^|[\s·])([-+−]?\d[\d.,]*%?)$/.exec(r[i] || "");
+                        if (m && !NUM.test(r[i])) r[i] = m[1];
+                    }
+                }
+                columns = columns.slice(0, COLS_MAX);
+                rows = rows.map((r) => r.slice(0, COLS_MAX));
+            }
+            rows = rows.slice(0, ROWS_MAX);
+            if (!rows.length || (rows.length < 2 && !columns.length)) return;
+            // The same rows again (a second copy of a table): once.
+            const keys = rows.map((r) => r.join("\u0001"));
+            if (keys.every((k) => seenRows[k])) return;
+            for (const k of keys) seenRows[k] = 1;
+            const a = { kind: "table", title: clip(titleFor(t, box)), rows };
+            if (columns.some(Boolean)) a.columns = columns;
+            add(a);
+        };
+
+        // ---- a knowledge panel (it has a `data-attrid` `title`, or `kc:/…` rows): its
+        // description (with the page it quotes) and its `Label: value` rows (`data-attrid`
+        // `kc:/…`, `ss:/…`, `hw:/…`, a place's `data-local-attribute`, a module's
+        // `data-md`), each read as the page words it ("Height: 984′, 1,083′ to tip").
+        const FACT = /^([^:]{1,40}?)\s*:\s*(.+)$/;
+        const panel = (box) => {
+            const els = all(box);
+            const kp = /^(kc|ss|hw):\//;
+            const titleEl = els.find((n) => attr(n, "data-attrid") === "title");
+            if (!titleEl && !els.some((n) => kp.test(attr(n, "data-attrid") || ""))) return false;
+            const title = titleEl ? clip(text(titleEl)) : "";
+            let found = false;
+            const desc = els.find((n) => attr(n, "data-attrid") === "description" && !concealed(n));
+            if (desc) {
+                const link = all(desc)
+                    .filter((n) => tag(n) === "A" && target(n))
+                    .pop();
+                const u = link && target(link);
+                const words = squash(text(desc, (n) => isHeadingTag(n) || n === link || mute(n)));
+                if (words.length >= 20) {
+                    const a = { kind: "text", title, text: cut(words, TEXT_MAX * 2) };
+                    // Its link: an address, or Google's redirect as the page has it.
+                    if (u) a.source = { title: squash(text(link)) || u.host, url: u.url, site: u.real ? u.host : squash(text(link)) };
+                    add(a);
+                    found = true;
+                }
+            }
+            // Cheap first: a colon early in its words.
+            const early = (n) => {
+                const at = squash(text(n)).indexOf(":");
+                return at > 0 && at <= 42;
+            };
+            const said = new Map();
+            const rows = els.filter((n) => {
+                if (!(kp.test(attr(n, "data-attrid") || "") || attr(n, "data-local-attribute") !== null || attr(n, "data-md") !== null))
+                    return false;
+                if (!early(n) || concealed(n)) return false;
+                const s = kept(linesOf(n)).join(" ");
+                said.set(n, s);
+                return FACT.test(s);
+            });
+            const got = [];
+            for (const n of rows) {
+                if (rows.some((o) => o !== n && inside(n, o))) continue;
+                const m = FACT.exec(said.get(n));
+                if (!got.some((f) => f[0] === m[1])) got.push([clip(m[1]), clip(m[2])]);
+            }
+            if (got.length >= 2) {
+                add({ kind: "facts", title, facts: got.slice(0, 24) });
+                found = true;
+            }
+            return found;
+        };
+
+        // ---- a short box before the results: its heading and a few lines (a clock, a
+        // conversion). Mostly links (a carousel of pages) is not one.
+        const short = (box) => {
+            if (!before(box)) return;
+            const head = all(box).find(isHead);
+            if (!head) return;
+            const links = all(box).filter((n) => tag(n) === "A");
+            const linked = links.reduce((k, a) => k + text(a).length, 0);
+            const total = kept(linesOf(box)).join(" ").length;
+            // A line that is all one link is a way elsewhere ("Analyze USD/EUR").
+            const ways = links.map((a) => squash(text(a)));
+            const lines = kept(linesOf(box)).filter((l, i) => i === 0 || ways.indexOf(l) < 0);
+            if (lines.length < 2 || lines.length > LINES_MAX || total > TEXT_MAX || linked * 2 > total) return;
+            add({ kind: "text", title: clip(lines[0]), text: lines.slice(1).join("\n") });
+        };
+
+        for (const box of boxes) {
+            if (out.length >= ANSWERS_MAX) break;
+            if (weather(box)) continue;
+            const known = panel(box);
+            const tables = all(box).filter((n) => isTable(n) && !tableOf(n) && !concealed(n));
+            for (const t of tables) table(t, box);
+            if (!known && !tables.length) short(box);
+        }
+        return out;
+    }
+
     const results = [];
     const seen = {};
     const counted = !parsing || closed(root);
@@ -456,14 +840,7 @@
         const h3 = all(a).find((n) => tag(n) === "H3");
         const title = text(h3);
         if (!title) continue;
-        // The result's block: the largest ancestor holding no other result.
-        let block = a;
-        for (;;) {
-            const p = up(block);
-            if (!p || p === root || p === document.body) break;
-            if (anchors.some((o) => o !== a && inside(o, p) && !inside(o, a))) break;
-            block = p;
-        }
+        const block = blockOf(a);
         const cite = all(block).find((n) => tag(n) === "CITE");
         const named = trimSeps(text(a, (n) => tag(n) === "H3" || tag(n) === "CITE"));
         const site = u.real ? u.host : hostIn(cite ? text(cite) : "") || named;
@@ -493,5 +870,5 @@
     }
 
     const status = results.length ? "ok" : parsing ? "loading" : notResults();
-    return { v: 1, status, ready, url: here, results, summary };
+    return { v: 1, status, ready, url: here, results, summary, answers: status === "ok" ? answers : [] };
 })

@@ -13566,6 +13566,132 @@ mod tests {
 
     const TEXT_RESULTS: &str = r#"{"id":4,"status":"ok","results":[{"title":"Validating References with Lifetimes","url":"https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html","site":"doc.rust-lang.org","snippet":"Lifetimes are another kind of generic."}],"summary":null,"summary_pending":true}"#;
 
+    /// The text painted right of `x` in one frame of a `size` panel, line
+    /// by line (galleys sorted by position, those on one baseline joined):
+    /// what the preview pane shows, read off egui's shapes.
+    fn painted_right_of(
+        app: &mut PluckApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        x: f32,
+    ) -> Vec<String> {
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        );
+        out.textures_delta.clear();
+        let mut texts: Vec<(f32, f32, String)> = Vec::new();
+        fn walk(s: &egui::Shape, x: f32, out: &mut Vec<(f32, f32, String)>) {
+            match s {
+                egui::Shape::Text(t) if t.pos.x >= x => {
+                    for row in &t.galley.rows {
+                        let y = t.pos.y + row.pos.y;
+                        out.push((y, t.pos.x + row.pos.x, row.text()));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, x, out)),
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            walk(&c.shape, x, &mut texts);
+        }
+        texts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut lines: Vec<(f32, String)> = Vec::new();
+        for (y, _, t) in texts {
+            match lines.last_mut() {
+                Some((ly, l)) if (y - *ly).abs() < 3.0 => l.push_str(&t),
+                _ => lines.push((y, t)),
+            }
+        }
+        lines.into_iter().map(|(_, l)| l).collect()
+    }
+
+    /// 3.44.0: "nfl games tomorrow" with Ermine 3.11's real answer: the
+    /// level is a hit list (the answer block first) with the pane beside
+    /// it in the expanded viewer, as Repos' `/word`; the pane paints the
+    /// table, and Down paints the next row's content. Enter still opens.
+    #[test]
+    fn in_browser_text_results_show_in_the_list_and_preview_layout() {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("sources/testdata/search-answers-2026-12.json"))
+                .unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(TEXT_RESULTS).unwrap();
+        v["answers"] = all["nfl games tomorrow"].clone();
+        let none = r#"{"id":4,"status":"none","summary":null}"#;
+        let (mut app, _cli, ctx) = text_app(&v.to_string(), none);
+        // The words in the field: the search row, Enter.
+        app.query = "nfl games tomorrow".into();
+        frame(&mut app, &ctx, vec![]);
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Search Google: nfl games tomorrow")
+            .expect("the search row");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        // The results, then the summary's "none" (the overview's note goes).
+        settle_app(&mut app, &ctx, |a| {
+            let t = texts(a);
+            t.first().map(String::as_str) == Some("Sports Results · Matches")
+                && !t.iter().any(|r| r.contains("waiting"))
+        });
+        assert_eq!(
+            texts(&app),
+            [
+                "Sports Results · Matches",
+                &format!("({})", sources::browser::SEPARATOR),
+                "Validating References with Lifetimes",
+                "Open the results page: nfl games tomorrow"
+            ]
+        );
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.previewing(), "the pane beside the list");
+        assert!(app.expanded(), "the expanded viewer, as Repos' /word");
+        let size = egui::vec2(1200.0, 700.0);
+        app.frame_size = Some((size.x, size.y));
+        // The first frame at this size lays the pane out for its width.
+        painted_right_of(&mut app, &ctx, size, size.x * 0.5);
+        let pane = painted_right_of(&mut app, &ctx, size, size.x * 0.5).join("\n");
+        println!("--- the painted pane (right half of a 1200 x 700 panel) ---\n{pane}");
+        assert!(pane.contains("Sports Results · Matches"), "{pane}");
+        assert!(
+            pane.contains("Today  1:00 PM  Bengals     Browns"),
+            "{pane}"
+        );
+        assert!(
+            pane.contains("Today  1:00 PM  Commanders  Titans"),
+            "{pane}"
+        );
+        // Down: the separator (no preview); again: the result, whole.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let pane = painted_right_of(&mut app, &ctx, size, size.x * 0.5).join("\n");
+        println!("--- after Down: the result ---\n{pane}");
+        assert!(
+            pane.contains("Lifetimes are another kind of generic."),
+            "{pane}"
+        );
+        assert!(
+            pane.contains("https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html"),
+            "{pane}"
+        );
+    }
+
     #[test]
     fn in_browser_enter_on_a_google_search_shows_its_results_as_text_in_the_panel() {
         let none = r#"{"id":4,"status":"none","summary":null}"#;

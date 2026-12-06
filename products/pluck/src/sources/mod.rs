@@ -578,6 +578,22 @@ pub trait Hits {
     fn wants_lines(&self, _id: u64) -> bool {
         false
     }
+    /// 3.44.0: hit `id`'s preview laid out for a pane `cols` characters
+    /// wide (Browser's text results wrap their prose and size a table's
+    /// columns to it); the code previews ignore the width.
+    fn hit_preview_in(&self, id: u64, _cols: usize) -> Option<kludge::code::Preview> {
+        self.hit_preview(id)
+    }
+    /// Whether the preview depends on the pane's width (it is built again
+    /// when the width changes).
+    fn by_width(&self) -> bool {
+        false
+    }
+    /// A number that changes when what the hits show changes (the pane is
+    /// built again); the code previews change only with `has_lines`.
+    fn stamp(&self) -> u64 {
+        0
+    }
 }
 
 impl Hits for KludgeSource {
@@ -735,6 +751,8 @@ impl Registry {
         match id {
             SourceId::Kludge | SourceId::Http => self.kludge_of(id).map(|k| k as &dyn Hits),
             SourceId::Repos => self.repos.as_ref().map(|r| r as &dyn Hits),
+            // 3.44.0: a Google search's text results.
+            SourceId::Browser => self.browser.as_ref().map(|b| b as &dyn Hits),
             _ => None,
         }
     }

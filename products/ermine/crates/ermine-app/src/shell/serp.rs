@@ -1,6 +1,10 @@
 //! RPC `search.results` and `search.summary` (3.9.0): a search results page loaded out of
 //! sight and read as text, for Pluck's Browser ("its our browser so we have some level of
-//! control", the user). The page never becomes a tab or a pane.
+//! control", the user). The page never becomes a tab or a pane. Since 3.11.0 both answer
+//! the page's answer blocks too (`answers`: a schedule or standings table, the weather, a
+//! conversion, a clock, a knowledge panel's facts), as the last reading that had any
+//! found them: `search.results` with the results, `search.summary` once more at its end,
+//! for a block that came after the results.
 //!
 //! The view is a CEF browser of its own (`SerpClient`), a child of the active window placed
 //! left of its content, where nothing of it is drawn: no tab, no pane, no history entry
@@ -25,7 +29,7 @@
 
 use super::*;
 use crate::rpc::Responder;
-use ermine_core::serp::{self as core, Limits, Page, Status, Step, Summary, Watch};
+use ermine_core::serp::{self as core, Answer, Limits, Page, Status, Step, Summary, Watch};
 use ermine_rpc::{ERR_INVALID_PARAMS, ERR_NOT_READY, RpcError};
 use serde_json::{Map, Value as Json, json};
 
@@ -42,6 +46,20 @@ const KEEP_DONE: Duration = Duration::from_secs(60);
 const SUMMARY_WAIT: Duration = Duration::from_secs(10);
 const SUMMARY_WAIT_MAX: Duration = Duration::from_secs(20);
 
+/// Test knob (debug builds only): a directory where every reading of a hidden page also
+/// saves the page's DOM as `serp-<id>.html` (the latest reading wins), to make extractor
+/// fixtures from real pages. Release builds never read it.
+const DUMP_VAR: &str = "ERMINE_TEST_SERP_DUMP";
+
+fn dump_dir() -> Option<std::path::PathBuf> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var_os(DUMP_VAR)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
 /// A hidden results page.
 pub struct Serp {
     /// What RPC calls it (`search.summary`'s `id`).
@@ -57,6 +75,8 @@ pub struct Serp {
     summary_waiters: Vec<(Responder, Instant)>,
     /// A reading is on its way.
     reading: bool,
+    /// The answer blocks read last (3.11.0; a reading with none keeps them).
+    answers: Vec<Answer>,
     /// Asked to close; kept until CEF says it is gone (`browser_closed`), so a quit waits
     /// for it.
     closing: bool,
@@ -66,25 +86,39 @@ pub struct Serp {
 pub struct SerpDone {
     id: u64,
     summary: Option<Summary>,
+    answers: Vec<Answer>,
     at: Instant,
 }
 
-/// `search.results`' answer.
-fn results_json(id: u64, status: Status, page: Option<&Page>, pending: bool) -> Json {
+/// `search.results`' answer (3.11.0: with the page's answer blocks).
+fn results_json(
+    id: u64,
+    status: Status,
+    page: Option<&Page>,
+    pending: bool,
+    answers: &[Answer],
+) -> Json {
     json!({
         "id": id,
         "status": status.name(),
         "results": page.map_or(Vec::new(), |p| p.results.iter().map(core::hit_json).collect()),
         "summary": Json::Null,
         "summary_pending": pending,
+        "answers": core::answers_json(answers),
     })
 }
 
 /// `search.summary`'s answer: `ok` with the overview, `none` (the page has none),
 /// `pending` (not final within the wait; ask again) or `gone` (no such search, or long
-/// over).
-fn summary_answer(id: u64, state: &str, summary: Option<&Summary>) -> Json {
-    json!({"id": id, "status": state, "summary": core::summary_json(summary)})
+/// over); 3.11.0: with the answer blocks as the page last showed them (a block that came
+/// after the results).
+fn summary_answer(id: u64, state: &str, summary: Option<&Summary>, answers: &[Answer]) -> Json {
+    json!({
+        "id": id,
+        "status": state,
+        "summary": core::summary_json(summary),
+        "answers": core::answers_json(answers),
+    })
 }
 
 impl Shell {
@@ -115,7 +149,7 @@ impl Shell {
         let id = self.next_serp;
         let Some(browser) = self.serp_create(&url) else {
             tracing::info!(id, "search: no view for the hidden page");
-            return Ok(results_json(id, Status::Failed, None, false));
+            return Ok(results_json(id, Status::Failed, None, false, &[]));
         };
         tracing::info!(
             id,
@@ -132,6 +166,7 @@ impl Shell {
             waiter: responder.take(),
             summary_waiters: Vec::new(),
             reading: false,
+            answers: Vec::new(),
             closing: false,
         });
         self.call_after(POLL_RESULTS, move |s| s.serp_poll(id));
@@ -157,13 +192,13 @@ impl Shell {
         self.serps_done.retain(|d| d.at.elapsed() < KEEP_DONE);
         if let Some(d) = self.serps_done.iter().find(|d| d.id == id) {
             let state = if d.summary.is_some() { "ok" } else { "none" };
-            return Ok(summary_answer(id, state, d.summary.as_ref()));
+            return Ok(summary_answer(id, state, d.summary.as_ref(), &d.answers));
         }
         let Some(serp) = self.serps.iter_mut().find(|s| s.id == id && !s.closing) else {
-            return Ok(summary_answer(id, "gone", None));
+            return Ok(summary_answer(id, "gone", None, &[]));
         };
         if wait.is_zero() {
-            return Ok(summary_answer(id, "pending", None));
+            return Ok(summary_answer(id, "pending", None, &serp.answers));
         }
         if let Some(r) = responder.take() {
             serp.summary_waiters.push((r, Instant::now() + wait));
@@ -229,7 +264,12 @@ impl Shell {
             serp.devtools = host.add_dev_tools_message_observer(Some(&mut observer));
         }
         // After the results, a collapsed overview's "Show more" is clicked once.
-        let code = format!("({SERP_JS})({{\"expand\": {}}})", serp.watch.answered());
+        let mut code = format!("({SERP_JS})({{\"expand\": {}}})", serp.watch.answered());
+        if dump_dir().is_some() {
+            code = format!(
+                "(function(){{const r={code};if(r&&typeof r==='object'&&document.documentElement)r._dom=document.documentElement.outerHTML;return r;}})()"
+            );
+        }
         let browser_id = serp.browser.identifier();
         serp.reading = true;
         self.next_js_id += 1;
@@ -252,7 +292,12 @@ impl Shell {
     fn serp_read(&mut self, id: u64, result: Result<Json, String>) {
         let now = Instant::now();
         let page = match result {
-            Ok(v) => Some(core::read(&v)),
+            Ok(v) => {
+                if let (Some(dir), Some(dom)) = (dump_dir(), v.get("_dom").and_then(Json::as_str)) {
+                    let _ = std::fs::write(dir.join(format!("serp-{id}.html")), dom);
+                }
+                Some(core::read(&v))
+            }
             Err(e) => {
                 tracing::debug!(id, "search: reading failed: {e}");
                 None
@@ -262,6 +307,9 @@ impl Shell {
             return;
         };
         serp.reading = false;
+        if let Some(p) = page.as_ref().filter(|p| !p.answers.is_empty()) {
+            serp.answers = p.answers.clone();
+        }
         let step = serp.watch.step(now, page.as_ref());
         let poll = if serp.watch.answered() {
             POLL
@@ -273,14 +321,21 @@ impl Shell {
             Step::Results => serp.waiter.take(),
             _ => None,
         };
+        let answers = serp.answers.clone();
         match step {
             Step::Wait => self.call_after(poll, move |s| s.serp_poll(id)),
             Step::Results => {
                 let page = page.as_ref();
                 let n = page.map_or(0, |p| p.results.len());
-                tracing::info!(id, results = n, ms, "search: results");
+                tracing::info!(
+                    id,
+                    results = n,
+                    answers = answers.len(),
+                    ms,
+                    "search: results"
+                );
                 if let Some(r) = waiter {
-                    r.ok(results_json(id, Status::Ok, page, true));
+                    r.ok(results_json(id, Status::Ok, page, true, &answers));
                 }
                 self.call_after(POLL, move |s| s.serp_poll(id));
             }
@@ -312,7 +367,7 @@ impl Shell {
             .partition(|(_, at)| *at <= now);
         serp.summary_waiters = later;
         for (r, _) in due {
-            r.ok(summary_answer(id, "pending", None));
+            r.ok(summary_answer(id, "pending", None, &serp.answers));
         }
     }
 
@@ -333,6 +388,7 @@ impl Shell {
                 status.unwrap_or(Status::Failed),
                 None,
                 false,
+                &[],
             ));
         }
         let state = match &summary {
@@ -340,11 +396,13 @@ impl Shell {
             Some(None) => "none",
             None => "gone",
         };
+        let answers = std::mem::take(&mut serp.answers);
         for (r, _) in std::mem::take(&mut serp.summary_waiters) {
             r.ok(summary_answer(
                 id,
                 state,
                 summary.as_ref().and_then(Option::as_ref),
+                &answers,
             ));
         }
         match serp.browser.host() {
@@ -360,6 +418,7 @@ impl Shell {
             self.serps_done.push(SerpDone {
                 id,
                 summary,
+                answers,
                 at: Instant::now(),
             });
         }
