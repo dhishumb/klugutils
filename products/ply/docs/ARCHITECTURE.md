@@ -333,6 +333,37 @@ chunk the old reader had already `read()` but not fed when the terms
 were locked is lost from the daemon's screen — at most one per pane,
 healed by the program's next repaint.
 
+### Finished-task notices (`ply-daemon::notices`, since 3.19.0)
+
+The daemon's own terms do the noticing, so it works for panes no window
+is attached to. Each term, with `record_notices` on, queues a
+`ply_term::Notice` when an `OSC 133 D` closes a command its `C` started
+(exit, milliseconds since the `C`, command line) and when a program
+sends `OSC 9` / `777;notify` / `99`; its bell count is drained too. The
+PTY reader publishes them as `SessionEvent::Notice` on the pane's
+session bus, and the session's supervisor decides (`notices::decide`):
+a pane a focused window shows gets nothing; any other gets a mark
+(`Mark::Done` / `Failed` / `Attention`, latest wins) in the daemon-wide
+`Notices`, and a desktop notice when `[notify]` wants one (a command
+past `min_seconds`; attention at most every 10 s per pane). "Shows"
+uses each attached connection's own tab (`Session::win_for`) and
+`Window::shown_panes` (a zoom shows one pane, a stack its active member,
+floats only while their layer is up); "focused" comes from the window
+(`ClientMsg::WindowFocus`, after every attach and on every change).
+Marks clear when a focused window shows the pane (attach, focus, any
+`Layout` event) or the pane exits.
+
+Connections that attach (windows) get `ServerMsg::Marks` (every mark,
+whenever it changes) from `connection::pump_notices`; a desktop notice
+(`ServerMsg::Notice`) goes to one window only, the focused one or else
+the first attached, which runs `osascript` / `notify-send`
+(`ply-gui::notify`, rate-limited, never blocking). One-shot CLI
+connections never attach and never see either. Protocol 28; the usual
+handshake keeps 27 and 28 from ever talking (a window follows the
+daemon to its build). Across a hot-swap each `HandoffPane` carries the
+running command's start and line and the pane's mark (appended fields;
+a 3.18 manifest decodes with neither, through `HandoffPaneV1`).
+
 ## AI sidecar (`ply-ai`)
 
 `lib.rs` (providers + streaming), `repl.rs`, `config.rs`,

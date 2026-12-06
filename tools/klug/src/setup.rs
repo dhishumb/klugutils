@@ -137,6 +137,13 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         ctx.run.borrow_mut().started = true;
     }
 
+    // A locked login keychain is settled first: everything below uses it.
+    if !o.dry
+        && let Some(why) = crate::grant::unlocked_first(ctx, out)?
+    {
+        return stop(ctx, out, verb, &why);
+    }
+
     // 1. the code
     ph.next(out, "the code")?;
     let mut pulled = false;

@@ -55,6 +55,82 @@ fn w(e: std::io::Error) -> String {
     e.to_string()
 }
 
+// ------------------------------------------------------ a locked keychain
+
+/// What a run does about the login keychain's lock before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// Unlocked, or macOS doesn't say: go on.
+    Go,
+    /// Locked, with a person at the terminal: unlock it there first.
+    Unlock,
+    /// Locked and nobody to ask: start nothing.
+    Stop,
+}
+
+/// A locked login keychain makes macOS show a password window for every
+/// step that uses it (git's credential helper, codesign, each product's
+/// own keys), and they queue up. So it is settled before the run starts.
+pub fn lock_plan(locked: Option<bool>, terminal: bool) -> Lock {
+    match (locked, terminal) {
+        (Some(true), true) => Lock::Unlock,
+        (Some(true), false) => Lock::Stop,
+        _ => Lock::Go,
+    }
+}
+
+/// Why a run with nobody at the terminal starts nothing.
+pub const LOCKED_STOP: &str = "the login keychain is locked, so nothing was started: macOS would show a password window for every step. Unlock it (`security unlock-keychain`: one password, in the terminal) and run this again";
+
+/// Why a run stops when the unlock at the terminal did not take.
+pub const STILL_LOCKED: &str = "the login keychain is still locked, so nothing was started. `security unlock-keychain` asks its password again; then run this again";
+
+/// Settles the login keychain's lock before a run that uses the Keychain.
+/// Some(why) means stop. At a terminal a locked keychain is unlocked by
+/// `security unlock-keychain`, which asks the password itself on the
+/// terminal: klug never sees it. Not on other systems or in a scratch run.
+pub fn unlocked_first(ctx: &Ctx, out: &mut dyn Write) -> Result<Option<String>> {
+    if !cfg!(target_os = "macos") || ctx.os != "macos" || layout::scratch(ctx) {
+        return Ok(None);
+    }
+    let Ok(path) = keychain::login_keychain() else {
+        return Ok(None);
+    };
+    let Ok(kc) = Keychain::open(&path) else {
+        return Ok(None);
+    };
+    match lock_plan(kc.locked(), ctx.answers.terminal()) {
+        Lock::Go => Ok(None),
+        Lock::Stop => Ok(Some(LOCKED_STOP.to_string())),
+        Lock::Unlock => {
+            writeln!(
+                out,
+                "  keychain: the login keychain is locked. Unlocking it here takes one password (usually your Mac login password) and keeps macOS from showing password windows during this run."
+            )
+            .map_err(w)?;
+            out.flush().map_err(w)?;
+            let ok = std::process::Command::new("/usr/bin/security")
+                .arg("unlock-keychain")
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return Ok(Some(STILL_LOCKED.to_string()));
+            }
+            if kc.locked() == Some(true) {
+                writeln!(
+                    out,
+                    "  keychain: macOS took the password but still reports it locked; going on"
+                )
+                .map_err(w)?;
+            } else {
+                writeln!(out, "  keychain: unlocked").map_err(w)?;
+            }
+            Ok(None)
+        }
+    }
+}
+
 // ------------------------------------------------------------ the password
 
 /// Whether this run asks the password: macOS, not a scratch run, a person
@@ -2446,5 +2522,29 @@ mod tests {
             "nothing was asked"
         );
         let _ = std::fs::remove_dir_all(&reg_dir);
+    }
+
+    #[test]
+    fn a_locked_keychain_is_unlocked_at_a_terminal_and_stops_a_run_without_one() {
+        assert_eq!(lock_plan(Some(true), true), Lock::Unlock);
+        assert_eq!(lock_plan(Some(true), false), Lock::Stop);
+        for terminal in [true, false] {
+            assert_eq!(lock_plan(Some(false), terminal), Lock::Go);
+            assert_eq!(lock_plan(None, terminal), Lock::Go, "macOS doesn't say");
+        }
+        assert!(LOCKED_STOP.contains("security unlock-keychain"));
+        assert!(STILL_LOCKED.contains("security unlock-keychain"));
+    }
+
+    #[test]
+    fn the_lock_is_not_looked_at_off_macos_or_in_a_scratch_run() {
+        let mut c = ctx(&["typed"], true);
+        c.env.push(("KLUG_SCRATCH".into(), "1".into()));
+        let mut out = Vec::new();
+        assert_eq!(unlocked_first(&c, &mut out), Ok(None));
+        let mut c = ctx(&["typed"], true);
+        c.os = "linux".into();
+        assert_eq!(unlocked_first(&c, &mut out), Ok(None));
+        assert!(out.is_empty());
     }
 }

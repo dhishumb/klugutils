@@ -52,6 +52,10 @@ impl Daemon {
             .env("PLY_STATE_DIR", &dir)
             .env("PLY_NO_RC", "1")
             .env("SHELL", "/bin/sh")
+            // Its own config (absent unless a test writes it): never the
+            // user's, nor a shared one under /tmp.
+            .env("PLY_CONFIG", dir.join("config.toml"))
+            .env_remove("XDG_CONFIG_HOME")
             .env_remove("HOME")
             .env_remove("PLYD_EXEC_PATH")
             .stdin(Stdio::null())
@@ -327,13 +331,24 @@ impl Client {
     /// out; returns the error.
     async fn upgrade_refused(&mut self) -> String {
         self.send(&ClientMsg::UpgradeDaemon).await;
-        match self.next().await {
+        match self.next_reply().await {
             Some(ServerMsg::Ack) => {}
             other => panic!("expected Ack, got {other:?}"),
         }
-        match self.next().await {
+        match self.next_reply().await {
             Some(ServerMsg::Error(e)) => e,
             other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// The next frame that isn't news the daemon pushes unasked (pane
+    /// marks, desktop notices).
+    async fn next_reply(&mut self) -> Option<ServerMsg> {
+        loop {
+            match self.next().await {
+                Some(ServerMsg::Marks(_) | ServerMsg::Notice(_)) => {}
+                other => return other,
+            }
         }
     }
 
@@ -807,6 +822,62 @@ async fn concurrent_clients_reconnect() {
             .collect();
         assert_eq!(pids, vec![d.pid()]);
         assert!(d.alive());
+    })
+    .await;
+    res.unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+}
+
+/// A command that is running when the daemon swaps reports, when it ends
+/// on the new image, the time since it began on the old one and the
+/// command line the old one was told: the new image's term is rebuilt
+/// from the screen alone, so this is the manifest's doing. The window is
+/// unfocused throughout, so its own pane counts as not looked at.
+#[tokio::test]
+async fn a_command_running_across_a_swap_still_reports_when_it_ends() {
+    let d = Daemon::spawn("n", None).await;
+    std::fs::write(d.dir.join("config.toml"), "[notify]\nmin_seconds = 1\n").unwrap();
+    let res = timeout(Duration::from_secs(60), async {
+        let mut c = Client::connect(&d.sock()).await;
+        let (pane, _) = c.attach().await;
+        c.send(&ClientMsg::WindowFocus { focused: false }).await;
+        // /bin/sh with no rc: no integration, so the marks are ours.
+        c.type_in(
+            pane,
+            r"printf '\033]133;C;cmdline_url=make%%20all\033\\'; printf 'PLY%s\n' STARTED",
+        )
+        .await;
+        c.wait_for(pane, "PLYSTARTED").await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        d.signal(libc::SIGUSR1);
+        c.until_eof().await;
+        assert!(d.wait_status().await.starts_with("ok "), "{}", d.log());
+        let mut c = Client::reconnect(&d.sock()).await;
+        let (again, _) = c.attach().await;
+        assert_eq!(again, pane);
+        c.send(&ClientMsg::WindowFocus { focused: false }).await;
+        c.type_in(pane, r"printf '\033]133;D;2\033\\'").await;
+        let (mut notice, mut marked) = (None, false);
+        while notice.is_none() || !marked {
+            match c.next().await.expect("connection closed") {
+                ServerMsg::Notice(n) => notice = Some(n),
+                ServerMsg::Marks(m) => {
+                    marked = m
+                        .iter()
+                        .any(|m| m.pane == pane && m.mark == ply_protocol::Mark::Failed)
+                }
+                _ => {}
+            }
+        }
+        let n = notice.unwrap();
+        assert_eq!((n.pane, n.session.as_str()), (pane, SESSION));
+        match n.kind {
+            ply_protocol::NoticeKind::Done { exit, secs, cmd } => {
+                assert_eq!((exit, cmd.as_str()), (Some(2), "make all"));
+                assert!(secs >= 1, "the time before the swap counts: {secs}");
+            }
+            other => panic!("{other:?}"),
+        }
     })
     .await;
     res.unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));

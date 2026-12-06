@@ -761,6 +761,8 @@ pub struct PaneRender<'a> {
 pub struct TabLabel {
     pub name: String,
     pub active: bool,
+    /// Its most urgent pane mark (`marks`), drawn after the name.
+    pub mark: Option<ply_protocol::Mark>,
 }
 
 /// A collapsed stack member's one-row title bar.
@@ -806,6 +808,9 @@ pub struct WindowRender<'a> {
     /// With `tab_bar = "sidebar"`: the ⌘t / ⌘s group's sessions ▸ tabs
     /// list down the left edge.
     pub sidebar: Option<SidebarOverlay<'a>>,
+    /// Every pane mark in every session, counted (`marks::Tally::parts`):
+    /// the corner badge shows them, whatever the bar.
+    pub marks: &'a [(String, ply_protocol::Mark)],
 }
 
 /// One line of the sidebar's tree.
@@ -823,6 +828,8 @@ pub struct SidebarItem<'a> {
     /// The row's name being edited in place: the field's text and its
     /// cursor (a byte offset).
     pub edit: Option<(&'a str, usize)>,
+    /// A tab's mark, a session's count (`sidebar::Row::marks`).
+    pub marks: &'a [(String, ply_protocol::Mark)],
 }
 
 /// The tab sidebar (`sidebar.rs`): a panel floating over the grid's top
@@ -1908,7 +1915,7 @@ impl Renderer {
                 h,
             ]
         });
-        let badge_rect = badge.as_ref().map(|(text, _)| {
+        let badge_rect = badge.as_ref().map(|(text, _, _)| {
             // One cell of pill either side of the text.
             let w = (text.chars().count() + 2) as f32 * self.cell_width;
             let h = self.line_height + self.padding;
@@ -2099,8 +2106,9 @@ impl Renderer {
             let pad_px = TAB_PAD as f32 * self.cell_width;
             let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
             if let Some(range) = &st.session {
-                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
-                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                let (col, len) = st.cols(range);
+                let x = x0 + (col as f32) * self.cell_width - pad_px;
+                let w = (len as f32) * self.cell_width + pad_px * 2.0;
                 push_pill(
                     &mut self.rects,
                     x,
@@ -2131,8 +2139,9 @@ impl Renderer {
                 );
             }
             for (range, accent_chip) in &st.chips {
-                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
-                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                let (col, len) = st.cols(range);
+                let x = x0 + (col as f32) * self.cell_width - pad_px;
+                let w = (len as f32) * self.cell_width + pad_px * 2.0;
                 let color = if *accent_chip {
                     self.theme.border_active
                 } else {
@@ -2178,12 +2187,17 @@ impl Renderer {
                     Some(self.config.width as f32 - x0 - self.padding),
                     Some(self.line_height),
                 );
+                let mark_attrs = |c: [u8; 3]| {
+                    base.color(Color::rgb(c[0], c[1], c[2]))
+                        .weight(Weight::BOLD)
+                };
                 let spans_iter = st.spans.iter().map(|(r, kind)| {
                     let attrs = match kind {
                         0 => inactive_attrs,
                         1 => active_attrs,
                         2 => sep_attrs,
                         4 => notice_attrs,
+                        5..=7 => mark_attrs(mark_rgb(&self.theme, *kind - 5)),
                         _ => meta_attrs,
                     };
                     (&st.text[r.clone()], attrs)
@@ -2940,6 +2954,12 @@ impl Renderer {
                     base.color(Color::rgba(fg[0], fg[1], fg[2], 0x80)),
                     base.color(rgb(fg)),
                     base.color(rgb(self.theme.ansi[2])).weight(Weight::BOLD),
+                    base.color(rgb(mark_rgb(&self.theme, 0)))
+                        .weight(Weight::BOLD),
+                    base.color(rgb(mark_rgb(&self.theme, 1)))
+                        .weight(Weight::BOLD),
+                    base.color(rgb(mark_rgb(&self.theme, 2)))
+                        .weight(Weight::BOLD),
                 ];
                 self.sidebar_buffer.set_size(
                     &mut self.font_system,
@@ -2951,7 +2971,7 @@ impl Renderer {
                 let spans_iter = st
                     .spans
                     .iter()
-                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(3)]));
+                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(6)]));
                 self.sidebar_buffer.set_rich_text(
                     &mut self.font_system,
                     spans_iter,
@@ -3116,12 +3136,13 @@ impl Renderer {
 
         // ---- The hidden bar's badge: the sticky key mode on the accent
         // and SYNC on grey, the strip's own chips, bottom-right.
-        if let (Some((text, chips)), Some([x, y, _, h])) = (badge.as_ref(), badge_rect) {
+        if let (Some((text, chips, marks)), Some([x, y, _, h])) = (badge.as_ref(), badge_rect) {
             let accent = self.scale_factor.max(1.0).round();
             let text_left = x + self.cell_width;
             let pill_y = y + ((h - self.line_height) * 0.5).floor();
             let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
-            let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::with_capacity(4);
+            // 0 on grey, 1 on the accent, 2 / 3 / 4 a ✓ / ✗ / • mark.
+            let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::with_capacity(8);
             let mut at = 0;
             for (range, on_accent) in chips {
                 let col = text[..range.start].chars().count();
@@ -3140,13 +3161,27 @@ impl Renderer {
                     },
                 );
                 if range.start > at {
-                    spans.push((at..range.start, false));
+                    spans.push((at..range.start, 0));
                 }
-                spans.push((range.clone(), *on_accent));
+                // The marks chip: each count in its own colour.
+                let mut inner = range.start;
+                for (r, m) in marks
+                    .iter()
+                    .filter(|(r, _)| r.start >= range.start && r.end <= range.end)
+                {
+                    if r.start > inner {
+                        spans.push((inner..r.start, 0));
+                    }
+                    spans.push((r.clone(), mark_kind(*m, 2)));
+                    inner = r.end;
+                }
+                if range.end > inner {
+                    spans.push((inner..range.end, u8::from(*on_accent)));
+                }
                 at = range.end;
             }
             let mut key = text.clone();
-            key.extend(chips.iter().map(|(_, a)| if *a { '1' } else { '0' }));
+            key.extend(spans.iter().map(|(_, k)| char::from(b'0' + k)));
             if self.badge_last != key {
                 let base = Attrs::new().family(fam(&self.family)).weight(Weight::BOLD);
                 let on_accent = base.color(Color::rgb(
@@ -3164,9 +3199,18 @@ impl Renderer {
                     Some((text.chars().count() + 1) as f32 * self.cell_width),
                     Some(self.line_height),
                 );
-                let spans_iter = spans
-                    .iter()
-                    .map(|(r, a)| (&text[r.clone()], if *a { on_accent } else { on_grey }));
+                let theme = &self.theme;
+                let spans_iter = spans.iter().map(|(r, k)| {
+                    let attrs = match k {
+                        0 => on_grey,
+                        1 => on_accent,
+                        _ => {
+                            let c = mark_rgb(theme, k - 2);
+                            base.color(Color::rgb(c[0], c[1], c[2]))
+                        }
+                    };
+                    (&text[r.clone()], attrs)
+                });
                 self.badge_buffer.set_rich_text(
                     &mut self.font_system,
                     spans_iter,
@@ -4697,6 +4741,25 @@ fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, 
 /// taller than that.
 /// Cells of padding inside each strip pill, either side of its label.
 const TAB_PAD: usize = 1;
+/// A mark's span kind: `base` for ✓, `base + 1` for ✗, `base + 2` for •.
+fn mark_kind(m: ply_protocol::Mark, base: u8) -> u8 {
+    base + match m {
+        ply_protocol::Mark::Done => 0,
+        ply_protocol::Mark::Failed => 1,
+        ply_protocol::Mark::Attention => 2,
+    }
+}
+
+/// A mark's colour (`mark_kind` less its base): the theme's green, red
+/// and yellow, so it reads with the rest of the palette.
+fn mark_rgb(theme: &ThemeColors, which: u8) -> [u8; 3] {
+    match which {
+        0 => theme.ansi[2],
+        1 => theme.ansi[1],
+        _ => theme.ansi[3],
+    }
+}
+
 /// Spaces between two tabs in the strip.
 const TAB_GAP: usize = 1;
 /// A tab name longer than this is cut with `…`.
@@ -4737,10 +4800,10 @@ fn staged_tail(staged: &str) -> std::borrow::Cow<'_, str> {
 struct StripText {
     text: String,
     /// `(range, kind)`: 0 label-inactive, 1 label-active, 2 padding,
-    /// 3 meta, 4 notice.
+    /// 3 meta, 4 notice, 5 / 6 / 7 a tab's ✓ / ✗ / • mark.
     spans: Vec<(std::ops::Range<usize>, u8)>,
     /// Tab labels: `(range, active, hit-box key)`, the key being the
-    /// tab's index.
+    /// tab's index. The range takes in the tab's mark.
     tabs: Vec<(std::ops::Range<usize>, bool, String)>,
     session: Option<std::ops::Range<usize>>,
     /// Status chips: `(range, on the accent)`.
@@ -4748,6 +4811,16 @@ struct StripText {
 }
 
 impl StripText {
+    /// `range` as columns: where it starts and how wide it is. Ranges
+    /// are bytes, and a tab's mark (or a cut name's `…`) is one column
+    /// of three bytes.
+    fn cols(&self, range: &std::ops::Range<usize>) -> (usize, usize) {
+        (
+            self.text[..range.start].chars().count(),
+            self.text[range.clone()].chars().count(),
+        )
+    }
+
     /// Append `s` as one span of `kind`; returns its range.
     fn push(&mut self, s: &str, kind: u8) -> std::ops::Range<usize> {
         let start = self.text.len();
@@ -4795,11 +4868,17 @@ fn compose_strip(win: &WindowRender, meta: &str) -> StripText {
         } else {
             s.name.clone()
         };
-        let r = st.push(
-            &truncate_chars(&label, TAB_NAME_MAX),
-            if s.active { 1 } else { 0 },
-        );
-        st.tabs.push((r, s.active, i.to_string()));
+        let kind = if s.active { 1 } else { 0 };
+        let r = st.push(&truncate_chars(&label, TAB_NAME_MAX), kind);
+        // What happened there while nobody looked, inside the pill.
+        let end = match s.mark {
+            Some(m) => {
+                st.push(" ", kind);
+                st.push(crate::marks::symbol(m), mark_kind(m, 5)).end
+            }
+            None => r.end,
+        };
+        st.tabs.push((r.start..end, s.active, i.to_string()));
         st.push(&pad, 2);
     }
     // Fallback when daemon hasn't replied yet: show the current
@@ -4878,8 +4957,9 @@ fn strip_tab_bounds(
     st.tabs
         .iter()
         .map(|(range, _, key)| {
-            let x = x0 + range.start as f32 * cw - pad_px;
-            let w = range.len() as f32 * cw + pad_px * 2.0;
+            let (col, len) = st.cols(range);
+            let x = x0 + col as f32 * cw - pad_px;
+            let w = len as f32 * cw + pad_px * 2.0;
             (key.clone(), [x, y, w, h])
         })
         .collect()
@@ -4988,37 +5068,60 @@ fn compose_popup(win: &WindowRender, tab_bar: TabBar) -> Option<PopupText> {
     Some(p)
 }
 
-/// The badge a hidden bar puts in the bottom-right corner: the sticky
-/// key mode you are in (keys repeat until Esc, so it matters that you
-/// know), and SYNC (every keystroke goes to every pane of the tab).
-/// `(text, chips)` with each chip's byte range and whether it takes the
-/// accent; `None` when there is neither, or the bar shows them itself.
-type Badge = (String, Vec<(std::ops::Range<usize>, bool)>);
+/// The badge in the bottom-right corner. With the bar hidden: the
+/// sticky key mode you are in (keys repeat until Esc, so it matters that
+/// you know), and SYNC (every keystroke goes to every pane of the tab).
+/// Whatever the bar: the pane marks of every session, counted ("✗ 2✓"),
+/// the one place a window shows what finished in a session it isn't on.
+/// `(text, chips, marks)`: each chip's byte range and whether it takes
+/// the accent, and each mark's range in the marks chip; `None` when
+/// there is nothing to show.
+type Badge = (
+    String,
+    Vec<(std::ops::Range<usize>, bool)>,
+    Vec<(std::ops::Range<usize>, ply_protocol::Mark)>,
+);
 
 fn compose_badge(win: &WindowRender, tab_bar: TabBar) -> Option<Badge> {
-    if tab_bar.strip() {
-        return None;
-    }
-    let mode = win.key_mode.filter(|_| win.sticky_mode);
-    if mode.is_none() && !win.sync {
+    let hidden = !tab_bar.strip();
+    let mode = win.key_mode.filter(|_| win.sticky_mode && hidden);
+    let sync = win.sync && hidden;
+    if mode.is_none() && !sync && win.marks.is_empty() {
         return None;
     }
     let mut text = String::new();
     let mut chips = Vec::new();
-    for (label, accent) in [
-        (mode.map(str::to_uppercase), true),
-        (win.sync.then(|| "SYNC".to_string()), false),
-    ] {
-        let Some(label) = label else { continue };
+    // Pills reach a cell past their label each side.
+    let gap = |text: &mut String| {
         if !text.is_empty() {
-            // Pills reach a cell past their label each side.
             text.push_str("   ");
         }
+    };
+    for (label, accent) in [
+        (mode.map(str::to_uppercase), true),
+        (sync.then(|| "SYNC".to_string()), false),
+    ] {
+        let Some(label) = label else { continue };
+        gap(&mut text);
         let start = text.len();
         text.push_str(&label);
         chips.push((start..text.len(), accent));
     }
-    Some((text, chips))
+    let mut marks = Vec::new();
+    if !win.marks.is_empty() {
+        gap(&mut text);
+        let start = text.len();
+        for (i, (part, m)) in win.marks.iter().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            let at = text.len();
+            text.push_str(part);
+            marks.push((at..text.len(), *m));
+        }
+        chips.push((start..text.len(), false));
+    }
+    Some((text, chips, marks))
 }
 
 /// Columns of text the tab sidebar takes: as wide as its longest row,
@@ -5052,7 +5155,8 @@ struct SidebarGeom {
 #[derive(Debug)]
 struct SidebarText {
     text: String,
-    /// `(range, kind)`: 0 accent bold, 1 dim, 2 text, 3 session.
+    /// `(range, kind)`: 0 accent bold, 1 dim, 2 text, 3 session, 4 / 5 /
+    /// 6 a ✓ / ✗ / • mark.
     spans: Vec<(std::ops::Range<usize>, u8)>,
     /// The highlighted row's line.
     select_line: Option<usize>,
@@ -5136,8 +5240,17 @@ fn sidebar_tab_label(tab: usize, name: &str) -> String {
 /// space.
 const SIDEBAR_GUTTER: usize = 3;
 
-/// Columns a row wants: its name, and its program or "saved" two cells
-/// off to the right.
+/// Columns a row's marks take after its name: a space, then each part
+/// with a space between. 0 for none.
+fn sidebar_marks_cols(it: &SidebarItem) -> usize {
+    if it.marks.is_empty() {
+        return 0;
+    }
+    it.marks.iter().map(|(s, _)| s.chars().count() + 1).sum()
+}
+
+/// Columns a row wants: its name and marks, and its program or "saved"
+/// two cells off to the right.
 fn sidebar_item_cols(it: &SidebarItem) -> usize {
     let right = |s: &str| {
         if s.is_empty() {
@@ -5146,12 +5259,13 @@ fn sidebar_item_cols(it: &SidebarItem) -> usize {
             2 + s.chars().count()
         }
     };
-    match it.tab {
-        None => it.name.chars().count() + right(if it.running { "" } else { "saved" }),
-        Some(t) => {
-            SIDEBAR_GUTTER + sidebar_tab_label(t, it.name).chars().count() + right(it.process)
+    sidebar_marks_cols(it)
+        + match it.tab {
+            None => it.name.chars().count() + right(if it.running { "" } else { "saved" }),
+            Some(t) => {
+                SIDEBAR_GUTTER + sidebar_tab_label(t, it.name).chars().count() + right(it.process)
+            }
         }
-    }
 }
 
 /// The text size the sidebar wants: as wide as its longest row (24 to
@@ -5190,9 +5304,10 @@ fn edit_window(text: &str, cursor: usize, room: usize) -> (String, usize) {
 }
 
 /// One row of the tree at `cols`. A tab: the gutter (`●` on the current
-/// tab), its number and name, and its program right-aligned and dim; the
-/// name is cut before the program is. A session: its name, and "saved"
-/// at the right when it isn't running. An edit field replaces the name.
+/// tab), its number and name, its mark, and its program right-aligned
+/// and dim; the name is cut before the program is. A session: its name,
+/// its marks counted, and "saved" at the right when it isn't running.
+/// The marks are never cut. An edit field replaces the name.
 /// Returns the line and, for an edit field, the cursor's byte in it.
 fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
     let fit = |s: &str, n: usize| truncate_chars(s, n).into_owned();
@@ -5223,6 +5338,8 @@ fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
         None => (it.name.to_string(), if it.running { "" } else { "saved" }),
     };
     let label_n = label.chars().count();
+    let marks_n = sidebar_marks_cols(it);
+    let avail = avail.saturating_sub(marks_n);
     // The program keeps what the label doesn't need, down to a cell or
     // two of name; past that the program is cut too, then dropped.
     let keep = label_n.min(match it.tab {
@@ -5249,6 +5366,10 @@ fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
             line.push((rest.to_string(), rk));
         }
         None => line.push((label.clone(), if it.current { 0 } else { 3 })),
+    }
+    for (part, m) in it.marks {
+        line.push((" ".to_string(), 1));
+        line.push((part.clone(), mark_kind(*m, 4)));
     }
     if right_n > 0 {
         let pad = avail.saturating_sub(label.chars().count() + right_n);
@@ -5833,6 +5954,10 @@ fn edge_bleed(slot: [f32; 4], tiled: [f32; 4], win_w: f32) -> [f32; 2] {
 #[path = "render_dividers_tests.rs"]
 mod dividers_tests;
 
+#[cfg(test)]
+#[path = "render_marks_tests.rs"]
+mod marks_tests;
+
 /// The smallest `[x, y, w, h]` holding every rect; all zero for none.
 fn bounding(rects: &[[f32; 4]]) -> [f32; 4] {
     let Some(first) = rects.first() else {
@@ -6074,6 +6199,7 @@ mod tab_bar_tests {
             .map(|(i, n)| TabLabel {
                 name: n.to_string(),
                 active: i == 1,
+                mark: None,
             })
             .collect()
     }
@@ -6093,6 +6219,7 @@ mod tab_bar_tests {
             tab_popup: false,
             sticky_mode: false,
             sidebar: None,
+            marks: &[],
         }
     }
 
@@ -6302,11 +6429,11 @@ mod tab_bar_tests {
         );
         w.key_mode = Some("resize");
         w.sticky_mode = true;
-        let (text, chips) = compose_badge(&w, TabBar::Hidden).unwrap();
+        let (text, chips, _) = compose_badge(&w, TabBar::Hidden).unwrap();
         assert_eq!(text, "RESIZE");
         assert_eq!(chips, vec![(0..6, true)]);
         w.sync = true;
-        let (text, chips) = compose_badge(&w, TabBar::Hidden).unwrap();
+        let (text, chips, _) = compose_badge(&w, TabBar::Hidden).unwrap();
         assert_eq!(text, "RESIZE   SYNC");
         assert_eq!(chips[1], (9..13, false));
         assert!(compose_badge(&w, TabBar::Sidebar).is_some());
@@ -6351,6 +6478,7 @@ mod tab_bar_tests {
             process,
             running,
             edit: None,
+            marks: &[],
         }
     }
 

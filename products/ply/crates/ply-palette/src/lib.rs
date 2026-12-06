@@ -214,6 +214,10 @@ pub enum Action {
     /// dwm's incnmaster: `masters +` / `masters -` grow or shrink the
     /// tab's master column by that many panes.
     Masters(i32),
+    /// `notify on` / `notify off`: marks on tabs and sessions, and
+    /// desktop notices, for what finishes where you aren't looking.
+    /// Saved to config.toml (`[notify] enabled`).
+    Notify(bool),
     Nop,
     /// `restart` — explains what `restart now` does, and does nothing.
     Restart,
@@ -339,6 +343,8 @@ impl Action {
             FontSize(self::FontSize::Step(d)) if *d > 0 => "font bigger".into(),
             FontSize(self::FontSize::Step(_)) => "font smaller".into(),
             FontSize(self::FontSize::Reset) => "font reset".into(),
+            Notify(true) => "notices on".into(),
+            Notify(false) => "notices off".into(),
             Nop => "nothing".into(),
             Restart => "restart (explain)".into(),
             RestartNow => "restart plyterm and its shells".into(),
@@ -386,6 +392,8 @@ pub enum ParseError {
     BadScroll,
     #[error("usage: font size <points> | font size +1 | font size -1 | font bigger|smaller|reset")]
     BadFontSize,
+    #[error("usage: notify on | notify off")]
+    BadNotify,
 }
 
 /// The step after `masters`: `+`, `-`, `+2`, `-1`, `more`, `fewer`. Read
@@ -608,6 +616,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
             }
         }
         ["layout"] => Layout("next".into()),
+        ["notify", "on"] | ["notices", "on"] => Notify(true),
+        ["notify", "off"] | ["notices", "off"] => Notify(false),
+        ["notify" | "notices", ..] => return Err(ParseError::BadNotify),
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),
@@ -663,6 +674,7 @@ fix last              ask the AI pane for a corrected version of the last failed
 history               every pane's commands, newest first (Enter types one, ⇧Enter runs it)
 dirs                  directories by frecency (Enter cds the pane there)
 clear history         forget the command history (sessions are untouched)
+notify on|off         marks (✓ ✗ •) on tabs and sessions, and desktop notices, for what finishes where you aren't looking (saved)
 diff [staged|<rev>|<a> <b>|<file.patch>]   open a diff viewer pane (delta / bat / less)
 files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
@@ -688,6 +700,15 @@ upgrade               switch the daemon to the newly installed plyd — every sh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_notify_on_and_off() {
+        assert_eq!(parse("notify on").unwrap(), Action::Notify(true));
+        assert_eq!(parse("Notify Off").unwrap(), Action::Notify(false));
+        assert_eq!(parse("notices off").unwrap(), Action::Notify(false));
+        assert_eq!(parse("notify"), Err(ParseError::BadNotify));
+        assert_eq!(parse("notify maybe"), Err(ParseError::BadNotify));
+    }
 
     #[test]
     fn parses_splits_and_aliases() {

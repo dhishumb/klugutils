@@ -15,6 +15,8 @@ mod input_map;
 mod keymap;
 mod locked;
 mod macos;
+mod marks;
+mod notify;
 mod open_windows;
 mod osc52;
 mod palette;

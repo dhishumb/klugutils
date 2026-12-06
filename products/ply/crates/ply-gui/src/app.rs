@@ -993,6 +993,13 @@ struct State {
     bell_flash_until: Option<Instant>,
     bell_visual: bool,
     bell_audible: bool,
+    /// Every pane mark plyd holds (`ServerMsg::Marks`), for the tabs, the
+    /// sidebar and the badge; shown only while `notify.enabled`.
+    marks: crate::marks::Marks,
+    /// `[notify]`, as the config file has it now.
+    notify: ply_config::Notify,
+    /// Puts `ServerMsg::Notice` on the desktop.
+    notifier: crate::notify::Notifier,
     /// Applied to every new parser; see `new_term`.
     scrollback_lines: usize,
     default_cursor: ply_term::CursorStyle,
@@ -1552,6 +1559,9 @@ impl ApplicationHandler<UserEvent> for App {
             bell_flash_until: None,
             bell_visual: self.config.bell.visual,
             bell_audible: self.config.bell.audible,
+            marks: crate::marks::Marks::new(),
+            notify: self.config.notify.clone(),
+            notifier: crate::notify::Notifier::system(),
             scrollback_lines: self.config.scrollback.lines,
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
@@ -1695,6 +1705,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 state.current_session = Some(session);
                 state.apply_layout(layout);
+                // A new connection (a swap, a restart) starts unfocused
+                // as far as plyd knows.
+                let _ = state.commands.send(ClientMsg::WindowFocus {
+                    focused: state.window.has_focus(),
+                });
                 // Refresh the tab bar — Attach may have just created a
                 // brand-new session that's not in our cached list, and
                 // even if the name was known the daemon's attached/
@@ -2085,6 +2100,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // `ply run` started something here for the user to watch. A
             // `PLY_NO_FOCUS` scratch window never takes the keyboard.
+            UserEvent::Server(ServerMsg::Marks(marks)) => {
+                state.marks = marks.into_iter().map(|m| (m.pane, m.mark)).collect();
+                state.sync_sidebar();
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::Notice(n)) => {
+                state.notifier.notify(&n, &state.notify, Instant::now());
+            }
             UserEvent::Server(ServerMsg::Raise) => {
                 if std::env::var_os("PLY_NO_FOCUS").is_none() {
                     state.window.set_minimized(false);
@@ -2297,6 +2320,9 @@ impl ApplicationHandler<UserEvent> for App {
 
             WindowEvent::Focused(f) => {
                 state.focused = f;
+                // plyd marks what finishes in panes no focused window
+                // shows, and clears what one does.
+                let _ = state.commands.send(ClientMsg::WindowFocus { focused: f });
                 if f {
                     state.blink_anchor = Instant::now();
                     // Whatever happened while another client had the
@@ -3120,6 +3146,7 @@ impl State {
                         process: &r.process,
                         running: r.running,
                         edit: edit.filter(|_| i == selected),
+                        marks: &r.marks,
                     })
                     .collect();
                 sb_foot = {
@@ -3347,6 +3374,11 @@ impl State {
             .map(|(i, w)| crate::render::TabLabel {
                 name: w.name.clone(),
                 active: i == self.active_window,
+                mark: if self.notify.enabled {
+                    crate::marks::worst(&crate::marks::tab_panes(w), &self.marks)
+                } else {
+                    None
+                },
             })
             .collect();
         let stack_bars: Vec<crate::render::StackBarRender> = self
@@ -3361,7 +3393,14 @@ impl State {
                 position: format!("{}/{}", b.index + 1, b.len),
             })
             .collect();
+        // Every mark, wherever it is: the corner badge counts them.
+        let all_marks = if self.notify.enabled {
+            crate::marks::Tally::of(self.marks.keys(), &self.marks).parts()
+        } else {
+            Vec::new()
+        };
         let window_render = WindowRender {
+            marks: &all_marks,
             session: self.current_session.as_deref(),
             tabs: &tabs,
             sync: self.sync_on,
@@ -4015,6 +4054,20 @@ impl State {
             // then comes up locked, and every window says so and can
             // `unlock` (nothing saved is lost or written over meanwhile).
             Action::RestartAnyway => return self.restart_now(),
+            Action::Notify(on) => {
+                // This window at once; plyd reads the file within seconds
+                // (and every other window when its watcher fires).
+                self.notify.enabled = on;
+                self.sync_sidebar();
+                let saved = ply_config::save_notify_enabled(&self.config_path, on);
+                let what = if on {
+                    "notices on: marks and desktop notices for what finishes out of sight"
+                } else {
+                    "notices off"
+                };
+                self.save_choice(what.into(), saved);
+                self.window.request_redraw();
+            }
             Action::Unlock => {
                 if self.store.unlocking() {
                     self.notice = Some((
@@ -5106,12 +5159,22 @@ impl State {
             return;
         };
         let names: Vec<String> = self.windows.iter().map(|w| w.name.clone()).collect();
-        let rows = crate::sidebar::build_rows(
+        let mut rows = crate::sidebar::build_rows(
             &self.sessions,
             self.current_session.as_deref(),
             &names,
             self.active_window,
         );
+        if self.notify.enabled {
+            let live: Vec<Vec<PaneId>> = self.windows.iter().map(crate::marks::tab_panes).collect();
+            crate::sidebar::mark_rows(
+                &mut rows,
+                &self.sessions,
+                self.current_session.as_deref(),
+                &live,
+                &self.marks,
+            );
+        }
         let sb = match self.sidebar.as_mut() {
             Some(sb) if sb.group() == group => {
                 sb.set_rows(rows, &mut self.finder_matcher);
@@ -6587,6 +6650,11 @@ impl State {
         self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
         self.bell_visual = cfg.bell.visual;
         self.bell_audible = cfg.bell.audible;
+        if self.notify != cfg.notify {
+            self.notify = cfg.notify.clone();
+            // `notify off` hides the marks at once; on shows them again.
+            self.sync_sidebar();
+        }
         self.scrollback_lines = cfg.scrollback.lines;
         self.default_cursor = cursor_style_from_config(&cfg.cursor);
         for t in self.panes.values_mut() {

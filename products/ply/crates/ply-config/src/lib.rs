@@ -24,6 +24,36 @@ pub struct Config {
     pub keys: Keys,
     pub clipboard: Clipboard,
     pub layout: Layout,
+    pub notify: Notify,
+}
+
+/// `[notify]`: telling you when a command finishes, or a program wants
+/// you, in a pane you aren't looking at. The daemon reads it (it decides
+/// what gets a mark and what goes to the desktop); the window reads
+/// `sound` and whether to show marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notify {
+    /// Marks on tabs and sessions, and desktop notices. The palette's
+    /// `notify on` / `notify off` set this.
+    pub enabled: bool,
+    /// A finished command goes to the desktop only if it ran at least
+    /// this long; shorter ones still mark their tab.
+    pub min_seconds: u64,
+    /// Desktop notices at all (marks stay).
+    pub desktop: bool,
+    /// The desktop notice plays the system's notification sound.
+    pub sound: bool,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_seconds: 10,
+            desktop: true,
+            sound: false,
+        }
+    }
 }
 
 /// `[layout]`: how dwm tiling (`layout master`) treats a tab. Read by
@@ -492,6 +522,7 @@ impl Default for Config {
             shell: Shell::default(),
             scrollback: Scrollback::default(),
             bell: Bell::default(),
+            notify: Notify::default(),
             keys: Keys {
                 preset: "ply".into(),
                 direct: Vec::new(),
@@ -520,6 +551,8 @@ struct RawConfig {
     scrollback: RawScrollback,
     #[serde(default)]
     bell: RawBell,
+    #[serde(default)]
+    notify: RawNotify,
     #[serde(default)]
     keys: Option<toml::Value>,
     #[serde(default)]
@@ -614,6 +647,14 @@ struct RawScrollback {
 struct RawBell {
     visual: Option<bool>,
     audible: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawNotify {
+    enabled: Option<bool>,
+    min_seconds: Option<u64>,
+    desktop: Option<bool>,
+    sound: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -809,6 +850,13 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     if let Some(a) = raw.bell.audible {
         cfg.bell.audible = a;
     }
+    let n = &raw.notify;
+    cfg.notify = Notify {
+        enabled: n.enabled.unwrap_or(cfg.notify.enabled),
+        min_seconds: n.min_seconds.unwrap_or(cfg.notify.min_seconds),
+        desktop: n.desktop.unwrap_or(cfg.notify.desktop),
+        sound: n.sound.unwrap_or(cfg.notify.sound),
+    };
     if let Some(s) = raw.cursor.shape.as_deref() {
         match s.to_ascii_lowercase().as_str() {
             "block" => cfg.cursor.shape = CursorShape::Block,
@@ -1226,6 +1274,13 @@ fn set_value(t: &mut toml_edit::Table, key: &str, v: impl Into<toml_edit::Value>
 pub fn save_theme_preset(path: &std::path::Path, name: &str) -> Result<(), ConfigError> {
     edit_config(path, "theme", |t| {
         set_value(t, "preset", name);
+    })
+}
+
+/// `[notify] enabled = <on>` (`notify on` / `notify off`).
+pub fn save_notify_enabled(path: &std::path::Path, on: bool) -> Result<(), ConfigError> {
+    edit_config(path, "notify", |t| {
+        set_value(t, "enabled", on);
     })
 }
 
@@ -1774,6 +1829,40 @@ preset = "zellij"
         let fresh = d.join("sub").join("config.toml");
         save_theme_preset(&fresh, "Nord").unwrap();
         assert_eq!(load(&fresh).theme.bg, [0x2e, 0x34, 0x40]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn notify_defaults_parse_and_the_palette_switch_saves() {
+        assert_eq!(
+            Config::default().notify,
+            Notify {
+                enabled: true,
+                min_seconds: 10,
+                desktop: true,
+                sound: false
+            }
+        );
+        let d = std::env::temp_dir().join(format!("ply-cfg-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.toml");
+        std::fs::write(
+            &path,
+            "[notify]\nmin_seconds = 30 # long ones\nsound = true\n",
+        )
+        .unwrap();
+        let n = load(&path).notify;
+        assert_eq!(
+            (n.enabled, n.min_seconds, n.desktop, n.sound),
+            (true, 30, true, true)
+        );
+        save_notify_enabled(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# long ones"), "{text}");
+        let n = load(&path).notify;
+        assert_eq!((n.enabled, n.min_seconds), (false, 30));
+        save_notify_enabled(&path, true).unwrap();
+        assert!(load(&path).notify.enabled);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
