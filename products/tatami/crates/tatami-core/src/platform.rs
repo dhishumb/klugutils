@@ -268,6 +268,10 @@ pub struct OverlayContent {
     /// no arrows between key and text, a fixed highlight column, up to
     /// half the screen.
     pub list: bool,
+    /// The info sheet as bars and a header (`info::compose` lays it
+    /// out). A backend that draws it ignores `rows`; one that does not
+    /// (macOS) draws `rows`, which carry the same lines as text.
+    pub info: Option<crate::info::InfoView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

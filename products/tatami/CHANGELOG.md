@@ -6,6 +6,11 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Linux: the info sheet draws its numbers.** `alt+i` showed the info command's rows as lines of text, and a column of `34%` and `18.2 / 31.3 GiB` is slow to read at a glance. On Linux the sheet now has a header (the `host` row top left with its uptime under it, the `time` row top right), a bar for every value with a "used / total" pair or a percentage in it (the first pair counts, with or without units, mixed units such as `512M / 2G` converted; the value as printed beside the bar), in the accent colour, amber from 75 % and red from 90 %, a line of the last 60 values under the CPU and RAM bars, kept while the sheet is open and dropped when it closes, and every other row as text at the bottom, in two columns when two fit. The output the shipped `scripts/sysinfo.sh` has always printed reads this way unchanged; a third field on a row (`bar`, `history`, `plain`) says outright what it is, and the script now prints those hints, VRAM and GTT as rows of their own, and the date before the time. macOS shows the same rows as text, as before.
+- **The info command runs once a second, one run at a time.** It ran `refresh_ms` (2000) after the last answer, so a command that took a while ran less often than asked, and opening the sheet again while a slow run was out started a second one beside it. The next run is now due `refresh_ms` after the last one started (never sooner than 250 ms after its answer), the default is 1000, and opening the sheet while a run is out waits for that run's answer instead of starting another; a run that never answers is given up after 15 s. The sheet reads at most 64 KB and 64 rows of output and cuts long lines, so a command that floods its output costs neither memory nor a stuck sheet, a command that fails without printing anything shows its exit status and the first line of its error instead of an empty sheet, and output that is not text is one line saying so instead of a screenful of boxes. A config that sets `refresh_ms` keeps its own value.
+
 ## [1.8.0] - 2026-12-05
 
 ### Changed

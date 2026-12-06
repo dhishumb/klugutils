@@ -6,6 +6,7 @@
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod ids;
+pub mod info;
 pub mod layout;
 pub mod parking;
 pub mod platform;

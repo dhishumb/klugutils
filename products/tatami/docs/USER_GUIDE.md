@@ -14,6 +14,7 @@ brand new, read the README first. Everything here assumes the current
 - [Workspaces and monitors](#workspaces-and-monitors)
 - [The mouse](#the-mouse)
 - [The key sheet](#the-key-sheet)
+- [The info sheet](#the-info-sheet)
 - [The menu bar item](#the-menu-bar-item)
 - [Seeing what is where](#seeing-what-is-where)
 - [Windows that won't tile](#windows-that-wont-tile)
@@ -241,7 +242,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+shift+1` … `9` | move the tile to workspace N and follow it |
 | `alt+tab` | the previous workspace |
 | `alt+/` | pin the key sheet |
-| `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines; refreshed while open, closed by any key |
+| `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
 | `alt+o` | the desk on the main monitor as an outline: `↑`/`↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses it, `Enter` or a letter focuses a window, `/` searches; `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧1`…`⇧9` to that workspace of its monitor; `Esc` or `alt+o` closes |
 | `alt+w` + | **workspaces**: `h`/`l` previous/next, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `1-9` |
 | `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile, `1-9` move to workspace N |
@@ -399,6 +400,79 @@ follows you deeper and closes when the chord resolves, Alt is released,
 or `Esc`. `alt+/` pins the current level until a key resolves it.
 `which_key_delay_ms` under `[general]` changes the delay (0 opens at
 once).
+
+## The info sheet
+
+`alt+i` (`tatami info`) runs the command under `[info] command` and
+shows what it prints on the sheet, until any key; tatami collects no
+statistics itself. `scripts/sysinfo.sh` is a starting point for Linux:
+copy it somewhere and point the config at it.
+
+```toml
+[info]
+command = "~/.local/share/tatami/sysinfo.sh"
+refresh_ms = 1000     # run it again this often while the sheet is open (0: once)
+```
+
+The command prints one row per line, `label<TAB>value`, and may add a
+third field, `label<TAB>value<TAB>hint`. On Linux the sheet sorts the
+rows out like this:
+
+```
+  megabox                      Saturday 5 December   19:52
+  up 18 days
+
+  CPU    ████████░░░░░░░░░░░░░░░░  34%  ·  52°C  ·  load 0.4 0.3 0.2
+         ▁▂▂▃▅▇▅▃▂▂▁▁▂▃▃▂▁▁▂▄▆▄▂▁  last minute
+
+  RAM    ██████████████░░░░░░░░░░  18.2 / 31.3 GiB
+         ▃▃▃▃▄▄▄▄▄▄▅▅▅▅▅▅▅▅▅▅▅▅▅▅  last minute
+
+  DISK   █████████████████░░░░░░░  412G / 580G  (71%)
+  VOLUME ████████████░░░░░░░░░░░░  50%  muted
+
+  enp5s0   192.168.1.24            podman   1 running
+```
+
+- **The header.** A row labelled `host` goes top left: the part before
+  the first `·` is the name, the rest goes under it (`up 18 days`), as
+  does an `uptime` row. A `time`, `date` or `clock` row goes top right.
+- **Bars.** A value with a "used / total" pair in it, or else a
+  percentage, is drawn as a bar (filled rectangles, not characters) with
+  the value as printed beside it. The first pair counts: `18.2 / 31.3
+  GiB`, `412G / 580G`, `2100 / 8000 MiB`, `1.5GiB/3072MiB`; units are
+  optional, may differ on the two sides (`512M / 2G` is a quarter), and
+  a side without one takes the other's. `K`, `M`, `G`, `T` and `KiB`…
+  `TiB` are powers of 1024, `KB`…`TB` of 1000. Otherwise the first `N%`
+  counts (`34%  ·  52°C`). Past full is drawn full. A bar is the
+  accent colour, amber from 75 %, red from 90 %. Addresses, dates and
+  versions (`192.168.1.24/24`, `12/05/2026`, `v1.2.3`) are not pairs.
+- **History.** Rows labelled `cpu` or `ram` (any case) get a line under
+  their bar of their last 60 values, newest on the right, each in its
+  own level's colour. It is kept only while the sheet is open, and
+  starts over each time it opens.
+- **Plain rows.** Everything else, a line without a tab included, goes
+  at the bottom as `label  value`, in two columns when two fit.
+
+A hint overrides the guess: `bar` (a bar, no history), `history` (a
+bar with a history line, any label), `plain` (text, even if it has a
+percentage; a `host` or `time` row with a hint is an ordinary row). A
+`bar` or `history` row whose value has nothing to measure is a plain
+row. Any other hint is ignored.
+
+While the sheet is open the command runs again `refresh_ms` after the
+last run started (and never sooner than a quarter of a second after it
+answered); while it is closed it never runs. There is one run at a
+time: opening the sheet again while a slow run is out waits for that
+run's answer. A run that takes over 5 s is killed, and the sheet says
+so in one line. Whatever the command does, the sheet shows what it can:
+at most 64 rows and 64 KB are read, long lines are cut, a command that
+fails without printing anything shows its exit status and the first
+line it wrote to stderr, one that prints nothing or prints binary
+noise says so in one line.
+
+On macOS the sheet shows the same rows as text, `label  value`, one per
+line.
 
 ## The menu bar item
 

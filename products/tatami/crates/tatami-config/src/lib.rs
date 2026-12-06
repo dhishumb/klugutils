@@ -348,7 +348,7 @@ impl Default for Info {
     fn default() -> Self {
         Info {
             command: String::new(),
-            refresh_ms: 2000,
+            refresh_ms: 1000,
         }
     }
 }

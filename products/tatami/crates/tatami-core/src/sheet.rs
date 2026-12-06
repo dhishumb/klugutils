@@ -40,11 +40,11 @@ pub fn pack(n: usize, max_cols: usize, max_rows: usize) -> Vec<Vec<usize>> {
     idx.chunks(rows).map(<[usize]>::to_vec).collect()
 }
 
-fn width(s: &str) -> usize {
+pub(crate) fn width(s: &str) -> usize {
     s.chars().count()
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if width(s) <= max {
         return s.to_owned();
     }
@@ -210,6 +210,7 @@ mod tests {
             columns: None,
             max_desc: None,
             list: false,
+            info: None,
         };
         // Cell = 3 + 3 + 24 = 30; 63 chars fit two columns.
         let (runs, _) = compose(&c, 63, 10);
@@ -238,6 +239,7 @@ mod tests {
             columns: Some(1),
             max_desc: Some(80),
             list: true,
+            info: None,
         };
         let text = plain(&compose(&c, 120, 20).0);
         let lines: Vec<&str> = text.lines().collect();
@@ -256,6 +258,7 @@ mod tests {
             columns: None,
             max_desc: None,
             list: false,
+            info: None,
         };
         let text = plain(&compose(&c, 200, 10).0);
         let body = text.lines().nth(1).unwrap();
@@ -275,6 +278,7 @@ mod tests {
             columns: Some(3),
             max_desc: None,
             list: false,
+            info: None,
         };
         let (runs, layout) = compose(&c, 200, 10);
         // 7 rows in 3 columns: [0,1,2] [3,4,5] [6].

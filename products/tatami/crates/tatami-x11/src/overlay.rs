@@ -1,13 +1,16 @@
 //! The which-key sheet, the overview and the prompt: one override-redirect
 //! ARGB window at the bottom of a monitor, drawn as monospaced text laid
 //! out by `tatami_core::sheet::compose` (the same layout as on macOS).
-//! With a compositor running the sheet is a little see-through; without
+//! The info sheet, when its content carries a view, is drawn instead from
+//! `tatami_core::info::compose`: text and filled rectangles (bars, history
+//! columns) on the same grid of cells. With a compositor running the sheet is a little see-through; without
 //! one it is opaque. Also the outline `mark_frame` draws: four thin
 //! strips around a rectangle.
 
 use std::time::{Duration, Instant};
 
-use tatami_core::sheet::{COLORS, Layout, compose};
+use tatami_core::info;
+use tatami_core::sheet::{COLORS, Layout, Style, compose};
 use tatami_core::{MonitorInfo, OverlayContent};
 use tatami_protocol::Rect;
 use x11rb::connection::{Connection, RequestConnection};
@@ -108,6 +111,82 @@ fn byte(v: f64) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+fn style_rgb(style: Style) -> [u8; 3] {
+    let (r, g, b) = COLORS[style as usize];
+    [byte(r), byte(g), byte(b)]
+}
+
+/// `image` as a `w` × `h` sheet of the background colour.
+fn background(image: &mut Vec<u8>, w: usize, h: usize) {
+    // Premultiplied, B G R A.
+    let (r, g, b, a) = BACKGROUND;
+    let bg = [byte(b * a), byte(g * a), byte(r * a), byte(a)];
+    image.clear();
+    image.reserve(4 * w * h);
+    for _ in 0..w * h {
+        image.extend_from_slice(&bg);
+    }
+}
+
+/// Blend `rgba` over the pixels `x0..x1` × `y0..y1` of a premultiplied
+/// BGRA buffer `stride` pixels wide; what falls outside it is dropped.
+fn fill(
+    buf: &mut [u8],
+    stride: usize,
+    (x0, y0, x1, y1): (usize, usize, usize, usize),
+    rgba: (f64, f64, f64, f64),
+) {
+    let rows = buf.len() / (4 * stride.max(1));
+    let (r, g, b, a) = rgba;
+    let src = [b * a, g * a, r * a, a].map(|v| v.clamp(0.0, 1.0) * 255.0);
+    for y in y0..y1.min(rows) {
+        for x in x0..x1.min(stride) {
+            let at = 4 * (y * stride + x);
+            for (i, s) in src.iter().enumerate() {
+                let d = f64::from(buf[at + i]);
+                buf[at + i] = (s + d * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// The info sheet's drawing (`info::compose`) painted into `image`, on
+/// the sheet's background with its padding; its size in pixels.
+fn info_image(ty: &mut Type, image: &mut Vec<u8>, d: &info::Drawing) -> (usize, usize) {
+    let (cw, lh) = (ty.cell_w as f32, ty.line_h as f32);
+    let max = usize::from(u16::MAX);
+    let w = (d.cols * ty.cell_w + 2 * PAD).min(max);
+    let h = ((d.lines * lh).ceil() as usize + 2 * PAD).min(max);
+    background(image, w, h);
+    let px = |v: f32, unit: f32| PAD + (v * unit).round().max(0.0) as usize;
+    for op in &d.ops {
+        match op {
+            info::Op::Rect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                paint,
+            } => {
+                let (x0, y0) = (px(*x, cw), px(*y, lh));
+                // At least a pixel each way: a sliver is still a sign.
+                let x1 = px(x + rw, cw).max(x0 + 1);
+                let y1 = px(y + rh, lh).max(y0 + 1);
+                fill(image, w, (x0, y0, x1, y1), info::FILLS[*paint as usize]);
+            }
+            info::Op::Text { x, y, style, text } => {
+                let (mut cx, cy) = (px(*x, cw), px(*y, lh));
+                let rgb = style_rgb(*style);
+                for c in text.chars() {
+                    ty.draw(image, w, cx, cy, c, rgb);
+                    cx += ty.cell_w;
+                }
+            }
+        }
+    }
+    (w, h)
+}
+
 impl Sheet {
     fn new(sh: &Shared) -> XResult<Option<Self>> {
         let Some(ty) = Type::system(FONT_PX) else {
@@ -174,40 +253,39 @@ impl Sheet {
         // A third of the screen (half for a list), minus the header line.
         let share = if content.list { 2.0 } else { 3.0 };
         let max_rows = ((vis.h / share / lh as f64) as usize).saturating_sub(1);
-        let (runs, layout) = compose(content, cols_chars, max_rows);
 
-        let text: String = runs.iter().map(|(_, s)| s.as_str()).collect();
-        let chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-        let w = (chars * cw + 2 * PAD).min(usize::from(u16::MAX));
-        let h = (layout.lines() * lh + 2 * PAD).min(usize::from(u16::MAX));
-
-        // Premultiplied background, B G R A.
-        let (r, g, b, a) = BACKGROUND;
-        let bg = [byte(b * a), byte(g * a), byte(r * a), byte(a)];
-        self.image.clear();
-        self.image.reserve(4 * w * h);
-        for _ in 0..w * h {
-            self.image.extend_from_slice(&bg);
-        }
-        let (mut col, mut line) = (0, 0);
-        for (style, s) in &runs {
-            let (r, g, b) = COLORS[*style as usize];
-            let rgb = [byte(r), byte(g), byte(b)];
-            for c in s.chars() {
-                if c == '\n' {
-                    (col, line) = (0, line + 1);
-                    continue;
+        let (w, h) = if let Some(view) = &content.info {
+            // The info sheet: bars and history drawn, nothing to click.
+            let d = info::compose(view, cols_chars, max_rows);
+            self.hits = Hits::default();
+            info_image(&mut self.ty, &mut self.image, &d)
+        } else {
+            let (runs, layout) = compose(content, cols_chars, max_rows);
+            let text: String = runs.iter().map(|(_, s)| s.as_str()).collect();
+            let chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+            let w = (chars * cw + 2 * PAD).min(usize::from(u16::MAX));
+            let h = (layout.lines() * lh + 2 * PAD).min(usize::from(u16::MAX));
+            background(&mut self.image, w, h);
+            let (mut col, mut line) = (0, 0);
+            for (style, s) in &runs {
+                let rgb = style_rgb(*style);
+                for c in s.chars() {
+                    if c == '\n' {
+                        (col, line) = (0, line + 1);
+                        continue;
+                    }
+                    self.ty
+                        .draw(&mut self.image, w, PAD + col * cw, PAD + line * lh, c, rgb);
+                    col += 1;
                 }
-                self.ty
-                    .draw(&mut self.image, w, PAD + col * cw, PAD + line * lh, c, rgb);
-                col += 1;
             }
-        }
-        self.size = (w as u16, h as u16);
-        self.hits = Hits {
-            layout,
-            commands: content.rows.iter().map(|r| r.command.clone()).collect(),
+            self.hits = Hits {
+                layout,
+                commands: content.rows.iter().map(|r| r.command.clone()).collect(),
+            };
+            (w, h)
         };
+        self.size = (w as u16, h as u16);
 
         let x = vis.x + (vis.w - w as f64) / 2.0;
         let y = vis.y + vis.h - h as f64 - BOTTOM_GAP;
@@ -463,5 +541,150 @@ mod tests {
             status_parts("[2] MOVE · restore 1/3"),
             ("2", "MOVE · restore 1/3")
         );
+    }
+
+    #[test]
+    fn fill_blends_inside_the_buffer_only() {
+        let (w, h) = (4, 3);
+        let mut buf = vec![0u8; 4 * w * h];
+        fill(&mut buf, w, (1, 1, 9, 9), (1.0, 0.0, 0.0, 1.0));
+        // B G R A: red, opaque, from (1, 1) to the edges; nothing else.
+        assert_eq!(&buf[4 * (w + 1)..4 * (w + 2)], &[0, 0, 255, 255]);
+        assert_eq!(&buf[4 * (2 * w + 3)..], &[0, 0, 255, 255]);
+        assert_eq!(&buf[..4 * (w + 1)], &[0u8; 20][..]);
+        // Half see-through over it: half of each.
+        fill(&mut buf, w, (1, 1, 2, 2), (0.0, 0.0, 1.0, 0.5));
+        assert_eq!(&buf[4 * (w + 1)..4 * (w + 2)], &[128, 0, 128, 255]);
+    }
+
+    /// What the shipped `scripts/sysinfo.sh` prints, with two history
+    /// lines a little way in and one bar in each colour.
+    fn sample() -> info::Drawing {
+        let text = "host\tmegabox  ·  up 18 days\n\
+            cpu\t34%  ·  52°C  ·  load 0.4 0.3 0.2\n\
+            ram\t18.2 / 31.3 GiB\n\
+            disk\t412G / 580G  (71%)\n\
+            vram\t6900 / 8000 MiB\n\
+            gtt\t15.1 / 16 GiB\n\
+            volume\t50%  muted\n\
+            enp5s0\t192.168.1.24\n\
+            wlan0\t192.168.1.31  ·  home\n\
+            podman\t1 running\n\
+            aalpaca\tserving\n\
+            time\t19:52  ·  Saturday 5 December 2026\n";
+        let t0 = Instant::now();
+        let mut h = info::History::default();
+        for i in 0..info::HISTORY as u64 {
+            let wave = |base: f64, amp: f64| base + amp * ((i as f64) / 4.0).sin();
+            let s = format!(
+                "cpu\t{:.0}%\nram\t{:.1} / 31.3 GiB\n",
+                wave(40.0, 35.0).max(1.0),
+                wave(18.0, 2.0)
+            );
+            h.record(&info::parse(&s), t0 + Duration::from_secs(i));
+        }
+        info::compose(&info::view(&info::parse(text), &h), 160, 30)
+    }
+
+    #[test]
+    fn the_info_sheet_draws_bars_in_their_colours() {
+        // Needs a system font; a machine without one has no sheet either.
+        let Some(mut ty) = Type::system(FONT_PX) else {
+            return;
+        };
+        let d = sample();
+        let mut image = Vec::new();
+        let (w, h) = info_image(&mut ty, &mut image, &d);
+        assert_eq!(image.len(), 4 * w * h);
+        let pixel = |x: usize, y: usize| {
+            let at = 4 * (y * w + x);
+            [image[at + 2], image[at + 1], image[at]]
+        };
+        let rgb = |p: info::Paint| {
+            let (r, g, b, _) = info::FILLS[p as usize];
+            [byte(r), byte(g), byte(b)]
+        };
+        // The middle of the start of each bar is its level's colour.
+        let mut seen = Vec::new();
+        for op in &d.ops {
+            if let info::Op::Rect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                paint,
+            } = *op
+                && paint != info::Paint::Track
+                && rw > 1.0
+            {
+                let px = PAD + ((x + 0.5) * ty.cell_w as f32) as usize;
+                let py = PAD + ((y + rh / 2.0) * ty.line_h as f32) as usize;
+                assert_eq!(pixel(px, py), rgb(paint), "{op:?}");
+                seen.push(paint);
+            }
+        }
+        for p in [info::Paint::Normal, info::Paint::Warn, info::Paint::Crit] {
+            assert!(seen.contains(&p), "{p:?} in {seen:?}");
+        }
+        if let Some(path) = std::env::var_os("TATAMI_INFO_PNG") {
+            std::fs::write(path, png(&image, w, h)).unwrap();
+        }
+    }
+
+    /// A premultiplied BGRA buffer as an RGB PNG over black (stored, not
+    /// compressed): a picture of the sheet for a person to look at.
+    fn png(bgra: &[u8], w: usize, h: usize) -> Vec<u8> {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc(&body).to_be_bytes());
+        }
+        let mut raw = Vec::with_capacity(h * (1 + 3 * w));
+        for y in 0..h {
+            raw.push(0);
+            for x in 0..w {
+                let at = 4 * (y * w + x);
+                raw.extend_from_slice(&[bgra[at + 2], bgra[at + 1], bgra[at]]);
+            }
+        }
+        let mut z = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (i, b) in blocks.iter().enumerate() {
+            z.push(u8::from(i + 1 == blocks.len()));
+            z.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            z.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+            z.extend_from_slice(b);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &v in &raw {
+            a = (a + u32::from(v)) % 65521;
+            b = (b + a) % 65521;
+        }
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        out
     }
 }
