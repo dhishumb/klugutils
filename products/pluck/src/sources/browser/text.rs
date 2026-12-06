@@ -200,6 +200,10 @@ pub struct Block {
     pub body: Body,
     /// The page it quotes (a description's Wikipedia).
     pub source: Option<Cited>,
+    /// 3.44.1 (Ermine 3.11.1's `more`): Google's page shows more of it than
+    /// Ermine read so far (a five-row copy of a league table); the summary
+    /// usually brings the rest, and the pane says so meanwhile.
+    pub more: bool,
 }
 
 /// What a block holds.
@@ -252,7 +256,11 @@ impl Block {
                         .join(" ")
                 });
                 let n = rows.len();
-                format!("{n} {} · {first}", if n == 1 { "row" } else { "rows" })
+                let more = if self.more { " so far" } else { "" };
+                format!(
+                    "{n} {}{more} · {first}",
+                    if n == 1 { "row" } else { "rows" }
+                )
             }
             Body::List(items) => items.join(" · "),
             Body::Facts(f) => f
@@ -423,6 +431,7 @@ pub fn parse_answers(out: &str) -> Vec<Block> {
             title: tidy(s("title"), CELL_MAX, false),
             body,
             source,
+            more: a.get("more").and_then(Value::as_bool).unwrap_or(false),
         });
         if blocks.len() == BLOCKS_MAX {
             break;
@@ -1376,9 +1385,10 @@ impl BrowserSource {
             let (kind, mut lines) = match &b.body {
                 Body::Table { columns, rows } => (
                     format!(
-                        "table · {} {}",
+                        "table · {} {}{}",
                         rows.len(),
-                        if rows.len() == 1 { "row" } else { "rows" }
+                        if rows.len() == 1 { "row" } else { "rows" },
+                        if b.more { " so far" } else { "" }
                     ),
                     pane::table(columns, rows, cols),
                 ),
@@ -1386,6 +1396,16 @@ impl BrowserSource {
                 Body::Facts(f) => ("facts".to_string(), pane::facts(f, cols)),
                 Body::Text(t) => ("answer".to_string(), pane::prose(t, cols)),
             };
+            // 3.44.1: a block Google shows more of: never shown as if whole.
+            if b.more {
+                lines.push(blank());
+                let note = if s.overview == Overview::Waiting {
+                    "more rows on their way from Google…"
+                } else {
+                    "Google's page has more rows: Enter opens it"
+                };
+                lines.push(vec![Span::dim(note)]);
+            }
             if let Some(c) = &b.source {
                 lines.push(blank());
                 let who = if c.site.is_empty() || c.site == c.title {
@@ -2035,6 +2055,70 @@ mod tests {
             let p = b.hit_preview_in(BLOCK_ID, cols).unwrap();
             assert!(!p.lines.is_empty());
         }
+    }
+
+    /// 3.44.1: "premier league table" through Ermine 3.11.1 (live, 6 December):
+    /// the results came with a five-row copy of the standings marked `more`,
+    /// the summary with all 20 rows. The short one never reads as whole.
+    #[test]
+    fn a_short_table_says_so_until_the_summary_brings_the_rest() {
+        let all: serde_json::Value = serde_json::from_str(REAL_ANSWERS).unwrap();
+        let mut r: serde_json::Value = serde_json::from_str(RESULTS).unwrap();
+        r["answers"] = all["premier league table, with the results"].clone();
+        let pending = r#"{"id":7,"status":"pending","summary":null,"answers":[]}"#;
+        let (mut b, cli) = source(Ok(&r.to_string()), Duration::ZERO);
+        *cli.summary.lock().unwrap() = Ok(pending.into());
+        let q = "premier league table";
+        b.begin_text(0, q);
+        let rows = settle(&mut b, q, |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "Standings"))
+                && !r
+                    .iter()
+                    .any(|r| matches!(r, Row::Node { hint, .. } if hint.contains("waiting")))
+        });
+        assert!(
+            matches!(&rows[0], Row::Node { hint, .. } if hint.starts_with("5 rows so far · 1 Arsenal")),
+            "{rows:?}"
+        );
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
+        println!("--- a short table, no summary came ---\n{shown}");
+        assert!(shown.starts_with("Standings  table · 5 rows so far\n"));
+        assert!(
+            shown.ends_with("\nGoogle's page has more rows: Enter opens it\n"),
+            "{shown}"
+        );
+        // While the summary is on its way, it says so.
+        b.text.search.as_mut().unwrap().overview = Overview::Waiting;
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
+        assert!(
+            shown.ends_with("\nmore rows on their way from Google…\n"),
+            "{shown}"
+        );
+        // The summary's blocks take their place: 20 rows, no note.
+        let stamp = b.stamp();
+        let full = parse_answers(
+            &serde_json::json!({"answers": all["premier league table, with the summary"]})
+                .to_string(),
+        );
+        b.text_answers(q, full);
+        assert!(b.stamp() > stamp);
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
+        println!("--- the summary's table ---\n{shown}");
+        assert!(shown.starts_with("Standings  table · 20 rows\n"), "{shown}");
+        assert!(!shown.contains("more rows"), "{shown}");
+    }
+
+    #[test]
+    fn a_single_game_is_two_facts() {
+        let (b, rows) = level("nfl games tomorrow, one game");
+        assert_eq!(texts(&rows)[0], "NFL");
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 60).unwrap(), 10);
+        println!("--- nfl games tomorrow, one game ---\n{shown}");
+        assert_eq!(
+            shown,
+            "NFL  facts\nGame:  Cowboys (5 - 7) at Seahawks (6 - 5)\nWhen:  tomorrow, 8:15 PM\n"
+        );
     }
 
     #[test]

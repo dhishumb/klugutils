@@ -13613,6 +13613,55 @@ mod tests {
         lines.into_iter().map(|(_, l)| l).collect()
     }
 
+    /// 3.44.1: answers that come only with `search.summary` (the user's
+    /// "eiffel tower": the results were answered before the side panel was
+    /// parsed) join the level and the pane.
+    #[test]
+    fn in_browser_answers_that_come_only_with_the_summary_show() {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("sources/testdata/search-answers-2026-12.json"))
+                .unwrap();
+        let summary = serde_json::json!({
+            "id": 4, "status": "none", "summary": null, "answers": all["eiffel tower"].clone()
+        });
+        let (mut app, _cli, ctx) = text_app(TEXT_RESULTS, &summary.to_string());
+        app.query = "eiffel tower".into();
+        frame(&mut app, &ctx, vec![]);
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Search Google: eiffel tower")
+            .expect("the search row");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("Eiffel Tower")
+        });
+        assert_eq!(
+            texts(&app)[..4],
+            [
+                "Eiffel Tower",
+                "Eiffel Tower",
+                "Hours",
+                &format!("({})", sources::browser::SEPARATOR)
+            ]
+        );
+        let size = egui::vec2(1200.0, 700.0);
+        app.frame_size = Some((size.x, size.y));
+        painted_right_of(&mut app, &ctx, size, size.x * 0.5);
+        let pane = painted_right_of(&mut app, &ctx, size, size.x * 0.5).join("\n");
+        assert!(pane.starts_with("Eiffel Tower  answer"), "{pane}");
+        // Down: the facts.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        painted_right_of(&mut app, &ctx, size, size.x * 0.5);
+        let pane = painted_right_of(&mut app, &ctx, size, size.x * 0.5).join("\n");
+        println!("--- answers from the summary only: the facts ---\n{pane}");
+        assert!(pane.contains("Height:"), "{pane}");
+        assert!(pane.contains("984′, 1,083′ to tip"), "{pane}");
+    }
+
     /// 3.44.0: "nfl games tomorrow" with Ermine 3.11's real answer: the
     /// level is a hit list (the answer block first) with the pane beside
     /// it in the expanded viewer, as Repos' `/word`; the pane paints the

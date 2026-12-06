@@ -64,7 +64,12 @@
 //   numbers keeping the number of a cell that adds a note ("UEFA Champions League group
 //   stage 1"), the same rows twice once; a table whose cells hold tables (match cards) is
 //   a row per inner table, its lines the cells; titled by its caption or `aria-label`, a
-//   panel row's label ("Hours:"), else the heading before it; a short box before the
+//   panel row's label ("Hours:"), else the heading before it. 3.11.1: a table whose rows
+//   another holds too (the five-row copy of the standings beside its `inert` full
+//   expansion) goes, whichever comes first; a table a button controls (`aria-controls`,
+//   not expanded) outside an `inert` block is marked `more`. One game's card outside a
+//   table (two outermost `data-df-team-mid` teams, what joins them, the heading before
+//   them: "NFL · tomorrow, 8:15 PM") is facts Game and When, several a table; a short box before the
 //   first result with a heading (a clock, a converter) as text, its first line the
 //   title, a line that is all one link left out, mostly links (a carousel) not one. Any
 //   error in this part is no answer, never a broken page.
@@ -591,9 +596,10 @@
         };
 
         const out = [];
-        const seenRows = {};
-        const add = (a) => {
-            if (out.length < ANSWERS_MAX) out.push(a);
+        // Gathered in page order, a table with its rows' keys (a copy of another table's
+        // rows is dropped at the end, whichever came first), then capped.
+        const add = (a, keys) => {
+            if (out.length < ANSWERS_MAX * 2) out.push({ a, keys: keys || null });
         };
         const clip = (s) => cut(squash(s), CELL_MAX);
 
@@ -738,14 +744,29 @@
             }
             rows = rows.slice(0, ROWS_MAX);
             if (!rows.length || (rows.length < 2 && !columns.length)) return;
-            // The same rows again (a second copy of a table): once.
-            const keys = rows.map((r) => r.join("\u0001"));
-            if (keys.every((k) => seenRows[k])) return;
-            for (const k of keys) seenRows[k] = 1;
             const a = { kind: "table", title: clip(titleFor(t, box)), rows };
             if (columns.some(Boolean)) a.columns = columns;
-            add(a);
+            // A table the page can show more of (a "More standings" button controls a
+            // block holding it; the fuller copy, kept `inert` until then, may not be in
+            // the page yet): its client knows more may follow.
+            if (!inert(t) && controlled(t)) a.more = true;
+            add(a, rows.map((r) => r.join("\u0001")));
         };
+        const inert = (n) => {
+            for (let p = n; p && p !== document.body; p = up(p)) if (attr(p, "inert") !== null) return true;
+            return false;
+        };
+        const controllers = all(document.body).filter(
+            (n) =>
+                attr(n, "aria-controls") &&
+                (attr(n, "role") === "button" || tag(n) === "BUTTON") &&
+                attr(n, "aria-expanded") !== "true",
+        );
+        const controlled = (t) =>
+            controllers.some((c) => {
+                const el = document.getElementById(attr(c, "aria-controls"));
+                return !!el && inside(t, el) && !inside(c, t);
+            });
 
         // ---- a knowledge panel (it has a `data-attrid` `title`, or `kc:/…` rows): its
         // description (with the page it quotes) and its `Label: value` rows (`data-attrid`
@@ -801,6 +822,62 @@
             return found;
         };
 
+        // ---- match cards outside a table (one game: "NFL · tomorrow, 8:15 PM", two
+        // teams): each team is the outermost element with `data-df-team-mid` (its name,
+        // record or score, a connecting "at"); a card is two of them. One card is facts
+        // (Game, When), more a table (When, Game). Titled by the heading before the
+        // first card ("NFL · Week 13 of 18": its label and its words).
+        const matches = (box) => {
+            const els = all(box);
+            const marked = els.filter((n) => attr(n, "data-df-team-mid") !== null && !concealed(n) && !tableOf(n));
+            const teams = marked.filter((n) => !marked.some((o) => o !== n && inside(n, o)));
+            if (teams.length < 2 || teams.length % 2) return false;
+            const said = (n) =>
+                [squash(attr(n, "aria-label")), kept(linesOf(n)).join(" ")].filter((s, i, a) => s && a.indexOf(s) === i);
+            const order = all(box);
+            // The nearest heading before element `n` (and before index `from`).
+            const headBefore = (from) => {
+                for (let i = from - 1; i >= 0; i--) if (isHead(order[i])) return i;
+                return -1;
+            };
+            const cards = [];
+            for (let i = 0; i < teams.length; i += 2) {
+                const a = teams[i];
+                const b = teams[i + 1];
+                // The two teams and what joins them ("at", a score).
+                let card = up(a);
+                while (card && card !== box && !inside(b, card)) card = up(card);
+                if (!card) return false;
+                // The card's own heading ("NFL · tomorrow, 8:15 PM").
+                const h = headBefore(order.indexOf(a));
+                cards.push({
+                    game: kept(linesOf(card)).join(" "),
+                    when: h >= 0 && !inside(order[h], card) ? kept(linesOf(order[h])).join(" ") : "",
+                    head: h,
+                });
+            }
+            if (!cards.every((c) => c.game)) return false;
+            // The block's heading, before the first card's ("NFL · Week 13 of 18").
+            const t = cards[0].head >= 0 ? headBefore(cards[0].head) : -1;
+            const title = t >= 0 ? said(order[t]).join(" · ") : "";
+            // "NFL · tomorrow, 8:15 PM" under "NFL · Week 13 of 18": the time.
+            const words = title.split(" · ");
+            const when = (c) =>
+                c.when
+                    .split(/\s+·\s+/)
+                    .filter((p) => words.indexOf(p) < 0)
+                    .join(" · ");
+            if (cards.length === 1) {
+                const facts = [["Game", clip(cards[0].game)]];
+                if (when(cards[0])) facts.push(["When", clip(when(cards[0]))]);
+                add({ kind: "facts", title: clip(title), facts });
+            } else {
+                const rows = cards.map((c) => [clip(when(c)), clip(c.game)]);
+                add({ kind: "table", title: clip(title), columns: ["When", "Game"], rows }, rows.map((r) => r.join("\u0001")));
+            }
+            return true;
+        };
+
         // ---- a short box before the results: its heading and a few lines (a clock, a
         // conversion). Mostly links (a carousel of pages) is not one.
         const short = (box) => {
@@ -818,14 +895,26 @@
         };
 
         for (const box of boxes) {
-            if (out.length >= ANSWERS_MAX) break;
+            if (out.length >= ANSWERS_MAX * 2) break;
             if (weather(box)) continue;
             const known = panel(box);
             const tables = all(box).filter((n) => isTable(n) && !tableOf(n) && !concealed(n));
             for (const t of tables) table(t, box);
-            if (!known && !tables.length) short(box);
+            if (!known && !tables.length && !matches(box)) short(box);
         }
-        return out;
+        // A table whose rows another table holds too (a short copy of the standings)
+        // goes; of two the same, the first stays.
+        const holdsAll = (big, small) => small.keys.every((k) => big.keys.indexOf(k) >= 0);
+        return out
+            .filter(
+                (x, i) =>
+                    !x.keys ||
+                    !out.some(
+                        (y, j) => y !== x && y.keys && holdsAll(y, x) && (y.keys.length > x.keys.length || j < i),
+                    ),
+            )
+            .map((x) => x.a)
+            .slice(0, ANSWERS_MAX);
     }
 
     const results = [];

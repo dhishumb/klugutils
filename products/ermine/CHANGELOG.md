@@ -9,6 +9,21 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.11.1] — 2026-12-06
+
+### Fixed
+
+- **One game's card reads as the game, not as one-word lines.** Through your own Ermine, "nfl games tomorrow" came back as text: `Week 13 of 18 / NFL · tomorrow, 8:15 PM / Cowboys / (5 - 7) / at / Seahawks / (6 - 5) / All times are in Eastern Time`. Later in the day Google shows the next game as a single card outside a table, which 3.11.0 read only through its fallback for short boxes. A card of two teams (the outermost elements with `data-df-team-mid`) is now facts: `Game: Cowboys (5 - 7) at Seahawks (6 - 5)`, `When: tomorrow, 8:15 PM`, titled `NFL`; several such cards are a table (When, Game). The time zone line is not part of it. Verified live through a scratch hidden instance at your window's size.
+- **A short copy of a table no longer reads as the whole table.** "premier league table" answered a five-row standings table with the results: the box holds that short copy and, `inert` until "More standings" is pressed, the full table, which the page loads after the results are already answered. A table the page can show more of (a button with `aria-controls` holding it, outside an `inert` block) is now marked `"more": true`, and a table whose rows another table holds too is dropped whichever comes first, so once the full one is there (in `search.summary`'s answer, 20 rows) the short one goes. Live: the results came with 5 rows and `more`, the summary with 20 and no `more`.
+
+### Added
+
+- **`ERMINE_TEST_SERP_SIZE=WxH` (debug builds only)**: the hidden results page's size, to see the page a user's window size gets (yours is about 1900 wide; the scratch hidden instance's was 800). It made no difference to the weather box.
+
+### Known
+
+- **The weather in your own profile is not read.** Your signed-in Google shows "weather in seattle" a different weather card ("Now · Seattle, WA / 41° / Mostly cloudy / Feels like 39° / Google Weather"), which the AI Overview reader takes as the overview's text; a never-signed-in profile, at 800 or 1904 wide, gets the long-standing box this version reads. Its markup has not been seen, so there is no reader for it yet.
+
 ## [3.11.0] — 2026-12-06
 
 ### Added

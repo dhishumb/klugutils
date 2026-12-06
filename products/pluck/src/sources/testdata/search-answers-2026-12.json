@@ -544,5 +544,441 @@
     ]
    ]
   }
+ ],
+ "premier league table, with the results": [
+  {
+   "columns": [
+    "Rank",
+    "Club",
+    "MP",
+    "W",
+    "D",
+    "L",
+    "GF",
+    "GA",
+    "GD",
+    "Pts",
+    "Last 5"
+   ],
+   "kind": "table",
+   "more": true,
+   "rows": [
+    [
+     "1",
+     "Arsenal",
+     "13",
+     "9",
+     "3",
+     "1",
+     "20",
+     "10",
+     "10",
+     "30",
+     "Win · Win · Draw · Draw · Draw"
+    ],
+    [
+     "2",
+     "Man City",
+     "14",
+     "8",
+     "3",
+     "3",
+     "27",
+     "17",
+     "10",
+     "27",
+     "Loss · Draw · Draw · Win · Draw"
+    ],
+    [
+     "3",
+     "Liverpool",
+     "14",
+     "7",
+     "4",
+     "3",
+     "21",
+     "15",
+     "6",
+     "25",
+     "Win · Win · Draw · Win · Loss"
+    ],
+    [
+     "4",
+     "Brighton",
+     "14",
+     "7",
+     "3",
+     "4",
+     "26",
+     "10",
+     "16",
+     "24",
+     "Win · Loss · Loss · Draw · Draw"
+    ],
+    [
+     "5",
+     "Leeds",
+     "14",
+     "6",
+     "5",
+     "3",
+     "19",
+     "12",
+     "7",
+     "23",
+     "Win · Win · Win · Loss · Win"
+    ]
+   ],
+   "title": "Standings"
+  },
+  {
+   "columns": [
+    "Rank",
+    "Player",
+    "Goals"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Erling Haaland · Man City",
+     "11"
+    ],
+    [
+     "2",
+     "Dominic Calvert-Lewin · Leeds",
+     "8"
+    ],
+    [
+     "3",
+     "Alexander Isak · Liverpool",
+     "7"
+    ]
+   ],
+   "title": "Stat Leaders · Goals"
+  }
+ ],
+ "premier league table, with the summary": [
+  {
+   "columns": [
+    "Rank",
+    "Club",
+    "MP",
+    "W",
+    "D",
+    "L",
+    "GF",
+    "GA",
+    "GD",
+    "Pts",
+    "Last 5"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Arsenal",
+     "13",
+     "9",
+     "3",
+     "1",
+     "20",
+     "10",
+     "10",
+     "30",
+     "Win · Win · Draw · Draw · Draw"
+    ],
+    [
+     "2",
+     "Man City",
+     "14",
+     "8",
+     "3",
+     "3",
+     "27",
+     "17",
+     "10",
+     "27",
+     "Loss · Draw · Draw · Win · Draw"
+    ],
+    [
+     "3",
+     "Liverpool",
+     "14",
+     "7",
+     "4",
+     "3",
+     "21",
+     "15",
+     "6",
+     "25",
+     "Win · Win · Draw · Win · Loss"
+    ],
+    [
+     "4",
+     "Brighton",
+     "14",
+     "7",
+     "3",
+     "4",
+     "26",
+     "10",
+     "16",
+     "24",
+     "Win · Loss · Loss · Draw · Draw"
+    ],
+    [
+     "5",
+     "Leeds",
+     "14",
+     "6",
+     "5",
+     "3",
+     "19",
+     "12",
+     "7",
+     "23",
+     "Win · Win · Win · Loss · Win"
+    ],
+    [
+     "6",
+     "Brentford",
+     "14",
+     "5",
+     "7",
+     "2",
+     "26",
+     "13",
+     "13",
+     "22",
+     "Loss · Win · Win · Draw · Draw"
+    ],
+    [
+     "7",
+     "Chelsea",
+     "14",
+     "7",
+     "1",
+     "6",
+     "27",
+     "24",
+     "3",
+     "22",
+     "Loss · Loss · Loss · Win · Win"
+    ],
+    [
+     "8",
+     "Bournemouth",
+     "14",
+     "6",
+     "4",
+     "4",
+     "20",
+     "17",
+     "3",
+     "22",
+     "Win · Win · Win · Draw · Loss"
+    ],
+    [
+     "9",
+     "Hull",
+     "14",
+     "5",
+     "6",
+     "3",
+     "19",
+     "14",
+     "5",
+     "21",
+     "Loss · Win · Win · Draw · Win"
+    ],
+    [
+     "10",
+     "Everton · 2-1",
+     "14",
+     "5",
+     "5",
+     "4",
+     "16",
+     "18",
+     "-2",
+     "20",
+     "Win · Win · Loss · Draw · Loss"
+    ],
+    [
+     "11",
+     "Spurs",
+     "13",
+     "5",
+     "4",
+     "4",
+     "15",
+     "12",
+     "3",
+     "19",
+     "Win · Loss · Win · Win · Draw"
+    ],
+    [
+     "12",
+     "Aston Villa",
+     "14",
+     "4",
+     "7",
+     "3",
+     "21",
+     "23",
+     "-2",
+     "19",
+     "Draw · Draw · Draw · Win · Draw"
+    ],
+    [
+     "13",
+     "Newcastle · 0-1",
+     "14",
+     "5",
+     "4",
+     "5",
+     "18",
+     "20",
+     "-2",
+     "19",
+     "Loss · Draw · Draw · Win · Win"
+    ],
+    [
+     "14",
+     "Coventry",
+     "14",
+     "5",
+     "0",
+     "9",
+     "16",
+     "27",
+     "-11",
+     "15",
+     "Loss · Win · Loss · Win · Loss"
+    ],
+    [
+     "15",
+     "Nottm Forest",
+     "14",
+     "3",
+     "5",
+     "6",
+     "13",
+     "18",
+     "-5",
+     "14",
+     "Win · Loss · Win · Draw · Draw"
+    ],
+    [
+     "16",
+     "Fulham · 1-2",
+     "14",
+     "2",
+     "6",
+     "6",
+     "14",
+     "18",
+     "-4",
+     "12",
+     "Draw · Draw · Draw · Loss · Draw"
+    ],
+    [
+     "17",
+     "Ipswich Town",
+     "14",
+     "3",
+     "3",
+     "8",
+     "18",
+     "28",
+     "-10",
+     "12",
+     "Loss · Loss · Draw · Loss · Loss"
+    ],
+    [
+     "18",
+     "Sunderland · 1-0",
+     "14",
+     "3",
+     "3",
+     "8",
+     "10",
+     "21",
+     "-11",
+     "12",
+     "Loss · Win · Draw · Loss · Loss"
+    ],
+    [
+     "19",
+     "Man Utd",
+     "14",
+     "2",
+     "5",
+     "7",
+     "18",
+     "30",
+     "-12",
+     "11",
+     "Draw · Loss · Loss · Loss · Win"
+    ],
+    [
+     "20",
+     "Palace",
+     "14",
+     "2",
+     "2",
+     "10",
+     "18",
+     "35",
+     "-17",
+     "8",
+     "Loss · Loss · Loss · Loss · Draw"
+    ]
+   ],
+   "title": "Standings"
+  },
+  {
+   "columns": [
+    "Rank",
+    "Player",
+    "Goals"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Erling Haaland · Man City",
+     "11"
+    ],
+    [
+     "2",
+     "Dominic Calvert-Lewin · Leeds",
+     "8"
+    ],
+    [
+     "3",
+     "Alexander Isak · Liverpool",
+     "7"
+    ]
+   ],
+   "title": "Stat Leaders · Goals"
+  }
+ ],
+ "nfl games tomorrow, one game": [
+  {
+   "facts": [
+    [
+     "Game",
+     "Cowboys (5 - 7) at Seahawks (6 - 5)"
+    ],
+    [
+     "When",
+     "tomorrow, 8:15 PM"
+    ]
+   ],
+   "kind": "facts",
+   "title": "NFL"
+  }
  ]
 }

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## v3.44.1 — 2026-12-06
+
+### Fixed
+
+- **Browser: a short table says it is short.** With Ermine 3.11.1, a table Google's page shows more of than Ermine had read (the standings' five-row copy, before the full table loads) is marked: its row says `5 rows so far`, the pane's header `table · 5 rows so far`, and under the table `more rows on their way from Google…` while the overview is awaited, or `Google's page has more rows: Enter opens it` if the rest never came. When the rest comes with the overview (20 rows), it takes the short table's place, as any answer that comes then does (an answer that comes only with the overview, such as a knowledge panel parsed after the results, joins the level: checked in a test that paints the pane).
+
 ## v3.44.0 — 2026-12-06
 
 ### Added

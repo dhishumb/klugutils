@@ -393,6 +393,48 @@ fn a_real_standings_table_and_the_selected_stat_table() {
     assert_eq!(rows.len(), 3);
 }
 
+/// 3.11.1: later the same day the schedule was one game's card, outside any table; 3.11.0
+/// read it as eight one-word lines of text ("Cowboys", "(5 - 7)", "at", …).
+#[test]
+fn a_real_single_game_card_is_facts() {
+    let Some(a) = answers("google-2026-12-game.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].title, "NFL");
+    assert_eq!(
+        a[0].body,
+        Body::Facts(vec![
+            ("Game".into(), "Cowboys (5 - 7) at Seahawks (6 - 5)".into()),
+            ("When".into(), "tomorrow, 8:15 PM".into()),
+        ]),
+        "the two teams with what joins them; no time zone line, no echoed full names"
+    );
+}
+
+/// 3.11.1: the standings box holds a five-row table and, `inert` until "More standings"
+/// is pressed, the full one, which the live page loaded after the results were
+/// answered: the short one is marked `more` while it is alone, and gives way to the
+/// full one once it is there.
+#[test]
+fn a_short_copy_of_a_table_says_more_and_gives_way_to_the_full_one() {
+    let Some(a) = answers("google-2026-12-standings-short.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 2, "{a:#?}");
+    let (_, rows) = table(&a[0]);
+    assert_eq!(rows.len(), 5);
+    assert!(a[0].more, "the page shows more of it");
+    assert!(!a[1].more, "the stat table has no button for more");
+    let a = answers("google-2026-12-standings.html").expect("node ran above");
+    let (_, rows) = table(&a[0]);
+    assert_eq!(rows.len(), 20, "the full table, the short copy gone");
+    assert!(
+        !a[0].more,
+        "the full table is whole (it sits in the inert expansion)"
+    );
+}
+
 #[test]
 fn a_real_knowledge_panel_is_its_description_facts_and_hours() {
     let Some(a) = answers("google-2026-12-panel.html") else {

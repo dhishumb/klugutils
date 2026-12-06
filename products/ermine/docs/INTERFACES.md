@@ -368,7 +368,9 @@ on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
 `ERMINE_HIDDEN_IDLE_SECS` (seconds before an `ermine --hidden` never shown quits; 300 by
 default), `ERMINE_TEST_SERP_DUMP` (a directory where each reading of `search.results`'
 hidden page also saves its DOM as `serp-<id>.html`, to make extractor fixtures from real
-pages; debug builds only) (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
+pages; debug builds only), `ERMINE_TEST_SERP_SIZE` (`WxH`, that hidden page's size instead
+of the window's, to see the page a user's window size gets; debug builds only) (test
+knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), `ERMINE_STARTUP_TIMEOUT` (Linux: seconds the
 start may take before its watchdog ends it, `0` = off), and `RUST_LOG` filters.

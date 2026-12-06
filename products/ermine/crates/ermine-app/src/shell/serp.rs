@@ -60,6 +60,16 @@ fn dump_dir() -> Option<std::path::PathBuf> {
         .filter(|p| p.is_dir())
 }
 
+/// Test knob (debug builds only): `ERMINE_TEST_SERP_SIZE=WxH`, the hidden page's size.
+fn test_size() -> Option<(i32, i32)> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let v = std::env::var("ERMINE_TEST_SERP_SIZE").ok()?;
+    let (w, h) = v.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?)).filter(|(w, h)| *w >= 320 && *h >= 240)
+}
+
 /// A hidden results page.
 pub struct Serp {
     /// What RPC calls it (`search.summary`'s `id`).
@@ -213,6 +223,12 @@ impl Shell {
         let mut rect = self.content_rect();
         rect.width = rect.width.max(800);
         rect.height = rect.height.max(600);
+        // Test knob (debug builds only): the size of a user's window, to see the page a
+        // hidden Ermine with no window of that size is not shown.
+        if let Some((w, h)) = test_size() {
+            rect.width = w;
+            rect.height = h;
+        }
         rect.x = -(rect.width + 64);
         let parent = platform::parent_handle(&window);
         let mut info = WindowInfo::default().set_as_child(parent, &rect);

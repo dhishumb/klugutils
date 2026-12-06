@@ -155,6 +155,9 @@ pub struct Answer {
     pub body: Body,
     /// The page it quotes, when it names one (a featured snippet's).
     pub source: Option<Link>,
+    /// 3.11.1: the page can show more of it than it holds yet (a short copy of the
+    /// standings beside a "More standings" button); a later reading may complete it.
+    pub more: bool,
 }
 
 /// One reading of the page.
@@ -398,6 +401,7 @@ pub fn read_answers(v: Option<&Value>) -> Vec<Answer> {
             title: clean(str_at(a, "title"), TITLE_MAX, false),
             body,
             source: read_link(a.get("source")),
+            more: a.get("more").and_then(Value::as_bool).unwrap_or(false),
         };
         if out.contains(&answer) {
             continue;
@@ -410,8 +414,9 @@ pub fn read_answers(v: Option<&Value>) -> Vec<Answer> {
     out
 }
 
-/// An answer block as RPC answers it: `{kind, title, source?}` and, by kind,
-/// `columns` and `rows`, `items`, `facts` (`[label, value]` pairs) or `text`.
+/// An answer block as RPC answers it: `{kind, title, source?, more?}` and, by kind,
+/// `columns` and `rows`, `items`, `facts` (`[label, value]` pairs) or `text`; `more`
+/// (3.11.1) only when true.
 pub fn answer_json(a: &Answer) -> Value {
     let mut v = json!({"kind": a.body.kind(), "title": a.title});
     match &a.body {
@@ -427,6 +432,9 @@ pub fn answer_json(a: &Answer) -> Value {
     }
     if let Some(s) = &a.source {
         v["source"] = json!({"title": s.title, "url": s.url, "site": s.site});
+    }
+    if a.more {
+        v["more"] = json!(true);
     }
     v
 }
@@ -768,6 +776,7 @@ mod tests {
                     rows: vec![vec!["1".into(), "2".into()]],
                 },
                 source: None,
+                more: true,
             },
             Answer {
                 title: "F".into(),
@@ -777,22 +786,25 @@ mod tests {
                     url: "https://s/".into(),
                     site: "s".into(),
                 }),
+                more: false,
             },
             Answer {
                 title: "".into(),
                 body: Body::List(vec!["i".into()]),
                 source: None,
+                more: false,
             },
             Answer {
                 title: "".into(),
                 body: Body::Text("x".into()),
                 source: None,
+                more: false,
             },
         ];
         assert_eq!(
             answers_json(&a),
             json!([
-                {"kind": "table", "title": "T", "columns": ["A"], "rows": [["1", "2"]]},
+                {"kind": "table", "title": "T", "columns": ["A"], "rows": [["1", "2"]], "more": true},
                 {"kind": "facts", "title": "F", "facts": [["L", "V"]], "source": {"title": "S", "url": "https://s/", "site": "s"}},
                 {"kind": "list", "title": "", "items": ["i"]},
                 {"kind": "text", "title": "", "text": "x"},
