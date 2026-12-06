@@ -87,7 +87,15 @@ impl PluckApp {
         {
             return;
         }
-        let child = match self.rows().get(self.selected) {
+        let row = self.rows().get(self.selected).cloned();
+        self.repos_list_go(row.as_ref());
+    }
+
+    /// Unreleased: from the list into the repository `row` is with the
+    /// search the field holds (it starts at once); with no repository
+    /// highlighted, the footer says to highlight one.
+    fn repos_list_go(&mut self, row: Option<&Row>) {
+        let child = match row {
             Some(Row::Node {
                 source: SourceId::Repos,
                 child: Some(c),
@@ -98,6 +106,7 @@ impl PluckApp {
                 return;
             }
         };
+        let q = self.query.clone();
         if let Some(r) = self.registry.repos.as_mut() {
             r.enter_from_list(child, &q);
         }
@@ -105,6 +114,88 @@ impl PluckApp {
         self.search_from = None;
         self.descend(child);
         self.query = q;
+    }
+
+    /// Unreleased: "code search searching timeout should show the list of
+    /// files it found but it jumps to the first location. if i escape from
+    /// it then i get the right view" (the user, 3.42.0). `/timeout` and
+    /// Enter: the search had run by itself after the pause (a clone answers
+    /// at once), so that Enter, meant to end the typing, opened the first
+    /// file. Now, with `/words` typed, Enter on the list goes into the
+    /// highlighted repository with the search at once, and in a repository
+    /// the first Enter on the files (or on the row saying it searches)
+    /// starts the search now if it has not run and leaves the list as it
+    /// is; the next Enter, or any after Down or Up, opens the highlighted
+    /// file (`repos_enter_opens`). Whether this Enter is that one.
+    pub(super) fn repos_search_enter(&self, selected: Option<&Row>) -> bool {
+        if self.mode != Mode::Search
+            || self.open_source() != Some(SourceId::Repos)
+            || sources::repos::code_query(&self.query).is_none()
+        {
+            return false;
+        }
+        let path = self.trail_path();
+        if path.is_empty() {
+            return true;
+        }
+        if self
+            .repos_enter_opens
+            .as_ref()
+            .is_some_and(|(p, q)| *p == path && *q == self.query)
+        {
+            return false;
+        }
+        // A file found, or a dim row (searching…, too short); any other
+        // row (the fetch) does what it says.
+        match selected {
+            Some(Row::Node {
+                source: SourceId::Repos,
+                id,
+                child: None,
+                ..
+            }) => {
+                *id == sources::repos::INFO_ID
+                    || self
+                        .registry
+                        .hits_of(SourceId::Repos)
+                        .is_some_and(|h| h.is_hit(*id))
+            }
+            None => true,
+            _ => false,
+        }
+    }
+
+    /// The Enter that ends the typing (`repos_search_enter`): on the list,
+    /// into the highlighted repository with the search; in a repository,
+    /// the search now and the files left as a list. Either way the next
+    /// Enter opens the highlighted file.
+    pub(super) fn repos_end_typing(&mut self, selected: Option<&Row>) {
+        if self.depth() == 0 {
+            self.repos_list_go(selected);
+        } else {
+            let q = self.query.clone();
+            let t = self.trail_path()[0];
+            if let Some(r) = self.registry.repos.as_mut() {
+                r.search_now(t, &q);
+            }
+            if selected.is_some_and(
+                |r| matches!(r, Row::Node { id, .. } if *id != sources::repos::INFO_ID),
+            ) {
+                self.status = Some((sources::repos::ENTER_AGAIN.into(), Instant::now()));
+            }
+        }
+        self.repos_arm_enter();
+    }
+
+    /// From now on Enter opens the files the search the field holds found
+    /// (in a repository).
+    pub(super) fn repos_arm_enter(&mut self) {
+        if self.open_source() == Some(SourceId::Repos)
+            && self.depth() > 0
+            && sources::repos::code_query(&self.query).is_some()
+        {
+            self.repos_enter_opens = Some((self.trail_path(), self.query.clone()));
+        }
     }
 
     /// Repos, one level down at target `t`: Left goes back to its top,
@@ -186,6 +277,14 @@ impl PluckApp {
     pub(super) fn drive_repos(&mut self) {
         if self.open_source() != Some(SourceId::Repos) || self.detail.is_some() {
             return;
+        }
+        // Another text or level: its first Enter ends the typing again.
+        if self
+            .repos_enter_opens
+            .as_ref()
+            .is_some_and(|(p, q)| *p != self.trail_path() || *q != self.query)
+        {
+            self.repos_enter_opens = None;
         }
         self.repos_list_descend();
         let path = self.trail_path();

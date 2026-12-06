@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+## v3.43.0 — 2026-12-06
+
 ### Changed
 
 - **Browser: a text search with Ermine closed no longer brings Ermine's window up.** 3.42.0 started Ermine for the search, and its window appeared and took the focus before the results showed in Pluck: "when ermine is closed search launches ermine and then searches. cant it be done in a headless way? it takes away from the wow factor". Pluck now starts it `ermine --hidden`: an Ermine with the hidden start (`hidden-start`, `"hidden": true` in `ermine-cli --json version`) comes up with no window, no Dock icon and no focus change, and the results and the AI Overview show in the panel as with Ermine running. The level says `searching Google…` meanwhile (no `starting Ermine…`), and the panel no longer takes the focus back, since nothing took it; on Linux the window you are in is not taken out of fullscreen for it. Enter on a result (or a source, or `Open the results page`) opens it as with Ermine running, `ermine-cli open`, which shows Ermine with your last session and the page in a new tab, focused. Left alone, the hidden Ermine quits by itself 5 minutes after the search. An Ermine without the hidden start takes the flag for no URL and starts with its window as before: Pluck learns which from Ermine's answer to `version` and then takes the focus back as 3.42.0 did. Still one start, never two.
+
+### Fixed
+
+- **Repos: `/word` and `Enter` opened the first file found instead of listing the files.** "code search searching timeout should show the list of files it found but it jumps to the first location. if i escape from it then i get the right view". The search runs by itself once you stop typing, and a clone answers at once, so the `Enter` you pressed to end `/timeout` reached the files already listed and opened the first one at its line; pressed sooner on the list, it went into the repository's tree and dropped the search. Now, with `/word` typed, `Enter` on the list goes into the highlighted repository with the search at once, and in a repository the first `Enter` starts the search at once if it has not run and leaves the files as a list, the first highlighted and its lines in the preview pane; the footer says `Enter again opens the highlighted one`. The next `Enter` opens the highlighted file at its line, and so does any after `Down` or `Up`; `Esc` from the file comes back to the same files, the same row highlighted and the search as typed. The same for a clone, a fetched copy and GitHub's search, from the list and inside a repository.
 
 ## v3.42.0 — 2026-12-05
 

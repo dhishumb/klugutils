@@ -770,6 +770,14 @@ typed "/route_layer" axum/src/routing/mod.rs  pub fn route_layer<L>(self, layer:
   highlighted. With nothing to highlight, one grey row says so. The
   field's hint on the list ends `/word searches inside the highlighted
   repository`.
+- **`Enter` after `/word`** (unreleased): "it jumps to the first
+  location" (the user). The `Enter` that ends your typing never opens a
+  file: on the list it goes into the highlighted repository with the
+  search at once; in a repository it starts the search at once if it
+  has not run, and leaves the files as a list (the footer says `Enter
+  again opens the highlighted one`). The next `Enter`, or any after
+  `Down` or `Up`, opens the highlighted file at its line; `Esc` from it
+  comes back to the same files, the same row highlighted.
 - **Preview:** `Enter` on a file shows it in the code view (coloured,
   expanded; `Ctrl+f` find, `Ctrl+y` a line). Files over 1 MB, binary
   files and Git LFS pointers say what they are instead. `Esc` comes back
@@ -2187,6 +2195,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+s` · `Ctrl+c` · `Ctrl+p` · `Shift+Enter` (Repos, a file or folder) | Save what is marked, or the row · copy the file's text · copy its raw link (a folder: its page) · open it on GitHub in a pane |
 | `/word` · `Enter` · `Esc` (Repos, a repository) | Search inside its files with GitHub's code search (after a pause, 30 files at most) · preview the file found at the line that matched · back to the tree as it was (3.40.0); unreleased: your clone first (`git grep`, line numbers), else a fetched copy, else GitHub |
 | `/word` · `Esc` (Repos, the list) | Search inside the highlighted repository (after a pause, Repos goes into it with the search) · back to the list, the repository highlighted (unreleased) |
+| `Enter` after `/word` (Repos) | On the list: into the highlighted repository with the search at once; in a repository, the first `Enter` searches at once and leaves the files as a list, the next (or any after `Down` or `Up`) opens the highlighted file (unreleased) |
 | `Enter` (Repos, `Fetch this repository to search it`) | Download the open ref into Pluck's cache once and search it; `Enter` again while it runs stops it, keeping nothing (unreleased) |
 | `Enter` · `Ctrl+Enter` · `Left` `Right` · `Esc` (Repos' save form) | Save (done: open the folder) · save, overwriting · the destination's choices · stop a save, or close the form |
 | `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |

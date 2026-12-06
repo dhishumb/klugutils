@@ -973,6 +973,10 @@ pub struct PluckApp {
     form_back: Option<(View, usize)>,
     /// What the field held before Repos' save form took it (3.29.0).
     repo_typed: Option<String>,
+    /// Unreleased: the level and `/words` whose files Enter opens (the
+    /// Enter that ends the typing, or Down or Up, put it here). Another
+    /// text or level drops it (`app::repos`).
+    repos_enter_opens: Option<(Vec<usize>, String)>,
     edit_ui: EditUi,
     /// The root's once-only footer (3.22.0) shows on this root.
     menu_note: bool,
@@ -1135,6 +1139,7 @@ impl PluckApp {
             form_ui: FormUi::new(),
             form_back: None,
             repo_typed: None,
+            repos_enter_opens: None,
             edit_ui: EditUi::new(),
             menu_note: false,
             jump: false,
@@ -1219,6 +1224,7 @@ impl PluckApp {
             form_ui: FormUi::new(),
             form_back: None,
             repo_typed: None,
+            repos_enter_opens: None,
             edit_ui: EditUi::new(),
             menu_note: false,
             jump: false,
@@ -1726,6 +1732,7 @@ impl PluckApp {
             r.cancel_save();
         }
         self.repo_typed = None;
+        self.repos_enter_opens = None;
         self.jump = false;
         self.view = view;
         if let View::Note { id, .. } = self.view {
@@ -6228,13 +6235,20 @@ impl PluckApp {
             }
         }
         if !in_save {
-            if consume(Modifiers::NONE, Key::ArrowDown) && self.selected + 1 < items.len() {
+            let down = consume(Modifiers::NONE, Key::ArrowDown);
+            if down && self.selected + 1 < items.len() {
                 self.selected += 1;
                 self.scroll_to_selected = true;
             }
-            if consume(Modifiers::NONE, Key::ArrowUp) && self.selected > 0 {
+            let up = consume(Modifiers::NONE, Key::ArrowUp);
+            if up && self.selected > 0 {
                 self.selected -= 1;
                 self.scroll_to_selected = true;
+            }
+            // Unreleased: Down or Up over the files a Repos search found:
+            // Enter opens them from now on.
+            if down || up {
+                self.repos_arm_enter();
             }
             // Left and Right on an Issei Run row (3.24.0): its env, with an
             // empty search (otherwise they move the caret).
@@ -6553,6 +6567,14 @@ impl PluckApp {
             && consume(Modifiers::SHIFT, Key::Enter)
         {
             self.browser_op(ctx, op);
+            return;
+        }
+        // Unreleased: in Repos with `/words` typed, the Enter that ends the
+        // typing searches (at once; from the list, in the highlighted
+        // repository) and leaves the files found as a list.
+        if self.repos_search_enter(items.get(self.selected)) && consume(Modifiers::NONE, Key::Enter)
+        {
+            self.repos_end_typing(items.get(self.selected));
             return;
         }
         if consume(Modifiers::NONE, Key::Enter) {
@@ -12570,6 +12592,387 @@ mod tests {
         assert!(path(&app).is_empty());
         assert_eq!(app.query, "");
         assert_eq!(texts(&app)[app.selected], "tokio-rs/axum");
+    }
+
+    /// Where a `/word` search in tokio-rs/axum is answered.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Backend {
+        Clone,
+        GitHub,
+        Copy,
+    }
+
+    /// tokio-rs/axum's file every backend finds first: `timeout` (and
+    /// GitHub's answer's `route_layer`) on line 5.
+    #[cfg(unix)]
+    const TIMEOUT_RS: &str = "//! Routing\n\nuse x;\n\npub fn route_layer() {} // timeout\n";
+
+    /// Pluck with Repos on the fake `gh` and fake tools: the list has
+    /// rust-lang/cargo and tokio-rs/axum, and `/timeout` in axum is
+    /// answered by `b` (a clone on disk, GitHub's code search, or a copy
+    /// fetched earlier), each finding axum/src/routing/mod.rs first. Also
+    /// axum's target and the temp dir (removed by the caller).
+    #[cfg(unix)]
+    fn code_app(
+        name: &str,
+        b: Backend,
+    ) -> (
+        PluckApp,
+        usize,
+        std::path::PathBuf,
+        crate::sources::repos::tests::FakeGh,
+    ) {
+        use crate::sources::repos::local::tests::{FakeTool, SHA, exit, ok};
+        use crate::sources::repos::tests as rt;
+        let root = crate::paths::test_dir(&format!("{name}-root"));
+        let mut routes = vec![
+            (
+                "api -X GET search/code *".to_string(),
+                rt::Answer::Out(
+                    include_bytes!("sources/testdata/gh-spec-api-search-code.json").to_vec(),
+                ),
+            ),
+            (
+                "api repos/tokio-rs/axum/contents/axum/src/routing/mod.rs?ref=main \
+                 -H Accept: application/vnd.github.raw"
+                    .to_string(),
+                rt::Answer::Out(TIMEOUT_RS.as_bytes().to_vec()),
+            ),
+        ];
+        routes.extend(rt::axum_routes());
+        let gh = rt::FakeGh::new(&format!("{name}-gh"), routes);
+        let (mut r, _) = rt::source(Some(&gh), None);
+        r.set_state(&["rust-lang/cargo".into(), "tokio-rs/axum".into()], "");
+        let grep = FakeTool::new(|a| {
+            let d = a.last().unwrap().clone();
+            ok(&format!(
+                "{d}/axum/src/routing/mod.rs\x005:pub fn timeout() {{}}\n\
+                 {d}/axum/src/lib.rs\x002:// timeout\n"
+            ))
+        });
+        let mut tools = crate::sources::repos::local::Tools {
+            git: None,
+            tar: Some(crate::sources::repos::local::tests::fake_tar(
+                crate::sources::repos::local::tests::NAMES,
+            )),
+            grep: Some(grep),
+            cache: Some(root.join("cache")),
+        };
+        match b {
+            Backend::Clone => {
+                let clone = root.join("roots/axum");
+                std::fs::create_dir_all(clone.join(".git")).unwrap();
+                std::fs::write(
+                    clone.join(".git/config"),
+                    "[remote \"origin\"]\n\turl = git@github.com:tokio-rs/axum.git\n",
+                )
+                .unwrap();
+                r.set_github("", &[root.join("roots").display().to_string()]);
+                let git = FakeTool::new(|a| {
+                    match (a.get(2).map(String::as_str), a.get(4).map(String::as_str)) {
+                        (Some("rev-parse"), _) => ok(&format!("{SHA}\n")),
+                        (_, Some("grep")) => ok(&format!(
+                            "{SHA}:axum/src/routing/mod.rs\x005\x00pub fn timeout() {{}}\n\
+                             {SHA}:axum/src/lib.rs\x002\x00// timeout\n"
+                        )),
+                        (Some("cat-file"), _) => ok(TIMEOUT_RS),
+                        _ => exit(128, "fatal: what?"),
+                    }
+                });
+                tools.git = Some(git);
+            }
+            Backend::GitHub => {}
+            Backend::Copy => {
+                let copy = root.join("cache/github.com/tokio-rs/axum").join(SHA);
+                std::fs::create_dir_all(copy.join("axum/src/routing")).unwrap();
+                std::fs::write(copy.join("axum/src/routing/mod.rs"), TIMEOUT_RS).unwrap();
+                std::fs::write(copy.join("axum/src/lib.rs"), "\n// timeout\n").unwrap();
+            }
+        }
+        r.set_tools(tools);
+        let t = r.intern(sources::repos::Target::top("tokio-rs", "axum"));
+        let (mut reg, _, _) = full_registry();
+        reg.repos = Some(r);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        (app, t, root, gh)
+    }
+
+    /// Frames for a while (`d`), as the panel draws them while the user
+    /// looks at it.
+    #[cfg(unix)]
+    fn frames_for(app: &mut PluckApp, ctx: &egui::Context, d: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < d {
+            frame(app, ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `/timeout` typed a key at a time, a frame per key, as the user types.
+    #[cfg(unix)]
+    fn type_slowly(app: &mut PluckApp, ctx: &egui::Context, text: &str) {
+        for c in text.chars() {
+            frame(app, ctx, vec![egui::Event::Text(c.to_string())]);
+            frames_for(app, ctx, Duration::from_millis(40));
+        }
+        assert_eq!(app.query, text);
+    }
+
+    /// The level shows the search's files as a list: the first highlighted,
+    /// the preview pane showing its lines, no file opened over it.
+    #[cfg(unix)]
+    fn assert_results_list(app: &PluckApp, t: usize, b: Backend, how: &str) {
+        assert_eq!(path(app), [t], "{b:?} {how}: in axum");
+        assert_eq!(app.query, "/timeout", "{b:?} {how}");
+        assert_eq!(
+            texts(app)[0],
+            "axum/src/routing/mod.rs",
+            "{b:?} {how}: {:?}",
+            texts(app)
+        );
+        assert!(
+            app.detail.is_none(),
+            "{b:?} {how}: a file opened over the results ({:?})",
+            app.detail
+        );
+        assert!(app.code_view().is_none(), "{b:?} {how}: no code view");
+        assert_eq!(app.selected, 0, "{b:?} {how}: the first file highlighted");
+        assert!(app.previewing(), "{b:?} {how}: the pane shows its lines");
+        assert_eq!(
+            app.preview().map(|p| p.symbol.clone()).as_deref(),
+            Some("mod.rs"),
+            "{b:?} {how}"
+        );
+    }
+
+    /// When the user's Enter comes after typing `/timeout`.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Enter {
+        /// No Enter: the search runs by itself after the pause.
+        Never,
+        /// At once, before the pause is over.
+        Early,
+        /// Once the files are in (a clone answers at once).
+        Late,
+    }
+
+    /// `/timeout` typed where the panel is, then the user's Enter (`e`),
+    /// then the files left on screen a while.
+    #[cfg(unix)]
+    fn search_timeout(app: &mut PluckApp, ctx: &egui::Context, t: usize, e: Enter) {
+        type_slowly(app, ctx, "/timeout");
+        let landed = |a: &PluckApp| {
+            path(a) == [t]
+                && texts(a)
+                    .first()
+                    .is_some_and(|x| x == "axum/src/routing/mod.rs")
+        };
+        match e {
+            Enter::Never => frames_until(app, ctx, landed),
+            Enter::Early => {
+                frame(app, ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+                frames_until(app, ctx, landed);
+            }
+            Enter::Late => {
+                frames_until(app, ctx, landed);
+                frames_for(app, ctx, Duration::from_millis(100));
+                frame(app, ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            }
+        }
+        frames_for(app, ctx, Duration::from_millis(500));
+    }
+
+    /// Unreleased: "code search searching timeout should show the list of
+    /// files it found but it jumps to the first location. if i escape from
+    /// it then i get the right view" (the user, Pluck 3.42.0). `/timeout`
+    /// on Repos' list, tokio-rs/axum highlighted, for each way a search is
+    /// answered (a clone, GitHub, a fetched copy) and with the user's Enter
+    /// never, before the pause is over, or once the files are in: the
+    /// panel goes into axum and the files land as a list (the first
+    /// highlighted, its lines in the pane, no file opened). Before, the
+    /// Enter once the files were in opened the first file, and the early
+    /// one went into axum's tree with the search dropped. Esc goes back to
+    /// the list, axum highlighted.
+    #[cfg(unix)]
+    #[test]
+    fn slash_on_the_list_lands_on_the_files_found_not_the_first_file() {
+        let ctx = egui::Context::default();
+        for b in [Backend::Clone, Backend::GitHub, Backend::Copy] {
+            for e in [Enter::Never, Enter::Early, Enter::Late] {
+                let name = format!("app-list-lands-{b:?}-{e:?}");
+                let (mut app, t, root, gh) = code_app(&name, b);
+                let how = format!("from the list, Enter {e:?}");
+                app.enter_view(View::open(SourceId::Repos, 0, false));
+                frames_until(&mut app, &ctx, |a| {
+                    texts(a).contains(&"tokio-rs/axum".to_string())
+                });
+                app.selected = texts(&app)
+                    .iter()
+                    .position(|x| x == "tokio-rs/axum")
+                    .unwrap();
+                frame(&mut app, &ctx, vec![]);
+                search_timeout(&mut app, &ctx, t, e);
+                assert_results_list(&app, t, b, &how);
+                // Down and Up move over the files; nothing opens.
+                frame(
+                    &mut app,
+                    &ctx,
+                    vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+                );
+                frame(&mut app, &ctx, vec![]);
+                assert_eq!(app.selected, 1, "{b:?} {how}");
+                assert!(app.detail.is_none(), "{b:?} {how}");
+                frame(
+                    &mut app,
+                    &ctx,
+                    vec![key_event(Key::ArrowUp, Modifiers::NONE)],
+                );
+                frame(&mut app, &ctx, vec![]);
+                assert_results_list(&app, t, b, &format!("{how}, Down and Up"));
+                let n = gh
+                    .calls()
+                    .iter()
+                    .filter(|c| c.contains("search/code"))
+                    .count();
+                let want = usize::from(b == Backend::GitHub);
+                assert_eq!(n, want, "{b:?} {how}: GitHub searched {n} times");
+                // Esc: the list, axum highlighted.
+                frame(
+                    &mut app,
+                    &ctx,
+                    vec![key_event(Key::Escape, Modifiers::NONE)],
+                );
+                frame(&mut app, &ctx, vec![]);
+                assert!(path(&app).is_empty(), "{b:?} {how}: back on the list");
+                assert_eq!(app.query, "", "{b:?} {how}");
+                assert_eq!(texts(&app)[app.selected], "tokio-rs/axum", "{b:?} {how}");
+                assert!(app.detail.is_none(), "{b:?} {how}");
+                std::fs::remove_dir_all(&root).unwrap();
+            }
+        }
+    }
+
+    /// The same typed inside axum (its tree shown, Cargo.toml highlighted):
+    /// the files land as a list for each backend and each Enter (the
+    /// early one starts the search at once); Esc gives the tree back,
+    /// Cargo.toml highlighted.
+    #[cfg(unix)]
+    #[test]
+    fn slash_inside_a_repository_lands_on_the_files_found_not_the_first_file() {
+        let ctx = egui::Context::default();
+        for b in [Backend::Clone, Backend::GitHub, Backend::Copy] {
+            for e in [Enter::Never, Enter::Early, Enter::Late] {
+                let name = format!("app-repo-lands-{b:?}-{e:?}");
+                let (mut app, t, root, _gh) = code_app(&name, b);
+                let how = format!("inside axum, Enter {e:?}");
+                app.open_repos_at(t);
+                frames_until(&mut app, &ctx, |a| {
+                    texts(a).first().is_some_and(|x| x == "assets/")
+                });
+                app.selected = texts(&app).iter().position(|x| x == "Cargo.toml").unwrap();
+                frame(&mut app, &ctx, vec![]);
+                search_timeout(&mut app, &ctx, t, e);
+                assert_results_list(&app, t, b, &how);
+                frame(
+                    &mut app,
+                    &ctx,
+                    vec![key_event(Key::Escape, Modifiers::NONE)],
+                );
+                frame(&mut app, &ctx, vec![]);
+                assert_eq!(path(&app), [t], "{b:?} {how}: still in axum");
+                assert_eq!(app.query, "", "{b:?} {how}");
+                assert_eq!(texts(&app)[app.selected], "Cargo.toml", "{b:?} {how}");
+                assert!(app.detail.is_none(), "{b:?} {how}");
+                std::fs::remove_dir_all(&root).unwrap();
+            }
+        }
+    }
+
+    /// The round trip: `/timeout` on the list and the user's Enter leave
+    /// the files as a list; Enter again opens the first at its line; Esc
+    /// comes back to the SAME list, that row still highlighted and the
+    /// search intact (asked once); Enter opens it again at once. Down to
+    /// the second, Enter opens it, Esc: back on the second. Esc again:
+    /// Repos' list, axum highlighted. For each backend.
+    #[cfg(unix)]
+    #[test]
+    fn enter_on_a_file_found_and_esc_come_back_to_the_same_files() {
+        let ctx = egui::Context::default();
+        for b in [Backend::Clone, Backend::GitHub, Backend::Copy] {
+            let (mut app, t, root, gh) = code_app(&format!("app-roundtrip-{b:?}"), b);
+            app.enter_view(View::open(SourceId::Repos, 0, false));
+            frames_until(&mut app, &ctx, |a| {
+                texts(a).contains(&"tokio-rs/axum".to_string())
+            });
+            app.selected = texts(&app)
+                .iter()
+                .position(|x| x == "tokio-rs/axum")
+                .unwrap();
+            frame(&mut app, &ctx, vec![]);
+            search_timeout(&mut app, &ctx, t, Enter::Late);
+            assert_results_list(&app, t, b, "after the Enter that ended the typing");
+            assert_eq!(
+                app.status.as_ref().map(|s| s.0.as_str()),
+                Some(sources::repos::ENTER_AGAIN),
+                "{b:?}: the footer says what the next Enter does"
+            );
+            let files = texts(&app);
+            // Enter again: the first file, at the line that matched.
+            frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+            assert_eq!(app.code_view().unwrap().hit, 5, "{b:?}");
+            assert!(!app.previewing(), "{b:?}");
+            let back = |app: &mut PluckApp, row: usize| {
+                frame(app, &ctx, vec![key_event(Key::Escape, Modifiers::NONE)]);
+                frames_for(app, &ctx, Duration::from_millis(300));
+                assert!(app.detail.is_none(), "{b:?}: the file closed");
+                assert_eq!(path(app), [t], "{b:?}: still in axum");
+                assert_eq!(app.query, "/timeout", "{b:?}: the search intact");
+                assert_eq!(texts(app), files, "{b:?}: the same files");
+                assert_eq!(app.selected, row, "{b:?}: the same row");
+                assert!(app.previewing(), "{b:?}");
+            };
+            back(&mut app, 0);
+            // Enter opens it again at once (the list was seen).
+            frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+            assert_eq!(app.code_view().unwrap().hit, 5, "{b:?}");
+            back(&mut app, 0);
+            // The second file: Down, Enter opens it, Esc: back on it.
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+            );
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.selected, 1, "{b:?}");
+            frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            frames_until(&mut app, &ctx, |a| a.detail.is_some());
+            assert!(app.detail.is_some(), "{b:?}: the second file opened");
+            frames_for(&mut app, &ctx, Duration::from_millis(200));
+            back(&mut app, 1);
+            if b == Backend::GitHub {
+                let n = gh
+                    .calls()
+                    .iter()
+                    .filter(|c| c.contains("search/code"))
+                    .count();
+                assert_eq!(n, 1, "{b:?}: searched once");
+            }
+            // Esc again: Repos' list, axum highlighted.
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::Escape, Modifiers::NONE)],
+            );
+            frame(&mut app, &ctx, vec![]);
+            assert!(path(&app).is_empty(), "{b:?}");
+            assert_eq!(texts(&app)[app.selected], "tokio-rs/axum", "{b:?}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// 3.31.1: the JSON viewer is the same view (`draw_json`) and had the

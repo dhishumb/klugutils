@@ -85,7 +85,8 @@ short-lived clients that talk to it over a private Unix socket
   so, not "nothing found"), `Fetch this repository to search it (26 MB,
   once)` downloads the ref into Pluck's cache on `Enter` and searches
   that; on the list, `/word` searches inside the highlighted
-  repository. `Space` marks, `Ctrl+s` saves into your terminal's
+  repository; the `Enter` that ends `/word` searches at once and
+  leaves the files as a list (the next opens one). `Space` marks, `Ctrl+s` saves into your terminal's
   folder, `~/Downloads/<repo>` or the last place (`Left`/`Right`), never
   overwriting unless `Ctrl+Enter`. `Ctrl+g` on a pull request opens its
   branch there; a GitHub link typed in Browser offers `Browse … in

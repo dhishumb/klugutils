@@ -130,7 +130,11 @@
 //! answer (or nothing in a fork) now says GitHub has not indexed the
 //! code and offers the fetch. On the list, `/word` keeps the list as it
 //! is and, after the pause, goes into the highlighted repository with
-//! the search (`list_search_due`); Esc comes back to the list.
+//! the search (`list_search_due`); Esc comes back to the list. The Enter
+//! that ends `/words` never opens a file ("it jumps to the first
+//! location", the user): it starts the search at once (`search_now`;
+//! from the list, in the highlighted repository) and leaves the files as
+//! a list; the next Enter opens one (`app::repos`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -186,6 +190,9 @@ pub const REPO_TIP: &str = "/word searches inside the files";
 pub const LIST_TIP: &str = "/word searches inside the highlighted repository";
 /// The search field's hint on the list.
 pub const LIST_HINT: &str = "type owner/repo, a link, or words to search GitHub · /word searches inside the highlighted repository";
+/// Unreleased: the footer after the Enter that ended the typing, on the
+/// files a `/word` search found (the next Enter opens one).
+pub const ENTER_AGAIN: &str = "the files found · Enter again opens the highlighted one";
 /// `/word` on the list with no repository to search in.
 pub const LIST_NONE: &str =
     "highlight a repository first: /word searches inside the highlighted one";
@@ -1784,10 +1791,17 @@ impl ReposSource {
     /// `query` (`/words`): its code search starts as soon as the tree is
     /// in (the pause was had on the list), and Esc in it comes back.
     pub fn enter_from_list(&mut self, t: usize, query: &str) {
+        self.from_list = Some(t);
+        self.search_now(t, query);
+    }
+
+    /// Unreleased: the code search of `query` (`/words`) in target `t`
+    /// starts as soon as it can, its pause over (Enter ends the typing).
+    /// One `gh` at a time and GitHub's hold still apply (`drive_code`).
+    pub fn search_now(&mut self, t: usize, query: &str) {
         let words = code_query(query)
             .map(github::scoped_words)
             .unwrap_or_default();
-        self.from_list = Some(t);
         self.code_pause.typed = code_key(t, &words);
         self.code_pause.at = Instant::now()
             .checked_sub(PAUSE)
