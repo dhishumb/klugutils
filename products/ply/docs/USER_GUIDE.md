@@ -1043,14 +1043,21 @@ padding_y = 0   # the default: above and below it
 
 With `padding_y = 0` the first row starts at the window's top edge and
 the bottom keeps only what is left of a row (always less than one
-line). A pane's border sits outside its cells; where that would be
-off the window, at the top edge, it is drawn on the pane's own first
-pixel row instead, so panes stay told apart without giving up a row.
-Both are clamped to 0..64.
+line). Both are clamped to 0..64. A program that paints its own
+background (an editor with a theme) fills the side padding next to its
+first and last columns too, so it reaches the window's edges.
 
-A tab showing one pane (a zoomed one too) draws no border: there is
-nothing to tell it from, and a window manager that outlines the
-focused window draws the only line. Floating panes always have one.
+Panes side by side or one above the other are told apart by one line
+between them, never two, and no line runs along the window's edges:
+the window's edge is the line there. The lines along the focused
+pane's sides are drawn in the accent colour (`border_active`), the
+rest muted (`border_inactive`); where the focused pane's side meets
+the window's edge, a short accent bracket turns from the line along
+that edge into the pane, so with two panes you can still tell which
+side has the keyboard. A tab showing one pane (a zoomed one too) draws
+no lines: there is nothing to tell it from, and a window manager that
+outlines the focused window draws the only line. Floating panes keep a
+frame of their own.
 
 ### Opaque window
 

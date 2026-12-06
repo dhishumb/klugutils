@@ -736,6 +736,10 @@ pub struct PaneRender<'a> {
     pub id: PaneId,
     /// Cell-space rect within the window grid.
     pub cell_rect: ply_mux::Rect,
+    /// The tiled slot the pane shows in: `cell_rect` plus the title bars
+    /// of its stack, if it heads one. The dividers go round slots, not
+    /// round a stack's content alone. A float's is its `cell_rect`.
+    pub slot_rect: ply_mux::Rect,
     pub term: &'a ply_term::Term,
     pub selection: Option<&'a Selection>,
     pub is_focused: bool,
@@ -1745,9 +1749,6 @@ impl Renderer {
         let mut t_panes_us = 0u64;
         let mut t_overlays_us = 0u64;
 
-        let multi = panes.len() > 1;
-        let pane_total = panes.len();
-
         // ---- Pre-pass: bucket decoded images by pane, sort by z so the
         // draw order below is back-to-front, and compute the cell rect
         // each image covers. `update_pane` reads the coverage map so
@@ -1803,19 +1804,36 @@ impl Renderer {
             }
         }
 
-        // ---- Pass 1: update each pane's buffer + collect bg rects + borders.
+        // ---- Pass 1: update each pane's buffer + collect bg rects, then
+        // the dividers between the tiled panes, then the floats (their
+        // opaque canvas and frame go over the dividers).
         let t_panes = std::time::Instant::now();
-        for pr in panes {
-            let pane_coverage = coverage.get(&pr.id);
-            self.update_pane(
-                pr,
-                &win,
-                window_focused,
-                blink_on,
-                multi,
-                pane_total,
-                pane_coverage,
-            );
+        let slots: Vec<[f32; 4]> = panes
+            .iter()
+            .filter(|p| !p.floating)
+            .map(|p| self.px_rect(p.slot_rect))
+            .collect();
+        let tiled_px = bounding(&slots);
+        let win_w = self.config.width as f32;
+        for floating in [false, true] {
+            for pr in panes.iter().filter(|p| p.floating == floating) {
+                let bleed = if floating {
+                    [0.0; 2]
+                } else {
+                    edge_bleed(self.px_rect(pr.cell_rect), tiled_px, win_w)
+                };
+                self.update_pane(
+                    pr,
+                    &win,
+                    window_focused,
+                    blink_on,
+                    bleed,
+                    coverage.get(&pr.id),
+                );
+            }
+            if !floating {
+                self.push_dividers(panes, &slots, window_focused);
+            }
         }
         for pr in panes {
             self.push_cursor_overlay(pr, window_focused, blink_on);
@@ -3651,7 +3669,8 @@ impl Renderer {
 
         // Bell flash: paint a thick border accent for ~120ms after a BEL,
         // on the window's edges, so it shows with a lone pane too (which
-        // has no pane border of its own).
+        // has no lines of its own) and along the edges dividers never
+        // run.
         if bell_flash {
             let t = (self.scale_factor * 4.0).max(4.0).round();
             let win = (self.config.width as f32, self.config.height as f32);
@@ -4079,15 +4098,64 @@ impl Renderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A cell rect in window px.
+    fn px_rect(&self, r: ply_mux::Rect) -> [f32; 4] {
+        [
+            r.x as f32 * self.cell_width + self.padding,
+            r.y as f32 * self.line_height + self.grid_top(),
+            r.w as f32 * self.cell_width,
+            r.h as f32 * self.line_height,
+        ]
+    }
+
+    /// The lines between the tiled panes (`pane_dividers`); `slots` are
+    /// their slots in px, in the order the tiled panes appear in `panes`.
+    fn push_dividers(&mut self, panes: &[PaneRender], slots: &[[f32; 4]], window_focused: bool) {
+        let focused = panes
+            .iter()
+            .filter(|p| !p.floating)
+            .position(|p| p.is_focused)
+            .filter(|_| window_focused);
+        let chrome = self.chrome();
+        let area = [
+            0.0,
+            chrome.top_reserve(),
+            chrome.width,
+            chrome.height - chrome.top_reserve() - chrome.bottom_reserve(),
+        ];
+        let t = self.scale_factor.max(1.0).round();
+        // Two rows long: enough to catch the eye, short enough to read
+        // as a corner rather than a line.
+        let brackets = Brackets {
+            len: (self.line_height * 2.0).round(),
+            ruled: [
+                chrome.tab_bar == TabBar::Top,
+                chrome.tab_bar == TabBar::Bottom,
+            ],
+        };
+        for s in pane_dividers(slots, focused, area, t, brackets) {
+            let [x, y, w, h] = s.rect;
+            self.rects.push(Rect {
+                x,
+                y,
+                w,
+                h,
+                color: match s.edge {
+                    PaneEdge::Active => self.theme.border_active,
+                    PaneEdge::Inactive => self.theme.border_inactive,
+                },
+                ..Default::default()
+            });
+        }
+    }
+
     fn update_pane(
         &mut self,
         pr: &PaneRender,
         win: &WindowRender,
         window_focused: bool,
         _blink_on: bool,
-        multi: bool,
-        pane_total: usize,
+        bleed: [f32; 2],
         coverage: Option<&std::collections::HashSet<(u16, u16)>>,
     ) {
         let pane_w_px = pr.cell_rect.w as f32 * self.cell_width;
@@ -4153,8 +4221,8 @@ impl Renderer {
         state.last_pane_w_px = pane_w_px;
         let _ = pane_h_px;
 
-        // ---- Border: see `pane_edge` for which panes get one and why a
-        // lone pane does not.
+        // ---- A float's canvas and frame. Tiled panes have no frame of
+        // their own: the lines between them are `push_dividers`'.
         let draw_focus_label = pr.is_focused && window_focused;
         if pr.floating {
             // Opaque canvas so whatever is underneath doesn't show through.
@@ -4166,11 +4234,10 @@ impl Renderer {
                 color: self.theme.bg,
                 alpha: 1.0,
             });
-        }
-        if let Some(edge) = pane_edge(multi, pr.floating, draw_focus_label) {
-            let color = match edge {
-                PaneEdge::Active => self.theme.border_active,
-                PaneEdge::Inactive => self.theme.border_inactive,
+            let color = if draw_focus_label {
+                self.theme.border_active
+            } else {
+                self.theme.border_inactive
             };
             let t = self.scale_factor.max(1.0).round();
             let win = (self.config.width as f32, self.config.height as f32);
@@ -4186,10 +4253,8 @@ impl Renderer {
             }
         }
         // Per-pane labels live in the global title strip; nothing to draw on
-        // the pane itself beyond the border. (See `draw_title_strip` below.)
+        // the pane itself. (See `draw_title_strip` below.)
         let _ = win;
-        let _ = pane_total;
-        let _ = draw_focus_label;
 
         // ---- Per-row processing: push rects always, build text + reshape
         // only for rows whose hash changed. Reshape work (set_rich_text +
@@ -4214,6 +4279,9 @@ impl Renderer {
                     Some(rev) => {
                         let mut k = fnv_mix(0xcbf29ce484222325, rev);
                         k = fnv_mix(k, pane_w_px.to_bits() as u64);
+                        // The edge columns' run into the side padding.
+                        k = fnv_mix(k, bleed[0].to_bits() as u64);
+                        k = fnv_mix(k, bleed[1].to_bits() as u64);
                         k
                     }
                 }
@@ -4356,12 +4424,21 @@ impl Renderer {
 
                 let cell_w_px = self.cell_width * span_cells;
                 if effective_bg != self.theme.bg {
-                    let bleed = if dial_back() { 0.0 } else { 1.0 };
+                    let overlap = if dial_back() { 0.0 } else { 1.0 };
+                    // The program's own background (not a selection or a
+                    // match) runs on to the window's edge: `edge_bleed`.
+                    let own = highlight.is_none() && !is_selected;
+                    let left = if own && col == 0 { bleed[0] } else { 0.0 };
+                    let right = if own && col + span_cells as u16 >= cols {
+                        bleed[1].max(overlap)
+                    } else {
+                        overlap
+                    };
                     self.rects.push(Rect {
-                        x: cell_x,
+                        x: cell_x - left,
                         y: cell_y,
-                        w: cell_w_px + bleed,
-                        h: self.line_height + bleed,
+                        w: left + cell_w_px + right,
+                        h: self.line_height + overlap,
                         color: effective_bg,
                         ..Default::default()
                     });
@@ -5547,12 +5624,13 @@ impl Chrome {
     }
 }
 
-/// A pane's border: four `t`-thick edges just outside its cell rect
-/// `[x, y, w, h]` (top, bottom, left, right), kept inside the window. With
-/// no top / bottom padding the outside of a pane on the window's edge is
-/// off screen, and a border there would simply vanish; that edge is drawn
-/// on the pane's own first (or last) pixel row or column instead, so the
-/// panes stay told apart without giving up a row for it.
+/// A float's border: four `t`-thick edges just outside its cell rect
+/// `[x, y, w, h]` (top, bottom, left, right), kept inside the window. A
+/// float on the window's edge with no top / bottom padding has its
+/// outside off screen; that edge is drawn on the float's own first (or
+/// last) pixel row or column instead. Tiled panes don't use this: two
+/// neighbours' frames ran side by side into one doubled line, see
+/// `pane_dividers`.
 fn pane_border(cell_rect: [f32; 4], t: f32, win: (f32, f32)) -> [[f32; 4]; 4] {
     let [x, y, w, h] = cell_rect;
     let x0 = (x - t).max(0.0);
@@ -5568,32 +5646,207 @@ fn pane_border(cell_rect: [f32; 4], t: f32, win: (f32, f32)) -> [[f32; 4]; 4] {
     ]
 }
 
-/// Which line, if any, frames a pane.
+/// Which colour a line between panes takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneEdge {
-    /// The accent: the pane with the keyboard, in a focused window.
+    /// The accent: it touches the pane with the keyboard, in a focused
+    /// window.
     Active,
-    /// The muted line round every other pane.
+    /// The muted line everywhere else.
     Inactive,
 }
 
-/// A border tells panes apart, so only a pane that has others on screen
-/// gets one: `multi` (more than one pane laid out, a visible float
-/// counting as one) or a float of its own. A lone tiled pane, zoomed
-/// ones included, gets none, focused or not: there is nothing to tell
-/// it from, and a window manager that outlines the focused window
-/// (Tatami, on Linux and macOS) drew its own line a padding's width
-/// away, which read as a doubled border. The bell's flash is a
-/// window-edge frame of its own and does not go through here.
-fn pane_edge(multi: bool, floating: bool, focused: bool) -> Option<PaneEdge> {
-    if !(multi || floating) {
-        return None;
+/// One `[x, y, w, h]` rect of the lines between tiled panes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stroke {
+    rect: [f32; 4],
+    edge: PaneEdge,
+}
+
+/// The focus brackets of `pane_dividers`: `len` px long, and none along
+/// a `ruled` edge of the area (top, bottom): one a tab strip's hairline
+/// already runs along, where an accent bracket would lie right beside it.
+#[derive(Debug, Clone, Copy)]
+struct Brackets {
+    len: f32,
+    ruled: [bool; 2],
+}
+
+/// The lines between tiled panes: one `t`-thick divider on each shared
+/// edge, centred on it, on whole pixels. `panes` are the tiled slots in
+/// px (a stack's slot includes its title bars), `focused` the one with
+/// the keyboard when the window has focus, `area` the part of the
+/// window the grid owns (the window less the tab strip and banner).
+///
+/// Panes tile with no gap, so a frame round each pane put two lines side
+/// by side on every shared edge (a 2`t` band, the accent on the wrong
+/// pane's side of it) and a third line a padding's width inside the
+/// window's edge, next to the window manager's own: the doubled look.
+/// Here the window's edge is the only line there, and a divider meeting
+/// it runs on to it through the padding.
+///
+/// The focused pane colours the divider along its own sides with the
+/// accent, exactly as far as each side goes, drawn over the muted rest.
+/// Two panes sharing one divider would light it alike, so where a
+/// focused side meets the window's edge an accent bracket (`Brackets`)
+/// runs from the divider's end along that edge, into the focused pane:
+/// it says which side the focus is on without a second line beside the
+/// first. A lone pane has nothing to divide, and gets nothing.
+fn pane_dividers(
+    panes: &[[f32; 4]],
+    focused: Option<usize>,
+    area: [f32; 4],
+    t: f32,
+    brackets: Brackets,
+) -> Vec<Stroke> {
+    const EPS: f32 = 0.5;
+    if panes.len() < 2 {
+        return Vec::new();
     }
-    Some(if focused {
-        PaneEdge::Active
-    } else {
-        PaneEdge::Inactive
-    })
+    let near = |a: f32, b: f32| (a - b).abs() < EPS;
+    let [left, top, gw, gh] = bounding(panes);
+    let (right, bottom) = (left + gw, top + gh);
+    let [ax, ay, aw, ah] = area;
+    let (ax0, ay0, ax1, ay1) = (ax.round(), ay.round(), (ax + aw).round(), (ay + ah).round());
+    // Where a `t` line centred on the pane boundary `v` starts.
+    let snap = |v: f32| (v - t / 2.0).round();
+    // A divider from boundary `lo` to `hi` along one axis: from the
+    // dividers it meets (covering the joint), or from the area's edge
+    // where it reaches the grid's.
+    let span = |lo: f32, hi: f32, min: f32, max: f32, edge0: f32, edge1: f32| {
+        let s = if near(lo, min) { edge0 } else { snap(lo) };
+        let e = if near(hi, max) { edge1 } else { snap(hi) + t };
+        (s, (e - s).max(0.0))
+    };
+    let mut out = Vec::new();
+    for (i, a) in panes.iter().enumerate() {
+        for (j, b) in panes.iter().enumerate() {
+            let edge = if focused == Some(i) || focused == Some(j) {
+                PaneEdge::Active
+            } else {
+                PaneEdge::Inactive
+            };
+            // `a` left of `b`: a vertical divider where their rows meet.
+            if near(a[0] + a[2], b[0]) {
+                let (lo, hi) = (a[1].max(b[1]), (a[1] + a[3]).min(b[1] + b[3]));
+                if hi - lo >= EPS {
+                    let (y, h) = span(lo, hi, top, bottom, ay0, ay1);
+                    out.push(Stroke {
+                        rect: [snap(b[0]), y, t, h],
+                        edge,
+                    });
+                }
+            }
+            // `a` above `b`: a horizontal one where their columns meet.
+            if near(a[1] + a[3], b[1]) {
+                let (lo, hi) = (a[0].max(b[0]), (a[0] + a[2]).min(b[0] + b[2]));
+                if hi - lo >= EPS {
+                    let (x, w) = span(lo, hi, left, right, ax0, ax1);
+                    out.push(Stroke {
+                        rect: [x, snap(b[1]), w, t],
+                        edge,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(f) = focused.and_then(|i| panes.get(i)) {
+        let [x, y, w, h] = *f;
+        let (on_l, on_t) = (near(x, left), near(y, top));
+        let (on_r, on_b) = (near(x + w, right), near(y + h, bottom));
+        // A side on the window's edge gets a bracket at each end where it
+        // meets a divider, along the edge, as long as `tick` or half the
+        // side, whichever is shorter.
+        let along = |lo: f32, hi: f32, lo_div: bool, hi_div: bool, len: f32| {
+            let mut v = Vec::new();
+            let len = len.min(((hi - lo) / 2.0).floor()).max(0.0);
+            if lo_div {
+                v.push((snap(lo), len));
+            }
+            if hi_div {
+                v.push((snap(hi) + t - len, len));
+            }
+            v
+        };
+        let mut ticks = Vec::new();
+        let tick = brackets.len;
+        let [ruled_t, ruled_b] = brackets.ruled;
+        if on_t && !ruled_t {
+            for (s, l) in along(x, x + w, !on_l, !on_r, tick) {
+                ticks.push([s, ay0, l, t]);
+            }
+        }
+        if on_b && !ruled_b {
+            for (s, l) in along(x, x + w, !on_l, !on_r, tick) {
+                ticks.push([s, ay1 - t, l, t]);
+            }
+        }
+        if on_l {
+            for (s, l) in along(y, y + h, !on_t, !on_b, tick) {
+                ticks.push([ax0, s, t, l]);
+            }
+        }
+        if on_r {
+            for (s, l) in along(y, y + h, !on_t, !on_b, tick) {
+                ticks.push([ax1 - t, s, t, l]);
+            }
+        }
+        out.extend(
+            ticks
+                .into_iter()
+                .filter(|r| r[2] > 0.0 && r[3] > 0.0)
+                .map(|rect| Stroke {
+                    rect,
+                    edge: PaneEdge::Active,
+                }),
+        );
+    }
+    // Muted first, so the accent lies on top where they cross.
+    out.sort_by_key(|s| s.edge == PaneEdge::Active);
+    out
+}
+
+/// How far a pane's edge columns' background runs on past its left and
+/// right side: to the window's edge for a tiled pane on the grid's edge,
+/// through the side padding, so a program that paints its own
+/// background (an editor's theme) fills the window edge to edge instead
+/// of leaving a strip of the window's translucent background down each
+/// side that reads as a border. Floats and inner sides keep to the pane.
+fn edge_bleed(slot: [f32; 4], tiled: [f32; 4], win_w: f32) -> [f32; 2] {
+    if tiled[2] <= 0.0 {
+        return [0.0; 2];
+    }
+    let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+    let [x, _, w, _] = slot;
+    let [gx, _, gw, _] = tiled;
+    [
+        if near(x, gx) { x.max(0.0) } else { 0.0 },
+        if near(x + w, gx + gw) {
+            (win_w - (x + w)).max(0.0)
+        } else {
+            0.0
+        },
+    ]
+}
+
+#[cfg(test)]
+#[path = "render_dividers_tests.rs"]
+mod dividers_tests;
+
+/// The smallest `[x, y, w, h]` holding every rect; all zero for none.
+fn bounding(rects: &[[f32; 4]]) -> [f32; 4] {
+    let Some(first) = rects.first() else {
+        return [0.0; 4];
+    };
+    let (mut x0, mut y0) = (first[0], first[1]);
+    let (mut x1, mut y1) = (first[0] + first[2], first[1] + first[3]);
+    for r in rects {
+        x0 = x0.min(r[0]);
+        y0 = y0.min(r[1]);
+        x1 = x1.max(r[0] + r[2]);
+        y1 = y1.max(r[1] + r[3]);
+    }
+    [x0, y0, x1 - x0, y1 - y0]
 }
 
 /// The bell's visual flash: four `t`-thick bars on the window's own
@@ -5791,32 +6044,21 @@ mod tab_bar_tests {
         assert_eq!((left[0], right[0]), (0.0, 1000.0 - t));
     }
 
-    /// One tiled pane (or a zoomed one, the only pane laid out) has
-    /// nothing to be told apart from: no border, focused or not, so a
-    /// window manager's focus outline is the only line round the window.
-    #[test]
-    fn a_lone_tiled_pane_has_no_border() {
-        assert_eq!(pane_edge(false, false, true), None, "focused");
-        assert_eq!(pane_edge(false, false, false), None, "unfocused");
-    }
-
-    #[test]
-    fn panes_with_company_keep_their_borders() {
-        // Two tiled panes (or one beside a visible float): accent on the
-        // focus, the muted line on the other.
-        assert_eq!(pane_edge(true, false, true), Some(PaneEdge::Active));
-        assert_eq!(pane_edge(true, false, false), Some(PaneEdge::Inactive));
-        // A float is framed whatever is under it.
-        assert_eq!(pane_edge(true, true, true), Some(PaneEdge::Active));
-        assert_eq!(pane_edge(true, true, false), Some(PaneEdge::Inactive));
-        assert_eq!(pane_edge(false, true, true), Some(PaneEdge::Active));
-    }
-
     /// The bell's flash is the window's own frame, not the pane's, so a
-    /// lone pane (no pane border) still flashes, on all four edges.
+    /// lone pane (no lines of its own) still flashes, on all four edges.
     #[test]
     fn a_bell_flash_shows_with_a_lone_pane() {
-        assert_eq!(pane_edge(false, false, true), None);
+        let lone = [[PAD, 0.0, 980.0, 684.0]];
+        assert!(
+            pane_dividers(
+                &lone,
+                Some(0),
+                [0.0, 0.0, 1000.0, 700.0],
+                2.0,
+                dividers_tests::OPEN
+            )
+            .is_empty()
+        );
         let (win, t) = ((1000.0, 700.0), 4.0);
         let [top, bottom, left, right] = bell_flash_border(win, t);
         assert_eq!(top, [0.0, 0.0, 1000.0, t]);

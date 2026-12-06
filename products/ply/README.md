@@ -728,8 +728,7 @@ fullscreen  = "native"         # Control+Command+f: a Space of its own; "overlay
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between the window's sides and the grid
-padding_y   = 0                # logical px above and below it (default 0: no bands;
-                               # pane borders are drawn inside the window instead)
+padding_y   = 0                # logical px above and below it (default 0: no bands)
 cols        = 100              # initial grid size when not maximized
 rows        = 32
 
