@@ -164,9 +164,11 @@
 //! Ermine opens the page, its SSO is Ermine's.
 //!
 //! Ermine not running (`ermine-cli` cannot connect: exit 2): a search or
-//! a URL starts it with `ermine <url>`; the other rows say so and start it
-//! bare, and Ctrl+Enter on a page says to start it first (a private page
-//! is never opened as a normal one). Ermine not installed: searches and
+//! a URL starts it with `ermine <url>` (Enter on a Google search with
+//! text results starts it bare and waits for it: `text.rs`); the other
+//! rows say so and start it bare, and Ctrl+Enter on a page says to start
+//! it first (a private page is never opened as a normal one). Ermine not
+//! installed: searches and
 //! URLs go to the default browser (`/usr/bin/open <url>`) and the
 //! Ermine-only rows are a dim note.
 
@@ -1254,10 +1256,13 @@ pub enum Op {
     },
     /// 3.41.0: a text search that came back without results (`why`):
     /// the results page opens in a new tab as Enter did before, and
-    /// Ermine's statusbar says why.
+    /// Ermine's statusbar says why. `started`: Pluck started Ermine for
+    /// this search, so one that still does not answer is not started a
+    /// second time (its profile is the first one's).
     Fallback {
         url: String,
         why: String,
+        started: bool,
     },
 }
 
@@ -1448,11 +1453,26 @@ impl Driver {
             Op::FocusTab(id) => self.live(&["focus", &format!("id:{id}")], false),
             Op::FocusPane(id) => self.live(&["pane-focus", &id.to_string()], false),
             Op::Start => self.start_ermine(None),
-            Op::Fallback { url, why } => {
+            Op::Fallback { url, why, started } => {
                 if !installed {
                     return self.open_default(url);
                 }
-                let opened = self.open_at(url, Where::Tab)?;
+                let opened = if *started {
+                    match self.cli(&["open", url]) {
+                        Called::Ok(_) => {
+                            self.raise();
+                            "opened".to_string()
+                        }
+                        Called::Down => {
+                            return Err(format!(
+                                "{why}; Ermine is still starting, so the results page was not opened"
+                            ));
+                        }
+                        Called::Failed(e) => return Err(e),
+                    }
+                } else {
+                    self.open_at(url, Where::Tab)?
+                };
                 // Said where the user now looks; a fixed line, never the words.
                 let _ = self.cli(&["message", &format!("Pluck: {why}; opened the results page")]);
                 Ok(opened)
@@ -1490,6 +1510,9 @@ enum Done {
     Overview(String, Option<Answer>),
     /// Its thread ended (the next search may start).
     TextEnded(String),
+    /// Ermine, started for a search row's Enter, answered with its
+    /// features, or why it did not (the wait's number).
+    Started(u64, Result<Features, String>),
 }
 
 /// A full list's search on GitHub (3.32.0): the list, the words, and its
@@ -2594,6 +2617,7 @@ impl BrowserSource {
                 Done::Text(typed, r) => self.text_got(&typed, r),
                 Done::Overview(typed, a) => self.text_overview(&typed, a),
                 Done::TextEnded(typed) => self.text_ended(&typed),
+                Done::Started(wait, r) => self.text_started(wait, r),
             }
         }
     }
@@ -3242,6 +3266,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub struct FakeStart {
         pub started: Mutex<Vec<(PathBuf, Vec<String>)>>,
+        /// Run on each start (the fake Ermine comes up).
+        pub then: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl Starter for FakeStart {
@@ -3250,6 +3276,9 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .push((program.to_path_buf(), args.to_vec()));
+            if let Some(f) = self.then.lock().unwrap().as_ref() {
+                f();
+            }
             Ok(())
         }
     }
@@ -3274,11 +3303,13 @@ pub(crate) mod tests {
             search: Mutex::new(None),
         });
         let start = Arc::new(FakeStart::default());
+        // The probe (a connect) follows the fake's `down`.
+        let c = cli.clone();
         let b = BrowserSource::with(
             Some(found()),
             Some(cli.clone() as Arc<dyn Runner>),
             start.clone(),
-            Arc::new(move || !down),
+            Arc::new(move || !c.down.load(std::sync::atomic::Ordering::Relaxed)),
         );
         (b, cli, start)
     }

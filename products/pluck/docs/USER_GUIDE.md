@@ -510,7 +510,7 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   own default engine is. **Show Browser** (`browser_hotkey`, off by
   default) opens Browser ready to type: the hotkey, the words, `Enter`.
 - **Text results (3.41.0).** "can it instead show me a text layout of
-  top 10 results with an ai preview". With Ermine 3.9 or newer running,
+  top 10 results with an ai preview". With Ermine 3.9 or newer,
   `Enter` on `Search Google: …` stays in the panel: Ermine loads Google's
   results page out of sight (no tab, no history entry, your Google
   cookies) and Pluck lists what it read. `Shift+Enter` and `Ctrl+Enter`
@@ -538,7 +538,15 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   sources, the results below. When Google shows a consent page, a
   CAPTCHA or a sign-in, when Ermine cannot read the page or it does not
   answer in time, or Ermine is older, the results page opens as before
-  and Ermine's statusbar says why. Settings › Browser › **Searches show
+  and Ermine's statusbar says why. **Ermine not running:** `Enter` still
+  stays in the panel. It says `starting Ermine…`, starts Ermine without
+  a page (its window opens on its start page), waits for it (8 seconds
+  at most), then searches; if Ermine's window takes the focus meanwhile,
+  the panel takes it back when Ermine answers and when the results come.
+  Ermine not answering in time, or older, opens the results page as
+  above (never a second Ermine: if it is still starting, nothing opens
+  and the log says why). `Esc`, leaving the level or hiding the panel
+  stops the wait; Ermine goes on starting. Settings › Browser › **Searches show
   text results** (`browser_search`: `text`, or `page` for the page) turns
   it off.
 - **Private.** With an Ermine that has private tabs (its `ermine-cli
