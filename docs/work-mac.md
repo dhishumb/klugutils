@@ -1,5 +1,11 @@
 # Moving the work Mac to klugutils
 
+> **Done, and ended (2026-12-04).** The work Mac moved; moving old folders
+> ended with the klugutils tag `last-migrate`, where this runbook still
+> applies. On `main`, `klug migrate` refuses and says to check out that
+> tag, run `./klug update` there, then come back to `main`. Kept for the
+> record.
+
 Written 2026-11-25 from what the home Mac's move (2026-11-23) and the
 week after it actually did. Nothing here has run on the work Mac.
 
@@ -63,13 +69,15 @@ and the per-product `.pre-<version>` copies are what cover that.
    - Pluck: turn it on.
    - Tatami: remove `tatamid` with −, then add `~/.local/bin/tatamid`
      with +. Turning the old entry off and on does not work. (From
-     Tatami 1.8.0 it is `Tatami.app`: switch Tatami on, press Enter in
+     Tatami 1.10.0 it is `Tatami.app`: switch Tatami on, press Enter in
      the terminal, and klug restarts it; no file picker. An old `tatamid`
      entry left in the list is harmless.)
    klug waits and says `Accessibility granted` for each.
 6. Check: `./klug status` (every product at its pin, state ok), `./klug
    privacy status` (both trusted, both started by launchd), `./klug
-   doctor` (silent). Then open each tool and look for your own data: a
+   doctor` (silent), `./klug check` (every product `ok`: one copy, running
+   what is installed, no old folder left; an Ermine.app IT put in
+   /Applications is named with the `sudo mv` that moves it aside). Then open each tool and look for your own data: a
    Kludge collection, an Issei story, a Pluck pin, a Yoink login, your
    Ply sessions.
 7. Restart the Mac once that day, on purpose, while you have time. After

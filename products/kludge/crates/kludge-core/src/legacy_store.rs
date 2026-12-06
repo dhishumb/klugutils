@@ -63,6 +63,26 @@ pub(crate) fn refuse_legacy_store() -> color_eyre::Result<()> {
     }
 }
 
+/// `~/.kludge` when it still holds kludge's files and
+/// `~/.klugutils/data/kludge` does not exist (the move never happened
+/// here), as the one line the server log (at start) and the terminal that
+/// starts a server print; `None` when `$KLUDGE_DB_PATH` puts the store
+/// elsewhere. Kludge carries on with the new folder; nothing is moved.
+pub(crate) fn unmigrated_line() -> Option<String> {
+    if std::env::var_os("KLUDGE_DB_PATH").is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    let old = klug_paths::unmigrated(klug_paths::Product::Kludge)?;
+    Some(unmigrated_line_for(&old, dirs::home_dir().as_deref()))
+}
+
+fn unmigrated_line_for(old: &Path, home: Option<&Path>) -> String {
+    format!(
+        "kludge: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        shown(old, home)
+    )
+}
+
 /// 7.1.1: the line `kludge db list` and the server log (at start) print
 /// for each plaintext leftover of an older kludge in the data dir;
 /// `{path}` and `{what}` are filled by [`leftover_line`]. Never deleted.
@@ -287,6 +307,15 @@ mod tests {
         // A `db/` without `conf` is not a sled store.
         std::fs::remove_file(k.join("db/conf")).unwrap();
         assert!(legacy_leftovers(&k).iter().all(|l| !l.path.ends_with("db")));
+    }
+
+    #[test]
+    fn the_unmigrated_line_names_the_old_folder_under_the_home() {
+        let h = home("unmigrated");
+        assert_eq!(
+            unmigrated_line_for(&h.join(".kludge"), Some(&h)),
+            "kludge: your files are still in ~/.kludge; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+        );
     }
 
     #[test]

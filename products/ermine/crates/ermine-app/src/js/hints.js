@@ -132,6 +132,14 @@
         if (bounding.width === 0 && bounding.height === 0 && tagName(elem) !== "area") {
             return false;
         }
+        return shownByStyle(elem, win, function (img) {
+            return isVisible(img, win, offset);
+        });
+    }
+
+    // The CSS part of `isVisible`: not `visibility: hidden`, `display: none` or fully
+    // transparent. `imgShown(img)` decides for an <area> whose own style says hidden.
+    function shownByStyle(elem, win, imgShown) {
         const style = win.getComputedStyle(elem, null);
         if (style.getPropertyValue("visibility") !== "visible" ||
                 style.getPropertyValue("display") === "none" ||
@@ -148,11 +156,27 @@
             }
             const doc = elem.ownerDocument;
             const img = doc.querySelector("img[usemap='#" + CSS.escape(name) + "']");
-            if (!img || !isVisible(img, win, offset)) {
+            if (!img || !imgShown(img)) {
                 return false;
             }
         }
         return true;
+    }
+
+    // `isVisible` without the viewport: rendered with a size and not hidden by CSS,
+    // wherever it is on the page (link navigation steps to elements off screen).
+    function isRendered(elem, win) {
+        const rects = elem.getClientRects();
+        if (!rects || rects.length === 0) {
+            return false;
+        }
+        const bounding = elem.getBoundingClientRect();
+        if (bounding.width === 0 && bounding.height === 0 && tagName(elem) !== "area") {
+            return false;
+        }
+        return shownByStyle(elem, win, function (img) {
+            return isRendered(img, win);
+        });
     }
 
     // The first client rect with a usable size (qutebrowser's `rect_on_view`), else the
@@ -395,6 +419,46 @@
         } catch (e) {
             return {error: "Invalid selector: " + e.message};
         }
+        let candidates = collect(selector, extra, onlyVisible ? function (f) {
+            return isVisible(f.elem, f.win, f.offset);
+        } : null);
+        // Document order across roots is the walk order; keep it.
+        if (opts && opts.focusFirst) {
+            candidates = focusedFirst(candidates);
+        }
+        for (const f of candidates) {
+            elements.push({elem: f.elem, rect: elemRect(f.elem, f.offset)});
+        }
+        let items = elements.length;
+        if (detail === 2) {
+            items = elements.map(function (e) {
+                return describe(e.elem);
+            });
+        } else if (detail === 1) {
+            items = elements.map(function (e) {
+                return textOf(e.elem);
+            });
+        }
+        if (!opts) {
+            return items;
+        }
+        const out = {items: items};
+        if (opts.rects) {
+            out.rects = elements.map(function (e) {
+                const r = e.rect;
+                return [Math.round(r.x), Math.round(r.y), Math.round(r.width),
+                    Math.round(r.height)];
+            });
+        }
+        return out;
+    }
+
+    // The elements `find` takes, as {elem, doc, win, offset} in walk order (a root's own
+    // elements, then its open shadow roots' and same-origin frames'): `selector`'s matches
+    // and `extra`'s additions (see `find`), without what an open modal dialog, `inert` or
+    // a modal's `aria-hidden` makes unclickable. `keep(f)`, when given, filters first
+    // (`find`: on screen). Link navigation (`linknav.js`) steps through the same elements.
+    function collect(selector, extra, keep) {
         const found = [];
         const matched = new Set();
         // The open modal dialogs (what `modalDialogs` finds), on the same walk.
@@ -471,7 +535,7 @@
         });
         const modal = modals.length ? modals[modals.length - 1] : null;
         let candidates = found.filter(function (f) {
-            if (onlyVisible && !isVisible(f.elem, f.win, f.offset)) {
+            if (keep && !keep(f)) {
                 return false;
             }
             if (modal && !composedContains(modal, f.elem)) {
@@ -487,35 +551,7 @@
         if (shown.length > 0) {
             candidates = shown;
         }
-        // Document order across roots is the walk order; keep it.
-        if (opts && opts.focusFirst) {
-            candidates = focusedFirst(candidates);
-        }
-        for (const f of candidates) {
-            elements.push({elem: f.elem, rect: elemRect(f.elem, f.offset)});
-        }
-        let items = elements.length;
-        if (detail === 2) {
-            items = elements.map(function (e) {
-                return describe(e.elem);
-            });
-        } else if (detail === 1) {
-            items = elements.map(function (e) {
-                return textOf(e.elem);
-            });
-        }
-        if (!opts) {
-            return items;
-        }
-        const out = {items: items};
-        if (opts.rects) {
-            out.rects = elements.map(function (e) {
-                const r = e.rect;
-                return [Math.round(r.x), Math.round(r.y), Math.round(r.width),
-                    Math.round(r.height)];
-            });
-        }
-        return out;
+        return candidates;
     }
 
     // The windows from the top down to the one the keyboard focus is in (same-origin
@@ -795,7 +831,11 @@
     // where it is the topmost element. Scrolls it into view when it is off screen.
     // Returns {x, y, hit} in top-viewport CSS px, or null when the element is gone.
     function prepare(id) {
-        const elem = get(id);
+        return prepareElem(get(id));
+    }
+
+    // `prepare` for an element (link navigation's highlighted one).
+    function prepareElem(elem) {
         if (!elem || !elem.isConnected) {
             return null;
         }
@@ -1076,5 +1116,19 @@
         center: center,
         // The element behind a hint (the caret target puts the caret in it).
         element: get,
+        // What `linknav.js` shares with hints, so both agree on the elements and on how
+        // one is described, measured, clicked and focused.
+        lib: {
+            collect: collect,
+            isRendered: isRendered,
+            isEditable: isEditable,
+            describe: describe,
+            prepareElem: prepareElem,
+            focusElem: focusElem,
+            elemRect: elemRect,
+            frameOffset: frameOffset,
+            composedParent: composedParent,
+            tagName: tagName,
+        },
     };
 })();

@@ -93,6 +93,8 @@ struct Daemon {
     /// touched until it says `ok` (we exit) or fails (we resume).
     handing_over: bool,
     main_loop_stopped: bool,
+    /// The step under way answers a request on the socket, not a key.
+    by_request: bool,
     _watcher: Option<watch::ConfigWatcher>,
 }
 
@@ -135,6 +137,14 @@ fn main() {
             Some(Err(e)) => tracing::warn!("hot swap: {e}; starting from state.json"),
             None => {}
         }
+    }
+
+    // Folders never moved to ~/.klugutils/data/tatami: named, never
+    // moved; tatamid carries on with the new folder.
+    if adopt.is_none()
+        && let Some(line) = tatami_state::paths::unmigrated_line()
+    {
+        tracing::warn!("{line}");
     }
 
     let main_loop = os::main_loop();
@@ -299,6 +309,7 @@ fn main() {
         want_swap: false,
         handing_over: false,
         main_loop_stopped: false,
+        by_request: false,
         _watcher: watcher,
     }));
     *daemon_slot.borrow_mut() = Some(daemon.clone());
@@ -380,15 +391,10 @@ fn tighten_modes() {
     if std::env::var_os("TATAMI_SOCK").is_none() {
         tighten(&tatami_protocol::socket_dir());
     }
-    // The folder above the socket's: `~/.klugutils/data/tatami` once
-    // migrated (it holds all three), else `~/.tatami`.
-    match klug_paths::new_dir(klug_paths::Product::Tatami).filter(|d| d.is_dir()) {
-        Some(dir) => tighten(&dir),
-        None => {
-            if let Some(home) = std::env::var_os("HOME") {
-                tighten(&PathBuf::from(home).join(".tatami"));
-            }
-        }
+    // The folder above the socket's: `~/.klugutils/data/tatami` (it holds
+    // all three).
+    if let Some(dir) = klug_paths::data_dir(klug_paths::Product::Tatami) {
+        tighten(&dir);
     }
 }
 
@@ -547,11 +553,18 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
             }
             MainMsg::Ipc(IpcMsg::Request { req, reply }) => {
                 let mut resp = None;
+                let by_request = |on: bool| {
+                    if let Ok(mut d) = daemon.try_borrow_mut() {
+                        d.by_request = on;
+                    }
+                };
+                by_request(true);
                 step(daemon, |r, now| {
                     let (response, outcomes) = handle_request(r, &req.args, now);
                     resp = Some(response);
                     outcomes
                 });
+                by_request(false);
                 let _ = reply.send(resp.unwrap_or_else(|| Response::err(0, "daemon busy")));
             }
             MainMsg::Ipc(IpcMsg::Subscribe { topics, ack, sink }) => {
@@ -993,9 +1006,11 @@ impl Daemon {
 
                 // A script named in a folder `--migrate` has since moved
                 // (a config restored from a backup) runs from its new one.
+                // A key's is the person's launch; one asked for over the
+                // socket (`tatami exec-and-forget`, any script) is not.
                 Outcome::Exec(cmd) => {
                     let cmd = tatami_config::legacy::fallback("exec", &cmd).unwrap_or(cmd);
-                    if let Err(e) = spawn_detached(&cmd) {
+                    if let Err(e) = spawn_detached(&cmd, !self.by_request) {
                         tracing::warn!("exec: cannot start /bin/sh: {e}");
                     }
                 }
@@ -1096,14 +1111,15 @@ impl Daemon {
         } else {
             format!("{editor} '{}'", path.display())
         };
-        if let Err(e) = spawn_detached(&cmd) {
+        if let Err(e) = spawn_detached(&cmd, false) {
             tracing::warn!("edit-config: cannot start /bin/sh: {e}");
         }
     }
 
     /// Run the info command on a thread of its own (the main thread
     /// never waits for a child) and send what it printed back. A command
-    /// that hangs is killed, and says so on the sheet.
+    /// that hangs is killed, and says so on the sheet. There is always an
+    /// answer: the reactor runs the next one only after it.
     fn run_info(&self, cmd: String) {
         let (tx, wake) = (self.tx.clone(), self.main_loop.waker());
         let spawned = std::thread::Builder::new()
@@ -1115,6 +1131,10 @@ impl Daemon {
             });
         if let Err(e) = spawned {
             tracing::warn!("info: {e}");
+            let _ = self
+                .tx
+                .send(MainMsg::InfoText(format!("info\tno thread: {e}")));
+            (self.main_loop.waker())();
         }
     }
 
@@ -1283,10 +1303,26 @@ impl Daemon {
 /// only child we wait for is a shell that is already done: a daemon that
 /// lives as long as the session (X11) would otherwise collect a zombie
 /// for every program it ever started.
-fn spawn_detached(cmd: &str) -> std::io::Result<()> {
-    Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("( {cmd}\n) &"))
+///
+/// `for_person` (a key press): the command runs with `LAUNCH_PID_ENV`
+/// set to the pid it runs as. The backgrounded shell is a fresh one, so
+/// its `$$` is its own pid, and it `exec`s the shell that runs `cmd`,
+/// which keeps that pid, as does a last command `exec`'d from there
+/// (`ply-main`'s `exec ply`).
+fn spawn_detached(cmd: &str, for_person: bool) -> std::io::Result<()> {
+    let mut sh = Command::new("/bin/sh");
+    if for_person {
+        let v = tatami_protocol::LAUNCH_PID_ENV;
+        sh.arg("-c")
+            .arg(format!(
+                "/bin/sh -c '{v}=$$; export {v}; exec /bin/sh -c \"$1\"' sh \"$1\" &"
+            ))
+            .arg("sh")
+            .arg(cmd);
+    } else {
+        sh.arg("-c").arg(format!("( {cmd}\n) &"));
+    }
+    sh.env_remove(tatami_protocol::LAUNCH_PID_ENV)
         .stdin(Stdio::null())
         .status()
         .map(drop)
@@ -1295,11 +1331,29 @@ fn spawn_detached(cmd: &str) -> std::io::Result<()> {
 /// How long the info command may take before it is killed.
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Standard output of `/bin/sh -c cmd`, or why there is none.
+/// What the sheet reads of the info command's output, at most: far more
+/// than its rows (`info::MAX_ROWS`) need, far less than a runaway loop
+/// prints in `INFO_TIMEOUT`.
+const INFO_CAP: usize = 64 * 1024;
+
+/// Standard output of `/bin/sh -c cmd`, or why there is none: a command
+/// that failed and printed nothing says how, in one line.
 fn info_output(cmd: &str) -> Result<String, String> {
-    child::output_within(Command::new("/bin/sh").arg("-c").arg(cmd), INFO_TIMEOUT)
-        .map(|o| o.stdout)
-        .map_err(|e| format!("`{cmd}`: {e}"))
+    let o = child::output_capped(
+        Command::new("/bin/sh").arg("-c").arg(cmd),
+        INFO_TIMEOUT,
+        INFO_CAP,
+    )
+    .map_err(|e| format!("`{cmd}`: {e}"))?;
+    if o.status.success() || !o.stdout.trim().is_empty() {
+        return Ok(o.stdout);
+    }
+    let why = o
+        .stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    Err(format!("`{cmd}`: {}  {why}", o.status))
 }
 
 fn timestamp_name() -> String {
@@ -1355,6 +1409,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_info_command_answers_in_one_capped_piece_whatever_it_does() {
+        // Output is output, whatever the exit status.
+        assert_eq!(info_output("printf 'a\\tb\\n'; exit 3").unwrap(), "a\tb\n");
+        // A failure with nothing printed says how, in one line.
+        let e = info_output("echo 'no such thing' >&2; echo more >&2; exit 127").unwrap_err();
+        assert!(e.contains("127") && e.ends_with("no such thing"), "{e}");
+        assert!(info_output("/nonexistent/sysinfo.sh").is_err());
+        // A flood is cut at INFO_CAP.
+        let o = info_output("yes 'cpu\t1%' | head -c 3000000").unwrap();
+        assert_eq!(o.len(), INFO_CAP);
+    }
+
+    #[test]
     fn a_replaced_binary_is_found_at_its_path() {
         assert_eq!(
             installed_path(PathBuf::from("/home/u/.local/bin/tatamid (deleted)")),
@@ -1364,5 +1431,49 @@ mod tests {
             installed_path(PathBuf::from("/usr/bin/tatamid")),
             PathBuf::from("/usr/bin/tatamid")
         );
+    }
+
+    /// What a command started with `spawn_detached` wrote to `out`, once
+    /// it has (the shell that started it is gone at once).
+    fn wait_for(out: &std::path::Path) -> String {
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(out)
+                && s.ends_with('\n')
+            {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{} never written", out.display());
+    }
+
+    #[test]
+    fn a_keys_launch_carries_its_own_pid_and_a_requests_does_not() {
+        let dir = std::env::temp_dir().join(format!("tt-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = tatami_protocol::LAUNCH_PID_ENV;
+        let say = |name: &str| {
+            let out = dir.join(name);
+            // `exec` as ply-main does; quotes and a comment, as in a
+            // config line.
+            let cmd = format!(
+                "exec /bin/sh -c 'echo \"${{{v}:-none}} $$\" > \"$0\"' '{}' # a comment",
+                out.display()
+            );
+            (cmd, out)
+        };
+        let (cmd, out) = say("key");
+        spawn_detached(&cmd, true).unwrap();
+        let got = wait_for(&out);
+        let (mark, pid) = got.trim().split_once(' ').unwrap();
+        assert_eq!(mark, pid, "the mark is the launched program's pid: {got}");
+        assert_ne!(pid, std::process::id().to_string());
+
+        let (cmd, out) = say("request");
+        spawn_detached(&cmd, false).unwrap();
+        let got = wait_for(&out);
+        assert!(got.starts_with("none "), "no mark: {got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -127,10 +127,25 @@ Per frame, in order:
    `Chrome` takes the side padding (`[window] padding`) and the
    top / bottom padding (`padding_y`, 0 by default) separately, so with
    no title bar row 0 sits on the window's top edge and the bottom keeps
-   only the sub-row remainder. Pane borders are 1 physical px outside
-   the cell rect; `pane_border` keeps each edge inside the window, so at
-   the top edge the border lands on the pane's first pixel row instead
-   of off screen.
+   only the sub-row remainder. Tiled panes have no frames: panes tile
+   with no gap, so per-pane frames ran side by side into a doubled
+   line. `pane_dividers` draws one `t`-thick line (whole device px,
+   `t` = the scale factor rounded) centred on each boundary between
+   tiled slots (a stack's slot includes its title bars), running on
+   through the padding to the edge of the area the grid owns, and none
+   along the window's edges. The focused pane's sides are drawn over in
+   the accent, as far as each side goes; where a focused side meets the
+   window's edge a two-row accent bracket runs along that edge into the
+   pane (not along a tab strip's hairline), so a single divider still
+   says which side has focus. One tiled pane gets no lines. Only floats
+   keep a frame, `pane_border`, 1 physical px outside the cell rect and
+   kept inside the window. Tiled cells are drawn first, then the
+   dividers, then the floats. `edge_bleed` runs a program-painted
+   background in the grid's first and last columns on through the side
+   padding to the window's edge, so an editor's theme doesn't leave a
+   strip of translucent window background down each side. The bell's
+   flash is a separate frame on the window's edges
+   (`bell_flash_border`).
 
 ### Why per-row buffers?
 

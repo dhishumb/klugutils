@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# macOS: scripts/install.sh and Tatami.app (1.8.0), in scratch HOMEs.
+# macOS: scripts/install.sh and Tatami.app (1.10.0), in scratch HOMEs.
 #
 # Nothing real is touched: KLUG_SCRATCH=1 throughout (ad-hoc signing, no
 # launchctl, pgrep or pkill, never /Applications, no LaunchServices), and
@@ -13,7 +13,7 @@
 #      both binaries links into it, the CLI working through its link, and
 #      the agent `tatami service write-plist` writes runs the app's tatamid;
 #      run again unchanged, it leaves the app and its .prev alone;
-#   2. the first upgrade from the bare binaries of 1.7: the app, the bare
+#   2. the first upgrade from the bare binaries of 1.9: the app, the bare
 #      binaries kept as .tatamid.prev and .tatami.prev, the plist pointed
 #      at the app's tatamid; with launchd (fakes): a quit, then the agent
 #      out and in again, no hot swap, and launchd runs the app's tatamid;
@@ -90,7 +90,7 @@ info_key() { /usr/bin/plutil -extract "$2" raw -o - "$1/Contents/Info.plist" 2>/
 is_link_to() { [[ -L "$1" && "$(readlink "$1")" == "$2" ]]; }
 hash_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 tree_of() { (cd "$1" && find . -print0 | sort -z | xargs -0 shasum -a 256 2>/dev/null; find . | sort) | shasum -a 256 | awk '{print $1}'; }
-# The bare layout of 1.7: both binaries as files, their hashes beside them,
+# The bare layout of 1.9: both binaries as files, their hashes beside them,
 # and the plist their CLI writes (it names $BIN_DIR/tatamid).
 bare_layout() {
     local b
@@ -249,11 +249,11 @@ cat > "$SRC/tatami" <<'EOF'
 W="$FAKE_WORLD"
 echo "tatami $*" >> "$W/calls.log"
 case "$1" in
-    --version) echo "tatami 1.8.0 (protocol 1)" ;;
+    --version) echo "tatami 1.10.0 (protocol 1)" ;;
     paths) printf 'config  %s\nkeymaps %s\nstate   %s\nlog     %s\nsocket  %s\n' \
         "$W/cfg/config.toml" "$W/cfg/keymaps" "$W/state" "$W/state/log/tatamid.log" "$W/run/sock" ;;
     socket-path) echo "$W/run/sock" ;;
-    ping) [ -s "$W/pids" ] || exit 1; echo "pong: tatamid 1.8.0, Accessibility NOT granted, 0 windows on 1 workspaces" ;;
+    ping) [ -s "$W/pids" ] || exit 1; echo "pong: tatamid 1.10.0, Accessibility NOT granted, 0 windows on 1 workspaces" ;;
     quit) : > "$W/pids"; echo ok ;;
     service)
         if [ "$2" = write-plist ]; then
@@ -263,13 +263,13 @@ case "$1" in
         fi ;;
 esac
 EOF
-printf '#!/bin/sh\n[ "$1" = --version ] && printf "tatamid 1.8.0\\nhandoff 1\\n" && exit 0\necho "EXEC tatamid $*" >> "$FAKE_WORLD/calls.log"\n' > "$SRC/tatamid"
+printf '#!/bin/sh\n[ "$1" = --version ] && printf "tatamid 1.10.0\\nhandoff 1\\n" && exit 0\necho "EXEC tatamid $*" >> "$FAKE_WORLD/calls.log"\n' > "$SRC/tatamid"
 chmod 755 "$FAKES"/* "$SRC"/*
 export FAKE_WORLD="$W" KLUG_SCRATCH_LAUNCHD=1 TATAMI_BIN="$SRC"
 PATH="$FAKES:$PATH"
 [[ "$(command -v launchctl)" == "$FAKES/launchctl" && "$(command -v pgrep)" == "$FAKES/pgrep" ]] \
     || die "the fakes are not first on PATH; refusing to go on"
-# 1.7.1 as launchd runs it: bare binaries, the plist and the job on them.
+# 1.9.0 as launchd runs it: bare binaries, the plist and the job on them.
 for b in tatamid tatami; do install -m 755 "$SRC/$b" "$BIN_DIR/$b"; echo old > "$BIN_DIR/.$b.sha256"; done
 "$BIN_DIR/tatami" service write-plist
 : > "$W/calls.log"

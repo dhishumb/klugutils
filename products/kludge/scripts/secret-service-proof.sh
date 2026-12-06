@@ -31,18 +31,22 @@
 #      line, and the data dir stays empty; a fresh `install.sh` with none
 #      stops with nothing installed and no key or store made;
 #   3. `install.sh --upgrade` over 5.5.0 (its binary installed, a store it
-#      made, a row only in the write-ahead log): exit 0; the store
-#      encrypted, its key minted into the Secret Service, every 5.5.0 row
-#      and the WAL-only row read by the new build, the backup
-#      kludge.db.pre-<version> encrypted, the plaintext rollback copy gone;
-#   4. `install.sh --migrate` over 5.5.0: the same, moved to
-#      ~/.klugutils/data/kludge, the key under the new folder's account;
+#      made, a row only in the write-ahead log; its folder moved to
+#      ~/.klugutils/data/kludge with ~/.kludge a symlink to it, as megabox
+#      has it): exit 0; the store encrypted, its key minted into the Secret
+#      Service, every 5.5.0 row and the WAL-only row read by the new build,
+#      the backup kludge.db.pre-<version> encrypted, the plaintext rollback
+#      copy gone;
+#   4. moving ~/.kludge ended with klugutils tag last-migrate: `--migrate`
+#      over 5.5.0 exits 1 with the pointer line, the store and the binary
+#      unchanged; `--upgrade` with a real ~/.kludge and no data dir does
+#      the same;
 #   5. a failed first upgrade (KLUDGE_INSTALL_TEST_FAIL_POSTCHECK=1): exit
 #      1, the plaintext back byte for byte, the 5.5.0 binary back;
 #   6. an unopenable store (encrypted under a key the keyring does not
 #      hold): `--upgrade` stops at step 3 with the pinned line, the store,
-#      the binary and the keyring unchanged, no new store; `--migrate`
-#      stops at its preflight, nothing moved.
+#      the binary and the keyring unchanged, no backup; `--migrate`
+#      refuses with the pointer line, nothing changed.
 # At the end every server it started is stopped and no process of the
 # scratch dir is left (checked). Exit 0 when every check passes.
 
@@ -182,6 +186,12 @@ PY
         [[ -s "$h/.kludge/kludge.db-wal" ]] || { bad "a WAL holding a row"; return 1; }
     fi
     is_plain "$h/.kludge/kludge.db" || { bad "5.5.0's store is plaintext"; return 1; }
+    # The migrated layout (megabox's): the folder in data/kludge, where
+    # this build reads it, and ~/.kludge a symlink to it for 5.5.0. A real
+    # ~/.kludge with no data dir stops install.sh before anything.
+    mkdir -p "$h/.klugutils/data"
+    mv "$h/.kludge" "$h/.klugutils/data/kludge" && ln -s "$h/.klugutils/data/kludge" "$h/.kludge" \
+        || { bad "moved 5.5.0's folder to data/kludge"; return 1; }
     return 0
 }
 
@@ -288,22 +298,29 @@ if install_old "$H3" wal; then
 fi
 
 # ---------------------------------------------------------------------------
-step "4. install.sh --migrate over 5.5.0"
+step "4. --migrate has ended"
+POINTER="kludge: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
 H4="$(new_home migrate)"
 if install_old "$H4"; then
-    (cd "$REPO_ROOT" && as "$H4" env KLUG_SCRATCH=1 PREFIX="$H4/.local" KLUDGE_BIN="$NEW" \
-        ./scripts/install.sh --migrate --yes) </dev/null >"$LOGS/migrate.log" 2>&1; rc=$?
-    check "--migrate exit 0" test "$rc" -eq 0
-    nd="$H4/.klugutils/data/kludge"
-    check "~/.kludge moved to ~/.klugutils/data/kludge" bash -c "! test -e '$H4/.kludge' && test -s '$nd/kludge.db'"
-    check "the store is encrypted" encrypted "$nd/kludge.db"
-    acct="$(as "$H4" kludge db list </dev/null 2>/dev/null | account_of)"
-    check "its key is under the new folder's account (${acct:-none})" \
-        bash -c "[[ \"\$(secret-tool lookup service $SERVICE username '${acct:-none}')\" =~ ^[0-9a-f]{64}$ ]]"
-    check "every 5.5.0 request reads back" reads_old_data "$H4"
-    stop_server "$H4"
-    [[ "$rc" -eq 0 ]] || tail -15 "$LOGS/migrate.log" | sed 's/^/      /'
+    before="$(sha256sum <"$H4/.kludge/kludge.db")"
+    out="$(cd "$REPO_ROOT" && as "$H4" env KLUG_SCRATCH=1 PREFIX="$H4/.local" KLUDGE_BIN="$NEW" \
+        ./scripts/install.sh --migrate --yes </dev/null 2>&1)"; rc=$?
+    printf '%s\n' "$out" >"$LOGS/migrate.log"
+    check "--migrate exit 1 with the pointer line" \
+        bash -c "test '$rc' -eq 1 && grep -qxF \"\$1\" <<<\"\$2\"" _ "$POINTER" "$out"
+    check "  the store byte for byte" test "$(sha256sum <"$H4/.kludge/kludge.db")" == "$before"
+    check "  the 5.5.0 binary still installed" cmp -s "$OLD" "$H4/.local/bin/kludge"
 fi
+H4B="$(new_home never-moved)"
+mkdir -p "$H4B/.kludge"
+printf 'old\n' >"$H4B/.kludge/install.json"
+out="$(cd "$REPO_ROOT" && as "$H4B" env KLUG_SCRATCH=1 PREFIX="$H4B/.local" KLUDGE_BIN="$NEW" \
+    ./scripts/install.sh --upgrade --yes </dev/null 2>&1)"; rc=$?
+printf '%s\n' "$out" >"$LOGS/never-moved.log"
+check "--upgrade over a real ~/.kludge and no data dir: exit 1 with the pointer line" \
+    bash -c "test '$rc' -eq 1 && grep -qxF \"\$1\" <<<\"\$2\"" _ "$POINTER" "$out"
+check "  nothing installed, no data dir" \
+    bash -c "! test -e '$H4B/.local/bin/kludge' && ! test -e '$H4B/.klugutils'"
 
 # ---------------------------------------------------------------------------
 step "5. a failed first upgrade is undone"
@@ -327,7 +344,7 @@ H6="$(new_home unopenable)"
 cp "$OLD" "$H6/.local/bin/kludge"
 rnd="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 as "$H6" env KLUDGE_TEST_DB_KEY="$rnd" "$DEBUG" http import --curl "curl https://example.invalid/x" </dev/null >"$LOGS/unopenable.log" 2>&1
-db="$H6/.kludge/kludge.db"
+db="$H6/.klugutils/data/kludge/kludge.db"
 if [[ -s "$db" ]] && ! is_plain "$db"; then
     ok "a store encrypted under a key the keyring never held"
     before="$(sha256sum <"$db")"
@@ -340,13 +357,13 @@ if [[ -s "$db" ]] && ! is_plain "$db"; then
         bash -c "grep -q 'has no key for it (account db-key-' <<<\"\$1\" && grep -q 'install stopped at step 3' <<<\"\$1\"" _ "$out"
     check "  the store byte for byte" test "$(sha256sum <"$db")" == "$before"
     check "  the old binary still installed" cmp -s "$OLD" "$H6/.local/bin/kludge"
-    check "  no backup, no new store" bash -c "! ls '$H6/.kludge'/kludge.db.pre-* >/dev/null 2>&1 && ! test -e '$H6/.klugutils'"
+    check "  no backup" bash -c "! ls '$(dirname "$db")'/kludge.db.pre-* >/dev/null 2>&1"
     check "  no key written" test "$(secret-tool search --all service "$SERVICE" 2>/dev/null | grep -c '^attribute.username')" -eq "$items_before"
     out="$(cd "$REPO_ROOT" && as "$H6" env KLUG_SCRATCH=1 PREFIX="$H6/.local" KLUDGE_BIN="$NEW" \
         ./scripts/install.sh --migrate --yes </dev/null 2>&1)"; rc=$?
     printf '%s\n' "$out" >"$LOGS/unopenable-migrate.log"
-    check "--migrate exit 1, nothing moved" \
-        bash -c "test '$rc' -eq 1 && test -s '$db' && ! test -e '$H6/.klugutils/data/kludge'"
+    check "--migrate exit 1 with the pointer line" \
+        bash -c "test '$rc' -eq 1 && grep -qxF \"\$1\" <<<\"\$2\"" _ "$POINTER" "$out"
     check "  the store byte for byte" test "$(sha256sum <"$db")" == "$before"
 else
     bad "the debug build made an encrypted store (see $LOGS/unopenable.log)"

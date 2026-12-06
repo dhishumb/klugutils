@@ -36,6 +36,8 @@ pub enum Outcome {
 pub const NEXT_FAILED: u8 = 50;
 pub const NEXT_KEYRING: u8 = 40;
 pub const NEXT_PLY: u8 = 30;
+/// What the closing check could not put right by itself.
+pub const NEXT_CHECK: u8 = 20;
 pub const NEXT_PRIVACY: u8 = 10;
 
 /// What a run did, for its ending.
@@ -49,6 +51,8 @@ pub struct Summary {
     pub handed_off: bool,
     rows: Vec<(String, Outcome)>,
     needs: Vec<String>,
+    /// What the run's check repaired by itself, one line each.
+    repaired: Vec<String>,
     stops: Vec<String>,
     next: Option<(u8, String)>,
     current: Vec<String>,
@@ -98,6 +102,18 @@ impl Summary {
     pub fn need(&mut self, what: &str) {
         if !self.needs.iter().any(|n| n == what) {
             self.needs.push(what.to_string());
+        }
+    }
+
+    /// Whether `what` is already one of the ending's `needs you` lines.
+    pub fn has_need(&self, what: &str) -> bool {
+        self.needs.iter().any(|n| n == what)
+    }
+
+    /// Something the run's check put right by itself (src/check.rs).
+    pub fn repaired(&mut self, what: &str) {
+        if !self.repaired.iter().any(|n| n == what) {
+            self.repaired.push(what.to_string());
         }
     }
 
@@ -184,8 +200,15 @@ impl Summary {
         if !current.is_empty() {
             v.push(format!("  current: {}", current.join(", ")));
         }
-        if self.rows.is_empty() && current.is_empty() && self.stops.is_empty() {
+        if self.rows.is_empty()
+            && current.is_empty()
+            && self.stops.is_empty()
+            && self.repaired.is_empty()
+        {
             v.push("  no product changed".to_string());
+        }
+        for r in &self.repaired {
+            v.push(format!("  repaired: {r}"));
         }
         for s in &self.stops {
             v.push(format!("  stopped: {s}"));

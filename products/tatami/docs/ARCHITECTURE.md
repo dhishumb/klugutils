@@ -181,7 +181,9 @@ to decide, so tests are deterministic. Entry points:
 
 Each returns `Outcome`s: `Dirty` (persist, debounced), `Broadcast`
 (an `IpcEvent` for subscribers), `Exec` (`exec-and-forget`, run via
-`/bin/sh -c`), `Exit`, `ReloadConfig`. Overlay, status text, menu and
+`/bin/sh -c`; from a key, with `TATAMI_LAUNCH_PID` set to the started
+program's own pid, which Ply takes for a person's launch), `Exit`,
+`ReloadConfig`. Overlay, status text, menu and
 the `ModeChanged` event are applied once per call in `finish()`.
 
 The daemon's `step()` is the door: one `try_borrow_mut` of the
@@ -610,8 +612,8 @@ request timing out meanwhile. `checkpoint` is an alias of `profile` and
 ## IPC
 
 Socket: `$TATAMI_SOCK`, else `$XDG_RUNTIME_DIR/tatami/sock`, else
-`~/.klugutils/data/tatami/run/sock` once that folder exists, else
-`~/.tatami/run/sock` (klug-paths' `tatami_run_dir`, which Pluck uses
+`~/.klugutils/data/tatami/run/sock`, never the old `~/.tatami/run/sock`
+(klug-paths' `tatami_run_dir`, which Pluck uses
 to find it too). Directory 0700, socket 0600, and the peer's uid
 must equal the daemon's. A stale socket is detected by connecting.
 Frames are `u32` little-endian length + JSON, capped at 16 MiB.
@@ -684,7 +686,14 @@ window's substructure redirect and manages each client's own top-level.
   hands the focus on when the focused window goes
   (`Platform::hands_focus_on` is false): the core gives it to the tree
   neighbour, or for a float (a dialog, a launcher's panel) to the window
-  focused before it.
+  focused before it. A window that goes while it holds the X focus
+  without being the one focused here (a client focused itself, as
+  Pluck's panel does) leaves the focus on the root; the backend checks
+  `GetInputFocus` when a managed window goes and gives it back.
+- **Pointer.** At every start (a hot swap's `exec` included) the root
+  gets the arrow from the core cursor font, and a leader drag grabs the
+  pointer with the move or the resize shape (`cursor.rs`); a failure is
+  logged only.
 - **Another client's keyboard** (`held.rs`). A screen locker is
   override-redirect windows over the monitors plus an active grab of
   the keyboard and the pointer; a menu is the grab alone. Before any

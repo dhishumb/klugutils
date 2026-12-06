@@ -14,7 +14,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::app::UserEvent;
 
 /// plyd's socket: `$XDG_RUNTIME_DIR/ply/sock`, else `run/sock` in ply's
-/// folder (`~/.klugutils/data/ply` once migrated, else `~/.ply`).
+/// folder (`~/.klugutils/data/ply`).
 pub fn daemon_socket_path() -> PathBuf {
     ply_config::paths::socket_path()
 }

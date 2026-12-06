@@ -19,7 +19,9 @@
 //! parameters taken out of navigations ([`urlclean`]), the colour themes ([`themes`]) and
 //! the phishing and malware checks ([`safety`]), the fingerprinting levels
 //! ([`fingerprint`]), saved logins without their passwords ([`passwords`]) and what the
-//! log may say about a URL ([`redact`]) and how long it keeps a line ([`logtrim`]).
+//! log may say about a URL ([`redact`]) and how long it keeps a line ([`logtrim`]), and the
+//! search results read off a page loaded out of sight ([`serp`]) and the start without a
+//! window that serves them ([`hidden`]).
 //! The browser (`crates/ermine-app`) owns all I/O and turns the values and events
 //! returned here into CEF calls.
 //!
@@ -40,6 +42,7 @@ pub mod editor;
 pub mod fileselect;
 pub mod fingerprint;
 pub mod focusstack;
+pub mod hidden;
 pub mod hints;
 pub mod keyhint;
 pub mod keyparser;
@@ -58,6 +61,7 @@ pub mod retention;
 pub mod runner;
 pub mod safety;
 pub mod search;
+pub mod serp;
 pub mod settings;
 pub mod split;
 pub mod support;

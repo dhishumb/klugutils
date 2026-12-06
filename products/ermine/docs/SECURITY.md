@@ -86,8 +86,8 @@ What that means in practice:
 
 ## Your data on disk
 
-Everything Ermine keeps is in its home directory (`~/.ermine`, or `~/.klugutils/data/ermine`
-once `klug migrate` has moved it there, or `ERMINE_DIR`): the
+Everything Ermine keeps is in its home directory (`~/.klugutils/data/ermine`, or
+`ERMINE_DIR`): the
 config, history, bookmarks, sessions, the log, saved-password exceptions, and Chromium's
 profile under `cache/cef/` (cookies, site storage, the HTTP cache).
 

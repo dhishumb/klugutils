@@ -90,10 +90,13 @@ impl Drop for Scratch {
     }
 }
 
+/// `config.toml` in ply's folder under the scratch HOME
+/// (`~/.klugutils/data/ply`, `KLUG_HOME` removed from plyd's environment).
 fn write_config(tmp: &std::path::Path, history: bool) {
-    std::fs::create_dir_all(tmp.join(".ply")).unwrap();
+    let dir = tmp.join(".klugutils/data/ply");
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        tmp.join(".ply/config.toml"),
+        dir.join("config.toml"),
         format!(
             "[shell]\nprogram = \"{}\"\nlogin = false\nhistory = {history}\n",
             zsh().unwrap()
@@ -107,6 +110,7 @@ fn spawn_daemon(tmp: &std::path::Path) -> Child {
         .env("XDG_RUNTIME_DIR", tmp)
         .env("PLY_STATE_DIR", tmp)
         .env("HOME", tmp)
+        .env_remove("KLUG_HOME")
         .env_remove("ZDOTDIR")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("PLY_CONFIG")

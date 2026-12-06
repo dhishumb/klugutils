@@ -33,7 +33,7 @@ use crate::db_transfer::PassInput;
 
 /// `seal`'s usage (the first line is what completions read).
 pub(crate) const SEAL_USAGE: &str = "kludge db seal [--check] [--json]\n\
-     Seal the store's key to the recovery recipient (~/.config/dhishumb/\n\
+     Seal the store's key to the recovery recipient (~/.klugutils/\n\
      recovery.pub, or $DHISHUMB_RECOVERY_PUB) as db-key.age beside the store.\n\
      --check only reports: sealed, sealed to an old recipient, or not sealed.";
 

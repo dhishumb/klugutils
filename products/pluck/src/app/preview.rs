@@ -19,6 +19,19 @@
 //! source) asks for its lines once, after the cursor has rested on it
 //! for `REST` (`wants_lines`); they are kept, so coming back asks
 //! nothing.
+//!
+//! 3.40.0: Repos' code search (`/words` in a repository) shows here too
+//! (`sources::Hits`, `Registry::hits_of`): the file's name, its folder
+//! dim, then every fragment GitHub sent, the matched text in the accent,
+//! a dim `⋯` between fragments and no line numbers (`Preview::bare`).
+//!
+//! 3.44.0: Browser's text results (a Google search) too: "when rendering
+//! results maybe use the same background as git repo word search" (the
+//! user). Their panes are laid out for the pane's width in characters
+//! (`Hits::by_width`: measured when the pane is drawn, `fit_preview`, the
+//! preview built again when it changes) and built again when the source
+//! says what it shows changed (`Hits::stamp`: the overview or an answer
+//! arrived), not per frame.
 
 use super::*;
 use crate::sources::Span;
@@ -30,6 +43,9 @@ pub(super) const PREVIEW_ROWS: usize = 6;
 pub(super) const WIDE: f32 = 960.0;
 /// How long the cursor rests on a hit before its lines are asked for.
 pub(super) const REST: Duration = Duration::from_millis(400);
+/// The width (characters) a preview that depends on it is first built
+/// for, before the pane was drawn once (3.44.0).
+pub(super) const DEFAULT_COLS: usize = 72;
 
 /// The preview pane: shown while the level lists a code hit.
 pub(super) struct PreviewState {
@@ -38,6 +54,11 @@ pub(super) struct PreviewState {
     /// hit).
     at: Option<(SourceId, u64, bool)>,
     preview: Option<Arc<Preview>>,
+    /// 3.44.0: the pane's width in characters the preview was built for
+    /// (0 before the pane was first drawn; `Hits::by_width`), and the
+    /// source's `Hits::stamp` then.
+    cols: usize,
+    stamp: u64,
     /// When the cursor came to this row, and whether its lines were asked
     /// for.
     since: Instant,
@@ -49,18 +70,18 @@ impl PluckApp {
     /// Kludge level lists a code hit; rebuilt only when the hit under the
     /// cursor changes (or its lines arrive).
     pub(super) fn sync_preview(&mut self, ctx: &egui::Context, items: &Rows) {
-        let sid = match self.open_tree() {
-            Some(s @ (SourceId::Kludge | SourceId::Http))
-                if self.detail.is_none() && self.mode == Mode::Search =>
-            {
-                s
-            }
-            _ => {
-                self.preview = None;
-                return;
-            }
-        };
-        let Some(k) = self.registry.kludge_of(sid) else {
+        let sid =
+            match self.open_tree() {
+                Some(
+                    s @ (SourceId::Kludge | SourceId::Http | SourceId::Repos | SourceId::Browser),
+                ) if self.detail.is_none() && self.mode == Mode::Search => s,
+                _ => {
+                    self.preview = None;
+                    return;
+                }
+            };
+        // 3.40.0: Repos' code search too (its fragments, no call).
+        let Some(k) = self.registry.hits_of(sid) else {
             self.preview = None;
             return;
         };
@@ -92,16 +113,23 @@ impl PluckApp {
         let st = self.preview.get_or_insert_with(|| PreviewState {
             at: None,
             preview: None,
+            cols: 0,
+            stamp: 0,
             since: Instant::now(),
             asked: false,
         });
-        if st.at != at {
+        // 3.44.0: built again when what the source shows changed (Browser:
+        // the overview or an answer block arrived).
+        let stamp = k.stamp();
+        if st.at != at || st.stamp != stamp {
             if st.at.map(|(s, i, _)| (s, i)) != at.map(|(s, i, _)| (s, i)) {
                 st.since = Instant::now();
                 st.asked = false;
             }
-            st.preview = cur.and_then(|id| k.hit_preview(id)).map(Arc::new);
+            let cols = if st.cols == 0 { DEFAULT_COLS } else { st.cols };
+            st.preview = cur.and_then(|id| k.hit_preview_in(id, cols)).map(Arc::new);
             st.at = at;
+            st.stamp = stamp;
         }
         // At rest on a hit with no lines of its own: `kg show`, once.
         let Some(id) = cur.filter(|&id| !st.asked && k.wants_lines(id)) else {
@@ -182,8 +210,15 @@ impl PluckApp {
             let job = LayoutJob::simple_singleline(t.into(), FontId::proportional(12.0), pal.dim);
             ui.fonts_mut(|f| f.layout_job(job))
         };
+        // 3.44.0: a preview laid out for the pane's width is built again
+        // when the width in characters changes.
+        let mono = FontId::monospace(if t.big { t.mono } else { 11.5 });
+        let cols = (inner.width() / char_width(ui, &mono, pal))
+            .floor()
+            .max(10.0) as usize;
+        self.fit_preview(cols);
         let Some(p) = self.preview.as_ref().and_then(|s| s.preview.clone()) else {
-            painter.galley(inner.min, dim("no preview: not a code hit"), pal.dim);
+            painter.galley(inner.min, dim("no preview"), pal.dim);
             return;
         };
         // The header: the symbol, its kind, where it is.
@@ -221,7 +256,6 @@ impl PluckApp {
         let head_h = head.size().y;
         painter.galley(inner.min, head, pal.fg);
         // The code: numbered, the symbol's lines lit, clipped.
-        let mono = FontId::monospace(if t.big { t.mono } else { 11.5 });
         let row_h = match t.line {
             Some(l) => l,
             None => ui.fonts_mut(|f| f.row_height(&mono)) + 1.0,
@@ -248,12 +282,15 @@ impl PluckApp {
                 wrap: TextWrapping::truncate_at_width(inner.width()),
                 ..Default::default()
             };
-            let num = (p.first as usize + i).to_string();
-            job.append(
-                &format!("{num:>gutter$}  "),
-                0.0,
-                egui::TextFormat::simple(mono.clone(), if lit { pal.accent } else { pal.dim }),
-            );
+            // 3.40.0: Repos' fragments have no line numbers.
+            if !p.bare {
+                let num = (p.first as usize + i).to_string();
+                job.append(
+                    &format!("{num:>gutter$}  "),
+                    0.0,
+                    egui::TextFormat::simple(mono.clone(), if lit { pal.accent } else { pal.dim }),
+                );
+            }
             append_spans(&mut job, pieces, 0.0, &mono, pal);
             let g = ui.fonts_mut(|f| f.layout_job(job));
             painter.galley(egui::pos2(inner.left(), y), g, pal.fg);
@@ -266,6 +303,24 @@ impl PluckApp {
                 dim(&format!("… {more} more {word}")),
                 pal.dim,
             );
+        }
+    }
+
+    /// The pane is `cols` characters wide: a preview that depends on the
+    /// width (`Hits::by_width`) is built again for it when it changed.
+    pub(super) fn fit_preview(&mut self, cols: usize) {
+        let Some(st) = self.preview.as_mut() else {
+            return;
+        };
+        if st.cols == cols {
+            return;
+        }
+        st.cols = cols;
+        let Some((sid, id, _)) = st.at else {
+            return;
+        };
+        if let Some(k) = self.registry.hits_of(sid).filter(|k| k.by_width()) {
+            st.preview = k.hit_preview_in(id, cols).map(Arc::new);
         }
     }
 

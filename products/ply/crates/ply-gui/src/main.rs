@@ -8,6 +8,7 @@ mod app;
 mod cli;
 mod client;
 mod follow;
+mod from_script;
 mod heal;
 mod image_pipeline;
 mod input_map;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 fn main() -> Result<()> {
     // Before anything else, while there is one thread.
     follow::note_startup();
+    let started_by_wm = from_script::take_launch_mark();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             // Silence wgpu/winit lifecycle chatter by default; opt in with
@@ -61,13 +63,16 @@ fn main() -> Result<()> {
         args.get(1).map(|s| s.as_str()),
         Some("--version" | "-V" | "--help" | "-h")
     ) {
-        ply_config::migrate_legacy_home();
+        // Files never moved to ~/.klugutils/data/ply: say where they are,
+        // once, and carry on with the new folder (nothing is moved here).
+        if let Some(line) = ply_config::paths::unmigrated_line() {
+            eprintln!("{line}");
+        }
         ply_config::private::tighten_all();
     }
-    // A bare `ply` from a script or an agent's shell, run to see what it
-    // does, used to open a whole window on the user's last session, one
-    // more each time. Only a person or the Dock wants a window from it.
-    if args.len() == 1 && !foreground && bare_ply_is_from_a_script() {
+    // Only a person, the Dock or a window manager's key wants a window
+    // from a bare `ply`; a script or an agent's shell gets the help.
+    if args.len() == 1 && !foreground && from_script::bare_ply_is_from_a_script(started_by_wm) {
         print_help();
         eprintln!("ply: no window opened from a script; `ply attach <name>` opens one");
         std::process::exit(2);
@@ -224,33 +229,6 @@ fn main() -> Result<()> {
             run_gui_with_mode(launch, StartupMode::AutoAttach)
         }
     }
-}
-
-/// Is a bare `ply` being run by a script rather than a person or the
-/// Dock? A person has a terminal on stdin; Plyterm.app's shim runs
-/// under launchd with stdin and stdout on /dev/null. A script or an
-/// agent reads what ply prints, so its stdout is a pipe, a file or a
-/// socket. `PLY_FOREGROUND` keeps the old behaviour for anyone who
-/// launches a window that way on purpose.
-fn bare_ply_is_from_a_script() -> bool {
-    use std::io::IsTerminal;
-    use std::os::fd::AsFd;
-    if std::io::stdin().is_terminal() || std::env::var_os("PLY_FOREGROUND").is_some() {
-        return false;
-    }
-    let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() else {
-        return false;
-    };
-    std::fs::File::from(fd)
-        .metadata()
-        .is_ok_and(|m| output_is_read_back(m.file_type()))
-}
-
-/// Output that someone reads back: a pipe, a file or a socket, not a
-/// terminal or /dev/null.
-fn output_is_read_back(t: std::fs::FileType) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    t.is_fifo() || t.is_file() || t.is_socket()
 }
 
 /// A GUI launch typed into a shell shouldn't pin that shell: re-launch

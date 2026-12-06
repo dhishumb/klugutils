@@ -12,7 +12,7 @@ it exists, every install signs `tatamid` and `tatami` with it, the grant
 is keyed to that identity, and it survives rebuilds. Same mechanism as
 plyterm's `ply-codesign`.
 
-From 1.8.0 on macOS the two are signed inside `Tatami.app`: the CLI as
+From 1.10.0 on macOS the two are signed inside `Tatami.app`: the CLI as
 `com.vgupta.tatami.cli`, then the app as `com.vgupta.tatami` (its bundle
 id), and `codesign --verify --strict` must pass before the app replaces
 the installed one. macOS keeps a bare binary's grant by its path, and
@@ -72,14 +72,14 @@ set, else klugutils' shared `klugutils-codesign` when the Mac has it
 (`klug identity create`), else `tatami-codesign`. Moving from one
 identity to another makes macOS forget the Accessibility grant once
 (it belongs to the signature); the installer says so, and Tatami
-(tatamid before 1.8.0) has to be switched on again. `KLUG_SCRATCH=1` (scratch-HOME tests) signs ad hoc
+(tatamid before 1.10.0) has to be switched on again. `KLUG_SCRATCH=1` (scratch-HOME tests) signs ad hoc
 and never touches the keychain.
 
 ## Checking
 
 ```sh
 security find-identity -p codesigning -v | grep tatami-codesign
-codesign -dv ~/.local/bin/tatamid 2>&1 | grep -E 'Identifier|Format|Authority'   # 1.8.0: the app (Format=app bundle)
+codesign -dv ~/.local/bin/tatamid 2>&1 | grep -E 'Identifier|Format|Authority'   # 1.10.0: the app (Format=app bundle)
 tatami ping                       # "trusted": true
 ```
 

@@ -4,7 +4,7 @@
 //! login without touching a running daemon (the menu's "Start at login");
 //! `start`/`stop`/`restart` are the daemon's lifecycle. The agent points
 //! at the `tatamid` next to this binary, so installing new binaries in
-//! place is enough. On macOS from 1.8.0 that `tatamid` is a link into
+//! place is enough. On macOS from 1.10.0 that `tatamid` is a link into
 //! Tatami.app, and the agent names the app's executable itself: macOS
 //! keeps the Accessibility grant for the app (its bundle id), and only a
 //! process started as the app's executable is the app to it.
@@ -48,8 +48,8 @@ fn log_dir() -> PathBuf {
 }
 
 /// Mirrors tatami-state's resolution without depending on the crate:
-/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir` (the new
-/// `data/tatami/state` once it exists, else the old folder).
+/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir`
+/// (`data/tatami/state`, whether or not it exists).
 pub(crate) fn tatami_state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("TATAMI_STATE_DIR") {
         return PathBuf::from(d);

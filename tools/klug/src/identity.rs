@@ -156,7 +156,7 @@ fn retire(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<i32> {
     if !exists(ctx, &name)? {
         writeln!(
             out,
-            "klug identity retire: {name} is missing; create it and migrate first"
+            "klug identity retire: {name} is missing; create it and update first"
         )
         .map_err(w)?;
         return Ok(1);
@@ -189,11 +189,7 @@ fn retire(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<i32> {
         for (o, v) in busy {
             writeln!(out, "  {o} signs {}", v.join(", ")).map_err(w)?;
         }
-        writeln!(
-            out,
-            "  `klug migrate` (or `klug update`) re-signs them with {name} first"
-        )
-        .map_err(w)?;
+        writeln!(out, "  `klug update` re-signs them with {name} first").map_err(w)?;
         return Ok(1);
     }
     writeln!(out, "old identities in your login keychain:").map_err(w)?;

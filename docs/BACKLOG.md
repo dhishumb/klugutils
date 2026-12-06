@@ -12,7 +12,7 @@ Collected from each product's session when its own repo froze. Each repo is clea
 | Yoink | v1.1.0 |
 | Pluck | v3.33.3 |
 
-## Blocks `klug migrate` (docs/plans/klug-migrate.md)
+## Blocks `klug migrate` (docs/plans/klug-migrate.md; ended 2026-12-04 with the `last-migrate` tag)
 - **Issei's Keychain account depends on the store's path.** `db::key::account_for` (products/issei/src/db/key.rs:148) returns `db-key` only when the store dir is `<home>/.config/issei` (`real_root()`, line 142). Any other dir gets `db-key-<sha256 prefix>`, so after the rename to `data/issei` the store won't open, and migrate rolls back.
   - Fix: `real_root()` accepts the new dir too, through klug-paths.
   - `data_dir` honours `$XDG_CONFIG_HOME` but `real_root()` doesn't, and that stays: honouring it would move an XDG user's hashed key to `db-key` and hand a scratch run that sets `XDG_CONFIG_HOME` the real account (klug-paths review, 2026-11-20). `--migrate` refuses a store whose account is hashed.
@@ -106,7 +106,7 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - **Kludge's socket-in-folder migrate run** wasn't done in scratch (the path is over 104 bytes under $TMPDIR): `TMPDIR=/tmp ./scripts/test-migrate.sh --socket-in-data-dir`.
 - **Ermine 3.5.0, not verified:** Linux (smoke, install.sh, tests/migrate-scratch.sh on megabox); a release build and real signing; `--migrate` on the real account (`db-key` and the cookie key read before and after); tests/smoke.sh on this build. products/ermine/CLAUDE.md still describes ~/.ermine only.
 
-- **Kludge `kludge-dap` test assumes the old home:** `manager::debugpy_tests::install_command_prefers_what_exists` expects `~/.kludge/dap/python` and fails on a migrated Mac. A test must not read the real home.
+- **(Fixed 2026-12-04: the test no longer reads the home.) Kludge `kludge-dap` test assumes the old home:** `manager::debugpy_tests::install_command_prefers_what_exists` expects `~/.kludge/dap/python` and fails on a migrated Mac. A test must not read the real home.
 - **Kludge: rustfmt 1.11 reformats 95 files at HEAD,** and clippy `-D warnings` fails in kludge-log, kludge-storage and kludge-config (Rust 1.100 lints). Do it as one formatting-only commit.
 - **Pluck Flows: Ctrl+s to save a flow's edited body.** Kludge has no verb for saving an entry's body yet (`http flows save`).
 - **Ply 3.13.0's centre finder is gone.** "Move pane to…" keeps a move-only picker; a sidebar mode for it would be the follow-up, if wanted.

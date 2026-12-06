@@ -2,8 +2,8 @@
 //!
 //! Ply's installer switches a running plyd to the new build in place (same
 //! pid, every shell kept). A plyd older than that, or already running a
-//! build older than the last install, can't be: `--migrate` (macOS and
-//! Linux) and `--upgrade` (Linux) then change nothing, exit 75 and print
+//! build older than the last install, can't be: `--upgrade` (Linux) then
+//! changes nothing, exits 75 and prints
 //! one `klug-signal: ply-restart-needed pid=… shells=… why=…` line
 //! (products/ply/scripts/install.sh, `klug_restart_signal`). klug reads
 //! that line, never the prose around it.
@@ -24,7 +24,7 @@
 //!    ([`crate::probe::Probe::ply_restart`]);
 //! 3. plyd up again, bounded, and `ply store status` open (a locked store
 //!    gets one `ply store unlock`);
-//! 4. the caller runs the refused step again (`--migrate`).
+//! 4. the caller runs the refused step again.
 //!
 //! klug never ends a shell without that typed yes: not at a terminal, on
 //! a no, or when klug itself runs in one of Ply's shells (the restart
@@ -413,11 +413,9 @@ fn restart(ctx: &Ctx, out: &mut dyn Write, s: &Step, r: &Refusal, again: &str) -
         Store::Open(what) => {
             writeln!(out, "  ok: plyd is up; the session state is open ({what})").map_err(w)?
         }
-        Store::Unknown(line) => writeln!(
-            out,
-            "  plyd is up; `ply store status` said: {line} (its --migrate checks the state again)"
-        )
-        .map_err(w)?,
+        Store::Unknown(line) => {
+            writeln!(out, "  plyd is up; `ply store status` said: {line}").map_err(w)?
+        }
         Store::Locked(why) => {
             writeln!(
                 out,

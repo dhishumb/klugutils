@@ -109,6 +109,15 @@ pub struct FakeState {
     pub on_ply_unlock: Rc<RefCell<Option<Hook>>>,
     /// The OS line (`os_version`).
     pub os_version: Rc<RefCell<Option<String>>>,
+    /// Folders this user may not write in (else access(2) decides).
+    pub not_writable: Rc<RefCell<BTreeSet<PathBuf>>>,
+    /// What a rename refuses as on another disk (by its source).
+    pub other_disk: Rc<RefCell<BTreeSet<PathBuf>>>,
+    /// Processes that never go when asked to.
+    pub stays: Rc<RefCell<BTreeSet<u32>>>,
+    /// Programs (file names) whose questions really run, bounded as the
+    /// real probe's are (a hung product).
+    pub real_asks: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl FakeState {
@@ -364,6 +373,69 @@ impl Probe for Fake {
     }
     fn os_version(&self) -> Option<String> {
         self.0.os_version.borrow().clone()
+    }
+    fn ask_within(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        let name = Path::new(argv.first()?).file_name()?.to_string_lossy();
+        if self.0.real_asks.borrow().contains(name.as_ref()) {
+            return klug::probe::System.ask_within(argv, env, limit);
+        }
+        self.ask(argv, env)
+    }
+    fn writable(&self, dir: &Path) -> bool {
+        !self.0.not_writable.borrow().contains(dir) && klug::util::writable(dir)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.0
+            .act(format!("rename {} {}", from.display(), to.display()));
+        if self.0.other_disk.borrow().contains(from) {
+            return Err(klug::probe::OTHER_DISK.to_string());
+        }
+        klug::probe::rename_same_disk(from, to)
+    }
+    fn run_bounded(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        _limit: std::time::Duration,
+    ) -> Option<String> {
+        // `run [ERMINE_DIR=…] <program's name> <args>`
+        let mut words: Vec<String> = env
+            .iter()
+            .filter(|(k, _)| k == "ERMINE_DIR")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        words.extend(argv.iter().enumerate().map(|(i, a)| {
+            if i == 0 {
+                Path::new(a)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                a.clone()
+            }
+        }));
+        self.0.act(format!("run {}", words.join(" ")));
+        Some(String::new())
+    }
+    fn wait_gone(&self, pids: &[u32], _limit: std::time::Duration) -> bool {
+        self.0.act(format!("wait {pids:?}"));
+        if pids.iter().any(|p| self.0.stays.borrow().contains(p)) {
+            return false;
+        }
+        if let Some(ps) = self.0.processes.borrow_mut().as_mut() {
+            ps.retain(|p| !pids.contains(&p.pid));
+        }
+        true
+    }
+    fn start(&self, prog: &Path, args: &[String], _env: &[(String, String)]) -> Result<()> {
+        self.0
+            .act(format!("start {} {}", prog.display(), args.join(" ")));
+        Ok(())
     }
 }
 
@@ -659,6 +731,12 @@ impl Fixture {
     /// tenants keep no Keychain items (else the real keychain is asked).
     pub fn terminal(&self, on: bool) {
         self.answers.1.set(on);
+    }
+
+    /// Answers the closing check's restart question yes, as a script
+    /// would (KLUG_RESTART=yes).
+    pub fn set_restart_yes(&self) {
+        self.ctx.set_override(klug::check::RESTART_ENV, "yes");
     }
 
     /// Queues answers to klug's next questions.

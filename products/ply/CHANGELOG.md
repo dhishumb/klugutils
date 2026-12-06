@@ -6,6 +6,36 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.18.2] — 2026-12-05
+
+### Fixed
+
+- **One line between panes, never two.** Every pane drew its own frame just outside its cells, and panes sit with no gap between them, so each shared edge got two lines side by side: a band twice as thick, and with focus the accent on the *unfocused* pane's side of it and the muted line on the focused one's (an editor painting its own background then covered part of the accent with its edge cells). Round the outside, the frame sat a padding's width (4 pt) inside the window's edge, beside the window manager's or macOS's own: another doubled line, on the left and right. Tiled panes now get dividers instead: one line on each boundary, exactly as thick as the old one, on whole pixels at any scale, running through the padding to the window's edge, and nothing along the window's edges. The dividers along the focused pane's sides are in the accent colour, as far as each side goes (in a 2x2 grid you can see which of the two panes along a long line has focus), the rest muted. With two panes the one divider is the same either way, so where the focused pane's side meets the window's edge a short accent bracket, two rows long, turns from the divider along the edge into the focused pane (not along a top or bottom tab strip's hairline, which is already a line there). One pane, or a zoomed one, still draws no lines; floating panes keep their frame; the bell's flash is unchanged.
+- **No strip of window background down the sides behind an editor.** A program that paints its own background (an editor's colour scheme) painted its cells opaque, while the 4 pt side padding stayed the window's translucent background: with `bg_opacity` below 1 that was a band of blurred desktop down each side, which read as a border. The background of the grid's first and last columns now runs on through the side padding to the window's edges; selections and search matches stay in their cells.
+
+## [3.18.1] — 2026-12-05
+
+### Fixed
+
+- **One pane, one border.** A tab showing a single pane drew the accent border round it whenever the window had the keyboard. Under a window manager that outlines the focused window (Tatami, on Linux and on macOS) that made two lines a padding's width apart, which read as a doubled border, and with nothing else in the tab Ply's line told you nothing. A lone tiled pane, zoomed ones included, now draws no border, focused or not; two or more panes, or a pane beside a visible float, keep the accent and muted lines as before, and floating panes keep theirs. The bell's visual flash is unchanged: it was always its own frame on the window's edges, so it still shows with one pane (`[bell] visual` now says "flash a border round the window", which is what it did).
+
+## [3.18.0] — 2026-12-05
+
+### Changed
+
+- **Ply's folder is always `~/.klugutils/data/ply`.** Ply used it only once it existed and fell back to `~/.ply` otherwise, which left machines half in one folder and half in the other. Now ply, plyd and ply-ai never look at `~/.ply` to decide where their files are (`PLY_STATE_DIR`, `XDG_DATA_HOME`, `PLY_CONFIG` and `XDG_RUNTIME_DIR` still come first); on a Mac whose `~/.ply` was never moved they start on the new, empty folder and say once, on the terminal and in plyd's log, `ply: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The pre-1.2 move of `~/.pyre` to `~/.ply` at start is gone.
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.ply` is a real folder (a symlink to the new one, as the move left it, is fine) and `~/.klugutils/data/ply` is missing (`PLY_STATE_DIR` and `XDG_DATA_HOME` unset): that folder was never moved, and this build would not read it. `scripts/test-migrate.sh` checks the refusals in a scratch HOME in seconds, with no build; `scripts/test-adopt-old.sh` loses its two `--migrate` cases.
+
+### Fixed
+
+- **Closing a tab from the sidebar leaves the sidebar up.** ⌘t `x` (Ctrl+t `x` in the zellij preset) closed the highlighted tab and the sidebar with it, so closing several tabs meant ⌘t again for each; Backspace already kept it up. Every close now does: the highlight moves to the tab that took the closed one's place (the one before it, when it was the last, rather than on to the next session's first tab), so `x x x` closes three tabs, a busy one still after `y`, and Esc closes the sidebar. Each close waits until the sidebar has seen the last one gone and knows what runs in the tab that slid into its place, so a held or typed-ahead `x` never closes a running program without asking. Closing this window's only tab works as before: a fresh tab takes its place and the sidebar closes. The other tab keys (new, rename, move, go to a tab) are unchanged.
+
+## [3.17.1] — 2026-12-03
+
+### Fixed
+
+- **Linux: Tatami's key opens Ply again.** A bare `ply` whose output goes to a pipe or a file is taken for a script's and refused (exit 2, "no window opened from a script"), and Tatami starts every program with its output going to its log file, so `"alt+shift+enter" = "exec-and-forget ply-main"` opened nothing; it took a `>/dev/null 2>&1` on the line (dwm's children write to the console, which passes). Tatami now marks what its keys start with that program's own pid (`TATAMI_LAUNCH_PID`), and a bare `ply` that finds its own pid there, or its parent's (a wrapper that did not `exec` it), opens its window. Everything started from that program inherits a pid that is not its own: a shell in a terminal Tatami opened, an agent in it, a script in a Ply pane are still refused, and Ply takes the mark out of its environment first thing, so its panes never see it. The `>/dev/null 2>&1` workaround keeps working.
+
 ## [3.17.0] — 2026-12-03
 
 ### Fixed

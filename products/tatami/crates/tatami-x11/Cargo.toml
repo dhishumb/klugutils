@@ -14,3 +14,8 @@ tracing = { workspace = true }
 x11rb = { workspace = true }
 rustix = { workspace = true }
 fontdue = { workspace = true }
+
+# The probe reads the pointer's shape (XFixes): a part of x11rb, nothing
+# new in the lock; the daemon does not use it.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { workspace = true, features = ["xfixes"] }

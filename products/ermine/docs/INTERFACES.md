@@ -10,10 +10,14 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 
 ## Home directory
 
-`$ERMINE_DIR` when set, else `~/.klugutils/data/ermine/` once that folder exists
-(`$KLUG_HOME/data/ermine/` with `KLUG_HOME` set; since 3.5.0), else `~/.ermine/`. Not XDG.
-`install.sh --migrate` (`klug migrate`) moves `~/.ermine` there; nothing else does, and a
-machine that has not migrated keeps `~/.ermine`. Where this document and the others say
+`$ERMINE_DIR` when set, else `~/.klugutils/data/ermine/` whether or not it exists
+(`$KLUG_HOME/data/ermine/` with `KLUG_HOME` set). Not XDG. Moving `~/.ermine` there
+(`install.sh --migrate`) ended with klugutils tag `last-migrate`: `--migrate` now refuses,
+and every install mode refuses, changing nothing, while `~/.ermine` is a real folder and the
+new one is missing. Ermine never looks in `~/.ermine` to
+find its folder: on a machine that has not migrated it starts on the new, empty folder and
+logs one line naming `~/.ermine` (moving it: check out klugutils tag `last-migrate`, run
+`./klug update` there, then come back to main). Where this document and the others say
 `~/.ermine`, they mean this directory.
 
 | Path | What | Written by Ermine |
@@ -131,7 +135,9 @@ under [Removed in 1.0.0](#removed-in-100).
 qutebrowser's command names, arguments and flags (`crates/ermine-core/src/commands.rs`,
 generated from qutebrowser's documentation), `:later`, `;;` chaining, the `{url}`-style
 variables (`{url}`, ...) and the default aliases. Ermine's own commands: `keys`,
-`focus-input`, `frame-focus [next|prev|main]` (since 1.15.0; `]f`, `[f`, `gF`), for
+`focus-input`, `frame-focus [next|prev|main]` (since 1.15.0; `]f`, `[f`, `gF`),
+`link-select [next|prev]` (count repeats) and `link-follow` (unreleased; `<Shift-Down>`,
+`<Shift-Up>`, `<Shift-Right>`, with `<Shift-Left>` bound to `back`), for
 bookmark folders `bookmark-move` (asks for the folder when none is given),
 `bookmark-folder-new`, `bookmark-folder-rename`, `bookmark-folder-del`,
 `bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`), the bookmark picker
@@ -205,8 +211,8 @@ all of it is promised:
   `url`, `title`, `loading` and `discarded` are its focused pane's, and methods that act
   on a page take `pane` and default to the tab's focused pane;
 - the method namespaces as they are (`tab.*`, `pane.*`, `window.*`, `command.*`,
-  `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`, and the
-  plural `keys.*` and `events.*`), `version` and `quit`;
+  `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`,
+  `search.*` (since 3.9), and the plural `keys.*` and `events.*`), `version` and `quit`;
 - every event type and its data;
 - the remote command contract: `command.register`, the `command.invoke` request
   (`name`, `args`, `flags`, `raw_args`, `count`, `tab`) and its `{messages}` answer;
@@ -233,6 +239,7 @@ The human-readable output is for people; scripts use `--json`.
 
 ```
 ermine [-f|--foreground] [URL...] [:command ...]
+ermine --hidden
 ermine -V|--version
 ermine --check-config
 ermine -h|--help
@@ -246,6 +253,23 @@ ermine store unlock [--json]
 
 URLs open in tabs in order, `:command` arguments run once the first tab exists; while an
 Ermine runs on the same home directory, the arguments go to it (`instance.open`).
+
+`ermine --hidden` (3.10) starts the browser without showing it, for RPC clients (Pluck's
+text search with Ermine closed): its window is not shown (macOS: an accessory app, no Dock
+icon, never activated; X11: never mapped), no tab opens, no session is restored or saved,
+and it serves RPC as a shown Ermine does. `version` says `"hidden": true` and lists the
+feature `hidden-start`. The first request for its UI shows it: RPC `instance.open` (a
+second `ermine [URL]`), `tab.open` and `pane.open` (`ermine-cli open`, `pane-open`),
+`window.raise`, `tab.focus`, `pane.focus`, `prompt.ask` and `command.run` (any command
+but `quit` and its aliases, which end it), and on macOS the reopen event (Dock, Finder,
+`open -a`) and the open events (a link or a file from another app). It then becomes a
+regular app, its window shows and takes the focus, and it does what a start does
+(`_autosave` restored, else the start page; the startup scripts), with what the request
+opens after that as in a running Ermine; from then on it is a normal Ermine. Never shown,
+it quits by itself 5 minutes after its last RPC request (or after its last search ended),
+as `:quit` does. Started while an Ermine runs on the same home directory, it exits 0 and
+leaves that one as it is. An Ermine before 3.10 takes `--hidden` for no URL and starts as
+`ermine` does.
 
 `ermine --check-config` reads `config.toml` and `autoconfig.toml` without starting the
 browser and lists, one per line, parse errors, names removed in 1.0.0 (with what
@@ -320,7 +344,8 @@ with neither `ERMINE_DIR` nor `KLUG_HOME` set: since 3.5.0 a directory named thr
 `ERMINE_DIR` has the hashed account, `ERMINE_DIR=~/.ermine` included. `KLUG_HOME` (the klugutils root in
 place of `~/.klugutils`) is read by the shared `klug-paths` crate, for scratch runs. Chromium's cookie key (macOS) is the same service's account `cookies`,
 or `cookies-<the same 12 hex>`. The recovery recipient is read from `$DHISHUMB_RECOVERY_PUB`, else
-`~/.klugutils/recovery.pub` when it exists (3.5.0), else `~/.config/dhishumb/recovery.pub`.
+`~/.klugutils/recovery.pub` (`klug migrate` copied the old `~/.config/dhishumb/recovery.pub`
+there).
 
 | Variable | Effect |
 |---|---|
@@ -339,8 +364,13 @@ never for `~/.ermine`'s store key), `ERMINE_TEST_KEY` (a fixed store key for scr
 directories, debug builds only), `ERMINE_TEST_MOCK_KEYCHAIN` (Chromium's mock cookie key
 instead of a login Keychain item on macOS, its fixed key instead of a Secret Service item
 on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
-`ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused)
-(test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
+`ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused),
+`ERMINE_HIDDEN_IDLE_SECS` (seconds before an `ermine --hidden` never shown quits; 300 by
+default), `ERMINE_TEST_SERP_DUMP` (a directory where each reading of `search.results`'
+hidden page also saves its DOM as `serp-<id>.html`, to make extractor fixtures from real
+pages; debug builds only), `ERMINE_TEST_SERP_SIZE` (`WxH`, that hidden page's size instead
+of the window's, to see the page a user's window size gets; debug builds only) (test
+knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), `ERMINE_STARTUP_TIMEOUT` (Linux: seconds the
 start may take before its watchdog ends it, `0` = off), and `RUST_LOG` filters.

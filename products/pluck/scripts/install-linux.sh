@@ -9,11 +9,15 @@
 #             the daemon answers, print the first-run notes.
 #   --upgrade The same without the notes; a running daemon is restarted on
 #             the new build (PLUCK_NO_RELAUNCH=1 leaves the old one running).
-#   --migrate Moves ~/.pluck to ~/.klugutils/data/pluck ($KLUG_HOME/data/pluck)
-#             while upgrading, as on macOS: stop, one rename, install,
-#             start, check; any failure after the stop puts the folder and
-#             the previous binary back and starts it again (exit 1). Test
-#             hook: KLUG_MIGRATE_FAIL_AFTER=rename|install.
+#   --migrate Ended: it refuses at once, changing nothing, and says
+#             "pluck: moving files from the old folder ended with klugutils
+#             tag last-migrate. Check out that tag, run ./klug update
+#             there, then come back to main."
+#
+# Every mode refuses the same way, changing nothing, while ~/.pluck is a
+# real folder (a symlink there is a moved one) and ~/.klugutils/data/pluck
+# is missing (PLUCK_HOME unset). KLUG_GUARD_ONLY=1 stops right after that
+# check ("pluck: layout ok"), for tests.
 #
 # The safe-upgrade order (docs/plans/security-baseline.md), as on macOS:
 #   1. the new build is staged ($BIN_DIR/.pluck.new) and must run;
@@ -42,7 +46,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
-        --migrate) MODE="migrate" ;;
+        --migrate) MIGRATE_ASKED=1 ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -55,20 +59,32 @@ for arg in "$@"; do
     esac
 done
 
+# Moving Pluck's folder out of ~/.pluck has ended (klugutils tag
+# last-migrate): --migrate refuses before anything is touched.
+MIGRATE_ENDED="pluck: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+if [[ "${MIGRATE_ASKED:-0}" == "1" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+
 APP_NAME="Pluck"
 CLI="pluck"
+# Pluck's folder: $PLUCK_HOME, else data/pluck under ~/.klugutils
+# ($KLUG_HOME), which the app uses whether or not it exists (klug-paths).
 KLUG_ROOT="${KLUG_HOME:-$HOME/.klugutils}"
 OLD_DIR="$HOME/.pluck"
 NEW_DIR="$KLUG_ROOT/data/pluck"
-pluck_data_dir() {
-    if [[ -n "${PLUCK_HOME:-}" ]]; then
-        printf '%s\n' "$PLUCK_HOME"
-    elif [[ -d "$NEW_DIR" ]]; then
-        printf '%s\n' "$NEW_DIR"
-    else
-        printf '%s\n' "$OLD_DIR"
-    fi
-}
+DATA_DIR="${PLUCK_HOME:-$NEW_DIR}"
+
+# A ~/.pluck never moved (a real folder, and no data/pluck): this Pluck
+# would not read it, so nothing is built or installed. A symlink there is
+# a moved one; PLUCK_HOME puts the folder elsewhere.
+if [[ -z "${PLUCK_HOME:-}" ]] \
+    && [[ -d "$OLD_DIR" && ! -L "$OLD_DIR" && ! -e "$NEW_DIR" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+if [[ "${KLUG_GUARD_ONLY:-}" == "1" ]]; then echo "pluck: layout ok"; exit 0; fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -161,25 +177,6 @@ NEW_VERSION="$("$STAGED" --version 2>/dev/null | awk '{print $2}')" || true
 [[ -n "$NEW_VERSION" ]] || abort "the staged build does not run (\`$STAGED --version\`)"
 ok "staged ${APP_NAME} $NEW_VERSION"
 
-# M. --migrate's checks, before anything stops: the folder to move, and an
-#    account that does not depend on the folder's path.
-MIGRATE_MOVE=0
-if [[ "$MODE" == "migrate" ]]; then
-    if [[ -n "${PLUCK_HOME:-}" ]]; then
-        abort "--migrate with PLUCK_HOME set: nothing to move"
-    elif [[ -d "$OLD_DIR" && ! -e "$NEW_DIR" ]]; then
-        MIGRATE_MOVE=1
-        acct="$(json_at "$("$STAGED" doctor --json 2>/dev/null || true)" store.account)"
-        if [[ "$SCRATCH" != "1" && -n "$acct" && "$acct" != "db-key" ]]; then
-            abort "--migrate: the store's account is $acct, not db-key (it would not open after the move)"
-        fi
-        info "--migrate: $OLD_DIR → $NEW_DIR"
-    else
-        info "--migrate: nothing to move ($( [[ -d "$NEW_DIR" ]] && echo "$NEW_DIR is there" || echo "no $OLD_DIR")); upgrading"
-    fi
-    MODE="upgrade"
-fi
-
 # 3. Prove the staged build reads the store key from the Secret Service.
 info "checking that the new build reads the store key (the Secret Service)…"
 if ! unlock_out="$("$STAGED" store unlock 2>&1)"; then
@@ -197,19 +194,15 @@ if [[ "$(json_at "$BEFORE_JSON" store.open)" == "true" ]]; then
     fi
 fi
 
-# 5. Stop for a migrate; swap the binary (the old one kept).
+# 5. Swap the binary (the old one kept).
 UNIT_INSTALLED=0
 [[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${CLI}.service" ]] && UNIT_INSTALLED=1
-MOVED=0
 SWAPPED=0
 restore_and_exit() {
     warn "$1"
     if [[ -x "$CLI_BIN" ]]; then "$CLI_BIN" daemon stop >/dev/null 2>&1 || true; fi
     if [[ "$SWAPPED" == "1" ]]; then
         if [[ -x "$PREV_BIN" ]]; then mv -f "$PREV_BIN" "$CLI_BIN"; else rm -f "$CLI_BIN"; fi
-    fi
-    if [[ "$MOVED" == "1" && -d "$NEW_DIR" && ! -e "$OLD_DIR" ]]; then
-        mv "$NEW_DIR" "$OLD_DIR" && warn "moved $NEW_DIR back to $OLD_DIR"
     fi
     if [[ -x "$CLI_BIN" ]]; then
         [[ "$UNIT_INSTALLED" == "1" && "$SCRATCH" != "1" ]] && "$CLI_BIN" daemon install >/dev/null 2>&1 || true
@@ -218,24 +211,13 @@ restore_and_exit() {
     fi
     exit 1
 }
-hook() { [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "$1" ]] && restore_and_exit "KLUG_MIGRATE_FAIL_AFTER=$1 (a test's injected failure)"; return 0; }
-if [[ "$MIGRATE_MOVE" == "1" ]]; then
-    [[ -x "$CLI_BIN" ]] && "$CLI_BIN" daemon stop >/dev/null 2>&1 || true
-    mkdir -p "$(dirname "$NEW_DIR")"
-    mv "$OLD_DIR" "$NEW_DIR"
-    MOVED=1
-    ok "moved $OLD_DIR to $NEW_DIR"
-    hook rename
-fi
 if [[ -x "$CLI_BIN" ]]; then cp -p "$CLI_BIN" "$PREV_BIN"; fi
 mv -f "$STAGED" "$CLI_BIN"
 SWAPPED=1
 ok "installed $CLI_BIN ($NEW_VERSION)"
-hook install
-DATA_DIR="$(pluck_data_dir)"
 
 # 6. The unit, and the daemon on the new build.
-if [[ "$MODE" == "full" || "$UNIT_INSTALLED" == "1" || "$MIGRATE_MOVE" == "1" ]]; then
+if [[ "$MODE" == "full" || "$UNIT_INSTALLED" == "1" ]]; then
     if [[ "$SCRATCH" == "1" ]]; then
         "$CLI_BIN" daemon install >/dev/null 2>&1 || true
         info "KLUG_SCRATCH=1: the unit is written, no systemctl; a detached daemon instead"
@@ -286,14 +268,6 @@ elif [[ -z "${PLUCK_NO_RELAUNCH:-}" ]]; then
         done
         b="$(json_at "$BEFORE_JSON" daemon.items)"; a="$(json_at "$after" daemon.items)"
         if [[ -z "$why" && -n "$b" ]] && (( ${a:-0} < b )); then why="history: $b items before, ${a:-0} after"; fi
-    fi
-fi
-if [[ -z "$why" && "$MIGRATE_MOVE" == "1" ]]; then
-    seen="$(json_at "$after" data_dir)"
-    if [[ -z "$seen" || ! "$seen" -ef "$NEW_DIR" ]]; then
-        why="the new build uses ${seen:-no folder}, not $NEW_DIR"
-    elif ! "$CLI_BIN" show >/dev/null 2>&1; then
-        why="\`$CLI show\` over the socket failed"
     fi
 fi
 [[ -z "$why" ]] || restore_and_exit "post-check failed: $why"

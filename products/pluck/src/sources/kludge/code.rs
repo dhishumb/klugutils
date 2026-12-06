@@ -1055,6 +1055,9 @@ pub struct Preview {
     pub total: usize,
     /// The lines to light (the symbol a chunk holds).
     pub lit: Option<(u32, u32)>,
+    /// Lines with no number (3.40.0: Repos' code search fragments, whose
+    /// line numbers GitHub does not give): drawn without the gutter.
+    pub bare: bool,
 }
 
 impl Preview {

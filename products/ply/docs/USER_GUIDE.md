@@ -111,8 +111,8 @@ The same installer, with these differences:
   so does the installer's own output. With no display to open one on,
   it says which windows to close and reopen.
 - **A daemon that can't switch** (older than 2.0.0, or still running a
-  build older than the last install) makes `--upgrade` and `--migrate`
-  install nothing and exit 75, saying how many shells it holds. Restart
+  build older than the last install) makes `--upgrade` install nothing
+  and exit 75, saying how many shells it holds. Restart
   it when you're ready (`restart now` in the palette, or
   `kill -TERM <pid>`) and run the installer again.
 - **A desktop entry**, `~/.local/share/applications/plyterm.desktop`
@@ -133,10 +133,11 @@ ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
 PLY_SESSION=foo ply      # one-shot override of which session to land in
 ```
 
-A bare `ply` opens a window when you type it or launch Plyterm from the
-Dock. Run from a script or an agent, with its output piped or in a file,
-it prints this help and exits 2 instead; `ply attach <name>` is how a
-script opens a window on purpose.
+A bare `ply` opens a window when you type it, launch Plyterm from the
+Dock, or press a Tatami key that runs it (`exec-and-forget ply`, or a
+script that ends in `exec ply`). Run from a script or an agent, with its
+output piped or in a file, it prints this help and exits 2 instead;
+`ply attach <name>` is how a script opens a window on purpose.
 
 A bare `ply` never puts a second window on a session that already has
 one (a shared session is drawn at the smaller window's size). With a
@@ -380,6 +381,11 @@ in:
   key cancels`; only `y` closes it, and Enter, Esc or any other key
   keeps it. A tab at a prompt closes at once. Another session's only
   tab is refused (`that is its only tab; delete the session instead`).
+  The sidebar stays up after a close, the highlight on the tab that
+  took the closed one's place (or the one before it, if it was the
+  last), so `x x x` closes three tabs; Esc closes the sidebar. Closing
+  this window's only tab puts a fresh one in its place and closes the
+  sidebar, as before.
   On a session's row the same keys delete the session, after its own
   question (see [Working with sessions](#working-with-sessions)).
 - `r` renames the highlighted row in place, a tab or a session, any
@@ -1037,10 +1043,21 @@ padding_y = 0   # the default: above and below it
 
 With `padding_y = 0` the first row starts at the window's top edge and
 the bottom keeps only what is left of a row (always less than one
-line). A pane's border sits outside its cells; where that would be
-off the window, at the top edge, it is drawn on the pane's own first
-pixel row instead, so panes stay told apart without giving up a row.
-Both are clamped to 0..64.
+line). Both are clamped to 0..64. A program that paints its own
+background (an editor with a theme) fills the side padding next to its
+first and last columns too, so it reaches the window's edges.
+
+Panes side by side or one above the other are told apart by one line
+between them, never two, and no line runs along the window's edges:
+the window's edge is the line there. The lines along the focused
+pane's sides are drawn in the accent colour (`border_active`), the
+rest muted (`border_inactive`); where the focused pane's side meets
+the window's edge, a short accent bracket turns from the line along
+that edge into the pane, so with two panes you can still tell which
+side has the keyboard. A tab showing one pane (a zoomed one too) draws
+no lines: there is nothing to tell it from, and a window manager that
+outlines the focused window draws the only line. Floating panes keep a
+frame of their own.
 
 ### Opaque window
 

@@ -9,9 +9,9 @@
 //! 2. else `<runtime>/ermine-<uid>/<hash>.sock`, where `<runtime>` is `$XDG_RUNTIME_DIR`,
 //!    else `$TMPDIR`, else `/tmp`; `<hash>` is the FNV-1a 64-bit hash (16 lowercase hex
 //!    digits) of the UTF-8 bytes of the Ermine home directory ([`ermine_dir`]:
-//!    `$ERMINE_DIR`, else `~/.klugutils/data/ermine` once that folder exists, else
-//!    `$HOME/.ermine`). One socket per home directory, so test profiles never collide;
-//!    the name changes when the folder moves, so every client must find the same folder.
+//!    `$ERMINE_DIR`, else `~/.klugutils/data/ermine`, whether or not it exists). One
+//!    socket per home directory, so test profiles never collide; the name changes when
+//!    the folder moves, so every client must find the same folder.
 //!
 //! Error codes: the JSON-RPC standard ones plus `-32000` (a command reported an error;
 //! `data.messages` lists what it said), `-32001` (the browser is not ready yet), `-32002`
@@ -56,11 +56,33 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Ermine's home directory, for the browser and every client alike:
 ///
 /// 1. `$ERMINE_DIR` when set;
-/// 2. else `<root>/data/ermine` once that folder exists, `<root>` being `$KLUG_HOME`, else
-///    `$HOME/.klugutils` (3.5.0, `klug-paths`; `install.sh --migrate` moves the folder);
-/// 3. else `$HOME/.ermine`.
+/// 2. else `<root>/data/ermine`, whether or not it exists, `<root>` being `$KLUG_HOME`,
+///    else `$HOME/.klugutils` (`klug-paths`; `install.sh --migrate` moved `~/.ermine`
+///    there). The old `$HOME/.ermine` is never looked at to decide this
+///    ([`unmigrated_line`]);
+/// 3. a relative `.ermine` with no home at all.
 pub fn ermine_dir() -> PathBuf {
     ermine_dir_in(&klug_paths::System)
+}
+
+/// The one line the browser logs at start when its files were never moved: `~/.ermine`
+/// still holds them and `~/.klugutils/data/ermine` does not exist. `None` with
+/// `$ERMINE_DIR` set. Ermine carries on with the new folder; nothing is moved. Ask it
+/// before the folder is made.
+pub fn unmigrated_line() -> Option<String> {
+    unmigrated_line_in(&klug_paths::System)
+}
+
+/// [`unmigrated_line`] with the environment given.
+pub fn unmigrated_line_in(env: &dyn klug_paths::Env) -> Option<String> {
+    if env.var_os("ERMINE_DIR").is_some() {
+        return None;
+    }
+    let old = klug_paths::unmigrated_in(env, klug_paths::Product::Ermine)?;
+    Some(format!(
+        "ermine: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        old.display()
+    ))
 }
 
 /// [`ermine_dir`] with the environment given.
@@ -478,19 +500,31 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let home = tmp.join("home");
         let env = klug_paths::MapEnv::new().with_var("HOME", &home);
-        // Not migrated: the old folder, whether or not it exists.
-        assert_eq!(ermine_dir_in(&env), home.join(".ermine"));
-        // A `data` folder for another product changes nothing.
-        std::fs::create_dir_all(home.join(".klugutils/data/ply")).unwrap();
-        assert_eq!(ermine_dir_in(&env), home.join(".ermine"));
-        // Migrated: the new folder, even while an old one is still there.
-        std::fs::create_dir_all(home.join(".klugutils/data/ermine")).unwrap();
+        let new = home.join(".klugutils/data/ermine");
+        // Nothing there: the new folder, nothing to say.
+        assert_eq!(ermine_dir_in(&env), new);
+        assert_eq!(unmigrated_line_in(&env), None);
+        // Only the old folder: still the new one, and the line names the old.
         std::fs::create_dir_all(home.join(".ermine")).unwrap();
-        assert_eq!(ermine_dir_in(&env), home.join(".klugutils/data/ermine"));
-        // KLUG_HOME moves the root; an empty one does not.
+        assert_eq!(ermine_dir_in(&env), new);
+        assert_eq!(
+            unmigrated_line_in(&env),
+            Some(format!(
+                "ermine: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+                home.join(".ermine").display()
+            ))
+        );
+        // ERMINE_DIR set: nothing to say.
+        let own = env.clone().with_var("ERMINE_DIR", tmp.join("own"));
+        assert_eq!(unmigrated_line_in(&own), None);
+        // Both there: the new folder, nothing to say.
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(ermine_dir_in(&env), new);
+        assert_eq!(unmigrated_line_in(&env), None);
+        // KLUG_HOME moves the root, made or not; an empty one does not.
         let root = tmp.join("root");
         let moved = env.clone().with_var("KLUG_HOME", &root);
-        assert_eq!(ermine_dir_in(&moved), home.join(".ermine"));
+        assert_eq!(ermine_dir_in(&moved), root.join("data/ermine"));
         std::fs::create_dir_all(root.join("data/ermine")).unwrap();
         assert_eq!(ermine_dir_in(&moved), root.join("data/ermine"));
         let empty = env.clone().with_var("KLUG_HOME", "");

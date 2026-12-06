@@ -98,9 +98,8 @@ fn log_filter(rust_log: Option<&str>) -> String {
     }
 }
 
-/// Ermine's home directory: `$ERMINE_DIR`, else `~/.klugutils/data/ermine` once that folder
-/// exists, else `~/.ermine` (`ermine_rpc::ermine_dir`, the one rule for the browser and its
-/// clients). Holds `config.toml`, the Chromium profile under `cache/`, logs and sessions.
+/// Ermine's home directory: `$ERMINE_DIR`, else `~/.klugutils/data/ermine`, whether or not
+/// it exists (`ermine_rpc::ermine_dir`, the one rule for the browser and its clients). Holds `config.toml`, the Chromium profile under `cache/`, logs and sessions.
 pub fn ermine_dir() -> PathBuf {
     ermine_rpc::ermine_dir()
 }
@@ -213,6 +212,19 @@ pub fn test_background() -> bool {
     std::env::var_os("ERMINE_TEST_BACKGROUND").is_some()
 }
 
+/// `ermine --hidden`: the browser starts without showing its window and serves RPC
+/// (Pluck's text search with Ermine closed) until something asks for its UI, which shows
+/// the window and runs the start it skipped (`ermine_core::hidden`, `shell::Shell::promote`),
+/// or until it has been idle for a while.
+pub fn hidden_start() -> bool {
+    static HIDDEN: OnceLock<bool> = OnceLock::new();
+    *HIDDEN.get_or_init(|| {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        // The flag spelled out here too, for the interface audit's list of flags.
+        args.iter().any(|a| a == "--hidden") && ermine_core::hidden::requested(&args)
+    })
+}
+
 /// Linux: the login keyring was locked (or missing, or silent) when the browser started
 /// (`secret_service::at_start`). Asking it anything would raise its unlock dialog, so this
 /// run's Chromium profile is a throwaway one (`throwaway_profile`: cookies, site data and
@@ -279,10 +291,9 @@ fn handle_cli_flags() {
         }
         Some("--help" | "-h") => {
             println!(
-                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
+                "ermine {VERSION}\n\nusage: ermine [-f] [--hidden] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  --hidden          start without a window, for RPC (Pluck's text search); the window\n                    shows when something asks for it (`ermine`, `ermine-cli open`),\n                    else Ermine quits after 5 minutes without a request\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
                  While Ermine runs, `ermine URL` opens the URL in it.\n\
-                 ERMINE_DIR overrides the home directory (default ~/.klugutils/data/ermine\n\
-                 once it exists, else ~/.ermine).\n\
+                 ERMINE_DIR overrides the home directory (default ~/.klugutils/data/ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
             );
             std::process::exit(0);
@@ -453,6 +464,12 @@ fn forward_to_running_instance() {
     let Ok(mut client) = ermine_rpc::Client::connect_to(&path) else {
         return;
     };
+    // A hidden start finds Ermine running: that one serves the RPC asked for, and is
+    // neither shown nor given a start page.
+    if hidden_start() {
+        eprintln!("ermine: already running; nothing to start hidden");
+        std::process::exit(0);
+    }
     let _ = client.set_timeout(Some(std::time::Duration::from_secs(10)));
     let (commands, urls): (Vec<String>, Vec<String>) = args
         .into_iter()
@@ -604,13 +621,25 @@ fn main() {
     handle_cli_flags();
     forward_to_running_instance();
     refuse_without_display();
-    if !std::env::args()
+    // Files never moved to ~/.klugutils/data/ermine: asked before the folder is made just
+    // below; said on the terminal now (the detached copy started next finds the folder
+    // made) and logged once the log is up. Ermine carries on with the new folder.
+    let unmigrated = if !std::env::args()
         .nth(1)
         .is_some_and(|a| a.starts_with("--type="))
     {
+        let line = ermine_rpc::unmigrated_line();
+        if let Some(l) = &line
+            && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        {
+            eprintln!("{l}");
+        }
         let _ = make_private_dir(&ermine_dir());
         write_config_template();
-    }
+        line
+    } else {
+        None
+    };
     detach_from_terminal();
     let subprocess = std::env::args()
         .nth(1)
@@ -651,7 +680,15 @@ fn main() {
             "ermine {VERSION} starting (Chromium's own log: {})",
             ermine_dir().join("cache").join("cef").join("cef.log").display()
         );
+        if let Some(line) = unmigrated {
+            tracing::warn!(target: NOTICE, "{line}");
+        }
         startup::begin();
+        // A hidden start opens no page and draws no frame until it is shown.
+        if hidden_start() {
+            tracing::info!(target: NOTICE, "hidden: started without a window");
+            startup::waive(&[startup::Stage::Browser, startup::Stage::Frame]);
+        }
         // A start that never gets its window up ends instead of staying half-started.
         #[cfg(target_os = "linux")]
         startup::watch();
@@ -717,7 +754,9 @@ fn main() {
             // test never takes the user's typing; RPC-driven checks need no activation. Not
             // activating at launch is not enough: something during CEF's start activates a
             // regular app about 4 s in; an accessory app (no Dock icon) stays behind.
-            if test_background() {
+            // A hidden start (`--hidden`) is an accessory app too: no Dock icon, never
+            // active, until it is shown (`mac::become_regular`).
+            if ermine_core::hidden::first_window(hidden_start(), test_background()).accessory {
                 builder.with_activate_ignoring_other_apps(false);
                 builder.with_activation_policy(winit::platform::macos::ActivationPolicy::Accessory);
             }

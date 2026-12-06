@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## v2.2.0 (2026-12-05)
+
+- **The vault's folder is always `~/.klugutils/data/yoink`.** It was used
+  only once it existed, with `~/.yoink` as the fallback, which left
+  machines half in one folder and half in the other. Yoink no longer looks
+  at `~/.yoink` to find the vault (`YOINK_DIR` still wins); when `~/.yoink`
+  was never moved it starts on the new, empty folder and says once on
+  stderr `yoink: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The recovery recipient is read
+  only from `~/.klugutils/recovery.pub`.
+- **`install.sh --migrate` has ended.** It refuses at once, changing
+  nothing, and says `yoink: moving files from the old folder ended with
+  klugutils tag last-migrate. Check out that tag, run ./klug update there,
+  then come back to main.` Every other mode refuses the same way, changing
+  nothing, while `~/.yoink` is a real folder and `~/.klugutils/data/yoink`
+  is missing (`YOINK_DIR` unset): that folder was never moved, and this
+  build would not read it. `scripts/old-folder-test.sh` checks the
+  refusals in seconds, with no build, and `scripts/migrate-test.sh` checks
+  them over a real 1.2.0 vault.
+
 ## v2.1.1 (2026-11-25)
 
 - **Linux: yoink never puts up the keyring's unlock dialog by itself.** A

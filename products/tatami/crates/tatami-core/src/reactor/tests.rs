@@ -3892,13 +3892,12 @@ fn info_shows_a_commands_output_until_a_key_closes_it() {
     let now = Instant::now();
     t.r.set_info_text("cpu\t12%\nplain line\n\n", now);
     let info = t.r.info.as_ref().expect("the sheet is open");
-    assert_eq!(
-        info.rows,
-        vec![
-            ("cpu".to_string(), "12%".to_string()),
-            (String::new(), "plain line".to_string())
-        ]
-    );
+    let rows: Vec<(&str, &str)> = info
+        .rows
+        .iter()
+        .map(|r| (r.label.as_str(), r.value.as_str()))
+        .collect();
+    assert_eq!(rows, [("cpu", "12%"), ("", "plain line")]);
     // It refreshes: the next run is due, and the timer asks for it once.
     let due = info.next.expect("a refresh is scheduled");
     assert!(t.r.next_due().is_some_and(|d| d <= due));
@@ -3917,6 +3916,126 @@ fn info_shows_a_commands_output_until_a_key_closes_it() {
     // Output that arrives after the sheet closed is dropped.
     t.r.set_info_text("late\t1", Instant::now());
     assert!(t.r.info.is_none());
+}
+
+/// An open info sheet for `stats`, refreshed every second, and the time
+/// it opened (its first run went out then).
+fn info_open() -> (T, Instant) {
+    let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    t.r.cfg.info.command = "stats".into();
+    t.r.cfg.info.refresh_ms = 1000;
+    let t0 = Instant::now();
+    let (resp, out) = t.r.handle_request(&["info".to_string()], t0);
+    assert!(resp.ok, "{resp:?}");
+    assert_eq!(runs(&out), 1);
+    (t, t0)
+}
+
+fn runs(out: &[Outcome]) -> usize {
+    out.iter()
+        .filter(|o| matches!(o, Outcome::Info(c) if c == "stats"))
+        .count()
+}
+
+#[test]
+fn info_refreshes_once_a_second_from_the_start_of_each_run() {
+    let (mut t, t0) = info_open();
+    let ms = Duration::from_millis;
+    // A quick command: the next run is due a second after this one
+    // started, not a second after it answered.
+    t.r.set_info_text("cpu\t10%", t0 + ms(300));
+    assert_eq!(t.r.info.as_ref().unwrap().next, Some(t0 + ms(1000)));
+    assert!(t.r.next_due().is_some_and(|d| d <= t0 + ms(1000)));
+    assert_eq!(runs(&t.r.on_timer(t0 + ms(999))), 0);
+    assert_eq!(runs(&t.r.on_timer(t0 + ms(1000))), 1);
+    // A slow one (3 s) is not run again at once, nor twice while it runs.
+    for at in [1500, 2000, 3000, 3900] {
+        assert_eq!(runs(&t.r.on_timer(t0 + ms(at))), 0, "at {at} ms");
+    }
+    t.r.set_info_text("cpu\t20%", t0 + ms(4000));
+    assert_eq!(t.r.info.as_ref().unwrap().next, Some(t0 + ms(4250)));
+    assert_eq!(runs(&t.r.on_timer(t0 + ms(4250))), 1);
+    // `refresh_ms = 0`: once.
+    t.r.cfg.info.refresh_ms = 0;
+    t.r.set_info_text("cpu\t30%", t0 + ms(4500));
+    assert_eq!(t.r.info.as_ref().unwrap().next, None);
+}
+
+#[test]
+fn info_never_runs_while_hidden_and_never_two_at_once() {
+    let (mut t, t0) = info_open();
+    let s = Duration::from_secs;
+    t.r.set_info_text("cpu\t10%", t0 + s(1));
+    t.ok("info");
+    assert!(t.r.info.is_none(), "info toggles the sheet closed");
+    // Hidden: no run is asked for, however long it stays so.
+    for at in 2..60 {
+        assert_eq!(runs(&t.r.on_timer(t0 + s(at))), 0);
+    }
+    // Reopened while a run is out (a hung command): no second run; its
+    // answer, when it comes, is what the sheet shows.
+    let out = t.r.handle_request(&["info".to_string()], t0 + s(60)).1;
+    assert_eq!(runs(&out), 1);
+    t.ok("info");
+    let out = t.r.handle_request(&["info".to_string()], t0 + s(61)).1;
+    assert_eq!(runs(&out), 0, "the first run is still out");
+    assert_eq!(runs(&t.r.on_timer(t0 + s(62))), 0);
+    t.r.set_info_text("cpu\t50%", t0 + s(63));
+    assert_eq!(t.r.info.as_ref().unwrap().rows.len(), 1);
+    // A run that never answers is given up after INFO_LOST and asked again.
+    assert_eq!(runs(&t.r.on_timer(t0 + s(64))), 1);
+    let lost = t0 + s(64) + super::INFO_LOST;
+    assert!(t.r.next_due().is_some_and(|d| d <= lost));
+    assert_eq!(runs(&t.r.on_timer(lost - s(1))), 0);
+    assert_eq!(runs(&t.r.on_timer(lost)), 1);
+}
+
+#[test]
+fn info_keeps_a_history_while_open_and_drops_it_on_close() {
+    let (mut t, t0) = info_open();
+    let s = Duration::from_secs;
+    for i in 0..3u64 {
+        t.r.on_timer(t0 + s(i));
+        t.r.set_info_text(
+            &format!("cpu\t{}%\ndisk\t5 / 10 GiB", 10 * (i + 1)),
+            t0 + s(i),
+        );
+    }
+    let info = t.r.info.as_ref().unwrap();
+    assert_eq!(info.history.samples("cpu"), [0.1, 0.2, 0.3]);
+    let c = t.r.info_content(info);
+    let view = c.info.as_ref().expect("a graphical view");
+    assert_eq!(view.bars.len(), 2);
+    assert_eq!(view.bars[0].history.as_ref().unwrap().samples.len(), 3);
+    assert!(view.bars[1].history.is_none());
+    // The text rows (what macOS draws) are the lines as printed.
+    let rows: Vec<(&str, &str)> = c
+        .rows
+        .iter()
+        .map(|r| (r.key.as_str(), r.desc.as_str()))
+        .collect();
+    assert_eq!(rows, [("cpu", "30%"), ("disk", "5 / 10 GiB")]);
+    // Closed and opened again: the history starts over.
+    t.key(RawKeyEvent::Down {
+        keycode: 0,
+        mods: Mods::default(),
+        repeat: false,
+    });
+    t.drain();
+    assert!(t.r.info.is_none());
+    t.r.handle_request(&["info".to_string()], t0 + s(10));
+    t.r.set_info_text("cpu\t90%", t0 + s(10));
+    let info = t.r.info.as_ref().unwrap();
+    assert_eq!(info.history.samples("cpu"), [0.9]);
+    // Before the first answer the sheet says it is waiting; after an
+    // empty one, that the command printed nothing.
+    t.ok("info");
+    t.r.handle_request(&["info".to_string()], t0 + s(20));
+    let c = t.r.info_content(t.r.info.as_ref().unwrap());
+    assert_eq!(c.rows[0].desc, "…");
+    t.r.set_info_text("\n\n", t0 + s(21));
+    let c = t.r.info_content(t.r.info.as_ref().unwrap());
+    assert_eq!(c.info.unwrap().plain[0].1, "the command printed nothing");
 }
 
 /// Two tiles on workspace 1 and a third alone on workspace 2, shown.

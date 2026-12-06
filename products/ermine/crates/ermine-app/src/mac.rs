@@ -10,7 +10,9 @@
 //! app) and `odoc` (an HTML file opened from Finder). winit's app delegate implements
 //! neither `application:openURLs:` nor `application:openFiles:`, so the handlers are
 //! installed on `NSApplicationWillFinishLaunchingNotification`: after AppKit's defaults,
-//! before it dispatches the launch event (a link that starts Ermine).
+//! before it dispatches the launch event (a link that starts Ermine). A hidden start
+//! (`ermine --hidden`) also takes `rapp`, the reopen event, which shows it, and
+//! [`become_regular`] turns it from an accessory app into a regular one then.
 
 use cef::application_mac::{CefAppProtocol, CrAppControlProtocol, CrAppProtocol};
 use objc2::{
@@ -19,7 +21,10 @@ use objc2::{
     runtime::{AnyObject, Bool, NSObjectProtocol},
     sel,
 };
-use objc2_app_kit::{NSApp, NSApplication, NSApplicationWillFinishLaunchingNotification, NSEvent};
+use objc2_app_kit::{
+    NSApp, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationWillFinishLaunchingNotification, NSEvent,
+};
 use objc2_foundation::{NSString, NSURL};
 use std::cell::Cell;
 
@@ -58,6 +63,15 @@ define_class!(
             if !urls.is_empty() {
                 crate::shell::open_external(urls);
             }
+        }
+
+        /// `aevt`/`rapp`: Ermine opened again (Dock, Finder, `open -a`) while it runs.
+        /// Installed only for a hidden start (`ermine --hidden`), which it shows; a
+        /// normal start keeps AppKit's own handling.
+        #[unsafe(method(ermineReopen:withReplyEvent:))]
+        unsafe fn reopen(&self, _event: &AnyObject, _reply: &AnyObject) {
+            tracing::info!("reopen event");
+            crate::shell::reopened();
         }
 
         /// Cocoa's default `terminate:` calls `exit()` without unwinding the run loop, which
@@ -134,7 +148,30 @@ fn install_open_handlers(app: &ErmineApplication) {
                 forEventClass: four_cc(class),
                 andEventID: four_cc(id)];
         }
+        if crate::hidden_start() {
+            let _: () = msg_send![manager, setEventHandler: app,
+                andSelector: sel!(ermineReopen:withReplyEvent:),
+                forEventClass: four_cc(b"aevt"),
+                andEventID: four_cc(b"rapp")];
+        }
     }
+}
+
+/// A hidden start being shown: from an accessory app (no Dock icon, never active) to a
+/// regular one, and active, as a normal start is. A test instance
+/// (`ERMINE_TEST_BACKGROUND`) stays an accessory app.
+pub fn become_regular() {
+    if crate::test_background() {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApp(mtm);
+    let ok = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    tracing::info!(regular = ok, "hidden: now a regular app");
 }
 
 /// The direct object (`----`) of an open event: the URL string of `GURL`, the file URLs

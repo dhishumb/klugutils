@@ -4,11 +4,13 @@
 //! `run/` in the data dir. macOS doesn't set `XDG_RUNTIME_DIR`, so in
 //! practice that's the path you'll see there.
 //!
-//! The data dir (8.8.0, klug-paths, `kludge_storage::default_data_dir`):
-//! `~/.klugutils/data/kludge` once that folder exists (`klug migrate`, or
-//! `scripts/install.sh --migrate`, renames `~/.kludge` there), else
-//! `~/.kludge`. The socket, the log, `install.json`, `models/`, `slm/`,
-//! `dap/` and the store all move with it.
+//! The data dir (klug-paths, `kludge_storage::default_data_dir`):
+//! `~/.klugutils/data/kludge`, whether or not it exists yet (`klug
+//! migrate`, or `scripts/install.sh --migrate`, renames `~/.kludge` there).
+//! `~/.kludge` is never looked at to decide where the files are; a machine
+//! whose files were never moved gets one line naming it
+//! (`legacy_store::unmigrated_line`). The socket, the log, `install.json`,
+//! `models/`, `slm/`, `dap/` and the store all live in it.
 
 use std::io;
 use std::path::PathBuf;
@@ -35,9 +37,9 @@ pub fn runtime_dir_path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no home directory"))
 }
 
-/// The data dir (8.8.0): `~/.klugutils/data/kludge` once it exists, else
-/// `~/.kludge` (klug-paths' `data_dir`). Not moved by `$KLUDGE_DB_PATH`,
-/// which moves only the store.
+/// The data dir: `~/.klugutils/data/kludge`, whether or not it exists
+/// (klug-paths' `data_dir`). Not moved by `$KLUDGE_DB_PATH`, which moves
+/// only the store.
 pub fn data_dir() -> io::Result<PathBuf> {
     klug_paths::data_dir(klug_paths::Product::Kludge)
         .ok_or_else(|| io::Error::other("no home directory"))

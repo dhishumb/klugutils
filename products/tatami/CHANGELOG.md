@@ -6,6 +6,28 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-05
+
+### Changed
+
+- **Linux: the info sheet draws its numbers.** `alt+i` showed the info command's rows as lines of text, and a column of `34%` and `18.2 / 31.3 GiB` is slow to read at a glance. On Linux the sheet now has a header (the `host` row top left with its uptime under it, the `time` row top right), a bar for every value with a "used / total" pair or a percentage in it (the first pair counts, with or without units, mixed units such as `512M / 2G` converted; the value as printed beside the bar), in the accent colour, amber from 75 % and red from 90 %, a line of the last 60 values under the CPU and RAM bars, kept while the sheet is open and dropped when it closes, and every other row as text at the bottom, in two columns when two fit. The output the shipped `scripts/sysinfo.sh` has always printed reads this way unchanged; a third field on a row (`bar`, `history`, `plain`) says outright what it is, and the script now prints those hints, VRAM and GTT as rows of their own, and the date before the time. macOS shows the same rows as text, as before.
+- **The info command runs once a second, one run at a time.** It ran `refresh_ms` (2000) after the last answer, so a command that took a while ran less often than asked, and opening the sheet again while a slow run was out started a second one beside it. The next run is now due `refresh_ms` after the last one started (never sooner than 250 ms after its answer), the default is 1000, and opening the sheet while a run is out waits for that run's answer instead of starting another; a run that never answers is given up after 15 s. The sheet reads at most 64 KB and 64 rows of output and cuts long lines, so a command that floods its output costs neither memory nor a stuck sheet, a command that fails without printing anything shows its exit status and the first line of its error instead of an empty sheet, and output that is not text is one line saying so instead of a screenful of boxes. A config that sets `refresh_ms` keeps its own value.
+
+## [1.8.0] - 2026-12-05
+
+### Changed
+
+- **Tatami's folders are always under `~/.klugutils/data/tatami`.** `config/`, `state/` and `run/` there were used only once the folder existed, with `~/.config/tatami` (or `~/.tatami`), `~/.local/state/tatami` and `~/.tatami/run` as the fallbacks, which left machines half in one place and half in the other. Tatami no longer looks at the old folders to decide where its config, state and socket are (`TATAMI_CONFIG`, `TATAMI_STATE_DIR`, `TATAMI_SOCK` and `XDG_RUNTIME_DIR` still come first); when they were never moved, tatamid starts on the new, empty folder and logs once `tatami: your files are still in <old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`.
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `tatami: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while one of `~/.config/tatami`, `~/.local/state/tatami` and `~/.tatami` is a real folder and `~/.klugutils/data/tatami` is missing (`TATAMI_CONFIG` and `TATAMI_STATE_DIR` unset): that folder was never moved, and this build would not read it. `scripts/migrate-test.sh` checks the refusals in a scratch HOME in seconds, with no build.
+
+## [1.7.3] - 2026-12-03
+
+### Fixed
+
+- **Linux: the mouse pointer shows over the desktop.** Under tatami the pointer was invisible wherever no window set one of its own (the bare desktop, the gaps between tiles, tatami's own sheet and pill): the root window's pointer is the window manager's to set, dwm sets the arrow at start, and tatami set none, which left the X server's default (nothing at all on Xorg 21). tatamid now puts the ordinary arrow on the root window every time it starts, a hot swap and a restart after a crash included, and a leader drag shows the move or the resize pointer, as dwm's do. It comes from the X server's own cursor font, so the pointer is the classic arrow rather than a desktop theme's. Should the server refuse it, the log says so and nothing else changes.
+- **Linux: Ply opens from a key again.** `"alt+shift+enter" = "exec-and-forget ply-main"` opened nothing: tatami starts programs with their output going to its log file, and Ply takes a bare `ply` writing to a file for a script and refuses it, so the line needed a `>/dev/null 2>&1` that dwm never did. A program a key starts (and one started again to bring back a lost session) now finds its own pid in `TATAMI_LAUNCH_PID`, which Ply (from the release after 3.17.0) takes as a person's launch. What that program starts in turn inherits a pid that is not its own, so a script in a terminal tatami opened is still a script; `tatami exec-and-forget` sent from a shell sets no mark.
+- **Linux: the keyboard comes back when a window that took it by itself goes.** A program may put the keyboard on its own window (Pluck's panel does, to be sure it has it). When that happened after tatami had focused another window, and the program then hid its window, the X server handed the keyboard to the desktop while `_NET_ACTIVE_WINDOW` still named tatami's window, and typing went nowhere until a click or a focus key: the end state of 1.7.2's open case (Pluck's panel closed with Esc). Whenever a window goes and leaves the keyboard on the desktop, tatami now gives it back to the window it holds focused.
+
 ## [1.7.2] - 2026-12-03
 
 ### Fixed

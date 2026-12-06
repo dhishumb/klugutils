@@ -9,7 +9,7 @@ qutebrowser's keys, modes, commands and settings, plus:
 - **Corporate sign-in that works**: Kerberos/NTLM, client certificates, proxies and PAC,
   Entra ID device sign-in on macOS, sign-ins that survive restarts.
 
-Status: 3.7.2, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`). Runs on macOS (Apple
+Status: 3.9.1, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`). Runs on macOS (Apple
 silicon) and Linux (X11; Wayland through XWayland; a Secret Service such as GNOME Keyring
 keeps its keys, and the ⌘ chords are Ctrl+Alt there). `CHANGELOG.md` lists what changed in
 each release.
@@ -18,6 +18,8 @@ each release.
 
 - All of qutebrowser's commands, default bindings and settings, with its tests ported.
 - Hints that reach into web components, dialogs, popovers and dropdowns (`f`, `;p`, `gI`).
+- Lynx-style link keys beside them: Shift+Down/Up highlight the next or previous link,
+  Shift+Right follows it, Shift+Left goes back.
 - Tabs with tiled panes: zoom, promote, break out, move and merge; one window (or several, `window.single = false`) and private tabs.
 - Bookmarks with folders, quickmarks, history with completion, sessions with panes.
 - Caret mode, marks, macros, the which-key sheet and a searchable list of every binding.
@@ -32,9 +34,9 @@ each release.
 
 ```sh
 git clone https://github.com/dhishumb/ermine.git && cd ermine
-git checkout v3.7.2
+git checkout v3.9.1
 ./scripts/install.sh          # builds the release bundle, installs it
-ermine --version              # -> ermine 3.7.2
+ermine --version              # -> ermine 3.9.1
 ```
 
 Prerequisites (Rust, CMake, Ninja; libraries on Linux), upgrading, signing on macOS and
@@ -42,7 +44,7 @@ uninstalling are in [docs/INSTALL.md](docs/INSTALL.md). On macOS, from the relea
 `gh auth login`; Linux builds from source as above):
 
 ```sh
-VERSION=3.7.2
+VERSION=3.9.1
 TRIPLE=aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 tar xzf ermine-${VERSION}-${TRIPLE}.tar.gz && cd ermine-${VERSION}-${TRIPLE}

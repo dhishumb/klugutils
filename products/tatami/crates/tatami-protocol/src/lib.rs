@@ -30,3 +30,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// `+` after the hash when the tree had uncommitted changes, the bare
 /// number outside a git checkout (`build.rs`).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), env!("TATAMI_BUILD_SUFFIX"));
+
+/// In the environment of a program tatamid starts for the person (a
+/// key's `exec-and-forget`, a lost session's program started again):
+/// that program's own pid. Whatever it starts in turn inherits a pid
+/// that is not its own, so "did a key start me?" is "is it my pid (or my
+/// parent's, under a wrapper that did not `exec`)?". Ply reads it: a
+/// bare `ply` with its output going to a file is otherwise taken for a
+/// script's.
+pub const LAUNCH_PID_ENV: &str = "TATAMI_LAUNCH_PID";

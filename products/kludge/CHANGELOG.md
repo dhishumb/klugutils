@@ -6,6 +6,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.11.0] — 2026-12-05
+
+### Changed
+
+- **Kludge's data dir is always `~/.klugutils/data/kludge`.** It was used only once it existed, with `~/.kludge` as the fallback, which left machines half in one folder and half in the other. Now nothing looks at `~/.kludge` to decide where the store, the socket and the logs are (`KLUDGE_DB_PATH` and `XDG_RUNTIME_DIR` still come first); a machine whose `~/.kludge` was never moved starts on the new, empty folder, and the terminal that starts the server (and the server log) says once `kludge: your files are still in ~/.kludge; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`.
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `kludge: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.kludge` is a real folder and `~/.klugutils/data/kludge` is missing (`KLUDGE_DB_PATH` unset): that folder was never moved, and this build would not read it. `scripts/test-migrate.sh` checks the refusals in a scratch HOME in seconds, with no build.
+
 ## [8.10.2] — 2026-11-27
 
 ### Fixed

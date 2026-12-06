@@ -3,8 +3,10 @@
 //! new build that can't read its key, a daemon that doesn't stop or come
 //! back, a store still locked, and the Linux `--upgrade`. The daemon,
 //! its restart and `ply store` are the fake probe's; the installer is a
-//! fake that speaks Ply's `klug-signal:` lines. Nothing here signals a
-//! process or touches the real HOME.
+//! fake that speaks Ply's `klug-signal:` lines. Ply and Pluck are in
+//! `<root>/data/<t>` (moving old folders ended with the `last-migrate`
+//! tag): the restart comes from an `--upgrade` that waits. Nothing here
+//! signals a process or touches the real HOME.
 
 mod common;
 
@@ -13,8 +15,7 @@ use std::rc::Rc;
 use common::*;
 
 /// Ply's installer, faked: with `~/old-plyd` (a running plyd that can't
-/// switch) its --migrate (and, with `~/linux`, its --upgrade) waits: exit
-/// 75 and the signal line. Under KLUG_PLY_RESTART=1 it installs and says
+/// switch) its --upgrade waits: exit 75 and the signal line. Under KLUG_PLY_RESTART=1 it installs and says
 /// whether the new plyd reads the key (`~/key-unreadable`: it can't, and
 /// the previous build stays). `~/order` notes each run.
 const INSTALLER: &str = r#"#!/bin/sh
@@ -23,21 +24,15 @@ name=$(basename "$(pwd)")
 v=$(cat VERSION)
 mode=install
 for a in "$@"; do
-  case "$a" in --upgrade) mode=upgrade ;; --migrate) mode=migrate ;; esac
+  case "$a" in --upgrade) mode=upgrade ;; esac
 done
 echo "$name $mode${KLUG_PLY_RESTART:+ for-restart}" >> "$HOME/order"
 if [ "$name" = ply ] && [ -f "$HOME/old-plyd" ] && [ -z "${KLUG_PLY_RESTART:-}" ] \
-   && { [ "$mode" = migrate ] || [ -f "$HOME/linux" ]; }; then
-  echo "--migrate: the running plyd (pid 4242) can't switch to a new build in place" >&2
+   && [ "$mode" = upgrade ]; then
+  echo "--upgrade: the running plyd (pid 4242) can't switch to a new build in place" >&2
   echo "nothing was changed" >&2
   echo "klug-signal: ply-restart-needed pid=4242 shells=3 why=plyd 1.9.0 predates switching in place (2.0.0)"
   exit 75
-fi
-new="$KLUG_HOME/data/$name"
-if [ "$mode" = migrate ] && [ -d "$HOME/.$name" ] && [ ! -L "$HOME/.$name" ]; then
-  mkdir -p "$KLUG_HOME/data"
-  mv "$HOME/.$name" "$new"
-  if [ "$name" = ply ]; then date +%s > "$new/migrated-at"; ln -s "$new" "$HOME/.ply"; fi
 fi
 mkdir -p target/release "$HOME/bin"
 echo built > "target/release/$name"
@@ -62,7 +57,6 @@ binaries = ["~/bin/ply"]
 version = ["~/bin/ply", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-build = ["sh", "-c", "mkdir -p target && echo built > target/built"]
 apps = ["$APP_DIR/Plyterm.app"]
 config = ["~/.ply/config.toml", "~/.ply", "$KLUG_HOME/data/ply/config.toml", "$KLUG_HOME/data/ply"]
 
@@ -73,12 +67,12 @@ binaries = ["~/bin/pluck"]
 version = ["~/bin/pluck", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-build = ["sh", "-c", "mkdir -p target && echo built > target/built"]
 config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json", "$KLUG_HOME/data/pluck"]
 "#;
 
-/// The work Mac of 2026-12-02: Ply and Pluck at their pins in their old
-/// folders, and a plyd that can't switch in place holding three shells.
+/// The work Mac: Ply below its pin and Pluck at its pin, both in
+/// `<root>/data/<t>`, and a plyd that can't switch in place holding three
+/// shells.
 fn work_mac() -> Fixture {
     let mut f = Fixture::with_installer(
         MANIFEST,
@@ -87,9 +81,9 @@ fn work_mac() -> Fixture {
     );
     f.set_env("KLUG_SCRATCH", "1");
     let h = f.home().to_path_buf();
-    write(&h.join(".ply/config.toml"), "ply = 1\n");
-    write(&h.join(".pluck/config.json"), "{}\n");
-    f.outside("ply", "3.16.2");
+    write(&f.ctx.klug_home.join("data/ply/config.toml"), "ply = 1\n");
+    write(&f.ctx.klug_home.join("data/pluck/config.json"), "{}\n");
+    f.outside("ply", "3.15.0");
     f.outside("pluck", "3.38.4");
     write(&h.join("old-plyd"), "4242\n");
     // The restart: the old plyd goes, a new one comes up.
@@ -137,16 +131,10 @@ fn yes_installs_proves_restarts_checks_and_moves_ply() {
         out.contains("ply: the running Ply is too old to switch to the new build while it runs (plyd pid 4242: plyd 1.9.0 predates switching in place (2.0.0)).\n  It holds 3 shells. Restarting Ply ends the programs running in its panes;\n  sessions, layouts and scrollback come back from disk.\nRestart Ply now (ends 3 shells)? [y/N] "),
         "{out}"
     );
-    // Install with the proof first, the restart only after it, then the
-    // refused --migrate again.
+    // Install with the proof first, the restart only after it.
     assert_eq!(
         order(&f),
-        [
-            "ply migrate",
-            "ply upgrade for-restart",
-            "ply migrate",
-            "pluck migrate"
-        ],
+        ["ply upgrade", "ply upgrade for-restart"],
         "{out}"
     );
     assert_eq!(
@@ -169,17 +157,10 @@ fn yes_installs_proves_restarts_checks_and_moves_ply() {
         out.contains("  ok: plyd is up; the session state is open (3 sessions (/h/.ply/state.db))"),
         "{out}"
     );
-    assert!(
-        out.contains("  ply: its --migrate again, on the restarted daemon"),
-        "{out}"
-    );
     assert!(f.ctx.klug_home.join("data/ply/config.toml").is_file());
     let end = ending(&out);
-    assert_eq!(
-        end,
-        "== klug update: the end\n  ply      ok 3.16.2, moved into the new layout\n  pluck    ok 3.38.4, moved into the new layout\nnext: nothing more to do\n",
-        "{out}"
-    );
+    assert!(end.contains("  ply      ok 3.16.2\n"), "{end}");
+    assert!(end.ends_with("next: nothing more to do\n"), "{end}");
     // klug report finds the ending afterwards.
     let rep = f.ok(&["report"]);
     assert!(rep.contains("its ending:\n  "), "{rep}");
@@ -203,19 +184,13 @@ fn no_ends_no_shell_and_says_to_do_it_under_klug() {
         "{out}"
     );
     assert!(f.fake.actions().is_empty(), "{:?}", f.fake.actions());
-    // Ply waits; the others went on.
-    assert_eq!(order(&f), ["ply migrate", "pluck migrate"], "{out}");
-    assert!(f.home().join(".ply").is_dir());
-    assert!(f.ctx.klug_home.join("data/pluck/config.json").is_file());
+    // Ply waits.
+    assert_eq!(order(&f), ["ply upgrade"], "{out}");
     let end = ending(&out);
     assert!(
         end.contains(
             "  ply      waiting: the running Ply must restart (ends 3 shells); not done\n"
         ),
-        "{end}"
-    );
-    assert!(
-        end.contains("  pluck    ok 3.38.4, moved into the new layout\n"),
         "{end}"
     );
     assert!(
@@ -236,7 +211,7 @@ fn no_ends_no_shell_and_says_to_do_it_under_klug() {
 fn away_from_a_terminal_nothing_is_asked_or_restarted() {
     let f = work_mac();
     f.answer(&["yes"]);
-    let (code, out) = f.klug(&["migrate", "--allow-unreleased"]);
+    let (code, out) = f.klug(&["update"]);
     assert_eq!(code, 0, "{out}");
     assert!(
         out.contains("  klug is not at a terminal, so it asks nothing and ends no shell.\n"),
@@ -250,12 +225,12 @@ fn away_from_a_terminal_nothing_is_asked_or_restarted() {
     );
     assert!(f.fake.actions().is_empty(), "{:?}", f.fake.actions());
     assert!(
-        out.contains("To do it: run `./klug migrate` again at a terminal and answer yes."),
+        out.contains("To do it: run `./klug update` again at a terminal and answer yes."),
         "{out}"
     );
     assert!(
         ending(&out).ends_with(
-            "next: ./klug migrate   (at a terminal outside Ply; answer yes to restart Ply)\n"
+            "next: ./klug update   (at a terminal outside Ply; answer yes to restart Ply)\n"
         ),
         "{out}"
     );
@@ -300,17 +275,13 @@ fn a_new_build_that_cant_read_the_key_restarts_nothing() {
     assert!(f.fake.actions().is_empty(), "{:?}", f.fake.actions());
     assert_eq!(
         order(&f),
-        ["ply migrate", "ply upgrade for-restart"],
+        ["ply upgrade", "ply upgrade for-restart"],
         "{out}"
     );
     assert!(f.home().join("old-plyd").exists());
     let end = ending(&out);
     assert!(
         end.contains("  ply      FAILED: the new plyd can't read the session state's key, so nothing was restarted; every shell still runs, and the previous build is back (log: "),
-        "{end}"
-    );
-    assert!(
-        end.contains("  pluck    not run: ply failed first\n"),
         "{end}"
     );
     assert!(
@@ -358,7 +329,7 @@ fn a_daemon_that_doesnt_stop_or_come_back_is_said_plainly() {
     );
     let end = ending(&out);
     assert!(
-        end.contains("  ply      FAILED: plyd did not come back after the restart; the sessions are safe on disk in ~/.ply (log: "),
+        end.contains(&format!("  ply      FAILED: plyd did not come back after the restart; the sessions are safe on disk in {}/data/ply (log: ", f.ctx.klug_home.display())),
         "{end}"
     );
     assert!(
@@ -409,12 +380,12 @@ fn a_locked_store_gets_one_unlock() {
     assert_eq!(code, 1, "{out}");
     assert_eq!(
         order(&f),
-        ["ply migrate", "ply upgrade for-restart"],
+        ["ply upgrade", "ply upgrade for-restart"],
         "{out}"
     );
     let end = ending(&out);
     assert!(
-        end.contains("  ply      FAILED: Ply restarted on the new build, but its session state is still locked; the sessions are safe on disk in ~/.ply (log: "),
+        end.contains(&format!("  ply      FAILED: Ply restarted on the new build, but its session state is still locked; the sessions are safe on disk in {}/data/ply (log: ", f.ctx.klug_home.display())),
         "{end}"
     );
     assert!(
@@ -427,16 +398,10 @@ fn a_locked_store_gets_one_unlock() {
 
 #[test]
 fn on_linux_a_waiting_upgrade_is_the_restart_too() {
-    // Ply already moved; its --upgrade waits for the old daemon (Linux).
+    // The same on Linux: its --upgrade waits for the old daemon.
     let mut f = work_mac();
     f.ctx.os = "linux".to_string();
     let h = f.home().to_path_buf();
-    std::fs::remove_dir_all(h.join(".ply")).unwrap();
-    std::fs::remove_dir_all(h.join(".pluck")).unwrap();
-    write(&f.ctx.klug_home.join("data/ply/config.toml"), "ply = 1\n");
-    write(&f.ctx.klug_home.join("data/pluck/config.json"), "{}\n");
-    f.outside("ply", "3.15.0");
-    write(&h.join("linux"), "");
     store_says(&f, "status", OPEN);
     f.set_env("XDG_RUNTIME_DIR", &h.join("run").display().to_string());
     f.terminal(true);

@@ -25,6 +25,9 @@ pub(crate) enum Answer {
     Out(Vec<u8>),
     /// Sleep this many seconds, then print.
     Slow(u32, Vec<u8>),
+    /// 3.40.0: say this on stderr and exit with this code (as gh does for
+    /// an HTTP error).
+    Fail(i32, String),
 }
 
 /// A fake `gh`: a `/bin/sh` script that appends `GH_HOST|args` to
@@ -42,9 +45,10 @@ impl FakeGh {
         let dir = crate::paths::test_dir(name);
         let mut arms = String::new();
         for (i, (pat, a)) in routes.iter().enumerate() {
-            let (sleep, bytes) = match a {
-                Answer::Out(b) => (0, b),
-                Answer::Slow(s, b) => (*s, b),
+            let (sleep, bytes, fail) = match a {
+                Answer::Out(b) => (0, b.clone(), None),
+                Answer::Slow(s, b) => (*s, b.clone(), None),
+                Answer::Fail(code, e) => (0, e.as_bytes().to_vec(), Some(*code)),
             };
             std::fs::write(dir.join(format!("a{i}")), bytes).unwrap();
             let pat = match pat.strip_suffix('*') {
@@ -56,7 +60,11 @@ impl FakeGh {
             } else {
                 String::new()
             };
-            arms.push_str(&format!("  {pat}) {wait}cat \"$d/a{i}\"; exit 0;;\n"));
+            let answer = match fail {
+                Some(code) => format!("cat \"$d/a{i}\" >&2; exit {code}"),
+                None => format!("cat \"$d/a{i}\"; exit 0"),
+            };
+            arms.push_str(&format!("  {pat}) {wait}{answer};;\n"));
         }
         let gh = dir.join("gh");
         std::fs::write(
@@ -72,19 +80,29 @@ impl FakeGh {
         FakeGh { dir }
     }
 
-    fn bin(&self) -> PathBuf {
+    pub(crate) fn bin(&self) -> PathBuf {
         self.dir.join("gh")
     }
 
     /// Each call's arguments (the host checked: github.com).
     pub(crate) fn calls(&self) -> Vec<String> {
+        self.calls_on()
+            .into_iter()
+            .map(|(host, args)| {
+                assert_eq!(host, "github.com", "GH_HOST on every call");
+                args
+            })
+            .collect()
+    }
+
+    /// Each call's `GH_HOST` and arguments.
+    pub(crate) fn calls_on(&self) -> Vec<(String, String)> {
         std::fs::read_to_string(self.dir.join("calls.log"))
             .unwrap_or_default()
             .lines()
             .map(|l| {
                 let (host, args) = l.split_once('|').unwrap();
-                assert_eq!(host, "github.com", "GH_HOST on every call");
-                args.to_string()
+                (host.to_string(), args.to_string())
             })
             .collect()
     }
@@ -107,6 +125,9 @@ fn out(s: &str) -> Answer {
 pub(crate) fn folder_routes(slug: &str, at: &str, tree: &str) -> Vec<(String, Answer)> {
     let v: serde_json::Value = serde_json::from_str(tree).unwrap();
     let all = v["tree"].as_array().unwrap();
+    // The top answers with the tree's own sha (unreleased: a fetched copy
+    // is kept under it); a folder's is not read.
+    let top_sha = v["sha"].as_str().unwrap_or("0").to_string();
     let below = |folder: &str| -> String {
         let kids: Vec<serde_json::Value> = all
             .iter()
@@ -121,7 +142,12 @@ pub(crate) fn folder_routes(slug: &str, at: &str, tree: &str) -> Vec<(String, An
                 e
             })
             .collect();
-        serde_json::json!({ "sha": "0", "tree": kids, "truncated": false }).to_string()
+        let sha = if folder.is_empty() {
+            top_sha.as_str()
+        } else {
+            "0"
+        };
+        serde_json::json!({ "sha": sha, "tree": kids, "truncated": false }).to_string()
     };
     let mut v = vec![(format!("api repos/{slug}/git/trees/{at}"), out(&below("")))];
     for e in all.iter().filter(|e| e["type"] == "tree") {
@@ -914,6 +940,554 @@ fn search_waits_for_a_pause_and_never_runs_two_gh_at_once() {
     assert!(tags(&rows).last().unwrap().ends_with("private"));
 }
 
+// ───────── 3.40.0: `/words` searches inside the files (GitHub's code search) ─────────
+
+/// GitHub's documented `search/code` answer with text matches (spec, not
+/// a live read: no real GitHub from tests).
+const CODE: &str = include_str!("testdata/gh-spec-api-search-code.json");
+/// The code search the fake `gh` answers (any words).
+const CODE_ROUTE: &str = "api -X GET search/code *";
+/// axum/src/routing/mod.rs with `route_layer` on line 5.
+const MOD_RS: &str = "//! Routing\n\nuse x;\n\npub fn route_layer() {}\n";
+
+/// tokio-rs/axum at main, loaded, GitHub's code search answering `code`
+/// (and mod.rs holding `route_layer` on line 5).
+#[cfg(unix)]
+fn axum_code(name: &str, code: Answer) -> (ReposSource, usize, FakeGh) {
+    let mut routes = vec![
+        (CODE_ROUTE.to_string(), code),
+        (
+            format!("api repos/tokio-rs/axum/contents/axum/src/routing/mod.rs?ref=main{RAW}"),
+            out(MOD_RS),
+        ),
+    ];
+    routes.extend(axum_routes());
+    let gh = FakeGh::new(name, routes);
+    let (mut r, _) = source(Some(&gh), None);
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r, &[t]);
+    (r, t, gh)
+}
+
+/// The code searches `gh` was asked for.
+#[cfg(unix)]
+fn code_calls(gh: &FakeGh) -> Vec<String> {
+    gh.calls_on()
+        .into_iter()
+        .map(|(_, a)| a)
+        .filter(|c| c.contains("search/code"))
+        .collect()
+}
+
+/// Visit `path` with `q` until `done` (5 s at most).
+fn visit_until(
+    r: &mut ReposSource,
+    path: &[usize],
+    q: &str,
+    mut done: impl FnMut(&ReposSource) -> bool,
+) {
+    let t = Instant::now();
+    while !done(r) && t.elapsed() < Duration::from_secs(5) {
+        r.visit(path, q, &wake());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Visit `path` with `q` for `PAUSE` and a little more: long enough for
+/// a search that would start to have started (its `gh` logged).
+fn linger(r: &mut ReposSource, path: &[usize], q: &str) {
+    let t = Instant::now();
+    while t.elapsed() < PAUSE + Duration::from_millis(300) {
+        r.visit(path, q, &wake());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether the code search's answer for `words` is in.
+fn answered(words: &str) -> impl Fn(&ReposSource) -> bool + '_ {
+    move |r: &ReposSource| r.code.as_ref().is_some_and(|c| c.words == words)
+}
+
+fn hints(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|r| match r {
+            Row::Node { hint, .. } => hint.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+/// `/words` in a repository: nothing under 3 characters or before the
+/// pause; then one `gh api -X GET search/code` with the repository's
+/// qualifier and the text-match type, a row per file with the line that
+/// matched, the preview pane's fragments; no path list; clearing the
+/// field gives the tree back and runs nothing.
+#[cfg(unix)]
+#[test]
+fn a_slash_searches_inside_the_files_on_github_after_a_pause() {
+    let (mut r, t, gh) = axum_code("repos-code", out(CODE));
+    let w = wake();
+    let before = gh.calls().len();
+    assert_eq!(r.search_tip(&[t]), Some(REPO_TIP));
+    assert_eq!(
+        r.search_tip(&[]),
+        Some(LIST_TIP),
+        "unreleased: on the list, inside the highlighted repository"
+    );
+    // Under 3 characters after the `/` (a `repo:` typed not counted):
+    // nothing, however long.
+    for q in ["/ro", "/", "/ repo:other/x"] {
+        linger(&mut r, &[t], q);
+        assert_eq!(
+            texts(&r.rows_at(&[t], 0, q)),
+            ["(type 3 letters or more after / to search inside tokio-rs/axum's files)"],
+            "{q}"
+        );
+    }
+    assert!(code_calls(&gh).is_empty());
+    // Typed on: still nothing before the pause (watched for half of it).
+    let t0 = Instant::now();
+    while t0.elapsed() < PAUSE / 2 {
+        r.visit(&[t], "/route_layer", &w);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(code_calls(&gh).is_empty(), "no search before the pause");
+    assert_eq!(
+        texts(&r.rows_at(&[t], 0, "/route_layer")),
+        ["(searching inside the files on GitHub…)"]
+    );
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[t], "/route_layer", answered("route_layer"));
+    assert_eq!(
+        code_calls(&gh),
+        [
+            "api -X GET search/code -f q=route_layer repo:tokio-rs/axum -f per_page=30 \
+          -H Accept: application/vnd.github.text-match+json"
+        ]
+    );
+    assert_eq!(
+        gh.calls().len(),
+        before + 1,
+        "the code search only: the open ref is the default branch, and no path list"
+    );
+    assert_eq!(tree_calls(&gh.calls()).1, 0, "nothing indexed");
+    assert_eq!(r.busy_note(&[t], "/route_layer"), None);
+    let rows = r.rows_at(&[t], 0, "/route_layer");
+    assert_eq!(
+        texts(&rows),
+        [
+            "axum/src/routing/mod.rs",
+            "axum/src/docs/routing/route_layer.md",
+            "axum/src/routing/tests/route_layer_tests.rs",
+            "(3 of 41 files shown · type more to narrow it)",
+        ]
+    );
+    assert_eq!(
+        hints(&rows)[..3],
+        [
+            "pub fn route_layer<L>(self, layer: L) -> Self",
+            "Use `Router::Route_Layer` to add middleware",
+            "(its path matched)",
+        ]
+    );
+    assert_eq!(tags(&rows)[..3], ["", "", ""], "from the open ref");
+    // The row: its folder dim, the match in the accent.
+    let m = id(&rows[0]);
+    let (text, hint) = r.row_spans(m, "", "", 80).unwrap();
+    assert_eq!(
+        (text[0].text.as_str(), text[0].dim, text[1].text.as_str()),
+        ("axum/src/routing/", true, "mod.rs")
+    );
+    assert!(
+        hint.iter()
+            .any(|s| s.text == "route_layer" && s.tone == Tone::Key)
+    );
+    // The preview pane: every fragment, the matches in the accent, `⋯`
+    // between them, no line numbers.
+    assert!(r.is_hit(m) && !r.is_hit(id(&rows[3])) && !r.is_hit(INFO_ID));
+    let p = r.hit_preview(m).unwrap();
+    assert!(p.bare);
+    assert_eq!(
+        (p.symbol.as_str(), p.kind.as_str()),
+        ("mod.rs", "axum/src/routing")
+    );
+    let lines: Vec<String> = p
+        .lines
+        .iter()
+        .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "    #[track_caller]",
+            "    pub fn route_layer<L>(self, layer: L) -> Self",
+            "    where",
+            "⋯",
+            "/// Größe: route_layer wraps only the routes",
+            "fn wrap() {}",
+        ]
+    );
+    let lit = p
+        .lines
+        .iter()
+        .flatten()
+        .filter(|s| s.tone == Tone::Key)
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(lit, ["route_layer", "route_layer"]);
+    let m = crate::platform::MOD_LABEL;
+    assert_eq!(
+        r.keys(&[t], Some(&rows[0])),
+        [
+            "Enter preview".to_string(),
+            format!("{m}c copy"),
+            format!("{m}p link"),
+            "Shift+Enter on GitHub".into()
+        ]
+    );
+    // The same words again: asked nothing.
+    linger(&mut r, &[t], "/route_layer");
+    assert_eq!(code_calls(&gh).len(), 1);
+    // Cleared: the tree as it was, and nothing runs.
+    linger(&mut r, &[t], "");
+    assert_eq!(texts(&r.rows_at(&[t], 0, ""))[0], "assets/");
+    assert_eq!(gh.calls().len(), before + 1);
+    // Ctrl+r asks again, once.
+    r.reload(&[t]);
+    settle(&mut r, &[t]);
+    visit_until(&mut r, &[t], "/route_layer", answered("route_layer"));
+    assert_eq!(code_calls(&gh).len(), 2);
+}
+
+/// Enter on a file found previews it as the tree's file does, at the
+/// first line holding the match; Ctrl+c, Ctrl+p and Shift+Enter (at that
+/// line) work on it.
+#[cfg(unix)]
+#[test]
+fn enter_on_a_code_search_file_previews_it_at_the_line_that_matched() {
+    let (mut r, t, gh) = axum_code("repos-code-enter", out(CODE));
+    r.visit(&[t], "/route_layer", &wake());
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[t], "/route_layer", answered("route_layer"));
+    let rows = r.rows_at(&[t], 0, "/route_layer");
+    let m = id(&rows[0]);
+    assert_eq!(r.activate(&rows[0]), Action::Detail(m));
+    assert_eq!(r.activate(&rows[3]), Action::Nothing, "a note");
+    let d = preview(&mut r, m);
+    assert_eq!(d.title, "mod.rs");
+    assert!(matches!(&d.body, Body::Text { text, .. } if text == MOD_RS));
+    assert!(
+        gh.calls().contains(&format!(
+            "api repos/tokio-rs/axum/contents/axum/src/routing/mod.rs?ref=main{RAW}"
+        )),
+        "fetched as the tree's file is"
+    );
+    let cv = r.code_view(m).expect("text is code");
+    assert_eq!(
+        (cv.file.as_str(), cv.hit, cv.lines),
+        ("axum/src/routing/mod.rs", 5, 5)
+    );
+    assert_eq!(cv.label, "tokio-rs/axum/axum/src/routing/mod.rs");
+    assert_eq!(
+        cv.link.as_deref(),
+        Some("https://raw.githubusercontent.com/tokio-rs/axum/main/axum/src/routing/mod.rs")
+    );
+    assert_eq!(r.detail_keys(m).len(), 2);
+    assert_eq!(
+        r.page_op(m, &[t]),
+        Some(browser::Op::Page {
+            url: "https://github.com/tokio-rs/axum/blob/main/axum/src/routing/mod.rs#L5".into(),
+            to: Where::Pane
+        })
+    );
+    // Its text, from the preview (no call).
+    let n = gh.calls().len();
+    assert_eq!(
+        r.copy_contents(m, &wake()),
+        Some(format!("copied mod.rs ({} B)", MOD_RS.len()))
+    );
+    assert_eq!(gh.calls().len(), n);
+    assert_eq!(
+        r.copy_link(m).as_deref(),
+        Some("copied https://raw.githubusercontent.com/tokio-rs/axum/main/axum/src/routing/mod.rs")
+    );
+    // A file found by its path only opens at its top.
+    let only = id(&rows[2]);
+    assert_eq!(r.activate(&rows[2]), Action::Detail(only));
+    assert!(r.hit_preview(only).is_some());
+    // Not marked or saved from here.
+    assert!(!r.is_entry(&rows[0]));
+}
+
+/// A newer text cancels the code search running and starts once it has
+/// ended; the top's search waits for a code search's process too: never
+/// two `gh` at once.
+#[cfg(unix)]
+#[test]
+fn a_newer_code_search_cancels_the_one_running_and_never_two_gh_run() {
+    let mut routes = vec![
+        (
+            CODE_ROUTE.to_string(),
+            Answer::Slow(1, CODE.as_bytes().to_vec()),
+        ),
+        (
+            "search repos --json *".into(),
+            Answer::Out(FOUND.as_bytes().to_vec()),
+        ),
+    ];
+    routes.extend(axum_routes());
+    let gh = FakeGh::new("repos-code-newer", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r, &[t]);
+    let w = wake();
+    r.visit(&[t], "/route", &w);
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    r.visit(&[t], "/route", &w);
+    let t0 = Instant::now();
+    while code_calls(&gh).is_empty() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A newer text while it runs: cancelled, and the new one starts only
+    // once it has ended.
+    r.visit(&[t], "/route_layer", &w);
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    let mut saw_older = false;
+    visit_until(&mut r, &[t], "/route_layer", |r| {
+        let words = r.code.as_ref().map(|c| c.words.as_str());
+        saw_older |= words == Some("route");
+        words == Some("route_layer")
+    });
+    assert!(
+        !saw_older,
+        "the older search was cancelled: its answer is dropped"
+    );
+    let calls = code_calls(&gh);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("q=route repo:tokio-rs/axum"));
+    assert!(calls[1].contains("q=route_layer repo:tokio-rs/axum"));
+    assert_eq!(r.code.as_ref().unwrap().words, "route_layer");
+    // A code search running, then the top's: it waits for it to end.
+    r.visit(&[t], "/router", &w);
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    r.visit(&[t], "/router", &w);
+    let t0 = Instant::now();
+    while code_calls(&gh).len() < 3 && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.visit(&[], "axum", &w);
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(5) {
+        r.visit(&[], "axum", &w);
+        if r.found.as_ref().is_some_and(|(q, _)| q == "axum") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(r.found.as_ref().is_some_and(|(q, _)| q == "axum"));
+    assert_eq!(r.peak.load(Ordering::SeqCst), 1, "never two gh at once");
+    // Left with nothing typed: nothing more runs.
+    let n = gh.calls().len();
+    linger(&mut r, &[t], "");
+    assert_eq!(gh.calls().len(), n);
+}
+
+/// GitHub's rate limit is one quiet row; nothing retries by itself, and
+/// no other code search starts for `CODE_HOLD`; then what was typed runs
+/// once. The tree stays usable throughout.
+#[cfg(unix)]
+#[test]
+fn githubs_rate_limit_is_one_quiet_row_and_nothing_retries() {
+    let limit = "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n".to_string();
+    let (mut r, t, gh) = axum_code("repos-code-limit", Answer::Fail(1, limit));
+    let w = wake();
+    r.visit(&[t], "/route_layer", &w);
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[t], "/route_layer", answered("route_layer"));
+    let row = format!("({CODE_LIMIT_ROW})");
+    assert_eq!(
+        texts(&r.rows_at(&[t], 0, "/route_layer")),
+        std::slice::from_ref(&row)
+    );
+    assert!(r.code_hold.is_some_and(|h| h > Instant::now()));
+    linger(&mut r, &[t], "/route_layer");
+    assert_eq!(code_calls(&gh).len(), 1, "nothing retries");
+    // Other words while held: none runs, the same row.
+    linger(&mut r, &[t], "/router");
+    assert_eq!(code_calls(&gh).len(), 1, "held");
+    assert_eq!(texts(&r.rows_at(&[t], 0, "/router")), [row]);
+    // The tree is as it was.
+    assert_eq!(texts(&r.rows_at(&[t], 0, ""))[0], "assets/");
+    // The hold over: what was typed runs, once.
+    r.code_hold = Some(Instant::now());
+    visit_until(&mut r, &[t], "/router", answered("router"));
+    r.visit(&[t], "/router", &w);
+    assert_eq!(code_calls(&gh).len(), 2);
+}
+
+/// Any other failure is one dim row too: no `gh`, no login, a search
+/// GitHub refuses; the tree stays.
+#[cfg(unix)]
+#[test]
+fn a_failed_code_search_is_one_quiet_row_and_the_tree_stays() {
+    let logged_out = include_str!("testdata/gh-spec-not-logged-in-stderr.txt").to_string();
+    for (name, answer, want) in [
+        (
+            "repos-code-login",
+            Answer::Fail(4, logged_out),
+            "gh isn't logged in to github.com · run gh auth login --hostname github.com",
+        ),
+        (
+            "repos-code-422",
+            Answer::Fail(1, "gh: Validation Failed (HTTP 422)\n".into()),
+            "GitHub won't search this repository's code (not indexed yet, or the words were refused)",
+        ),
+        (
+            "repos-code-junk",
+            Answer::Out(b"<html>".to_vec()),
+            "gh: couldn't read gh's answer (expected value at line 1 column 1)",
+        ),
+    ] {
+        let (mut r, t, _gh) = axum_code(name, answer);
+        r.visit(&[t], "/route_layer", &wake());
+        std::thread::sleep(PAUSE + Duration::from_millis(50));
+        visit_until(&mut r, &[t], "/route_layer", answered("route_layer"));
+        let mut rows = vec![format!("({want})")];
+        if name == "repos-code-422" {
+            // Unreleased: what GitHub won't search can be searched in a
+            // clone (no fetch here: no cache).
+            rows.push("(clone it under ~/source and /word searches your clone instead)".into());
+        }
+        assert_eq!(texts(&r.rows_at(&[t], 0, "/route_layer")), rows, "{name}");
+        assert_eq!(texts(&r.rows_at(&[t], 0, ""))[0], "assets/", "{name}");
+    }
+    // No `gh` at all: the row that says what to run, and no search.
+    let (mut r, _) = source(None, None);
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    let (entries, _) = github::parse_tree(TREE).unwrap();
+    r.opened.insert(
+        t,
+        Opened {
+            stage: Stage::Ready {
+                tree: Arc::new(Tree::new("tokio-rs", "axum", "main", entries, false)),
+                at: Instant::now(),
+            },
+            ..Opened::new()
+        },
+    );
+    r.visit(&[t], "/route_layer", &wake());
+    assert_eq!(
+        texts(&r.rows_at(&[t], 0, "/route_layer")),
+        ["(gh isn't installed · brew install gh, then gh auth login --hostname github.com)"]
+    );
+}
+
+/// GitHub searches the default branch only: at another ref the rows say
+/// where they are from (the default branch asked once, then kept) and the
+/// file opens there; when the default branch can't be had, a note says
+/// it may not be the open ref.
+#[cfg(unix)]
+#[test]
+fn at_another_ref_the_results_say_they_are_from_the_default_branch() {
+    let mut routes = vec![(CODE_ROUTE.to_string(), out(CODE))];
+    routes.extend(folder_routes("tokio-rs/axum", "v0.8.0", TREE));
+    routes.extend(axum_routes());
+    let gh = FakeGh::new("repos-code-ref", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    let l = r
+        .open_typed("https://github.com/tokio-rs/axum/tree/v0.8.0")
+        .unwrap();
+    settle(&mut r, &[l]);
+    assert_eq!(r.crumbs(&[l]), ["Repos", "tokio-rs/axum @ v0.8.0 /"]);
+    r.visit(&[l], "/route_layer", &wake());
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[l], "/route_layer", answered("route_layer"));
+    let rows = r.rows_at(&[l], 0, "/route_layer");
+    assert_eq!(tags(&rows)[..3], ["@ main", "@ main", "@ main"]);
+    assert_eq!(
+        texts(&rows).last().unwrap(),
+        "(from main, the default branch: GitHub searches only that one, not v0.8.0)"
+    );
+    // The file opens at the branch searched.
+    preview(&mut r, id(&rows[0]));
+    assert!(
+        gh.calls().contains(
+            &"api repos/tokio-rs/axum/contents/axum/src/routing/mod.rs?ref=main -H Accept: \
+              application/vnd.github.raw"
+                .to_string()
+        ),
+        "{:?}",
+        gh.calls()
+    );
+    // Another search: the default branch is not asked again.
+    r.visit(&[l], "/routing", &wake());
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[l], "/routing", answered("routing"));
+    let asked = gh
+        .calls()
+        .iter()
+        .filter(|c| *c == "api repos/tokio-rs/axum")
+        .count();
+    assert_eq!(asked, 1, "{:?}", gh.calls());
+    // The default branch not to be had: the note says it may not be this.
+    let mut routes = vec![
+        (
+            "api repos/tokio-rs/axum".to_string(),
+            Answer::Fail(1, "gh: Server Error (HTTP 502)\n".into()),
+        ),
+        (CODE_ROUTE.to_string(), out(CODE)),
+    ];
+    routes.extend(folder_routes("tokio-rs/axum", "v0.8.0", TREE));
+    let gh = FakeGh::new("repos-code-ref-unknown", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    let l = r
+        .open_typed("https://github.com/tokio-rs/axum/tree/v0.8.0")
+        .unwrap();
+    settle(&mut r, &[l]);
+    r.visit(&[l], "/route_layer", &wake());
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[l], "/route_layer", answered("route_layer"));
+    let rows = r.rows_at(&[l], 0, "/route_layer");
+    assert_eq!(tags(&rows)[0], "");
+    assert_eq!(
+        texts(&rows).last().unwrap(),
+        "(GitHub searches only the default branch, which may not be v0.8.0)"
+    );
+}
+
+/// An Enterprise host: the code search goes to it as every call does
+/// (`GH_HOST`), with the same arguments.
+#[cfg(unix)]
+#[test]
+fn a_code_search_goes_to_the_settings_host() {
+    let mut routes = vec![(CODE_ROUTE.to_string(), out(CODE))];
+    routes.extend(axum_routes());
+    let gh = FakeGh::new("repos-code-host", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    r.set_github("github.work.example", &[]);
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r, &[t]);
+    r.visit(&[t], "/route_layer", &wake());
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(&mut r, &[t], "/route_layer", answered("route_layer"));
+    let calls = gh.calls_on();
+    assert!(calls.len() >= 3, "{calls:?}");
+    assert!(
+        calls.iter().all(|(h, _)| h == "github.work.example"),
+        "GH_HOST on every call: {calls:?}"
+    );
+    assert_eq!(
+        calls.last().unwrap().1,
+        "api -X GET search/code -f q=route_layer repo:tokio-rs/axum -f per_page=30 \
+         -H Accept: application/vnd.github.text-match+json"
+    );
+    assert_eq!(
+        texts(&r.rows_at(&[t], 0, "/route_layer"))[0],
+        "axum/src/routing/mod.rs"
+    );
+}
+
 /// tokio-rs/axum with `marks` (paths, each marked in the folder `base`).
 #[cfg(unix)]
 fn marked(r: &mut ReposSource, t: usize, marks: &[(&str, &str)]) -> Plan {
@@ -1418,4 +1992,383 @@ fn done_enter_opens_the_folder_in_a_new_tab_of_the_panes_session() {
     );
     assert!(r.save.is_none(), "the form went");
     std::fs::remove_dir_all(&dest).unwrap();
+}
+
+// ───────── unreleased: searching where the files are ─────────
+
+use crate::sources::repos::local::tests::{FakeTool, NAMES, SHA, exit as tool_exit, fake_tar, ok};
+
+/// GitHub's answer for the user's own repository on their first real
+/// use: nothing, and its search gave up (any word).
+const NOT_INDEXED: &str = r#"{"total_count":0,"incomplete_results":true,"items":[]}"#;
+
+/// A grep that finds `route_layer` on line 5 of mod.rs in whatever folder
+/// it is given.
+fn fake_grep() -> Arc<FakeTool> {
+    FakeTool::new(|a| {
+        let d = a.last().unwrap().clone();
+        ok(&format!(
+            "{d}/axum/src/routing/mod.rs\x005:pub fn route_layer() {{}}\n"
+        ))
+    })
+}
+
+/// The tools: `git` (None: no clone is searched), the fake tar, `grep`,
+/// the cache below `root`.
+#[cfg(unix)]
+fn tools(git: Option<Arc<FakeTool>>, grep: Arc<FakeTool>, root: &Path) -> Tools {
+    Tools {
+        git: git.map(|g| g as Arc<dyn Runner>),
+        tar: Some(fake_tar(NAMES)),
+        grep: Some(grep),
+        cache: Some(root.join("cache")),
+    }
+}
+
+/// `words` searched in target `t` until its answer is in.
+fn search(r: &mut ReposSource, t: usize, words: &str) -> Vec<Row> {
+    let q = format!("/{words}");
+    r.visit(&[t], &q, &wake());
+    std::thread::sleep(PAUSE + Duration::from_millis(50));
+    visit_until(r, &[t], &q, answered(words));
+    r.rows_at(&[t], 0, &q)
+}
+
+/// GitHub's empty answer that gave up early is not "nothing found": the
+/// row says GitHub has not indexed the code and offers the fetch, its
+/// size from the repository's answer. A fork's empty answer says the
+/// same; one too big to fetch says so.
+#[cfg(unix)]
+#[test]
+fn githubs_not_indexed_answer_says_so_and_offers_the_fetch() {
+    let root = crate::paths::test_dir("repos-noindex");
+    let (mut r, t, _gh) = axum_code("repos-noindex-gh", out(NOT_INDEXED));
+    r.set_tools(tools(None, fake_grep(), &root));
+    let rows = search(&mut r, t, "timeout");
+    assert_eq!(
+        texts(&rows),
+        [
+            "(GitHub hasn't indexed tokio-rs/axum's code: its search can't look inside it)",
+            "Fetch this repository to search it (7 MB, once)",
+        ]
+    );
+    assert_eq!(r.activate(&rows[1]), Action::Repos(Op::Fetch(t)));
+    assert!(
+        r.keys(&[t], Some(&rows[1]))
+            .contains(&"Enter fetch".to_string())
+    );
+    // A fork: GitHub's search leaves it out, so nothing found says nothing.
+    for (name, repo, want) in [
+        (
+            "repos-noindex-fork",
+            REPO.replace("\"fork\":false", "\"fork\":true"),
+            vec![
+                "(GitHub doesn't index the code of forks like tokio-rs/axum: its search can't look inside it)",
+                "Fetch this repository to search it (7 MB, once)",
+            ],
+        ),
+        (
+            "repos-noindex-big",
+            REPO.replace("\"size\":6451", "\"size\":300000"),
+            vec![
+                "(GitHub hasn't indexed tokio-rs/axum's code: its search can't look inside it)",
+                "(too big to fetch for a search: 293 MB (at most 200.0 MB))",
+                "(clone it under ~/source and /word searches your clone instead)",
+            ],
+        ),
+    ] {
+        let answer = if name.ends_with("fork") {
+            r#"{"total_count":0,"incomplete_results":false,"items":[]}"#
+        } else {
+            NOT_INDEXED
+        };
+        let mut routes = vec![
+            ("api repos/tokio-rs/axum".to_string(), out(&repo)),
+            (CODE_ROUTE.to_string(), out(answer)),
+        ];
+        routes.extend(axum_routes());
+        let gh = FakeGh::new(name, routes);
+        let (mut r, _) = source(Some(&gh), None);
+        r.set_tools(tools(None, fake_grep(), &root));
+        let t = r.intern(Target::top("tokio-rs", "axum"));
+        settle(&mut r, &[t]);
+        assert_eq!(texts(&search(&mut r, t, "timeout")), want, "{name}");
+        if name.ends_with("big") {
+            assert_eq!(
+                r.fetch_op(t, &wake()),
+                "too big to fetch: 293 MB (at most 200.0 MB)"
+            );
+            assert!(!gh.calls().iter().any(|c| c.contains("tarball")));
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A clone on disk is searched first: `git rev-parse` of the open ref,
+/// then `git grep` at that commit, exactly; GitHub's search is not asked.
+/// Each file's row has its line; Enter reads it from the clone and opens
+/// at that line (not the first line holding the words).
+#[cfg(unix)]
+#[test]
+fn a_clone_is_searched_first_with_line_numbers_and_github_is_not_asked() {
+    let roots = crate::paths::test_dir("repos-clone-roots");
+    let clone = roots.join("axum");
+    std::fs::create_dir_all(clone.join(".git")).unwrap();
+    std::fs::write(
+        clone.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:tokio-rs/axum.git\n",
+    )
+    .unwrap();
+    const DOC: &str = "//! route_layer docs\n\nuse x;\n\npub fn route_layer() {}\n";
+    let git =
+        FakeTool::new(
+            |a| match (a.get(2).map(String::as_str), a.get(4).map(String::as_str)) {
+                (Some("rev-parse"), _) => ok(&format!("{SHA}\n")),
+                (_, Some("grep")) => ok(&format!(
+                    "{SHA}:axum/src/routing/mod.rs\x005\x00pub fn route_layer() {{}}\n"
+                )),
+                (Some("cat-file"), _) => ok(DOC),
+                _ => tool_exit(128, "fatal: what?"),
+            },
+        );
+    let (mut r, t, gh) = axum_code("repos-clone-gh", out(CODE));
+    r.set_github("", &[roots.display().to_string()]);
+    r.set_tools(tools(Some(git.clone()), fake_grep(), &roots));
+    let rows = search(&mut r, t, "route_layer");
+    assert!(code_calls(&gh).is_empty(), "GitHub's search is not asked");
+    let calls = git.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], local::rev_parse_args(&clone, "main"));
+    assert_eq!(
+        calls[1],
+        local::git_grep_args(&clone, SHA, "route_layer", true)
+    );
+    assert_eq!(
+        texts(&rows),
+        [
+            "axum/src/routing/mod.rs".to_string(),
+            format!("(in your clone at {} (main))", clone.display()),
+        ]
+    );
+    assert_eq!(tags(&rows)[0], "line 5");
+    assert_eq!(hints(&rows)[0], "pub fn route_layer() {}");
+    let m = id(&rows[0]);
+    let p = r.hit_preview(m).unwrap();
+    assert_eq!(p.lines[0][0].text, "5  ");
+    assert!(p.lines[0][0].dim);
+    // Shift+Enter goes to the line at once.
+    assert_eq!(
+        r.page_op(m, &[t]),
+        Some(browser::Op::Page {
+            url: "https://github.com/tokio-rs/axum/blob/main/axum/src/routing/mod.rs#L5".into(),
+            to: Where::Pane
+        })
+    );
+    // Enter: the file from the clone (`git cat-file`), at line 5.
+    assert_eq!(r.activate(&rows[0]), Action::Detail(m));
+    let d = preview(&mut r, m);
+    assert!(matches!(&d.body, Body::Text { text, .. } if text == DOC));
+    let cat = git.calls().last().unwrap().clone();
+    assert_eq!(
+        cat,
+        [
+            "-C".to_string(),
+            clone.display().to_string(),
+            "cat-file".into(),
+            "blob".into(),
+            format!("{SHA}:axum/src/routing/mod.rs"),
+        ]
+    );
+    assert_eq!(r.code_view(m).unwrap().hit, 5, "the line the search gave");
+    assert!(code_calls(&gh).is_empty());
+    assert!(
+        !gh.calls().iter().any(|c| c.contains("contents/")),
+        "{:?}",
+        gh.calls()
+    );
+    std::fs::remove_dir_all(&roots).unwrap();
+}
+
+/// No clone of it: GitHub's search, as before (git is never run).
+#[cfg(unix)]
+#[test]
+fn without_a_clone_an_indexed_repository_is_searched_on_github_as_before() {
+    let root = crate::paths::test_dir("repos-noclone");
+    let git = FakeTool::new(|_| tool_exit(128, "fatal: what?"));
+    let (mut r, t, gh) = axum_code("repos-noclone-gh", out(CODE));
+    r.set_tools(tools(Some(git.clone()), fake_grep(), &root));
+    let rows = search(&mut r, t, "route_layer");
+    assert_eq!(code_calls(&gh).len(), 1);
+    assert!(git.calls().is_empty());
+    assert_eq!(texts(&rows)[0], "axum/src/routing/mod.rs");
+    assert_eq!(tags(&rows)[0], "", "no line number from GitHub");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Enter on the fetch row: one `gh api …/tarball/<ref>`, listed and
+/// unpacked into the cache under the tree's sha, then searched with
+/// grep (line numbers); another search uses the same copy (no second
+/// download), and so does a new Pluck. Enter on a fetch under way stops
+/// it: nothing is kept and the row is offered again.
+#[cfg(unix)]
+#[test]
+fn enter_fetches_the_repository_once_and_searches_the_copy() {
+    let root = crate::paths::test_dir("repos-fetchflow");
+    let mut routes = vec![
+        (CODE_ROUTE.to_string(), out(NOT_INDEXED)),
+        (
+            "api repos/tokio-rs/axum/tarball/main".to_string(),
+            Answer::Out(vec![0x1f, 0x8b, 8, 0]),
+        ),
+    ];
+    routes.extend(axum_routes());
+    let gh = FakeGh::new("repos-fetchflow-gh", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    let grep = fake_grep();
+    r.set_tools(tools(None, grep.clone(), &root));
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r, &[t]);
+    let rows = search(&mut r, t, "route_layer");
+    assert_eq!(
+        texts(&rows)[1],
+        "Fetch this repository to search it (7 MB, once)"
+    );
+    assert!(grep.calls().is_empty());
+    let Action::Repos(Op::Fetch(ft)) = r.activate(&rows[1]) else {
+        panic!("not the fetch");
+    };
+    assert_eq!(r.fetch_op(ft, &wake()), "fetching tokio-rs/axum…");
+    let q = "/route_layer";
+    visit_until(&mut r, &[t], q, |r| {
+        r.code
+            .as_ref()
+            .is_some_and(|c| matches!(c.way, Way::Copy(_)) && c.r.is_ok())
+    });
+    let copy = root.join("cache/github.com/tokio-rs/axum").join(SHA);
+    assert!(copy.is_dir());
+    let tarballs = |gh: &FakeGh| {
+        gh.calls()
+            .iter()
+            .filter(|c| c.contains("/tarball/"))
+            .count()
+    };
+    assert_eq!(tarballs(&gh), 1);
+    assert_eq!(grep.calls()[0], local::grep_args(&copy, "route_layer"));
+    let rows = r.rows_at(&[t], 0, q);
+    assert_eq!(
+        texts(&rows),
+        [
+            "axum/src/routing/mod.rs",
+            "(in the copy of tokio-rs/axum fetched from GitHub (main))"
+        ]
+    );
+    assert_eq!(tags(&rows)[0], "line 5");
+    assert_eq!(
+        code_calls(&gh).len(),
+        1,
+        "GitHub's search is not asked again"
+    );
+    // Another search: the same copy, no download.
+    let rows = search(&mut r, t, "routing");
+    assert_eq!(texts(&rows)[0], "axum/src/routing/mod.rs");
+    assert_eq!(grep.calls().len(), 2);
+    assert_eq!(tarballs(&gh), 1);
+    // A new Pluck: the copy is found under the tree's sha.
+    let (mut r2, _) = source(Some(&gh), None);
+    r2.set_tools(tools(None, grep.clone(), &root));
+    let t2 = r2.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r2, &[t2]);
+    let rows = search(&mut r2, t2, "route_layer");
+    assert_eq!(texts(&rows)[0], "axum/src/routing/mod.rs");
+    assert_eq!(tarballs(&gh), 1, "kept: not fetched again");
+    assert_eq!(code_calls(&gh).len(), 1, "nor GitHub searched");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // Stopped mid-way: nothing kept, the row offered again.
+    let root = crate::paths::test_dir("repos-fetchstop");
+    let mut routes = vec![
+        (CODE_ROUTE.to_string(), out(NOT_INDEXED)),
+        (
+            "api repos/tokio-rs/axum/tarball/main".to_string(),
+            Answer::Slow(5, b"late".to_vec()),
+        ),
+    ];
+    routes.extend(axum_routes());
+    let gh = FakeGh::new("repos-fetchstop-gh", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    r.set_tools(tools(None, fake_grep(), &root));
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r, &[t]);
+    search(&mut r, t, "route_layer");
+    assert_eq!(r.fetch_op(t, &wake()), "fetching tokio-rs/axum…");
+    visit_until(&mut r, &[t], q, |_| {
+        gh.calls().iter().any(|c| c.contains("/tarball/"))
+    });
+    let rows = r.rows_at(&[t], 0, q);
+    assert!(
+        texts(&rows)[1].starts_with("Fetching tokio-rs/axum: "),
+        "{:?}",
+        texts(&rows)
+    );
+    assert_eq!(r.keys(&[t], Some(&rows[1])), ["Enter stop"]);
+    assert_eq!(r.fetch_op(t, &wake()), "stopping the fetch…");
+    visit_until(&mut r, &[t], q, |r| r.fetch.is_none());
+    assert!(r.fetch.is_none());
+    let mut said = Vec::new();
+    while let Some(s) = r.take_status() {
+        said.push(s);
+    }
+    assert!(
+        said.contains(&"fetch stopped: nothing kept".to_string()),
+        "{said:?}"
+    );
+    let left: Vec<_> = std::fs::read_dir(root.join("cache/github.com/tokio-rs/axum"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(
+        texts(&r.rows_at(&[t], 0, q))[1],
+        "Fetch this repository to search it (7 MB, once)"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// On the list, `/word` does not search repository names or filter the
+/// list; once the pause is over it is due (once), and the repository it
+/// goes into searches at once (the pause was had); Esc's way back is
+/// known until the search is cleared. With no repository, one dim row.
+#[cfg(unix)]
+#[test]
+fn slash_on_the_list_searches_inside_the_highlighted_repository() {
+    let (mut r, t, gh) = axum_code("repos-list", out(CODE));
+    r.set_state(&["rust-lang/cargo".into(), "tokio-rs/axum".into()], "");
+    let q = "/route_layer";
+    let list = texts(&r.rows_at(&[], 0, ""));
+    assert_eq!(list, ["rust-lang/cargo", "tokio-rs/axum"]);
+    linger(&mut r, &[], q);
+    assert!(
+        !gh.calls().iter().any(|c| c.starts_with("search repos")),
+        "{:?}",
+        gh.calls()
+    );
+    assert_eq!(texts(&r.rows_at(&[], 0, q)), list, "the list as it is");
+    assert!(r.list_search_due(q));
+    assert!(!r.list_search_due(q), "once");
+    // Too short: never due.
+    linger(&mut r, &[], "/ro");
+    assert!(!r.list_search_due("/ro"));
+    // Into the repository: the search runs at once.
+    r.enter_from_list(t, q);
+    r.visit(&[t], q, &wake());
+    assert!(r.code_pause.busy(), "no second pause");
+    visit_until(&mut r, &[t], q, answered("route_layer"));
+    assert_eq!(texts(&r.rows_at(&[t], 0, q))[0], "axum/src/routing/mod.rs");
+    assert!(r.came_from_list(&[t]));
+    r.visit(&[t], "", &wake());
+    assert!(!r.came_from_list(&[t]), "a cleared search is the tree's");
+    // Nothing to search in.
+    let (mut e, _) = source(Some(&gh), None);
+    e.visit(&[], q, &wake());
+    assert_eq!(texts(&e.rows_at(&[], 0, q)), [format!("({LIST_NONE})")]);
 }

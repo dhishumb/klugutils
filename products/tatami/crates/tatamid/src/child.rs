@@ -22,6 +22,13 @@ pub struct Output {
 /// that keeps a pipe open (a command that backgrounds something) does
 /// not keep us waiting either.
 pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    output_capped(cmd, timeout, usize::MAX)
+}
+
+/// `output_within`, keeping at most `cap` bytes of each output: the rest
+/// is read and dropped, so a command that prints without end costs
+/// neither memory nor a blocked pipe.
+pub fn output_capped(cmd: &mut Command, timeout: Duration, cap: usize) -> Result<Output, String> {
     let deadline = Instant::now() + timeout;
     let name = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
@@ -30,8 +37,8 @@ pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<Output, Str
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{name}: {e}"))?;
-    let out = pipe(child.stdout.take().map(|s| Box::new(s) as _));
-    let err = pipe(child.stderr.take().map(|s| Box::new(s) as _));
+    let out = pipe(child.stdout.take().map(|s| Box::new(s) as _), cap);
+    let err = pipe(child.stderr.take().map(|s| Box::new(s) as _), cap);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -54,14 +61,19 @@ pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<Output, Str
     })
 }
 
-/// Read `r` on a thread of its own, chunk by chunk.
-fn pipe(r: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
+/// Read `r` on a thread of its own, chunk by chunk; past `cap` bytes it
+/// keeps reading (the child is not left blocked on a full pipe) and
+/// passes nothing on.
+fn pipe(r: Option<Box<dyn Read + Send>>, cap: usize) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     if let Some(mut r) = r {
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut sent = 0usize;
             while let Ok(n) = r.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                let keep = cap.saturating_sub(sent).min(n);
+                sent += keep;
+                if n == 0 || keep > 0 && tx.send(buf[..keep].to_vec()).is_err() {
                     break;
                 }
             }
@@ -120,5 +132,20 @@ mod tests {
             "what it printed before the deadline is kept"
         );
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_flood_is_cut_at_the_cap_and_the_child_still_finishes() {
+        // 4 MB through a 1 KB cap: kept to the cap, and the child is
+        // drained to the end rather than left blocked on a full pipe.
+        let o = output_capped(
+            &mut sh("head -c 4000000 /dev/zero | tr '\\0' x; echo done >&2"),
+            Duration::from_secs(10),
+            1024,
+        )
+        .unwrap();
+        assert!(o.status.success());
+        assert_eq!(o.stdout.len(), 1024);
+        assert_eq!(o.stderr, "done\n");
     }
 }

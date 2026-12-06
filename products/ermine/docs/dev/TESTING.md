@@ -40,6 +40,45 @@ every change to the core. Some tests guard project rules rather than behaviour:
   exceptions and fails when one is no longer needed);
 - `defaults::tests` pins the pane chords per mode and platform.
 
+`ermine-core`'s `tests/serp_js.rs` runs the search results extractor
+(`crates/ermine-app/src/js/serp.js`, RPC `search.results`) on the fixtures in
+`tools/testpages/serp/` under Node (`node tools/testpages/serp/run.js FIXTURE [--expand]
+[--ready=loading]` prints its raw answer) and reads the answer with
+`ermine_core::serp::read`. The repository has no JavaScript engine of its own: without
+`node` on PATH these tests say SKIP and pass. `google-2026-12.html` is a sanitised copy of
+a real Google results page (December 2026, with a collapsed AI Overview; the 3.9.0
+extractor, written against hand-made markup, read none of it), and its `-no-overview` and
+`-no-results` variants are cut from it; each file's comment says what was kept, removed
+and changed by hand. The small fixtures (consent, CAPTCHA, sign-in, blank, loading, a
+pending overview) are hand-written. Since 3.11.0 the answer blocks (`answers`) are tested
+on sanitised copies of real pages saved from a never-signed-in scratch profile
+(6 December 2026): `-sports` (a schedule's match cards), `-weather`, `-currency`,
+`-clock`, `-standings` (a league table and the side panel's stat tabs), `-panel` (a
+knowledge panel: description, facts, hours) and `-population` (no box); their comments
+say what was kept.
+
+When Google changes its page again, save the live DOM of a results page from a test
+profile: a debug build started with `ERMINE_TEST_SERP_DUMP=<dir>` (and a scratch
+`ERMINE_DIR`, `ERMINE_TEST_MOCK_KEYCHAIN=1`, `--hidden`: no window) writes each reading
+of the hidden page to `<dir>/serp-<id>.html`, or use `ermine-cli html` on a tab showing
+it. Run `run.js` on it outside the
+repository (it parses a 2 MB page in under a second), fix the extractor, and add a new
+reduced copy only after taking out everything personal: the account, scripts and inline
+JSON, `ved`/`ei`/session parameters and token-bearing ids, images, and the prose. A saved
+page of a signed-in profile names the account; it never goes into the repository as it
+is. To drive the real hidden page without Google, load a fixture over `serve.py` and call
+`ermine-cli call search.results '{"url": "http://127.0.0.1:8790/serp/google-2026-12.html"}'`
+(its relative `/goto` links then point at the local server, so the answer's links do too).
+
+`ermine-core`'s `tests/linknav_js.rs` runs link navigation's page script
+(`crates/ermine-app/src/js/linknav.js` on top of `hints.js`) under Node in a small fake DOM
+(`tools/testpages/linknav/run.js`, one scenario per test: order, skipped elements, where
+the first step starts, the ends, a focused text field, removal, what a follow answers, the
+highlight box, the list cache, hints' own `find`). `node tools/testpages/linknav/run.js
+[SCENARIO]` runs them directly. The fake DOM gives boxes instead of laying out, so it pins
+the logic, not how the box looks on a real page. Without `node` on PATH these tests say
+SKIP and pass.
+
 **`ermine-app`** has unit tests for the pure parts of the browser: netrc parsing and
 certificate rules (`auth.rs`), sessions, greasemonkey headers, process helpers, block
 lists, hint helpers, page rendering helpers, RPC subscriptions, and the startup handling

@@ -206,6 +206,7 @@ The folder is 0700 and every file 0600, tightened on every open.
 ```bash
 cargo test -p yoink-core -p yoink-desktop   # unit, store, migration, and the CLI contract
 scripts/migrate-test.sh                      # the installer in scratch HOMEs, from a real 1.2.0
+scripts/old-folder-test.sh                   # a never-moved ~/.yoink stops every install mode (no build)
 scripts/audit.sh                             # cargo audit (.cargo/audit.toml says what is kept)
 ```
 

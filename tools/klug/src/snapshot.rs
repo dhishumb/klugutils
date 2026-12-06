@@ -674,7 +674,7 @@ fn changes_with(
             if l0 != l1 {
                 let what = format!("link {} -> {}", opt(l0), opt(l1));
                 match (l0, l1.as_deref().and_then(app_of_link)) {
-                    // Tatami 1.8.0: ~/.local/bin/tatamid, a bare binary,
+                    // Tatami 1.10.0: ~/.local/bin/tatamid, a bare binary,
                     // becomes a link into Tatami.app (the work Mac's and the
                     // home Mac's first update after it). Expected only after
                     // klug ran its installer.
@@ -1167,7 +1167,7 @@ mod tests {
         assert!(expect.is_empty());
     }
 
-    /// Tatami 1.7.1 -> 1.8.0 through `klug update`: ~/.local/bin/tatamid
+    /// Tatami 1.9.0 -> 1.10.0 through `klug update`: ~/.local/bin/tatamid
     /// was a file and is a link into Tatami.app. Expected after klug ran
     /// the installer; a link appearing otherwise, a link into something
     /// that is not an app, or a link going away still fails.
@@ -1184,8 +1184,8 @@ mod tests {
             signature: Some("klugutils-codesign".to_string()),
         };
         let app = "/Applications/Tatami.app/Contents/MacOS/tatamid";
-        let bare = b(None, "1.7.1", "aa");
-        let linked = b(Some(app), "1.8.0", "bb");
+        let bare = b(None, "1.9.0", "aa");
+        let linked = b(Some(app), "1.10.0", "bb");
         let (fails, expect) = changes(&bare, &linked, true, false);
         assert!(fails.is_empty(), "{fails:?}");
         assert!(
@@ -1195,13 +1195,13 @@ mod tests {
             "{expect:?}"
         );
         assert!(
-            expect.contains(&"version 1.7.1 -> 1.8.0 (installed by klug)".to_string()),
+            expect.contains(&"version 1.9.0 -> 1.10.0 (installed by klug)".to_string()),
             "{expect:?}"
         );
         // The app's folder moved: still expected.
         let home = b(
             Some("/Users/u/Applications/Tatami.app/Contents/MacOS/tatamid"),
-            "1.8.0",
+            "1.10.0",
             "bb",
         );
         let (fails, _) = changes(&linked, &home, true, false);
@@ -1212,7 +1212,7 @@ mod tests {
             fails.iter().any(|f| f.starts_with("link none -> ")),
             "{fails:?}"
         );
-        let elsewhere = b(Some("/tmp/tatamid"), "1.8.0", "bb");
+        let elsewhere = b(Some("/tmp/tatamid"), "1.10.0", "bb");
         let (fails, _) = changes(&bare, &elsewhere, true, false);
         assert_eq!(fails, vec!["link none -> /tmp/tatamid"]);
         let (fails, _) = changes(&linked, &bare, true, false);

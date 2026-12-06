@@ -247,7 +247,7 @@ fn seal(check: bool, json: bool) -> Result<(), Fail> {
             return fail(format!(
                 "store seal: no recovery key (put its public half in {})",
                 recovery::recipient_path().map_or_else(
-                    || "~/.config/dhishumb/recovery.pub".into(),
+                    || "~/.klugutils/recovery.pub".into(),
                     |p| p.display().to_string()
                 )
             ));

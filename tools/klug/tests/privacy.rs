@@ -401,7 +401,7 @@ fn fix_registers_an_app_that_tccutil_cannot_find_and_resets_again() {
 
 // ------------------------------------------------- Tatami: bare, then the app
 
-/// A tenant shaped like Tatami 1.8.0: the daemon is an app's executable,
+/// A tenant shaped like Tatami 1.10.0: the daemon is an app's executable,
 /// and the bare binary of the layout before is `old_daemon`.
 const TM: &str = r#"[klug]
 app_dirs = ["~/Applications"]
@@ -422,8 +422,8 @@ old_daemon = "~/bin/tmd"
 apps = ["$APP_DIR/Tm.app"]
 "#;
 
-const TM_GRANTED: &str = "pong: tmd 1.8.0, Accessibility granted, 3 windows on 2 workspaces";
-const TM_NOT: &str = "pong: tmd 1.8.0, Accessibility NOT granted (System Settings → Privacy & Security → Accessibility → tmd), 0 windows on 1 workspaces";
+const TM_GRANTED: &str = "pong: tmd 1.10.0, Accessibility granted, 3 windows on 2 workspaces";
+const TM_NOT: &str = "pong: tmd 1.10.0, Accessibility NOT granted (System Settings → Privacy & Security → Accessibility → tmd), 0 windows on 1 workspaces";
 
 fn tm_fixture() -> Fixture {
     let mut f = Fixture::with(TM, &[("tm", "1.0.0")]);

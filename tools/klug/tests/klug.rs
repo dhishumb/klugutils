@@ -587,7 +587,7 @@ else
 fi
 "#;
 
-/// Tatami 1.7.1 -> 1.8.0 through klug: the snapshot taken on the bare
+/// Tatami 1.9.0 -> 1.10.0 through klug: the snapshot taken on the bare
 /// binaries verifies after the update that made them links into the app,
 /// with no FAIL (the home Mac has had two false alarms of this kind).
 #[test]
