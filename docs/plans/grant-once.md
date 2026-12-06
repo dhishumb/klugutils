@@ -130,6 +130,40 @@ no longer surprises: what breaks at login is checked at login.
    at the end of the wait, and says once that an old `tatamid` entry is
    harmless. Not yet proven on a real Mac: that tccutil resets the app's
    row, and that TCC charges the launchd-started executable to the app.
+10. **Ply and the responsible process (2026-12-06, branch
+    `tatami-app-bundle`, unreleased).** The user: "i have it allowed. i
+    have done it multiple times… the window is just annoying now because
+    it shows the permissions is there". Measured on the home Mac:
+    `/Applications/Plyterm.app` was a bash script (`Format=app bundle with
+    generic`, identifier `com.dhishumb.plyterm`) exec'ing
+    `~/.local/bin/ply` (identifier `ply`); `plyd` (identifier `plyd`, pid
+    737) had run since the 2026-11-24 23:11 restart with ppid 1, hot
+    swapped in place ever since; the state key's Keychain item trusts
+    `identifier plyd and certificate leaf = H"d6a0fe…"`. Every pane's
+    program is plyd's child, and macOS charges a request to the process
+    responsible for it, which a child inherits and an `exec` keeps: so
+    pane programs asked as whatever started plyd weeks before, and a grant
+    made for Plyterm was stored with the script app's requirement
+    (`identifier "com.dhishumb.plyterm" and …`), which neither `ply` nor
+    `plyd` satisfies (checked with `codesign --verify -R`). Fix (Ply
+    3.20.0): Plyterm.app holds ply, plyd and ply-ai; plyd and ply-ai keep
+    their identifiers (the Keychain item keeps trusting plyd, no prompt);
+    every code object carries one explicit designated requirement,
+    `certificate leaf = H"<leaf>" and (identifier "com.dhishumb.plyterm"
+    or identifier plyd or identifier "ply-ai")`, so a grant stored with
+    the app's requirement or with plyd's matches every later build; and the
+    window starts plyd with `responsibility_spawnattrs_setdisclaim`, so
+    plyd is responsible for itself. Inference, not measured (it needs the
+    user and real prompts): that TCC attributes a self-responsible plyd in
+    `Contents/MacOS` to Plyterm.app (its main bundle) rather than to its
+    own path; either way the stored requirement matches. Not observable
+    here: `responsibility_get_pid_responsible_for_pid` returns the pid
+    itself for every process, pane shells included, so the disclaim's
+    effect could not be read back. A running plyd keeps its responsible
+    process until it restarts; `klug privacy` says which plyd is which.
+    Tatami 1.10.0 (design 7) is the same move for tatamid, whose
+    responsible process is launchd's job itself.
+
 8. **Not done, and why.** Keychain items are not opened to
    `/usr/bin/security` (`-T`, `-A`): any process could then read every
    store key.

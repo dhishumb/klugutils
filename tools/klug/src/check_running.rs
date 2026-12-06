@@ -4,8 +4,8 @@
 //!
 //! | product | what runs              | is it the installed build?                         |
 //! |---------|------------------------|----------------------------------------------------|
-//! | ply     | plyd                   | Ply's installer's own list of daemons running an   |
-//! |         |                        | older build (`~/.local/bin/.plyd.stale-pids`); on   |
+//! | ply     | plyd (~/.local/bin's or| Ply's installer's own list of daemons running an   |
+//! |         | Plyterm.app's)         | older build (`~/.local/bin/.plyd.stale-pids`); on   |
 //! |         |                        | Linux also `/proc/<pid>/exe` ` (deleted)`. No ply   |
 //! |         |                        | command may ask: each makes another build switch.  |
 //! | kludge  | the server             | `kludge server status --json` (`server.version`;   |
@@ -160,10 +160,16 @@ pub fn installed_build(
             let listed: Vec<u32> = std::fs::read_to_string(plyd.with_file_name(".plyd.stale-pids"))
                 .map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect())
                 .unwrap_or_default();
+            // Every plyd of the product's, wherever it was started from:
+            // `~/.local/bin/plyd`, or, from 3.20.0 on macOS, Plyterm.app's
+            // own (a window opened from the app starts the plyd beside it).
             let daemons: Vec<&Running> = mine
                 .iter()
                 .copied()
-                .filter(|p| runs(&p.exe, &plyd))
+                .filter(|p| {
+                    let exe = p.exe.strip_suffix(DELETED).unwrap_or(&p.exe);
+                    Path::new(exe).file_name().is_some_and(|f| f == "plyd")
+                })
                 .collect();
             let old: Vec<&Running> = daemons
                 .iter()

@@ -125,12 +125,12 @@ pub async fn ensure_connection() -> Result<UnixStream> {
     let cmd_path = plyd_path();
 
     tracing::info!(?cmd_path, "spawning daemon");
-    let _child = std::process::Command::new(&cmd_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    // macOS: responsible for itself, so what runs in its panes asks macOS
+    // as Plyterm, not as this window or the terminal that ran it.
+    let spawned = crate::spawn_plyd::spawn(&cmd_path, &[])
         .with_context(|| format!("spawn plyd via {cmd_path:?}"))?;
+    tracing::info!(pid = spawned.pid, own = spawned.own, "plyd started");
+    crate::spawn_plyd::note(&path, spawned);
 
     // Poll the socket until it appears.
     for _ in 0..50 {

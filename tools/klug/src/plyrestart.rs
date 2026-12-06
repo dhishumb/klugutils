@@ -508,16 +508,43 @@ fn wait_up(
 /// A plyd other than `old` runs (macOS's `ps` names its path, Linux's only
 /// its name).
 fn new_plyd(ctx: &Ctx, plyd: &Path, old: u32) -> bool {
-    let want = plyd.display().to_string();
+    let real = plyd.canonicalize().ok();
     ctx.probe.processes().is_some_and(|ps| {
         ps.iter()
-            .any(|p| p.pid != old && (p.exe == want || p.exe == "plyd"))
+            .any(|p| p.pid != old && is_plyd(&p.exe, plyd, real.as_deref()))
     })
+}
+
+/// Whether a process started as `exe` runs the installed `plyd` (`real`:
+/// where its link leads). From Ply 3.20.0 on macOS, `~/.local/bin/plyd`
+/// is a link into Plyterm.app, and the reopened app's window starts the
+/// plyd beside its own executable, by that path.
+fn is_plyd(exe: &str, plyd: &Path, real: Option<&Path>) -> bool {
+    exe == "plyd" || Path::new(exe) == plyd || real.is_some_and(|r| Path::new(exe) == r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_apps_plyd_is_the_installed_one() {
+        let bin = Path::new("/Users/u/.local/bin/plyd");
+        let app = Path::new("/Applications/Plyterm.app/Contents/MacOS/plyd");
+        assert!(is_plyd("/Users/u/.local/bin/plyd", bin, Some(app)));
+        assert!(is_plyd(
+            "/Applications/Plyterm.app/Contents/MacOS/plyd",
+            bin,
+            Some(app)
+        ));
+        assert!(is_plyd("plyd", bin, None));
+        assert!(!is_plyd(
+            "/Applications/Plyterm.app/Contents/MacOS/plyd",
+            bin,
+            None
+        ));
+        assert!(!is_plyd("/tmp/target/debug/plyd", bin, Some(app)));
+    }
 
     #[test]
     fn the_installers_line_is_read_and_prose_is_not() {

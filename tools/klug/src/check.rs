@@ -146,11 +146,12 @@ pub struct Checked {
 /// Bundle identifiers each product's app has had, and older app names
 /// (Plyterm: products/ply/scripts/macapp.sh; Pyre.app before it,
 /// install.sh. Ermine: xtask main.rs. Pluck: bundle-app.sh; Hoarder before
-/// it, hoarder-lib.sh).
+/// it, hoarder-lib.sh. Tatami: scripts/install.sh, from 1.10.0).
 fn bundles(name: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match name {
         "ply" => (&["com.dhishumb.plyterm"], &["Pyre.app"]),
         "ermine" => (&["com.dhishumb.ermine"], &[]),
+        "tatami" => (&["com.vgupta.tatami"], &[]),
         "pluck" => (
             &["com.dhishumb.pluck", "com.dhishumb.hoarder"],
             &["Hoarder.app"],

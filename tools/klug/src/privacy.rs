@@ -414,6 +414,7 @@ pub fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
         writeln!(out, "{s}").map_err(w)?;
     } else {
         print_rows(out, &rows)?;
+        ply_lines(ctx, &m, out);
     }
     Ok(if all_trusted(&rows) { 0 } else { 1 })
 }
@@ -843,6 +844,89 @@ fn kept_aside(p: &Path) -> bool {
         })
 }
 
+/// Ply (macOS, from 3.20.0): Ply asks macOS for nothing itself, but every
+/// program in a pane asks as the process responsible for plyd. Once
+/// Plyterm.app holds plyd, that is Plyterm, from the plyd the window
+/// started responsible for itself (products/ply/crates/ply-gui/src/
+/// spawn_plyd.rs, which writes `plyd.started` beside the socket). Once per
+/// Mac: what to grant and what to tidy. Each time: a running plyd started
+/// before that (its responsible process is still whatever started it, an
+/// `exec` keeps it), with what makes it Plyterm's. Nothing is reset, and
+/// nothing here fails a run: Ply has no answer to give about a grant.
+pub fn ply_lines(ctx: &Ctx, m: &Manifest, out: &mut dyn Write) {
+    let Ok(t) = m.get("ply") else {
+        return;
+    };
+    let Ok(reg) = Registry::open(&ctx.klug_home) else {
+        return;
+    };
+    let (app_dir, _) = layout::app_dir(ctx, m, &reg);
+    let Some(app) = t
+        .apps
+        .iter()
+        .map(|a| layout::path(ctx, a, &app_dir))
+        .find(|a| a.file_name().is_some_and(|f| f == "Plyterm.app"))
+    else {
+        return;
+    };
+    let inside = app.join("Contents/MacOS/plyd");
+    if !inside.is_file() {
+        return; // the script app of 3.19 and before: nothing to say yet
+    }
+    let key = "privacy_ply_app";
+    if reg.machine(key).ok().flatten().is_none() {
+        let _ = writeln!(
+            out,
+            "privacy: ply: Ply is the app Plyterm now ({}, com.dhishumb.plyterm). Programs in Ply's panes ask macOS as Plyterm: grant Plyterm once what they ask for (Screen Recording, Accessibility, Automation, …) and it stays granted across updates. Old entries named Plyterm, ply or plyd no longer match: select each and press − in System Settings → Privacy & Security (or `tccutil reset All com.dhishumb.plyterm`, which resets Plyterm's entries only). (Said once.)",
+            tilde(&app, &ctx.home)
+        );
+        let _ = reg.set_machine(key, &now_secs().to_string());
+    }
+    let bin = t
+        .binaries
+        .iter()
+        .map(|b| layout::path(ctx, b, &app_dir))
+        .find(|b| b.file_name().is_some_and(|f| f == "plyd"));
+    let marker = t
+        .sockets
+        .iter()
+        .map(|s| layout::path(ctx, s, &app_dir))
+        .filter_map(|s| s.parent().map(|d| d.join("plyd.started")))
+        .find_map(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_default();
+    let field = |k: &str| {
+        marker
+            .lines()
+            .find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()))
+    };
+    let (own_pid, own) = (
+        field("pid ").and_then(|p| p.parse::<u32>().ok()),
+        field("responsible ").as_deref() == Some("self"),
+    );
+    let Some(ps) = ctx.probe.processes() else {
+        return;
+    };
+    for p in ps.iter().filter(|p| {
+        let exe = Path::new(&p.exe);
+        exe.file_name().is_some_and(|f| f == "plyd")
+            && (exe.starts_with(&app) || bin.as_deref() == Some(exe))
+    }) {
+        if own && own_pid == Some(p.pid) {
+            let _ = writeln!(
+                out,
+                "privacy: ply: plyd (pid {}) runs as Plyterm: what its panes ask macOS for is Plyterm's to grant",
+                p.pid
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "privacy: ply: plyd (pid {}) was started before Ply was the app Plyterm, so programs in its panes still ask macOS as whatever started it (a terminal, or a window long gone). From its next restart (`restart now` in Ply's palette, which ends its shells, or the next login) they ask as Plyterm; until then a grant to Plyterm may not reach them.",
+                p.pid
+            );
+        }
+    }
+}
+
 /// The end of `update`, `install` and `migrate`: one line when every
 /// installed product is trusted; else `fix` for the others in the same
 /// run. Nothing on Linux, under KLUG_SCRATCH=1, or when no installed
@@ -854,6 +938,7 @@ pub fn after_run(ctx: &Ctx, out: &mut dyn Write) {
     let Ok(m) = Manifest::load(&ctx.repo) else {
         return;
     };
+    ply_lines(ctx, &m, out);
     let rows = match rows(ctx, &m, &[]) {
         Ok(r) => r,
         Err(e) => {

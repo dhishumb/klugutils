@@ -68,8 +68,9 @@ last time and then:
 - `PLY_NO_RELAUNCH=1` leaves a running plyterm alone either way.
 
 `--upgrade` never touches `~/.ply/config.toml`. `SKIP_BUILD=1` reuses
-an existing `target/release/`; `PLY_SKIP_MACAPP=1` skips the .app
-rebuild (only useful when iterating on the binaries).
+an existing `target/release/`. On macOS the binaries live in
+`Plyterm.app` from 3.20.0; an upgrade whose three binaries are unchanged
+leaves the app alone, and `PLY_NO_APP=1` installs bare binaries.
 
 ### Moving to `~/.klugutils/data/ply` (`--migrate`, ended)
 

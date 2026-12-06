@@ -51,11 +51,14 @@ What the installer does:
 
 - copies `plyterm`, `plyd`, `ply-ai` to `~/.local/bin/` (`PREFIX=` to
   change), and warns if that directory is not on your `PATH`;
-- on macOS, signs the binaries with a local self-signed certificate
-  so Documents / Downloads permission grants survive upgrades (one
-  password prompt the first time; `PLY_SKIP_CODESIGN=1` skips), and
-  installs `/Applications/Plyterm.app` for the Dock (`PLY_SKIP_MACAPP=1`
-  skips);
+- on macOS, builds `Plyterm.app` with ply, plyd and ply-ai inside,
+  signs it with a local self-signed certificate and puts it in
+  `/Applications` (`~/Applications` when that isn't writable);
+  `~/.local/bin/{ply,plyd,ply-ai}` become links into it. Programs in
+  your panes ask macOS for permissions as Plyterm, so a grant (Screen
+  Recording, Automation, Documents, …) is given once and survives
+  upgrades. `PLY_NO_APP=1` installs bare binaries instead;
+  `PLY_SKIP_CODESIGN=1` skips signing;
 - in full mode, creates `~/.ply/` with a starter `config.toml`.
   An existing config is never touched.
 

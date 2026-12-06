@@ -128,12 +128,14 @@ PLY_BIN=. ./scripts/install.sh --upgrade # binary-only update, config untouched
 not on your `PATH`, and on a first install seeds
 `~/.ply/config.toml` (`PLY_CONFIG_DIR=<dir>` to relocate).
 
-On macOS the installer also signs the binaries with a local
-certificate so file-access permissions survive upgrades (one password
-prompt the first time) and drops `/Applications/Plyterm.app` — a thin
-shim around the binary so the Dock, Launchpad, and ⌘-Tab show the
-real plyterm flame. Drag it onto the Dock once to pin. Skip either with
-`PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
+On macOS the three binaries live in `Plyterm.app` (`/Applications`, or
+`~/Applications` where that isn't writable), signed with a local
+certificate, and `~/.local/bin/{ply,plyd,ply-ai}` are links into it.
+What programs in your panes ask macOS for (Screen Recording,
+Automation, …) is asked as Plyterm, granted once, and kept across
+upgrades. Drag the app onto the Dock once to pin. `PLY_NO_APP=1`
+installs bare binaries instead; `PLY_SKIP_CODESIGN=1` skips signing
+(grants then don't survive an upgrade).
 
 ```sh
 ply --version   # → ply 3.18.0

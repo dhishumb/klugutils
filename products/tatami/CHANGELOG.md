@@ -6,6 +6,10 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **macOS: Accessibility is granted once and stays granted.** tatamid was a bare binary in `~/.local/bin`, so macOS kept its grant by that path: when the row went stale (a new certificate, or a toggle that never took) System Settings went on showing tatamid switched on while the daemon said `Accessibility NOT granted`, `tccutil reset` could not clear a bare binary's row, and the only repair was − and + in System Settings and a restart, by hand. tatamid is now the executable of `Tatami.app` (bundle id `com.vgupta.tatami`, no Dock icon), with the CLI beside it in `Contents/MacOS` (signed `com.vgupta.tatami.cli`), installed in `/Applications`, or `~/Applications` where that isn't writable; `~/.local/bin/tatamid` and `tatami` are links into it, as Pluck's are, and the launchd agent runs the app's `tatamid`, never the link, and names the app (`AssociatedBundleIdentifiers`), so Login Items lists it as Tatami. macOS keeps the grant under the bundle id and the signature's requirement, so it holds across every update signed with the same certificate, and `klug privacy fix tatami` can reset a stale one by bundle id. Each install is staged as `.Tatami.app.new`, signed and verified, and renamed into place, keeping the one it replaced as `.Tatami.app.prev`; `scripts/install.sh --rollback` goes back to it (or, after the first install of the app, to the bare binaries kept as `~/.local/bin/.tatamid.prev` and `.tatami.prev`). The first install of the app points the agent at it and restarts tatamid through launchd (`quit` saves the layout and un-parks every window first, the new one puts them back): to macOS the app is new, so it asks for Accessibility once (switch Tatami on); an old `tatamid` entry left in the list is harmless and can be removed with −. Hot swaps after that are unchanged (launchd starts the new build from the same path). `TATAMI_NO_APP=1` installs the bare binaries as before. `scripts/app-test.sh` checks the installer and the app in scratch HOMEs, launchd faked.
+
 ## [1.9.0] - 2026-12-05
 
 ### Changed

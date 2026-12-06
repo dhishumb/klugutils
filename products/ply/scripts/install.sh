@@ -35,6 +35,27 @@
 # also puts plyterm.desktop and the icon in ~/.local/share, so launchers
 # list Plyterm.
 #
+# macOS, 3.20.0: the three binaries live in Plyterm.app
+# ($APP_DIR/Plyterm.app/Contents/MacOS/{ply,plyd,ply-ai}, built and signed
+# by scripts/macapp.sh) and $BIN_DIR/{ply,plyd,ply-ai} are links into it,
+# as Pluck's and Ermine's are. Why: macOS keeps a privacy grant (Screen
+# Recording, Automation, …) for the process responsible for the request,
+# which for every program in a pane is plyd; up to 3.19 that was a bare
+# binary started by whatever window or terminal came first, and Plyterm.app
+# was a script signed under another name than the binary it ran, so the
+# grant System Settings showed never matched what asked. Each install
+# builds the app in dist/, has klug grant its Keychain access there (in a
+# klug run), copies it beside the installed one as .Plyterm.app.new and
+# renames it into place; the one it replaces is kept as .Plyterm.app.prev
+# (and put back if the new plyd can't read the session state's key). The
+# first install of the app keeps the bare binaries as $BIN_DIR/.<bin>.prev.
+# A running plyd is swapped onto the app's plyd in place, as any upgrade;
+# what its panes ask macOS is Plyterm's once plyd restarts (`restart now`,
+# or the next login), since a running process keeps the one responsible
+# for it. An install whose three binaries are unchanged leaves the app
+# alone. PLY_NO_APP=1 installs bare binaries as before 3.20.0 (and moves an
+# installed Plyterm.app aside).
+#
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
 # relaunched on the new build and every shell keeps running. If plyd
@@ -60,6 +81,7 @@
 #   BIN_DIR=...              ./scripts/install.sh   # the bin dir itself (default $PREFIX/bin)
 #   APP_DIR=...              ./scripts/install.sh   # where Plyterm.app goes (default
 #                                                   # /Applications when writable, else ~/Applications)
+#   PLY_NO_APP=1             ./scripts/install.sh   # macOS: bare binaries, no Plyterm.app (before 3.20.0)
 #   SIGN_IDENTITY=...        ./scripts/install.sh   # code-signing identity (default
 #                                                   # klugutils-codesign when it exists, else
 #                                                   # pyre-codesign / ply-codesign); PLY_CODESIGN_CERT wins
@@ -144,7 +166,20 @@ if [[ -z "${APP_DIR:-}" ]]; then
     fi
 fi
 
+APP_DIR="${APP_DIR%/}"
+
 BINS=(ply plyd ply-ai)
+
+# macOS from 3.20.0: the binaries are Plyterm.app's (see the top of this
+# file). USE_APP=0 is the bare layout: Linux, or PLY_NO_APP=1.
+USE_APP=0
+if [[ "$(uname -s)" == "Darwin" && "${PLY_NO_APP:-0}" != "1" ]]; then
+    USE_APP=1
+fi
+APP="$APP_DIR/Plyterm.app"
+APP_STAGE="$APP_DIR/.Plyterm.app.new"
+APP_PREV="$APP_DIR/.Plyterm.app.prev"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
@@ -215,14 +250,20 @@ exe_of() {
 }
 
 # Is process $1 a plyd started from $BIN_DIR/plyd? Linux's link is the
-# resolved path, so $BIN_DIR is resolved too.
+# resolved path, so $BIN_DIR is resolved too. macOS names the path it was
+# started by: $BIN_DIR/plyd (a link into the app from 3.20.0, a file
+# before), or the app's own when a window opened from Plyterm.app started
+# it (the window starts the plyd beside its own executable).
 runs_installed_plyd() {
     local exe want="$BIN_DIR/plyd"
     exe="$(exe_of "$1")"
-    if [[ "$(uname -s)" != "Darwin" && -d "$BIN_DIR" ]]; then
-        want="$(cd -P "$BIN_DIR" && pwd)/plyd"
+    [[ -n "$exe" ]] || return 1
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        [[ -d "$BIN_DIR" ]] && want="$(cd -P "$BIN_DIR" && pwd)/plyd"
+        [[ "$exe" == "$want" ]]
+        return
     fi
-    [[ -n "$exe" && "$exe" == "$want" ]]
+    [[ "$exe" == "$want" || "$exe" == "$APP/Contents/MacOS/plyd" ]]
 }
 
 # The daemons running the installed binary, one pid per line. Only these
@@ -414,6 +455,11 @@ unmark_stale() {
 # when there is no previous build to put back.
 restore_previous_build() {
     local b
+    if [[ "$USE_APP" == "1" ]]; then
+        restore_previous_app || return 1
+        printf '%s\n' "$PREV_PLYD_VERSION" > "$PLYD_VERSION_FILE"
+        return 0
+    fi
     for b in "${BINS[@]}"; do
         [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
     done
@@ -679,21 +725,21 @@ binary_changed() {
 
 PLY_CHANGED=0
 PLYD_CHANGED=0
+AI_CHANGED=0
 for b in "${BINS[@]}"; do
-    sidecar="$BIN_DIR/.$b.sha256"
     changed=0
-    if binary_changed "$SOURCE_DIR/$b" "$sidecar"; then changed=1; fi
+    if binary_changed "$SOURCE_DIR/$b" "$BIN_DIR/.$b.sha256"; then changed=1; fi
     case "$b" in   # ply-ai needs no relaunch: each AI pane starts it afresh
-        ply)  PLY_CHANGED=$changed ;;
-        plyd) PLYD_CHANGED=$changed ;;
+        ply)    PLY_CHANGED=$changed ;;
+        plyd)   PLYD_CHANGED=$changed ;;
+        ply-ai) AI_CHANGED=$changed ;;
     esac
-    # What was installed before, signed as it was, so a swap that leaves
-    # the daemon worse off can go back to it (`swap_back`). All three: a
-    # new `ply` meeting an old plyd would start the upgrade path again.
-    if [[ -x "$BIN_DIR/$b" ]]; then
-        cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.prev" 2>/dev/null || rm -f "$BIN_DIR/.$b.prev"
-    fi
-    install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
+done
+
+# The hash of the unsigned build beside the installed binary, and for
+# plyd its release, for the next install's checks.
+record_build() {
+    local b="$1" sidecar="$BIN_DIR/.$1.sha256" hash v
     if hash="$(sha256_of "$SOURCE_DIR/$b")" && [[ -n "$hash" ]]; then
         printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
     else
@@ -708,12 +754,251 @@ for b in "${BINS[@]}"; do
             rm -f "$PLYD_VERSION_FILE"
         fi
     fi
-    if [[ "$changed" == "1" ]]; then
-        ok "installed $BIN_DIR/$b"
-    else
-        ok "installed $BIN_DIR/$b (unchanged)"
+}
+
+# The bare layout (Linux; macOS with PLY_NO_APP=1).
+install_bare() {
+    local b changed
+    for b in "${BINS[@]}"; do
+        case "$b" in
+            ply)    changed=$PLY_CHANGED ;;
+            plyd)   changed=$PLYD_CHANGED ;;
+            ply-ai) changed=$AI_CHANGED ;;
+        esac
+        # What was installed before, signed as it was, so a swap that leaves
+        # the daemon worse off can go back to it (`swap_back`). All three: a
+        # new `ply` meeting an old plyd would start the upgrade path again.
+        if [[ -x "$BIN_DIR/$b" ]]; then
+            cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.prev" 2>/dev/null || rm -f "$BIN_DIR/.$b.prev"
+        fi
+        # A link into Plyterm.app (3.20.0 on, now PLY_NO_APP=1): replaced,
+        # never written through.
+        if [[ -L "$BIN_DIR/$b" ]]; then rm -f "$BIN_DIR/$b"; fi
+        install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
+        record_build "$b"
+        if [[ "$changed" == "1" ]]; then
+            ok "installed $BIN_DIR/$b"
+        else
+            ok "installed $BIN_DIR/$b (unchanged)"
+        fi
+    done
+    # macOS with PLY_NO_APP=1: an installed Plyterm.app holds its own plyd,
+    # which a window opened from it would start beside this one's. Aside.
+    if [[ "$(uname -s)" == "Darwin" && -d "$APP/Contents/MacOS" && -f "$APP/Contents/MacOS/plyd" ]]; then
+        rm -rf "$APP_PREV"
+        if mv "$APP" "$APP_PREV"; then
+            ok "moved $APP aside as $APP_PREV (PLY_NO_APP=1 runs $BIN_DIR/plyd)"
+        else
+            warn "could not move $APP aside"
+        fi
     fi
-done
+}
+
+# --- macOS: Plyterm.app (see the top of this file) ----------------------
+APP_SWAPPED=0      # this run renamed a new Plyterm.app into place
+APP_HAD=0          # ... and kept the one it replaced as .Plyterm.app.prev
+KEPT_BARE=0        # this run found bare binaries and kept them as .<bin>.prev
+APP_FIRST=0        # the app this run put in is the first real one here
+
+# A Plyterm.app with the binaries in it (3.20.0 on), not the script that
+# exec'd ~/.local/bin/ply before.
+real_app() {
+    [[ -f "$1/Contents/MacOS/plyd" && -f "$1/Contents/MacOS/ply-ai" && -f "$1/Contents/Info.plist" ]] \
+        && ! head -c 2 "$1/Contents/MacOS/ply" 2>/dev/null | grep -q '#!'
+}
+
+# Nothing to do: the three builds are the ones installed, in an app that
+# verifies and is signed as this install would sign it, with the links in
+# place. The .prev of the last real change stays.
+app_unchanged() {
+    local b
+    [[ "$PLY_CHANGED$PLYD_CHANGED$AI_CHANGED" == "000" ]] || return 1
+    real_app "$APP" || return 1
+    for b in "${BINS[@]}"; do
+        [[ -L "$BIN_DIR/$b" && "$(readlink "$BIN_DIR/$b")" == "$APP/Contents/MacOS/$b" ]] || return 1
+    done
+    [[ "${PLY_SKIP_CODESIGN:-0}" == "1" ]] && return 0
+    codesign --verify --deep --strict "$APP" >/dev/null 2>&1 || return 1
+    [[ "$SCRATCH" == "1" ]] && return 0
+    { codesign -dvv "$APP" 2>&1 || true; } | grep -qx "Authority=$(signing_identity)"
+}
+
+# Builds and signs dist/Plyterm.app (scripts/macapp.sh), has klug add each
+# build to the session state's Keychain item there (klug only grants a
+# path inside products/ply or where the product installs), and copies it
+# beside the installed app as .Plyterm.app.new. Nothing installed changes.
+stage_app() {
+    local b cert
+    if [[ ! -x "$REPO_ROOT/scripts/macapp.sh" ]]; then
+        warn "scripts/macapp.sh is missing"
+        return 1
+    fi
+    cert="$(signing_identity)"
+    if [[ "$cert" != "-" && "${PLY_SKIP_CODESIGN:-0}" != "1" ]] && ! has_identity "$cert"; then
+        if [[ "$cert" == "ply-codesign" ]]; then
+            create_codesign_cert "$cert" || return 1
+        else
+            warn "no '$cert' code-signing identity in your login keychain (SIGN_IDENTITY / PLY_CODESIGN_CERT,"
+            warn "or see docs/CODE_SIGNING.md); Plyterm.app can't be signed, so nothing was installed"
+            return 1
+        fi
+    fi
+    info "building Plyterm.app (ply, plyd and ply-ai inside) and signing it with '$cert'…"
+    if ! PLY_APP_BINS="$SOURCE_DIR" SIGN_IDENTITY="$cert" KLUG_SCRATCH="$SCRATCH" \
+            "$REPO_ROOT/scripts/macapp.sh" --target "$REPO_ROOT/dist" >/dev/null; then
+        warn "Plyterm.app was not built (\`./scripts/macapp.sh --bins $SOURCE_DIR\` shows why)"
+        return 1
+    fi
+    if [[ "$cert" != "-" ]]; then
+        # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in
+        # a klug run, adds each build to the product's Keychain items so macOS
+        # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+        for b in plyd ply-ai; do
+            "${KLUG_GRANT:-:}" "$REPO_ROOT/dist/Plyterm.app/Contents/MacOS/$b" || true
+        done
+        "${KLUG_GRANT:-:}" "$REPO_ROOT/dist/Plyterm.app" || true
+    fi
+    mkdir -p "$APP_DIR" || return 1
+    rm -rf "$APP_STAGE"
+    ditto "$REPO_ROOT/dist/Plyterm.app" "$APP_STAGE" || { rm -rf "$APP_STAGE"; return 1; }
+    if [[ "${PLY_SKIP_CODESIGN:-0}" != "1" ]] && ! codesign --verify --deep --strict "$APP_STAGE" 2>/dev/null; then
+        warn "the staged Plyterm.app does not verify"
+        rm -rf "$APP_STAGE"
+        return 1
+    fi
+    if ! "$APP_STAGE/Contents/MacOS/ply" --version >/dev/null 2>&1; then
+        warn "the staged \`ply --version\` does not run"
+        rm -rf "$APP_STAGE"
+        return 1
+    fi
+}
+
+# Two renames: the installed app to .Plyterm.app.prev, the staged one into
+# its place. Either failing leaves the installed one where it was.
+swap_app() {
+    if [[ -e "$APP" || -L "$APP" ]]; then
+        real_app "$APP" || APP_FIRST=1
+        rm -rf "$APP_PREV"
+        if ! mv "$APP" "$APP_PREV"; then
+            rm -rf "$APP_STAGE"
+            warn "could not move $APP aside; nothing was changed"
+            exit 1
+        fi
+        APP_HAD=1
+    else
+        APP_FIRST=1
+    fi
+    if ! mv "$APP_STAGE" "$APP"; then
+        if [[ "$APP_HAD" == "1" ]]; then mv "$APP_PREV" "$APP" || true; fi
+        rm -rf "$APP_STAGE"
+        warn "could not rename $APP_STAGE to $APP; the installed one is as it was"
+        exit 1
+    fi
+    APP_SWAPPED=1
+    touch "$APP"
+    if [[ "$APP_HAD" == "1" ]]; then
+        ok "installed $APP (the one it replaced is kept as $APP_PREV)"
+    else
+        ok "installed $APP"
+    fi
+    # LaunchServices learns the bundle now, not at some later scan: Spotlight,
+    # `open -a Plyterm` and System Settings' privacy lists find it at once.
+    if [[ "$SCRATCH" != "1" && -x "$LSREGISTER" ]]; then
+        "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+    fi
+}
+
+# $BIN_DIR/{ply,plyd,ply-ai} become links into the app, each made beside
+# its place and renamed over it, so the path is never missing (a running
+# plyd swaps to what its own path names). Bare binaries there (before
+# 3.20.0) are kept as .<bin>.prev first, for a switch back.
+link_into_app() {
+    local b dst tmp
+    for b in "${BINS[@]}"; do
+        dst="$BIN_DIR/$b"
+        if [[ -f "$dst" && ! -L "$dst" ]]; then
+            rm -f "$BIN_DIR/.$b.prev"
+            if ! cp -p "$dst" "$BIN_DIR/.$b.prev"; then
+                warn "could not keep $dst as $BIN_DIR/.$b.prev"
+                exit 1
+            fi
+            KEPT_BARE=1
+        fi
+        tmp="$BIN_DIR/.$b.link.new"
+        rm -f "$tmp"
+        if ! { ln -s "$APP/Contents/MacOS/$b" "$tmp" && mv -f "$tmp" "$dst"; }; then
+            rm -f "$tmp"
+            warn "could not link $dst to $APP/Contents/MacOS/$b"
+            exit 1
+        fi
+    done
+    if [[ "$KEPT_BARE" == "1" ]]; then
+        ok "kept the bare binaries of the build before as $BIN_DIR/.{ply,plyd,ply-ai}.prev"
+    fi
+    ok "linked $BIN_DIR/{ply,plyd,ply-ai} → $APP/Contents/MacOS/"
+}
+
+install_app() {
+    local b
+    if [[ "$SCRATCH" == "1" && ( "$APP_DIR" == "/Applications" || "$APP_DIR" == /Applications/* ) ]]; then
+        warn "KLUG_SCRATCH=1 never installs into /Applications (APP_DIR=$APP_DIR)"
+        exit 1
+    fi
+    if [[ "${PLY_SKIP_MACAPP:-0}" == "1" ]]; then
+        info "PLY_SKIP_MACAPP=1 no longer applies: the binaries live in Plyterm.app (PLY_NO_APP=1 is the bare layout)"
+    fi
+    mkdir -p "$BIN_DIR"
+    if app_unchanged; then
+        ok "$APP is unchanged (ply, plyd and ply-ai)"
+    else
+        if ! stage_app; then
+            rm -rf "$APP_STAGE"
+            warn "nothing installed was changed"
+            exit 1
+        fi
+        swap_app
+    fi
+    link_into_app
+    for b in "${BINS[@]}"; do
+        record_build "$b"
+    done
+}
+
+# The swap that followed this install went wrong: what this run replaced
+# goes back. The app before (it kept it as .Plyterm.app.prev) trades places
+# with this one; after the first install of the app, the bare binaries
+# kept as .<bin>.prev go back over the links and the app goes aside.
+restore_previous_app() {
+    local b tmp="$APP_DIR/.Plyterm.app.back"
+    [[ "$APP_SWAPPED" == "1" ]] || return 1
+    if [[ "$KEPT_BARE" == "1" ]]; then
+        for b in "${BINS[@]}"; do
+            [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
+        done
+        for b in "${BINS[@]}"; do
+            cp -p "$BIN_DIR/.$b.prev" "$BIN_DIR/.$b.back" && mv -f "$BIN_DIR/.$b.back" "$BIN_DIR/$b"
+            rm -f "$BIN_DIR/.$b.sha256"
+        done
+        rm -rf "$tmp"
+        mv "$APP" "$tmp" || return 1
+        if [[ "$APP_HAD" == "1" ]]; then mv "$APP_PREV" "$APP" || true; fi
+        rm -rf "$APP_PREV"
+        mv "$tmp" "$APP_PREV" || true
+        return 0
+    fi
+    [[ "$APP_HAD" == "1" ]] && real_app "$APP_PREV" || return 1
+    rm -rf "$tmp"
+    mv "$APP" "$tmp" || return 1
+    if ! mv "$APP_PREV" "$APP"; then
+        mv "$tmp" "$APP"
+        return 1
+    fi
+    mv "$tmp" "$APP_PREV" || true
+    for b in "${BINS[@]}"; do
+        rm -f "$BIN_DIR/.$b.sha256"
+    done
+}
+
 
 # A plyd that was running when a different plyd was installed keeps
 # running the old code until it restarts, and the *next* install may
@@ -736,8 +1021,7 @@ note_stale_daemons() {
 }
 # Daemons already stale before this install run code older than the
 # last install, of no known version: never hot-swapped (see below).
-PREV_STALE_PIDS="$(cat "$STALE_DAEMONS" 2>/dev/null || true)"
-note_stale_daemons
+# Read and written after the install below (a failed one changes nothing).
 
 # 2a-pre. macOS-only: code-sign the binaries with a stable self-signed
 # identity so TCC permission grants (Documents/Downloads/Desktop access)
@@ -913,7 +1197,14 @@ sign_for_tcc() {
         ok "signed binaries with '$cert'"
     fi
 }
-sign_for_tcc
+if [[ "$USE_APP" == "1" ]]; then
+    install_app
+else
+    install_bare
+    sign_for_tcc
+fi
+PREV_STALE_PIDS="$(cat "$STALE_DAEMONS" 2>/dev/null || true)"
+note_stale_daemons
 
 # 2a. Smoke-test the freshly-installed ply. `--version` is cheap.
 if version_out="$("$BIN_DIR/ply" --version 2>&1)"; then
@@ -936,35 +1227,8 @@ if resolved="$(command -v ply 2>/dev/null)" && [[ -n "$resolved" ]] \
     warn "Put $BIN_DIR earlier in PATH, or remove the other copy."
 fi
 
-# 2b. macOS-only: build & install Plyterm.app so the Dock / Launchpad /
-# Cmd-Tab show the real ply icon. The .app is a thin shim around
-# the binary we just installed, so updates flow through automatically.
-maybe_install_macapp() {
-    if [[ "${PLY_SKIP_MACAPP:-0}" == "1" ]]; then
-        info "PLY_SKIP_MACAPP=1 — skipping Plyterm.app build"
-        return
-    fi
-    if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
-    if [[ ! -x "$REPO_ROOT/scripts/macapp.sh" ]]; then return; fi
-    if [[ ! -f "$REPO_ROOT/assets/plyterm.icns" ]]; then
-        info "no assets/plyterm.icns in tree — skipping Plyterm.app build"
-        info "(rebuild it with \`iconutil -c icns assets/plyterm.iconset -o assets/plyterm.icns\`)"
-        return
-    fi
-    if [[ "$SCRATCH" == "1" && "$APP_DIR" == "/Applications" ]]; then
-        warn "KLUG_SCRATCH=1 never installs into /Applications — skipping Plyterm.app"
-        return
-    fi
-    info "building Plyterm.app for the Dock + Launchpad…"
-    if PLY_SHIM_BIN="$BIN_DIR/ply" APP_DIR="$APP_DIR" KLUG_SCRATCH="$SCRATCH" \
-        SIGN_IDENTITY="$(signing_identity)" \
-        "$REPO_ROOT/scripts/macapp.sh" --install >/dev/null 2>&1; then
-        ok "installed $APP_DIR/Plyterm.app (drag onto Dock to pin)"
-    else
-        warn "Plyterm.app build/install failed — ply still works from CLI"
-        warn "(run \`./scripts/macapp.sh\` directly for the error)"
-    fi
-}
+# 2b. macOS: Plyterm.app was installed with the binaries (install_app), or
+# is not wanted (PLY_NO_APP=1).
 
 # 2c. Linux: a desktop entry and the icon, so app launchers (and Pluck's)
 # list Plyterm. Refreshed on every install, like the Mac's .app; Exec is
@@ -985,6 +1249,22 @@ maybe_install_desktop_entry() {
     [[ -f "$REPO_ROOT/assets/plyterm.svg" ]] \
         && cp -f "$REPO_ROOT/assets/plyterm.svg" "$data/icons/hicolor/scalable/apps/plyterm.svg"
     ok "installed $data/applications/plyterm.desktop (app launchers list Plyterm)"
+}
+
+# The first install of the real Plyterm.app on this Mac: macOS sees a new
+# app, so what programs in Ply's panes were granted before (under the old
+# script's name, or ply, or plyd) does not carry over. Said once, here;
+# a klug run says it at its end instead (klug privacy).
+app_first_note() {
+    [[ "$APP_FIRST" == "1" && -z "${KLUG:-}" ]] || return 0
+    echo
+    bold "Plyterm is now a real app ($APP, com.dhishumb.plyterm)."
+    echo "  Programs in Ply's panes ask macOS as Plyterm from plyd's next restart"
+    echo "  (\`restart now\` in the palette, or the next login). Grant Plyterm once what"
+    echo "  they ask for (Screen Recording, Accessibility, Automation, …): it is kept across"
+    echo "  updates. Entries named Plyterm, ply or plyd from before no longer match and can"
+    echo "  be removed with − in System Settings → Privacy & Security (or, for Plyterm's"
+    echo "  own: tccutil reset All com.dhishumb.plyterm)."
 }
 
 # Linux, after plyd switched builds: the windows still on the build it
@@ -1305,10 +1585,9 @@ klug_restart_check() {
     exit 1
 }
 
-# 3. Upgrade mode stops here — leave config alone (but still refresh
-# the Mac .app so its shim points at the new binary).
+# 3. Upgrade mode stops here — leave config alone (but still refresh the
+# Linux desktop entry).
 if [[ "$MODE" == "upgrade" ]]; then
-    maybe_install_macapp
     maybe_install_desktop_entry
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -1318,6 +1597,7 @@ if [[ "$MODE" == "upgrade" ]]; then
             echo "    export PATH=\"$BIN_DIR:\$PATH\""
             ;;
     esac
+    app_first_note
     echo
     bold "ply upgraded."
     if [[ "${KLUG_PLY_RESTART:-}" == "1" ]]; then
@@ -1399,12 +1679,11 @@ EOF
     ok "wrote default config to $CONFIG_FILE"
 fi
 
-# 4b. Build & install Plyterm.app (macOS only — silently no-ops elsewhere),
-# or the desktop entry (Linux).
-maybe_install_macapp
+# 4b. The desktop entry (Linux; Plyterm.app is installed with the binaries).
 maybe_install_desktop_entry
 
 # 5. Tell the user what to do next.
+app_first_note
 echo
 bold "ply installed."
 echo
@@ -1445,6 +1724,7 @@ Layout under $CONFIG_DIR:
 
 Full reference: docs/USER_GUIDE.md
 
-Uninstall: rm $BIN_DIR/{ply,plyd,ply-ai}   (and $CONFIG_DIR for a clean slate)
+Uninstall: rm $BIN_DIR/{ply,plyd,ply-ai}   (macOS also: rm -rf $APP)
+           (and $CONFIG_DIR for a clean slate)
 EOF
 relaunch_running_app

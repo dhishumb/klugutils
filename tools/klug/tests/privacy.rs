@@ -853,3 +853,88 @@ fn install_ends_by_restarting_a_daemon_a_terminal_started() {
     );
     assert!(!out.contains("needs you"), "{out}");
 }
+
+/// Ply from 3.20.0 on macOS: Plyterm.app holds plyd. The grant note is said
+/// once per Mac; a plyd started before (no marker, or another pid's) is
+/// named with what makes its panes Plyterm's; one the window started
+/// responsible for itself is said to run as Plyterm. Before the app (the
+/// script Plyterm.app of 3.19), nothing is said.
+#[test]
+fn ply_says_once_what_to_grant_and_which_plyd_asks_as_plyterm() {
+    let manifest = r#"[klug]
+order = ["ply"]
+app_dirs = ["~/Applications"]
+
+[tenant.ply]
+upstream = "none"
+tag = "v3.20.0"
+binaries = ["~/bin/ply", "~/bin/plyd"]
+version = ["~/bin/ply", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+sockets = ["~/plyrun/sock"]
+apps = ["$APP_DIR/Plyterm.app"]
+"#;
+    let mut f = Fixture::with(manifest, &[("ply", "3.20.0")]);
+    f.set_env(
+        "APP_DIR",
+        &f.home().join("Applications").display().to_string(),
+    );
+    let macos = f.home().join("Applications/Plyterm.app/Contents/MacOS");
+    let bin_plyd = f.home().join("bin/plyd");
+    // The script app of before: nothing to say.
+    executable(&macos.join("ply"), "#!/bin/sh\nexec ~/bin/ply \"$@\"\n");
+    f.fake.procs(&[(737, &bin_plyd)]);
+    let (_, out) = f.klug(&["privacy", "status"]);
+    assert!(!out.contains("privacy: ply"), "{out}");
+
+    // The app: plyd inside it. The running one predates it.
+    executable(&macos.join("plyd"), "#!/bin/sh\n");
+    let (_, out) = f.klug(&["privacy", "status"]);
+    assert!(
+        out.contains("privacy: ply: Ply is the app Plyterm now"),
+        "{out}"
+    );
+    assert!(
+        out.contains("tccutil reset All com.dhishumb.plyterm"),
+        "{out}"
+    );
+    assert!(
+        out.contains("privacy: ply: plyd (pid 737) was started before Ply was the app Plyterm"),
+        "{out}"
+    );
+    let (_, out) = f.klug(&["privacy", "status"]);
+    assert!(
+        !out.contains("Ply is the app Plyterm now"),
+        "said twice: {out}"
+    );
+    assert!(out.contains("plyd (pid 737) was started before"), "{out}");
+
+    // A marker for another pid, or one that couldn't disclaim, is no proof.
+    write(
+        &f.home().join("plyrun/plyd.started"),
+        "pid 900\nresponsible self\n",
+    );
+    let (_, out) = f.klug(&["privacy", "status"]);
+    assert!(out.contains("plyd (pid 737) was started before"), "{out}");
+    write(
+        &f.home().join("plyrun/plyd.started"),
+        "pid 737\nresponsible inherited\n",
+    );
+    let (_, out) = f.klug(&["privacy", "status"]);
+    assert!(out.contains("plyd (pid 737) was started before"), "{out}");
+
+    // Restarted: the window started it responsible for itself.
+    let app_plyd = macos.join("plyd");
+    f.fake.procs(&[(900, &app_plyd)]);
+    write(
+        &f.home().join("plyrun/plyd.started"),
+        "pid 900\nresponsible self\n",
+    );
+    let (_, out) = f.klug(&["privacy", "status"]);
+    assert!(
+        out.contains("privacy: ply: plyd (pid 900) runs as Plyterm"),
+        "{out}"
+    );
+    assert!(!out.contains("started before"), "{out}");
+}

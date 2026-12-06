@@ -79,13 +79,23 @@ old_identities = ["hoarder-codesign", "pyre-codesign"]
 upstream = "https://github.com/dhishumb/plyterm.git"
 tag = "v3.18.2"
 # scripts/install.sh: BIN_DIR=$PREFIX/bin (~/.local/bin); installs ply, plyd, ply-ai.
+# macOS from 3.20.0: the three live in $APP_DIR/Plyterm.app/Contents/MacOS
+# (bundle id com.dhishumb.plyterm; plyd and ply-ai keep their signing
+# identifiers) and these are links into it, as Pluck's are; up to 3.19 they
+# were bare binaries, which the first install of the app keeps as
+# ~/.local/bin/.<bin>.prev, and Plyterm.app was a script. An upgrade keeps
+# the app it replaces as $APP_DIR/.Plyterm.app.prev. A running plyd swaps
+# onto the app's in place; its panes ask macOS as Plyterm once it was
+# started responsible for itself (`klug privacy` says which:
+# <run>/plyd.started, crates/ply-gui/src/spawn_plyd.rs).
 binaries = ["~/.local/bin/ply", "~/.local/bin/plyd", "~/.local/bin/ply-ai"]
 version = ["~/.local/bin/ply", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "dist"]                  # dist/Plyterm.app (scripts/macapp.sh)
-# Plyterm.app is signed ply-codesign; the binaries use pyre-codesign when that
-# older cert exists (scripts/install.sh step "Default identity"), as on the home Mac.
+leftovers = ["$APP_DIR/.Plyterm.app.new"]        # the staged app of an install that was killed
+# Plyterm.app is signed with the identity klug names (scripts/macapp.sh);
+# ply-codesign or pyre-codesign before klugutils.
 old_identity = "ply-codesign"
 keychain = [["dev.dhishumb.ply", "db-key"]]      # crates/ply-daemon/src/keystore.rs
 sockets = ["~/.ply/run/sock", "$KLUG_HOME/data/ply/run/sock", "$XDG_RUNTIME_DIR/ply/sock"]   # crates/ply-daemon/src/sock.rs

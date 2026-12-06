@@ -133,6 +133,9 @@ sig="$(codesign -dvv "$APP" 2>&1)"
 "$BIN_DIR/tatami" service write-plist >/dev/null || die "write-plist"
 [[ "$(plist_program)" == "$APP/Contents/MacOS/tatamid" ]] \
     && ok "the agent the CLI writes runs the app's tatamid, not the link" || die "plist runs $(plist_program)"
+[[ "$(/usr/bin/plutil -extract AssociatedBundleIdentifiers.0 raw -o - "$HOME/Library/LaunchAgents/com.vgupta.tatami.plist" 2>/dev/null)" == "com.vgupta.tatami" ]] \
+    && ok "the agent names the app (Login Items lists it as Tatami)" || die "no AssociatedBundleIdentifiers"
+/usr/bin/plutil -lint -s "$HOME/Library/LaunchAgents/com.vgupta.tatami.plist" && ok "the plist lints" || die "plist lint"
 [[ ! -e "$HOME/Applications/.Tatami.app.new" && ! -e "$HOME/Applications/.Tatami.app.prev" ]] \
     && ok "no stage and no .prev left" || die "stage or .prev left"
 before="$(tree_of "$APP")"
@@ -183,7 +186,10 @@ scratch apps
 STANDIN="$SCR/standin"
 mkdir -p "$STANDIN/v1" "$STANDIN/v2" "$STANDIN/broken"
 for v in v1 v2; do
-    printf '#!/bin/sh\n[ "$1" = --version ] && echo "tatami 9.%s.0 (protocol 1)" && exit 0\n[ "$1" = paths ] && exit 1\nexit 0\n' "${v#v}" > "$STANDIN/$v/tatami"
+    # `paths` as a build from 1.9 on answers it (data/tatami): a build
+    # that can't would have the installer seed the old folders, which the
+    # next run refuses (migration ended).
+    printf '#!/bin/sh\n[ "$1" = --version ] && echo "tatami 9.%s.0 (protocol 1)" && exit 0\n[ "$1" = paths ] && echo "config  $KLUG_HOME/data/tatami/config/config.toml" && echo "state  $KLUG_HOME/data/tatami/state" && exit 0\nexit 0\n' "${v#v}" > "$STANDIN/$v/tatami"
     printf '#!/bin/sh\necho "EXEC tatamid $*" >> "%s/exec.log"\n' "$SCR" > "$STANDIN/$v/tatamid"
 done
 printf '#!/bin/sh\nexit 1\n' > "$STANDIN/broken/tatami"

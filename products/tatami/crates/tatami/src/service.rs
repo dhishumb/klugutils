@@ -89,6 +89,27 @@ fn is_loaded(target: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The plist's `AssociatedBundleIdentifiers` when the daemon is an app's
+/// executable: System Settings' Login Items then lists the agent as
+/// Tatami, the app, rather than as an unnamed background item of
+/// whoever signed it. The bare binary has no app to name.
+fn associated(daemon: &Path) -> String {
+    let in_app = daemon
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|d| d.parent())
+        .and_then(|a| a.extension())
+        .is_some_and(|x| x == "app")
+        && daemon
+            .parent()
+            .is_some_and(|d| d.ends_with("Contents/MacOS"));
+    if in_app {
+        format!("\n\t<key>AssociatedBundleIdentifiers</key><array><string>{LABEL}</string></array>")
+    } else {
+        String::new()
+    }
+}
+
 /// The agent: start at login, restart only after a crash (`SuccessfulExit
 /// = false`), so `tatami quit` stays quit and `tatami service start`
 /// brings it back.
@@ -97,6 +118,7 @@ fn write_plist(plist: &Path) -> Result<PathBuf, String> {
         .ok_or("no `tatamid` next to this binary; install both to the same directory")?;
     let logs = log_dir();
     let _ = tatami_protocol::private::create_dir(&logs);
+    let assoc = associated(&daemon);
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -109,7 +131,7 @@ fn write_plist(plist: &Path) -> Result<PathBuf, String> {
 	<key>ProcessType</key><string>Interactive</string>
 	<key>StandardOutPath</key><string>{out}</string>
 	<key>StandardErrorPath</key><string>{out}</string>
-	<key>EnvironmentVariables</key><dict><key>RUST_LOG</key><string>info</string></dict>
+	<key>EnvironmentVariables</key><dict><key>RUST_LOG</key><string>info</string></dict>{assoc}
 </dict>
 </plist>
 "#,
@@ -419,6 +441,9 @@ mod tests {
         // A broken link is left as it is (and fails to start, visibly).
         std::os::unix::fs::symlink(root.join("gone"), bin.join("dangling")).unwrap();
         assert_eq!(program_of(bin.join("dangling")), bin.join("dangling"));
+        // Only the app's executable names the app to Login Items.
+        assert!(associated(&real).contains("<string>com.vgupta.tatami</string>"));
+        assert_eq!(associated(&bin.join("bare")), "");
         let _ = fs::remove_dir_all(&root);
     }
 }

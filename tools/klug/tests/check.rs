@@ -740,6 +740,47 @@ upgrade = ["scripts/install.sh", "--upgrade"]
     );
 }
 
+/// Ply 3.20.0 on macOS: a window opened from Plyterm.app starts the plyd
+/// beside it, so the stale daemon runs from inside the app, not from
+/// ~/.local/bin; it is still Ply's, and still reported.
+#[test]
+fn a_stale_plyd_running_from_inside_plyterm_app_is_reported() {
+    let manifest = r#"[klug]
+order = ["ply"]
+app_dirs = ["~/Applications"]
+
+[tenant.ply]
+upstream = "none"
+tag = "v3.17.1"
+binaries = ["~/bin/ply", "~/bin/plyd"]
+version = ["~/bin/ply", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+apps = ["$APP_DIR/Plyterm.app"]
+"#;
+    let f = Fixture::with(manifest, &[("ply", "3.17.1")]);
+    f.ok(&["install"]);
+    let inside = f
+        .home()
+        .join("Applications/Plyterm.app/Contents/MacOS/plyd");
+    executable(&inside, "#!/bin/sh\necho plyd 3.17.1\n");
+    executable(
+        &f.home().join("Applications/Plyterm.app/Contents/MacOS/ply"),
+        "#!/bin/sh\necho ply 3.17.1\n",
+    );
+    write(&f.home().join("bin/.plyd.stale-pids"), "2098\n2099\n");
+    let window = f.home().join("Applications/Plyterm.app/Contents/MacOS/ply");
+    f.fake.procs(&[(2098, &inside), (2099, &window)]);
+    let (code, out) = f.klug(&["check"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("the running plyd (pid 2098) is an older build than the installed 3.17.1"),
+        "{out}"
+    );
+    // The window inside the same app is not a daemon.
+    assert!(!out.contains("pid 2098, 2099"), "{out}");
+}
+
 // ---------------------------------------------------------------- blocking
 
 #[test]
