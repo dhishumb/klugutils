@@ -115,6 +115,22 @@ fn clamp_float(r: ply_mux::Rect, win: ply_mux::Rect) -> ply_mux::Rect {
     ply_mux::Rect::new(win.x + x, win.y + y, w, h)
 }
 
+/// The whole slot of a stack showing `content`: the content plus the
+/// title bars of the stack's `members`, which sit directly above and
+/// below it.
+fn stack_slot(
+    content: ply_mux::Rect,
+    bars: &[ply_mux::StackBar],
+    members: &[ply_protocol::PaneId],
+) -> ply_mux::Rect {
+    let (mut y0, mut y1) = (content.y, content.y + content.h);
+    for b in bars.iter().filter(|b| members.contains(&b.pane)) {
+        y0 = y0.min(b.rect.y);
+        y1 = y1.max(b.rect.y + b.rect.h);
+    }
+    ply_mux::Rect::new(content.x, y0, content.w, y1 - y0)
+}
+
 fn cursor_style_from_config(c: &ply_config::Cursor) -> ply_term::CursorStyle {
     use ply_term::CursorShape as S;
     ply_term::CursorStyle {
@@ -2945,15 +2961,22 @@ impl State {
             Mode::Search(st) => Some(st.pane),
             _ => None,
         };
+        let bars = self.stack_bars();
         let mut panes: Vec<PaneRender> = Vec::with_capacity(layout.len());
         for (id, r) in layout.iter() {
             let Some(parser) = self.panes.get(id) else {
                 continue;
             };
             let is_focused = Some(*id) == focused_pane;
+            let floating = self.is_float(*id);
+            let slot_rect = match self.tree.as_ref().and_then(|t| t.stack_of(*id)) {
+                Some((members, _)) if !floating => stack_slot(*r, &bars, members),
+                _ => *r,
+            };
             panes.push(PaneRender {
                 id: *id,
                 cell_rect: *r,
+                slot_rect,
                 term: parser,
                 selection: if is_focused {
                     self.selection.as_ref()
@@ -2968,7 +2991,7 @@ impl State {
                 } else {
                     &[]
                 },
-                floating: self.is_float(*id),
+                floating,
             });
         }
 
@@ -8138,6 +8161,34 @@ fn pane_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stack's slot is its content and its title bars, so the
+    /// dividers go round the bars too; another stack's bars stay out.
+    #[test]
+    fn a_stacks_slot_takes_in_its_title_bars() {
+        use ply_mux::{PaneTree, Rect};
+        let (a, b, c) = (PaneId(1), PaneId(2), PaneId(3));
+        // a | (b over c, stacked with c showing)
+        let mut t = PaneTree::single(a);
+        assert!(t.split(a, b, ply_protocol::SplitDir::Vertical));
+        assert!(t.split(b, c, ply_protocol::SplitDir::Horizontal));
+        assert!(t.stack_with_sibling(c));
+        let full = Rect::new(0, 0, 80, 24);
+        let bars = ply_mux::stack_bars(&t, full);
+        let layout = t.layout(full);
+        let (_, content) = *layout.iter().find(|(id, _)| *id == c).unwrap();
+        assert_eq!(content, Rect::new(40, 1, 40, 23), "one bar above");
+        let (members, _) = t.stack_of(c).unwrap();
+        assert_eq!(
+            stack_slot(content, &bars, members),
+            Rect::new(40, 0, 40, 24)
+        );
+        // `a` is no stack's: its bars are none of these.
+        assert_eq!(
+            stack_slot(Rect::new(0, 0, 40, 24), &bars, &[a]),
+            Rect::new(0, 0, 40, 24)
+        );
+    }
 
     #[test]
     fn focus_in_key_presses_are_not_typed() {

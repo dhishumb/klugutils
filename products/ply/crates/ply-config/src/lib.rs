@@ -402,8 +402,8 @@ pub struct Window {
     /// Logical pixels between the window's side edges and the grid.
     pub padding: f32,
     /// Logical pixels between the window's top and bottom edges and the
-    /// grid. 0 by default: rows are the scarce direction, and a pane's
-    /// border is drawn inside the window when there is no room outside.
+    /// grid. 0 by default: rows are the scarce direction, and nothing
+    /// is drawn along the window's edges that would need the room.
     pub padding_y: f32,
     /// Initial grid size when not maximized.
     pub cols: u16,

@@ -6,6 +6,13 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.18.2] — 2026-12-05
+
+### Fixed
+
+- **One line between panes, never two.** Every pane drew its own frame just outside its cells, and panes sit with no gap between them, so each shared edge got two lines side by side: a band twice as thick, and with focus the accent on the *unfocused* pane's side of it and the muted line on the focused one's (an editor painting its own background then covered part of the accent with its edge cells). Round the outside, the frame sat a padding's width (4 pt) inside the window's edge, beside the window manager's or macOS's own: another doubled line, on the left and right. Tiled panes now get dividers instead: one line on each boundary, exactly as thick as the old one, on whole pixels at any scale, running through the padding to the window's edge, and nothing along the window's edges. The dividers along the focused pane's sides are in the accent colour, as far as each side goes (in a 2x2 grid you can see which of the two panes along a long line has focus), the rest muted. With two panes the one divider is the same either way, so where the focused pane's side meets the window's edge a short accent bracket, two rows long, turns from the divider along the edge into the focused pane (not along a top or bottom tab strip's hairline, which is already a line there). One pane, or a zoomed one, still draws no lines; floating panes keep their frame; the bell's flash is unchanged.
+- **No strip of window background down the sides behind an editor.** A program that paints its own background (an editor's colour scheme) painted its cells opaque, while the 4 pt side padding stayed the window's translucent background: with `bg_opacity` below 1 that was a band of blurred desktop down each side, which read as a border. The background of the grid's first and last columns now runs on through the side padding to the window's edges; selections and search matches stay in their cells.
+
 ## [3.18.1] — 2026-12-05
 
 ### Fixed
