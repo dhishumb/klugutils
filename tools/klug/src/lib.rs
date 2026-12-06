@@ -282,6 +282,9 @@ usage: klug <command> [args]
                            macOS doesn't ask for them (no-op outside a klug run)
   grant --list             each product's Keychain items and who may read them
                            (attributes only; no password, no secret)
+  grant --fix [t...]       grant each installed build the Keychain items it may not
+                           read yet (an update run with no terminal leaves them so):
+                           your login password once, in a terminal; no dialog
   grant --setup            check your login keychain password the way update does
                            (a real write, not an unlock) and let codesign use the
                            klugutils-codesign key; installs nothing
