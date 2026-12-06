@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v3.42.0 — 2026-12-05
+
 ### Fixed
 
 - **Repos: `/word` searched nothing in your own repositories and said "nothing found".** On your first real use, `/timeout` and `/main` inside your repository ran GitHub's code search (`exit 0`) and showed no files. Checked by hand, GitHub's API answers `{"total_count":0,"incomplete_results":true}` for any word in that repository: the only index the API searches (GitHub's older one) does not cover it, and it leaves most forks out too. Pluck no longer says "found no files" then: the row says `GitHub hasn't indexed <owner>/<repo>'s code: its search can't look inside it` (for a fork, that GitHub doesn't index forks' code), and offers the fetch below. A repository GitHub refuses to search (HTTP 422) offers it too.

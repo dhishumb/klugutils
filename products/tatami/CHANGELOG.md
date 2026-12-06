@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-05
+
 ### Changed
 
 - **Linux: the info sheet draws its numbers.** `alt+i` showed the info command's rows as lines of text, and a column of `34%` and `18.2 / 31.3 GiB` is slow to read at a glance. On Linux the sheet now has a header (the `host` row top left with its uptime under it, the `time` row top right), a bar for every value with a "used / total" pair or a percentage in it (the first pair counts, with or without units, mixed units such as `512M / 2G` converted; the value as printed beside the bar), in the accent colour, amber from 75 % and red from 90 %, a line of the last 60 values under the CPU and RAM bars, kept while the sheet is open and dropped when it closes, and every other row as text at the bottom, in two columns when two fit. The output the shipped `scripts/sysinfo.sh` has always printed reads this way unchanged; a third field on a row (`bar`, `history`, `plain`) says outright what it is, and the script now prints those hints, VRAM and GTT as rows of their own, and the date before the time. macOS shows the same rows as text, as before.
