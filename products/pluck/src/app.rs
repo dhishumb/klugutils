@@ -13165,6 +13165,119 @@ mod tests {
         ]));
     }
 
+    /// The Browser with Ermine 3.9 not running (its socket, every call),
+    /// text results on, shown; "rust lifetimes" typed and its Google row
+    /// selected. Starting Ermine brings it up after `up`.
+    fn cold_text_app(
+        up: Duration,
+    ) -> (
+        PluckApp,
+        Arc<FakeCli>,
+        Arc<crate::sources::browser::tests::FakeStart>,
+        egui::Context,
+    ) {
+        let ctx = egui::Context::default();
+        let (mut reg, cli, start) = full_registry();
+        *cli.search.lock().unwrap() = Some((TEXT_RESULTS.to_string(), String::new()));
+        cli.down.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = cli.clone();
+        *start.then.lock().unwrap() = Some(Box::new(move || {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(up);
+                c.down.store(false, std::sync::atomic::Ordering::Relaxed);
+            });
+        }));
+        reg.browser.as_mut().unwrap().set_text_results(true, 640);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = false;
+        app.handle_event(&ctx, crate::Event::ShowBrowser);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("rust lifetimes".into())],
+        );
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Search Google: rust lifetimes")
+            .expect("the search row");
+        (app, cli, start, ctx)
+    }
+
+    /// The user's first try (3.41.0): Ermine not running, Enter on
+    /// `Search Google: …` hid the panel and started Ermine on the page.
+    #[test]
+    fn in_browser_with_ermine_down_enter_keeps_the_panel_starts_ermine_and_shows_text() {
+        let (mut app, cli, start, ctx) = cold_text_app(Duration::from_millis(50));
+        assert!(
+            app.footer_text().starts_with("Enter text results"),
+            "{}",
+            app.footer_text()
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(app.visible, "the panel stays: no page opened");
+        assert_eq!(path(&app), [sources::browser::TOP_RESULTS]);
+        assert_eq!(texts(&app), ["(starting Ermine…)"]);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("Validating References with Lifetimes")
+        });
+        assert_eq!(
+            texts(&app),
+            [
+                "Validating References with Lifetimes",
+                "Open the results page: rust lifetimes"
+            ]
+        );
+        assert!(app.visible);
+        assert_eq!(
+            start.started.lock().unwrap().clone(),
+            [(
+                std::path::PathBuf::from("/x/Ermine.app/Contents/MacOS/ermine"),
+                Vec::<String>::new()
+            )],
+            "started once, without the page"
+        );
+        let calls = cli.calls.lock().unwrap().clone();
+        assert!(!calls.iter().any(|c| c[0] == "open"), "{calls:?}");
+        assert!(calls.iter().any(|c| c[..] == ["--json", "version"]));
+    }
+
+    #[test]
+    fn in_browser_esc_while_ermine_starts_stops_the_wait_and_opens_nothing() {
+        let (mut app, cli, start, ctx) = cold_text_app(Duration::from_millis(150));
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(path(&app), [sources::browser::TOP_RESULTS]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert_ne!(
+            path(&app),
+            [sources::browser::TOP_RESULTS],
+            "left the level"
+        );
+        // Past Ermine coming up and the whole wait.
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(700) {
+            app.drive_trees(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let calls = cli.calls.lock().unwrap().clone();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c[0] == "open" || c.get(1).is_some_and(|m| m == "search.results")),
+            "no search, no page: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c[..] == ["--json", "version"]),
+            "the wait stopped before Ermine answered: {calls:?}"
+        );
+        assert_eq!(start.started.lock().unwrap().len(), 1, "Ermine may stay up");
+    }
+
     /// 3.27.0: the Browser rows the view lists, as (text, tag).
     fn browser_rows(app: &PluckApp) -> Vec<(String, String)> {
         app.rows()

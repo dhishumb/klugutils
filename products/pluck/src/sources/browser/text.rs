@@ -38,14 +38,29 @@
 //!
 //! Text results need Settings › Browser › "Searches show text results"
 //! (`browser_search`: `text`, the default, or `page`), a Google engine,
-//! Ermine running, and an Ermine that does not say it lacks
-//! `search-results`. Otherwise the row is what it was, its hint saying
+//! Ermine running or its app found (below), and an Ermine that does not
+//! say it lacks `search-results`. Otherwise the row is what it was, its hint saying
 //! why when it is Ermine's age. A search from the row that comes back
 //! without results (a consent page, a CAPTCHA, a sign-in, a page Ermine
 //! cannot read, no answer, an older Ermine) opens the results page as
 //! Enter did before, and Ermine's statusbar says why (`Op::Fallback`);
 //! one typed in the level says why there and offers the page's row. The
 //! log has counts and times, never the words or a URL.
+//!
+//! Ermine not running: "it opened the google page instead" (the user's
+//! first try: `ermine: open exit 2 … not running`, then `ermine: started
+//! on a page`). Enter on the row keeps the panel at the level, `starting
+//! Ermine…`, and starts Ermine bare (`Driver::start_ermine`, as
+//! `Op::Start` does: no page, so nothing opens but its window) on a
+//! thread, which waits for it: a connect to its socket (`probe`), then
+//! `--json version`, `START_WAIT` in all. It answers with
+//! `search-results`: the search runs as above, and the panel asks for the
+//! focus back when Ermine answers and when the results come (its window
+//! may have taken it). It does not answer in time, or is older: the page
+//! opens as before, through `ermine-cli` only (`Op::Fallback`'s
+//! `started`), never a second Ermine. Esc, leaving the level or hiding the
+//! panel stops the wait (Ermine goes on starting). An Ermine started
+//! `START_AGAIN` ago or less is waited for, never started again.
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -91,6 +106,22 @@ const CARD_LINES: usize = 3;
 const ASK_LINES: usize = 14;
 /// The card's sources (a question lists all).
 const CARD_SOURCES: usize = 3;
+/// The level while Ermine, started for the search, comes up.
+pub const STARTING: &str = "starting Ermine…";
+/// Why: the Ermine started did not answer in time.
+pub const NO_START: &str = "Ermine did not start in time";
+/// How long a search waits for the Ermine it started, in all (tests: a
+/// moment).
+const START_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(8)
+};
+/// Between two looks while it is not listening yet.
+const START_POLL: Duration = Duration::from_millis(200);
+/// An Ermine started this recently may still be coming up: it is waited
+/// for, never started again (a second one would meet its profile lock).
+const START_AGAIN: Duration = Duration::from_secs(30);
 
 /// A result, as Ermine read it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -134,6 +165,8 @@ struct Search {
     url: String,
     /// Started by Enter on a search row: without results the page opens.
     entry: bool,
+    /// Its Ermine was started by Pluck for it.
+    started: bool,
     /// None while it runs; Err: why there are no results.
     got: Option<Result<Vec<Hit>, String>>,
     overview: Overview,
@@ -158,6 +191,29 @@ pub(super) struct State {
     running: Option<(String, Arc<AtomicBool>)>,
     /// A search row's search came back without results: what the panel runs.
     fallback: Option<Op>,
+    /// Ermine was not running when Enter asked for text.
+    start: Start,
+    /// The waits started (each one's number).
+    waits: u64,
+    /// When a wait last started Ermine (kept across hides: Ermine goes on
+    /// starting); None once it answered.
+    launched: Option<Instant>,
+    /// The next search runs on the Ermine a wait started.
+    cold: bool,
+    /// The Ermine started answered, or its first results came: the panel
+    /// asks for the focus back (taken once).
+    raise: bool,
+}
+
+/// Starting Ermine for a search row's Enter.
+#[derive(Clone, Debug, Default)]
+enum Start {
+    #[default]
+    Idle,
+    /// Enter asked; the level starts it.
+    Due,
+    /// Its thread waits for Ermine to answer: its number, its cancel flag.
+    Waiting(u64, Arc<AtomicBool>),
 }
 
 impl State {
@@ -368,6 +424,72 @@ fn run(
     wake();
 }
 
+/// On its thread: start Ermine bare (unless `start` is false: one started
+/// a moment ago is coming up), then wait for it to answer `--json version`,
+/// `START_WAIT` in all, looking with `probe` (a connect, no process) until
+/// it listens. Sends what it said, or why not; nothing once `cancel` is set.
+#[allow(clippy::too_many_arguments)]
+fn wait_for_ermine(
+    r: Arc<dyn Runner>,
+    d: Driver,
+    start: bool,
+    probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    wait: u64,
+    tx: Sender<Done>,
+    wake: Waker,
+) {
+    let t = Instant::now();
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let started = if start {
+        d.start_ermine(None).map(|_| ())
+    } else {
+        Ok(())
+    };
+    let got = match started {
+        Err(e) => Err(e),
+        Ok(()) => loop {
+            if stopped() {
+                say!(
+                    "browser: stopped waiting for Ermine after {} ms",
+                    t.elapsed().as_millis()
+                );
+                return;
+            }
+            let left = START_WAIT.saturating_sub(t.elapsed());
+            if left.is_zero() {
+                break Err(NO_START.to_string());
+            }
+            if probe()
+                && let Called::Ok(out) = call_with(
+                    r.as_ref(),
+                    &args(&["--json", "version"]),
+                    left,
+                    Some(&cancel),
+                )
+            {
+                break Ok(parse_features(&out));
+            }
+            let pause = Instant::now();
+            while pause.elapsed() < START_POLL && !stopped() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        },
+    };
+    if stopped() {
+        return;
+    }
+    match &got {
+        Ok(_) => say!("browser: Ermine answered in {} ms", t.elapsed().as_millis()),
+        Err(why) => say!(
+            "browser: no Ermine ({why}) after {} ms",
+            t.elapsed().as_millis()
+        ),
+    }
+    let _ = tx.send(Done::Started(wait, got));
+    wake();
+}
+
 impl BrowserSource {
     /// Config `browser_search` (`text` is on) and the panel's width (the
     /// card's lines).
@@ -377,8 +499,9 @@ impl BrowserSource {
     }
 
     /// Whether Enter on engine `i`'s row shows text: on, Google, Ermine
-    /// running, and not an Ermine that said it cannot (one that has not
-    /// said is tried; an old one's answer opens the page).
+    /// running (or not running, its app found, to be started), and not an
+    /// Ermine that said it cannot (one that has not said is tried; an old
+    /// one's answer opens the page).
     pub(super) fn text_ready(&self, i: usize) -> bool {
         self.text_possible(i) && known(&self.features).is_none_or(|f| f.search_results())
     }
@@ -387,7 +510,11 @@ impl BrowserSource {
         self.text.on
             && self.engines.get(i).is_some_and(|e| is_google(&e.url))
             && self.installed()
-            && self.running == Some(true)
+            && match self.running {
+                Some(true) => true,
+                Some(false) => self.found.as_ref().is_some_and(|f| f.app.is_some()),
+                None => false,
+            }
     }
 
     /// A search row's hint.
@@ -402,7 +529,8 @@ impl BrowserSource {
     }
 
     /// Enter on engine `engine`'s row: the level searches `typed` at once,
-    /// anything shown before dropped.
+    /// anything shown before dropped; with Ermine not running, once it
+    /// started (a wait on its way goes on).
     pub fn begin_text(&mut self, engine: usize, typed: &str) {
         let typed = typed.trim().to_string();
         if let Some((q, cancel)) = &self.text.running
@@ -416,6 +544,9 @@ impl BrowserSource {
         self.text.entry = true;
         self.text.search = None;
         self.text.fallback = None;
+        if self.down() && matches!(self.text.start, Start::Idle) {
+            self.text.start = Start::Due;
+        }
     }
 
     /// Each frame at the level: search `q` after the pause, one search at
@@ -435,6 +566,12 @@ impl BrowserSource {
                 });
             }
         }
+        // Ermine first, when Enter found it not running.
+        match self.text.start {
+            Start::Due => return self.start_waiting(wake),
+            Start::Waiting(..) => return,
+            Start::Idle => {}
+        }
         let due = self
             .text
             .typed_at
@@ -450,6 +587,99 @@ impl BrowserSource {
         if want {
             self.start_text(q, wake);
         }
+    }
+
+    /// Start Ermine (unless one started a moment ago is coming up) and
+    /// wait for it on a thread.
+    fn start_waiting(&mut self, wake: &Waker) {
+        let Some(r) = self.cli.clone() else {
+            self.text.start = Start::Idle;
+            return;
+        };
+        let start = self
+            .text
+            .launched
+            .is_none_or(|t| t.elapsed() >= START_AGAIN);
+        if start {
+            self.text.launched = Some(Instant::now());
+        } else {
+            say!("browser: Ermine was started a moment ago; waiting for it");
+        }
+        self.text.waits += 1;
+        let wait = self.text.waits;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.text.start = Start::Waiting(wait, cancel.clone());
+        let (d, probe, tx, wake) = (
+            self.driver(),
+            self.probe.clone(),
+            self.tx.clone(),
+            wake.clone(),
+        );
+        std::thread::spawn(move || wait_for_ermine(r, d, start, probe, cancel, wait, tx, wake));
+    }
+
+    /// The wait's answer: Ermine is up and can (the search runs on the
+    /// next frame), is older, or did not come (the page, as before).
+    pub(super) fn text_started(&mut self, wait: u64, r: Result<Features, String>) {
+        if !matches!(&self.text.start, Start::Waiting(w, _) if *w == wait) {
+            return;
+        }
+        self.text.start = Start::Idle;
+        match r {
+            Ok(f) => {
+                self.running = Some(true);
+                self.text.launched = None;
+                self.text.raise = true;
+                let can = f.search_results();
+                remember(&self.features, f);
+                self.asked = Load::Ready(());
+                if can {
+                    self.text.cold = true;
+                } else {
+                    self.text_failed(NEEDS_NEWER.to_string());
+                }
+            }
+            Err(why) => self.text_failed(why),
+        }
+    }
+
+    /// No search for the field's text: why, and (Enter's) the page.
+    fn text_failed(&mut self, why: String) {
+        let q = self.text.typed.clone();
+        let Some(url) = self
+            .engines
+            .get(self.text.engine)
+            .and_then(|e| search_url(&e.url, words(&q)))
+        else {
+            self.text.entry = false;
+            return;
+        };
+        self.text.search = Some(Search {
+            typed: q.clone(),
+            url,
+            entry: std::mem::take(&mut self.text.entry),
+            started: true,
+            got: None,
+            overview: Overview::Waiting,
+        });
+        self.text_got(&q, Err(why));
+    }
+
+    /// Not at the level (Esc, another level, the panel hid): a wait for
+    /// Ermine stops; Ermine goes on starting.
+    pub fn text_leave(&mut self) {
+        if let Start::Waiting(_, cancel) = &self.text.start {
+            cancel.store(true, Ordering::Relaxed);
+            self.text.entry = false;
+            self.text.cold = false;
+        }
+        self.text.start = Start::Idle;
+    }
+
+    /// Whether the panel should ask for the focus back (taken once).
+    pub fn take_raise(&mut self) -> bool {
+        self.receive();
+        std::mem::take(&mut self.text.raise)
     }
 
     fn start_text(&mut self, q: String, wake: &Waker) {
@@ -469,6 +699,7 @@ impl BrowserSource {
             typed: q.clone(),
             url: url.clone(),
             entry: std::mem::take(&mut self.text.entry),
+            started: std::mem::take(&mut self.text.cold),
             got: None,
             overview: Overview::Waiting,
         });
@@ -480,14 +711,20 @@ impl BrowserSource {
         let Some(s) = self.text.search.as_mut().filter(|s| s.typed == typed) else {
             return;
         };
-        if let Err(why) = &r {
-            s.overview = Overview::None;
-            if s.entry {
-                self.text.fallback = Some(Op::Fallback {
-                    url: s.url.clone(),
-                    why: why.clone(),
-                });
+        match &r {
+            Err(why) => {
+                s.overview = Overview::None;
+                if s.entry {
+                    self.text.fallback = Some(Op::Fallback {
+                        url: s.url.clone(),
+                        why: why.clone(),
+                        started: s.started,
+                    });
+                }
             }
+            // The Ermine started may have taken the focus meanwhile.
+            Ok(_) if s.started => self.text.raise = true,
+            Ok(_) => {}
         }
         s.got = Some(r);
     }
@@ -506,6 +743,8 @@ impl BrowserSource {
 
     /// The panel hid: the search stops and what it showed goes.
     pub(super) fn text_drop(&mut self) {
+        self.text_leave();
+        self.text.raise = false;
         if let Some((_, cancel)) = &self.text.running {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -572,6 +811,10 @@ impl BrowserSource {
             .get(self.text.engine)
             .map_or("Google", |e| e.name.as_str());
         let searching = format!("searching {name}…");
+        // Ermine first (no page row: it would start another).
+        if !matches!(self.text.start, Start::Idle) {
+            return vec![self.info(STARTING)];
+        }
         let mut out = Vec::new();
         match self.shown().filter(|s| s.typed == q) {
             None if words(q).is_empty() => out.push(self.info("type what to search for")),
@@ -755,7 +998,7 @@ impl BrowserSource {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FakeStart, found};
+    use super::super::tests::{FakeCli, FakeStart, fake, found};
     use super::*;
     use std::sync::Mutex;
 
@@ -927,8 +1170,13 @@ mod tests {
         let r = b.engine_row(0, "release").unwrap();
         assert!(matches!(b.op(&r, Where::Tab), Some(Op::Search { .. })));
 
+        // Not running, and its app not found (nothing to start it with).
         let (mut b, _) = source(Ok(RESULTS), Duration::ZERO);
         b.running = Some(false);
+        b.found = Some(Found {
+            app: None,
+            ..found()
+        });
         let r = b.engine_row(0, "rust").unwrap();
         assert!(matches!(b.op(&r, Where::Tab), Some(Op::Search { .. })));
 
@@ -1068,7 +1316,8 @@ mod tests {
             b.take_fallback(),
             Some(Op::Fallback {
                 url: "https://www.google.com/search?q=rust".into(),
-                why: "Google asked for cookie consent".into()
+                why: "Google asked for cookie consent".into(),
+                started: false
             })
         );
         assert_eq!(b.take_fallback(), None, "taken once");
@@ -1099,7 +1348,8 @@ mod tests {
             b.take_fallback(),
             Some(Op::Fallback {
                 url: "https://www.google.com/search?q=rust".into(),
-                why: NEEDS_NEWER.into()
+                why: NEEDS_NEWER.into(),
+                started: false
             })
         );
     }
@@ -1225,5 +1475,246 @@ mod tests {
         assert_eq!(question("?  why "), Some("why"));
         assert_eq!(question("?"), None);
         assert_eq!(words("?why"), "why");
+    }
+
+    // ── Ermine not running (the user's first try opened the page) ──
+
+    /// The Browser with Ermine not running (the probe and every call say
+    /// so). `comes_up`: starting it brings it up (`then`: after that
+    /// long). `newer`: it is 3.9 (`search-results`, the text calls).
+    fn cold(
+        comes_up: Option<Duration>,
+        newer: bool,
+    ) -> (BrowserSource, Arc<FakeCli>, Arc<FakeStart>) {
+        let (mut b, cli, start) = fake(true);
+        if newer {
+            *cli.search.lock().unwrap() = Some((RESULTS.to_string(), SUMMARY.to_string()));
+        }
+        if let Some(after) = comes_up {
+            let c = cli.clone();
+            *start.then.lock().unwrap() = Some(Box::new(move || {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    c.down.store(false, Ordering::Relaxed);
+                });
+            }));
+        }
+        b.set_text_results(true, 640);
+        b.on_open();
+        (b, cli, start)
+    }
+
+    fn calls(cli: &FakeCli) -> Vec<String> {
+        cli.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c[..2.min(c.len())].join(" "))
+            .collect()
+    }
+
+    fn starts(start: &FakeStart) -> Vec<(PathBuf, Vec<String>)> {
+        start.started.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn ermine_down_enter_starts_it_once_bare_waits_for_it_then_shows_text() {
+        let (mut b, cli, start) = cold(Some(Duration::from_millis(50)), true);
+        assert_eq!(b.running, Some(false));
+        let r = b.engine_row(0, "rust lifetimes").unwrap();
+        assert!(
+            matches!(&r, Row::Node { hint, .. } if hint == TEXT_KEYS),
+            "Enter shows text with Ermine down too"
+        );
+        assert_eq!(
+            b.op(&r, Where::Tab),
+            Some(Op::Results {
+                engine: 0,
+                typed: "rust lifetimes".into()
+            })
+        );
+        // Shift+Enter and Ctrl+Enter: as before.
+        assert!(matches!(
+            b.op(&r, Where::Pane),
+            Some(Op::Search {
+                to: Where::Pane,
+                ..
+            })
+        ));
+        assert_eq!(
+            b.op(&r, Where::Private),
+            Some(Op::Say(super::super::PRIVATE_DOWN.into()))
+        );
+        b.begin_text(0, "rust lifetimes");
+        assert_eq!(
+            texts(&b.rows_at(&[TOP_RESULTS], 0, "rust lifetimes")),
+            [format!("({STARTING})")],
+            "the loading line, no page row (it would start another Ermine)"
+        );
+        let rows = settle(&mut b, "rust lifetimes", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "Lifetimes explained"))
+        });
+        assert!(
+            texts(&rows).contains(&"Lifetimes explained".to_string()),
+            "{:?}",
+            texts(&rows)
+        );
+        assert_eq!(
+            starts(&start),
+            [(found().app.unwrap(), Vec::<String>::new())],
+            "started once, bare: no page"
+        );
+        assert_eq!(
+            calls(&cli),
+            [
+                "--json version",
+                "call search.results",
+                "call search.summary"
+            ],
+            "asked once it listens; then the search; nothing opened"
+        );
+        assert_eq!(b.running, Some(true));
+        assert_eq!(b.take_fallback(), None);
+        assert!(b.take_raise(), "the panel takes the focus back");
+        assert!(!b.take_raise(), "once");
+    }
+
+    #[test]
+    fn ermine_that_never_answers_opens_the_page_once_and_never_a_second_ermine() {
+        let (mut b, cli, start) = cold(None, true);
+        b.begin_text(0, "rust");
+        let rows = settle(&mut b, "rust", |r| {
+            r.first()
+                .is_some_and(|r| matches!(r, Row::Node { hint, .. } if hint.starts_with("no text")))
+        });
+        assert_eq!(
+            texts(&rows),
+            [
+                format!("(no text results: {NO_START})"),
+                "Open the results page: rust".to_string()
+            ]
+        );
+        let op = b.take_fallback();
+        let url = "https://www.google.com/search?q=rust";
+        assert_eq!(
+            op,
+            Some(Op::Fallback {
+                url: url.into(),
+                why: NO_START.into(),
+                started: true
+            })
+        );
+        assert_eq!(b.take_fallback(), None, "once");
+        assert_eq!(starts(&start).len(), 1);
+        assert!(
+            calls(&cli).is_empty(),
+            "a connect while it does not listen, no process: {:?}",
+            calls(&cli)
+        );
+        // The page goes through ermine-cli only: still down, nothing is
+        // started again, and why is said (the log).
+        let err = b.driver().run(&op.unwrap()).unwrap_err();
+        assert!(err.starts_with(NO_START), "{err}");
+        assert_eq!(starts(&start).len(), 1, "never a second Ermine");
+        assert_eq!(calls(&cli), [format!("open {url}")]);
+    }
+
+    #[test]
+    fn an_older_ermine_after_the_start_opens_the_page_with_why() {
+        let (mut b, cli, start) = cold(Some(Duration::ZERO), false);
+        b.begin_text(0, "rust");
+        let rows = settle(&mut b, "rust", |r| {
+            r.first()
+                .is_some_and(|r| matches!(r, Row::Node { hint, .. } if hint.starts_with("no text")))
+        });
+        assert_eq!(texts(&rows)[0], format!("(no text results: {NEEDS_NEWER})"));
+        let op = b.take_fallback().expect("the page");
+        assert_eq!(
+            op,
+            Op::Fallback {
+                url: "https://www.google.com/search?q=rust".into(),
+                why: NEEDS_NEWER.into(),
+                started: true
+            }
+        );
+        assert_eq!(
+            calls(&cli),
+            ["--json version"],
+            "no search.results asked of an Ermine without it"
+        );
+        // Up now: the page opens in it, its statusbar says why.
+        assert_eq!(b.driver().run(&op), Ok("opened".into()));
+        let c = cli.calls.lock().unwrap().clone();
+        assert_eq!(c[1], ["open", "https://www.google.com/search?q=rust"]);
+        assert!(
+            c.iter()
+                .any(|c| c[0] == "message" && c[1].contains(NEEDS_NEWER))
+        );
+        assert_eq!(starts(&start).len(), 1);
+    }
+
+    #[test]
+    fn hiding_or_leaving_while_waiting_stops_it_quietly() {
+        for hide in [true, false] {
+            let (mut b, cli, start) = cold(None, true);
+            let wake: Waker = Arc::new(|| {});
+            b.begin_text(0, "rust");
+            b.visit(&[TOP_RESULTS], "rust", &wake);
+            assert!(matches!(b.text.start, Start::Waiting(..)));
+            if hide {
+                b.on_hide();
+            } else {
+                b.text_leave();
+            }
+            // Ermine comes up afterwards: the wait has stopped.
+            cli.down.store(false, Ordering::Relaxed);
+            std::thread::sleep(START_WAIT + Duration::from_millis(200));
+            assert_eq!(b.take_fallback(), None, "no page");
+            assert!(!b.take_raise());
+            assert!(
+                calls(&cli).is_empty(),
+                "no version, no search: {:?}",
+                calls(&cli)
+            );
+            assert_eq!(starts(&start).len(), 1, "Ermine may stay running");
+            assert_eq!(b.running, Some(false), "nothing heard");
+        }
+    }
+
+    #[test]
+    fn enter_again_soon_after_waits_for_the_ermine_started_never_a_second() {
+        let (mut b, cli, start) = cold(None, true);
+        let wake: Waker = Arc::new(|| {});
+        b.begin_text(0, "rust");
+        b.visit(&[TOP_RESULTS], "rust", &wake);
+        b.text_leave();
+        // It came up meanwhile; the panel did not hear yet.
+        cli.down.store(false, Ordering::Relaxed);
+        b.begin_text(0, "rust lifetimes");
+        let rows = settle(&mut b, "rust lifetimes", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "Lifetimes explained"))
+        });
+        assert!(texts(&rows).contains(&"Lifetimes explained".to_string()));
+        assert_eq!(starts(&start).len(), 1, "waited for, not started again");
+    }
+
+    #[test]
+    fn ermine_running_starts_nothing_and_asks_no_version() {
+        let (mut b, cli, start) = fake(false);
+        *cli.search.lock().unwrap() = Some((RESULTS.to_string(), SUMMARY.to_string()));
+        b.set_text_results(true, 640);
+        b.on_open();
+        b.begin_text(0, "rust lifetimes");
+        let rows = settle(&mut b, "rust lifetimes", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "Lifetimes explained"))
+        });
+        assert!(texts(&rows).contains(&"Lifetimes explained".to_string()));
+        assert!(starts(&start).is_empty());
+        assert_eq!(calls(&cli), ["call search.results", "call search.summary"]);
+        assert!(!b.take_raise(), "nothing took the focus");
     }
 }

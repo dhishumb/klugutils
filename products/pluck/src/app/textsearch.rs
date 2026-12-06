@@ -41,8 +41,21 @@ impl PluckApp {
 
     /// Each frame: a search row's text search that came back without
     /// results opens the results page (and Ermine says why), while the
-    /// level still shows; elsewhere it is dropped.
+    /// level still shows; elsewhere it is dropped. Away from the level, a
+    /// wait for the Ermine Enter started stops; at it, once that Ermine
+    /// answered or its results came, the panel takes the focus back if
+    /// Ermine's window took it.
     pub(super) fn drive_text_results(&mut self, ctx: &egui::Context) {
+        let at = self.visible && self.at_text_results();
+        if let Some(b) = self.registry.browser.as_mut() {
+            if !at {
+                b.text_leave();
+            }
+            if b.take_raise() && at && !self.focused {
+                say!("panel: Ermine came up behind the panel's search; raising the panel");
+                crate::platform::raise_window();
+            }
+        }
         let Some(op) = self
             .registry
             .browser
