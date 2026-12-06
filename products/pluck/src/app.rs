@@ -13309,7 +13309,7 @@ mod tests {
         frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
         assert!(app.visible, "the panel stays: no page opened");
         assert_eq!(path(&app), [sources::browser::TOP_RESULTS]);
-        assert_eq!(texts(&app), ["(starting Ermine…)"]);
+        assert_eq!(texts(&app), ["(searching Google…)"]);
         settle_app(&mut app, &ctx, |a| {
             texts(a).first().map(String::as_str) == Some("Validating References with Lifetimes")
         });
@@ -13325,9 +13325,9 @@ mod tests {
             start.started.lock().unwrap().clone(),
             [(
                 std::path::PathBuf::from("/x/Ermine.app/Contents/MacOS/ermine"),
-                Vec::<String>::new()
+                vec!["--hidden".to_string()]
             )],
-            "started once, without the page"
+            "started once, hidden, without the page"
         );
         let calls = cli.calls.lock().unwrap().clone();
         assert!(!calls.iter().any(|c| c[0] == "open"), "{calls:?}");

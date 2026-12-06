@@ -325,6 +325,8 @@ impl Shell {
             return;
         };
         serp.closing = true;
+        // A hidden start's idle clock counts from the end of its last search.
+        self.hidden.activity(Instant::now());
         if let Some(r) = serp.waiter.take() {
             r.ok(results_json(
                 id,

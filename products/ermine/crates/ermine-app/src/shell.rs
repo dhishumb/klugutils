@@ -34,6 +34,7 @@ mod extra;
 mod fileselect;
 mod framemap;
 mod frames;
+mod hidden;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod linknav;
@@ -653,6 +654,12 @@ pub fn open_external(urls: Vec<String>) {
     call_on_main(|s| s.open_external_urls());
 }
 
+/// macOS: the reopen event (Dock, Finder, `open -a` while Ermine runs; a hidden start only).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn reopened() {
+    call_on_main(|s| s.reopened());
+}
+
 /// Run `f` on the main thread with the shell, from any thread.
 pub fn call_on_main(f: impl FnOnce(&mut Shell) + Send + 'static) {
     send(UserEvent::Call(ShellCall(Box::new(f))));
@@ -923,6 +930,13 @@ pub struct Shell {
     serps: Vec<serp::Serp>,
     serps_done: Vec<serp::SerpDone>,
     next_serp: u64,
+    /// `ermine --hidden`: hidden until promoted, and the idle clock (`hidden.rs`).
+    hidden: ermine_core::hidden::Hidden,
+    /// What the first tabs open (`open_initial_tab`): set by a promotion, else the
+    /// command line's.
+    launch: Option<hidden::Launch>,
+    /// RPC requests that came before Chromium was ready and wait for it (`hidden.rs`).
+    rpc_parked: Vec<hidden::Parked>,
     /// `content.retention.*`: the open/closed clock, the wipe timer and the wipes
     /// (`retention.rs`); the shell's, not a window's.
     retention: retention::Retention,
@@ -1028,6 +1042,15 @@ impl Shell {
             serps: Vec::new(),
             serps_done: Vec::new(),
             next_serp: 0,
+            hidden: ermine_core::hidden::Hidden::new(
+                crate::hidden_start(),
+                ermine_core::hidden::idle_from(
+                    std::env::var("ERMINE_HIDDEN_IDLE_SECS").ok().as_deref(),
+                ),
+                Instant::now(),
+            ),
+            launch: None,
+            rpc_parked: Vec::new(),
             chromium_check: Default::default(),
             retention: Default::default(),
             safety: Default::default(),
@@ -1083,6 +1106,7 @@ impl Shell {
             self.chromium_check_deadline(),
             self.retention_deadline(),
             self.safety_deadline(),
+            self.hidden_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1102,6 +1126,7 @@ impl Shell {
         self.chromium_check_tick(now);
         self.retention_tick(now);
         self.safety_tick(now);
+        self.hidden_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -1186,6 +1211,8 @@ impl Shell {
                     .config_warnings
                     .extend(crate::early::warnings(crate::early::load()));
                 self.open_initial_tab();
+                // Requests that came while Chromium started (`hidden.rs`).
+                self.rpc_release_parked();
             }
             UserEvent::Browser(ev) => {
                 let bid = ev.browser_id();
@@ -1363,7 +1390,8 @@ impl Shell {
     #[track_caller]
     fn request_redraw(&self) {
         tracing::trace!(target: "ermine_perf", at = %std::panic::Location::caller(), "redraw asked");
-        if self.painting {
+        // A hidden start's window is not drawn until it is shown (`promote` asks then).
+        if self.painting || self.hidden.is_hidden() {
             return;
         }
         if let Some(w) = &self.window {
@@ -1375,23 +1403,30 @@ impl Shell {
         if self.window.is_some() {
             return;
         }
+        // A hidden start (`ermine --hidden`) creates the window unshown: never ordered in
+        // (macOS) or mapped (X11), and not fullscreen until it is shown (`promote`).
+        let plan =
+            ermine_core::hidden::first_window(self.hidden.is_hidden(), crate::test_background());
         let attrs = Window::default_attributes()
             .with_title("Ermine")
             .with_decorations(!self.core.config.get_bool("window.hide_decoration"))
-            .with_active(!crate::test_background())
+            .with_visible(plan.visible)
+            .with_active(plan.active)
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
             .with_fullscreen(
-                self.core
-                    .config
-                    .get_bool("window.fullscreen")
+                (plan.visible && self.core.config.get_bool("window.fullscreen"))
                     .then_some(Fullscreen::Borderless(None)),
             );
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         #[cfg(target_os = "linux")]
-        self.note_appeared(&window);
+        if plan.visible {
+            self.note_appeared(&window);
+        }
         self.gfx = Some(ui::Gfx::new(window.clone()));
         self.window = Some(window);
-        self.open_initial_tab();
+        if plan.opens_tabs {
+            self.open_initial_tab();
+        }
     }
 
     fn window_event(&mut self, id: WindowId, event: WindowEvent) {
@@ -1493,6 +1528,10 @@ impl Shell {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // A hidden start's window draws nothing until it is shown (`promote`).
+                if self.hidden.is_hidden() {
+                    return;
+                }
                 // Too soon after the last frame: drawing now would wait in the swapchain
                 // with the main thread blocked; draw when an image is free instead.
                 if let Some(at) = self.gfx.as_ref().and_then(|g| g.not_before()) {
@@ -1597,19 +1636,24 @@ impl Shell {
         }
     }
 
-    /// The first tab: the URL from the command line, else the start page.
+    /// The first tab: the URL from the command line, else the start page. A hidden start
+    /// opens nothing until it is shown (`promote`), which sets `launch`.
     fn open_initial_tab(&mut self) {
         // Runs from both `resumed` and `CefReady`; only the later of the two can open a tab
         // (and must find the OS's launch URLs still queued).
-        if !self.tabs.is_empty() || self.quitting || !self.cef_ready || self.window.is_none() {
+        if !self.tabs.is_empty()
+            || self.quitting
+            || !self.cef_ready
+            || self.window.is_none()
+            || self.hidden.is_hidden()
+        {
             return;
         }
         // qutebrowser's command line: `ermine [URL] [:command ...]`. Commands run once the
         // first tab exists, in order; `:later <ms> <command>` sequences them.
-        let (mut commands, mut urls): (Vec<String>, Vec<String>) = std::env::args()
-            .skip(1)
-            .filter(|a| !a.starts_with('-'))
-            .partition(|a| a.starts_with(':'));
+        let launch = self.launch.take().unwrap_or_else(hidden::Launch::from_args);
+        let promoted = launch.promoted;
+        let (mut commands, mut urls) = (launch.commands, launch.urls);
         urls.append(&mut EXTERNAL_URLS.lock().unwrap());
         let mut urls = urls.into_iter().map(|u| self.fuzzy_url(&u));
         let explicit_url = urls.next();
@@ -1626,9 +1670,11 @@ impl Shell {
             self.run_command_line(&cmd[1..], None);
             restored = !self.tabs.is_empty();
         }
-        // auto_save.session: restore what was open when Ermine last quit.
+        // auto_save.session: restore what was open when Ermine last quit. A promoted
+        // hidden start restores it whatever it is then asked to open, which opens after it
+        // as in a running Ermine.
         let restored = restored
-            || (explicit_url.is_none()
+            || ((explicit_url.is_none() || promoted)
                 && self.core.config.get_bool("auto_save.session")
                 && session::exists("_autosave")
                 && match session::load("_autosave") {
@@ -1652,12 +1698,25 @@ impl Shell {
                 .config_warnings
                 .push(format!("History and sessions are off: {e}"));
         }
-        let url = explicit_url.unwrap_or_else(|| self.start_page());
-        if restored || self.open_tab(&url, false, 0) {
+        // The URLs not yet open: all of them after a restored session, the rest after the
+        // first otherwise. A promotion whose request opens its own page (`tab.open`) has
+        // no start page.
+        let (first, rest): (Option<String>, Vec<String>) = if restored {
+            (None, explicit_url.into_iter().chain(more_urls).collect())
+        } else {
+            let first = explicit_url.or_else(|| (!launch.no_start_page).then(|| self.start_page()));
+            (first, more_urls)
+        };
+        let opened = restored
+            || match &first {
+                Some(url) => self.open_tab(url, false, 0),
+                None => promoted,
+            };
+        if opened {
             self.initial_tabs_opened = true;
             // Every further URL gets its own tab, in order, the last one current (as
             // qutebrowser does).
-            for u in more_urls {
+            for u in rest {
                 let at = self.tabs.len();
                 self.open_tab(&u, false, at);
             }
@@ -1677,6 +1736,12 @@ impl Shell {
     /// line's URLs, afterwards they open as `ermine URL` from another process would
     /// (`new_instance_open_target`).
     fn open_external_urls(&mut self) {
+        // A hidden start is shown with them (`open_initial_tab` takes them).
+        if self.is_hidden() {
+            let any = !EXTERNAL_URLS.lock().unwrap().is_empty();
+            self.promote(ermine_core::hidden::Why::External, any);
+            return;
+        }
         if !self.cef_ready || self.tabs.is_empty() {
             return; // open_initial_tab takes them
         }
@@ -2767,10 +2832,11 @@ impl Shell {
         self.rpc_emit("quit", serde_json::json!({}));
         crate::rpc::shutdown();
         crate::cookies::prune();
-        // A quit before the first tab opened (a signal, the startup watchdog) has nothing
-        // to save, and an empty `_autosave` would replace the session it was to restore.
+        // A quit before the first tab opened (a signal, the startup watchdog, a hidden
+        // start that was never shown) has nothing to save, and an empty `_autosave` would
+        // replace the session it was to restore. A hidden results page is no tab.
         if self.core.config.get_bool("auto_save.session")
-            && (self.initial_tabs_opened || self.total_browsers() > 0)
+            && (self.initial_tabs_opened || self.total_browsers() > self.serp_browsers())
         {
             let s = self.snapshot_session();
             if let Err(e) = session::save("_autosave", &s) {

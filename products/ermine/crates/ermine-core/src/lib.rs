@@ -20,7 +20,8 @@
 //! the phishing and malware checks ([`safety`]), the fingerprinting levels
 //! ([`fingerprint`]), saved logins without their passwords ([`passwords`]) and what the
 //! log may say about a URL ([`redact`]) and how long it keeps a line ([`logtrim`]), and the
-//! search results read off a page loaded out of sight ([`serp`]).
+//! search results read off a page loaded out of sight ([`serp`]) and the start without a
+//! window that serves them ([`hidden`]).
 //! The browser (`crates/ermine-app`) owns all I/O and turns the values and events
 //! returned here into CEF calls.
 //!
@@ -41,6 +42,7 @@ pub mod editor;
 pub mod fileselect;
 pub mod fingerprint;
 pub mod focusstack;
+pub mod hidden;
 pub mod hints;
 pub mod keyhint;
 pub mod keyparser;

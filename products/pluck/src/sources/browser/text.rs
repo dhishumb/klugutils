@@ -61,6 +61,21 @@
 //! `started`), never a second Ermine. Esc, leaving the level or hiding the
 //! panel stops the wait (Ermine goes on starting). An Ermine started
 //! `START_AGAIN` ago or less is waited for, never started again.
+//!
+//! Ermine started without its window: "when ermine is closed search
+//! launches ermine and then searches. cant it be done in a headless way? it
+//! takes away from the wow factor" (the user, on the start above). Ermine
+//! is now started `ermine --hidden` (`HIDDEN_FLAG`, `Driver::start_hidden`):
+//! one that has the hidden start (`hidden-start` in `--json version`,
+//! `"hidden": true`) comes up with no window, no Dock icon and no focus
+//! change, serves the search, and shows itself only when a page is opened
+//! in it (Enter on a result: `open URL`, as with Ermine running), with its
+//! restored session; unused, it quits by itself after 5 minutes. The level
+//! says `searching Google…` meanwhile, and the panel never asks for the
+//! focus back. An older Ermine takes the flag for no URL and starts as
+//! before, window and all: then the panel takes the focus back as above.
+//! Asking the version decides which, so there is no probe of the app first
+//! and never a second start.
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -106,8 +121,9 @@ const CARD_LINES: usize = 3;
 const ASK_LINES: usize = 14;
 /// The card's sources (a question lists all).
 const CARD_SOURCES: usize = 3;
-/// The level while Ermine, started for the search, comes up.
-pub const STARTING: &str = "starting Ermine…";
+/// Starts Ermine without its window (Ermine's `--hidden`); an Ermine
+/// without it ignores it (an argument starting with `-` is no URL).
+pub const HIDDEN_FLAG: &str = "--hidden";
 /// Why: the Ermine started did not answer in time.
 pub const NO_START: &str = "Ermine did not start in time";
 /// How long a search waits for the Ermine it started, in all (tests: a
@@ -203,6 +219,9 @@ pub(super) struct State {
     /// The Ermine started answered, or its first results came: the panel
     /// asks for the focus back (taken once).
     raise: bool,
+    /// The Ermine started came up hidden: it took no focus, so the panel
+    /// never asks for it back.
+    hidden: bool,
 }
 
 /// Starting Ermine for a search row's Enter.
@@ -424,10 +443,20 @@ fn run(
     wake();
 }
 
-/// On its thread: start Ermine bare (unless `start` is false: one started
+/// `--json version`'s `hidden`: Ermine was started `--hidden` and has not
+/// shown itself. Missing or unreadable: not hidden.
+pub fn parse_hidden(out: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(out)
+        .ok()
+        .and_then(|v| v.get("hidden")?.as_bool())
+        .unwrap_or(false)
+}
+
+/// On its thread: start Ermine hidden (unless `start` is false: one started
 /// a moment ago is coming up), then wait for it to answer `--json version`,
 /// `START_WAIT` in all, looking with `probe` (a connect, no process) until
-/// it listens. Sends what it said, or why not; nothing once `cancel` is set.
+/// it listens. Sends what it said (its features, whether it is hidden), or
+/// why not; nothing once `cancel` is set.
 #[allow(clippy::too_many_arguments)]
 fn wait_for_ermine(
     r: Arc<dyn Runner>,
@@ -442,7 +471,7 @@ fn wait_for_ermine(
     let t = Instant::now();
     let stopped = || cancel.load(Ordering::Relaxed);
     let started = if start {
-        d.start_ermine(None).map(|_| ())
+        d.start_hidden().map(|_| ())
     } else {
         Ok(())
     };
@@ -468,7 +497,7 @@ fn wait_for_ermine(
                     Some(&cancel),
                 )
             {
-                break Ok(parse_features(&out));
+                break Ok((parse_features(&out), parse_hidden(&out)));
             }
             let pause = Instant::now();
             while pause.elapsed() < START_POLL && !stopped() {
@@ -480,7 +509,11 @@ fn wait_for_ermine(
         return;
     }
     match &got {
-        Ok(_) => say!("browser: Ermine answered in {} ms", t.elapsed().as_millis()),
+        Ok((_, hidden)) => say!(
+            "browser: Ermine answered in {} ms{}",
+            t.elapsed().as_millis(),
+            if *hidden { ", hidden" } else { "" }
+        ),
         Err(why) => say!(
             "browser: no Ermine ({why}) after {} ms",
             t.elapsed().as_millis()
@@ -602,6 +635,7 @@ impl BrowserSource {
             .is_none_or(|t| t.elapsed() >= START_AGAIN);
         if start {
             self.text.launched = Some(Instant::now());
+            self.text.hidden = false;
         } else {
             say!("browser: Ermine was started a moment ago; waiting for it");
         }
@@ -619,17 +653,20 @@ impl BrowserSource {
     }
 
     /// The wait's answer: Ermine is up and can (the search runs on the
-    /// next frame), is older, or did not come (the page, as before).
-    pub(super) fn text_started(&mut self, wait: u64, r: Result<Features, String>) {
+    /// next frame), is older, or did not come (the page, as before). Up
+    /// hidden, it took no focus; an Ermine without the hidden start came up
+    /// with its window, so the panel asks for the focus back.
+    pub(super) fn text_started(&mut self, wait: u64, r: Result<(Features, bool), String>) {
         if !matches!(&self.text.start, Start::Waiting(w, _) if *w == wait) {
             return;
         }
         self.text.start = Start::Idle;
         match r {
-            Ok(f) => {
+            Ok((f, hidden)) => {
                 self.running = Some(true);
                 self.text.launched = None;
-                self.text.raise = true;
+                self.text.hidden = hidden;
+                self.text.raise = !hidden;
                 let can = f.search_results();
                 remember(&self.features, f);
                 self.asked = Load::Ready(());
@@ -722,8 +759,9 @@ impl BrowserSource {
                     });
                 }
             }
-            // The Ermine started may have taken the focus meanwhile.
-            Ok(_) if s.started => self.text.raise = true,
+            // The Ermine started may have taken the focus meanwhile (not a
+            // hidden one).
+            Ok(_) if s.started && !self.text.hidden => self.text.raise = true,
             Ok(_) => {}
         }
         s.got = Some(r);
@@ -811,9 +849,10 @@ impl BrowserSource {
             .get(self.text.engine)
             .map_or("Google", |e| e.name.as_str());
         let searching = format!("searching {name}…");
-        // Ermine first (no page row: it would start another).
+        // Ermine first, started hidden: the search's own line (no page row:
+        // it would start another Ermine).
         if !matches!(self.text.start, Start::Idle) {
-            return vec![self.info(STARTING)];
+            return vec![self.info(&searching)];
         }
         let mut out = Vec::new();
         match self.shown().filter(|s| s.typed == q) {
@@ -1519,7 +1558,59 @@ mod tests {
     }
 
     #[test]
-    fn ermine_down_enter_starts_it_once_bare_waits_for_it_then_shows_text() {
+    fn ermine_down_enter_starts_it_hidden_once_and_shows_text_without_taking_the_focus() {
+        let (mut b, cli, start) = cold(Some(Duration::from_millis(50)), true);
+        cli.hidden_start.store(true, Ordering::Relaxed);
+        b.begin_text(0, "rust lifetimes");
+        assert_eq!(
+            texts(&b.rows_at(&[TOP_RESULTS], 0, "rust lifetimes")),
+            ["(searching Google…)"],
+            "the search's own line while Ermine comes up, no page row"
+        );
+        let rows = settle(&mut b, "rust lifetimes", |r| {
+            r.iter()
+                .any(|r| matches!(r, Row::Node { text, .. } if text == "AI Overview"))
+        });
+        let t = texts(&rows);
+        assert!(t.contains(&"Lifetimes explained".to_string()), "{t:?}");
+        assert_eq!(
+            starts(&start),
+            [(found().app.unwrap(), vec![HIDDEN_FLAG.to_string()])],
+            "started once, hidden: no page, no window"
+        );
+        assert_eq!(
+            calls(&cli),
+            [
+                "--json version",
+                "call search.results",
+                "call search.summary"
+            ],
+            "asked once it listens; then the search; nothing opened or raised"
+        );
+        assert_eq!(b.running, Some(true));
+        assert_eq!(b.take_fallback(), None);
+        assert!(!b.take_raise(), "a hidden Ermine took no focus");
+        // Enter on a result opens it as with Ermine running (`open URL`, which
+        // shows the hidden Ermine with its session), never a second start.
+        let i = t.iter().position(|l| l == "Lifetimes explained").unwrap();
+        let op = b.op(&rows[i], Where::Tab).unwrap();
+        assert_eq!(b.driver().run(&op), Ok("opened".into()));
+        let c = cli.calls.lock().unwrap().clone();
+        assert_eq!(
+            c[3..],
+            [
+                vec![
+                    "open".to_string(),
+                    "https://www.example.org/lifetimes".to_string()
+                ],
+                vec!["call".to_string(), "window.raise".to_string()]
+            ]
+        );
+        assert_eq!(starts(&start).len(), 1);
+    }
+
+    #[test]
+    fn an_ermine_without_the_hidden_start_comes_up_as_before_and_the_panel_takes_the_focus_back() {
         let (mut b, cli, start) = cold(Some(Duration::from_millis(50)), true);
         assert_eq!(b.running, Some(false));
         let r = b.engine_row(0, "rust lifetimes").unwrap();
@@ -1549,7 +1640,7 @@ mod tests {
         b.begin_text(0, "rust lifetimes");
         assert_eq!(
             texts(&b.rows_at(&[TOP_RESULTS], 0, "rust lifetimes")),
-            [format!("({STARTING})")],
+            ["(searching Google…)"],
             "the loading line, no page row (it would start another Ermine)"
         );
         let rows = settle(&mut b, "rust lifetimes", |r| {
@@ -1561,10 +1652,12 @@ mod tests {
             "{:?}",
             texts(&rows)
         );
+        // Asked hidden; this Ermine (3.9) takes `--hidden` for no URL and
+        // starts with its window, as before.
         assert_eq!(
             starts(&start),
-            [(found().app.unwrap(), Vec::<String>::new())],
-            "started once, bare: no page"
+            [(found().app.unwrap(), vec![HIDDEN_FLAG.to_string()])],
+            "started once: no page"
         );
         assert_eq!(
             calls(&cli),
@@ -1577,8 +1670,20 @@ mod tests {
         );
         assert_eq!(b.running, Some(true));
         assert_eq!(b.take_fallback(), None);
-        assert!(b.take_raise(), "the panel takes the focus back");
+        assert!(
+            b.take_raise(),
+            "its window took the focus: the panel takes it back"
+        );
         assert!(!b.take_raise(), "once");
+    }
+
+    #[test]
+    fn the_hidden_answer_is_read_defensively() {
+        assert!(parse_hidden(r#"{"ermine":"3.10.0","hidden":true}"#));
+        assert!(!parse_hidden(r#"{"ermine":"3.10.0","hidden":false}"#));
+        assert!(!parse_hidden(r#"{"ermine":"3.9.1"}"#), "an older Ermine");
+        assert!(!parse_hidden(r#"{"hidden":"yes"}"#));
+        assert!(!parse_hidden("not json"));
     }
 
     #[test]

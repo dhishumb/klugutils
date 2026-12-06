@@ -1065,8 +1065,11 @@ pub struct Spawn;
 impl Starter for Spawn {
     fn start(&self, program: &Path, args: &[String]) -> Result<(), String> {
         // A browser window is about to open (Ermine started with the URL, or the default
-        // browser): a fullscreen window must not hide it.
-        crate::fullscreen::before_launch(&program.display().to_string());
+        // browser): a fullscreen window must not hide it. Not for Ermine started hidden
+        // for a text search: no window opens, and the one in front stays as it is.
+        if !args.iter().any(|a| a == text::HIDDEN_FLAG) {
+            crate::fullscreen::before_launch(&program.display().to_string());
+        }
         let mut cmd = std::process::Command::new(program);
         cmd.args(args)
             .stdin(std::process::Stdio::null())
@@ -1300,6 +1303,19 @@ impl Driver {
         Ok("starting Ermine…".into())
     }
 
+    /// Start Ermine without its window (`ermine --hidden`) for a text search: it serves
+    /// the search, and shows itself only when a page is opened in it. An Ermine without
+    /// the hidden start takes the flag for no URL and starts as `start_ermine` does,
+    /// window and all.
+    fn start_hidden(&self) -> Result<String, String> {
+        let Some(app) = &self.app else {
+            return Err("Ermine isn't running, and its app was not found".into());
+        };
+        self.start.start(app, &[text::HIDDEN_FLAG.to_string()])?;
+        say!("ermine: started hidden, for a text search");
+        Ok("starting Ermine…".into())
+    }
+
     /// The default browser on `url` (no Ermine).
     fn open_default(&self, url: &str) -> Result<String, String> {
         self.start
@@ -1511,8 +1527,9 @@ enum Done {
     /// Its thread ended (the next search may start).
     TextEnded(String),
     /// Ermine, started for a search row's Enter, answered with its
-    /// features, or why it did not (the wait's number).
-    Started(u64, Result<Features, String>),
+    /// features and whether it is hidden, or why it did not (the wait's
+    /// number).
+    Started(u64, Result<(Features, bool), String>),
 }
 
 /// A full list's search on GitHub (3.32.0): the list, the words, and its
@@ -3194,6 +3211,9 @@ pub(crate) mod tests {
         /// answers; Some also adds `search-results` to `--json version`'s
         /// features. None: an Ermine without them.
         pub search: Mutex<Option<(String, String)>>,
+        /// Ermine's hidden start: `--json version` names `hidden-start` and
+        /// says `"hidden": true` (the Ermine Pluck started for a search).
+        pub hidden_start: AtomicBool,
     }
 
     impl Runner for FakeCli {
@@ -3226,6 +3246,14 @@ pub(crate) mod tests {
                 }
                 ["--json", "get", "url.default_page"] => {
                     r#"{"name":"url.default_page","value":"ermine://start"}"#.to_string()
+                }
+                ["--json", "version"]
+                    if self
+                        .hidden_start
+                        .load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    r#"{"ermine":"3.10.0","features":["private-tabs","single-window","search-results","hidden-start"],"hidden":true}"#
+                        .to_string()
                 }
                 ["--json", "version"] if self.search.lock().unwrap().is_some() => {
                     r#"{"ermine":"3.9.0","features":["private-tabs","single-window","search-results"]}"#
@@ -3301,6 +3329,7 @@ pub(crate) mod tests {
             bookmarks: Mutex::new(Ok(BOOKMARKS.to_string())),
             tabs: Mutex::new(TABS.to_string()),
             search: Mutex::new(None),
+            hidden_start: AtomicBool::new(false),
         });
         let start = Arc::new(FakeStart::default());
         // The probe (a connect) follows the fake's `down`.

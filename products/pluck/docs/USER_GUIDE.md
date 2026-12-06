@@ -539,14 +539,19 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   CAPTCHA or a sign-in, when Ermine cannot read the page or it does not
   answer in time, or Ermine is older, the results page opens as before
   and Ermine's statusbar says why. **Ermine not running:** `Enter` still
-  stays in the panel. It says `starting Ermine…`, starts Ermine without
-  a page (its window opens on its start page), waits for it (8 seconds
-  at most), then searches; if Ermine's window takes the focus meanwhile,
-  the panel takes it back when Ermine answers and when the results come.
-  Ermine not answering in time, or older, opens the results page as
-  above (never a second Ermine: if it is still starting, nothing opens
-  and the log says why). `Esc`, leaving the level or hiding the panel
-  stops the wait; Ermine goes on starting. Settings › Browser › **Searches show
+  stays in the panel, says `searching Google…`, and starts Ermine
+  hidden (`ermine --hidden`): no window, no Dock icon, the focus stays
+  where it is. Pluck waits for it (8 seconds at most) and searches; the
+  results show in the panel as with Ermine running. Opening a result
+  shows Ermine, with your last session and the page in a new tab. Left
+  alone, the hidden Ermine quits by itself 5 minutes after the search.
+  An Ermine without the hidden start opens its window as before (on its
+  start page), and the panel takes the focus back when Ermine answers
+  and when the results come. Ermine not answering in time, or older
+  than 3.9, opens the results page as above (never a second Ermine: if
+  it is still starting, nothing opens and the log says why). `Esc`,
+  leaving the level or hiding the panel stops the wait; Ermine goes on
+  starting. Settings › Browser › **Searches show
   text results** (`browser_search`: `text`, or `page` for the page) turns
   it off.
 - **Private.** With an Ermine that has private tabs (its `ermine-cli

@@ -331,6 +331,10 @@ session of two tabs, the first split into two panes:
 | `ermine Helper` (audio service) | only while a page plays sound |
 | `ermine-extras` | the bundled `:jump`, `:pr` and `:term`, from their first use until 10 minutes after the last |
 
+An Ermine started hidden for Pluck's search (`ermine --hidden`, [below](#started-hidden))
+has the same processes, without the renderers of tabs; it quits with all of them 5
+minutes after the last search.
+
 That makes nine processes for three pages of two sites, about 300 MiB in all. Each
 Chromium process runs 11 to 20 threads, the browser process about 45: most are Chromium's
 worker pools, which grow as work comes and then sleep without using the CPU, so the
@@ -704,7 +708,21 @@ running; HTML files opened from Finder open too. Linux:
 | `ermine URL ...` | open URLs; while Ermine runs, they open in it (`new_instance_open_target`) |
 | `ermine URL ':cmd' ':later 3000 cmd'` | run commands once the first tab exists |
 | `ermine --check-config` | check `config.toml` and `autoconfig.toml` |
+| `ermine --hidden` | start without a window, for scripts (below) |
 | `ermine-cli :open -t URL` | drive the running Ermine; `ermine-cli tabs`, `eval JS` ([RPC.md](RPC.md)) |
 
 `ERMINE_NEW_INSTANCE=1` starts a second, separate Ermine instead of handing over (use it
 with a different `ERMINE_DIR`).
+
+### Started hidden
+
+Pluck's text search starts Ermine with `ermine --hidden` when it is not running, so a
+search shows its results in Pluck without Ermine's window coming up. A hidden Ermine has
+no window, no Dock icon and no tab, and never takes the focus; it answers scripts as
+usual (`ermine-cli version` says `"hidden": true`). The first time something asks for
+Ermine itself it shows: a page opened from Pluck, `ermine` or `ermine URL`, `ermine-cli
+open`, a `:command`, clicking Ermine in the Dock or Finder, a link from another app. It
+then starts as it would have: your last session comes back (or the start page), and the
+page you asked for opens in a new tab after it. Unused, a hidden Ermine quits by itself
+5 minutes after the last search; `ermine-cli :quit` ends it sooner. It never saves a
+session, so it cannot replace the one waiting for your next start.

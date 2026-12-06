@@ -239,6 +239,7 @@ The human-readable output is for people; scripts use `--json`.
 
 ```
 ermine [-f|--foreground] [URL...] [:command ...]
+ermine --hidden
 ermine -V|--version
 ermine --check-config
 ermine -h|--help
@@ -252,6 +253,23 @@ ermine store unlock [--json]
 
 URLs open in tabs in order, `:command` arguments run once the first tab exists; while an
 Ermine runs on the same home directory, the arguments go to it (`instance.open`).
+
+`ermine --hidden` (3.10) starts the browser without showing it, for RPC clients (Pluck's
+text search with Ermine closed): its window is not shown (macOS: an accessory app, no Dock
+icon, never activated; X11: never mapped), no tab opens, no session is restored or saved,
+and it serves RPC as a shown Ermine does. `version` says `"hidden": true` and lists the
+feature `hidden-start`. The first request for its UI shows it: RPC `instance.open` (a
+second `ermine [URL]`), `tab.open` and `pane.open` (`ermine-cli open`, `pane-open`),
+`window.raise`, `tab.focus`, `pane.focus`, `prompt.ask` and `command.run` (any command
+but `quit` and its aliases, which end it), and on macOS the reopen event (Dock, Finder,
+`open -a`) and the open events (a link or a file from another app). It then becomes a
+regular app, its window shows and takes the focus, and it does what a start does
+(`_autosave` restored, else the start page; the startup scripts), with what the request
+opens after that as in a running Ermine; from then on it is a normal Ermine. Never shown,
+it quits by itself 5 minutes after its last RPC request (or after its last search ended),
+as `:quit` does. Started while an Ermine runs on the same home directory, it exits 0 and
+leaves that one as it is. An Ermine before 3.10 takes `--hidden` for no URL and starts as
+`ermine` does.
 
 `ermine --check-config` reads `config.toml` and `autoconfig.toml` without starting the
 browser and lists, one per line, parse errors, names removed in 1.0.0 (with what
@@ -346,8 +364,9 @@ never for `~/.ermine`'s store key), `ERMINE_TEST_KEY` (a fixed store key for scr
 directories, debug builds only), `ERMINE_TEST_MOCK_KEYCHAIN` (Chromium's mock cookie key
 instead of a login Keychain item on macOS, its fixed key instead of a Secret Service item
 on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
-`ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused)
-(test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
+`ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused),
+`ERMINE_HIDDEN_IDLE_SECS` (seconds before an `ermine --hidden` never shown quits; 300 by
+default) (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), `ERMINE_STARTUP_TIMEOUT` (Linux: seconds the
 start may take before its watchdog ends it, `0` = off), and `RUST_LOG` filters.

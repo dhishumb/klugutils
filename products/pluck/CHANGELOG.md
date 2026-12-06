@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Browser: a text search with Ermine closed no longer brings Ermine's window up.** 3.42.0 started Ermine for the search, and its window appeared and took the focus before the results showed in Pluck: "when ermine is closed search launches ermine and then searches. cant it be done in a headless way? it takes away from the wow factor". Pluck now starts it `ermine --hidden`: an Ermine with the hidden start (`hidden-start`, `"hidden": true` in `ermine-cli --json version`) comes up with no window, no Dock icon and no focus change, and the results and the AI Overview show in the panel as with Ermine running. The level says `searching Google…` meanwhile (no `starting Ermine…`), and the panel no longer takes the focus back, since nothing took it; on Linux the window you are in is not taken out of fullscreen for it. Enter on a result (or a source, or `Open the results page`) opens it as with Ermine running, `ermine-cli open`, which shows Ermine with your last session and the page in a new tab, focused. Left alone, the hidden Ermine quits by itself 5 minutes after the search. An Ermine without the hidden start takes the flag for no URL and starts with its window as before: Pluck learns which from Ermine's answer to `version` and then takes the focus back as 3.42.0 did. Still one start, never two.
+
 ## v3.42.0 — 2026-12-05
 
 ### Fixed

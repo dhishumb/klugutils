@@ -445,6 +445,32 @@ swap_out() {
         return
     fi
     SWAP_FROM="$(printf '%s' "$version" | sed -n 's/.*"ermine":"\([^"]*\)".*/\1/p')"
+    # An Ermine started hidden (`ermine --hidden`, Pluck's text search) that was never
+    # shown has no window and no tab to save: it is asked to quit and is not started
+    # again (the next search starts the new one).
+    if printf '%s' "$version" | grep -q '"hidden":true'; then
+        info "Ermine ${SWAP_FROM:-?} is running hidden (pid $pid, no window): asking it to quit"
+        ASK_SECS=5 ask_ermine call quit >/dev/null 2>&1 || true
+        local waited=0
+        while kill -0 "$pid" 2>/dev/null; do
+            if (( waited >= 150 )); then
+                warn "the hidden Ermine (pid $pid) did not exit within 15 s; nothing was replaced and it was not killed."
+                exit 1
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        # Its helpers go with it, as below.
+        local hroot="${exe%/Contents/MacOS/*}"
+        [[ "$hroot" == "$exe" ]] && hroot="${exe%/*}"
+        waited=0
+        while pgrep -f "^${hroot}/" >/dev/null 2>&1 && (( waited < 120 )); do
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        ok "the hidden Ermine quit; it is not restarted"
+        return
+    fi
     list="$(ask_ermine --json call window.list 2>/dev/null || true)"
     count_windows "$list"
     info "Ermine ${SWAP_FROM:-?} is running (pid $pid, socket $sock): saving its windows to restart it after the upgrade"

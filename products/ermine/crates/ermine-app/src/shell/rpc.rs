@@ -488,13 +488,17 @@ impl Shell {
         path.is_file().then(|| path.display().to_string())
     }
 
-    pub fn rpc_request(&mut self, conn: u64, req: Request, mut responder: Option<Responder>) {
+    pub fn rpc_request(&mut self, conn: u64, req: Request, responder: Option<Responder>) {
         tracing::debug!(
             conn,
             method = req.method,
             pid = std::process::id(),
             "rpc request"
         );
+        // Waits for Chromium, or shows a hidden start first (`hidden.rs`).
+        let Some((req, mut responder)) = self.rpc_hidden_gate(conn, req, responder) else {
+            return;
+        };
         let result = self.rpc_dispatch(conn, &req, &mut responder);
         match (responder, result) {
             (Some(r), Ok(v)) => r.ok(v),
@@ -813,6 +817,8 @@ impl Shell {
                     // Since 2.2: what this build can do, for clients that would otherwise
                     // compare versions.
                     "features": FEATURES,
+                    // Since 3.10: started with `--hidden` and not shown yet.
+                    "hidden": self.is_hidden(),
                 });
                 // Since 1.5: the Chromium update check's last result, once there is one.
                 if let Some(c) = self.chromium_check_json() {
@@ -1355,7 +1361,12 @@ impl Shell {
 /// `loading`, so single-pane scripts read a tab as a page) and its panes.
 /// `version`'s `features`: names a client checks instead of comparing versions. A name
 /// stays once it is listed (`docs/RPC.md`).
-const FEATURES: &[&str] = &["private-tabs", "single-window", "search-results"];
+const FEATURES: &[&str] = &[
+    "private-tabs",
+    "single-window",
+    "search-results",
+    "hidden-start",
+];
 
 fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32) -> Json {
     let p = tab.focused_pane();
@@ -1405,6 +1416,15 @@ fn messages_json(messages: &[(String, String)]) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_names_the_hidden_start() {
+        assert!(FEATURES.contains(&ermine_core::hidden::FEATURE));
+        // Names stay once listed.
+        for f in ["private-tabs", "single-window", "search-results"] {
+            assert!(FEATURES.contains(&f), "{f}");
+        }
+    }
 
     #[test]
     fn subscriptions() {
