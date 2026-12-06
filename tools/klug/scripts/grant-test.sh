@@ -37,7 +37,13 @@
 #   6. `klug grant --setup --keychain … --identity <D>`: a wrong password
 #      asks again, the right one gives D's key `codesign:`; again: already
 #      set, unchanged; three wrong or an empty line: nothing set up; with no
-#      key, the check falls back to an unchanged write to a product item.
+#      key, the check falls back to an unchanged write to a product item;
+#   7. `klug grant --fix`: a build installed without the password (v3 at
+#      the tenant's binary path) is owed both items; a wrong password
+#      changes nothing; the right one grants them and v3 reads; again:
+#      nothing owed, nothing asked; a build signed by B is owed nothing;
+#      an item made by B (trusting only B) is named as the one Always
+#      Allow case, not granted.
 # At the end (always, by trap) the scratch keychain is deleted by path and
 # the user's search list and default keychain are checked unchanged.
 set -euo pipefail
@@ -48,7 +54,9 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 KLUG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/klug-grant-test.XXXXXX")"
+# GRANT_TEST_ROOT: where the scratch folder goes (default $TMPDIR). klug's
+# grant socket stays in $TMPDIR, whose path is short enough for a socket.
+SCRATCH="$(mktemp -d "${GRANT_TEST_ROOT:-${TMPDIR:-/tmp}}/klug-grant-test.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 KC="$SCRATCH/Library/Keychains/t.keychain-db"
 # Quotes, a backslash and spaces: proves the `security -i` quoting.
@@ -264,7 +272,7 @@ identity = "klug-grant-test-a-$tag"
 [tenant.demo]
 upstream = "none"
 tag = "v1.0.0"
-binaries = ["~/.local/bin/klug-grant-test-demo"]
+binaries = ["\$KLUG_HOME/bin/klug-grant-test-demo"]
 version = ["true"]
 install = ["true"]
 keychain = [["$SVC", "acct"]]
@@ -404,6 +412,50 @@ else
     check "--setup refuses the login keychain as --keychain" grep -q "never uses the login keychain" <<<"$out"
 fi
 check "the password is in no output (again, with --setup's)" \
+    bash -c "! grep -rqF -- '$(printf '%s' "$PW" | sed "s/'/'\\\\''/g")' '$OUTPUTS'"
+
+# ------------------------------------------------------------------- 7. --fix
+step "7. klug grant --fix: what an installed build is still owed"
+mkdir -p "$SCRATCH/klughome/bin"
+INSTALLED="$SCRATCH/klughome/bin/klug-grant-test-demo"
+fix() { # fix <out> <answers...>: prints klug's exit code
+    local out="$1" code=0
+    shift
+    printf '%s\n' "$@" | KLUG_REPO="$SCRATCH/repo" KLUG_HOME="$SCRATCH/klughome" \
+        timeout 120 "$KLUG" grant --fix --keychain "$KC" --identity "$SHA_A" demo \
+        > "$OUTPUTS/$out" 2>&1 || code=$?
+    echo "$code"
+}
+cp "$SCRATCH/build/reader-v3" "$INSTALLED"
+check "v3, installed by a run without the password, is denied" denied "$INSTALLED" "$KC" read-genp acct
+before="$(dump)"
+check "--fix with a wrong password three times: exit 1" test "$(fix fix-wrong bad1 bad2 bad3)" == 1
+check "  it named what is owed first" grep -q "owed: demo: $SVC acct, $SRV acct" "$OUTPUTS/fix-wrong"
+check "  and changed nothing" test "$(dump)" == "$before"
+check "--fix with the password: exit 0" test "$(fix fix "$PW")" == 0
+check "  granted both items to the installed build" grep -q "keychain: demo: granted $SVC acct, $SRV acct to $SVC" "$OUTPUTS/fix"
+check "  the installed v3 reads the generic item" test "$(read_as "$INSTALLED" "$KC" read-genp acct)" == 0
+check "  and the internet item" test "$(read_as "$INSTALLED" "$KC" read-inet)" == 0
+check "  v2 still reads (its grant kept)" test "$(read_as "$V2" "$KC" read-genp acct)" == 0
+check "  the scratch account was never granted" denied "$INSTALLED" "$KC" read-genp "$SCRATCH_ACCT"
+check "again: nothing owed, no password asked (exit 0)" test "$(fix fix-again)" == 0
+check "  said so" grep -q "nothing owed" "$OUTPUTS/fix-again"
+check "  and asked nothing" bash -c "! grep -q 'Login keychain password' '$OUTPUTS/fix-again'"
+cp "$SCRATCH/build/reader-vb" "$INSTALLED"
+check "a build signed by another identity is owed nothing" test "$(fix fix-foreign)" == 0
+check "  said so" grep -q "nothing owed" "$OUTPUTS/fix-foreign"
+check "B's build makes an item that trusts only B" test "$(read_as "$INSTALLED" "$KC" create-genp old)" == 0
+cp "$SCRATCH/build/reader-v1" "$INSTALLED"
+check "--fix names it as the Always Allow case and asks nothing for it" test "$(fix fix-old)" == 0
+check "  the line" grep -q "$SVC old trusts only an older certificate" "$OUTPUTS/fix-old"
+check "  no password asked" bash -c "! grep -q 'Login keychain password' '$OUTPUTS/fix-old'"
+if out="$(printf 'x\n' | KLUG_REPO="$SCRATCH/repo" KLUG_HOME="$SCRATCH/klughome" \
+        "$KLUG" grant --fix --keychain "$login" --identity "$SHA_A" 2>&1)"; then
+    bad "--fix took the login keychain"
+else
+    check "--fix refuses the login keychain as --keychain" grep -q "never uses the login keychain" <<<"$out"
+fi
+check "the password is in no output (with --fix's)" \
     bash -c "! grep -rqF -- '$(printf '%s' "$PW" | sed "s/'/'\\\\''/g")' '$OUTPUTS'"
 
 if [[ "$FAIL" != "0" ]]; then

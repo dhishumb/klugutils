@@ -566,6 +566,9 @@ mod stub {
         pub fn path(&self) -> &Path {
             &self.0
         }
+        pub fn locked(&self) -> Option<bool> {
+            None
+        }
         pub fn identities(&self) -> Result<Vec<(String, String)>> {
             Err(NONE.to_string())
         }
@@ -762,6 +765,7 @@ mod sys {
         fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecKeychainOpen(path: *const c_char, keychain: *mut CFTypeRef) -> OSStatus;
         fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> OSStatus;
+        fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> OSStatus;
         fn SecKeychainItemCopyAccess(item: CFTypeRef, access: *mut CFTypeRef) -> OSStatus;
         fn SecAccessCopyACLList(access: CFTypeRef, list: *mut CFTypeRef) -> OSStatus;
         fn SecACLCopyAuthorizations(acl: CFTypeRef) -> CFTypeRef;
@@ -1000,6 +1004,16 @@ mod sys {
 
         pub fn path(&self) -> &Path {
             &self.1
+        }
+
+        /// Whether it is locked (SecKeychainGetStatus: no dialog, nothing
+        /// read). None when macOS doesn't say. A locked keychain refuses
+        /// even an item's access list.
+        pub fn locked(&self) -> Option<bool> {
+            const UNLOCKED: u32 = 1;
+            let mut st: u32 = 0;
+            // SAFETY: a SecKeychainRef and an out-parameter.
+            (unsafe { SecKeychainGetStatus(self.0.0, &mut st) } == 0).then_some(st & UNLOCKED == 0)
         }
 
         /// Attributes and refs of every item matching `query` (no secret).
