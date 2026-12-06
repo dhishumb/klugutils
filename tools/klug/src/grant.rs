@@ -687,9 +687,9 @@ impl Scope {
         let need: BTreeSet<String> = self.untrusted.difference(&self.covered).cloned().collect();
         if !need.is_empty() {
             v.push(format!(
-                "keychain: {t}: {} need{} one Always Allow (the access list trusts only an older signature); later builds are granted",
+                "keychain: {t}: macOS will ask once for {} when {t} next uses {}; click Always Allow, not Allow (nothing is wrong; later updates will not ask)",
                 join(&need),
-                if need.len() == 1 { "s" } else { "" }
+                if need.len() == 1 { "it" } else { "them" }
             ));
         }
         for f in &self.failed {
@@ -1657,7 +1657,7 @@ mod tests {
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("granted dev.dhishumb.pluck db-key"), "{v:?}");
         assert!(
-            v[1].contains("Pluck 2, Pluck 995 need one Always Allow"),
+            v[1].contains("macOS will ask once for Pluck 2, Pluck 995 when pluck next uses them; click Always Allow, not Allow"),
             "{v:?}"
         );
         let none = Scope::default();
