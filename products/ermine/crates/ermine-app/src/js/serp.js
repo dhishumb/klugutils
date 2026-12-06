@@ -67,7 +67,12 @@
 //   panel row's label ("Hours:"), else the heading before it. 3.11.1: a table whose rows
 //   another holds too (the five-row copy of the standings beside its `inert` full
 //   expansion) goes, whichever comes first; a table a button controls (`aria-controls`,
-//   not expanded) outside an `inert` block is marked `more`. One game's card outside a
+//   not expanded) outside an `inert` block is marked `more`, and since 3.11.2 so is one
+//   followed, before the next heading or table, by a scripted "See more"/"Show all" (a
+//   link or button with no address: a day's match list, its other games not in the
+//   page; never clicked). 3.11.2: the AI Overview's parts (`data-subtree` `aimc`, `mfc`,
+//   `mul`, `data-aim`, `data-attrid` `SrpGenSumSummary`) are never boxes, also where its
+//   block was not found from its heading. One game's card outside a
 //   table (two outermost `data-df-team-mid` teams, what joins them, the heading before
 //   them: "NFL · tomorrow, 8:15 PM") is facts Game and When, several a table; a short box before the
 //   first result with a heading (a clock, a converter) as text, its first line the
@@ -573,14 +578,28 @@
         const roots = [root];
         if (rhs && !inside(rhs, root) && !inside(root, rhs)) roots.push(rhs);
         const boxes = [];
+        const aiParts = all(document.body).filter(
+            (n) =>
+                /^(aimc|mfc|mul)$/.test(attr(n, "data-subtree") || "") ||
+                attr(n, "data-attrid") === "SrpGenSumSummary" ||
+                attr(n, "data-aim") !== null,
+        );
         const visit = (n) => {
             if (SILENT[tag(n)] || FIELDS[tag(n)]) return;
             if (within(n, blocks) || within(n, skipped)) return;
             if (overviewBox && inside(n, overviewBox)) return;
+            // The AI Overview's own content where its block was not found from its
+            // heading (3.11.2: an AI Mode reply's table of the day's games).
+            if (within(n, aiParts)) return;
             if (AD_IDS[attr(n, "id") || ""] || attr(n, "data-text-ad") !== null) return;
             if (/^(ads|sponsored)\b/i.test(attr(n, "aria-label") || "")) return;
             if (tag(n) === "G-SCROLLING-CAROUSEL" || concealed(n)) return;
-            if (holds(n, blocks) || holds(n, skipped) || (overviewBox && inside(overviewBox, n))) {
+            if (
+                holds(n, blocks) ||
+                holds(n, skipped) ||
+                holds(n, aiParts) ||
+                (overviewBox && inside(overviewBox, n))
+            ) {
                 for (const c of kids(n)) visit(c);
                 return;
             }
@@ -749,7 +768,7 @@
             // A table the page can show more of (a "More standings" button controls a
             // block holding it; the fuller copy, kept `inert` until then, may not be in
             // the page yet): its client knows more may follow.
-            if (!inert(t) && controlled(t)) a.more = true;
+            if (!inert(t) && (controlled(t) || seeMore(t, box))) a.more = true;
             add(a, rows.map((r) => r.join("\u0001")));
         };
         const inert = (n) => {
@@ -767,6 +786,23 @@
                 const el = document.getElementById(attr(c, "aria-controls"));
                 return !!el && inside(t, el) && !inside(c, t);
             });
+        // 3.11.2: a scripted "See more" after the table in its box (a link or button
+        // with no address: the rest of a Sunday's games are behind it, not in the page).
+        // Never clicked.
+        const MORE = /^(see|show|view) (more|all)\b|^more\b/i;
+        // Only the table's own: the search stops at the next heading or table.
+        const seeMore = (t, box) => {
+            const order = all(box);
+            for (let i = order.indexOf(t) + 1; i < order.length; i++) {
+                const n = order[i];
+                if (inside(n, t) || concealed(n)) continue;
+                if (isHead(n) || isTable(n)) return false;
+                const control = /^(link|button)$/.test(attr(n, "role") || "") || tag(n) === "BUTTON";
+                if (control && !attr(n, "href") && (MORE.test(squash(attr(n, "aria-label"))) || MORE.test(squash(text(n)))))
+                    return true;
+            }
+            return false;
+        };
 
         // ---- a knowledge panel (it has a `data-attrid` `title`, or `kc:/…` rows): its
         // description (with the page it quotes) and its `Label: value` rows (`data-attrid`

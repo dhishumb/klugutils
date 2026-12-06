@@ -9,6 +9,13 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.11.2] — 2026-12-06
+
+### Fixed
+
+- **A day's match list says it has more.** "nfl games today" answered the six 1 PM games as if they were Sunday's games: Google's box shows the first ones and a scripted "See more", and the other games are not in the page. A table followed, before the next heading or table, by a "See more"/"Show all" link or button with no address is now marked `"more": true`, as the short standings copy is; nothing is clicked and nothing hidden is read ("it is not supposed to replace the browser", the user). Live through a scratch hidden instance: "nfl games today" (6 games) and "nba games today" (6 of the day's games) came back marked, with the results and with the summary; the weather forecast and a knowledge panel's opening hours, which have no such control, are not.
+- **The AI Overview's own parts are never answer blocks.** On "nba games today" the summary carried the AI Mode reply's table of the games ("AI Mode reply for nba games today") and, on another run, its "Thinking a little longer" progress line as answers, because the overview's block, found from its heading, did not reach them. Parts marked `data-subtree` `aimc`, `mfc` or `mul`, `data-aim`, or `data-attrid` `SrpGenSumSummary` are now left out wherever they are. Checked on the two saved real pages, not in a second live search.
+
 ## [3.11.1] — 2026-12-06
 
 ### Fixed

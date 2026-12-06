@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## v3.44.2 — 2026-12-06
+
+### Changed
+
+- **Browser: one wording for an answer Google has more of.** With Ermine 3.11.2 a day's match list Google cuts short ("nfl games today": the six 1 PM games, the rest behind Google's See more) is marked like the standings' short copy, and its rest never comes. 3.44.1 said `more rows on their way from Google…` until the overview arrived and `5 rows so far` on the row, a promise this case never keeps. The row now says `6 rows + more`, the pane's header `table · 6 rows + more`, and under the table always `Google's page has more: Enter opens it` (Enter opens the results page, where See more is). When the rest does come with the overview (the full standings), it replaces the table and the note goes.
+
 ## v3.44.1 — 2026-12-06
 
 ### Fixed

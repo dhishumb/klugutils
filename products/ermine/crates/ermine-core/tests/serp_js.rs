@@ -393,6 +393,39 @@ fn a_real_standings_table_and_the_selected_stat_table() {
     assert_eq!(rows.len(), 3);
 }
 
+/// 3.11.2: a day's match list shows the first games and a scripted "See more" (no
+/// address; the other games are not in the page): the table is marked `more`, nothing is
+/// clicked. The AI Mode reply's own table of the games and its "Thinking a little longer"
+/// block, both in this page, are the overview's, not answer blocks. (On the full saved
+/// pages those two came out as blocks until 3.11.2 left out `data-subtree` `aimc`/`mfc`/
+/// `mul` and `data-aim` parts; in this reduced copy the overview's block already holds
+/// them, so this test does not single that rule out.)
+#[test]
+fn a_match_list_with_see_more_is_marked_more() {
+    let Some(a) = answers("google-2026-12-games-nba.html") else {
+        return;
+    };
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].title, "Sports Results · Matches");
+    assert!(a[0].more);
+    let (_, rows) = table(&a[0]);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0], ["Today", "3:30 PM", "Suns", "Rockets"]);
+    let a = answers("google-2026-12-sports.html").expect("node ran above");
+    assert!(
+        a[0].more,
+        "Sunday's six 1 PM games, the rest behind See more"
+    );
+    // Tables without such a control: not marked.
+    for (fixture, i) in [
+        ("google-2026-12-weather.html", 1),
+        ("google-2026-12-panel.html", 2),
+    ] {
+        let a = answers(fixture).expect("node ran above");
+        assert!(!a[i].more, "{fixture}: {:?}", a[i].title);
+    }
+}
+
 /// 3.11.1: later the same day the schedule was one game's card, outside any table; 3.11.0
 /// read it as eight one-word lines of text ("Cowboys", "(5 - 7)", "at", …).
 #[test]

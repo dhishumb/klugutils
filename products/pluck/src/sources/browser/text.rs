@@ -129,6 +129,9 @@ const SUMMARY_TIMEOUT: Duration = Duration::from_secs(20);
 /// The overview's sources listed under it (a question lists all; the pane
 /// shows all).
 const CARD_SOURCES: usize = 3;
+/// Under a block Google's page shows more of (3.44.2: the same for a
+/// table's missing rows and a day's games behind See more).
+const MORE_NOTE: &str = "Google's page has more: Enter opens it";
 /// Answer blocks kept at most, and a table's rows and columns, a list's
 /// items and facts, a cell's or a text's characters (Ermine caps them
 /// too; these hold against any answer).
@@ -256,7 +259,7 @@ impl Block {
                         .join(" ")
                 });
                 let n = rows.len();
-                let more = if self.more { " so far" } else { "" };
+                let more = if self.more { " + more" } else { "" };
                 format!(
                     "{n} {}{more} · {first}",
                     if n == 1 { "row" } else { "rows" }
@@ -1388,7 +1391,7 @@ impl BrowserSource {
                         "table · {} {}{}",
                         rows.len(),
                         if rows.len() == 1 { "row" } else { "rows" },
-                        if b.more { " so far" } else { "" }
+                        if b.more { " + more" } else { "" }
                     ),
                     pane::table(columns, rows, cols),
                 ),
@@ -1397,14 +1400,11 @@ impl BrowserSource {
                 Body::Text(t) => ("answer".to_string(), pane::prose(t, cols)),
             };
             // 3.44.1: a block Google shows more of: never shown as if whole.
+            // 3.44.2: one wording, true whether or not the rest comes later (a
+            // day's other games never do: they are behind Google's See more).
             if b.more {
                 lines.push(blank());
-                let note = if s.overview == Overview::Waiting {
-                    "more rows on their way from Google…"
-                } else {
-                    "Google's page has more rows: Enter opens it"
-                };
-                lines.push(vec![Span::dim(note)]);
+                lines.push(vec![Span::dim(MORE_NOTE)]);
             }
             if let Some(c) = &b.source {
                 lines.push(blank());
@@ -2078,23 +2078,18 @@ mod tests {
                     .any(|r| matches!(r, Row::Node { hint, .. } if hint.contains("waiting")))
         });
         assert!(
-            matches!(&rows[0], Row::Node { hint, .. } if hint.starts_with("5 rows so far · 1 Arsenal")),
+            matches!(&rows[0], Row::Node { hint, .. } if hint.starts_with("5 rows + more · 1 Arsenal")),
             "{rows:?}"
         );
         let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
         println!("--- a short table, no summary came ---\n{shown}");
-        assert!(shown.starts_with("Standings  table · 5 rows so far\n"));
-        assert!(
-            shown.ends_with("\nGoogle's page has more rows: Enter opens it\n"),
-            "{shown}"
-        );
-        // While the summary is on its way, it says so.
+        assert!(shown.starts_with("Standings  table · 5 rows + more\n"));
+        assert!(shown.ends_with(&format!("\n{MORE_NOTE}\n")), "{shown}");
+        // 3.44.2: the same words while the summary is on its way (it may
+        // never complete it), never a promise that more is coming.
         b.text.search.as_mut().unwrap().overview = Overview::Waiting;
-        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
-        assert!(
-            shown.ends_with("\nmore rows on their way from Google…\n"),
-            "{shown}"
-        );
+        let waiting = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
+        assert_eq!(waiting, shown);
         // The summary's blocks take their place: 20 rows, no note.
         let stamp = b.stamp();
         let full = parse_answers(
@@ -2106,7 +2101,42 @@ mod tests {
         let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 100).unwrap(), 30);
         println!("--- the summary's table ---\n{shown}");
         assert!(shown.starts_with("Standings  table · 20 rows\n"), "{shown}");
-        assert!(!shown.contains("more rows"), "{shown}");
+        assert!(!shown.contains(MORE_NOTE), "{shown}");
+    }
+
+    /// 3.44.2: "nba games today" through Ermine 3.11.2 (live, 6 December):
+    /// the day's first six games, marked `more` with the results and with
+    /// the summary (the others are behind Google's See more, never read).
+    #[test]
+    fn a_match_list_google_cuts_says_so_after_the_summary_too() {
+        let (b, rows) = level("nba games today");
+        assert!(
+            matches!(&rows[0], Row::Node { hint, .. } if hint.starts_with("6 rows + more · Today 3:30 PM Suns Rockets")),
+            "{rows:?}"
+        );
+        assert!(!matches!(b.shown().unwrap().overview, Overview::Waiting));
+        let shown = pane::plain(&b.hit_preview_in(BLOCK_ID, 60).unwrap(), 20);
+        println!("--- nba games today ---\n{shown}");
+        assert_eq!(
+            shown,
+            "Sports Results · Matches  table · 6 rows + more\n\
+             Today  3:30 PM  Suns      Rockets\n\
+             Today  5:00 PM  Bucks     Jazz\n\
+             Today  6:00 PM  Wizards   Knicks\n\
+             Today  6:00 PM  Magic     Cavaliers\n\
+             Today  7:00 PM  Clippers  Timberwolves\n\
+             Today  7:00 PM  Lakers    Thunder\n\
+             \n\
+             Google's page has more: Enter opens it\n"
+        );
+        // Enter: the results page, where See more is.
+        assert_eq!(
+            b.op(&rows[0], Where::Tab),
+            Some(Op::Search {
+                url: "https://www.google.com/search?q=nba%20games%20today".into(),
+                to: Where::Tab
+            })
+        );
     }
 
     #[test]

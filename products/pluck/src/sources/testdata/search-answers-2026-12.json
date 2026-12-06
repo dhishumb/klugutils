@@ -980,5 +980,51 @@
    "kind": "facts",
    "title": "NFL"
   }
+ ],
+ "nba games today": [
+  {
+   "columns": [],
+   "kind": "table",
+   "more": true,
+   "rows": [
+    [
+     "Today",
+     "3:30 PM",
+     "Suns",
+     "Rockets"
+    ],
+    [
+     "Today",
+     "5:00 PM",
+     "Bucks",
+     "Jazz"
+    ],
+    [
+     "Today",
+     "6:00 PM",
+     "Wizards",
+     "Knicks"
+    ],
+    [
+     "Today",
+     "6:00 PM",
+     "Magic",
+     "Cavaliers"
+    ],
+    [
+     "Today",
+     "7:00 PM",
+     "Clippers",
+     "Timberwolves"
+    ],
+    [
+     "Today",
+     "7:00 PM",
+     "Lakers",
+     "Thunder"
+    ]
+   ],
+   "title": "Sports Results · Matches"
+  }
  ]
 }

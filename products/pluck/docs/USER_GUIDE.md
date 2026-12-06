@@ -537,7 +537,7 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   in the pane), then the results (title, site, the full snippet and the
   address). A table's columns fit the pane (the widest gives way first,
   a cut cell ends in `…`); prose wraps to it. A table Google's page
-  shows more of than Ermine read yet says `so far` (3.44.1) until the
+  shows more of than Ermine read says `+ more` and, under it, `Google's page has more: Enter opens it` (3.44.2) unless the
   rest comes with the overview. With an older Ermine the
   level simply has no answer rows. `Enter` on the overview shows it all
   with its sources, `Ctrl+c` copies it (on an answer's row, that answer,
