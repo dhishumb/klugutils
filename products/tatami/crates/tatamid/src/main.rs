@@ -1118,7 +1118,8 @@ impl Daemon {
 
     /// Run the info command on a thread of its own (the main thread
     /// never waits for a child) and send what it printed back. A command
-    /// that hangs is killed, and says so on the sheet.
+    /// that hangs is killed, and says so on the sheet. There is always an
+    /// answer: the reactor runs the next one only after it.
     fn run_info(&self, cmd: String) {
         let (tx, wake) = (self.tx.clone(), self.main_loop.waker());
         let spawned = std::thread::Builder::new()
@@ -1130,6 +1131,10 @@ impl Daemon {
             });
         if let Err(e) = spawned {
             tracing::warn!("info: {e}");
+            let _ = self
+                .tx
+                .send(MainMsg::InfoText(format!("info\tno thread: {e}")));
+            (self.main_loop.waker())();
         }
     }
 
@@ -1326,11 +1331,29 @@ fn spawn_detached(cmd: &str, for_person: bool) -> std::io::Result<()> {
 /// How long the info command may take before it is killed.
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Standard output of `/bin/sh -c cmd`, or why there is none.
+/// What the sheet reads of the info command's output, at most: far more
+/// than its rows (`info::MAX_ROWS`) need, far less than a runaway loop
+/// prints in `INFO_TIMEOUT`.
+const INFO_CAP: usize = 64 * 1024;
+
+/// Standard output of `/bin/sh -c cmd`, or why there is none: a command
+/// that failed and printed nothing says how, in one line.
 fn info_output(cmd: &str) -> Result<String, String> {
-    child::output_within(Command::new("/bin/sh").arg("-c").arg(cmd), INFO_TIMEOUT)
-        .map(|o| o.stdout)
-        .map_err(|e| format!("`{cmd}`: {e}"))
+    let o = child::output_capped(
+        Command::new("/bin/sh").arg("-c").arg(cmd),
+        INFO_TIMEOUT,
+        INFO_CAP,
+    )
+    .map_err(|e| format!("`{cmd}`: {e}"))?;
+    if o.status.success() || !o.stdout.trim().is_empty() {
+        return Ok(o.stdout);
+    }
+    let why = o
+        .stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    Err(format!("`{cmd}`: {}  {why}", o.status))
 }
 
 fn timestamp_name() -> String {
@@ -1384,6 +1407,19 @@ fn rfc3339_at(t: std::time::SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_info_command_answers_in_one_capped_piece_whatever_it_does() {
+        // Output is output, whatever the exit status.
+        assert_eq!(info_output("printf 'a\\tb\\n'; exit 3").unwrap(), "a\tb\n");
+        // A failure with nothing printed says how, in one line.
+        let e = info_output("echo 'no such thing' >&2; echo more >&2; exit 127").unwrap_err();
+        assert!(e.contains("127") && e.ends_with("no such thing"), "{e}");
+        assert!(info_output("/nonexistent/sysinfo.sh").is_err());
+        // A flood is cut at INFO_CAP.
+        let o = info_output("yes 'cpu\t1%' | head -c 3000000").unwrap();
+        assert_eq!(o.len(), INFO_CAP);
+    }
 
     #[test]
     fn a_replaced_binary_is_found_at_its_path() {
