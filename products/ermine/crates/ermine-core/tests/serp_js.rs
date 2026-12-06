@@ -1,11 +1,14 @@
-//! The search results extractor (`crates/ermine-app/src/js/serp.js`) on the synthetic
-//! fixtures in `tools/testpages/serp/`, run by Node under a small DOM
-//! (`tools/testpages/serp/run.js`), its answer read by `ermine_core::serp::read` as the
-//! shell reads it. Without `node` on PATH each test says SKIP and passes: the extractor
-//! is plain JavaScript and the repository has no JavaScript engine of its own.
+//! The search results extractor (`crates/ermine-app/src/js/serp.js`) on the fixtures in
+//! `tools/testpages/serp/`, run by Node under a small DOM (`tools/testpages/serp/run.js`),
+//! its answer read by `ermine_core::serp::read` as the shell reads it. Without `node` on
+//! PATH each test says SKIP and passes: the extractor is plain JavaScript and the
+//! repository has no JavaScript engine of its own.
 //!
-//! The fixtures are hand-written, not saved Google pages: they pin down the structure
-//! the extractor relies on, not what Google serves today.
+//! `google-2026-12*.html` are sanitised copies of a real Google results page (December
+//! 2026; their comments say what was kept and removed): the structure is Google's, the
+//! prose placeholder text. The small fixtures are hand-written: consent, CAPTCHA and
+//! sign-in pages by their addresses and words, a blank and a half-parsed page, and an
+//! overview still being written (never captured from a real page).
 
 use ermine_core::serp::{self, Overview, Page, Status};
 use serde_json::Value;
@@ -16,15 +19,14 @@ fn ermine() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The extractor's raw answer for `fixture`, or None (and SKIP said) without `node`.
-fn raw(fixture: &str, expand: bool) -> Option<Value> {
+/// The extractor's raw answer for `fixture` with run.js `args`, or None (and SKIP said)
+/// without `node`.
+fn raw(fixture: &str, args: &[&str]) -> Option<Value> {
     let root = ermine();
     let mut cmd = Command::new("node");
     cmd.arg(root.join("tools/testpages/serp/run.js"))
-        .arg(root.join("tools/testpages/serp").join(fixture));
-    if expand {
-        cmd.arg("--expand");
-    }
+        .arg(root.join("tools/testpages/serp").join(fixture))
+        .args(args);
     let out = match cmd.output() {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -42,156 +44,208 @@ fn raw(fixture: &str, expand: bool) -> Option<Value> {
 }
 
 fn page(fixture: &str) -> Option<Page> {
-    raw(fixture, false).map(|v| serp::read(&v))
+    raw(fixture, &[]).map(|v| serp::read(&v))
 }
 
+const REAL: &str = "google-2026-12.html";
+const GOTO: &str = "https://www.google.com/goto?url=fixture-opaque-token-";
+
 #[test]
-fn results_skip_ads_features_google_links_and_duplicates() {
-    let Some(v) = raw("results.html", false) else {
+fn a_real_page_gives_its_results_in_order() {
+    let Some(v) = raw(REAL, &[]) else {
         return;
     };
     let p = serp::read(&v);
     assert_eq!(p.status, Status::Ok);
     assert!(p.complete);
+    let titles: Vec<&str> = p.results.iter().map(|h| h.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "What's so great about Rust? — Programming is Fun",
+            "Why does Rust feel so well designed?",
+            "What is Rust and why is it so popular?",
+            "Rust Programming Language",
+        ],
+        "the four organic results, in page order; not People also ask, Videos or the overview's cards"
+    );
+    // Google's opaque `/goto` redirects are the links, as the page has them.
+    for h in &p.results {
+        assert!(h.url.starts_with(GOTO), "{}", h.url);
+    }
+    let urls: std::collections::HashSet<&str> = p.results.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(urls.len(), 4);
+    // The site: the host the cite shows, else the site name beside the title.
     let sites: Vec<&str> = p.results.iter().map(|h| h.site.as_str()).collect();
     assert_eq!(
         sites,
         [
-            "doc.rust-lang.org",
-            "example.org",
-            "stackoverflow.com",
-            "rust-lang.github.io",
-            "reddit.com",
-            "practice.rs",
-            "doc.rust-lang.org",
-            "youtube.com",
-            "medium.example.com",
-            "users.rust-lang.org",
-        ],
-        "ten, in page order: no ads, People also ask, Videos, carousel, related search, duplicate or eleventh"
+            "bitfieldconsulting.com",
+            "Reddit · r/rust",
+            "stackoverflow.blog",
+            "rust-lang.org",
+        ]
     );
-    let first = &p.results[0];
-    assert_eq!(
-        first.title,
-        "Validating References with Lifetimes - The Rust Programming Language"
-    );
-    assert!(
-        first
-            .snippet
-            .starts_with("Lifetimes are another kind of generic")
-    );
-    // The `/url?q=` redirect is taken off; the snippet found without `data-sncf`.
-    let second = &p.results[1];
-    assert_eq!(second.url, "https://www.example.org/lifetimes-explained");
-    assert_eq!(second.title, "Lifetimes explained & illustrated");
-    assert!(
-        second.snippet.contains("A gentle guide"),
-        "{}",
-        second.snippet
-    );
-    // A block whose only other text is its address: the longer sentence is the snippet.
-    assert!(
-        p.results[2]
-            .snippet
-            .starts_with("The compiler cannot always infer")
-    );
+    // The snippet: the `data-sncf` text, without the title, the cite, or "Read more".
     for h in &p.results {
-        assert!(!h.url.contains("google"), "{}", h.url);
-        assert!(!h.title.contains("advert") && !h.title.contains("carousel"));
+        assert!(h.snippet.len() > 100, "{:?}", h.snippet);
+        assert!(!h.snippet.contains(&h.title) && !h.snippet.contains('›'));
     }
-    // The raw answer has no more than the shell reads.
-    assert_eq!(v["results"].as_array().map(Vec::len), Some(10));
+    for h in &p.results {
+        assert!(
+            !h.snippet.contains("Read more"),
+            "the snippet's own link is left out: {}",
+            h.snippet
+        );
+    }
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(4));
 }
 
 #[test]
-fn the_overview_is_its_text_line_by_line_with_its_sources() {
-    let Some(p) = page("results.html") else {
+fn a_real_overview_is_read_whole_while_collapsed() {
+    let Some(p) = page(REAL) else {
         return;
     };
     let Overview::Ready(s) = p.overview else {
         panic!("an overview: {:?}", p.overview)
     };
     let lines: Vec<&str> = s.text.lines().collect();
+    assert_eq!(lines.len(), 15, "{lines:#?}");
+    assert!(lines[0].starts_with("Lorem ipsum dolor sit amet"));
+    // Inline links keep their words; the source chip after them does not add its own.
+    assert!(
+        lines[1].contains(" Rust ") && lines[1].contains("Bitfield Consulting"),
+        "{}",
+        lines[1]
+    );
+    // The headings, in order; the second and third (and what follows them) are in the
+    // part the collapsed overview hides (`aria-hidden` with `ahbak`).
+    assert_eq!(lines[2], "Core Technical Strengths");
+    assert_eq!(lines[5], "Developer Experience & Ecosystem");
+    assert_eq!(lines[8], "Real-World Adoption & Trade-Offs");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("• ")).count(), 6);
+    for chrome in [
+        "Highlight",
+        "AI Overview",
+        "AI Mode",
+        "You said",
+        "bitfieldconsulting.com",
+        "+2",
+        "AI can make mistakes",
+        "Copied",
+        "Copy",
+        "Share",
+        "Good response",
+        "About this response",
+        "sites",
+        "Feedback",
+        "Privacy Policy",
+        "Shared",
+        "Show",
+        "Ask anything",
+    ] {
+        assert!(
+            !s.text.contains(chrome),
+            "{chrome:?} is the page's, not the overview's"
+        );
+    }
+}
+
+#[test]
+fn a_real_overviews_sources_are_its_cards() {
+    let Some(p) = page(REAL) else {
+        return;
+    };
+    let Overview::Ready(s) = p.overview else {
+        panic!("an overview")
+    };
+    let titles: Vec<&str> = s.sources.iter().map(|l| l.title.as_str()).collect();
     assert_eq!(
-        lines,
+        titles,
         [
-            "In Rust, a lifetime is the scope for which a reference is valid. The borrow checker compares lifetimes to make sure no reference outlives the data it points to.",
-            "Key points:",
-            "• Most lifetimes are inferred (lifetime elision).",
-            "• Explicit annotations such as 'a describe relations, they do not change how long values live.",
-            "• The 'static lifetime lasts for the whole program.",
+            "Why does Rust feel so well designed? - Reddit",
+            "What's so great about Rust? — Programming is Fun",
+            "What is Rust and why is it so popular? - Stack Overflow",
         ],
-        "no button words, no notes, no feedback, no link text"
+        "the sources panel's cards (the third one collapsed), not the chips in the text"
     );
-    let urls: Vec<&str> = s.sources.iter().map(|l| l.url.as_str()).collect();
+    let sites: Vec<&str> = s.sources.iter().map(|l| l.site.as_str()).collect();
     assert_eq!(
-        urls,
+        sites,
         [
-            "https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html",
-            "https://blog.example.net/rust-lifetimes",
-        ],
-        "the redirect taken off, each once, Google's own help link left out"
+            "Reddit · r/rust",
+            "bitfieldconsulting.com",
+            "The Stack Overflow Blog"
+        ]
     );
-    assert_eq!(
-        s.sources[0].title,
-        "Validating References with Lifetimes - The Rust Book"
-    );
+    for l in &s.sources {
+        assert!(l.url.starts_with(GOTO), "{}", l.url);
+    }
 }
 
 #[test]
 fn show_more_is_clicked_once_and_only_when_asked() {
-    let Some(v) = raw("results.html", true) else {
+    let Some(v) = raw(REAL, &["--expand"]) else {
         return;
     };
-    assert_eq!(v["clicked"], serde_json::json!(["aio-more"]));
+    assert_eq!(v["clicked"], serde_json::json!(["Show more AI Overview"]));
     assert_eq!(v["summary"]["expanded"], true);
-    let v = raw("results.html", false).expect("node ran above");
+    let asked = v["summary"]["text"].clone();
+    let v = raw(REAL, &[]).expect("node ran above");
     assert_eq!(v["clicked"], serde_json::json!([]));
-    // An expanded overview's "Show less" is never clicked.
-    let v = raw("labelled-overview.html", true).expect("node");
-    assert_eq!(v["clicked"], serde_json::json!([]));
+    assert_eq!(v["summary"]["expanded"], false);
+    assert_eq!(
+        v["summary"]["text"], asked,
+        "the collapsed text is in the page already"
+    );
 }
 
 #[test]
-fn an_overview_found_by_its_label_keeps_its_cards_out_of_the_results() {
-    let Some(p) = page("labelled-overview.html") else {
+fn while_parsing_results_count_once_the_parser_is_past_them() {
+    let Some(p) = raw(REAL, &["--ready=loading"]).map(|v| serp::read(&v)) else {
+        return;
+    };
+    assert_eq!(p.status, Status::Ok, "#botstuff follows the results");
+    assert_eq!(p.results.len(), 4);
+    assert!(!p.complete);
+    let p = page("loading.html").expect("node");
+    assert_eq!(p.status, Status::Loading, "nothing follows them yet");
+    assert!(p.results.is_empty());
+}
+
+#[test]
+fn older_link_forms_ads_and_no_overview() {
+    let Some(p) = page("google-2026-12-no-overview.html") else {
         return;
     };
     assert_eq!(p.status, Status::Ok);
-    let titles: Vec<&str> = p.results.iter().map(|h| h.title.as_str()).collect();
-    assert_eq!(titles, ["Perfect boiled eggs"]);
-    let Overview::Ready(s) = p.overview else {
-        panic!("an overview")
-    };
-    assert_eq!(s.text.lines().count(), 2);
-    assert!(s.text.starts_with("Place the eggs in boiling water"));
-    assert_eq!(s.sources.len(), 1);
-    assert_eq!(s.sources[0].title, "How to boil eggs");
+    assert_eq!(p.overview, Overview::Absent);
+    let urls: Vec<&str> = p.results.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(
+        urls.len(),
+        4,
+        "the advert in #tads and the People also ask answer's source are not results: {urls:?}"
+    );
+    assert_eq!(
+        urls[0], "https://bitfieldconsulting.com/posts/why-rust",
+        "the /url?q= redirect taken off"
+    );
+    assert_eq!(urls[3], "https://www.rust-lang.org/en-US/");
+    assert!(urls[1].starts_with(GOTO));
+    assert_eq!(p.results[0].site, "bitfieldconsulting.com");
+    assert_eq!(p.results[3].site, "rust-lang.org");
 }
 
 #[test]
-fn a_generating_overview_is_pending_and_none_is_absent() {
+fn a_generating_overview_is_pending() {
     let Some(p) = page("overview-pending.html") else {
         return;
     };
     assert_eq!(p.status, Status::Ok);
     assert_eq!(p.results.len(), 2);
     assert_eq!(p.overview, Overview::Pending);
-    let p = page("no-overview.html").expect("node");
-    assert_eq!(p.status, Status::Ok);
-    assert_eq!(p.overview, Overview::Absent);
-    assert_eq!(p.results[0].site, "docs.rs");
-    assert!(
-        p.results[0]
-            .snippet
-            .starts_with("A JSON serialization file format")
-    );
-    assert!(
-        p.results[1]
-            .snippet
-            .starts_with("Strongly typed JSON library"),
-        "the cite (github.com › serde-rs › json) is not the snippet"
-    );
+    assert_eq!(p.results[0].site, "science.example.edu");
+    assert!(p.results[0].snippet.starts_with("Sunlight is scattered"));
 }
 
 #[test]
@@ -202,7 +256,8 @@ fn pages_that_are_not_results_say_what_they_are() {
         ("captcha.html", Status::Captcha),
         ("captcha-text.html", Status::Captcha),
         ("signin.html", Status::Signin),
-        ("unrecognised.html", Status::Unrecognised),
+        // A real page's own "Sign in" link does not make it a sign-in page.
+        ("google-2026-12-no-results.html", Status::Unrecognised),
         ("loading.html", Status::Loading),
         ("blank.html", Status::Loading),
     ] {

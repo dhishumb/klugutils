@@ -2,18 +2,22 @@
 // fixture under a small DOM, the way the shell runs it in a hidden page, and prints what
 // it returns as JSON:
 //
-//     node tools/testpages/serp/run.js tools/testpages/serp/results.html [--expand]
+//     node tools/testpages/serp/run.js tools/testpages/serp/google-2026-12.html [--expand] [--ready=loading]
 //
 // `cargo test -p ermine-core --test serp_js` runs it on every fixture here and checks the
-// answers (skipped, and said so, without `node`). The fixtures are hand-written: they
-// mirror the structure the extractor relies on, not a saved Google page. A fixture names
-// the address it pretends to be at with `<meta name="ermine-test-url" content="...">`
-// (default `https://www.google.com/search?q=test`) and may set `document.readyState` with
-// `<meta name="ermine-test-ready" content="loading">`.
+// answers (skipped, and said so, without `node`). `google-2026-12*.html` are sanitised
+// copies of a real Google page (their comments say what was kept and removed); the small
+// ones are hand-written (consent, CAPTCHA, sign-in, blank, loading, a pending overview).
+// A fixture names the address it pretends to be at with
+// `<meta name="ermine-test-url" content="...">` (default
+// `https://www.google.com/search?q=test`) and may set `document.readyState` with
+// `<meta name="ermine-test-ready" content="loading">`; `--ready=STATE` overrides it.
 //
 // The DOM is the part of the standard the extractor uses (see the header of serp.js), on
 // a parser for well-formed HTML: elements, attributes, text, comments, raw text in
-// <script> and <style>, void elements, character references. No layout, no CSS.
+// <script> and <style>, void elements, character references. No layout, no CSS, no
+// script: a click only counts and flips `aria-expanded`. It parses a saved 2 MB results
+// page in under a second, so a new real page can be tried as it is before it is reduced.
 "use strict";
 
 const fs = require("fs");
@@ -171,14 +175,16 @@ function main() {
     const args = process.argv.slice(2);
     const file = args.find((a) => !a.startsWith("--"));
     if (!file) {
-        console.error("usage: run.js FIXTURE.html [--expand]");
+        console.error("usage: run.js FIXTURE.html [--expand] [--ready=STATE]");
         process.exit(2);
     }
     const src = fs.readFileSync(path.join(__dirname, "../../../crates/ermine-app/src/js/serp.js"), "utf8");
     const { document, location } = documentOf(fs.readFileSync(file, "utf8"));
+    const ready = args.find((a) => a.startsWith("--ready="));
+    if (ready) document.readyState = ready.slice("--ready=".length);
     const extract = new Function("document", "location", "return (" + src + "\n);")(document, location);
     const out = extract({ expand: args.includes("--expand") });
-    out.clicked = clicked.map((n) => n.getAttribute("id") || n.tagName);
+    out.clicked = clicked.map((n) => n.getAttribute("id") || n.getAttribute("aria-label") || n.tagName);
     process.stdout.write(JSON.stringify(out) + "\n");
 }
 

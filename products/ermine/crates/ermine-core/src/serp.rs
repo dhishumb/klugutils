@@ -251,9 +251,13 @@ pub struct Limits {
     pub results: Duration,
     /// From the results to the overview, at most.
     pub summary: Duration,
-    /// A finished page with no overview (or one it does not know) gets this long for one
-    /// to appear.
+    /// A finished page with results but no overview (or one it does not know) gets this
+    /// long for one to appear.
     pub grace: Duration,
+    /// A finished page with no result the extractor knows gets this long before it is
+    /// answered as unrecognised. Google's results are in the page as it arrives, so this
+    /// is short: 3 s here made the first real miss take 6.3 s (3.9.0).
+    pub unknown: Duration,
 }
 
 impl Default for Limits {
@@ -262,6 +266,7 @@ impl Default for Limits {
             results: Duration::from_secs(8),
             summary: Duration::from_secs(12),
             grace: Duration::from_secs(3),
+            unknown: Duration::from_millis(1500),
         }
     }
 }
@@ -346,7 +351,7 @@ impl Watch {
                 s @ (Status::Consent | Status::Captcha | Status::Signin) => Step::Stop(s),
                 Status::Unrecognised if page.complete => {
                     let first = *self.unknown_since.get_or_insert(now);
-                    if since(first) >= self.limits.grace
+                    if since(first) >= self.limits.unknown
                         || since(self.started) >= self.limits.results
                     {
                         Step::Stop(Status::Unrecognised)
@@ -524,9 +529,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_page_gets_the_grace_and_a_slow_one_times_out() {
+    fn an_unknown_page_gets_a_short_wait_and_a_slow_one_times_out() {
         let t0 = Instant::now();
         let l = Limits::default();
+        assert!(
+            l.unknown <= Duration::from_secs(2),
+            "a miss is answered fast"
+        );
         let mut w = Watch::new(t0, l);
         // Still parsing: not judged.
         assert_eq!(
@@ -540,13 +549,13 @@ mod tests {
         );
         assert_eq!(
             w.step(
-                t1 + l.grace - MS(1),
+                t1 + l.unknown - MS(1),
                 Some(&other(Status::Unrecognised, true))
             ),
             Step::Wait
         );
         assert_eq!(
-            w.step(t1 + l.grace, Some(&other(Status::Unrecognised, true))),
+            w.step(t1 + l.unknown, Some(&other(Status::Unrecognised, true))),
             Step::Stop(Status::Unrecognised)
         );
         let mut w = Watch::new(t0, l);
