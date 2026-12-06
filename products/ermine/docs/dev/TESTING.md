@@ -50,6 +50,15 @@ change to Google's markup shows up only on the live page (load a fixture over
 `serve.py` and call `ermine-cli call search.results '{"url": "http://127.0.0.1:8790/serp/results.html"}'`
 to drive the real hidden page without Google).
 
+`ermine-core`'s `tests/linknav_js.rs` runs link navigation's page script
+(`crates/ermine-app/src/js/linknav.js` on top of `hints.js`) under Node in a small fake DOM
+(`tools/testpages/linknav/run.js`, one scenario per test: order, skipped elements, where
+the first step starts, the ends, a focused text field, removal, what a follow answers, the
+highlight box, the list cache, hints' own `find`). `node tools/testpages/linknav/run.js
+[SCENARIO]` runs them directly. The fake DOM gives boxes instead of laying out, so it pins
+the logic, not how the box looks on a real page. Without `node` on PATH these tests say
+SKIP and pass.
+
 **`ermine-app`** has unit tests for the pure parts of the browser: netrc parsing and
 certificate rules (`auth.rs`), sessions, greasemonkey headers, process helpers, block
 lists, hint helpers, page rendering helpers, RPC subscriptions, and the startup handling

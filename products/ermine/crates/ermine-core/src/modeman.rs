@@ -137,6 +137,9 @@ impl fmt::Display for ModeError {
 
 impl std::error::Error for ModeError {}
 
+/// The keys a focused text field selects with when Shift is held (`field_keeps`).
+pub const FIELD_SELECTION_KEYS: [Key; 4] = [Key::LEFT, Key::RIGHT, Key::UP, Key::DOWN];
+
 /// Per-window keyboard mode state.
 pub struct ModeManager {
     pub mode: KeyMode,
@@ -150,6 +153,9 @@ pub struct ModeManager {
     keyhint_deadline: Option<Instant>,
     /// The sheet is open: further keys update it instead of re-arming the clock.
     keyhint_shown: bool,
+    /// The key being handled came while a text field had the focus (Chromium's
+    /// `focus_on_editable_field`; the shell sets it per page key): `field_keeps`.
+    editable_focused: bool,
 }
 
 impl ModeManager {
@@ -193,7 +199,14 @@ impl ModeManager {
             events: Vec::new(),
             keyhint_deadline: None,
             keyhint_shown: false,
+            editable_focused: false,
         }
+    }
+
+    /// Whether the keys that follow come while a text field has the focus (the shell sets
+    /// it from each page key event and clears it after).
+    pub fn set_editable_focused(&mut self, focused: bool) {
+        self.editable_focused = focused;
     }
 
     pub fn config(&self) -> &InputConfig {
@@ -255,6 +268,14 @@ impl ModeManager {
     /// Handle a key press. Returns `true` if the key must be swallowed (not sent to the page).
     pub fn handle_keypress(&mut self, ev: &KeyEvent, dry_run: bool, now: Instant) -> bool {
         let mode = self.mode;
+        if Self::field_keeps(mode, ev, self.editable_focused) {
+            // Not even to the parser: the binding must not run, a pending sequence stays.
+            if !dry_run {
+                self.release_events_to_pass
+                    .insert((ev.key.0, ev.text.clone()));
+            }
+            return false;
+        }
         let (m, passthrough) = {
             let config = &self.config;
             let parser = self.parsers.get_mut(&mode).expect("parser for every mode");
@@ -302,6 +323,26 @@ impl ModeManager {
         matches!(mode, KeyMode::Normal | KeyMode::Insert)
             && ev.key == Key::ESCAPE
             && ev.modifiers == Modifiers::NONE
+    }
+
+    /// Ermine: Shift+arrow in normal mode goes to the page, whatever it is bound to, while
+    /// a text field has the focus: it extends the selection there. Normal mode keeps its
+    /// bindings in a field a page focused by itself (insert mode is entered from the
+    /// page's focus signals, not from a key), so without this rule the default
+    /// `<Shift-Down>` (`link-select next`) would take the selection keys from every
+    /// auto-focused search box. Only Shift alone: Cmd/Ctrl/Alt+Shift+arrow are ordinary
+    /// keys. Insert and passthrough mode forward unbound keys anyway. The keypad flag
+    /// (which macOS sets on arrow keys) and the layout switch do not count, as for
+    /// bindings (`KeySequence::strip_modifiers`).
+    pub fn field_keeps(mode: KeyMode, ev: &KeyEvent, editable_focused: bool) -> bool {
+        let modifiers = ev
+            .modifiers
+            .without(Modifiers::KEYPAD)
+            .without(Modifiers::GROUP_SWITCH);
+        editable_focused
+            && mode == KeyMode::Normal
+            && modifiers == Modifiers::SHIFT
+            && FIELD_SELECTION_KEYS.contains(&ev.key)
     }
 
     // --- keyhint clock ------------------------------------------------------------------------
@@ -905,5 +946,130 @@ mod tests {
         assert_eq!(keyhints(&mut mm), vec![Some(seq("b"))]);
         mm.tick(ms(t0, 800));
         assert_eq!(keyhints(&mut mm), vec![None]);
+    }
+
+    /// The commands a key runs in normal mode with the default bindings, and whether the
+    /// page sees it.
+    fn with_defaults(ev: &KeyEvent, editable: bool) -> (bool, Vec<String>) {
+        let mut cfg = InputConfig::with_defaults();
+        cfg.platform = Platform::Other;
+        let mut mm = ModeManager::new(cfg);
+        mm.set_editable_focused(editable);
+        let filtered = mm.handle_keypress(ev, false, Instant::now());
+        let commands = significant(&mut mm)
+            .into_iter()
+            .filter_map(|e| match e {
+                ModeEvent::Execute { command, .. } => Some(command),
+                _ => None,
+            })
+            .collect();
+        (!filtered, commands)
+    }
+
+    /// Lynx's keys: Shift+Down/Up/Right/Left run the link commands and `back`; the plain
+    /// arrows and Cmd/Ctrl/Alt+Shift+arrows do what they did before (the page's, or a
+    /// pane chord).
+    #[test]
+    fn shift_arrows_are_the_link_keys() {
+        let shift = Modifiers::SHIFT;
+        for (key, command) in [
+            (Key::DOWN, "link-select next"),
+            (Key::UP, "link-select prev"),
+            (Key::RIGHT, "link-follow"),
+            (Key::LEFT, "back"),
+        ] {
+            let (to_page, run) = with_defaults(&key_event(key, shift), false);
+            assert!(!to_page, "{key:?}");
+            assert_eq!(run, vec![command.to_string()], "{key:?}");
+            // macOS marks arrow keys as keypad keys: the same binding.
+            let (_, run) = with_defaults(&key_event(key, shift | Modifiers::KEYPAD), false);
+            assert_eq!(run, vec![command.to_string()], "{key:?} keypad");
+            // The plain arrow goes to the page (it scrolls there), as before.
+            assert_eq!(
+                with_defaults(&key_event(key, Modifiers::NONE), false),
+                (true, vec![])
+            );
+            // Ctrl+Shift and Alt+Shift (when no pane chord has them): to the page.
+            for m in [Modifiers::CTRL, Modifiers::ALT] {
+                let (to_page, run) = with_defaults(&key_event(key, shift | m), false);
+                if cfg!(target_os = "macos") && m == Modifiers::ALT {
+                    // macOS's second form of the ⌘⇧ pane chords.
+                    assert!(run[0].starts_with("pane-focus"), "{key:?} {run:?}");
+                } else {
+                    assert_eq!((to_page, run), (true, vec![]), "{key:?} {m:?}");
+                }
+            }
+            // ⌘⇧arrow is still the pane chord.
+            let (to_page, run) = with_defaults(&key_event(key, shift | Modifiers::META), false);
+            assert!(!to_page);
+            assert!(run[0].starts_with("pane-focus "), "{run:?}");
+        }
+    }
+
+    /// In a focused text field Shift+arrows select text: the page gets them, no binding
+    /// runs, the release passes too; other keys keep their bindings there.
+    #[test]
+    fn a_text_field_keeps_shift_arrows() {
+        for key in FIELD_SELECTION_KEYS {
+            let ev = key_event(key, Modifiers::SHIFT);
+            assert_eq!(with_defaults(&ev, true), (true, vec![]), "{key:?}");
+            let ev = key_event(key, Modifiers::SHIFT | Modifiers::KEYPAD);
+            assert_eq!(with_defaults(&ev, true), (true, vec![]), "{key:?} keypad");
+            // ⌘⇧arrow is not a field's (pane chords keep working in normal mode).
+            let ev = key_event(key, Modifiers::SHIFT | Modifiers::META);
+            assert!(!with_defaults(&ev, true).1.is_empty(), "{key:?}");
+        }
+        let mut cfg = InputConfig::with_defaults();
+        cfg.platform = Platform::Other;
+        let mut mm = ModeManager::new(cfg);
+        mm.set_editable_focused(true);
+        let down = key_event(Key::DOWN, Modifiers::SHIFT);
+        // A pending sequence (`g`) is not touched by it.
+        assert!(mm.handle_keypress(
+            &key_event(Key(b'G' as u32), Modifiers::NONE),
+            false,
+            Instant::now()
+        ));
+        assert!(!mm.handle_keypress(&down, false, Instant::now()));
+        assert_eq!(mm.parser(KeyMode::Normal).sequence().len(), 1);
+        assert!(
+            !mm.handle_keyrelease(&down),
+            "the release reaches the field too"
+        );
+        assert!(mm.handle_keyrelease(&down), "once");
+        // `j` still scrolls: only the selection keys are the field's.
+        mm.handle_keypress(
+            &key_event(Key::ESCAPE, Modifiers::NONE),
+            false,
+            Instant::now(),
+        );
+        mm.take_events();
+        assert!(mm.handle_keypress(
+            &key_event(Key(b'J' as u32), Modifiers::NONE),
+            false,
+            Instant::now()
+        ));
+        // Without a field the binding runs.
+        mm.set_editable_focused(false);
+        mm.take_events();
+        assert!(mm.handle_keypress(&down, false, Instant::now()));
+        assert_eq!(
+            significant(&mut mm),
+            vec![ModeEvent::Execute {
+                command: "link-select next".into(),
+                count: None
+            }]
+        );
+        // Only normal mode: caret mode's Shift+arrows extend its selection as before.
+        for mode in KeyMode::ALL {
+            assert_eq!(
+                ModeManager::field_keeps(mode, &down, true),
+                mode == KeyMode::Normal,
+                "{mode}"
+            );
+        }
+        assert!(!ModeManager::field_keeps(KeyMode::Normal, &down, false));
+        let plain = key_event(Key::DOWN, Modifiers::NONE);
+        assert!(!ModeManager::field_keeps(KeyMode::Normal, &plain, true));
     }
 }
