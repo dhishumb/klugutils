@@ -79,7 +79,13 @@ short-lived clients that talk to it over a private Unix socket
   files with GitHub's code search (no clone, nothing downloaded; after a
   pause, one `gh` at a time, 30 files at most, the default branch only):
   each file's matching line, its fragments in the preview pane, `Enter`
-  opens it at that line, `Esc` gives the tree back. `Space` marks, `Ctrl+s` saves into your terminal's
+  opens it at that line, `Esc` gives the tree back. Unreleased: `/word`
+  searches your clone first (`git grep` at the open ref, line numbers,
+  offline); without one, where GitHub has not indexed the code (it says
+  so, not "nothing found"), `Fetch this repository to search it (26 MB,
+  once)` downloads the ref into Pluck's cache on `Enter` and searches
+  that; on the list, `/word` searches inside the highlighted
+  repository. `Space` marks, `Ctrl+s` saves into your terminal's
   folder, `~/Downloads/<repo>` or the last place (`Left`/`Right`), never
   overwriting unless `Ctrl+Enter`. `Ctrl+g` on a pull request opens its
   branch there; a GitHub link typed in Browser offers `Browse … in

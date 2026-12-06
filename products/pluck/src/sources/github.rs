@@ -726,8 +726,17 @@ pub fn parse_remote(remote: &str) -> Option<(String, String, String)> {
 /// Every clone of a repository on `host` under `roots`: `owner/repo` as
 /// its origin spells it, each once (ignoring case), sorted.
 pub fn scan(roots: &[PathBuf], host: &str) -> Vec<String> {
+    scan_paths(roots, host)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect()
+}
+
+/// `scan`, with each clone's folder (the first one found for a
+/// repository).
+pub fn scan_paths(roots: &[PathBuf], host: &str) -> Vec<(String, PathBuf)> {
     let host = host.to_ascii_lowercase();
-    let mut found: Vec<String> = Vec::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut visited = 0;
     for root in roots {
@@ -747,7 +756,7 @@ pub fn scan(roots: &[PathBuf], host: &str) -> Vec<String> {
                     && h == host
                     && seen.insert(format!("{o}/{r}").to_ascii_lowercase())
                 {
-                    found.push(format!("{o}/{r}"));
+                    found.push((format!("{o}/{r}"), dir.clone()));
                 }
                 continue;
             }
@@ -772,7 +781,7 @@ pub fn scan(roots: &[PathBuf], host: &str) -> Vec<String> {
             stack.extend(subdirs.into_iter().map(|d| (d, depth + 1)));
         }
     }
-    found.sort_by_key(|r| r.to_ascii_lowercase());
+    found.sort_by_key(|(r, _)| r.to_ascii_lowercase());
     found
 }
 
@@ -1313,6 +1322,10 @@ pub fn search_code_args(owner: &str, repo: &str, words: &str) -> Vec<String> {
 pub struct Fragment {
     pub text: String,
     pub marks: Vec<(usize, usize)>,
+    /// The number of its first line in the file: known for a search of a
+    /// clone or a fetched copy (one line each), None from GitHub, which
+    /// gives none.
+    pub line: Option<u32>,
 }
 
 /// A file a code search found: its path and its fragments (none when it
@@ -1348,6 +1361,12 @@ impl CodeHit {
         let &(a, b) = f.marks.first()?;
         Some(f.text[a..b].to_string())
     }
+
+    /// The line number of its first match, when the search gave one (a
+    /// clone's or a fetched copy's).
+    pub fn first_line_no(&self) -> Option<u32> {
+        self.fragments.first()?.line
+    }
 }
 
 /// What a code search found: at most `CODE_MAX` files, how many GitHub
@@ -1357,6 +1376,18 @@ pub struct CodeFound {
     pub hits: Vec<CodeHit>,
     pub total: u64,
     pub incomplete: bool,
+}
+
+impl CodeFound {
+    /// Whether GitHub's answer means it has not indexed the repository's
+    /// code rather than that nothing matched (found on the user's first
+    /// real use: `{"total_count":0,"incomplete_results":true}` for any
+    /// word in their own public repository). The REST API searches
+    /// GitHub's legacy index, which leaves many repositories out, and
+    /// forks with it (`fork`): nothing found there says nothing.
+    pub fn not_indexed(&self, fork: bool) -> bool {
+        self.hits.is_empty() && self.total == 0 && (self.incomplete || fork)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1415,7 +1446,11 @@ pub fn parse_code(json: &str) -> Result<CodeFound, String> {
                 .filter_map(|m| {
                     let text = m.fragment.filter(|f| !f.trim().is_empty())?;
                     let marks = marks_of(&text, &m.matches);
-                    Some(Fragment { text, marks })
+                    Some(Fragment {
+                        text,
+                        marks,
+                        line: None,
+                    })
                 })
                 .collect();
             Some(CodeHit { path, fragments })
@@ -1564,10 +1599,42 @@ pub struct RepoInfo {
     pub private: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// A fork (GitHub's code search leaves most of them out).
+    #[serde(default)]
+    pub fork: bool,
+    /// Its size as GitHub counts it, in KB (what fetching it costs,
+    /// roughly).
+    #[serde(default)]
+    pub size: u64,
 }
 
 pub fn parse_repo(json: &str) -> Result<RepoInfo, String> {
     serde_json::from_str(json).map_err(|e| format!("couldn't read gh's answer ({e})"))
+}
+
+/// The tree's own sha in a `git/trees/<ref>` answer: it changes exactly
+/// when the content at the ref does (a fetched copy is kept under it).
+pub fn tree_sha(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Top {
+        #[serde(default)]
+        sha: String,
+    }
+    serde_json::from_str::<Top>(json)
+        .ok()
+        .map(|t| t.sha.to_ascii_lowercase())
+        .filter(|s| valid_sha(s))
+}
+
+/// `repos/o/r/tarball/<ref>`: the repository's files at the ref, one
+/// gzipped tar (GitHub redirects it to its archive host; gh follows).
+pub fn tarball_path(owner: &str, repo: &str, r#ref: &str) -> String {
+    format!(
+        "repos/{}/{}/tarball/{}",
+        encode_segment(owner),
+        encode_segment(repo),
+        encode_path(r#ref)
+    )
 }
 
 /// What a tree entry is.
@@ -1996,6 +2063,122 @@ impl Gh {
         match out {
             Ok(o) if o.truncated => Err(GhError::Failed("GitHub's answer was too big".into())),
             Ok(o) => parse_code(&String::from_utf8_lossy(&o.bytes)).map_err(GhError::Failed),
+            Err(f) => Err(classify(code, &f)),
+        }
+    }
+
+    /// `gh api <path>` written to `file` (made new, owner-only, never
+    /// through a symlink) as it comes: at most `cap` bytes (past it the
+    /// call is ended and it fails), `progress` counting what is written.
+    /// `cancel` ends it. Logged as `api download`, the exit code, the
+    /// bytes and the time, never the path. What is written stays on a failure:
+    /// the caller removes it.
+    pub fn download(
+        &self,
+        path: &str,
+        file: &Path,
+        cap: u64,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        progress: &std::sync::atomic::AtomicU64,
+    ) -> Result<u64, GhError> {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        let mut f = o
+            .open(file)
+            .map_err(|e| GhError::Failed(format!("couldn't write the download ({e})")))?;
+        let env = [
+            ("GH_HOST".to_string(), self.host.clone()),
+            ("GH_PROMPT_DISABLED".to_string(), "1".to_string()),
+        ];
+        let t = Instant::now();
+        // The call ends when `cancel` is set, or once it is over the cap
+        // or the file can't be written (`stop`, which `cancel` is copied
+        // into while it runs).
+        let stop = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        let (mut n, mut over, mut werr, mut err) = (0u64, false, None, Vec::new());
+        let (code, r) = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let r = command::stream_env(
+                &self.bin,
+                &["api", path],
+                &env,
+                timeout,
+                Some(&stop),
+                &mut |pipe, b| match pipe {
+                    command::Pipe::Out if !over && werr.is_none() => {
+                        if n + b.len() as u64 > cap {
+                            over = true;
+                            stop.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        match f.write_all(b) {
+                            Ok(()) => {
+                                n += b.len() as u64;
+                                progress.store(n, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                werr = Some(e.to_string());
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    command::Pipe::Out => {}
+                    command::Pipe::Err => {
+                        let room = (64 * 1024usize).saturating_sub(err.len());
+                        err.extend_from_slice(&b[..b.len().min(room)]);
+                    }
+                },
+            );
+            done.store(true, Ordering::Relaxed);
+            r
+        });
+        let flushed = f.flush();
+        say!(
+            "github: api download exit {} · {} in {} ms",
+            code.map_or("-".to_string(), |c| c.to_string()),
+            size_label(n),
+            t.elapsed().as_millis()
+        );
+        if over {
+            return Err(GhError::Failed(format!(
+                "over {} · not kept",
+                size_label(cap)
+            )));
+        }
+        if let Some(e) = werr {
+            return Err(GhError::Failed(format!(
+                "couldn't write the download ({e})"
+            )));
+        }
+        match r {
+            _ if cancel.load(Ordering::Relaxed) => Err(GhError::Failed("cancelled".into())),
+            Ok(()) => flushed
+                .map(|_| n)
+                .map_err(|e| GhError::Failed(format!("couldn't write the download ({e})"))),
+            Err(command::Failure::TimedOut) => Err(GhError::Failed(format!(
+                "no answer in {} s",
+                timeout.as_secs()
+            ))),
+            Err(command::Failure::Exit(_)) => Err(classify(
+                code,
+                &command::Failure::Exit(String::from_utf8_lossy(&err).into_owned()),
+            )),
             Err(f) => Err(classify(code, &f)),
         }
     }

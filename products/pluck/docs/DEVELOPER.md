@@ -174,7 +174,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `app/rows.rs` | (3.32.0) Big lists: `Rows` (an `Arc<Vec<Row>>` with a serial, derefs to `[Row]`), `RowsKey` (view, mode, query, the source's `rows_gen` stamp; `same_level`), `RowsCache` (`last` and the unfiltered `base`, `get`, `shown`, `put`, `built` for tests), `Want` (a big level's text waiting for its worker), `key_sample` (the key column over the 64 longest keys, `KEY_SAMPLE`), `grouped` (70,000), `BIG_LEVEL` (5,000), `FILTER_PAUSE` (60 ms) |
 | `app/jsonui.rs` | (3.19.0) A Kludge or HTTP detail's JSON, browsed, over `sources/http/jsonview.rs` (the pure part: `Doc::from_spans` finds `json::pretty`-format blocks in any detail's spans, `Folds`, `find`, `path`, `value` and `block_text` always masked, `folded_tail`): `sync_json` (rebuilt only when the body's fingerprint changes; a non-JSON body cached as such), `json_keys` (cursor, folds, find, `Ctrl+y` value, `Ctrl+p` path, `Ctrl+Shift+e`), `draw_json` (`show_rows`, a painted marker per object and array, `line_job`). 3.20.0: code too, over `Doc::code` (blocks folded by indentation, `lines_of`, `Folds::go`): `code_doc` (coloured once per body by `sources/kludge/code.rs`), a line-number gutter, the hit's line lit and centred, Shift with a move selects lines (`anchor`), `Ctrl+y` the lines, `Ctrl+p` `repo/path:line`, `Ctrl+c` the code, `code_to_kludge` (`Ctrl+Shift+e` at the cursor's line, the place picker), `step_hit` (`Alt+Down`/`Alt+Up`: the list's next or previous code hit). 3.21.0: any source's detail (`print`: the fingerprint, with `revealed`; no document for a hidden secret span that runs over lines), a text body that is JSON as a whole formatted once its fingerprint changes (`spans_of`, `http::json_text`), `json_to_kludge` from another source through Kludge's top (`View::open`, then the picker) |
 | `app/preview.rs` | (3.21.0) A code hit's preview beside the list: `PreviewState` (the hit under the cursor, its `Arc<code::Preview>`, rebuilt only when the hit or `has_lines` changes; `since`/`asked`: one `kg show` through `open_detail` after `REST` on a hit that `wants_lines`), `sync_preview`, `preview_rows` (narrow: the list's rows plus `PREVIEW_ROWS`; from `WIDE` points: at least `PREVIEW_ROWS`), `preview_split`, `draw_preview` (header, numbered coloured lines, the symbol's lines lit, `… N more lines`), `char_width` (a row's room in characters), `code_title` (the code view's header) |
-| `app/repos.rs` | (3.29.0) Repos in the panel: `repos_op` (Browser's `Browse … in Repos` row: the field's link), `open_repos_at` (enter Repos, descend to a target), `repos_chords` (`Ctrl+s` save, `Ctrl+c` copy, `Ctrl+p` link, `Ctrl+Backspace` forget a recent row; `Ctrl+g` on a Browser pull request row), `drive_repos` (a link's levels via `take_jump`, the save form via `take_form`), `handle_repo_save_keys` and `close_repo_save` (`Mode::RepoSave`: the search field is the destination; `repo_typed` holds what it held) |
+| `app/repos.rs` | (3.29.0) Repos in the panel: `repos_op` (Browser's `Browse … in Repos` row: the field's link), `open_repos_at` (enter Repos, descend to a target), `repos_chords` (`Ctrl+s` save, `Ctrl+c` copy, `Ctrl+p` link, `Ctrl+Backspace` forget a recent row; `Ctrl+g` on a Browser pull request row), `drive_repos` (a link's levels via `take_jump`, the save form via `take_form`), `handle_repo_save_keys` and `close_repo_save` (`Mode::RepoSave`: the search field is the destination; `repo_typed` holds what it held); unreleased: `Op::Fetch` (`fetch_op`), `/word` on the list (`repos_list_search`, `repos_list_descend`, `repos_search_from_list`, `repos_back_to_list`; decision 55) |
 | `app/textsearch.rs` | (3.41.0) A Google search as text in the panel: `open_text_results` (`Op::Results`: Browser's results level, the words in the field), `drive_text_results` (a search row's search without results: `take_fallback`, the page opened by `Op::Fallback`), `text_results_chords` (`Ctrl+c` copies the AI Overview). The source's side is `sources/browser/text.rs`: `State`, `Hit`/`Cited`/`Answer`, `parse_results`/`parse_summary` (Ermine 3.9's RPC `search.results` and `search.summary` through `ermine-cli call`), `run` (the worker: results, then the overview), `begin_text`/`drive_text` (Repos' rule: after `PAUSE`, one at a time, a newer text cancels), `text_rows`/`answer_rows` (the card, `wrap`), `text_op`/`text_keys`/`answer_detail`, `text_ready` (config `browser_search`, a Google engine, Ermine running and not without `search-results`) |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
 | `editing.rs`     | (3.19.0) The note editor's pure text operations on `(text, Sel)` in chars: `duplicate`, `delete_lines`, `move_lines`, `indent`/`outdent`, `newline` (keeps the indent), `toggle_marker` (bullet, box), `find_all`/`step`/`current`, `replace_one`/`replace_all`, `format_json` (through `http::json`), `line_text`, `status` |
@@ -2134,6 +2134,84 @@ each:
     `gh-spec-api-search-code.json` is GitHub's documented shape, not a
     live read; the fake `gh` gained `Answer::Fail` (stderr and an exit
     code) and `calls_on` (each call's `GH_HOST`).
+55. **Repos' search where the files are (unreleased, `repos_local.rs`,
+    `repos.rs`, `github.rs`, `command.rs`, `app/repos.rs`).** On the
+    user's first real use GitHub answered `{"total_count":0,
+    "incomplete_results":true}` for any word in their own public repo:
+    the REST API searches only the legacy index. Decisions:
+    - **Order: clone, fetched copy, GitHub** (`ReposSource::way`, one
+      `Way` per answer, kept in `Code.way`, so an answer from another way
+      is asked again, e.g. once a copy is fetched). The clone wins
+      because it is instant, exact and offline; GitHub stays for
+      repositories with neither (rate limit unchanged). `way` is None
+      while the clone scan (`github::scan_paths`, now with each clone's
+      folder) runs; the search waits for it.
+    - **A clone is searched at a commit, not the working tree:**
+      `git rev-parse --verify --quiet <ref>^{commit}`, then
+      `origin/<ref>`, then `HEAD` (said); then `git -C <clone> -c
+      core.fsmonitor=false grep -n -I -i -F -z --no-color --no-column
+      --full-name --max-count=5 -e <words> <commit> --`. That is what
+      Pluck's tree shows, needs no checkout, and the preview reads the
+      same bytes (`git cat-file blob <commit>:<path>`), so the line is
+      exact. `--max-count` is git 2.38+: refused, it is asked again
+      without. `--no-color`/`--no-column` keep a user's config from
+      changing the output. macOS's `/usr/bin/git` is never run (it
+      offers the developer tools install, a window): Homebrew's, the
+      Command Line Tools' or Xcode's own `git` is (`local::GIT`).
+    - **One literal phrase** (`-F`, `-i`; the scoped words joined by one
+      space), not words in any order: grep has no AND, and it matches
+      what the user reads in the row.
+    - **Bounded** (`local::bounded`): through the `Runner`'s `stream`,
+      ended at `LINES_MAX` (200) lines or `BYTES_MAX` (256 KB) with a
+      stop flag the caller's cancel is copied into; exit 1 with an empty
+      stderr is no match; a failure's row is its first line with any
+      word holding a `/` dropped (no paths in rows or the log). The log
+      has verbs, exit codes, line counts and times only.
+    - **The fetch is explicit** (`FETCH_ID | t`, `Op::Fetch(t)`,
+      `fetch_op`; Enter again stops it). `Gh::download` streams `gh api
+      …/tarball/<ref>` into a `create_new`, `O_NOFOLLOW`, 0600 file
+      through the new `command::stream_env` (spawn with env + `pump`), so
+      it is never in memory, cut at 200 MB (GitHub's `size` refuses
+      bigger first; `RepoInfo` gained `fork` and `size`). `tar -tzf`
+      names are checked as they stream (`check_name`: no absolute path,
+      no `..`, one top folder, `pax_global_header` aside, at most
+      300,000) before `tar -xzf … --strip-components=1 --no-same-owner
+      --no-same-permissions` (bsdtar and GNU tar both take these);
+      symlinks are then unlinked, so nothing in a copy points out of it.
+      Everything happens under `.part-<sha>` names removed on any
+      failure (`Parts`' drop) and at the next fetch; only the final
+      rename makes `<sha>/`, the one thing `Copies::find` trusts.
+    - **Keyed by the tree's sha** (`github::tree_sha` of the
+      `git/trees/<ref>` answer Pluck already has, `Tree::sha`): it
+      changes exactly when the content does, so no extra call is needed
+      to know the ref moved; the tarball is asked by ref. A new copy of
+      a ref drops the older copy of that ref (`<sha>.used` holds `<secs>
+      <bytes> <ref>`). Small race, accepted: a ref that moves between
+      the tree's load and the download is kept under the older sha until
+      the next load.
+    - **LRU** (`Copies::evict`): at most `KEPT` (5) copies and
+      `KEPT_BYTES` (500 MB), least recently searched first (a search
+      `touch`es `.used`), never the one just made; a copy over 500 MB
+      unpacked is refused. `paths::tighten` stops at depth 4, so it never
+      walks the copies.
+    - **grep, not rg**: Pluck runs `rg` nowhere else, `grep -r -n -I -i
+      -F --null -m 5` is on every Mac and Linux box (BSD and GNU take the
+      same flags), and rg's ignore/hidden rules would make a copy's
+      search differ from a clone's.
+    - **The list** (`top_rows` with a `/` query is the list unfiltered;
+      `visit` at the top never calls `drive_search` for it): the source
+      keeps the pause (`list`, `list_went`), `list_search_due` is true
+      once per text, and `app/repos.rs` (`repos_list_descend`, called
+      from `drive_repos`) goes into the highlighted row's child with the
+      query, leaving the list's own text empty; `enter_from_list` primes
+      `code_pause` so the search starts as the tree is in. `track_query`
+      keeps the highlight while a `/` query is on the list; Esc in that
+      search (`came_from_list`) goes back up and re-highlights the
+      repository (opening it moves it first in the recent rows).
+    - Tests: `repos_local_tests.rs` (the in-process `FakeTool` for git,
+      tar and grep; the `/bin/sh` fake gh for the download), plus two
+      that run the real `tar`/`grep` and the real `git` on a tiny repo
+      made in a temp dir (own config, no signing), skipped when missing.
 
 ## Linux (3.38.0)
 

@@ -25,7 +25,86 @@ impl PluckApp {
                     self.open_repos_at(t);
                 }
             }
+            // Unreleased: Enter on `Fetch this repository to search it`.
+            sources::repos::Op::Fetch(t) => {
+                let wake = self.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+                if let Some(m) = self.registry.repos.as_mut().map(|r| r.fetch_op(t, &wake)) {
+                    self.status = Some((m, Instant::now()));
+                }
+            }
         }
+    }
+
+    /// Unreleased: Repos' list with `/word` typed (it searches inside the
+    /// highlighted repository; the list stays as it is).
+    pub(super) fn repos_list_search(&self) -> bool {
+        self.mode == Mode::Search
+            && self.open_source() == Some(SourceId::Repos)
+            && self.depth() == 0
+            && sources::repos::code_query(&self.query).is_some()
+    }
+
+    /// Unreleased: a repository's `/word` search the list started (Esc
+    /// there goes back to the list).
+    pub(super) fn repos_search_from_list(&self) -> bool {
+        self.open_source() == Some(SourceId::Repos)
+            && sources::repos::code_query(&self.query).is_some()
+            && self
+                .registry
+                .repos
+                .as_ref()
+                .is_some_and(|r| r.came_from_list(&self.trail_path()))
+    }
+
+    /// Unreleased: Esc in a search the list started: the list, the
+    /// repository highlighted (its row, wherever opening it moved it in
+    /// the recent ones).
+    pub(super) fn repos_back_to_list(&mut self) {
+        let t = self.trail_path().first().copied();
+        self.ascend();
+        if let Some(at) = self.rows().iter().position(
+            |r| matches!(r, Row::Node { source: SourceId::Repos, child: Some(c), .. } if Some(*c) == t),
+        ) {
+            self.selected = at;
+            self.scroll_to_selected = true;
+        }
+    }
+
+    /// Unreleased: on the list, once the pause after `/words` is over,
+    /// into the highlighted repository with the search (the list's text
+    /// left empty, so Esc comes back to the list as it was); with no
+    /// repository highlighted, the footer says to highlight one.
+    fn repos_list_descend(&mut self) {
+        if !self.repos_list_search() {
+            return;
+        }
+        let q = self.query.clone();
+        if !self
+            .registry
+            .repos
+            .as_mut()
+            .is_some_and(|r| r.list_search_due(&q))
+        {
+            return;
+        }
+        let child = match self.rows().get(self.selected) {
+            Some(Row::Node {
+                source: SourceId::Repos,
+                child: Some(c),
+                ..
+            }) => *c,
+            _ => {
+                self.status = Some((sources::repos::LIST_NONE.into(), Instant::now()));
+                return;
+            }
+        };
+        if let Some(r) = self.registry.repos.as_mut() {
+            r.enter_from_list(child, &q);
+        }
+        self.query.clear();
+        self.search_from = None;
+        self.descend(child);
+        self.query = q;
     }
 
     /// Repos, one level down at target `t`: Left goes back to its top,
@@ -108,6 +187,7 @@ impl PluckApp {
         if self.open_source() != Some(SourceId::Repos) || self.detail.is_some() {
             return;
         }
+        self.repos_list_descend();
         let path = self.trail_path();
         let Some(r) = self.registry.repos.as_mut() else {
             return;

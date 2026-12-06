@@ -315,6 +315,23 @@ pub fn stream_input(
     }
 }
 
+/// `stream_input` with stdin closed and `env` added to the child's
+/// environment (Repos' fetch of a repository: `gh api …/tarball/<ref>`
+/// written to a file as it comes, never held in memory).
+pub fn stream_env(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    match spawn(bin, args, None, env) {
+        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
+        Err(f) => (None, Err(f)),
+    }
+}
+
 /// `stream_input` with no cancel and a child environment of only `keep`
 /// (of this process's variables): curl to Artifactory.
 pub fn stream_input_only_env(

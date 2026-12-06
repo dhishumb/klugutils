@@ -660,7 +660,7 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
                 source: SourceId::Repos,
                 trail,
                 ..
-            } if trail.path.is_empty() => sources::repos::TOP_HINT.into(),
+            } if trail.path.is_empty() => sources::repos::LIST_HINT.into(),
             View::Group { id, .. } => format!("Search {}", root::group_of(*id).label),
             View::In { source, trail, .. } => match reg.get(*source) {
                 Some(s) if s.is_tree() => {
@@ -1861,6 +1861,15 @@ impl PluckApp {
     fn track_query(&mut self) {
         if self.open_tree().is_none() || !matches!(self.mode, Mode::Search) {
             self.search_from = None;
+            return;
+        }
+        // Repos' list (unreleased): `/word` searches inside the highlighted
+        // repository, so the list and its highlight stay as they are.
+        if self.repos_list_search() {
+            if let Some(s) = self.search_from.take() {
+                self.selected = s;
+                self.scroll_to_selected = true;
+            }
             return;
         }
         let empty = self.query.trim().is_empty();
@@ -6188,6 +6197,11 @@ impl PluckApp {
                 // What was typed before the field took it (a link, 3.24.0).
                 self.query = back.unwrap_or_default();
                 self.value_shown = false;
+            } else if self.repos_search_from_list() {
+                // Unreleased: a search the list started goes back to the
+                // list, its repository highlighted.
+                self.repos_back_to_list();
+                return;
             } else if self.open_source() == Some(SourceId::Repos)
                 && self.depth() > 0
                 && sources::repos::code_query(&self.query).is_some()
@@ -12479,6 +12493,83 @@ mod tests {
             !calls.iter().any(|c| c.ends_with("?recursive=1")),
             "no path list: {calls:?}"
         );
+    }
+
+    /// Unreleased: "/timeout" typed on Repos' list (the user's first real
+    /// use) searched repository names. Now the list and its highlight stay
+    /// as they are, nothing searches names, and after the pause the panel
+    /// goes into the highlighted repository with the search; Esc comes
+    /// back to the list, the repository still highlighted.
+    #[cfg(unix)]
+    #[test]
+    fn slash_on_the_repos_list_searches_inside_the_highlighted_repository() {
+        use crate::sources::repos::tests as rt;
+        let ctx = egui::Context::default();
+        let mut routes = vec![(
+            "api -X GET search/code *".to_string(),
+            rt::Answer::Out(
+                include_bytes!("sources/testdata/gh-spec-api-search-code.json").to_vec(),
+            ),
+        )];
+        routes.extend(rt::axum_routes());
+        let gh = rt::FakeGh::new("app-repos-list", routes);
+        let (mut r, _) = rt::source(Some(&gh), None);
+        r.set_state(&["rust-lang/cargo".into(), "tokio-rs/axum".into()], "");
+        let (mut reg, _, _) = full_registry();
+        reg.repos = Some(r);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Repos, 0, false));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app), ["rust-lang/cargo", "tokio-rs/axum"]);
+        let hint = super::hint_text(&app.view, &app.registry, app.mode);
+        assert!(
+            hint.ends_with("/word searches inside the highlighted repository"),
+            "{hint}"
+        );
+        app.selected = 1;
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("/route_layer".into())],
+        );
+        assert_eq!(app.query, "/route_layer");
+        assert_eq!(app.selected, 1, "the highlight stays");
+        assert_eq!(texts(&app), ["rust-lang/cargo", "tokio-rs/axum"]);
+        let t = app
+            .registry
+            .repos
+            .as_ref()
+            .unwrap()
+            .intern(sources::repos::Target::top("tokio-rs", "axum"));
+        frames_until(&mut app, &ctx, |a| {
+            path(a) == [t]
+                && texts(a)
+                    .first()
+                    .is_some_and(|x| x == "axum/src/routing/mod.rs")
+        });
+        assert_eq!(path(&app), [t], "into the highlighted repository");
+        assert_eq!(app.query, "/route_layer");
+        assert_eq!(texts(&app)[0], "axum/src/routing/mod.rs");
+        let calls = gh.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("search repos")),
+            "no repository names searched: {calls:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("search/code")).count(),
+            1
+        );
+        // Esc: back to the list as it was.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(path(&app).is_empty());
+        assert_eq!(app.query, "");
+        assert_eq!(texts(&app)[app.selected], "tokio-rs/axum");
     }
 
     /// 3.31.1: the JSON viewer is the same view (`draw_json`) and had the
