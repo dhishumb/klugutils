@@ -3649,44 +3649,22 @@ impl Renderer {
             });
         }
 
-        // Bell flash: paint a thick border accent for ~120ms after a BEL.
+        // Bell flash: paint a thick border accent for ~120ms after a BEL,
+        // on the window's edges, so it shows with a lone pane too (which
+        // has no pane border of its own).
         if bell_flash {
             let t = (self.scale_factor * 4.0).max(4.0).round();
-            let w = self.config.width as f32;
-            let h = self.config.height as f32;
-            let c = self.theme.border_active;
-            self.rects.push(Rect {
-                x: 0.0,
-                y: 0.0,
-                w,
-                h: t,
-                color: c,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: 0.0,
-                y: h - t,
-                w,
-                h: t,
-                color: c,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: 0.0,
-                y: 0.0,
-                w: t,
-                h,
-                color: c,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: w - t,
-                y: 0.0,
-                w: t,
-                h,
-                color: c,
-                ..Default::default()
-            });
+            let win = (self.config.width as f32, self.config.height as f32);
+            for [x, y, w, h] in bell_flash_border(win, t) {
+                self.rects.push(Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color: self.theme.border_active,
+                    ..Default::default()
+                });
+            }
         }
 
         self.viewport.update(
@@ -4175,11 +4153,8 @@ impl Renderer {
         state.last_pane_w_px = pane_w_px;
         let _ = pane_h_px;
 
-        // ---- Border + label strip. We draw the border for every pane (a
-        // single muted line when unfocused / single-pane, a brighter accent
-        // when this pane is the focus). On the focused pane we also paint a
-        // 1-cell-tall label strip showing the session + pane index so the
-        // user always knows what they're looking at.
+        // ---- Border: see `pane_edge` for which panes get one and why a
+        // lone pane does not.
         let draw_focus_label = pr.is_focused && window_focused;
         if pr.floating {
             // Opaque canvas so whatever is underneath doesn't show through.
@@ -4192,11 +4167,10 @@ impl Renderer {
                 alpha: 1.0,
             });
         }
-        if multi || draw_focus_label || pr.floating {
-            let color = if draw_focus_label {
-                self.theme.border_active
-            } else {
-                self.theme.border_inactive
+        if let Some(edge) = pane_edge(multi, pr.floating, draw_focus_label) {
+            let color = match edge {
+                PaneEdge::Active => self.theme.border_active,
+                PaneEdge::Inactive => self.theme.border_inactive,
             };
             let t = self.scale_factor.max(1.0).round();
             let win = (self.config.width as f32, self.config.height as f32);
@@ -5594,6 +5568,46 @@ fn pane_border(cell_rect: [f32; 4], t: f32, win: (f32, f32)) -> [[f32; 4]; 4] {
     ]
 }
 
+/// Which line, if any, frames a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneEdge {
+    /// The accent: the pane with the keyboard, in a focused window.
+    Active,
+    /// The muted line round every other pane.
+    Inactive,
+}
+
+/// A border tells panes apart, so only a pane that has others on screen
+/// gets one: `multi` (more than one pane laid out, a visible float
+/// counting as one) or a float of its own. A lone tiled pane, zoomed
+/// ones included, gets none, focused or not: there is nothing to tell
+/// it from, and a window manager that outlines the focused window
+/// (Tatami, on Linux and macOS) drew its own line a padding's width
+/// away, which read as a doubled border. The bell's flash is a
+/// window-edge frame of its own and does not go through here.
+fn pane_edge(multi: bool, floating: bool, focused: bool) -> Option<PaneEdge> {
+    if !(multi || floating) {
+        return None;
+    }
+    Some(if focused {
+        PaneEdge::Active
+    } else {
+        PaneEdge::Inactive
+    })
+}
+
+/// The bell's visual flash: four `t`-thick bars on the window's own
+/// edges (top, bottom, left, right), whatever the panes inside draw.
+fn bell_flash_border(win: (f32, f32), t: f32) -> [[f32; 4]; 4] {
+    let (w, h) = win;
+    [
+        [0.0, 0.0, w, t],
+        [0.0, h - t, w, t],
+        [0.0, 0.0, t, h],
+        [w - t, 0.0, t, h],
+    ]
+}
+
 /// The tab whose rectangle holds `(px, py)`.
 fn hit_tab(bounds: &[(String, [f32; 4])], px: f32, py: f32) -> Option<&str> {
     bounds
@@ -5775,6 +5789,40 @@ mod tab_bar_tests {
         let [_, bottom, left, right] = pane_border([0.0, 340.0, 1000.0, 359.0], t, win);
         assert_eq!(bottom[1], 700.0 - t);
         assert_eq!((left[0], right[0]), (0.0, 1000.0 - t));
+    }
+
+    /// One tiled pane (or a zoomed one, the only pane laid out) has
+    /// nothing to be told apart from: no border, focused or not, so a
+    /// window manager's focus outline is the only line round the window.
+    #[test]
+    fn a_lone_tiled_pane_has_no_border() {
+        assert_eq!(pane_edge(false, false, true), None, "focused");
+        assert_eq!(pane_edge(false, false, false), None, "unfocused");
+    }
+
+    #[test]
+    fn panes_with_company_keep_their_borders() {
+        // Two tiled panes (or one beside a visible float): accent on the
+        // focus, the muted line on the other.
+        assert_eq!(pane_edge(true, false, true), Some(PaneEdge::Active));
+        assert_eq!(pane_edge(true, false, false), Some(PaneEdge::Inactive));
+        // A float is framed whatever is under it.
+        assert_eq!(pane_edge(true, true, true), Some(PaneEdge::Active));
+        assert_eq!(pane_edge(true, true, false), Some(PaneEdge::Inactive));
+        assert_eq!(pane_edge(false, true, true), Some(PaneEdge::Active));
+    }
+
+    /// The bell's flash is the window's own frame, not the pane's, so a
+    /// lone pane (no pane border) still flashes, on all four edges.
+    #[test]
+    fn a_bell_flash_shows_with_a_lone_pane() {
+        assert_eq!(pane_edge(false, false, true), None);
+        let (win, t) = ((1000.0, 700.0), 4.0);
+        let [top, bottom, left, right] = bell_flash_border(win, t);
+        assert_eq!(top, [0.0, 0.0, 1000.0, t]);
+        assert_eq!(bottom, [0.0, 700.0 - t, 1000.0, t]);
+        assert_eq!(left, [0.0, 0.0, t, 700.0]);
+        assert_eq!(right, [1000.0 - t, 0.0, t, 700.0]);
     }
 
     fn tabs() -> Vec<TabLabel> {

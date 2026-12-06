@@ -6,6 +6,12 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.18.1] — 2026-12-05
+
+### Fixed
+
+- **One pane, one border.** A tab showing a single pane drew the accent border round it whenever the window had the keyboard. Under a window manager that outlines the focused window (Tatami, on Linux and on macOS) that made two lines a padding's width apart, which read as a doubled border, and with nothing else in the tab Ply's line told you nothing. A lone tiled pane, zoomed ones included, now draws no border, focused or not; two or more panes, or a pane beside a visible float, keep the accent and muted lines as before, and floating panes keep theirs. The bell's visual flash is unchanged: it was always its own frame on the window's edges, so it still shows with one pane (`[bell] visual` now says "flash a border round the window", which is what it did).
+
 ## [3.18.0] — 2026-12-05
 
 ### Changed

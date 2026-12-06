@@ -130,7 +130,10 @@ Per frame, in order:
    only the sub-row remainder. Pane borders are 1 physical px outside
    the cell rect; `pane_border` keeps each edge inside the window, so at
    the top edge the border lands on the pane's first pixel row instead
-   of off screen.
+   of off screen. `pane_edge` decides which panes get one: only those
+   with company (more than one pane laid out, or a float); a lone tiled
+   pane gets none. The bell's flash is a separate frame on the window's
+   edges (`bell_flash_border`).
 
 ### Why per-row buffers?
 

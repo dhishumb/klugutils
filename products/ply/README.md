@@ -742,7 +742,7 @@ blink    = true
 lines = 10000
 
 [bell]
-visual  = true                 # flash the focus border
+visual  = true                 # flash a border round the window
 audible = false                # system alert sound
 
 [mouse]

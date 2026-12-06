@@ -239,7 +239,7 @@ impl Default for Scrollback {
 
 #[derive(Debug, Clone)]
 pub struct Bell {
-    /// Flash the focus border on BEL.
+    /// Flash a border round the window's edges on BEL.
     pub visual: bool,
     /// Play the system alert sound on BEL.
     pub audible: bool,
