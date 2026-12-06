@@ -786,3 +786,204 @@ fn a_hung_product_cli_is_cannot_tell_within_the_bound() {
     );
     assert!(took < Duration::from_secs(10), "took {took:?}");
 }
+
+// ---------------------------------------------------------------- kludge
+
+/// Kludge (its server a daemon of the same binary) and Tatami; no
+/// Keychain items, so a test may say a person is at the terminal.
+const KLUDGE_MANIFEST: &str = r#"[klug]
+order = ["kludge", "tatami"]
+app_dirs = ["~/Applications"]
+
+[tenant.kludge]
+upstream = "none"
+tag = "v8.11.1"
+binaries = ["~/bin/kludge", "~/bin/kl"]
+version = ["~/bin/kludge", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+sockets = ["~/.kludge/run/server.sock", "$KLUG_HOME/data/kludge/run/server.sock", "$XDG_RUNTIME_DIR/kludge/server.sock"]
+
+[tenant.tatami]
+upstream = "none"
+tag = "v1.7.3"
+binaries = ["~/bin/tatami", "~/bin/tatamid"]
+version = ["~/bin/tatami", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+agents = ["com.vgupta.tatami"]
+daemon = "~/bin/tatamid"
+"#;
+
+/// Kludge 8.11.1 and Tatami 1.7.3 installed by klug, and a kludge server
+/// (pid 4100) still running: what kludge 8.11.1's installer leaves under
+/// klug when the server has sessions.
+fn kludge_machine() -> Fixture {
+    let f = Fixture::with(
+        KLUDGE_MANIFEST,
+        &[("kludge", "8.11.1"), ("tatami", "1.7.3")],
+    );
+    let h = f.home().to_path_buf();
+    executable(&h.join("bin/tatamid"), "#!/bin/sh\necho tatamid 1.7.3\n");
+    f.ok(&["install"]);
+    for t in ["kludge", "tatami"] {
+        write(&data(&f, t).join("store.db"), "store\n");
+    }
+    f.fake.procs(&[(4100, &h.join("bin/kludge"))]);
+    f
+}
+
+const STALE_KLUDGE: &str = r#"{"server":{"pid":4100,"version":"8.11.0","protocol":26},"sessions":{"attached":0,"detached":2}}"#;
+
+#[test]
+fn a_stale_kludge_server_is_asked_about_once_default_no_and_restarted_its_own_way_on_y() {
+    let f = kludge_machine();
+    f.fake.answer("kludge server status --json", STALE_KLUDGE);
+    let (code, out) = f.klug(&["check", "kludge"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("the running kludge server (pid 4100) is 8.11.0; 8.11.1 is installed"),
+        "{out}"
+    );
+    f.terminal(true);
+    f.answer(&["y"]);
+    let out = f.ok(&["update", "--no-pull"]);
+    // Once, with what it costs, and no as the default: sessions end.
+    assert_eq!(out.matches("Restart kludge now?").count(), 1, "{out}");
+    assert!(out.contains("Restart kludge now? [y/N]"), "{out}");
+    assert!(
+        out.contains("its sessions end; unsaved editor buffers are lost"),
+        "{out}"
+    );
+    assert!(
+        f.fake
+            .actions()
+            .contains(&"run kludge server restart".to_string()),
+        "{:?}",
+        f.fake.actions()
+    );
+    assert!(
+        ending(&out).contains("repaired: kludge: restarted (`~/bin/kludge server restart`)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn enter_at_the_kludge_question_restarts_nothing_and_the_restart_is_owed() {
+    let f = kludge_machine();
+    f.fake.answer("kludge server status --json", STALE_KLUDGE);
+    f.terminal(true);
+    f.answer(&[""]);
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(out.contains("not restarted (you said no)"), "{out}");
+    assert!(
+        !f.fake.actions().iter().any(|a| a.starts_with("run ")),
+        "{:?}",
+        f.fake.actions()
+    );
+    assert!(
+        ending(&out).contains("needs you: kludge: restart owed"),
+        "{out}"
+    );
+}
+
+#[test]
+fn away_from_a_terminal_a_stale_kludge_server_is_a_restart_owed() {
+    let f = kludge_machine();
+    f.fake.answer("kludge server status --json", STALE_KLUDGE);
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(out.contains("klug is not at a terminal"), "{out}");
+    assert!(!f.fake.actions().iter().any(|a| a.starts_with("run ")));
+    let end = ending(&out);
+    assert!(end.contains("needs you: kludge: restart owed"), "{end}");
+    assert!(
+        end.contains("next: ./klug update   (at a terminal; answer yes to restart)"),
+        "{end}"
+    );
+}
+
+#[test]
+fn a_kludge_server_on_another_protocol_is_found_by_its_server_json() {
+    let f = kludge_machine();
+    // The installed client is refused (no answer); the old server's own
+    // file beside its socket names it.
+    let meta = data(&f, "kludge").join("run/server.json");
+    write(&meta, r#"{"pid":4100,"version":"8.10.2","protocol":25}"#);
+    let (code, out) = f.klug(&["check", "kludge"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("the running kludge server (pid 4100) is 8.10.2; 8.11.1 is installed"),
+        "{out}"
+    );
+    f.set_restart_yes();
+    f.ok(&["update", "--no-pull"]);
+    assert!(
+        f.fake
+            .actions()
+            .contains(&"run kludge server restart".to_string())
+    );
+}
+
+#[test]
+fn a_server_json_left_by_a_crash_names_nothing() {
+    let f = kludge_machine();
+    let meta = data(&f, "kludge").join("run/server.json");
+    write(&meta, r#"{"pid":999999,"version":"8.10.2","protocol":25}"#);
+    let (code, out) = f.klug(&["check", "kludge"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("cannot tell whether the running kludge (pid 4100) is 8.11.1"),
+        "{out}"
+    );
+}
+
+#[test]
+fn kludge_with_a_product_that_comes_back_where_it_was_is_still_asked_default_no() {
+    let f = kludge_machine();
+    f.fake.answer("kludge server status --json", STALE_KLUDGE);
+    let tatamid = f.home().join("bin/tatamid");
+    f.fake
+        .procs(&[(4100, &f.home().join("bin/kludge")), (7905, &tatamid)]);
+    f.fake.job("com.vgupta.tatami", Some(7905));
+    f.fake.answer(
+        "tatami ping",
+        "pong: tatamid 1.7.2, Accessibility granted, 3 windows\n",
+    );
+    f.terminal(true);
+    f.answer(&[""]);
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(out.contains("Restart kludge, tatami now? [y/N]"), "{out}");
+    assert!(
+        !f.fake
+            .actions()
+            .iter()
+            .any(|a| a.starts_with("run ") || a.starts_with("kickstart")),
+        "{:?}",
+        f.fake.actions()
+    );
+}
+
+#[test]
+fn on_linux_a_stale_kludge_server_on_a_replaced_binary_is_one_finding_with_its_restart() {
+    let mut f = kludge_machine();
+    f.ctx.os = "linux".to_string();
+    let gone = format!("{} (deleted)", f.home().join("bin/kludge").display());
+    f.fake.procs(&[(4100, Path::new(&gone))]);
+    f.fake.answer("kludge server status --json", STALE_KLUDGE);
+    let (code, out) = f.klug(&["check", "kludge"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("the running kludge server (pid 4100) is 8.11.0; 8.11.1 is installed"),
+        "{out}"
+    );
+    assert!(!out.contains("replaced since it started"), "{out}");
+    f.set_restart_yes();
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        f.fake
+            .actions()
+            .contains(&"run kludge server restart".to_string()),
+        "{out}"
+    );
+    assert!(!ending(&out).contains("needs you"), "{out}");
+}

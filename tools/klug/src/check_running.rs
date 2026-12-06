@@ -9,7 +9,8 @@
 //! |         |                        | Linux also `/proc/<pid>/exe` ` (deleted)`. No ply   |
 //! |         |                        | command may ask: each makes another build switch.  |
 //! | kludge  | the server             | `kludge server status --json` (`server.version`;   |
-//! |         |                        | connects only, never starts one)                   |
+//! |         |                        | connects only, never starts one); refused by an    |
+//! |         |                        | older protocol, its `server.json` by the socket    |
 //! | issei   | the TUI                | Linux ` (deleted)`; else it started before klug     |
 //! | yoink   | the TUI                | installed the build (they never replace themselves) |
 //! | tatami  | tatamid                | `tatami ping` (`pong: tatamid X`; never starts one);|
@@ -190,11 +191,17 @@ pub fn installed_build(
             };
             // `{"server":{"pid":N,"version":"X",…}}`, `{"server":null}` (exit 1).
             let said = ask(ctx, &kl, &["server", "status", "--json"]);
+            // An older server refuses the installed client when their
+            // protocols differ (kludge 8.11.1's installer leaves it running
+            // for this question): then its own server.json, beside the
+            // socket, names it, when its pid is a running kludge.
             let server = said
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok())
                 .and_then(|v| v.get("server").cloned())
-                .filter(|s| !s.is_null());
+                .filter(|s| !s.is_null())
+                .or_else(|| kludge_meta(ctx, t, app_dir, &mine));
+            let before = c.findings.len();
             match server {
                 Some(s) => {
                     let v = s.get("version").and_then(|v| v.as_str()).map(str::to_string);
@@ -228,7 +235,11 @@ pub fn installed_build(
                     ASK_LIMIT.as_secs()
                 )),
             }
-            deleted_finding(ctx, c, name, &deleted, &installed);
+            // Linux's `(deleted)` only when the server's own answer found
+            // nothing: a stale server is one finding, with its restart.
+            if c.findings.len() == before {
+                deleted_finding(ctx, c, name, &deleted, &installed);
+            }
         }
         "tatami" => {
             let Some(cli) = bin(ctx, t, "tatami", app_dir) else {
@@ -448,6 +459,29 @@ fn deleted_finding(ctx: &Ctx, c: &mut Checked, name: &str, deleted: &[&Running],
         fix: format!("quit {name} (pid {}) and start it again", pids(deleted)),
         repair: Repair::None,
     });
+}
+
+/// The running kludge server as its `server.json` names it
+/// (`{"pid":N,"version":"X","protocol":P}`, beside the socket:
+/// products/kludge crates/kludge-core paths.rs `server_meta_path`), in
+/// `kludge server status --json`'s `server` shape; only when that pid is
+/// one of `mine` (a file left by a crash names nothing). Read-only.
+fn kludge_meta(
+    ctx: &Ctx,
+    t: &Tenant,
+    app_dir: &Path,
+    mine: &[&Running],
+) -> Option<serde_json::Value> {
+    t.sockets.iter().find_map(|s| {
+        let sock = layout::path_here(ctx, s, app_dir)?;
+        let text = std::fs::read_to_string(sock.with_file_name("server.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let pid = v.get("pid")?.as_u64()?;
+        let version = v.get("version")?.as_str()?;
+        mine.iter()
+            .any(|p| u64::from(p.pid) == pid)
+            .then(|| serde_json::json!({ "pid": pid, "version": version }))
+    })
 }
 
 /// Ermine's process holding the Chromium profile in `dir`: its

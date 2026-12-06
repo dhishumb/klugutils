@@ -249,7 +249,8 @@ usage: klug <command> [args]
                            Linux is switched in place by its installer; a stale plyd
                            gets Ply's own restart question; anything else that must
                            restart is asked about once, for all of them (Enter is yes
-                           when each comes back where it was; KLUG_RESTART=yes|no for
+                           when each comes back where it was, no when one ends
+                           sessions, as Kludge's server; KLUG_RESTART=yes|no for
                            a script; away from a terminal nothing restarts). What is
                            left is in the ending with its command; the update's exit
                            code stays its own. --no-repair: only report

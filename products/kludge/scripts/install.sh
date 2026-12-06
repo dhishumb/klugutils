@@ -56,7 +56,7 @@
 #   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
 #   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 #   KLUDGE_KEEP_IMAGE_PROTOCOL=1 ./scripts/install.sh # don't touch image_protocol
-#   ./scripts/install.sh --upgrade --yes   # restart without asking (no terminal)
+#   ./scripts/install.sh --upgrade --yes   # restart a server with sessions without asking
 #   SIGN_IDENTITY=klugutils-codesign ./scripts/install.sh   # sign with it
 #                     (default: klugutils-codesign when it exists, else
 #                     kludge-codesign; KLUDGE_CODESIGN_CERT wins over both)
@@ -68,11 +68,21 @@
 # safe upgrade (7.1): the new binary is staged and signed; `db unlock
 # --dry-run` migrates a copy; `db unlock --no-migrate` gets the store key
 # (macOS asks once: login password, Always Allow); `db backup` writes
-# kludge.db.pre-<version>; running sessions are listed with what a
-# restart loses and you are asked (default No; no terminal needs --yes);
-# a plaintext 6.x store is then migrated in the foreground keeping
-# kludge.db.rollback-6x, the binary installed, the server started and
-# checked - and on any failure the old store and binary are put back.
+# kludge.db.pre-<version>; the binary is installed, the server restarted
+# (started, when none ran, and stopped again once checked) and checked -
+# and on any failure the old store and binary are put back. A plaintext
+# 6.x store is migrated in the foreground first, keeping
+# kludge.db.rollback-6x.
+#
+# The restart (8.11.1). A running server with no session is restarted
+# without a question: nothing is lost. One with sessions is listed with
+# what a restart loses, and restarted only with --yes or a "y" typed at
+# this terminal ([y/N]). Otherwise - no terminal, a "no", or under klug
+# (KLUG=1), which asks once at the end of `./klug update` for every
+# product - the new binary is installed and the running server is left
+# as it is: the install succeeds (exit 0), the restart is owed, and
+# `kludge server restart` pays it. Only a plaintext (pre-7.0) store, which
+# is converted with the server stopped, still stops the install then.
 # v3 fixed inline images on daemon clients, so the `image_protocol =
 # "halfblocks"` workaround this project previously recommended is no
 # longer needed. If your existing config still carries it, this script
@@ -81,9 +91,11 @@
 #
 # kludge runs a daemon (one server, N terminal clients). Installing a new
 # binary while an old server is still running would leave the two
-# speaking different protocol versions, so this script stops the running
-# server for you. Sessions checkpoint on the way out, and the next
-# `kludge` starts a fresh server automatically.
+# speaking different protocol versions, so this script restarts the
+# running server on the new binary when that is agreed (above); a server
+# it leaves running refuses a new client with "run kludge server
+# restart". With no store yet the same rule holds: a server that ran runs
+# again on the new binary, or is left running with its restart owed.
 #
 # Inside a release tarball:
 #   tar xzf kludge-1.1.0-aarch64-apple-darwin.tar.gz
@@ -314,6 +326,77 @@ server_socket() {
     fi
 }
 
+# Whether a restart that ends sessions is agreed: --yes, or "y" typed at
+# this terminal. Under klug (KLUG=1) nothing is asked here: klug asks
+# once, at the end of its run, for every product it would restart.
+# RESTART_WHY says why not.
+RESTART_WHY=""
+restart_agreed() {
+    if (( ASSUME_YES )); then
+        return 0
+    fi
+    if [[ "${KLUG:-}" == "1" ]]; then
+        RESTART_WHY="klug asks once at the end of its run"
+        return 1
+    fi
+    if [[ ! -t 0 ]]; then
+        RESTART_WHY="no terminal to ask; --yes restarts without asking"
+        return 1
+    fi
+    local answer=""
+    read -r -p "restart now? any unsaved buffer(s) will be lost [y/N] " answer || answer=""
+    case "$answer" in
+        y|Y|yes|YES) return 0 ;;
+    esac
+    RESTART_WHY="you said no"
+    return 1
+}
+
+# Whether to restart the running server now (RESTART_NOW 1) or leave it
+# running with its restart owed (0). No server: 1, nothing to decide. A
+# server with no session: 1, a restart loses nothing. Sessions (or a
+# server whose sessions cannot be listed): listed with what a restart
+# loses, then `restart_agreed`.
+RESTART_NOW=1
+decide_restart() {
+    RESTART_NOW=1
+    [[ -S "$(server_socket)" ]] || return 0
+    local listed="" n_sessions=0
+    if [[ -x "$BIN_DIR/kludge" ]]; then
+        listed="$("$BIN_DIR/kludge" --list 2>/dev/null || true)"
+    fi
+    [[ "$listed" != "no kludge sessions running" ]] || return 0
+    if [[ -n "$listed" ]]; then
+        n_sessions=$(( $(printf '%s\n' "$listed" | wc -l) - 1 ))
+        printf '%s\n' "$listed"
+    else
+        info "a kludge server is running; its sessions could not be listed"
+    fi
+    info "a restart ends every session (${n_sessions} listed, detached ones too):"
+    info "  kept: files on disk; each project's open-file list (opening a file there"
+    info "        reopens them); the HTTP tab's unsaved request edits; profiles, notes,"
+    info "        history and everything else in the store"
+    info "  lost: UNSAVED EDITOR BUFFERS (kludge cannot count them: save them first),"
+    info "        the chat transcript (unless !save'd), the inline terminal and its"
+    info "        programs, split layouts, and the sessions themselves"
+    restart_agreed || RESTART_NOW=0
+}
+
+# Set once the new binary is installed beside a server left running.
+RESTART_OWED=0
+# Set when a server runs and there is no store yet (step 3a).
+NOSTORE_SERVER=0
+say_restart_owed() {
+    RESTART_OWED=1
+    warn "the running kludge server keeps running on the previous binary: restart owed ($RESTART_WHY)"
+    if [[ "${KLUG:-}" == "1" ]]; then
+        info "  klug asks at the end of its run; or later: kludge server restart (ends every session)"
+    else
+        info "  kludge server restart   starts the new one (ends every session); until then a new"
+        info "                          \`kludge\` is refused with \"run kludge server restart\""
+    fi
+}
+
 # The store the server opens; with one, the install is the safe upgrade.
 STORE="${KLUDGE_DB_PATH:-$KLUDGE_DIR/kludge.db}"
 SAFE_UPGRADE=0
@@ -374,38 +457,15 @@ safe_upgrade() {
     ok "4. $backup_line"
     backup_path="$(printf '%s' "$backup_line" | sed -n 's/^backup: \(.*\) ([0-9]* tables, [0-9]* rows)$/\1/p')"
 
-    # 5. Running sessions end with the restart.
-    if [[ -S "$(server_socket)" ]]; then
-        local listed="" n_sessions=0
-        if [[ -x "$BIN_DIR/kludge" ]]; then
-            listed="$("$BIN_DIR/kludge" --list 2>/dev/null || true)"
-        fi
-        if [[ "$listed" != "no kludge sessions running" ]]; then
-            if [[ -n "$listed" ]]; then
-                n_sessions=$(( $(printf '%s\n' "$listed" | wc -l) - 1 ))
-                printf '%s\n' "$listed"
-            else
-                info "a kludge server is running; its sessions could not be listed"
-            fi
-            info "the restart ends every session (${n_sessions} listed, detached ones too):"
-            info "  kept: files on disk; each project's open-file list (opening a file there"
-            info "        reopens them); the HTTP tab's unsaved request edits; profiles, notes,"
-            info "        history and everything else in the store"
-            info "  lost: UNSAVED EDITOR BUFFERS (kludge cannot count them: save them first),"
-            info "        the chat transcript (unless !save'd), the inline terminal and its"
-            info "        programs, split layouts, and the sessions themselves"
-            if (( ASSUME_YES == 0 )); then
-                if [[ ! -t 0 ]]; then
-                    abort_at "5 (sessions)" "no terminal to ask 'restart now?' - rerun with --yes; the new binary is staged at $new and the old server keeps running"
-                fi
-                local answer=""
-                read -r -p "restart now? any unsaved buffer(s) will be lost [y/N] " answer || answer=""
-                case "$answer" in
-                    y|Y|yes|YES) ;;
-                    *) abort_at "5 (sessions)" "not restarted; the new binary is staged at $new and the old server keeps running" ;;
-                esac
-            fi
-        fi
+    # 5. Running sessions end with a restart: restart now, or install and
+    # leave the server running with its restart owed (`decide_restart`).
+    # Whether a server ran before decides whether one runs after.
+    local was_running=0
+    [[ -S "$(server_socket)" ]] && was_running=1
+    decide_restart
+    if (( plaintext && ! RESTART_NOW )); then
+        # A store from before 7.0 is converted with the server stopped.
+        abort_at "5 (sessions)" "a store from before 7.0 is converted with the server stopped, which ends its sessions ($RESTART_WHY); run again with --yes, or at a terminal and answer y. The new binary is staged at $new and the old server keeps running"
     fi
 
     # Keep the installed binary, to put back on a failure.
@@ -493,6 +553,13 @@ safe_upgrade() {
         ok "10. the new server answers and the store is encrypted"
         # 11. Proven: drop the plaintext copy and the lance.bak-* dirs.
         "$BIN_DIR/kludge" db unlock --drop-rollback || warn "kludge db unlock --drop-rollback failed; run it again later"
+    elif (( ! RESTART_NOW )); then
+        # 6. Install and leave the running server alone: steps 3 and 4
+        # proved this build reads the store; its restart is owed.
+        install -m 755 "$new" "$BIN_DIR/kludge"
+        ok "6. installed $BIN_DIR/kludge"
+        link_kl
+        say_restart_owed
     else
         # 6. Install, then restart (the key crosses on --key-fd).
         install -m 755 "$new" "$BIN_DIR/kludge"
@@ -505,6 +572,15 @@ safe_upgrade() {
         fi
         post_check || restore_encrypted 7 "the post-check failed (db list: store: encrypted, server status)"
         ok "7. the new server answers and the store is encrypted"
+    fi
+    # The server was started to check the new build; none ran before the
+    # install, so none runs after it (the next `kludge` starts one).
+    if (( ! was_running && ! RESTART_OWED )); then
+        if "$BIN_DIR/kludge" server stop >/dev/null 2>&1; then
+            ok "stopped the checked server again: none ran before the install"
+        else
+            warn "the checked server did not stop (kludge server stop); it runs the new build"
+        fi
     fi
     rm -rf "$stage"
 }
@@ -522,6 +598,12 @@ else
             warn "Start one (gnome-keyring with --components=secrets, unlocked at login; or KeePassXC) and run the install again. Nothing was installed."
             exit 1
         fi
+    fi
+    # A server running with no store yet: restart it or not (step 3a),
+    # asked now, while the installed binary is still its own.
+    if [[ "${KLUDGE_SKIP_SERVER_STOP:-0}" != "1" && -S "$(server_socket)" ]]; then
+        NOSTORE_SERVER=1
+        decide_restart
     fi
     mkdir -p "$BIN_DIR"
     install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
@@ -542,44 +624,47 @@ if [[ -e "$REPO_ROOT/.git" ]]; then
     ok "recorded the checkout and its features in $INSTALL_JSON"
 fi
 
-# 3a. Stop a server left running by the previous install.
+# 3a. No store yet, and a server running (KLUDGE_DB_PATH pointed it
+# elsewhere, or its store is still empty): the same rule as the safe
+# upgrade's step 5. A server that ran runs again, on the new binary,
+# when the restart loses nothing or is agreed; otherwise it is left
+# running with its restart owed. Never stopped without being started
+# again: a server the restart could not start again is said plainly.
 #
 # kludge is a daemon plus thin clients, and the two handshake on a
-# protocol version. A server still running the old binary refuses the
-# new client outright ("run kludge server restart") — correct, but a
-# lousy first impression right after an install. Stopping it here means
-# the next `kludge` just spawns a fresh one.
+# protocol version: a server still running the old binary refuses the
+# new client ("run kludge server restart"). `server restart` stops it
+# by the pid in server.json (SIGTERM, never the protocol, so it cannot
+# mismatch; sessions checkpoint on the way out) and starts the new one.
 #
-# Safe to do with the *new* binary: `server stop` reads the pid from
-# ~/.kludge/run/server.json and sends SIGTERM, so it never speaks the
-# protocol and can't mismatch. Sessions checkpoint on the way out.
-#
-# Gated on the socket actually existing, so this is a no-op on a fresh
-# machine and when upgrading from a pre-daemon kludge (which never
-# created one).
-stop_running_server() {
+# Gated on the socket existing: a no-op on a fresh machine.
+restart_running_server() {
     if [[ "${KLUDGE_SKIP_SERVER_STOP:-0}" == "1" ]]; then
         info "KLUDGE_SKIP_SERVER_STOP=1 — leaving any running server alone"
         return
     fi
-    local sock
-    sock="$(server_socket)"
-    [[ -S "$sock" ]] || return 0
-
-    info "a kludge server is running — stopping it so the new binary takes over"
-    if "$BIN_DIR/kludge" server stop >/dev/null 2>&1; then
-        ok "stopped the running kludge server"
+    # Decided before the install (`NOSTORE_SERVER`): the previous binary
+    # lists its server's sessions; the new one may speak another protocol.
+    (( NOSTORE_SERVER )) || return 0
+    if (( ! RESTART_NOW )); then
+        say_restart_owed
+        return
+    fi
+    info "a kludge server is running — restarting it on the new binary"
+    if "$BIN_DIR/kludge" server restart >/dev/null 2>&1; then
+        ok "restarted the kludge server on the new binary"
+    elif [[ -S "$(server_socket)" ]] && "$BIN_DIR/kludge" server status >/dev/null 2>&1; then
+        ok "a kludge server on the new binary is running"
     else
-        warn "couldn't stop the running server automatically"
-        warn "run \`kludge server restart\` before attaching, or you'll get a"
-        warn "protocol-mismatch refusal from the old daemon"
+        warn "the kludge server stopped and the new one did not start: run \`kludge server start\`"
+        warn "(its log: $KLUDGE_DIR/server.log)"
     fi
 }
-# With a store, the safe upgrade above stopped / restarted the server and
-# ran the one Keychain prompt (`db unlock --no-migrate`, step 3): a
-# self-signed rebuild has a new cdhash, which the Keychain item's
+# With a store, the safe upgrade above restarted the server (or left it
+# owed) and ran the one Keychain prompt (`db unlock --no-migrate`, step
+# 3): a self-signed rebuild has a new cdhash, which the Keychain item's
 # partition list does not name, and the server never waits on a prompt.
-(( SAFE_UPGRADE )) || stop_running_server
+(( SAFE_UPGRADE )) || restart_running_server
 
 # 3a2. Retire the `image_protocol = "halfblocks"` workaround.
 #
@@ -634,7 +719,12 @@ if [[ "$MODE" == "upgrade" ]]; then
     esac
     echo
     bold "kludge upgraded."
-    echo "Run \`kludge\` to attach — a server on the new binary starts automatically."
+    if (( RESTART_OWED )); then
+        echo "The running server is still the previous kludge: \`kludge server restart\` starts"
+        echo "the new one (it ends every session)."
+    else
+        echo "Run \`kludge\` to attach — a server on the new binary starts automatically."
+    fi
     if [[ ! -e "$KLUDGE_DIR/kludge.db" ]] && [[ -d "$KLUDGE_DIR/lance" || -f "$KLUDGE_DIR/db/conf" ]]; then
         echo
         warn "This build no longer reads the old store in $KLUDGE_DIR (lance/ or db/)"
