@@ -15,9 +15,13 @@
 //! still untrusted and a person is at the terminal, it drops macOS's row
 //! for that one client (`tccutil reset Accessibility <id>`; never bare),
 //! lets the daemon raise macOS's own prompt, opens Settings, says exactly
-//! what to click and waits for the product to say it is trusted. A bare
+//! what to click and waits for the product to say it is trusted, saying how
+//! long is left; Enter (the person switched it on) restarts the daemon
+//! through launchd, since a running daemon may never see the switch (the
+//! work Mac, 2026-12-02), and so does the end of the wait, once. A bare
 //! binary's row may not reset (design 7): then it says to remove it with −
-//! and add it again.
+//! and add it again. An app's row resets by its bundle id, so no product
+//! in an app ever needs the file picker.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,15 +30,18 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::Ctx;
+use crate::Waited;
 use crate::layout;
 use crate::manifest::{Manifest, Tenant};
 use crate::probe::Reset;
 use crate::registry::Registry;
-use crate::util::{Result, tilde};
+use crate::util::{Result, now_secs, tilde};
 
-/// How long `fix` waits for the click, and how often it asks.
+/// How long `fix` waits for the click, how often it asks, and how often it
+/// says how long is left.
 pub const WAIT: Duration = Duration::from_secs(180);
 pub const EVERY: Duration = Duration::from_secs(2);
+pub const TELL_EVERY: Duration = Duration::from_secs(30);
 /// How long a daemon gets to come up after a restart.
 pub const UP: Duration = Duration::from_secs(10);
 
@@ -90,13 +97,19 @@ pub struct Row {
     pub id: String,
     pub daemon: String,
     pub note: Option<String>,
+    /// What the product said, for the line that confirms a grant.
+    #[serde(skip)]
+    pub answer: Option<String>,
 }
 
 /// A `privacy` tenant, its paths resolved.
 pub struct Target<'a> {
     pub name: String,
     pub tenant: &'a Tenant,
+    /// `daemon`, or `old_daemon` while `daemon` is not installed.
     pub daemon: PathBuf,
+    /// `old_daemon`, when klug.toml names one.
+    pub old_daemon: Option<PathBuf>,
     pub label: String,
     pub id: String,
     pub ask: Vec<String>,
@@ -122,6 +135,34 @@ impl Target<'_> {
     /// What to add with + in Settings: the app, else the binary.
     pub fn add_path(&self, home: &Path) -> String {
         tilde(&app_of(&self.daemon).unwrap_or(self.daemon.clone()), home)
+    }
+
+    /// The product's question as a person would type it (`tatami ping`).
+    pub fn ask_shown(&self) -> String {
+        self.ask
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if i == 0 {
+                    Path::new(a)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| a.clone())
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The daemon klug checks: `daemon` when it is installed, else
+/// `old_daemon` when that is (a Mac on the layout from before).
+fn pick_daemon(daemon: PathBuf, old: Option<&PathBuf>) -> PathBuf {
+    match old {
+        Some(o) if !daemon.exists() && o.exists() => o.clone(),
+        _ => daemon,
     }
 }
 
@@ -164,10 +205,18 @@ pub fn targets<'a>(
         if let Some(first) = ask.first_mut() {
             *first = layout::path(ctx, first, &app_dir).display().to_string();
         }
+        let old_daemon = t
+            .old_daemon
+            .as_deref()
+            .map(|o| layout::path(ctx, o, &app_dir));
         v.push(Target {
             name: n.clone(),
             tenant: t,
-            daemon: layout::path(ctx, t.daemon.as_deref().unwrap_or(""), &app_dir),
+            daemon: pick_daemon(
+                layout::path(ctx, t.daemon.as_deref().unwrap_or(""), &app_dir),
+                old_daemon.as_ref(),
+            ),
+            old_daemon,
             label: t.agents.first().cloned().unwrap_or_default(),
             id: t.privacy_id.clone().unwrap_or_default(),
             ask,
@@ -239,6 +288,7 @@ pub fn check(ctx: &Ctx, t: &Target) -> Row {
         id: t.id.clone(),
         daemon: tilde(&t.daemon, &ctx.home),
         note: None,
+        answer: None,
     };
     if !t.daemon.exists() {
         return row;
@@ -249,10 +299,19 @@ pub fn check(ctx: &Ctx, t: &Target) -> Row {
     let job = ctx.probe.launchd_job(&t.label);
     row.job_pid = job.as_ref().and_then(|j| j.pid);
     let said = answer.as_deref().and_then(parse_pid);
-    let exe = t.daemon.display().to_string();
+    // launchd may still run the old path (a link into the app now) until
+    // its agent is loaded again: that daemon is this product's too.
+    let exes: Vec<String> = std::iter::once(&t.daemon)
+        .chain(t.old_daemon.as_ref())
+        .map(|p| p.display().to_string())
+        .collect();
     row.pid = said.or_else(|| match ctx.probe.processes() {
         Some(ps) => {
-            let pids: Vec<u32> = ps.iter().filter(|p| p.exe == exe).map(|p| p.pid).collect();
+            let pids: Vec<u32> = ps
+                .iter()
+                .filter(|p| exes.contains(&p.exe))
+                .map(|p| p.pid)
+                .collect();
             match row.job_pid {
                 Some(j) if pids.contains(&j) => Some(j),
                 _ => pids.first().copied(),
@@ -275,22 +334,7 @@ pub fn check(ctx: &Ctx, t: &Target) -> Row {
         }
     };
     if row.state == State::Unknown {
-        let shown = t
-            .ask
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if i == 0 {
-                    Path::new(a)
-                        .file_name()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| a.clone())
-                } else {
-                    a.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let shown = t.ask_shown();
         let mut note = if answer.is_some() {
             format!(
                 "`{shown}` names no Accessibility state (an older build that doesn't report it)"
@@ -303,6 +347,7 @@ pub fn check(ctx: &Ctx, t: &Target) -> Row {
         }
         row.note = Some(note);
     }
+    row.answer = answer;
     row
 }
 
@@ -369,6 +414,7 @@ pub fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
         writeln!(out, "{s}").map_err(w)?;
     } else {
         print_rows(out, &rows)?;
+        ply_lines(ctx, &m, out);
     }
     Ok(if all_trusted(&rows) { 0 } else { 1 })
 }
@@ -459,6 +505,7 @@ fn fix_one(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
     let mut row = check(ctx, t);
     match row.state {
         State::Trusted => {
+            old_row_note(ctx, out, t)?;
             writeln!(out, "{n}: Accessibility granted").map_err(w)?;
             return Ok(true);
         }
@@ -507,6 +554,7 @@ fn fix_one(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
             row = wait_up(ctx, t);
             match row.state {
                 State::Trusted => {
+                    old_row_note(ctx, out, t)?;
                     writeln!(out, "{n}: Accessibility granted").map_err(w)?;
                     return Ok(true);
                 }
@@ -557,7 +605,17 @@ fn grant(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
         return Ok(false);
     }
     let display = t.display();
-    let changed = match ctx.probe.tcc_reset("Accessibility", &t.id) {
+    let app = app_of(&t.daemon);
+    let mut reset = ctx.probe.tcc_reset("Accessibility", &t.id);
+    // tccutil finds an app by its bundle id through LaunchServices, which
+    // may never have seen one that launchd starts by its executable: tell
+    // it about the app, and ask once more.
+    if let (Reset::Unchanged(_), Some(a)) = (&reset, &app)
+        && ctx.probe.register_app(a).is_ok()
+    {
+        reset = ctx.probe.tcc_reset("Accessibility", &t.id);
+    }
+    let changed = match reset {
         Reset::Done => {
             writeln!(
                 out,
@@ -568,17 +626,23 @@ fn grant(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
             true
         }
         Reset::Unchanged(why) => {
+            let by_hand = if app.is_some() {
+                "if one is there, it goes in System Settings"
+            } else {
+                "it has to go by hand"
+            };
             writeln!(
                 out,
-                "{n}: tccutil could not drop its old row ({}); it has to go by hand",
+                "{n}: tccutil could not drop its old row ({}); {by_hand}",
                 why.lines().next().unwrap_or("")
             )
             .map_err(w)?;
             false
         }
     };
-    if changed {
-        // With the row gone, a daemon asks at start: macOS's own prompt.
+    // With the row gone, a daemon asks at start: macOS's own prompt. An
+    // app asks even without a reset: macOS lists it once it has asked.
+    if changed || app.is_some() {
         match ctx.probe.kickstart(&t.label) {
             Ok(()) => writeln!(
                 out,
@@ -593,6 +657,11 @@ fn grant(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
         format!(
             "allow {display} when macOS asks, or switch {display} on in System Settings → Privacy & Security → Accessibility"
         )
+    } else if app.is_some() {
+        // No file picker for an app: removed, it asks again when restarted.
+        format!(
+            "switch {display} on in System Settings → Privacy & Security → Accessibility; if it is on already, select it, remove it with − and press Enter here (klug restarts {display}, and macOS asks again)"
+        )
     } else {
         format!(
             "in System Settings → Privacy & Security → Accessibility, remove {display} with −, then add {} with +",
@@ -605,21 +674,87 @@ fn grant(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
         if opened { " (opened for you)" } else { "" }
     )
     .map_err(w)?;
+    old_row_note(ctx, out, t)?;
+    wait_for_grant(ctx, out, t, &click)
+}
+
+/// Waits for the grant, [`WAIT`] at most, asking the product every
+/// [`EVERY`] and saying how long is left every [`TELL_EVERY`]. Enter at the
+/// terminal (the person switched it on) restarts the daemon through
+/// launchd so a fresh process asks macOS: on the work Mac (2026-12-02) the
+/// list showed tatamid switched on while the running daemon said NOT
+/// granted until it was restarted. The end of the wait does that once more
+/// before giving up. Ctrl+C at any point leaves the daemon running under
+/// launchd with nothing half done: it notices a later switch by itself.
+fn wait_for_grant(ctx: &Ctx, out: &mut dyn Write, t: &Target, click: &str) -> Result<bool> {
+    let n = &t.name;
+    let display = t.display();
+    let ask = t.ask_shown();
     writeln!(
         out,
-        "  waiting up to {} minutes for {n} to say it is trusted…",
-        WAIT.as_secs() / 60
+        "  waiting up to {} minutes for {display} to be allowed (`{ask}` is asked every {} s).",
+        WAIT.as_secs() / 60,
+        EVERY.as_secs()
+    )
+    .map_err(w)?;
+    writeln!(
+        out,
+        "  Press Enter once {display} is switched on: klug restarts it through launchd so macOS's answer is seen."
+    )
+    .map_err(w)?;
+    writeln!(
+        out,
+        "  Ctrl+C is safe: {display} keeps running under launchd and notices the switch by itself; `klug privacy fix {n}` checks again."
     )
     .map_err(w)?;
     let _ = out.flush();
     let mut waited = Duration::ZERO;
+    let mut told = Duration::ZERO;
     while waited < WAIT {
-        ctx.probe.sleep(EVERY);
+        let enter = match ctx.answers.line_within(EVERY) {
+            Waited::Line(_) => true,
+            Waited::TimedOut => false,
+            Waited::Unsupported => {
+                ctx.probe.sleep(EVERY);
+                false
+            }
+        };
         waited += EVERY;
-        if check(ctx, t).state == State::Trusted {
-            writeln!(out, "{n}: Accessibility granted").map_err(w)?;
-            return Ok(true);
+        let row = if enter {
+            let row = restart_and_ask(ctx, out, t)?;
+            if row.state != State::Trusted {
+                writeln!(
+                    out,
+                    "{n}: still {} after the restart: {click}",
+                    row.state.words()
+                )
+                .map_err(w)?;
+            }
+            row
+        } else {
+            check(ctx, t)
+        };
+        if row.state == State::Trusted {
+            return granted(out, t, &row);
         }
+        if waited >= told + TELL_EVERY && waited < WAIT {
+            told = waited;
+            let left = (WAIT - waited).as_secs();
+            writeln!(
+                out,
+                "  {}:{:02} left: `{ask}` says {}; waiting for {display} to be switched on (Enter once it is; Ctrl+C is safe)",
+                left / 60,
+                left % 60,
+                row.state.words()
+            )
+            .map_err(w)?;
+            let _ = out.flush();
+        }
+    }
+    // Switched on, but the running daemon never saw it: one restart.
+    let row = restart_and_ask(ctx, out, t)?;
+    if row.state == State::Trusted {
+        return granted(out, t, &row);
     }
     writeln!(
         out,
@@ -628,6 +763,168 @@ fn grant(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<bool> {
     )
     .map_err(w)?;
     Ok(false)
+}
+
+/// Restarts the daemon through launchd and asks it again once it is up.
+fn restart_and_ask(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<Row> {
+    let n = &t.name;
+    match ctx.probe.kickstart(&t.label) {
+        Ok(()) => writeln!(
+            out,
+            "{n}: restarted {} through launchd ({}), so macOS's answer is read afresh",
+            t.display(),
+            t.label
+        )
+        .map_err(w)?,
+        Err(e) => writeln!(out, "{n}: launchd could not restart it ({e})").map_err(w)?,
+    }
+    Ok(wait_up(ctx, t))
+}
+
+/// The grant confirmed by the product's own answer.
+fn granted(out: &mut dyn Write, t: &Target, row: &Row) -> Result<bool> {
+    if let Some(a) = row.answer.as_deref().and_then(|a| a.lines().next()) {
+        writeln!(out, "  `{}`: {}", t.ask_shown(), a.trim()).map_err(w)?;
+    }
+    writeln!(out, "{}: Accessibility granted", t.name).map_err(w)?;
+    Ok(true)
+}
+
+/// Once per Mac: the daemon moved into an app, and the bare binary it was
+/// is kept beside its old place (its installer's `.<name>.prev`), so
+/// System Settings may still list that binary: macOS kept its row by path,
+/// which no reset reaches (grant-once.md design 7). Harmless; said once,
+/// recorded in the registry. TCC.db is not read: Accessibility's rows are
+/// in the system one, which needs Full Disk Access.
+fn old_row_note(ctx: &Ctx, out: &mut dyn Write, t: &Target) -> Result<()> {
+    let Some(old) = &t.old_daemon else {
+        return Ok(());
+    };
+    if app_of(&t.daemon).is_none() || !kept_aside(old) {
+        return Ok(());
+    }
+    let key = format!("privacy_old_row_{}", t.name);
+    let reg = Registry::open(&ctx.klug_home).ok();
+    if reg
+        .as_ref()
+        .is_some_and(|r| r.machine(&key).ok().flatten().is_some())
+    {
+        return Ok(());
+    }
+    let name = old
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "{}: System Settings may also list `{name}`: that is {} from before {} was an app. It is no longer used and harmless (even switched on); select it and press − to tidy up. (Said once.)",
+        t.name,
+        tilde(old, &ctx.home),
+        t.display()
+    )
+    .map_err(w)?;
+    if let Some(r) = reg {
+        let _ = r.set_machine(&key, &now_secs().to_string());
+    }
+    Ok(())
+}
+
+/// A bare binary an installer kept beside `p` (`.<name>.prev`, `<name>.prev`).
+fn kept_aside(p: &Path) -> bool {
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    [format!(".{name}.prev"), format!("{name}.prev")]
+        .iter()
+        .any(|k| {
+            dir.join(k)
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file())
+        })
+}
+
+/// Ply (macOS, from 3.20.0): Ply asks macOS for nothing itself, but every
+/// program in a pane asks as the process responsible for plyd. Once
+/// Plyterm.app holds plyd, that is Plyterm, from the plyd the window
+/// started responsible for itself (products/ply/crates/ply-gui/src/
+/// spawn_plyd.rs, which writes `plyd.started` beside the socket). Once per
+/// Mac: what to grant and what to tidy. Each time: a running plyd started
+/// before that (its responsible process is still whatever started it, an
+/// `exec` keeps it), with what makes it Plyterm's. Nothing is reset, and
+/// nothing here fails a run: Ply has no answer to give about a grant.
+pub fn ply_lines(ctx: &Ctx, m: &Manifest, out: &mut dyn Write) {
+    let Ok(t) = m.get("ply") else {
+        return;
+    };
+    let Ok(reg) = Registry::open(&ctx.klug_home) else {
+        return;
+    };
+    let (app_dir, _) = layout::app_dir(ctx, m, &reg);
+    let Some(app) = t
+        .apps
+        .iter()
+        .map(|a| layout::path(ctx, a, &app_dir))
+        .find(|a| a.file_name().is_some_and(|f| f == "Plyterm.app"))
+    else {
+        return;
+    };
+    let inside = app.join("Contents/MacOS/plyd");
+    if !inside.is_file() {
+        return; // the script app of 3.19 and before: nothing to say yet
+    }
+    let key = "privacy_ply_app";
+    if reg.machine(key).ok().flatten().is_none() {
+        let _ = writeln!(
+            out,
+            "privacy: ply: Ply is the app Plyterm now ({}, com.dhishumb.plyterm). Programs in Ply's panes ask macOS as Plyterm: grant Plyterm once what they ask for (Screen Recording, Accessibility, Automation, …) and it stays granted across updates. Old entries named Plyterm, ply or plyd no longer match: select each and press − in System Settings → Privacy & Security (or `tccutil reset All com.dhishumb.plyterm`, which resets Plyterm's entries only). (Said once.)",
+            tilde(&app, &ctx.home)
+        );
+        let _ = reg.set_machine(key, &now_secs().to_string());
+    }
+    let bin = t
+        .binaries
+        .iter()
+        .map(|b| layout::path(ctx, b, &app_dir))
+        .find(|b| b.file_name().is_some_and(|f| f == "plyd"));
+    let marker = t
+        .sockets
+        .iter()
+        .map(|s| layout::path(ctx, s, &app_dir))
+        .filter_map(|s| s.parent().map(|d| d.join("plyd.started")))
+        .find_map(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_default();
+    let field = |k: &str| {
+        marker
+            .lines()
+            .find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()))
+    };
+    let (own_pid, own) = (
+        field("pid ").and_then(|p| p.parse::<u32>().ok()),
+        field("responsible ").as_deref() == Some("self"),
+    );
+    let Some(ps) = ctx.probe.processes() else {
+        return;
+    };
+    for p in ps.iter().filter(|p| {
+        let exe = Path::new(&p.exe);
+        exe.file_name().is_some_and(|f| f == "plyd")
+            && (exe.starts_with(&app) || bin.as_deref() == Some(exe))
+    }) {
+        if own && own_pid == Some(p.pid) {
+            let _ = writeln!(
+                out,
+                "privacy: ply: plyd (pid {}) runs as Plyterm: what its panes ask macOS for is Plyterm's to grant",
+                p.pid
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "privacy: ply: plyd (pid {}) was started before Ply was the app Plyterm, so programs in its panes still ask macOS as whatever started it (a terminal, or a window long gone). From its next restart (`restart now` in Ply's palette, which ends its shells, or the next login) they ask as Plyterm; until then a grant to Plyterm may not reach them.",
+                p.pid
+            );
+        }
+    }
 }
 
 /// The end of `update`, `install` and `migrate`: one line when every
@@ -641,6 +938,7 @@ pub fn after_run(ctx: &Ctx, out: &mut dyn Write) {
     let Ok(m) = Manifest::load(&ctx.repo) else {
         return;
     };
+    ply_lines(ctx, &m, out);
     let rows = match rows(ctx, &m, &[]) {
         Ok(r) => r,
         Err(e) => {
@@ -666,6 +964,14 @@ pub fn after_run(ctx: &Ctx, out: &mut dyn Write) {
             "privacy: Accessibility granted: {}",
             granted.join(", ")
         );
+        let names: Vec<String> = granted.iter().map(|g| g.to_string()).collect();
+        if let Ok(reg) = Registry::open_read(&ctx.klug_home)
+            && let Ok(ts) = targets(ctx, &m, &reg, &names)
+        {
+            for t in &ts {
+                let _ = old_row_note(ctx, out, t);
+            }
+        }
     }
     // A product that can't say is not repaired: nothing is reset on a
     // guess (an older build that doesn't report its grant).

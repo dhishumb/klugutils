@@ -10,24 +10,19 @@
 # runtime folder, XDG_RUNTIME_DIR else /run/user/<uid>; on macOS such a path
 # names nothing and is left out). Sockets and config name both layouts, the old
 # folder and `$KLUG_HOME/data/<t>` (docs/plans/klug-migrate.md), so snapshot
-# and verify work before and after `klug migrate`; verify treats a path that
-# moved from the old folder to the new one as expected. Per tenant:
+# and verify see a machine that still has an old folder; verify treats a path
+# that moved from the old folder to the new one as expected. Moving an old
+# folder ended with the klugutils tag `last-migrate`. Per tenant:
 #   binaries   the commands it installs, where they live (snapshot, hashes)
 #   version    the command whose output names the installed version (the
 #              first x.y.z token is taken, so banners and build hashes are fine)
 #   install    run in products/<t> when the tenant is not installed
 #   upgrade    run in products/<t> when it is
-#   migrate    the first install on the new layout (default
-#              ["scripts/install.sh", "--migrate"])
-#   build      run in products/<t> by `klug migrate`'s preflight, so every
-#              product is known to build before anything moves (the
-#              installer's own build after it is then a no-op)
 #   build_dirs what a build leaves in products/<t>; removed after the install
 #              unless KEEP_BUILD=1 (default ["target"])
 #   leftovers  stale files its installer can leave besides <bin>.prev,
-#              .<bin>.prev, <app>.prev and .<app>.prev (migrate's cleanup)
-#   backup_exclude  what `klug migrate`'s backup leaves out, relative to each
-#              old folder (it still moves with the folder)
+#              .<bin>.prev, <app>.prev and .<app>.prev (`klug check` moves
+#              them aside)
 #   converted  [old, new] files in its folder its installer converts: verify
 #              expects the old one gone once the new one is there
 #   keychain   [service, account] items it owns; only their existence is checked
@@ -39,7 +34,7 @@
 #   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist); the
 #              first is the daemon's job, which `klug privacy` restarts
 #   privacy    macOS grants its daemon needs ("accessibility"): `klug privacy
-#              status | fix` and the end of update, install and migrate
+#              status | fix` and the end of update and install
 #              check them (docs/plans/grant-once.md). With it:
 #   privacy_id the client macOS keeps the grant under (its code-signing
 #              identifier, an app's bundle id); `tccutil reset` only ever
@@ -48,6 +43,9 @@
 #              names "Accessibility granted" or "NOT granted" (and may give
 #              "pid N")
 #   daemon     the daemon's executable (its pid; what Settings lists)
+#   old_daemon its executable in the layout before `daemon` (Tatami up to
+#              1.9: the bare ~/.local/bin/tatamid): checked while `daemon` is
+#              not there, so a Mac that has not upgraded is still checked
 #   logs       its log files: `klug doctor --login` reports errors since boot
 #   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
 #   sockets    socket paths: on macOS the ones in the product's folder; on
@@ -69,7 +67,7 @@ identity = "klugutils-codesign"
 moved = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
 order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
 # Shared by every tenant with a store: the recovery recipient (a public key).
-# `klug migrate` copies it to the root; the old one goes at its cleanup.
+# `<root>/recovery.pub` is the one read; `klug check` copies an old one there.
 config = ["~/.config/dhishumb/recovery.pub", "$KLUG_HOME/recovery.pub"]
 # Where .app bundles go: the first writable folder. klug records its choice.
 app_dirs = ["/Applications", "~/Applications"]
@@ -79,41 +77,47 @@ old_identities = ["hoarder-codesign", "pyre-codesign"]
 
 [tenant.ply]
 upstream = "https://github.com/dhishumb/plyterm.git"
-tag = "v3.17.1"
+tag = "v3.19.0"
 # scripts/install.sh: BIN_DIR=$PREFIX/bin (~/.local/bin); installs ply, plyd, ply-ai.
+# macOS from 3.20.0: the three live in $APP_DIR/Plyterm.app/Contents/MacOS
+# (bundle id com.dhishumb.plyterm; plyd and ply-ai keep their signing
+# identifiers) and these are links into it, as Pluck's are; up to 3.19 they
+# were bare binaries, which the first install of the app keeps as
+# ~/.local/bin/.<bin>.prev, and Plyterm.app was a script. An upgrade keeps
+# the app it replaces as $APP_DIR/.Plyterm.app.prev. A running plyd swaps
+# onto the app's in place; its panes ask macOS as Plyterm once it was
+# started responsible for itself (`klug privacy` says which:
+# <run>/plyd.started, crates/ply-gui/src/spawn_plyd.rs).
 binaries = ["~/.local/bin/ply", "~/.local/bin/plyd", "~/.local/bin/ply-ai"]
 version = ["~/.local/bin/ply", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "dist"]                  # dist/Plyterm.app (scripts/macapp.sh)
-build = ["cargo", "build", "--release", "--locked", "--workspace"]
-# Plyterm.app is signed ply-codesign; the binaries use pyre-codesign when that
-# older cert exists (scripts/install.sh step "Default identity"), as on the home Mac.
+leftovers = ["$APP_DIR/.Plyterm.app.new"]        # the staged app of an install that was killed
+# Plyterm.app is signed with the identity klug names (scripts/macapp.sh);
+# ply-codesign or pyre-codesign before klugutils.
 old_identity = "ply-codesign"
 keychain = [["dev.dhishumb.ply", "db-key"]]      # crates/ply-daemon/src/keystore.rs
 sockets = ["~/.ply/run/sock", "$KLUG_HOME/data/ply/run/sock", "$XDG_RUNTIME_DIR/ply/sock"]   # crates/ply-daemon/src/sock.rs
 config = ["~/.ply/config.toml", "~/.ply", "$KLUG_HOME/data/ply/config.toml", "$KLUG_HOME/data/ply"]
 # 3.x turns 2.x's plaintext session state into the encrypted state.db (Linux:
-# megabox's 2.1.0); the migrate backup keeps the old one.
+# megabox's 2.1.0).
 converted = [["state.redb", "state.db"]]
 apps = ["$APP_DIR/Plyterm.app"]
 platforms = ["macos", "linux"]                   # linux: works (Secret Service, else a 0600 key file); docs/linux.md
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
-tag = "v8.10.2"
-# scripts/install.sh installs kludge and links kl -> kludge. It stops and
-# starts the server itself, so nothing runs after it.
+tag = "v8.11.1"
+# scripts/install.sh installs kludge and links kl -> kludge. It restarts a
+# server with no session itself (nothing is lost); under klug (KLUG=1) it
+# never asks about one with sessions: it leaves it running and exits 0,
+# and klug check's one restart question (`kludge server restart`, [y/N])
+# asks at the end of the run; away from a terminal that is "restart owed".
 binaries = ["~/.local/bin/kludge", "~/.local/bin/kl"]
 version = ["~/.local/bin/kludge", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-# The installer adds the features it recorded (install.json); this checks the
-# default build.
-build = ["cargo", "build", "--release", "--locked"]
-# Its embedding model moves with the folder and `kludge fetch-models` gets it
-# again, so the migrate backup leaves it out.
-backup_exclude = ["models", "slm/out", "slm/base", "slm/venv"]   # ~92 GB of model-building output; it moves with the folder, untouched
 old_identity = "kludge-codesign"
 keychain = [["dev.dhishumb.kludge", "db-key"]]   # crates/kludge-storage/src/key.rs
 sockets = ["~/.kludge/run/server.sock", "$KLUG_HOME/data/kludge/run/server.sock", "$XDG_RUNTIME_DIR/kludge/server.sock"]   # crates/kludge-core/src/paths.rs
@@ -122,12 +126,11 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
-tag = "v3.4.1"
+tag = "v3.5.0"
 binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-build = ["cargo", "build", "--release", "--locked"]
 old_identity = "issei-codesign"
 keychain = [["dev.dhishumb.issei", "db-key"]]    # src/db/key.rs
 config = ["~/.config/issei", "$KLUG_HOME/data/issei"]   # its settings live in issei.db
@@ -135,23 +138,30 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.7.3"
+tag = "v1.9.0"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
+# macOS from 1.10.0: both are links into $APP_DIR/Tatami.app (bundle id
+# com.vgupta.tatami; the agent runs its Contents/MacOS/tatamid), as Pluck's
+# ~/.local/bin/pluck is; up to 1.9 they were bare binaries, which the first
+# install of the app keeps as ~/.local/bin/.tatamid.prev and .tatami.prev
+# (`scripts/install.sh --rollback`; <bin>.prev leftovers to klug), and an
+# upgrade keeps the app it replaces as $APP_DIR/.Tatami.app.prev.
 # On Linux the same two binaries in ~/.local/bin; ~/.xinitrc starts tatamid,
 # so there is no agent or unit. A running one is swapped in place (exec);
-# one that cannot be (older than 1.6.0, or --migrate under it) makes the
+# one that cannot be (older than 1.6.0) makes the
 # installer exit 75 with the way to switch, and it is never stopped.
 binaries = ["~/.local/bin/tatami", "~/.local/bin/tatamid"]
 version = ["~/.local/bin/tatami", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-build = ["cargo", "build", "--release", "--locked", "-p", "tatamid", "-p", "tatami"]
+leftovers = ["$APP_DIR/.Tatami.app.new"]         # the staged app of an install that was killed
 old_identity = "tatami-codesign"
 agents = ["com.vgupta.tatami"]
 privacy = ["accessibility"]
-privacy_id = "com.vgupta.tatami"                 # codesign --identifier "$LABEL" (scripts/install.sh)
+privacy_id = "com.vgupta.tatami"                 # Tatami.app's CFBundleIdentifier (and the bare binary's --identifier before)
 privacy_ask = ["~/.local/bin/tatami", "ping"]    # "pong: tatamid …, Accessibility granted, …"
-daemon = "~/.local/bin/tatamid"                  # a bare binary: tccutil may not reset its row (grant-once.md design 7)
+daemon = "$APP_DIR/Tatami.app/Contents/MacOS/tatamid"
+old_daemon = "~/.local/bin/tatamid"              # a bare binary: tccutil cannot reset its row (grant-once.md design 7)
 logs = ["~/.local/state/tatami/log/tatamid.log", "$KLUG_HOME/data/tatami/state/log/tatamid.log"]
 # Its three old folders become data/tatami/{config,state,run}.
 sockets = ["~/.tatami/run/sock", "$KLUG_HOME/data/tatami/run/sock", "$XDG_RUNTIME_DIR/tatami/sock"]   # crates/tatami-protocol/src/sock.rs
@@ -159,11 +169,12 @@ config = [
     "~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami",
     "$KLUG_HOME/data/tatami/config/config.toml", "$KLUG_HOME/data/tatami/config/keymaps", "$KLUG_HOME/data/tatami/state",
 ]
+apps = ["$APP_DIR/Tatami.app"]                   # macOS from 1.10.0
 platforms = ["macos", "linux"]                   # linux: the X11 window manager (replaces dwm); xinitrc starts it
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"
-tag = "v3.7.2"
+tag = "v3.11.2"
 # ~/.local/bin/ermine and ermine-cli are launchers into Ermine.app.
 binaries = ["~/.local/bin/ermine", "~/.local/bin/ermine-cli"]
 version = ["~/.local/bin/ermine", "--version"]
@@ -174,7 +185,6 @@ version = ["~/.local/bin/ermine", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "bundle"]
-build = ["cargo", "xtask", "bundle", "--release"]
 leftovers = ["~/.local/lib/.ermine.prev"]        # scripts/install.sh: $LIB_DIR/.ermine.prev
 old_identity = "ermine-codesign"
 # crates/ermine-app/src/store.rs: the store key and the cookie key.
@@ -191,12 +201,11 @@ platforms = ["macos", "linux"]                   # linux: works on X11; needs a 
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = "v2.1.1"
+tag = "v2.2.0"
 # 2.0.0: scripts/install.sh builds, signs and installs ~/.local/bin/yoink
 # (no more `cargo install`), migrates a 1.x vault.yoink to vault.db +
 # vault.key on the way (the master password, twice), and removes the 1.x
-# ~/.cargo/bin/yoink once the new one has opened the vault. --migrate moves
-# ~/.yoink to data/yoink first.
+# ~/.cargo/bin/yoink once the new one has opened the vault.
 binaries = ["~/.local/bin/yoink"]
 # Either place, so a machine still on 1.x (~/.cargo/bin/yoink) counts as
 # installed and `klug update` upgrades it; 2.0.0's is found first.
@@ -207,19 +216,17 @@ upgrade = ["scripts/install.sh", "--upgrade"]
 keychain = [["dev.dhishumb.yoink", "db-key"]]
 leftovers = ["~/.cargo/bin/yoink"]               # 1.x's cargo install; install.sh removes it
 config = ["~/.yoink", "$KLUG_HOME/data/yoink"]  # crates/yoink-desktop/src/storage.rs
-build = ["cargo", "build", "--release", "--locked", "-p", "yoink-desktop"]
 platforms = ["macos", "linux"]                   # linux: the Secret Service, else the transfer password each run; X11 copies served by a helper
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.38.4"
+tag = "v3.44.2"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "dist"]
-build = ["cargo", "build", "--release", "--locked"]
 old_identity = "pluck-codesign"                  # and hoarder-codesign, which its installer removes
 # src/brand.rs: the data key. Secret values sit under service "Pluck", one
 # account per secret; their names are user data, so they are not listed:

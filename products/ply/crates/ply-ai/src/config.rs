@@ -203,7 +203,7 @@ impl AiConfig {
                 return p;
             }
         }
-        // Ply's folder: ~/.klugutils/data/ply once migrated, else ~/.ply.
+        // Ply's folder: ~/.klugutils/data/ply.
         ply_config::paths::in_home("config.toml")
     }
 

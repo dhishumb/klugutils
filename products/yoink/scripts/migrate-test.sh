@@ -15,10 +15,12 @@
 #      twice (2.0.1: the second confirms it), vault.db +
 #      vault.key, vault.yoink.pre-2.0.0 and .bak kept, 0700 / 0600, the
 #      1.x ~/.cargo/bin/yoink removed, and the entries read back (reveal);
-#   4. --migrate from the old ~/.yoink (KLUG_MIGRATE_FAIL_AFTER=rename
-#      first, then for real, then again): the folder moves to
-#      ~/.klugutils/data/yoink, a vault_path naming it follows and is then
-#      dropped, the format migrates, and a second run changes nothing.
+#   4. a 1.2.0 vault in the old ~/.yoink, never moved (moving it ended
+#      with klugutils tag last-migrate): --migrate, the default and
+#      --upgrade each exit 1 with the pointer line, ~/.yoink and the 1.2.0
+#      binary as they were, no ~/.klugutils, and 1.2.0 still opens it.
+#      scripts/old-folder-test.sh checks the same rule in seconds, with
+#      no build.
 #
 # Debug builds on a scratch test keystore (YOINK_TEST_KEYSTORE), never the
 # login keychain. KLUG_SCRATCH=1, CARGO_INSTALL_ROOT, XDG_RUNTIME_DIR and
@@ -116,7 +118,7 @@ scratch_env() {   # scratch_env <name>: a fresh HOME and roots under $SCR/<name>
     export TMPDIR="$base/tmp/" XDG_RUNTIME_DIR="$base/run" PLY_STATE_DIR="$base/ply"
     export YOINK_TEST_KEYSTORE="$base/keystore" YOINK_BIN="$NEW"
     export DHISHUMB_RECOVERY_PUB="$base/no-recovery.pub"
-    unset YOINK_INSTALL_FAIL_AT KLUG_MIGRATE_FAIL_AFTER YOINK_DIR YOINK_TEST_KEY
+    unset YOINK_INSTALL_FAIL_AT YOINK_DIR YOINK_TEST_KEY KLUG_GUARD_ONLY
     export PATH="$HOME/.local/bin:$CARGO_INSTALL_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     BIN="$HOME/.local/bin/yoink"
     OLD_BIN="$CARGO_INSTALL_ROOT/bin/yoink"
@@ -227,28 +229,25 @@ run_install --upgrade || { cat "$SCR/out.log"; die "the second upgrade failed"; 
 grep -q '"entries":2' <<<"$("$BIN" store status --json)" && ok "a second upgrade: nothing to migrate, the vault opens" || die "second upgrade"
 
 # ---------------------------------------------------------------------------
-step "4. --migrate from the old ~/.yoink"
+step "4. an old ~/.yoink never moved: every mode refuses"
+POINTER="yoink: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
 scratch_env old
 old_install_with_vault
 OLDD="$HOME/.yoink"
 [[ -f "$OLDD/vault.yoink" ]] && ok "1.2.0 made its vault in ~/.yoink" || die "no ~/.yoink vault"
-"$OLD_BIN" adopt "$OLDD/vault.yoink" > /dev/null
-grep -qF "vault_path = \"$OLDD/vault.yoink\"" "$OLDD/config.toml" && ok "config.toml names the vault in ~/.yoink" || die "config"
 before="$(tree_hash "$OLDD")"
-if KLUG_MIGRATE_FAIL_AFTER=rename run_install --migrate; then cat "$SCR/out.log"; die "--migrate passed a failure"; fi
-grep -q "KLUG_MIGRATE_FAIL_AFTER=rename" "$SCR/out.log" || die "no reason"
-[[ "$(tree_hash "$OLDD")" == "$before" && ! -e "$KLUG_HOME" ]] && ok "rename failure: ~/.yoink as it was, no ~/.klugutils" || { cat "$SCR/out.log"; die "rename rollback"; }
+old_sum="$(shasum -a 256 < "$OLD_BIN")"
+for args in --migrate "" --upgrade; do
+    # shellcheck disable=SC2086
+    if run_install $args; then cat "$SCR/out.log"; die "install.sh ${args:-(default)} passed over a never-moved ~/.yoink"; fi
+    grep -qF "$POINTER" "$SCR/out.log" || { cat "$SCR/out.log"; die "${args:-default}: no pointer line"; }
+    [[ "$(tree_hash "$OLDD")" == "$before" && ! -e "$KLUG_HOME" && ! -e "$BIN" ]] \
+        || { cat "$SCR/out.log"; die "${args:-default}: something changed"; }
+    [[ "$(shasum -a 256 < "$OLD_BIN")" == "$old_sum" ]] || die "${args:-default}: the 1.2.0 binary changed"
+    ok "install.sh ${args:-(default)}: exit 1 with the pointer, nothing changed"
+done
 old_vault_opens
-run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed"; }
-NEWD="$KLUG_HOME/data/yoink"
-[[ ! -e "$OLDD" && -f "$NEWD/vault.db" && -f "$NEWD/vault.yoink.pre-2.0.0" ]] && ok "moved to $NEWD and migrated" || die "after --migrate: $(ls -la "$NEWD")"
-[[ ! -e "$NEWD/config.toml" ]] && ok "vault_path followed the folder, then was dropped with the migration" || die "config: $(cat "$NEWD/config.toml")"
-grep -q '"title":"github"' <<<"$("$BIN" ls --json)" && ok "the vault opens from $NEWD" || die "ls"
-modes_tight "$NEWD"
-snap="$(tree_hash "$NEWD")"
-run_install --migrate || { cat "$SCR/out.log"; die "second --migrate failed"; }
-grep -q "already migrated" "$SCR/out.log" && ok "--migrate again: already migrated" || die "no 'already migrated'"
-[[ "$(tree_hash "$NEWD")" == "$snap" && ! -e "$OLDD" ]] && ok "the data folder is untouched" || die "changed"
+ok "1.2.0 still opens its vault in ~/.yoink"
 
 # ---------------------------------------------------------------------------
 step "the user's yoink and Keychain"

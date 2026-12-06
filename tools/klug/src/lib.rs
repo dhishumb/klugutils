@@ -3,6 +3,8 @@
 //! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
 
 pub mod backups;
+pub mod check;
+pub mod check_running;
 pub mod cleanup;
 pub mod doctor;
 pub mod grant;
@@ -79,6 +81,25 @@ pub trait Answers {
     fn secret(&self) -> Option<Zeroizing<String>> {
         self.line().map(Zeroizing::new)
     }
+
+    /// Waits up to `d` for a line at the terminal (`klug privacy fix`'s
+    /// "press Enter once it is switched on"). [`Waited::Unsupported`] at
+    /// once when there is nothing to wait on (no terminal, the end of
+    /// input, scripted answers): the caller then paces itself.
+    fn line_within(&self, _d: std::time::Duration) -> Waited {
+        Waited::Unsupported
+    }
+}
+
+/// What came of [`Answers::line_within`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// A line (Enter) came.
+    Line(String),
+    /// The time ran out with no line.
+    TimedOut,
+    /// Nothing to wait on; returned at once.
+    Unsupported,
 }
 
 /// The terminal.
@@ -96,6 +117,27 @@ impl Answers for Stdin {
     fn terminal(&self) -> bool {
         // SAFETY: isatty on a file descriptor.
         unsafe { libc::isatty(0) == 1 }
+    }
+
+    fn line_within(&self, d: std::time::Duration) -> Waited {
+        if !self.terminal() {
+            return Waited::Unsupported;
+        }
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(d.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd, alive for the call.
+        match unsafe { libc::poll(&mut fd, 1, ms) } {
+            0 => Waited::TimedOut,
+            n if n < 0 => Waited::Unsupported,
+            _ => match self.line() {
+                Some(l) => Waited::Line(l),
+                None => Waited::Unsupported,
+            },
+        }
     }
 
     fn secret(&self) -> Option<Zeroizing<String>> {
@@ -211,22 +253,47 @@ klug: install the klugutils tenants, only what changed
 
 usage: klug <command> [args]
 
-  setup [t...]             the one command for a machine, first time: selects these
+  setup [t...] [--no-repair]
+                           the one command for a machine, first time: selects these
                            tenants, then does what update does. `./klug setup kludge
                            ermine yoink issei pluck` on a new or half-moved machine
-  update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased]
+  update [--no-pull] [--fetch] [--dry-run] [--no-repair] [--allow-unreleased]
                            every time after: on main with nothing uncommitted under
                            products/ or tools/, `git pull --ff-only` (offline: carries
                            on with what is here; diverged: stops; when klug's own
                            source came in, the new klug carries on); then, for every
-                           selected tenant: moves an old folder still there (migrate),
-                           installs one chosen here but missing, upgrades one whose
+                           selected tenant: installs one chosen here but missing, upgrades one whose
                            code or pin changed, adopts one installed outside klug at
-                           its pin; then status, and verify against a snapshot taken
-                           before. Stops at the first failure; run it again to carry
-                           on. Nothing changed: says so and exits 0. Linux: the login
-                           keyring step below runs inline when a tenant needs it, and
-                           a DISPLAY with no X server is replaced by the only one
+                           its pin (one whose files are still in its old folder is
+                           left alone, see migrate); then status, and verify against a snapshot taken
+                           before; then check (below), and it puts right what it
+                           safely can. Stops at the first failure; run it again to
+                           carry on. Nothing changed: says so, checks, exits 0. A
+                           product whose old and new folders are both there is
+                           updated as usual (it uses the new one) and never holds up
+                           the others. Linux: the login keyring step below runs inline
+                           when a tenant needs it, and a DISPLAY with no X server is
+                           replaced by the only one
+  check [t...] [--json]    is this machine what klug installed? Per selected product:
+                           one copy (its commands on PATH and the usual places; macOS:
+                           its app in /Applications, ~/Applications, klug's app
+                           folder), what runs is the installed build (its own answer,
+                           or Linux's `(deleted)`; `cannot tell` where nothing says),
+                           no old folder beside <root>/data/<t>, the installed version
+                           is the pin. One line per product, each finding with a
+                           `fix:` line. Read-only; exit 0 clean, 1 with findings.
+                           As setup's and update's last phase it repairs: a leftover
+                           old folder (of a product klug moved) or a stray copy klug
+                           put there moves to <root>/aside/<t>-<date>-<time>/ (one
+                           rename, never deleted) once nothing runs on it; Tatami on
+                           Linux is switched in place by its installer; a stale plyd
+                           gets Ply's own restart question; anything else that must
+                           restart is asked about once, for all of them (Enter is yes
+                           when each comes back where it was, no when one ends
+                           sessions, as Kludge's server; KLUG_RESTART=yes|no for
+                           a script; away from a terminal nothing restarts). What is
+                           left is in the ending with its command; the update's exit
+                           code stays its own. --no-repair: only report
   keyring [--check]        Linux: the login keyring the products keep their store keys
                            in (the session bus, the Secret Service, the default
                            collection, the daemons, a dialog up), read without
@@ -239,15 +306,15 @@ usage: klug <command> [args]
   deselect <t...>          leave these tenants alone on this machine
   adopt [t...]             record what is installed when it is the pinned version (runs nothing)
   plan [t...]              what install would do, in order, and why (touches nothing)
-  plan migrate [t...]      what migrate would do on this machine, step by step (touches nothing)
   install [t...] [--dry-run]
                            run the plan through each tenant's scripts/install.sh; on a
                            machine with nothing installed, asks which products first.
                            A new product starts in <root>/data/<t>
-  migrate [t...] [--allow-unreleased]
-                           once per machine: move each installed product's folder into
-                           <root>/data/<t> through its installer's --migrate, after a
-                           build, a backup and a snapshot; run again to carry on
+  migrate                  ended: moving a product's old folder into <root>/data/<t>
+                           ended with klugutils tag last-migrate. It says so and changes
+                           nothing; a machine with an old folder checks out that tag,
+                           runs ./klug update there, then comes back to main. setup,
+                           update and install leave such a product alone (needs you:)
   identity create|show|retire
                            the one signing certificate, klugutils-codesign, and the
                            old per-product ones (retire asks before removing any)
@@ -256,11 +323,14 @@ usage: klug <command> [args]
                            macOS doesn't ask for them (no-op outside a klug run)
   grant --list             each product's Keychain items and who may read them
                            (attributes only; no password, no secret)
+  grant --fix [t...]       grant each installed build the Keychain items it may not
+                           read yet (an update run with no terminal leaves them so):
+                           your login password once, in a terminal; no dialog
   grant --setup            check your login keychain password the way update does
                            (a real write, not an unlock) and let codesign use the
                            klugutils-codesign key; installs nothing
   backups [list|delete [name...]]
-                           the backups migrate made; delete asks about each
+                           the backups the old migrate made; delete asks about each
   cleanup [--dry-run] [--all]
                            a week after a migrate: removes what it kept for a rollback.
                            Shows it all, then asks once: the migrate backups 7 or more
@@ -269,7 +339,7 @@ usage: klug <command> [args]
                            the products' scratch-store Keychain items (<base>-<12 hex>,
                            never db-key), and the old-folder links (~/.ply) once no process
                            of the product from before its move runs. Linux: backups and
-                           links. status, update and migrate say when it is due
+                           links. status and update say when it is due
   privacy status [--json]  macOS: each product that needs Accessibility (privacy in
                            klug.toml): whether its daemon says it is trusted, whether
                            launchd started it, what it is signed with. Exit 1 when one
@@ -279,7 +349,7 @@ usage: klug <command> [args]
                            terminal), drops macOS's old row for that product alone
                            (tccutil reset Accessibility <its id>), lets it ask, opens
                            Settings, says what to click and waits up to 3 minutes.
-                           update, install and migrate run status at the end, and fix
+                           update and install run status at the end, and fix
                            when something is untrusted
   doctor [--login [--after <s>]]
                            what breaks at a restart: privacy grants, every agent started
@@ -303,22 +373,22 @@ usage: klug <command> [args]
   sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
 
 A release is main, or a klug-* tag, with nothing uncommitted under products/,
-tools/ or klug.toml (untracked files don't count): setup, update and migrate
+tools/ or klug.toml (untracked files don't count): setup and update
 install nothing else unless given --allow-unreleased (--allow-untagged is the
 old name). Work in progress lives on branches.
 
-On Linux, install, migrate, update and setup never run the installer of a
+On Linux, install, update and setup never run the installer of a
 tenant that keeps its store key in the login keyring (Kludge, Issei, Ermine,
 Pluck; Yoink once it has a vault) while there is no unlocked default
 collection: they stop first and name `klug keyring` (setup and update run it).
 
-An installer that exits 75 changed nothing and asks to wait: install, update and
-migrate report that product as waiting, go on with the others, and try it again
+An installer that exits 75 changed nothing and asks to wait: install and update
+report that product as waiting, go on with the others, and try it again
 on the next run. On Linux each installer gets the session's XDG_RUNTIME_DIR,
 DBUS_SESSION_BUS_ADDRESS and DISPLAY.
 
 Ply waits that way while a plyd too old to switch to the new build in place
-holds shells (its --migrate, and on Linux its --upgrade). klug then says what a
+holds shells (on Linux its --upgrade). klug then says what a
 restart means (those shells end; sessions, layouts and scrollback come back
 from disk) and, at a terminal, asks once (default no). On yes it installs the
 new build with its Keychain grant, has the new plyd read the store key before
@@ -327,11 +397,12 @@ status` is open (one `ply store unlock` if not) and carries on. On no, away
 from a terminal, or run inside one of Ply's own shells, it ends no shell and
 says to run it again under klug and answer yes.
 
-setup, update, install and migrate end with a short block: one line per
-product (ok and its version, FAILED and why, waiting, not run), what needs
-you, and one `next:` line with the command to run (or: nothing more to do).
+setup, update and install end with a short block: one line per
+product (ok and its version, FAILED and why, waiting, not run), what the
+check repaired, what still needs you, and one `next:` line with the command
+to run (or: nothing more to do).
 
-On macOS, update, install and migrate ask your login keychain password (usually
+On macOS, update and install ask your login keychain password (usually
 your Mac login password) once, at the terminal, when a product they install keeps
 Keychain items: each new build is then added to its items' access, so no Keychain
 dialog asks for them. The password is checked by the first write it is needed for
@@ -438,12 +509,8 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             let r = install::install(ctx, out, &names(&ts)?, dry);
             summary::finish(ctx, out, r)
         }
-        "migrate" => {
-            ctx.run.borrow_mut().begin("migrate");
-            let r = migrate::command(ctx, out, rest);
-            let r = remind(ctx, out, r);
-            summary::finish(ctx, out, r)
-        }
+        // Ended (src/migrate.rs): says so, changes nothing, exits 1.
+        "migrate" => migrate::command(ctx, out, rest),
         "update" => {
             ctx.run.borrow_mut().begin("update");
             let r = setup::update(ctx, out, rest);
@@ -457,6 +524,7 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             summary::finish(ctx, out, r)
         }
         "report" => report::command(ctx, out, rest),
+        "check" => check::command(ctx, out, rest),
         "keyring" => keyring::command(ctx, out, rest),
         "cleanup" => cleanup::command(ctx, out, rest),
         "privacy" => privacy::command(ctx, out, rest),

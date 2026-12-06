@@ -75,6 +75,15 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             (";c", "hint text caret"),
             ("gi", "hint inputs --first"),
             ("gI", "focus-input"),
+            // Ermine: lynx's link keys. Shift+Down/Up move a highlight through the
+            // elements `f` labels, Shift+Right follows it, Shift+Left goes back. A focused
+            // text field keeps Shift+arrows for its selection
+            // (`ModeManager::field_keeps`); the plain arrows stay unbound (the page
+            // scrolls with them).
+            ("<Shift-Down>", "link-select next"),
+            ("<Shift-Up>", "link-select prev"),
+            ("<Shift-Right>", "link-follow"),
+            ("<Shift-Left>", "back"),
             // Ermine: into the frames of the page and back (vimium's `gF` is the main
             // frame; its `gf`, next frame, is qutebrowser's view-source here, so next
             // and previous are `]f`/`[f`, like `]]`/`[[`).
@@ -889,6 +898,41 @@ mod tests {
             ] {
                 assert_eq!(find(&all, "caret", keys), Some(command), "{keys}");
             }
+        }
+    }
+
+    /// Lynx's link keys in normal mode only, on both platforms; the plain arrows stay
+    /// unbound (the page scrolls with them), Ctrl+Shift+arrows unbound, ⌘⇧arrows the pane
+    /// chord, caret mode's Shift+arrows its selection, insert mode's the field's.
+    #[test]
+    fn lynx_link_keys() {
+        for mac in [true, false] {
+            let all = default_bindings(mac);
+            for (keys, command, arrow) in [
+                ("<Shift-Down>", "link-select next", "Down"),
+                ("<Shift-Up>", "link-select prev", "Up"),
+                ("<Shift-Right>", "link-follow", "Right"),
+                ("<Shift-Left>", "back", "Left"),
+            ] {
+                assert_eq!(find(&all, "normal", keys), Some(command), "{keys}");
+                assert_eq!(find(&all, "normal", &format!("<{arrow}>")), None);
+                assert_eq!(find(&all, "normal", &format!("<Ctrl-Shift-{arrow}>")), None);
+                let pane = find(&all, "normal", &format!("<Meta-Shift-{arrow}>"));
+                assert!(
+                    pane.is_some_and(|c| c.starts_with("pane-focus ")),
+                    "{pane:?}"
+                );
+                let caret = find(&all, "caret", keys).unwrap_or_default();
+                assert!(caret.starts_with("selection-toggle --on"), "{caret}");
+                for mode in ["insert", "passthrough", "hint"] {
+                    assert_eq!(find(&all, mode, keys), None, "{mode} {keys}");
+                }
+            }
+            let bad: Vec<String> = collisions(&all)
+                .into_iter()
+                .filter(|c| c.contains("<Shift-"))
+                .collect();
+            assert!(bad.is_empty(), "{bad:#?}");
         }
     }
 

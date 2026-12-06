@@ -84,3 +84,6 @@ age is 0.11 (as Ermine, Kludge, Ply), not 0.12, which keeps crypto-bigint
   keychain.
 - `scripts/migrate-test.sh`: the installer in scratch HOMEs, from a real
   1.2.0 and its vault, with a failure injected at every step.
+- `scripts/old-folder-test.sh`: a never-moved `~/.yoink` stops every
+  install mode, changing nothing (moving it ended with klugutils tag
+  `last-migrate`).

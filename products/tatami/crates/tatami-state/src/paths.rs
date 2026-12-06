@@ -1,6 +1,8 @@
-//! `$TATAMI_STATE_DIR`, else `~/.klugutils/data/tatami/state` once that
-//! folder exists, else `$XDG_STATE_HOME/tatami`, else
-//! `~/.local/state/tatami` (klug-paths' `tatami_state_dir`).
+//! `$TATAMI_STATE_DIR`, else `~/.klugutils/data/tatami/state`, whether or
+//! not it exists (klug-paths' `tatami_state_dir`). The old
+//! `~/.local/state/tatami` is never looked at to decide this; a machine
+//! whose folders were never moved gets one line naming them
+//! ([`unmigrated_line`]).
 
 use std::path::PathBuf;
 
@@ -16,6 +18,27 @@ pub fn state_dir_in(env: &dyn Env) -> PathBuf {
         return PathBuf::from(d);
     }
     klug_paths::tatami_state_dir_in(env).unwrap_or_else(|| PathBuf::from("/tmp/tatami-state"))
+}
+
+/// The one line tatamid logs at start when Tatami's folders were never
+/// moved: an old state or config folder is there and
+/// `~/.klugutils/data/tatami` is not. `None` while `TATAMI_STATE_DIR` or
+/// `TATAMI_CONFIG` names its files. Tatami carries on with the new
+/// folder; nothing is moved.
+pub fn unmigrated_line() -> Option<String> {
+    unmigrated_line_in(&klug_paths::System)
+}
+
+/// [`unmigrated_line`] with the environment given.
+pub fn unmigrated_line_in(env: &dyn Env) -> Option<String> {
+    if env.var_os("TATAMI_STATE_DIR").is_some() || env.var_os("TATAMI_CONFIG").is_some() {
+        return None;
+    }
+    let old = klug_paths::unmigrated_in(env, klug_paths::Product::Tatami)?;
+    Some(format!(
+        "tatami: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        old.display()
+    ))
 }
 
 pub fn state_path() -> PathBuf {
@@ -90,15 +113,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let env = MapEnv::new().with_var("HOME", &home);
-        assert_eq!(state_dir_in(&env), home.join(".local/state/tatami"));
-        let xdg = env.clone().with_var("XDG_STATE_HOME", "/xdg");
-        assert_eq!(state_dir_in(&xdg), PathBuf::from("/xdg/tatami"));
-        // Migrated: the new folder, whatever XDG_STATE_HOME says (the
-        // migrate moved that folder in).
         let new = home.join(".klugutils/data/tatami");
+        let xdg = env.clone().with_var("XDG_STATE_HOME", "/xdg");
+        // Nothing there: the new folder, nothing to say.
+        assert_eq!(state_dir_in(&env), new.join("state"));
+        assert_eq!(state_dir_in(&xdg), new.join("state"));
+        assert_eq!(unmigrated_line_in(&env), None);
+        // Only the old folder: still the new one, and the line names it.
+        let old = home.join(".local/state/tatami");
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(state_dir_in(&env), new.join("state"));
+        assert_eq!(
+            unmigrated_line_in(&env),
+            Some(format!(
+                "tatami: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+                old.display()
+            ))
+        );
+        let own = env.clone().with_var("TATAMI_STATE_DIR", "/s");
+        assert_eq!(unmigrated_line_in(&own), None);
+        // Both there: the new folder, nothing to say.
         std::fs::create_dir_all(&new).unwrap();
         assert_eq!(state_dir_in(&env), new.join("state"));
         assert_eq!(state_dir_in(&xdg), new.join("state"));
+        assert_eq!(unmigrated_line_in(&env), None);
         // TATAMI_STATE_DIR still wins.
         let named = xdg.with_var("TATAMI_STATE_DIR", "/s");
         assert_eq!(state_dir_in(&named), PathBuf::from("/s"));

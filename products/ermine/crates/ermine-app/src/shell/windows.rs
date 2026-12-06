@@ -435,6 +435,7 @@ impl Shell {
                 + closing.len()
         };
         count(&self.tabs, &self.closing_panes)
+            + self.serp_browsers()
             + self
                 .others
                 .iter()
@@ -458,6 +459,8 @@ impl Shell {
 
     /// Close every tab of the window; the slot is dropped once CEF reports them gone.
     pub(super) fn close_window(&mut self, id: WindowId) {
+        // A hidden results page may be this window's child view (`serp.rs`).
+        self.serp_close_all(ermine_core::serp::Status::Cancelled);
         self.with_window(id, |s| {
             s.window_closing = true;
             let tabs = std::mem::take(&mut s.tabs);

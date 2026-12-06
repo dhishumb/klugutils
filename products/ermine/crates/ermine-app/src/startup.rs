@@ -9,7 +9,9 @@
 //! did not finish (exit status [`EXIT_STATUS`]): a browser never sits half-started with an
 //! empty window. The bound sits above the store's own 30 s wait on the main thread
 //! (`store::OPEN_WAIT`), which a start may legitimately spend.
-//! `ERMINE_STARTUP_TIMEOUT=SECONDS` changes the bound; `0` turns the watchdog off.
+//! `ERMINE_STARTUP_TIMEOUT=SECONDS` changes the bound; `0` turns the watchdog off. A
+//! hidden start (`ermine --hidden`) opens no page and draws no frame until it is shown, so
+//! it waives those two ([`waive`]) and is watched for Chromium only.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
@@ -55,6 +57,8 @@ pub const QUIT_GRACE: Duration = Duration::from_secs(5);
 pub const EXIT_STATUS: i32 = 3;
 
 static REACHED: AtomicU8 = AtomicU8::new(0);
+/// Milestones this start does not wait for (a hidden start: no page, no frame).
+static WAIVED: AtomicU8 = AtomicU8::new(0);
 static FIRED: AtomicBool = AtomicBool::new(false);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
@@ -79,6 +83,19 @@ pub fn reached(stage: Stage) {
             stage.describe()
         );
     }
+}
+
+/// A start that does not reach `stages` until later, if ever (`ermine --hidden`): the
+/// watchdog does not wait for them. They are still logged when reached.
+pub fn waive(stages: &[Stage]) {
+    for s in stages {
+        WAIVED.fetch_or(s.bit(), Ordering::AcqRel);
+    }
+}
+
+/// What the watchdog counts as done: the milestones reached and those waived.
+fn done() -> u8 {
+    REACHED.load(Ordering::Acquire) | WAIVED.load(Ordering::Acquire)
 }
 
 /// The milestones not in `reached` (a bit set of [`Stage::bit`]s), in order.
@@ -130,12 +147,12 @@ pub fn watch() {
         .spawn(move || {
             let deadline = started() + bound;
             while Instant::now() < deadline {
-                if missing(REACHED.load(Ordering::Acquire)).is_empty() {
+                if missing(done()).is_empty() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            let missing = missing(REACHED.load(Ordering::Acquire));
+            let missing = missing(done());
             if missing.is_empty() {
                 return;
             }
@@ -174,6 +191,14 @@ mod tests {
             vec![Stage::Browser]
         );
         assert!(missing(7).is_empty());
+    }
+
+    #[test]
+    fn a_hidden_start_waits_for_chromium_only() {
+        waive(&[Stage::Browser, Stage::Frame]);
+        let waived = WAIVED.load(Ordering::Acquire);
+        assert_eq!(missing(waived), vec![Stage::CefReady]);
+        assert!(missing(waived | Stage::CefReady.bit()).is_empty());
     }
 
     #[test]

@@ -6,6 +6,52 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **macOS permissions are granted once and stay granted.** Everything in a pane is plyd's child, so macOS asks for a permission (Screen Recording, Automation, Accessibility, Camera, …) on behalf of the process responsible for plyd. That was whatever started it, for as long as it ran: the first window (or the terminal that ran `ply`), often gone for weeks. And `Plyterm.app` was a shell script signed `com.dhishumb.plyterm` that exec'd `~/.local/bin/ply`, signed `ply`, beside a bare `plyd`: System Settings showed Plyterm, ply or plyd switched on, and the process that asked matched none of them, so the prompt kept coming back. Now `Plyterm.app` is the real app: ply, plyd and ply-ai live in `Contents/MacOS`, `~/.local/bin/{ply,plyd,ply-ai}` are links into it (as Pluck's and Ermine's are), every code object in it carries one designated requirement (the signing certificate and any of its three identifiers), and the window starts plyd responsible for itself, so programs in panes ask as Plyterm, and a grant made once matches every later build. plyd and ply-ai keep their signing identifiers, so the session state's Keychain item still trusts plyd with no prompt. Each install builds the app, renames it into place and keeps the one it replaced as `.Plyterm.app.prev` (put back if the new plyd can't read the state's key); the first one keeps the bare binaries as `~/.local/bin/.<bin>.prev`. A running plyd swaps onto the app's in place as before, every shell kept; its panes ask as Plyterm from its next restart (`restart now`, or the next login), because a running process keeps whoever is responsible for it. Plyterm is new to macOS once: grant it what your panes ask for, and remove the old Plyterm, ply and plyd entries with − (or `tccutil reset All com.dhishumb.plyterm`, which touches only Plyterm). `PLY_NO_APP=1` installs bare binaries; `PLY_SKIP_MACAPP` no longer applies. The app's icon is shown again (its Info.plist named a file that wasn't there). `scripts/test-app.sh` checks the installer and the app in scratch HOMEs.
+
+## [3.19.0] — 2026-12-06
+
+### Added
+
+- **Ply tells you when something finishes where you aren't looking.** Before, the only signal was the bell: a 120 ms flash of the whole window's edge and an optional beep, from whichever pane rang, gone at once, and nothing at all from a session no window was on. A command finishing in another tab or session was silent; the shell integration's prompt marks were parsed but nothing came of a command ending, and programs' own notifications (`OSC 9`, `OSC 777`, `OSC 99`, how Claude Code says it is waiting) were dropped. Now plyd notices, for every pane of every session, attached or not, and a pane you aren't looking at (another tab, another session, or Ply's window in the background) gets:
+  - **A mark** on its tab: green ✓ for a command that exited 0, red ✗ for one that didn't, yellow • for the bell or a program's notification. It shows on the tab in the tab bar (`tab_bar = "top"` / `"bottom"`), on the tab's row in the ⌘t / ⌘s sidebar, and as a count on the session's row ("✗ 2✓"); the corner badge counts every mark in every session, whatever the tab bar, so a hidden bar still tells you. Looking at the pane clears it: its tab, its session, or Ply coming back to the front. Marks survive an in-place daemon upgrade.
+  - **A desktop notification** for a command that ran at least `[notify] min_seconds` (10): "✓ cargo test (3m 12s)" or "✗ cargo test — exit 1 (3m 12s)", over "work · tab 2 · pane 1". The bell and programs' notifications go up whatever they took ("• Claude Code" and its own words), at most once per pane every 10 seconds. One window puts it up however many are open. macOS uses `osascript` (Notification Center files it under Script Editor, and may ask once whether Script Editor may notify); Linux uses `notify-send` when it is installed. At most six a minute, never blocking the window; without a notifier there are only the marks.
+  - `[notify]` (`enabled`, `min_seconds`, `desktop`, `sound`) and `notify on` / `notify off` in the palette, which saves it. A command running across an in-place upgrade still reports its whole time.
+
+### Changed
+
+- **Protocol 28** (`WindowFocus`, `Marks`, `Notice`). As with every protocol change, a window and a daemon of different protocols don't talk: the installer's in-place swap moves plyd, and windows follow it to the new build as before.
+- **The tab bar places tabs by column.** A tab name cut with `…` (or a mark) put every later tab's pill two cells off its label, because pills were placed by byte.
+
+### Known limitations
+
+- A full-screen program that sends none of these (vim, a TUI that never rings) gives nothing when it goes quiet; only shells with the integration give command marks.
+
+## [3.18.2] — 2026-12-05
+
+### Fixed
+
+- **One line between panes, never two.** Every pane drew its own frame just outside its cells, and panes sit with no gap between them, so each shared edge got two lines side by side: a band twice as thick, and with focus the accent on the *unfocused* pane's side of it and the muted line on the focused one's (an editor painting its own background then covered part of the accent with its edge cells). Round the outside, the frame sat a padding's width (4 pt) inside the window's edge, beside the window manager's or macOS's own: another doubled line, on the left and right. Tiled panes now get dividers instead: one line on each boundary, exactly as thick as the old one, on whole pixels at any scale, running through the padding to the window's edge, and nothing along the window's edges. The dividers along the focused pane's sides are in the accent colour, as far as each side goes (in a 2x2 grid you can see which of the two panes along a long line has focus), the rest muted. With two panes the one divider is the same either way, so where the focused pane's side meets the window's edge a short accent bracket, two rows long, turns from the divider along the edge into the focused pane (not along a top or bottom tab strip's hairline, which is already a line there). One pane, or a zoomed one, still draws no lines; floating panes keep their frame; the bell's flash is unchanged.
+- **No strip of window background down the sides behind an editor.** A program that paints its own background (an editor's colour scheme) painted its cells opaque, while the 4 pt side padding stayed the window's translucent background: with `bg_opacity` below 1 that was a band of blurred desktop down each side, which read as a border. The background of the grid's first and last columns now runs on through the side padding to the window's edges; selections and search matches stay in their cells.
+
+## [3.18.1] — 2026-12-05
+
+### Fixed
+
+- **One pane, one border.** A tab showing a single pane drew the accent border round it whenever the window had the keyboard. Under a window manager that outlines the focused window (Tatami, on Linux and on macOS) that made two lines a padding's width apart, which read as a doubled border, and with nothing else in the tab Ply's line told you nothing. A lone tiled pane, zoomed ones included, now draws no border, focused or not; two or more panes, or a pane beside a visible float, keep the accent and muted lines as before, and floating panes keep theirs. The bell's visual flash is unchanged: it was always its own frame on the window's edges, so it still shows with one pane (`[bell] visual` now says "flash a border round the window", which is what it did).
+
+## [3.18.0] — 2026-12-05
+
+### Changed
+
+- **Ply's folder is always `~/.klugutils/data/ply`.** Ply used it only once it existed and fell back to `~/.ply` otherwise, which left machines half in one folder and half in the other. Now ply, plyd and ply-ai never look at `~/.ply` to decide where their files are (`PLY_STATE_DIR`, `XDG_DATA_HOME`, `PLY_CONFIG` and `XDG_RUNTIME_DIR` still come first); on a Mac whose `~/.ply` was never moved they start on the new, empty folder and say once, on the terminal and in plyd's log, `ply: your files are still in <the old folder>; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`. The pre-1.2 move of `~/.pyre` to `~/.ply` at start is gone.
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.ply` is a real folder (a symlink to the new one, as the move left it, is fine) and `~/.klugutils/data/ply` is missing (`PLY_STATE_DIR` and `XDG_DATA_HOME` unset): that folder was never moved, and this build would not read it. `scripts/test-migrate.sh` checks the refusals in a scratch HOME in seconds, with no build; `scripts/test-adopt-old.sh` loses its two `--migrate` cases.
+
+### Fixed
+
+- **Closing a tab from the sidebar leaves the sidebar up.** ⌘t `x` (Ctrl+t `x` in the zellij preset) closed the highlighted tab and the sidebar with it, so closing several tabs meant ⌘t again for each; Backspace already kept it up. Every close now does: the highlight moves to the tab that took the closed one's place (the one before it, when it was the last, rather than on to the next session's first tab), so `x x x` closes three tabs, a busy one still after `y`, and Esc closes the sidebar. Each close waits until the sidebar has seen the last one gone and knows what runs in the tab that slid into its place, so a held or typed-ahead `x` never closes a running program without asking. Closing this window's only tab works as before: a fresh tab takes its place and the sidebar closes. The other tab keys (new, rename, move, go to a tab) are unchanged.
+
 ## [3.17.1] — 2026-12-03
 
 ### Fixed

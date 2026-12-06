@@ -648,8 +648,8 @@ request timing out meanwhile. `checkpoint` is an alias of `profile` and
 ## IPC
 
 Socket: `$TATAMI_SOCK`, else `$XDG_RUNTIME_DIR/tatami/sock`, else
-`~/.klugutils/data/tatami/run/sock` once that folder exists, else
-`~/.tatami/run/sock` (klug-paths' `tatami_run_dir`, which Pluck uses
+`~/.klugutils/data/tatami/run/sock`, never the old `~/.tatami/run/sock`
+(klug-paths' `tatami_run_dir`, which Pluck uses
 to find it too). Directory 0700, socket 0600, and the peer's uid
 must equal the daemon's. A stale socket is detected by connecting.
 Frames are `u32` little-endian length + JSON, capped at 16 MiB.

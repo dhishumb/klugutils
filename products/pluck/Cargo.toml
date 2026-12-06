@@ -1,6 +1,6 @@
 [package]
 name = "pluck"
-version = "3.38.4"
+version = "3.44.2"
 edition = "2024"
 build = "build.rs"
 description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Yoink's passwords, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS and Linux X11; Windows compiles)"
@@ -25,12 +25,15 @@ global-hotkey = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Where each klugutils product keeps its files (Pluck's own, Ermine's socket
 # and extras.toml, the shared recovery.pub) and the Keychain account rule:
-# ~/.klugutils/data/<t> once it exists, else the old folder.
+# ~/.klugutils/data/<t>.
 klug-paths = { path = "../../shared/klug-paths" }
 raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
 sha2 = "0.11"
+# Display widths for the text results' tables (3.44.0): a CJK character
+# takes two columns. Already in the build under egui's text layout.
+unicode-width = "0.2"
 zeroize = "1.9"
 
 # The Keychain (macOS) and the Credential Manager (Windows), through one

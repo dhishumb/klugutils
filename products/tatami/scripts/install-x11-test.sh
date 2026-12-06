@@ -5,8 +5,9 @@
 #   1. a first install: binaries and config, and no tatamid started;
 #   2. the X session (here: this script, as ~/.xinitrc would) starts the
 #      installed tatamid, with two terminals on two workspaces;
-#   3. --migrate while it runs: exit 75, nothing moved or installed, the
-#      window manager untouched;
+#   3. --migrate while it runs: it has ended (klugutils tag last-migrate),
+#      so exit 1 with the pointer line, nothing installed, the window
+#      manager untouched;
 #   4. --upgrade with a changed build, from an environment without the
 #      session's XDG_RUNTIME_DIR: swapped in place (same pid, the new
 #      file, both windows where they were);
@@ -89,7 +90,7 @@ step "1. first install"
 install_sh --
 [[ "$RC" == "0" ]] && ok "exits 0" || die "first install exited $RC"
 [[ -x "$BIN_DIR/tatamid" && -x "$BIN_DIR/tatami" ]] && ok "installed tatamid and tatami" || die "binaries missing"
-[[ -f "$HOME/.config/tatami/config.toml" ]] && ok "seeded the config" || die "no config"
+[[ -f "$KLUG_HOME/data/tatami/config/config.toml" ]] && ok "seeded the config" || die "no config"
 grep -q "X session starts tatamid" "$SCR/out.log" && ok "says the X session starts it" || die "no next steps"
 [[ -z "$(pgrep -u "$me" -x tatamid | while read -r p; do [[ "$(readlink /proc/"$p"/exe)" == "$BIN_DIR/tatamid"* ]] && echo "$p"; done)" ]] \
     && ok "started no tatamid" || die "the installer started a tatamid"
@@ -107,9 +108,8 @@ bins_before="$(sha "$BIN_DIR/tatamid") $(sha "$BIN_DIR/tatami")"
 
 step "3. --migrate while it runs"
 install_sh -- --migrate
-[[ "$RC" == "75" ]] && ok "exits 75 (waiting)" || die "--migrate exited $RC"
-grep -q "Nothing moved, nothing installed" "$SCR/out.log" && ok "says nothing moved and why" || die "no reason"
-[[ ! -e "$KLUG_HOME/data/tatami" && -d "$HOME/.config/tatami" ]] && ok "the folders stayed" || die "something moved"
+[[ "$RC" == "1" ]] && ok "exits 1" || die "--migrate exited $RC"
+grep -qxF "tatami: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main." "$SCR/out.log" && ok "says it has ended, with the pointer" || die "no pointer line"
 [[ "$(sha "$BIN_DIR/tatamid") $(sha "$BIN_DIR/tatami")" == "$bins_before" ]] && ok "the binaries stayed" || die "binaries changed"
 kill -0 "$WM" && ok "the window manager runs on (pid $WM)" || die "the window manager is gone"
 

@@ -146,6 +146,13 @@ pub trait Probe {
         Reset::Unchanged("no tccutil here".to_string())
     }
 
+    /// Tells LaunchServices about an app (`lsregister -f <app>`): tccutil
+    /// finds an app by its bundle id through it, and an app launchd starts
+    /// by its executable may never have been seen.
+    fn register_app(&self, _app: &Path) -> Result<()> {
+        Err("no LaunchServices here".to_string())
+    }
+
     /// Opens System Settings on Privacy & Security → Accessibility.
     fn open_accessibility_settings(&self) -> Result<()> {
         Err("no System Settings here".to_string())
@@ -206,6 +213,107 @@ pub trait Probe {
     /// 24.04.1 LTS`); None when it can't be read.
     fn os_version(&self) -> Option<String> {
         None
+    }
+
+    // ------------------------------------------------ klug check and its
+    // repairs (src/check.rs). The defaults know only what `processes`
+    // knows and change nothing.
+
+    /// This user's processes, each with its executable's full path:
+    /// macOS's `ps` gives it; Linux's `/proc/<pid>/exe`, which ends in
+    /// ` (deleted)` once the file it ran was replaced, and the working
+    /// folder (`/proc/<pid>/cwd`). None when they can't be listed.
+    fn own_processes(&self) -> Option<Vec<Running>> {
+        Some(
+            self.processes()?
+                .into_iter()
+                .map(|p| Running {
+                    pid: p.pid,
+                    started: p.started,
+                    exe: p.exe,
+                    cwd: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// [`Probe::ask`] with its own bound: the output when `argv` exited 0
+    /// within `limit`, else None (a stuck product never holds klug).
+    fn ask_within(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        _limit: std::time::Duration,
+    ) -> Option<String> {
+        self.ask(argv, env)
+    }
+
+    /// Whether this user may add and remove entries in `dir` (access(2):
+    /// nothing is written).
+    fn writable(&self, dir: &Path) -> bool {
+        crate::util::writable(dir)
+    }
+
+    /// Renames `from` to `to`, on one disk only (never a copy): Err says
+    /// why not, [`OTHER_DISK`] when they are on different disks.
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        rename_same_disk(from, to)
+    }
+
+    /// Runs a product's own command that acts (`kludge server restart`,
+    /// `pluck daemon restart`, `ermine-cli call quit`) with `env` over
+    /// klug's environment, bounded by `limit`: its output when it exited 0.
+    /// klug sends no signal of its own to any product.
+    fn run_bounded(
+        &self,
+        _argv: &[String],
+        _env: &[(String, String)],
+        _limit: std::time::Duration,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Waits up to `limit` for the processes `pids` to be gone (nothing is
+    /// sent to them): whether every one went.
+    fn wait_gone(&self, _pids: &[u32], _limit: std::time::Duration) -> bool {
+        false
+    }
+
+    /// Starts `prog` with `args` in its own session, its output nowhere,
+    /// `env` over klug's environment: it outlives klug.
+    fn start(&self, _prog: &Path, _args: &[String], _env: &[(String, String)]) -> Result<()> {
+        Err("nothing is started here".to_string())
+    }
+}
+
+/// A process of this user's, as [`Probe::own_processes`] sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub pid: u32,
+    /// Unix seconds; 0 when unknown.
+    pub started: i64,
+    /// Its executable's full path (Linux: may end in [`DELETED`]).
+    pub exe: String,
+    /// Its working folder, where cheap to know (Linux).
+    pub cwd: Option<std::path::PathBuf>,
+}
+
+/// What Linux appends to `/proc/<pid>/exe` once the file is gone.
+pub const DELETED: &str = " (deleted)";
+
+/// [`Probe::rename`]'s answer when the two places are on different disks.
+pub const OTHER_DISK: &str = "on another disk";
+
+/// A rename on one disk: refuses to replace anything, and says
+/// [`OTHER_DISK`] for EXDEV.
+pub fn rename_same_disk(from: &Path, to: &Path) -> Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(format!("{} is already there", to.display()));
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Err(OTHER_DISK.to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -913,6 +1021,17 @@ impl Probe for System {
         }
     }
 
+    fn register_app(&self, app: &Path) -> Result<()> {
+        Self::launchd_allowed()?;
+        let mut cmd = Command::new(LSREGISTER);
+        cmd.arg("-f").arg(app);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(30)) {
+            Ok((true, _)) => Ok(()),
+            Ok((false, t)) => Err(format!("lsregister: {}", t.trim())),
+            Err(e) => Err(format!("lsregister: {e}")),
+        }
+    }
+
     fn open_accessibility_settings(&self) -> Result<()> {
         Self::launchd_allowed()?;
         let status = Command::new("/usr/bin/open")
@@ -1062,6 +1181,93 @@ impl Probe for System {
         }
     }
 
+    fn own_processes(&self) -> Option<Vec<Running>> {
+        // SAFETY: a plain call.
+        let uid = unsafe { libc::getuid() };
+        if cfg!(target_os = "linux") {
+            return Some(proc_own(uid));
+        }
+        let mut cmd = Command::new("/bin/ps");
+        cmd.args(["-x", "-U", &uid.to_string(), "-o", "pid=,etime=,comm="]);
+        match crate::util::capture(cmd, std::time::Duration::from_secs(10)) {
+            Ok((true, text)) => Some(
+                parse_ps(&text, crate::util::now_secs())
+                    .into_iter()
+                    .map(|p| Running {
+                        pid: p.pid,
+                        started: p.started,
+                        exe: p.exe,
+                        cwd: None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn ask_within(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        let (prog, args) = argv.split_first()?;
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        match crate::util::capture(cmd, limit) {
+            Ok((true, text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn run_bounded(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        self.ask_within(argv, env, limit)
+    }
+
+    fn wait_gone(&self, pids: &[u32], limit: std::time::Duration) -> bool {
+        let alive = |pid: u32| {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        };
+        let start = std::time::Instant::now();
+        while pids.iter().any(|p| alive(*p)) && start.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        !pids.iter().any(|p| alive(*p))
+    }
+
+    fn start(&self, prog: &Path, args: &[String], env: &[(String, String)]) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // As Ermine's `start_ermine`: no inherited bundle id.
+            .env_remove("__CFBundleIdentifier");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn()
+            .map(drop)
+            .map_err(|e| format!("{}: {e}", prog.display()))
+    }
+
     fn os_version(&self) -> Option<String> {
         if cfg!(target_os = "macos") {
             let out = Command::new("/usr/bin/sw_vers")
@@ -1171,6 +1377,9 @@ pub fn parse_os_release(text: &str) -> Option<String> {
     get("PRETTY_NAME").or_else(|| Some(format!("{} {}", get("NAME")?, get("VERSION_ID")?)))
 }
 
+/// LaunchServices' own registration tool (Ermine's installer uses it too).
+pub const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
+
 /// System Settings' Accessibility pane.
 pub const ACCESSIBILITY_PANE: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
@@ -1194,6 +1403,55 @@ pub fn tccutil_result(ok: bool, text: &str) -> Reset {
             t.to_string()
         })
     }
+}
+
+/// Linux: this user's processes from /proc: the executable as the kernel
+/// names it (` (deleted)` kept), the working folder, and when each started
+/// (`stat`'s start time after `/proc/stat`'s boot time).
+fn proc_own(uid: u32) -> Vec<Running> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let boot = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("btime "))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+    // SAFETY: a plain call.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as i64;
+    let mut v: Vec<Running> = dir
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            if e.metadata().ok()?.uid() != uid {
+                return None;
+            }
+            let exe = std::fs::read_link(e.path().join("exe")).ok()?;
+            let started = std::fs::read_to_string(e.path().join("stat"))
+                .ok()
+                .and_then(|s| {
+                    // The fields after `(comm)`: state is the 3rd field,
+                    // starttime the 22nd.
+                    let rest = &s[s.rfind(')')? + 2..];
+                    rest.split_whitespace().nth(19)?.parse::<i64>().ok()
+                })
+                .filter(|_| boot > 0)
+                .map(|ticks| boot + ticks / hz)
+                .unwrap_or(0);
+            Some(Running {
+                pid,
+                started,
+                exe: exe.to_string_lossy().into_owned(),
+                cwd: std::fs::read_link(e.path().join("cwd")).ok(),
+            })
+        })
+        .collect();
+    v.sort_by_key(|r| r.pid);
+    v
 }
 
 /// Linux: the pids whose executable is `exe` (`/proc/<pid>/exe`; a binary

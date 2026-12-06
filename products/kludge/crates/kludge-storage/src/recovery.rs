@@ -3,8 +3,7 @@
 //! after the Keychain item is lost) for whoever holds the age secret.
 //!
 //! - **The recipient** (`age1...`, the public half) is read from the file
-//!   `$DHISHUMB_RECOVERY_PUB` names, else `~/.klugutils/recovery.pub` when
-//!   it exists, else `$HOME/.config/dhishumb/recovery.pub`
+//!   `$DHISHUMB_RECOVERY_PUB` names, else `~/.klugutils/recovery.pub`
 //!   ([`recipient_path`]) - honoured in every build: it is a public key. A
 //!   test process reads neither ([`recipient_path`] answers `None` there),
 //!   and the functions below take the path, so tests hand theirs in.
@@ -35,7 +34,8 @@ use crate::key::{DbKey, KeyProvider, account_for, data_dir_of, keychain_unavaila
 /// The variable naming the recipient file (tests, scratch runs).
 pub const RECOVERY_PUB_ENV: &str = "DHISHUMB_RECOVERY_PUB";
 
-/// The recipient file under `$HOME`.
+/// The recipient file under `$HOME` before the move (`klug migrate`
+/// copies it to `~/.klugutils/recovery.pub`); no longer read.
 pub const RECOVERY_PUB_HOME: &str = ".config/dhishumb/recovery.pub";
 
 /// The sealed key's file name in the data dir.
@@ -46,7 +46,7 @@ pub const SIDECAR_NAME: &str = "db-key.age.recipient";
 
 /// `db seal` (not `--check`) with no recovery key configured: exit 1.
 pub const SEAL_NO_RECOVERY_KEY: &str =
-    "kludge: db seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)";
+    "kludge: db seal: no recovery key (put its public half in ~/.klugutils/recovery.pub)";
 
 /// `db recover` while a server answers: exit 1.
 pub const RECOVER_NEEDS_SERVER_STOPPED: &str =
@@ -87,8 +87,7 @@ pub fn sidecar_path(db: &Path) -> PathBuf {
 
 /// Where this process reads the recipient from: `$DHISHUMB_RECOVERY_PUB`
 /// when set (an empty value: none), else (8.8.0, klug-paths'
-/// `recovery_pub`) `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`)
-/// when that file exists, else `$HOME/.config/dhishumb/recovery.pub` -
+/// `recovery_pub`) `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`) -
 /// except in a test process, which gets none: a test hands its recipient
 /// path in, so an exported variable can't seal a test key to the owner's
 /// real recipient (7.4.0).

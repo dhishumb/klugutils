@@ -25,11 +25,14 @@
 #     data folder as it was (vault.yoink un-renamed; the files the failed
 #     run made are kept in the backup folder it names), and exits non-zero:
 #     the yoink you had (1.2.0 in ~/.cargo/bin) runs as before.
-#   --migrate  once per machine (klug migrate runs it): first renames
-#     ~/.yoink to ~/.klugutils/data/yoink and points a vault_path / db_path
-#     in config.toml that named the old folder at the new one; then as
-#     --upgrade. A failure also renames the folder back. Run again, it is
-#     --upgrade.
+#   --migrate  ended: it refuses at once, changing nothing, and says
+#     "yoink: moving files from the old folder ended with klugutils tag
+#     last-migrate. Check out that tag, run ./klug update there, then come
+#     back to main."
+#
+# Every mode refuses the same way, changing nothing, while ~/.yoink is a
+# real folder (a symlink there is a moved one) and ~/.klugutils/data/yoink
+# is missing (YOINK_DIR unset).
 #
 # Knobs:
 #   PREFIX=dir / BIN_DIR=dir      where yoink goes (default ~/.local/bin)
@@ -46,7 +49,7 @@
 #                                 (default ~/.cargo; never $CARGO_HOME)
 # For the installer's own tests (never for an install):
 #   YOINK_INSTALL_FAIL_AT=stage|backup|migrate|unlock|swap|check
-#   KLUG_MIGRATE_FAIL_AFTER=rename|install   (--migrate)
+#   KLUG_GUARD_ONLY=1   stop after the old-folder check ("yoink: layout ok")
 
 set -euo pipefail
 
@@ -54,7 +57,7 @@ MODE="install"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="install" ;;
-        --migrate) MODE="migrate" ;;
+        --migrate) MIGRATE_ASKED=1 ;;
         -h|--help)
             sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
             exit 0
@@ -65,6 +68,14 @@ for arg in "$@"; do
             ;;
     esac
 done
+
+# Moving yoink's folder out of ~/.yoink has ended (klugutils tag
+# last-migrate): --migrate refuses before anything is touched.
+MIGRATE_ENDED="yoink: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+if [[ "${MIGRATE_ASKED:-0}" == "1" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -98,6 +109,19 @@ if [[ "$SCRATCH" == "1" ]]; then
     info "KLUG_SCRATCH=1: scratch install into HOME=$HOME (ad-hoc signing)"
 fi
 
+# A ~/.yoink never moved (a real folder, and no data/yoink): this yoink
+# would not read it, so nothing is built or installed. A symlink there is
+# a moved one; YOINK_DIR puts the vault elsewhere.
+OLD_DIR="${HOME%/}/.yoink"
+KLUG_ROOT="${KLUG_HOME:-${HOME%/}/.klugutils}"
+NEW_DIR="${KLUG_ROOT%/}/data/yoink"
+if [[ -z "${YOINK_DIR:-}" ]] \
+    && [[ -d "$OLD_DIR" && ! -L "$OLD_DIR" && ! -e "$NEW_DIR" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+if [[ "${KLUG_GUARD_ONLY:-}" == "1" ]]; then echo "yoink: layout ok"; exit 0; fi
+
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="${BIN_DIR:-$PREFIX/bin}"
 BIN="$BIN_DIR/yoink"
@@ -113,16 +137,11 @@ ACTIVE=0          # something changed: a failure rolls back
 STAGED=0          # yoink.new is ours
 HAD_BIN=0         # there was a yoink in BIN_DIR before (now yoink.prev)
 SWAPPED=0         # the new binary is in place
-MOVED=0           # --migrate renamed OLD_DIR to NEW_DIR
-CONFIG_SAVED=0    # --migrate rewrote config.toml (original in the backup)
-MADE=()           # folders --migrate made (removed on the way back when empty)
 BACKUP=""         # the backup folder
 DATA_DIR=""       # the data folder, as the new build sees it
 HAD_DATA=0        # it existed, and is in the backup
 LEGACY=""         # a 1.x vault outside the data folder
 LEGACY_KEPT_BEFORE=0  # its .pre-2.0.0 existed before this run
-OLD_DIR=""
-NEW_DIR=""
 
 fail() {
     warn "install failed: $*"
@@ -131,11 +150,6 @@ fail() {
 fail_at() {
     if [[ "${YOINK_INSTALL_FAIL_AT:-}" == "$1" ]]; then
         fail "YOINK_INSTALL_FAIL_AT=$1 (failing on purpose)"
-    fi
-}
-migrate_fail_after() {
-    if [[ "$MODE" == "migrate" && "${KLUG_MIGRATE_FAIL_AFTER:-}" == "$1" ]]; then
-        fail "KLUG_MIGRATE_FAIL_AFTER=$1 (failing on purpose)"
     fi
 }
 
@@ -162,7 +176,7 @@ rollback() {
         else
             warn "could not restore $DATA_DIR: the backup is $BACKUP/data, copy it back by hand"
         fi
-    elif [[ "$HAD_DATA" == "0" && -n "$DATA_DIR" && -d "$DATA_DIR" && -n "$BACKUP" && "$MOVED" == "0" ]]; then
+    elif [[ "$HAD_DATA" == "0" && -n "$DATA_DIR" && -d "$DATA_DIR" && -n "$BACKUP" ]]; then
         # There was no folder before; one made by the failed run goes aside.
         mv "$DATA_DIR" "$BACKUP/failed" 2>/dev/null
     fi
@@ -174,25 +188,6 @@ rollback() {
             rm -f "$LEGACY.pre-2.0.0"
         fi
     fi
-    # --migrate: the folder goes back where it was.
-    if [[ "$MOVED" == "1" ]]; then
-        if [[ -e "$OLD_DIR" ]]; then
-            warn "could not move $NEW_DIR back: $OLD_DIR exists again; move it by hand"
-        elif mv "$NEW_DIR" "$OLD_DIR"; then
-            info "moved $NEW_DIR back to $OLD_DIR"
-            if [[ "$CONFIG_SAVED" == "1" ]]; then
-                cp -p "$BACKUP/config.toml" "$OLD_DIR/config.toml" && info "restored $OLD_DIR/config.toml"
-            fi
-        else
-            warn "could not move $NEW_DIR back to $OLD_DIR; do it by hand"
-        fi
-    fi
-    local i
-    for (( i=${#MADE[@]}-1; i>=0; i-- )); do
-        if [[ -z "$(find "${MADE[$i]}" -type f -print -quit 2>/dev/null)" ]]; then
-            rm -rf "${MADE[$i]}"
-        fi
-    done
     if [[ -n "$BACKUP" ]]; then
         if [[ -e "$BACKUP/failed" ]]; then
             warn "the backup and what the failed run made are kept in $BACKUP"
@@ -256,54 +251,6 @@ version_out="$("$NEW_BIN" --version 2>&1)" || fail "\`$NEW_BIN --version\` did n
 ok "staged $NEW_BIN ($version_out)"
 fail_at stage
 
-# --- 1'. --migrate: the folder move ------------------------------------------
-if [[ "$MODE" == "migrate" ]]; then
-    OLD_DIR="${HOME%/}/.yoink"
-    KLUG_ROOT="${KLUG_HOME:-${HOME%/}/.klugutils}"
-    KLUG_ROOT="${KLUG_ROOT%/}"
-    NEW_DIR="$KLUG_ROOT/data/yoink"
-    if [[ -n "${YOINK_DIR:-}" ]]; then
-        fail "YOINK_DIR is set ($YOINK_DIR): the vault lives where it names; --migrate moves only ~/.yoink"
-    fi
-    if [[ "$SCRATCH" != "1" ]] && pgrep -x yoink >/dev/null 2>&1; then
-        fail "yoink is running; quit it first (it would write the vault back to $OLD_DIR)"
-    fi
-    if [[ -d "$NEW_DIR" ]]; then
-        if [[ -d "$OLD_DIR" && -z "$(find "$OLD_DIR" \( -type f -o -type l \) -print -quit 2>/dev/null)" ]]; then
-            rm -rf "$OLD_DIR" && info "removed the empty leftover $OLD_DIR"
-        elif [[ -e "$OLD_DIR" ]]; then
-            fail "both $OLD_DIR and $NEW_DIR exist; nothing moved. Merge by hand, then run again"
-        fi
-        ok "already migrated: $NEW_DIR"
-    else
-        BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/yoink-install.XXXXXX")"
-        for d in "$KLUG_ROOT" "$KLUG_ROOT/data"; do
-            if [[ ! -d "$d" ]]; then
-                (umask 077; mkdir -p "$d") || fail "could not make $d"
-                MADE+=("$d")
-            fi
-        done
-        if [[ -e "$OLD_DIR" ]]; then
-            mv "$OLD_DIR" "$NEW_DIR" || fail "could not rename $OLD_DIR to $NEW_DIR"
-            MOVED=1
-            ok "moved $OLD_DIR → $NEW_DIR"
-            # A vault_path / db_path inside the old folder follows it.
-            if [[ -f "$NEW_DIR/config.toml" ]] && grep -qF "$OLD_DIR/" "$NEW_DIR/config.toml"; then
-                cp -p "$NEW_DIR/config.toml" "$BACKUP/config.toml"
-                CONFIG_SAVED=1
-                OLD_P="$OLD_DIR/" NEW_P="$NEW_DIR/" perl -pi -e 's/\Q$ENV{OLD_P}\E/$ENV{NEW_P}/g if /^\s*(vault_path|db_path)\s*=/' "$NEW_DIR/config.toml" \
-                    || fail "could not rewrite $NEW_DIR/config.toml"
-                ok "pointed config.toml at $NEW_DIR"
-            fi
-        else
-            (umask 077; mkdir "$NEW_DIR") || fail "could not make $NEW_DIR"
-            MADE+=("$NEW_DIR")
-            info "no $OLD_DIR; made $NEW_DIR for a vault to come"
-        fi
-        migrate_fail_after rename
-    fi
-fi
-
 # --- 2. where the vault is, as the new build sees it; the backup ------------
 where_out="$("$NEW_BIN" store where 2>&1)" || { printf '%s\n' "$where_out" | sed 's/^/    /' >&2; fail "\`yoink store where\` did not run"; }
 field() { printf '%s\n' "$where_out" | sed -n "s/^$1: //p" | head -1; }
@@ -312,10 +259,6 @@ STATE="$(field state)"
 LEGACY_NOW="$(field legacy)"
 [[ -n "$DATA_DIR" ]] || fail "the new build names no data folder"
 info "the vault: $(field db) ($STATE; key account $(field account))"
-if [[ "$MODE" == "migrate" && -d "$NEW_DIR" ]]; then
-    [[ "$(cd "$DATA_DIR" 2>/dev/null && pwd -P)" == "$(cd "$NEW_DIR" && pwd -P)" ]] \
-        || fail "the new build reads its vault from $DATA_DIR, not $NEW_DIR"
-fi
 if [[ "$STATE" == "legacy" && "$SCRATCH" != "1" ]] && pgrep -x yoink >/dev/null 2>&1; then
     fail "yoink is running; quit it first (a running 1.x yoink would write vault.yoink back after the migration)"
 fi
@@ -368,7 +311,6 @@ mv -f "$NEW_BIN" "$BIN"
 SWAPPED=1
 ok "installed $BIN"
 fail_at swap
-migrate_fail_after install
 
 # --- 6. tighten: the data folder 0700, its files 0600 -----------------------
 if [[ -d "$DATA_DIR" ]]; then
@@ -422,11 +364,7 @@ case ":${PATH}:" in
     *) warn "$BIN_DIR is not on your PATH. Add it: export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
 echo
-if [[ "$MODE" == "migrate" && "$MOVED" == "1" ]]; then
-    bold "yoink installed ($version_out); its vault is now in $NEW_DIR."
-else
-    bold "yoink installed ($version_out)."
-fi
+bold "yoink installed ($version_out)."
 if [[ -n "$LEGACY" ]]; then
     echo "The 1.x vault stays where it was, renamed: $LEGACY.pre-2.0.0"
 fi

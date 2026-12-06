@@ -360,7 +360,12 @@ impl Shell {
     /// `auto_save.session` with `auto_save.interval`: write `_autosave` when the open
     /// tabs changed since the last write.
     pub(super) fn autosave_tick(&mut self, now: Instant) {
-        if !self.core.config.get_bool("auto_save.session") || self.quitting {
+        // Before the first tabs opened (a hidden start that was never shown) there is
+        // nothing to save, and an empty `_autosave` would replace the session to restore.
+        if !self.core.config.get_bool("auto_save.session")
+            || self.quitting
+            || !self.initial_tabs_opened
+        {
             return;
         }
         let interval =
@@ -381,7 +386,10 @@ impl Shell {
     }
 
     pub(super) fn autosave_deadline(&self) -> Option<Instant> {
-        if !self.core.config.get_bool("auto_save.session") || self.quitting {
+        if !self.core.config.get_bool("auto_save.session")
+            || self.quitting
+            || !self.initial_tabs_opened
+        {
             return None;
         }
         let interval =

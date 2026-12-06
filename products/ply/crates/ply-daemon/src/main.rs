@@ -11,6 +11,7 @@ mod connection;
 mod handoff;
 mod keystore;
 mod mux;
+mod notices;
 mod pty_adopt;
 mod secret_service;
 mod shell_integration;
@@ -110,8 +111,8 @@ async fn stop(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     saved.store(true, Ordering::SeqCst);
 }
 
-/// The AI sidecar's hand-offs in `run/` in ply's folder (`~/.ply/run`
-/// before a migrate): `ctx-<pane>.txt` (a pane's
+/// The AI sidecar's hand-offs in `run/` in ply's folder
+/// (`~/.klugutils/data/ply/run`): `ctx-<pane>.txt` (a pane's
 /// last screenful) and `ai-diff-*.patch`. They used to stay forever; now
 /// nothing older than `max_age` does. A cold start clears them all (no
 /// sidecar that reads one survived); a running daemon sweeps every few
@@ -246,6 +247,11 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tokio=warn")),
         )
         .init();
+    // Files never moved to ~/.klugutils/data/ply: say where they are, and
+    // carry on with the new folder (nothing is moved here).
+    if let Some(line) = ply_config::paths::unmigrated_line() {
+        tracing::warn!("{line}");
+    }
 
     // A reboot, `ply checkpoint --stop` or a plain `pkill plyd` all
     // arrive as SIGTERM: save every session's layout first so nothing

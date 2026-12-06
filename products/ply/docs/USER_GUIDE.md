@@ -20,6 +20,7 @@ first. Everything here assumes plyterm 1.5.0 or newer.
 - [Selecting and yanking](#selecting-and-yanking)
 - [Reading diffs](#reading-diffs)
 - [Shell integration](#shell-integration)
+- [Finished-task notices](#finished-task-notices)
 - [The command palette](#the-command-palette)
 - [The AI sidecar](#the-ai-sidecar)
 - [Configuration recipes](#configuration-recipes)
@@ -51,11 +52,14 @@ What the installer does:
 
 - copies `plyterm`, `plyd`, `ply-ai` to `~/.local/bin/` (`PREFIX=` to
   change), and warns if that directory is not on your `PATH`;
-- on macOS, signs the binaries with a local self-signed certificate
-  so Documents / Downloads permission grants survive upgrades (one
-  password prompt the first time; `PLY_SKIP_CODESIGN=1` skips), and
-  installs `/Applications/Plyterm.app` for the Dock (`PLY_SKIP_MACAPP=1`
-  skips);
+- on macOS, builds `Plyterm.app` with ply, plyd and ply-ai inside,
+  signs it with a local self-signed certificate and puts it in
+  `/Applications` (`~/Applications` when that isn't writable);
+  `~/.local/bin/{ply,plyd,ply-ai}` become links into it. Programs in
+  your panes ask macOS for permissions as Plyterm, so a grant (Screen
+  Recording, Automation, Documents, …) is given once and survives
+  upgrades. `PLY_NO_APP=1` installs bare binaries instead;
+  `PLY_SKIP_CODESIGN=1` skips signing;
 - in full mode, creates `~/.ply/` with a starter `config.toml`.
   An existing config is never touched.
 
@@ -111,8 +115,8 @@ The same installer, with these differences:
   so does the installer's own output. With no display to open one on,
   it says which windows to close and reopen.
 - **A daemon that can't switch** (older than 2.0.0, or still running a
-  build older than the last install) makes `--upgrade` and `--migrate`
-  install nothing and exit 75, saying how many shells it holds. Restart
+  build older than the last install) makes `--upgrade` install nothing
+  and exit 75, saying how many shells it holds. Restart
   it when you're ready (`restart now` in the palette, or
   `kill -TERM <pid>`) and run the installer again.
 - **A desktop entry**, `~/.local/share/applications/plyterm.desktop`
@@ -381,6 +385,11 @@ in:
   key cancels`; only `y` closes it, and Enter, Esc or any other key
   keeps it. A tab at a prompt closes at once. Another session's only
   tab is refused (`that is its only tab; delete the session instead`).
+  The sidebar stays up after a close, the highlight on the tab that
+  took the closed one's place (or the one before it, if it was the
+  last), so `x x x` closes three tabs; Esc closes the sidebar. Closing
+  this window's only tab puts a fresh one in its place and closes the
+  sidebar, as before.
   On a session's row the same keys delete the session, after its own
   question (see [Working with sessions](#working-with-sessions)).
 - `r` renames the highlighted row in place, a tab or a session, any
@@ -757,6 +766,62 @@ history is part of the state, so `ply store export` carries it (see
 [the encrypted state](#the-encrypted-state-ply-store) for how an
 import treats it).
 
+## Finished-task notices
+
+Ply tells you when something happens in a pane you aren't looking at:
+a command finishes, or a program rings the bell or asks for you with a
+notification. "Not looking" means the pane is in another tab, in
+another session, or Ply's window doesn't have the keyboard. The pane
+in front of you never gets one.
+
+- **Marks.** The pane's tab gets a mark: a green **✓** when the command
+  exited 0, a red **✗** when it failed, a yellow **•** when a program
+  wants you. It shows on the tab in the tab bar (`tab_bar = "top"` or
+  `"bottom"`), on the tab's row in the ⌘t / ⌘s sidebar, and the
+  session's row there counts its tabs' marks ("✗ 2✓"). The corner badge,
+  bottom right, counts every mark in every session, whatever the tab
+  bar. A tab with several marked panes shows the most urgent (✗, then
+  •, then ✓); a newer mark on a pane replaces its older one. Looking at
+  the pane clears its mark: switch to its tab or session, or bring
+  Ply's window back to the front. Marks survive plyd's in-place
+  upgrades; they don't survive a restart.
+- **Desktop notices.** A command that ran at least `[notify]
+  min_seconds` (10) also puts up a notification: "✓ cargo test (3m
+  12s)" or "✗ cargo test — exit 1 (3m 12s)", under it "work · tab 2 ·
+  pane 1" (the tab's and pane's names when you gave them some). A bell
+  or a program's notification goes up whatever it took ("• Claude
+  Code", with the program's own text), at most once every 10 seconds
+  per pane. With several Ply windows open, one shows it. On macOS it is
+  `osascript`'s notification, which Notification Center files under
+  Script Editor: macOS may ask once whether Script Editor may send
+  notifications. On Linux it is `notify-send`, when installed; without
+  it there are only the marks.
+
+Where they come from:
+
+- **Commands:** the shell integration's prompt marks (`OSC 133`). A
+  shell without the integration gives no command marks.
+- **Programs:** the bell, `OSC 9` (iTerm2's notification), `OSC 777 ;
+  notify ; title ; body` (Ghostty's, rxvt's) and `OSC 99` (kitty's).
+  Panes say `TERM_PROGRAM=ghostty`, so Claude Code's default
+  notification channel picks Ghostty's, `OSC 777`: when it finishes or
+  waits for your permission or input in another tab, its tab gets a •
+  and the desktop says what it said.
+
+Not covered yet: a full-screen program that emits none of these (vim,
+a TUI that never rings) gets nothing when it goes quiet.
+
+```toml
+[notify]
+enabled = true       # marks and desktop notices; `notify off` in the palette
+min_seconds = 10     # a finished command goes to the desktop from this long
+desktop = true       # false: marks only
+sound = false        # the notification plays the system sound
+```
+
+`notify on` / `notify off` in the palette switches it and saves it to
+`config.toml`. Every window and plyd follow an edit within seconds.
+
 ## The command palette
 
 `⌘:` (`palette`) opens it; type a command and Enter. Esc cancels.
@@ -1038,10 +1103,21 @@ padding_y = 0   # the default: above and below it
 
 With `padding_y = 0` the first row starts at the window's top edge and
 the bottom keeps only what is left of a row (always less than one
-line). A pane's border sits outside its cells; where that would be
-off the window, at the top edge, it is drawn on the pane's own first
-pixel row instead, so panes stay told apart without giving up a row.
-Both are clamped to 0..64.
+line). Both are clamped to 0..64. A program that paints its own
+background (an editor with a theme) fills the side padding next to its
+first and last columns too, so it reaches the window's edges.
+
+Panes side by side or one above the other are told apart by one line
+between them, never two, and no line runs along the window's edges:
+the window's edge is the line there. The lines along the focused
+pane's sides are drawn in the accent colour (`border_active`), the
+rest muted (`border_inactive`); where the focused pane's side meets
+the window's edge, a short accent bracket turns from the line along
+that edge into the pane, so with two panes you can still tell which
+side has the keyboard. A tab showing one pane (a zoomed one too) draws
+no lines: there is nothing to tell it from, and a window manager that
+outlines the focused window draws the only line. Floating panes keep a
+frame of their own.
 
 ### Opaque window
 

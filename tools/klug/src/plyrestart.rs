@@ -2,8 +2,8 @@
 //!
 //! Ply's installer switches a running plyd to the new build in place (same
 //! pid, every shell kept). A plyd older than that, or already running a
-//! build older than the last install, can't be: `--migrate` (macOS and
-//! Linux) and `--upgrade` (Linux) then change nothing, exit 75 and print
+//! build older than the last install, can't be: `--upgrade` (Linux) then
+//! changes nothing, exits 75 and prints
 //! one `klug-signal: ply-restart-needed pid=… shells=… why=…` line
 //! (products/ply/scripts/install.sh, `klug_restart_signal`). klug reads
 //! that line, never the prose around it.
@@ -24,7 +24,7 @@
 //!    ([`crate::probe::Probe::ply_restart`]);
 //! 3. plyd up again, bounded, and `ply store status` open (a locked store
 //!    gets one `ply store unlock`);
-//! 4. the caller runs the refused step again (`--migrate`).
+//! 4. the caller runs the refused step again.
 //!
 //! klug never ends a shell without that typed yes: not at a terminal, on
 //! a no, or when klug itself runs in one of Ply's shells (the restart
@@ -413,11 +413,9 @@ fn restart(ctx: &Ctx, out: &mut dyn Write, s: &Step, r: &Refusal, again: &str) -
         Store::Open(what) => {
             writeln!(out, "  ok: plyd is up; the session state is open ({what})").map_err(w)?
         }
-        Store::Unknown(line) => writeln!(
-            out,
-            "  plyd is up; `ply store status` said: {line} (its --migrate checks the state again)"
-        )
-        .map_err(w)?,
+        Store::Unknown(line) => {
+            writeln!(out, "  plyd is up; `ply store status` said: {line}").map_err(w)?
+        }
         Store::Locked(why) => {
             writeln!(
                 out,
@@ -510,16 +508,43 @@ fn wait_up(
 /// A plyd other than `old` runs (macOS's `ps` names its path, Linux's only
 /// its name).
 fn new_plyd(ctx: &Ctx, plyd: &Path, old: u32) -> bool {
-    let want = plyd.display().to_string();
+    let real = plyd.canonicalize().ok();
     ctx.probe.processes().is_some_and(|ps| {
         ps.iter()
-            .any(|p| p.pid != old && (p.exe == want || p.exe == "plyd"))
+            .any(|p| p.pid != old && is_plyd(&p.exe, plyd, real.as_deref()))
     })
+}
+
+/// Whether a process started as `exe` runs the installed `plyd` (`real`:
+/// where its link leads). From Ply 3.20.0 on macOS, `~/.local/bin/plyd`
+/// is a link into Plyterm.app, and the reopened app's window starts the
+/// plyd beside its own executable, by that path.
+fn is_plyd(exe: &str, plyd: &Path, real: Option<&Path>) -> bool {
+    exe == "plyd" || Path::new(exe) == plyd || real.is_some_and(|r| Path::new(exe) == r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_apps_plyd_is_the_installed_one() {
+        let bin = Path::new("/Users/u/.local/bin/plyd");
+        let app = Path::new("/Applications/Plyterm.app/Contents/MacOS/plyd");
+        assert!(is_plyd("/Users/u/.local/bin/plyd", bin, Some(app)));
+        assert!(is_plyd(
+            "/Applications/Plyterm.app/Contents/MacOS/plyd",
+            bin,
+            Some(app)
+        ));
+        assert!(is_plyd("plyd", bin, None));
+        assert!(!is_plyd(
+            "/Applications/Plyterm.app/Contents/MacOS/plyd",
+            bin,
+            None
+        ));
+        assert!(!is_plyd("/tmp/target/debug/plyd", bin, Some(app)));
+    }
 
     #[test]
     fn the_installers_line_is_read_and_prose_is_not() {

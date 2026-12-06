@@ -174,7 +174,8 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `app/rows.rs` | (3.32.0) Big lists: `Rows` (an `Arc<Vec<Row>>` with a serial, derefs to `[Row]`), `RowsKey` (view, mode, query, the source's `rows_gen` stamp; `same_level`), `RowsCache` (`last` and the unfiltered `base`, `get`, `shown`, `put`, `built` for tests), `Want` (a big level's text waiting for its worker), `key_sample` (the key column over the 64 longest keys, `KEY_SAMPLE`), `grouped` (70,000), `BIG_LEVEL` (5,000), `FILTER_PAUSE` (60 ms) |
 | `app/jsonui.rs` | (3.19.0) A Kludge or HTTP detail's JSON, browsed, over `sources/http/jsonview.rs` (the pure part: `Doc::from_spans` finds `json::pretty`-format blocks in any detail's spans, `Folds`, `find`, `path`, `value` and `block_text` always masked, `folded_tail`): `sync_json` (rebuilt only when the body's fingerprint changes; a non-JSON body cached as such), `json_keys` (cursor, folds, find, `Ctrl+y` value, `Ctrl+p` path, `Ctrl+Shift+e`), `draw_json` (`show_rows`, a painted marker per object and array, `line_job`). 3.20.0: code too, over `Doc::code` (blocks folded by indentation, `lines_of`, `Folds::go`): `code_doc` (coloured once per body by `sources/kludge/code.rs`), a line-number gutter, the hit's line lit and centred, Shift with a move selects lines (`anchor`), `Ctrl+y` the lines, `Ctrl+p` `repo/path:line`, `Ctrl+c` the code, `code_to_kludge` (`Ctrl+Shift+e` at the cursor's line, the place picker), `step_hit` (`Alt+Down`/`Alt+Up`: the list's next or previous code hit). 3.21.0: any source's detail (`print`: the fingerprint, with `revealed`; no document for a hidden secret span that runs over lines), a text body that is JSON as a whole formatted once its fingerprint changes (`spans_of`, `http::json_text`), `json_to_kludge` from another source through Kludge's top (`View::open`, then the picker) |
 | `app/preview.rs` | (3.21.0) A code hit's preview beside the list: `PreviewState` (the hit under the cursor, its `Arc<code::Preview>`, rebuilt only when the hit or `has_lines` changes; `since`/`asked`: one `kg show` through `open_detail` after `REST` on a hit that `wants_lines`), `sync_preview`, `preview_rows` (narrow: the list's rows plus `PREVIEW_ROWS`; from `WIDE` points: at least `PREVIEW_ROWS`), `preview_split`, `draw_preview` (header, numbered coloured lines, the symbol's lines lit, `… N more lines`), `char_width` (a row's room in characters), `code_title` (the code view's header) |
-| `app/repos.rs` | (3.29.0) Repos in the panel: `repos_op` (Browser's `Browse … in Repos` row: the field's link), `open_repos_at` (enter Repos, descend to a target), `repos_chords` (`Ctrl+s` save, `Ctrl+c` copy, `Ctrl+p` link, `Ctrl+Backspace` forget a recent row; `Ctrl+g` on a Browser pull request row), `drive_repos` (a link's levels via `take_jump`, the save form via `take_form`), `handle_repo_save_keys` and `close_repo_save` (`Mode::RepoSave`: the search field is the destination; `repo_typed` holds what it held) |
+| `app/repos.rs` | (3.29.0) Repos in the panel: `repos_op` (Browser's `Browse … in Repos` row: the field's link), `open_repos_at` (enter Repos, descend to a target), `repos_chords` (`Ctrl+s` save, `Ctrl+c` copy, `Ctrl+p` link, `Ctrl+Backspace` forget a recent row; `Ctrl+g` on a Browser pull request row), `drive_repos` (a link's levels via `take_jump`, the save form via `take_form`), `handle_repo_save_keys` and `close_repo_save` (`Mode::RepoSave`: the search field is the destination; `repo_typed` holds what it held); unreleased: `Op::Fetch` (`fetch_op`), `/word` on the list (`repos_list_search`, `repos_list_descend`, `repos_search_from_list`, `repos_back_to_list`; decision 55) |
+| `app/textsearch.rs` | (3.41.0) A Google search as text in the panel: `open_text_results` (`Op::Results`: Browser's results level, the words in the field), `drive_text_results` (a search row's search without results: `take_fallback`, the page opened by `Op::Fallback`), `text_results_chords` (`Ctrl+c` copies the AI Overview). The source's side is `sources/browser/text.rs`: `State`, `Hit`/`Cited`/`Answer`, `parse_results`/`parse_summary` (Ermine 3.9's RPC `search.results` and `search.summary` through `ermine-cli call`), `run` (the worker: results, then the overview), `begin_text`/`drive_text` (Repos' rule: after `PAUSE`, one at a time, a newer text cancels), `text_rows`/`answer_rows` (3.44.0: the answer blocks' rows, the overview's row and its sources, the results), `text_op`/`text_keys`/`answer_detail`, `text_ready` (config `browser_search`, a Google engine, Ermine running and not without `search-results`). 3.44.0: `Block`/`Body` and `parse_answers` (Ermine 3.11's `answers`, read defensively; sent as `Done::Answers` before the results and again with the summary), `impl Hits for BrowserSource` (`text_preview`: the pane's content for a row, laid out for the pane's width; `by_width`, `stamp`), and `sources/browser/pane.rs` (display-width layout: `table` with `fit_columns`, `prose`, `list`, `facts`, `cut`, `wrap`; `plain` renders a preview as text for tests). `app/preview.rs` takes Browser as a hit source, keeps the pane's width in characters (`fit_preview`, `DEFAULT_COLS`) and rebuilds on `Hits::stamp` |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
 | `editing.rs`     | (3.19.0) The note editor's pure text operations on `(text, Sel)` in chars: `duplicate`, `delete_lines`, `move_lines`, `indent`/`outdent`, `newline` (keeps the indent), `toggle_marker` (bullet, box), `find_all`/`step`/`current`, `replace_one`/`replace_all`, `format_json` (through `http::json`), `line_text`, `status` |
 | `outside.rs`     | (3.19.0) Open in Kludge or the user's editor: `dir` (a verified `0700` `pluck-edit-<uid>`), `write_private` (`0600`, `create_new`), `pane_argv` (the editor, then a `.done` marker), `watch` (each save into the note; ends on the marker, `open -W` returning or `LONGEST`), `read_back`, `open_text_edit`, `remove_later`, `sweep` at daemon start |
@@ -194,7 +195,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$PLUCK_HOME`), `install` (records `autostart` in config.json, then writes and loads the plist; the registered path is the canonical binary, never the `~/.local/bin` symlink) / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`, `legacy_agent_loaded`; the `control_start/stop/restart` used by `pluck daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
 | `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.pluck/pluck.log`, appended (0600), every line timestamped to the ms; retention (a thread: at start, then every 5 min) trims `pluck.log` and `launchd.log` in place to the last hour, ERROR and panic records to 24 h, and deletes `*.log.N`; `flush()` before `_exit`/abort; `starts()` counts daemon starts for `status` |
 | `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files. 3.17.0: the key in the login keychain (`KEY_SERVICE` `dev.dhishumb.pluck`, account from `paths::key_account`): the `Vault` trait (`Keychain`, test fakes), `resolve` (every case: the item, the one-time move of `.key` proved against `probes` before deleting it, a fresh key only for an empty dir and only in `Mode::Owner`, closed with `no_item_line` / `wrong_item_line`, never a new key over data), `init`/`state`/`available`, `KeyState` (a `Debug` that hides the key), `PLUCK_TEST_KEY` (debug builds with `$PLUCK_HOME` only; 3.17.1: proved against the files like the Keychain's), `cfg(test)` fixed key; `parse_key` / `key_file_text` / `random_key`. 3.17.1: the data key's Keychain calls run with dialogs off (`SecKeychain::disable_user_interaction`, held for that call only) on a thread bounded by `QUIET_BOUND` (5 s; `bounded`/`bounded_for`); any failure is `KeyState::locked` (`LOCKED_LINE`, the Keychain's words in `why`); only `pluck store unlock` turns dialogs on (`allow_keychain_ui`); Secret values (service `Pluck`) are read as before; `closed_line` for the panel |
-| `recovery.rs`    | 3.17.0: the master recovery key (age X25519): `recipient_path` (`$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` when it exists, else `~/.config/dhishumb/recovery.pub`; a temp path under `cargo test`), `create_at` (create / rotate), `Status` (the shared `sealed`/`stale`/`none` shape, `line`), `seal_into`/`reseal`/`seal_on_start`, `unseal` (`UnsealError`) |
+| `recovery.rs`    | 3.17.0: the master recovery key (age X25519): `recipient_path` (`$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub`; a temp path under `cargo test`), `create_at` (create / rotate), `Status` (the shared `sealed`/`stale`/`none` shape, `line`), `seal_into`/`reseal`/`seal_on_start`, `unseal` (`UnsealError`) |
 | `transfer.rs`    | 3.17.0: `pluck store export` / `import`: the `PLUCK-EXPORT1` file (Argon2id `KDF` in the header, XChaCha20-Poly1305 with the header as AAD), `export`, `import` (staging dir, Secret values into the Keychain with undo, `--replace` keeps `before-import-<stamp>/` with `secret-values.json`), `Counts`, `SecretPlace` (`Here`), `FakeVault` for tests |
 | `storecli.rs`    | 3.17.0: `pluck doctor`, `pluck store export|import|seal|recover|forget-keychain`, `pluck recovery create|rotate|status` (the instance lock for import/recover, Kludge/Issei seal status by version, `status_lines` shared with Settings), `daemon_doctor`. 3.17.1: `store unlock` (one read with dialogs allowed, then one without: "Allow" is told from "Always Allow"), `store backup LABEL`, `doctor --json` (`DaemonSeen`, `read_daemon_doctor`), Ply's seal (`ply_seal_word`, `store status --json`'s `recovery` and `state` only), Ermine pending, each product's version, a closed Kludge or Issei store as its hint |
 | `backup.rs`      | 3.17.1: `pluck store backup LABEL` (the installer's `pre-<version>`): `take` copies the data files and the sealed key into `backup/<label>/` (0700/0600) via `.<label>.tmp`, encrypted files as they are (each proved with the key, `unreadable`), a plaintext one encrypted; `prune` keeps the newest `KEPT` (2); `valid_label` |
@@ -202,7 +203,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `settings_security.rs` | 3.17.0: Settings › Security: create / rotate (press twice) / status; the secret's masked view (`Ctrl+e`, `Ctrl+c` without history, cleared on close) |
 | `x11.rs`         | (3.38.0, Linux) One shared X connection (`with`, made again after an error): `pointer_and_monitors` (QueryPointer, RandR `GetMonitors`, the root as one monitor without them), `monitor_at` (pure), `xft_scale`/`xft_dpi`, `active_window` (the input focus, else `_NET_ACTIVE_WINDOW`), `window_class`/`parse_wm_class` (up the tree to a `WM_CLASS`), `activate` (`_NET_ACTIVE_WINDOW` from a pager), `viewable`, `take_focus` (raise and `SetInputFocus`), `modifiers_held`, `return_is_down`; `leave_fullscreen_for_launch` (a connection of its own on a thread, bounded by `fullscreen::BOUND`: the window before the panel leaves `_NET_WM_STATE_FULLSCREEN` before an app starts) |
 | `fullscreen.rs`  | (Linux) An app started from the panel must not open under a fullscreen window (dwm focuses it there, unseen): `verdict` (pure: only a managed, fullscreen window that is not the panel), `remove_request` (EWMH remove, source 2), `before_launch` (called by `apps::spawn_window` and the browser's `Spawn`; never fails a launch) |
-| `paths.rs`       | All persistence paths in the data folder: `$PLUCK_HOME`, else `~/.klugutils/data/pluck` once it exists, else `~/.pluck/` (3.34.0, through `shared/klug-paths`; a temp dir under `cargo test`); `KLUG_SCRATCH` / `klug_scratch` and `test_key_allowed` (3.34.0), `blobs/`, the socket name; `atomic_write` (tmp, 0600 even over a stale tmp → fsync → rename); 3.17.0: `create_private_dir` (0700), `tighten` (dirs 0700, files 0600), `default_dir`, `dir_tag` / `key_account` (the account rule; since 3.34.0 `klug_paths::key_account`: `db-key` for the old or the new real folder under the password database's home, no `PLUCK_HOME` or `KLUG_HOME`) |
+| `paths.rs`       | All persistence paths in the data folder: `$PLUCK_HOME`, else `~/.klugutils/data/pluck` whether or not it exists, never `~/.pluck/` (through `shared/klug-paths`; `unmigrated_line`, logged at start, names a `~/.pluck` that was never moved; a temp dir under `cargo test`); `KLUG_SCRATCH` / `klug_scratch` and `test_key_allowed` (3.34.0), `blobs/`, the socket name; `atomic_write` (tmp, 0600 even over a stale tmp → fsync → rename); 3.17.0: `create_private_dir` (0700), `tighten` (dirs 0700, files 0600), `default_dir`, `dir_tag` / `key_account` (the account rule; since 3.34.0 `klug_paths::key_account`: `db-key` for the old or the new real folder under the password database's home, no `PLUCK_HOME` or `KLUG_HOME`) |
 
 ## Key dependencies
 
@@ -260,19 +261,14 @@ cargo check --target x86_64-pc-windows-gnu
 ./scripts/audit.sh          # cargo audit --deny warnings; ignores only what .cargo/audit.toml lists, with a reason
 ```
 
-`./scripts/test-migrate-scratch.sh` (3.34.0, macOS GUI session) is the
-scratch-HOME test of `install.sh --migrate`: `KLUG_SCRATCH=1` (ad-hoc
-signing, no certificate, no launchctl, no `/Applications`), no
-`PLUCK_HOME`, a debug build on `PLUCK_TEST_KEY`, a short `/tmp/pkm.*`
-root (the socket's path must stay under 104 bytes) and the system's PATH
-only. It installs as today into `~/.pluck` with three items, fails
-`--migrate` on purpose after the rename and after the install
-(`KLUG_MIGRATE_FAIL_AFTER`) and checks each time that the folder, the
-plist, the app and the daemon are back, migrates (history read from
-`data/pluck`, the plist naming `data/pluck/launchd.log`, `pluck show`
-over the socket), migrates again (nothing moves), and on the way out
-stops only its own processes and checks no `db-key-<hash>` item exists
-for either folder. `KEEP_LOGS=<dir>` keeps each installer run's output.
+`./scripts/test-migrate-scratch.sh` (macOS or Linux, seconds, nothing
+built) tests that moving `~/.pluck` has ended (klugutils tag
+`last-migrate`), in scratch HOMEs with `KLUG_SCRATCH=1`, for both
+`install.sh` and `install-linux.sh`: `--migrate` refuses with the pointer
+line and changes nothing; every other mode refuses the same way while
+`~/.pluck` is a real folder and `data/pluck` is missing; a `~/.pluck`
+symlinked to `data/pluck`, a migrated layout and `PLUCK_HOME` pass the
+check (`KLUG_GUARD_ONLY=1` stops right after it).
 
 `cargo test --test keychain_scratch -- --ignored` (3.17.0, macOS GUI
 session) runs the store verbs against the real login keychain under
@@ -2097,6 +2093,125 @@ each:
     are live reads of a debug 8.9.0 on a scratch store; the live test
     (`scripts/live-kludge-flows.sh`, now finding Kludge at
     `../kludge` in the monorepo) also walks HTTP › Flows.
+54. **Repos' code search (3.40.0, `repos.rs`, `github.rs`,
+    `app/preview.rs`).** "the search is mostly going to be on a single
+    repo and a word search is fine. local search i can just use kludge
+    search" (the user). Inside a repository, text with `/` first
+    (`CODE_PREFIX`; `code_query`) is GitHub's code search, not a path
+    filter: `/` is find-in-page in Ermine, a leading `/` matches no path
+    of a tree (they have none), `?` is a pending Browser branch's and
+    `#` / `@` / `:` / `-` are taken (pull request numbers, Jira people,
+    Ermine's commands). `Gh::search_code` runs `gh api -X GET search/code
+    -f q='<scoped_words> repo:<o>/<r>' -f per_page=30 -H <TEXT_MATCH>`
+    (one raw field, so an `@` is not a file; `repo:`/`org:`/`user:`
+    dropped), capped at 4 MB; `parse_code` reads only `items[].path` and
+    `text_matches[].{property, fragment, matches[].{text, indices}}`
+    (`content` only), `total_count`, `incomplete_results`, and places
+    each match by its `indices` as characters, then as bytes, when the
+    text there is the match's, else by looking for its text. The debounce
+    the top had is now `Pause` (typed, at, running), one each for the
+    top (`top`) and the code search (`code_pause`); neither starts while
+    the other's process is alive, so `peak` stays 1 across both. A code
+    search's answer is kept by target and words (`Code`); its rows are
+    `CODE_ID | t << 32 | i` (never a tree entry: the lazy tree may not
+    hold the file, and a hit is at the default branch), resolved by
+    `hit_of`; `FileAt` (`file_at`) makes a tree file and a hit one thing
+    for `detail`, `open_detail`, `code_view` (its `hit` the first line
+    holding the match), `raw_link`, `copy_contents` and `page_op` (with
+    `#L<n>` once the text is in). A new answer drops the hits' previews
+    (their ids are places in the answer). `drive_code` knows the searched
+    branch when the target opened at its default, else from `repos`
+    (`Cache`), else asks `repos/o/r` on the search's thread first and
+    keeps the answer. `RateLimited` (now also HTTP 429) sets `code_hold`
+    for `CODE_HOLD` from the search's thread, which wakes the panel once
+    it is over; words with an answer, limited or not, are never asked
+    again until Ctrl+r (`reload` drops it). `sources::Hits` (Kludge's
+    `is_hit`/`hit_preview`/`has_lines`/`wants_lines`, and Repos') lets
+    `sync_preview` show either through `Registry::hits_of`; Repos'
+    `Preview` is `bare` (fragments have no line numbers: no gutter). Esc
+    with a `/` query in a repository clears the field (`track_query`
+    puts the row back) instead of going up. Fixture
+    `gh-spec-api-search-code.json` is GitHub's documented shape, not a
+    live read; the fake `gh` gained `Answer::Fail` (stderr and an exit
+    code) and `calls_on` (each call's `GH_HOST`).
+55. **Repos' search where the files are (unreleased, `repos_local.rs`,
+    `repos.rs`, `github.rs`, `command.rs`, `app/repos.rs`).** On the
+    user's first real use GitHub answered `{"total_count":0,
+    "incomplete_results":true}` for any word in their own public repo:
+    the REST API searches only the legacy index. Decisions:
+    - **Order: clone, fetched copy, GitHub** (`ReposSource::way`, one
+      `Way` per answer, kept in `Code.way`, so an answer from another way
+      is asked again, e.g. once a copy is fetched). The clone wins
+      because it is instant, exact and offline; GitHub stays for
+      repositories with neither (rate limit unchanged). `way` is None
+      while the clone scan (`github::scan_paths`, now with each clone's
+      folder) runs; the search waits for it.
+    - **A clone is searched at a commit, not the working tree:**
+      `git rev-parse --verify --quiet <ref>^{commit}`, then
+      `origin/<ref>`, then `HEAD` (said); then `git -C <clone> -c
+      core.fsmonitor=false grep -n -I -i -F -z --no-color --no-column
+      --full-name --max-count=5 -e <words> <commit> --`. That is what
+      Pluck's tree shows, needs no checkout, and the preview reads the
+      same bytes (`git cat-file blob <commit>:<path>`), so the line is
+      exact. `--max-count` is git 2.38+: refused, it is asked again
+      without. `--no-color`/`--no-column` keep a user's config from
+      changing the output. macOS's `/usr/bin/git` is never run (it
+      offers the developer tools install, a window): Homebrew's, the
+      Command Line Tools' or Xcode's own `git` is (`local::GIT`).
+    - **One literal phrase** (`-F`, `-i`; the scoped words joined by one
+      space), not words in any order: grep has no AND, and it matches
+      what the user reads in the row.
+    - **Bounded** (`local::bounded`): through the `Runner`'s `stream`,
+      ended at `LINES_MAX` (200) lines or `BYTES_MAX` (256 KB) with a
+      stop flag the caller's cancel is copied into; exit 1 with an empty
+      stderr is no match; a failure's row is its first line with any
+      word holding a `/` dropped (no paths in rows or the log). The log
+      has verbs, exit codes, line counts and times only.
+    - **The fetch is explicit** (`FETCH_ID | t`, `Op::Fetch(t)`,
+      `fetch_op`; Enter again stops it). `Gh::download` streams `gh api
+      …/tarball/<ref>` into a `create_new`, `O_NOFOLLOW`, 0600 file
+      through the new `command::stream_env` (spawn with env + `pump`), so
+      it is never in memory, cut at 200 MB (GitHub's `size` refuses
+      bigger first; `RepoInfo` gained `fork` and `size`). `tar -tzf`
+      names are checked as they stream (`check_name`: no absolute path,
+      no `..`, one top folder, `pax_global_header` aside, at most
+      300,000) before `tar -xzf … --strip-components=1 --no-same-owner
+      --no-same-permissions` (bsdtar and GNU tar both take these);
+      symlinks are then unlinked, so nothing in a copy points out of it.
+      Everything happens under `.part-<sha>` names removed on any
+      failure (`Parts`' drop) and at the next fetch; only the final
+      rename makes `<sha>/`, the one thing `Copies::find` trusts.
+    - **Keyed by the tree's sha** (`github::tree_sha` of the
+      `git/trees/<ref>` answer Pluck already has, `Tree::sha`): it
+      changes exactly when the content does, so no extra call is needed
+      to know the ref moved; the tarball is asked by ref. A new copy of
+      a ref drops the older copy of that ref (`<sha>.used` holds `<secs>
+      <bytes> <ref>`). Small race, accepted: a ref that moves between
+      the tree's load and the download is kept under the older sha until
+      the next load.
+    - **LRU** (`Copies::evict`): at most `KEPT` (5) copies and
+      `KEPT_BYTES` (500 MB), least recently searched first (a search
+      `touch`es `.used`), never the one just made; a copy over 500 MB
+      unpacked is refused. `paths::tighten` stops at depth 4, so it never
+      walks the copies.
+    - **grep, not rg**: Pluck runs `rg` nowhere else, `grep -r -n -I -i
+      -F --null -m 5` is on every Mac and Linux box (BSD and GNU take the
+      same flags), and rg's ignore/hidden rules would make a copy's
+      search differ from a clone's.
+    - **The list** (`top_rows` with a `/` query is the list unfiltered;
+      `visit` at the top never calls `drive_search` for it): the source
+      keeps the pause (`list`, `list_went`), `list_search_due` is true
+      once per text, and `app/repos.rs` (`repos_list_descend`, called
+      from `drive_repos`) goes into the highlighted row's child with the
+      query, leaving the list's own text empty; `enter_from_list` primes
+      `code_pause` so the search starts as the tree is in. `track_query`
+      keeps the highlight while a `/` query is on the list; Esc in that
+      search (`came_from_list`) goes back up and re-highlights the
+      repository (opening it moves it first in the recent rows).
+    - Tests: `repos_local_tests.rs` (the in-process `FakeTool` for git,
+      tar and grep; the `/bin/sh` fake gh for the download), plus two
+      that run the real `tar`/`grep` and the real `git` on a tiny repo
+      made in a temp dir (own config, no signing), skipped when missing.
 
 ## Linux (3.38.0)
 

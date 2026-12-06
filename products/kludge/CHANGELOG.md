@@ -6,6 +6,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.11.1] — 2026-12-06
+
+Upgrading: nothing to run. No protocol or data change: `./scripts/install.sh --upgrade && kludge server restart`, or `./klug update`, which asks the restart question itself.
+
+### Fixed
+
+- **An upgrade never fails for want of an answer.** With sessions on the running server, `install.sh --upgrade` asked `restart now? [y/N]`; away from a terminal without `--yes` it stopped with exit 1 (`install stopped at step 5 (sessions)`), which `./klug update` counted as a failed install, and a "no" did the same. Now it installs the new binary and leaves the running server as it is, exit 0, with one line: `the running kludge server keeps running on the previous binary: restart owed (<why>)` and the way to pay it, `kludge server restart`. At a terminal by hand it still asks first (`y` restarts as before); `--yes` restarts without asking; a server with no session is restarted without a question, since nothing is lost.
+- **Under klug the installer asks nothing.** `./klug update` runs it with `KLUG=1`: a server with sessions is left running (`restart owed (klug asks once at the end of its run)`), and klug's one restart question at the end of the run, `Restart kludge now? [y/N]` with what it costs, runs `kludge server restart` on a yes; away from a terminal it is klug's `needs you: kludge: restart owed` line. One question per update instead of two.
+- **No store yet: a server that ran runs again.** With a server running and no store (`KLUDGE_DB_PATH` elsewhere, or still empty), the install stopped the server and started none. It now follows the same rule: restarted on the new binary (`restarted the kludge server on the new binary`), or left running with its restart owed; a restart that could not start the new server says so plainly (`run kludge server start`).
+- **No server before, none after.** The safe upgrade starts a server to check the new build (`7. the new server answers and the store is encrypted`); when none ran before the install it is stopped again (`stopped the checked server again: none ran before the install`), and the next `kludge` starts one.
+- Only a store from before 7.0 (plaintext), which is converted with the server stopped, still stops the install when the restart is not agreed, with the reason and `--yes` as the way through.
+- `scripts/test-upgrade-restart.sh` rehearses all of it in a scratch HOME with a scratch server and a detached session (a debug build, the test key): under klug with and without a terminal, by hand with no terminal, `n`, `y` and `--yes`, a server with no session, no server, and no store; it checks the exit code, whether the server's pid changed, and the lines.
+
+## [8.11.0] — 2026-12-05
+
+### Changed
+
+- **Kludge's data dir is always `~/.klugutils/data/kludge`.** It was used only once it existed, with `~/.kludge` as the fallback, which left machines half in one folder and half in the other. Now nothing looks at `~/.kludge` to decide where the store, the socket and the logs are (`KLUDGE_DB_PATH` and `XDG_RUNTIME_DIR` still come first); a machine whose `~/.kludge` was never moved starts on the new, empty folder, and the terminal that starts the server (and the server log) says once `kludge: your files are still in ~/.kludge; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.`.
+- **`install.sh --migrate` has ended.** It refuses at once, changing nothing, and says `kludge: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.` Every other mode refuses the same way, changing nothing, while `~/.kludge` is a real folder and `~/.klugutils/data/kludge` is missing (`KLUDGE_DB_PATH` unset): that folder was never moved, and this build would not read it. `scripts/test-migrate.sh` checks the refusals in a scratch HOME in seconds, with no build.
+
 ## [8.10.2] — 2026-11-27
 
 ### Fixed

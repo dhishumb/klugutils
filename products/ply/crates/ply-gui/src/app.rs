@@ -115,6 +115,22 @@ fn clamp_float(r: ply_mux::Rect, win: ply_mux::Rect) -> ply_mux::Rect {
     ply_mux::Rect::new(win.x + x, win.y + y, w, h)
 }
 
+/// The whole slot of a stack showing `content`: the content plus the
+/// title bars of the stack's `members`, which sit directly above and
+/// below it.
+fn stack_slot(
+    content: ply_mux::Rect,
+    bars: &[ply_mux::StackBar],
+    members: &[ply_protocol::PaneId],
+) -> ply_mux::Rect {
+    let (mut y0, mut y1) = (content.y, content.y + content.h);
+    for b in bars.iter().filter(|b| members.contains(&b.pane)) {
+        y0 = y0.min(b.rect.y);
+        y1 = y1.max(b.rect.y + b.rect.h);
+    }
+    ply_mux::Rect::new(content.x, y0, content.w, y1 - y0)
+}
+
 fn cursor_style_from_config(c: &ply_config::Cursor) -> ply_term::CursorStyle {
     use ply_term::CursorShape as S;
     ply_term::CursorStyle {
@@ -977,6 +993,13 @@ struct State {
     bell_flash_until: Option<Instant>,
     bell_visual: bool,
     bell_audible: bool,
+    /// Every pane mark plyd holds (`ServerMsg::Marks`), for the tabs, the
+    /// sidebar and the badge; shown only while `notify.enabled`.
+    marks: crate::marks::Marks,
+    /// `[notify]`, as the config file has it now.
+    notify: ply_config::Notify,
+    /// Puts `ServerMsg::Notice` on the desktop.
+    notifier: crate::notify::Notifier,
     /// Applied to every new parser; see `new_term`.
     scrollback_lines: usize,
     default_cursor: ply_term::CursorStyle,
@@ -1082,8 +1105,8 @@ struct State {
     sidebar_pinned: bool,
     /// Start the sidebar's search when `sync_sidebar` next has one up.
     sidebar_search: bool,
-    /// A tab action asked the sidebar a question or opened its edit
-    /// field: the rest of the key's binding (its "normal") waits.
+    /// A tab action asked the sidebar a question, opened its edit field
+    /// or closed a tab: the rest of the key's binding (its "normal") waits.
     sidebar_hold: bool,
     /// When the open sidebar last asked for the session list: it polls,
     /// so a tab's program and busy state are live while it is up.
@@ -1536,6 +1559,9 @@ impl ApplicationHandler<UserEvent> for App {
             bell_flash_until: None,
             bell_visual: self.config.bell.visual,
             bell_audible: self.config.bell.audible,
+            marks: crate::marks::Marks::new(),
+            notify: self.config.notify.clone(),
+            notifier: crate::notify::Notifier::system(),
             scrollback_lines: self.config.scrollback.lines,
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
@@ -1679,6 +1705,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 state.current_session = Some(session);
                 state.apply_layout(layout);
+                // A new connection (a swap, a restart) starts unfocused
+                // as far as plyd knows.
+                let _ = state.commands.send(ClientMsg::WindowFocus {
+                    focused: state.window.has_focus(),
+                });
                 // Refresh the tab bar — Attach may have just created a
                 // brand-new session that's not in our cached list, and
                 // even if the name was known the daemon's attached/
@@ -2069,6 +2100,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // `ply run` started something here for the user to watch. A
             // `PLY_NO_FOCUS` scratch window never takes the keyboard.
+            UserEvent::Server(ServerMsg::Marks(marks)) => {
+                state.marks = marks.into_iter().map(|m| (m.pane, m.mark)).collect();
+                state.sync_sidebar();
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::Notice(n)) => {
+                state.notifier.notify(&n, &state.notify, Instant::now());
+            }
             UserEvent::Server(ServerMsg::Raise) => {
                 if std::env::var_os("PLY_NO_FOCUS").is_none() {
                     state.window.set_minimized(false);
@@ -2281,6 +2320,9 @@ impl ApplicationHandler<UserEvent> for App {
 
             WindowEvent::Focused(f) => {
                 state.focused = f;
+                // plyd marks what finishes in panes no focused window
+                // shows, and clears what one does.
+                let _ = state.commands.send(ClientMsg::WindowFocus { focused: f });
                 if f {
                     state.blink_anchor = Instant::now();
                     // Whatever happened while another client had the
@@ -2945,15 +2987,22 @@ impl State {
             Mode::Search(st) => Some(st.pane),
             _ => None,
         };
+        let bars = self.stack_bars();
         let mut panes: Vec<PaneRender> = Vec::with_capacity(layout.len());
         for (id, r) in layout.iter() {
             let Some(parser) = self.panes.get(id) else {
                 continue;
             };
             let is_focused = Some(*id) == focused_pane;
+            let floating = self.is_float(*id);
+            let slot_rect = match self.tree.as_ref().and_then(|t| t.stack_of(*id)) {
+                Some((members, _)) if !floating => stack_slot(*r, &bars, members),
+                _ => *r,
+            };
             panes.push(PaneRender {
                 id: *id,
                 cell_rect: *r,
+                slot_rect,
                 term: parser,
                 selection: if is_focused {
                     self.selection.as_ref()
@@ -2968,7 +3017,7 @@ impl State {
                 } else {
                     &[]
                 },
-                floating: self.is_float(*id),
+                floating,
             });
         }
 
@@ -3097,6 +3146,7 @@ impl State {
                         process: &r.process,
                         running: r.running,
                         edit: edit.filter(|_| i == selected),
+                        marks: &r.marks,
                     })
                     .collect();
                 sb_foot = {
@@ -3324,6 +3374,11 @@ impl State {
             .map(|(i, w)| crate::render::TabLabel {
                 name: w.name.clone(),
                 active: i == self.active_window,
+                mark: if self.notify.enabled {
+                    crate::marks::worst(&crate::marks::tab_panes(w), &self.marks)
+                } else {
+                    None
+                },
             })
             .collect();
         let stack_bars: Vec<crate::render::StackBarRender> = self
@@ -3338,7 +3393,14 @@ impl State {
                 position: format!("{}/{}", b.index + 1, b.len),
             })
             .collect();
+        // Every mark, wherever it is: the corner badge counts them.
+        let all_marks = if self.notify.enabled {
+            crate::marks::Tally::of(self.marks.keys(), &self.marks).parts()
+        } else {
+            Vec::new()
+        };
         let window_render = WindowRender {
+            marks: &all_marks,
             session: self.current_session.as_deref(),
             tabs: &tabs,
             sync: self.sync_on,
@@ -3992,6 +4054,20 @@ impl State {
             // then comes up locked, and every window says so and can
             // `unlock` (nothing saved is lost or written over meanwhile).
             Action::RestartAnyway => return self.restart_now(),
+            Action::Notify(on) => {
+                // This window at once; plyd reads the file within seconds
+                // (and every other window when its watcher fires).
+                self.notify.enabled = on;
+                self.sync_sidebar();
+                let saved = ply_config::save_notify_enabled(&self.config_path, on);
+                let what = if on {
+                    "notices on: marks and desktop notices for what finishes out of sight"
+                } else {
+                    "notices off"
+                };
+                self.save_choice(what.into(), saved);
+                self.window.request_redraw();
+            }
             Action::Unlock => {
                 if self.store.unlocking() {
                     self.notice = Some((
@@ -4078,9 +4154,10 @@ impl State {
             // The sidebar is up: the highlighted row, not the active tab.
             Action::CloseTab | Action::RenameTab | Action::MoveTab(_) if self.sidebar.is_some() => {
                 if let Some(o) = sidebar_tab_action(&action, self.sidebar.as_mut()) {
-                    // A question, an edit field or a refusal keeps the
-                    // group (and so the sidebar) up: the rest of the
-                    // binding, its "normal", waits (`dispatch_keymap`).
+                    // A question, an edit field, a refusal or a closed
+                    // tab keeps the group (and so the sidebar) up: the
+                    // rest of the binding, its "normal", waits
+                    // (`dispatch_keymap`, `Sidebar::holds`).
                     self.sidebar_hold = self.sidebar.as_ref().is_some_and(|sb| sb.holds());
                     self.apply_sidebar_outcome(o);
                 }
@@ -4910,9 +4987,9 @@ impl State {
                     if let Some(err) = self.run_action(a) {
                         tracing::info!(%err, "action");
                     }
-                    // The sidebar asked a question or opened an edit
-                    // field: the group stays for the answer, so the
-                    // binding's trailing "normal" doesn't run.
+                    // The sidebar asked a question, opened an edit field
+                    // or closed a tab: the group stays for the next key,
+                    // so the binding's trailing "normal" doesn't run.
                     if std::mem::take(&mut self.sidebar_hold) {
                         break;
                     }
@@ -5082,12 +5159,22 @@ impl State {
             return;
         };
         let names: Vec<String> = self.windows.iter().map(|w| w.name.clone()).collect();
-        let rows = crate::sidebar::build_rows(
+        let mut rows = crate::sidebar::build_rows(
             &self.sessions,
             self.current_session.as_deref(),
             &names,
             self.active_window,
         );
+        if self.notify.enabled {
+            let live: Vec<Vec<PaneId>> = self.windows.iter().map(crate::marks::tab_panes).collect();
+            crate::sidebar::mark_rows(
+                &mut rows,
+                &self.sessions,
+                self.current_session.as_deref(),
+                &live,
+                &self.marks,
+            );
+        }
         let sb = match self.sidebar.as_mut() {
             Some(sb) if sb.group() == group => {
                 sb.set_rows(rows, &mut self.finder_matcher);
@@ -6563,6 +6650,11 @@ impl State {
         self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
         self.bell_visual = cfg.bell.visual;
         self.bell_audible = cfg.bell.audible;
+        if self.notify != cfg.notify {
+            self.notify = cfg.notify.clone();
+            // `notify off` hides the marks at once; on shows them again.
+            self.sync_sidebar();
+        }
         self.scrollback_lines = cfg.scrollback.lines;
         self.default_cursor = cursor_style_from_config(&cfg.cursor);
         for t in self.panes.values_mut() {
@@ -8138,6 +8230,34 @@ fn pane_identity(
 mod tests {
     use super::*;
 
+    /// A stack's slot is its content and its title bars, so the
+    /// dividers go round the bars too; another stack's bars stay out.
+    #[test]
+    fn a_stacks_slot_takes_in_its_title_bars() {
+        use ply_mux::{PaneTree, Rect};
+        let (a, b, c) = (PaneId(1), PaneId(2), PaneId(3));
+        // a | (b over c, stacked with c showing)
+        let mut t = PaneTree::single(a);
+        assert!(t.split(a, b, ply_protocol::SplitDir::Vertical));
+        assert!(t.split(b, c, ply_protocol::SplitDir::Horizontal));
+        assert!(t.stack_with_sibling(c));
+        let full = Rect::new(0, 0, 80, 24);
+        let bars = ply_mux::stack_bars(&t, full);
+        let layout = t.layout(full);
+        let (_, content) = *layout.iter().find(|(id, _)| *id == c).unwrap();
+        assert_eq!(content, Rect::new(40, 1, 40, 23), "one bar above");
+        let (members, _) = t.stack_of(c).unwrap();
+        assert_eq!(
+            stack_slot(content, &bars, members),
+            Rect::new(40, 0, 40, 24)
+        );
+        // `a` is no stack's: its bars are none of these.
+        assert_eq!(
+            stack_slot(Rect::new(0, 0, 40, 24), &bars, &[a]),
+            Rect::new(0, 0, 40, 24)
+        );
+    }
+
     #[test]
     fn focus_in_key_presses_are_not_typed() {
         // A real press types; the presses X11 winit makes up for keys
@@ -8747,6 +8867,9 @@ mod tests {
                 "{preset}: the highlighted tab, not the current one"
             );
             // Rename opens the row's field; Enter sends the indexed rename.
+            // (A fresh sidebar: this one waits to see that tab go.)
+            let mut sb = sidebar_with_tabs(&mut f);
+            sb.key(Key::Down, false, &mut f);
             assert_eq!(
                 sidebar_tab_action(&rename, Some(&mut sb)),
                 Some(Outcome::Handled)
@@ -8822,6 +8945,55 @@ mod tests {
             format!("{:?}", sidebar_msg(&sb.key(Key::Char('y'), true, &mut f))),
             want(ClientMsg::CloseWindow { index: Some(2) })
         );
+    }
+
+    /// "on ply when i open the tab bar and hit x it closes the tab but the
+    /// panel too": `x` in the group is `["close tab", "normal"]`, and the
+    /// "normal" took the sidebar down. With the sidebar up a close holds
+    /// the group (`dispatch_keymap` stops before the "normal"), in both
+    /// presets, a busy tab's after `y` too; Esc still leaves.
+    #[test]
+    fn closing_a_tab_from_the_sidebar_keeps_the_group_up() {
+        use crate::sidebar::{Key, Outcome};
+        let want = |m: ClientMsg| format!("{:?}", Some(m));
+        let normal = Action::Mode("normal".into());
+        let mut f = Finder::new();
+        for (preset, mode) in [("ply", "tabs"), ("zellij", "tab")] {
+            let km = Keymap::preset(preset);
+            let x = km
+                .lookup(Some(mode), &KeyChord::parse("x").unwrap())
+                .unwrap()
+                .to_vec();
+            assert_eq!(x, [Action::CloseTab, normal.clone()], "{preset}");
+            assert_eq!(
+                km.lookup(Some(mode), &KeyChord::parse("esc").unwrap()),
+                Some(&[normal.clone()][..]),
+                "{preset}: Esc leaves the group"
+            );
+            let mut sb = sidebar_with_tabs(&mut f);
+            sb.key(Key::Down, false, &mut f);
+            let sent = sidebar_tab_action(&x[0], Some(&mut sb));
+            assert_eq!(
+                format!("{:?}", sent.as_ref().and_then(sidebar_msg)),
+                want(ClientMsg::CloseWindow { index: Some(1) })
+            );
+            assert!(sb.holds(), "{preset}: the sidebar stays for the next x");
+            assert_eq!(sb.key(Key::Esc, true, &mut f), Outcome::Pass, "{preset}");
+            // A busy tab asks; `y` closes it and the group is still up.
+            let mut sb = sidebar_with_tabs(&mut f);
+            sb.key(Key::Down, false, &mut f);
+            sb.key(Key::Down, false, &mut f);
+            assert_eq!(
+                sidebar_tab_action(&x[0], Some(&mut sb)),
+                Some(Outcome::Handled)
+            );
+            assert!(sb.confirming() && sb.holds(), "{preset}");
+            assert_eq!(
+                format!("{:?}", sidebar_msg(&sb.key(Key::Char('y'), true, &mut f))),
+                want(ClientMsg::CloseWindow { index: Some(2) })
+            );
+            assert!(sb.holds(), "{preset}: still up after y");
+        }
     }
 
     #[test]

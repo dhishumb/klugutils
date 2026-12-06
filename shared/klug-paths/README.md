@@ -6,18 +6,25 @@ store key is filed under. One copy of the rules in
 product for its own paths and for the others' (Pluck reads Ply's, Kludge's,
 Tatami's and Issei's).
 
-- `data_dir(p)`: `~/.klugutils/data/<t>` (or `$KLUG_HOME/data/<t>`) once it
-  exists, else the product's old folder, found as the product finds it today.
+- `data_dir(p)`: `~/.klugutils/data/<t>` (or `$KLUG_HOME/data/<t>`), whether
+  or not it exists yet. A running product never looks at its old folder to
+  decide where its files are.
+- `unmigrated(p)`: the old folder, when it still holds the files and the new
+  one does not exist; the product prints one line at start naming it
+  (moving it ended with the klugutils tag `last-migrate`) and carries on
+  with the new folder.
+- `legacy_dir(p)` and the other `legacy_*`: where the old folders are, so
+  klug and the installers can tell a machine that never moved.
 - `run_dir(p)` / `socket_path(p)`: `$XDG_RUNTIME_DIR` first (as each product
-  reads it), else `data/<t>/run` once migrated, else the old run folder.
-- Tatami: `tatami_config_dir`, `tatami_state_dir`, `tatami_run_dir`, and the
-  three `tatami_legacy_*_dir`.
+  reads it), else `data/<t>/run`.
+- Tatami: `tatami_config_dir`, `tatami_state_dir`, `tatami_run_dir` (under
+  `data/tatami`), and the three `tatami_legacy_*_dir`.
 - `key_account(p, "db-key", dir, override_set)`: `db-key` for the user's real
   folder (old or new, under the password database's home, no override, no
   `KLUG_HOME`), else `db-key-<12 hex of sha256(canonical dir)>`, the hash the
   products compute today.
-- `recovery_pub()`: `~/.klugutils/recovery.pub`, else
-  `~/.config/dhishumb/recovery.pub`.
+- `recovery_pub()`: `~/.klugutils/recovery.pub` (`klug check` copies the
+  old `~/.config/dhishumb/recovery.pub` there when it is missing).
 
 Each product keeps its own override variables (`PLY_STATE_DIR`,
 `KLUDGE_DB_PATH`, `ISSEI_HOME`, `PLUCK_HOME`, `ERMINE_DIR`, `TATAMI_*`,

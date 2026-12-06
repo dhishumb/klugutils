@@ -152,42 +152,72 @@ fn legacy_dirs_follow_each_products_home_lookup() {
 }
 
 // ---------------------------------------------------------------------------
-// New or old
+// Always the new folder
 
 #[test]
-fn data_dir_is_the_new_folder_once_it_exists() {
+fn data_dir_is_the_new_folder_whether_or_not_it_exists() {
     let s = Scratch::new("select");
     let home = s.0.join("home");
     let env = MapEnv::new().with_var("HOME", &home);
     for prod in Product::ALL {
-        if prod == Product::Tatami {
-            continue;
-        }
-        assert_eq!(
-            data_dir_in(&env, prod),
-            legacy_dir_in(&env, prod),
-            "{prod:?} before the move"
-        );
-        assert!(
-            !data_dir_in(&env, prod)
-                .unwrap()
-                .starts_with(home.join(".klugutils"))
-        );
-        let new = s.mkdir(&format!("home/.klugutils/data/{}", prod.name()));
-        assert_eq!(
-            data_dir_in(&env, prod),
-            Some(new),
-            "{prod:?} after the move"
-        );
+        let new = home.join(".klugutils/data").join(prod.name());
+        // Nothing anywhere: the new folder, not made yet.
+        assert_eq!(data_dir_in(&env, prod), Some(new.clone()), "{prod:?}");
+        assert_eq!(unmigrated_in(&env, prod), None, "{prod:?} fresh");
     }
-    // A file where the folder should be is not a move.
-    let env = MapEnv::new().with_var("HOME", s.0.join("other"));
-    s.mkdir("other/.klugutils/data");
-    std::fs::write(s.0.join("other/.klugutils/data/kludge"), "").unwrap();
+}
+
+#[test]
+fn an_old_folder_alone_is_named_but_never_used() {
+    let s = Scratch::new("unmigrated");
+    let home = s.0.join("home");
+    let env = MapEnv::new().with_var("HOME", &home);
+    for prod in Product::ALL {
+        let old = match prod {
+            Product::Tatami => s.mkdir("home/.local/state/tatami"),
+            _ => s.mkdir(&format!("home/{}", prod.legacy_home_relative().unwrap())),
+        };
+        let new = home.join(".klugutils/data").join(prod.name());
+        assert_eq!(data_dir_in(&env, prod), Some(new.clone()), "{prod:?}");
+        assert_eq!(unmigrated_in(&env, prod), Some(old), "{prod:?}");
+        // Both there: the new one, and nothing to say.
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(data_dir_in(&env, prod), Some(new), "{prod:?} both");
+        assert_eq!(unmigrated_in(&env, prod), None, "{prod:?} both");
+    }
+}
+
+#[test]
+fn unmigrated_finds_tatamis_old_config_folder_too() {
+    let s = Scratch::new("unmig-tatami");
+    let env = MapEnv::new().with_var("HOME", &s.0);
+    let old = s.mkdir(".config/tatami");
+    assert_eq!(unmigrated_in(&env, Product::Tatami), Some(old));
+    assert_eq!(
+        tatami_config_dir_in(&env),
+        Some(s.0.join(".klugutils/data/tatami/config"))
+    );
+}
+
+#[test]
+fn unmigrated_ignores_a_dangling_compatibility_symlink_and_a_file() {
+    let s = Scratch::new("unmig-link");
+    let env = MapEnv::new().with_var("HOME", &s.0);
+    // `~/.ply` left pointing at a new folder that is gone: nothing to move.
+    std::os::unix::fs::symlink(s.0.join(".klugutils/data/ply"), s.0.join(".ply")).unwrap();
+    assert_eq!(unmigrated_in(&env, Product::Ply), None);
+    std::fs::write(s.0.join(".pluck"), "").unwrap();
+    assert_eq!(unmigrated_in(&env, Product::Pluck), None);
+    // A file where the new folder should be: still the new path, and the
+    // old folder is named (the new one is not a folder).
+    let old = s.mkdir(".kludge");
+    s.mkdir(".klugutils/data");
+    std::fs::write(s.0.join(".klugutils/data/kludge"), "").unwrap();
     assert_eq!(
         data_dir_in(&env, Product::Kludge),
-        Some(s.0.join("other/.kludge"))
+        Some(s.0.join(".klugutils/data/kludge"))
     );
+    assert_eq!(unmigrated_in(&env, Product::Kludge), Some(old));
 }
 
 #[test]
@@ -198,25 +228,66 @@ fn data_dir_honours_klug_home() {
         .with_var("KLUG_HOME", s.0.join("kh"));
     // `$HOME/.klugutils/data/pluck` is not looked at when KLUG_HOME is set.
     s.mkdir("home/.klugutils/data/pluck");
-    assert_eq!(
-        data_dir_in(&env, Product::Pluck),
-        Some(s.0.join("home/.pluck"))
-    );
-    let new = s.mkdir("kh/data/pluck");
+    let new = s.0.join("kh/data/pluck");
     assert_eq!(data_dir_in(&env, Product::Pluck), Some(new.clone()));
     assert_eq!(
         socket_path_in(&env, Product::Pluck),
         Some(new.join("pluck.sock"))
     );
+    // The old folder under $HOME is named while KLUG_HOME's is missing.
+    let old = s.mkdir("home/.pluck");
+    assert_eq!(unmigrated_in(&env, Product::Pluck), Some(old));
+    s.mkdir("kh/data/pluck");
+    assert_eq!(data_dir_in(&env, Product::Pluck), Some(new));
+    assert_eq!(unmigrated_in(&env, Product::Pluck), None);
 }
 
 #[test]
-fn tatami_data_dir_is_none_until_the_move() {
-    let s = Scratch::new("tatami-data");
-    let env = MapEnv::new().with_var("HOME", &s.0);
-    assert_eq!(data_dir_in(&env, Product::Tatami), None);
-    let new = s.mkdir(".klugutils/data/tatami");
-    assert_eq!(data_dir_in(&env, Product::Tatami), Some(new));
+fn no_home_variable_uses_the_passwd_home_where_the_product_did() {
+    // Kludge, Issei and Pluck (the `dirs` crates' home) and Tatami's config
+    // found their old folder under the password database's home with no
+    // $HOME; their new folder is there too. The rest have none.
+    let env = MapEnv::new().with_passwd_home("/pw");
+    for prod in [Product::Kludge, Product::Issei, Product::Pluck] {
+        assert_eq!(
+            data_dir_in(&env, prod),
+            Some(p("/pw/.klugutils/data").join(prod.name())),
+            "{prod:?}"
+        );
+    }
+    assert_eq!(
+        tatami_config_dir_in(&env),
+        Some(p("/pw/.klugutils/data/tatami/config"))
+    );
+    for prod in [
+        Product::Ply,
+        Product::Ermine,
+        Product::Yoink,
+        Product::Tatami,
+    ] {
+        assert_eq!(data_dir_in(&env, prod), None, "{prod:?}");
+        assert_eq!(unmigrated_in(&env, prod), None, "{prod:?}");
+    }
+    assert_eq!(tatami_state_dir_in(&env), None);
+    assert_eq!(run_dir_in(&env, Product::Ply), None);
+    assert_eq!(
+        run_dir_in(&env, Product::Kludge),
+        Some(p("/pw/.klugutils/data/kludge/run"))
+    );
+    // An empty $HOME counts as none here.
+    let empty = env.clone().with_var("HOME", "");
+    assert_eq!(
+        data_dir_in(&empty, Product::Issei),
+        Some(p("/pw/.klugutils/data/issei"))
+    );
+    assert_eq!(data_dir_in(&empty, Product::Ply), None);
+    // KLUG_HOME still wins over the password database.
+    let kh = env.with_var("KLUG_HOME", "/kh");
+    assert_eq!(
+        data_dir_in(&kh, Product::Kludge),
+        Some(p("/kh/data/kludge"))
+    );
+    assert_eq!(data_dir_in(&MapEnv::new(), Product::Kludge), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -287,16 +358,18 @@ fn tatami_legacy_state_and_run_dirs() {
 }
 
 #[test]
-fn tatami_new_subfolders_once_data_tatami_exists() {
+fn tatami_new_subfolders_before_and_after_data_tatami_exists() {
     let s = Scratch::new("tatami-new");
     let env = MapEnv::new().with_var("HOME", &s.0);
-    assert_eq!(tatami_config_dir_in(&env), Some(s.0.join(".config/tatami")));
-    assert_eq!(
-        tatami_state_dir_in(&env),
-        Some(s.0.join(".local/state/tatami"))
-    );
-    assert_eq!(tatami_run_dir_in(&env), Some(s.0.join(".tatami/run")));
-    let new = s.mkdir(".klugutils/data/tatami");
+    let new = s.0.join(".klugutils/data/tatami");
+    // The old folders there, the new one not: still the new ones.
+    s.mkdir(".config/tatami");
+    s.mkdir(".local/state/tatami");
+    s.mkdir(".tatami/run");
+    assert_eq!(tatami_config_dir_in(&env), Some(new.join("config")));
+    assert_eq!(tatami_state_dir_in(&env), Some(new.join("state")));
+    assert_eq!(tatami_run_dir_in(&env), Some(new.join("run")));
+    s.mkdir(".klugutils/data/tatami");
     assert_eq!(tatami_config_dir_in(&env), Some(new.join("config")));
     assert_eq!(tatami_state_dir_in(&env), Some(new.join("state")));
     assert_eq!(tatami_run_dir_in(&env), Some(new.join("run")));
@@ -304,7 +377,7 @@ fn tatami_new_subfolders_once_data_tatami_exists() {
         socket_path_in(&env, Product::Tatami),
         Some(new.join("run/sock"))
     );
-    // XDG_STATE_HOME no longer moves the state once migrated.
+    // XDG_STATE_HOME no longer moves the state.
     let xdg = env.with_var("XDG_STATE_HOME", "/xs");
     assert_eq!(tatami_state_dir_in(&xdg), Some(new.join("state")));
 }
@@ -340,31 +413,31 @@ fn run_dirs_honour_xdg_runtime_dir_as_each_product_does() {
     );
     assert_eq!(
         socket_path_in(&empty, Product::Kludge),
-        Some(p("/h/.kludge/run/server.sock"))
+        Some(p("/h/.klugutils/data/kludge/run/server.sock"))
     );
-    // No XDG_RUNTIME_DIR, nothing migrated: the old folders.
+    // No XDG_RUNTIME_DIR: the new folders, whether or not they exist.
     let plain = MapEnv::new().with_var("HOME", "/h");
     assert_eq!(
         socket_path_in(&plain, Product::Ply),
-        Some(p("/h/.ply/run/sock"))
+        Some(p("/h/.klugutils/data/ply/run/sock"))
     );
     assert_eq!(
         socket_path_in(&plain, Product::Kludge),
-        Some(p("/h/.kludge/run/server.sock"))
+        Some(p("/h/.klugutils/data/kludge/run/server.sock"))
     );
     assert_eq!(
         socket_path_in(&plain, Product::Tatami),
-        Some(p("/h/.tatami/run/sock"))
+        Some(p("/h/.klugutils/data/tatami/run/sock"))
     );
     assert_eq!(
         socket_path_in(&plain, Product::Pluck),
-        Some(p("/h/.pluck/pluck.sock"))
+        Some(p("/h/.klugutils/data/pluck/pluck.sock"))
     );
     // Ply's socket is not moved by XDG_DATA_HOME (its state is).
     let xd = plain.clone().with_var("XDG_DATA_HOME", "/xd");
     assert_eq!(
         socket_path_in(&xd, Product::Ply),
-        Some(p("/h/.ply/run/sock"))
+        Some(p("/h/.klugutils/data/ply/run/sock"))
     );
     for prod in [Product::Issei, Product::Ermine, Product::Yoink] {
         assert_eq!(run_dir_in(&env, prod), None);
@@ -791,30 +864,26 @@ fn canonical_resolves_existing_ancestors() {
 // The recovery recipient
 
 #[test]
-fn recovery_pub_is_new_then_old() {
+fn recovery_pub_is_the_new_file_only() {
     let s = Scratch::new("recovery");
     let env = MapEnv::new().with_var("HOME", &s.0);
     let old = s.0.join(".config/dhishumb/recovery.pub");
+    let new = s.0.join(".klugutils/recovery.pub");
     assert_eq!(legacy_recovery_pub_in(&env), Some(old.clone()));
-    // No new file: the old path, whether or not it exists.
-    assert_eq!(recovery_pub_in(&env), Some(old.clone()));
+    // Nothing anywhere: the new path, not made yet.
+    assert_eq!(recovery_pub_in(&env), Some(new.clone()));
+    // Only the old file there: still the new path (klug check copies it).
     s.mkdir(".config/dhishumb");
     std::fs::write(&old, "age1old\n").unwrap();
-    assert_eq!(recovery_pub_in(&env), Some(old.clone()));
-    // A folder by that name is not the file.
-    s.mkdir(".klugutils/recovery.pub");
-    assert_eq!(recovery_pub_in(&env), Some(old.clone()));
-    std::fs::remove_dir(s.0.join(".klugutils/recovery.pub")).unwrap();
-    let new = s.0.join(".klugutils/recovery.pub");
+    assert_eq!(recovery_pub_in(&env), Some(new.clone()));
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
     std::fs::write(&new, "age1new\n").unwrap();
     assert_eq!(recovery_pub_in(&env), Some(new));
     // KLUG_HOME moves the new one; the old stays under HOME.
     let kh = env.clone().with_var("KLUG_HOME", s.0.join("kh"));
-    assert_eq!(recovery_pub_in(&kh), Some(old));
-    let kh_new = s.mkdir("kh").join("recovery.pub");
-    std::fs::write(&kh_new, "age1kh\n").unwrap();
-    assert_eq!(recovery_pub_in(&kh), Some(kh_new));
-    // No HOME: nothing to fall back to.
+    assert_eq!(recovery_pub_in(&kh), Some(s.0.join("kh/recovery.pub")));
+    assert_eq!(legacy_recovery_pub_in(&kh), Some(old));
+    // No HOME: nothing.
     assert_eq!(
         recovery_pub_in(&MapEnv::new().with_passwd_home("/pw")),
         None

@@ -1,8 +1,10 @@
 //! All Pluck data files live in one folder: `$PLUCK_HOME` when set, else
-//! `~/.klugutils/data/pluck` once it exists, else `~/.pluck` (3.34.0,
-//! docs/plans/klug-migrate.md; `klug_paths` holds the rule for every
-//! product). The names come from `brand`. `atomic_write` is how every one
-//! of those files is saved.
+//! `~/.klugutils/data/pluck`, whether or not it exists yet
+//! (docs/plans/klug-migrate.md; `klug_paths` holds the rule for every
+//! product). The old `~/.pluck` is never looked at to decide where the
+//! files are; a Mac whose files were never moved gets one line in the log
+//! naming it ([`unmigrated_line`]). The names come from `brand`.
+//! `atomic_write` is how every one of those files is saved.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -59,9 +61,18 @@ pub fn dir() -> Option<PathBuf> {
     };
     #[cfg(not(test))]
     let dir = resolve_dir_in(&klug_paths::System)?;
+    // Asked once, before this process first makes the folder (the socket,
+    // the lock and the log are all in it), so the daemon can still say
+    // so once its log is up.
+    #[cfg(not(test))]
+    UNMIGRATED.get_or_init(|| unmigrated_line_in(&klug_paths::System));
     create_private_dir(&dir);
     Some(dir)
 }
+
+/// [`unmigrated_line`]'s answer, taken the first time this process
+/// resolved the folder, before it made it.
+static UNMIGRATED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 /// Pure part of `dir`: `$PLUCK_HOME` (not empty) wins, else
 /// `default_dir_in`.
@@ -73,10 +84,32 @@ fn resolve_dir_in(env: &dyn Env) -> Option<PathBuf> {
 }
 
 /// Pluck's own folder whatever `$PLUCK_HOME` says:
-/// `<root>/data/pluck` (`~/.klugutils`, or `$KLUG_HOME`) once that folder
-/// exists, else `<home>/.pluck` (`$HOME`, else the password database's).
+/// `<root>/data/pluck` (`~/.klugutils`, or `$KLUG_HOME`; with neither
+/// `$KLUG_HOME` nor `$HOME`, under the password database's home), whether
+/// or not it exists.
 fn default_dir_in(env: &dyn Env) -> Option<PathBuf> {
     klug_paths::data_dir_in(env, Product::Pluck)
+}
+
+/// The one line the daemon logs at start when Pluck's files were never
+/// moved: `~/.pluck` still holds them and `~/.klugutils/data/pluck` does
+/// not exist. `None` with `$PLUCK_HOME` set. Pluck carries on with the new
+/// folder; nothing is moved.
+pub fn unmigrated_line() -> Option<String> {
+    UNMIGRATED
+        .get_or_init(|| unmigrated_line_in(&klug_paths::System))
+        .clone()
+}
+
+fn unmigrated_line_in(env: &dyn Env) -> Option<String> {
+    if home_overridden_in(env) {
+        return None;
+    }
+    let old = klug_paths::unmigrated_in(env, Product::Pluck)?;
+    Some(format!(
+        "pluck: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+        old.display()
+    ))
 }
 
 /// `create_dir_all`, with the last component owner-only (0700).
@@ -284,27 +317,43 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_is_pluck_home_then_data_pluck_once_it_exists_then_dot_pluck() {
+    fn the_folder_is_pluck_home_else_data_pluck_never_dot_pluck() {
         let t = test_dir("klug-dir");
         let home = t.join("home");
         fs::create_dir_all(&home).unwrap();
         let env = MapEnv::new()
             .with_var("HOME", &home)
             .with_passwd_home(&home);
-        // Not migrated: the old folder, its socket and launchd's log in it.
-        assert_eq!(resolve_dir_in(&env), Some(home.join(".pluck")));
+        let new = home.join(".klugutils").join("data").join("pluck");
+        // Nothing there yet: the new folder, nothing to say.
+        assert_eq!(resolve_dir_in(&env), Some(new.clone()));
+        assert_eq!(unmigrated_line_in(&env), None);
+        // Only the old folder: still the new one, and the line names it.
+        let old = home.join(".pluck");
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(resolve_dir_in(&env), Some(new.clone()));
         assert_eq!(
             klug_paths::socket_path_in(&env, Product::Pluck),
-            Some(home.join(".pluck").join(SOCKET_FILE))
+            Some(new.join(SOCKET_FILE))
         );
-        // An empty PLUCK_HOME is ignored.
+        assert_eq!(
+            unmigrated_line_in(&env),
+            Some(format!(
+                "pluck: your files are still in {}; moving them ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.",
+                old.display()
+            ))
+        );
+        // An empty PLUCK_HOME is ignored; a set one wins, and says nothing.
         assert_eq!(
             resolve_dir_in(&env.clone().with_var(HOME_ENV, "")),
-            Some(home.join(".pluck"))
+            Some(new.clone())
         );
-        // Migrated: data/pluck, and everything in the folder follows it.
-        let new = home.join(".klugutils").join("data").join("pluck");
+        let own = env.clone().with_var(HOME_ENV, t.join("own"));
+        assert_eq!(resolve_dir_in(&own), Some(t.join("own")));
+        assert_eq!(unmigrated_line_in(&own), None);
+        // Both there: data/pluck, and everything in the folder follows it.
         fs::create_dir_all(&new).unwrap();
+        assert_eq!(unmigrated_line_in(&env), None);
         assert_eq!(resolve_dir_in(&env), Some(new.clone()));
         assert_eq!(
             klug_paths::socket_path_in(&env, Product::Pluck),
@@ -356,19 +405,19 @@ mod tests {
         assert_eq!(key_account_in(&pluck_home, &old), account_before_3_34(&old));
         let klug_home = env.clone().with_var("KLUG_HOME", real.join(".klugutils"));
         assert_eq!(key_account_in(&klug_home, &new), account_before_3_34(&new));
-        // A scratch HOME without PLUCK_HOME: its default folder, old and
-        // then moved, is hashed (HOME is not the password database's).
+        // A scratch HOME without PLUCK_HOME: its old folder and its default
+        // (new) folder are hashed (HOME is not the password database's).
         let scratch = t.join("scratch");
         fs::create_dir_all(&scratch).unwrap();
         let senv = MapEnv::new()
             .with_var("HOME", &scratch)
             .with_passwd_home(&real);
-        let sold = resolve_dir_in(&senv).unwrap();
-        assert_eq!(sold, scratch.join(".pluck"));
+        let sold = scratch.join(".pluck");
         fs::create_dir_all(&sold).unwrap();
         let a_old = key_account_in(&senv, &sold);
         assert_eq!(a_old, account_before_3_34(&sold));
         let snew = scratch.join(".klugutils").join("data").join("pluck");
+        assert_eq!(resolve_dir_in(&senv), Some(snew.clone()));
         fs::create_dir_all(&snew).unwrap();
         assert_eq!(resolve_dir_in(&senv), Some(snew.clone()));
         let a_new = key_account_in(&senv, &snew);

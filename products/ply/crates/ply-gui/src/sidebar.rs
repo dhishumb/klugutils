@@ -37,6 +37,13 @@
 //! instead. Another session's only tab is refused too: closing it would
 //! delete the session by the back door.
 //!
+//! The sidebar stays up after a tab closes, whichever key closed it, the
+//! highlight on the tab that took its place (the one before it, when it
+//! was the last), so `x x x` closes three; Esc leaves. A user closing
+//! several tabs had to open it again for each when ⌘t `x` left the group.
+//! This window's only tab is replaced rather than closed, and the group
+//! leaves after it as before.
+//!
 //! `r` (or `rename tab`) renames the highlighted row in place, any
 //! session or tab, running or only saved: the row becomes an edit field,
 //! Enter saves, Esc cancels, and a refusal leaves the field open.
@@ -96,6 +103,15 @@ pub struct Row {
     /// A tab with a pane that is not its shell at a prompt: what runs
     /// there, for the close question. `None` when every pane is idle.
     pub busy: Option<String>,
+    /// The list `process` and `busy` came from has as many tabs as the
+    /// row's session has here. The attached session's tabs come from the
+    /// live layout and their programs from the list, by position, so for
+    /// a moment after a tab closes each row has its right-hand
+    /// neighbour's programs.
+    pub synced: bool,
+    /// What happened while nobody looked (`marks`): a tab's one mark, a
+    /// session's count. Empty for none; filled by `mark_rows`.
+    pub marks: Vec<(String, ply_protocol::Mark)>,
 }
 
 /// A tab of some session, for the actions that reach it.
@@ -246,6 +262,7 @@ pub fn build_rows(
         // window being on it (that is `clients`).
         let (shells, running, clients) =
             info.map_or((0, true, 1), |s| (s.pane_count, s.attached, s.clients));
+        let synced = info.is_none_or(|s| s.windows.len() == tabs.len());
         rows.push(Row {
             session: name.to_string(),
             tab: None,
@@ -257,6 +274,8 @@ pub fn build_rows(
             mine,
             process: String::new(),
             busy: None,
+            synced,
+            marks: Vec::new(),
         });
         for (i, (tab, on)) in tabs.into_iter().enumerate() {
             let unnamed = tab.is_empty() || tab == (i + 1).to_string();
@@ -282,6 +301,8 @@ pub fn build_rows(
                 mine,
                 process,
                 busy,
+                synced,
+                marks: Vec::new(),
             });
         }
     }
@@ -305,6 +326,53 @@ pub fn build_rows(
         }
     }
     rows
+}
+
+/// Put the pane marks on the rows `build_rows` made: each tab its most
+/// urgent pane's, each session the count of all of its panes'. The
+/// attached session's tabs are the live layout's (`live`, one pane list
+/// per tab, as `build_rows` took its names); any other session's come
+/// from the list.
+pub fn mark_rows(
+    rows: &mut [Row],
+    sessions: &[ply_protocol::SessionInfo],
+    current: Option<&str>,
+    live: &[Vec<ply_protocol::PaneId>],
+    marks: &crate::marks::Marks,
+) {
+    use crate::marks::{Tally, symbol, worst};
+    if marks.is_empty() {
+        return;
+    }
+    let tab_panes = |session: &str, tab: usize| -> Vec<ply_protocol::PaneId> {
+        if Some(session) == current {
+            return live.get(tab).cloned().unwrap_or_default();
+        }
+        sessions
+            .iter()
+            .find(|s| s.name == session)
+            .and_then(|s| s.windows.get(tab))
+            .map(|w| w.panes.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    };
+    let session_panes = |session: &str| -> Vec<ply_protocol::PaneId> {
+        if Some(session) == current {
+            return live.iter().flatten().copied().collect();
+        }
+        sessions
+            .iter()
+            .find(|s| s.name == session)
+            .map(|s| s.panes.iter().map(|p| p.id).collect())
+            .unwrap_or_default()
+    };
+    for r in rows.iter_mut() {
+        r.marks = match r.tab {
+            Some(t) => worst(&tab_panes(&r.session, t), marks)
+                .map(|m| vec![(symbol(m).to_string(), m)])
+                .unwrap_or_default(),
+            None => Tally::of(&session_panes(&r.session), marks).parts(),
+        };
+    }
 }
 
 /// What a tab's row says runs in it, and what is running if anything:
@@ -355,6 +423,12 @@ pub struct Sidebar {
     /// Why the last key did nothing (Backspace on this window's session),
     /// until the next one.
     note: Option<String>,
+    /// A tab close sent from here, until the rows show it gone: the
+    /// session, and how many tabs it had. Until then the highlight is on
+    /// a row that no longer is what it says, and a second close would
+    /// reach the tab that slid into its place without asking about what
+    /// runs there; it waits instead.
+    closing: Option<(String, usize)>,
 }
 
 impl Sidebar {
@@ -374,6 +448,7 @@ impl Sidebar {
             edit: None,
             pending: None,
             note: None,
+            closing: None,
         };
         sb.load(rows);
         sb.refilter(finder);
@@ -482,16 +557,24 @@ impl Sidebar {
     }
 
     /// The sidebar wants to stay up for its next key: a question or an
-    /// edit field is open, or a refusal is showing. The rest of a binding
-    /// that would leave the group (`["close tab", "normal"]`) waits.
+    /// edit field is open, a refusal is showing, or a tab was just closed
+    /// (the next `x` closes the next one: a user closing several tabs had
+    /// to open the sidebar again for each). The rest of a binding that
+    /// would leave the group (`["close tab", "normal"]`) waits.
     pub fn holds(&self) -> bool {
-        self.confirm.is_some() || self.edit.is_some() || self.note.is_some()
+        self.confirm.is_some()
+            || self.edit.is_some()
+            || self.note.is_some()
+            || self.closing.is_some()
     }
 
     /// plyd refused what this sidebar last sent. A rename reopens its
     /// field with the reason; a close shows it. `false`: nothing of ours
     /// was waiting, and the refusal is someone else's.
     pub fn refused(&mut self, why: &str) -> bool {
+        // Whatever it was, a refused close never shows as gone: stop
+        // waiting for it rather than ignore every close after it.
+        self.closing = None;
         match self.pending.take() {
             Some(Pending::Rename(mut e)) => {
                 e.error = Some(why.to_string());
@@ -581,6 +664,14 @@ impl Sidebar {
         let old: Vec<Row> = self.shown().cloned().collect();
         self.load(rows);
         self.refilter(finder);
+        // The tab closed from here is gone, and the rows' programs are
+        // the list's for the tabs that are left: the next close may go.
+        if let Some((session, had)) = &self.closing
+            && self.tab_count(session) < *had
+            && self.rows.iter().all(|r| r.session != *session || r.synced)
+        {
+            self.closing = None;
+        }
         // A question about a row that went (or a tab that moved under
         // it) is dropped, and so is an edit field on a row that went.
         let stale = match &self.confirm {
@@ -613,11 +704,17 @@ impl Sidebar {
             } else {
                 None
             };
-            let neighbour = || {
-                let kind = |o: &&Row| o.tab.is_some() == prev.tab.is_some();
-                let after = old.iter().skip(at + 1).filter(kind);
-                let before = old.iter().take(at).rev().filter(kind);
+            let near = |keep: &dyn Fn(&Row) -> bool| {
+                let after = old.iter().skip(at + 1).filter(|o| keep(o));
+                let before = old.iter().take(at).rev().filter(|o| keep(o));
                 after.chain(before).find_map(|o| self.position_of(o))
+            };
+            let kind = |o: &Row| o.tab.is_some() == prev.tab.is_some();
+            // A session's last tab that went hands the highlight back to
+            // the tab before it, not on to the next session's first.
+            let neighbour = || {
+                near(&|o| kind(o) && (prev.tab.is_none() || o.session == prev.session))
+                    .or_else(|| near(&kind))
             };
             if let Some(i) = found.or_else(|| self.position_of(&prev)).or_else(neighbour) {
                 self.selected = i;
@@ -652,10 +749,7 @@ impl Sidebar {
                     }
                     None => Outcome::Handled,
                 },
-                Ask::Close { tab, .. } => {
-                    self.pending = Some(Pending::Close);
-                    Outcome::Close(tab)
-                }
+                Ask::Close { tab, .. } => self.send_close(tab),
             };
         }
         if let Some(q) = self.query.as_mut() {
@@ -786,8 +880,13 @@ impl Sidebar {
     /// Close the highlighted row: a tab at once, or after a question
     /// when a program runs in it; a session after the delete question.
     /// Or say why not. Bound to `x` and Backspace in the sidebar, and to
-    /// whatever key the keymap gives `close tab` while it is up.
+    /// whatever key the keymap gives `close tab` while it is up. A close
+    /// still on its way (`closing`) takes the key and does nothing more;
+    /// `x` held down or typed ahead never closes a tab unseen.
     pub fn close(&mut self) -> Outcome {
+        if self.closing.is_some() {
+            return Outcome::Handled;
+        }
         self.note = None;
         self.pending = None;
         let Some(row) = self.selected_row().cloned() else {
@@ -818,7 +917,19 @@ impl Sidebar {
             });
             return Outcome::Handled;
         }
+        self.send_close(tab)
+    }
+
+    /// The close goes to plyd, and the sidebar waits to see it gone
+    /// (`closing`), holding the group up for the next one. Not for this
+    /// window's only tab: plyd puts a fresh one in its place, so there is
+    /// nothing to wait for, and the group leaves as it always did.
+    fn send_close(&mut self, tab: TabRef) -> Outcome {
         self.pending = Some(Pending::Close);
+        let had = self.tab_count(&tab.session);
+        if had > 1 {
+            self.closing = Some((tab.session.clone(), had));
+        }
         Outcome::Close(tab)
     }
 
@@ -1590,16 +1701,17 @@ mod tests {
         );
         sb.key(Key::Down, false, &mut f);
         assert_eq!(sb.close(), Outcome::Close(tab("main", 1, true)));
-        assert!(!sb.holds(), "idle: no question");
+        assert!(!sb.confirming(), "idle: no question");
         // Backspace, and `x` where the group leaves it free, the same.
-        assert_eq!(
-            sb.key(Key::Backspace, false, &mut f),
-            Outcome::Close(tab("main", 1, true))
-        );
-        assert_eq!(
-            sb.key(Key::Char('x'), false, &mut f),
-            Outcome::Close(tab("main", 1, true))
-        );
+        for key in [Key::Backspace, Key::Char('x')] {
+            let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+            sb.key(Key::Down, false, &mut f);
+            assert_eq!(
+                sb.key(key, false, &mut f),
+                Outcome::Close(tab("main", 1, true)),
+                "{key:?}"
+            );
+        }
         // ⌘t then `x` at speed: the current tab, as ever.
         let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
         assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)));
@@ -1626,6 +1738,10 @@ mod tests {
             Outcome::Close(tab("main", 2, true))
         );
         assert!(!sb.confirming());
+        // Any other key says no (a fresh sidebar: this one waits to see
+        // tab 3 go before it closes another).
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
+        highlight_tab(&mut sb, "main", 3, &mut f);
         let at = sb.selected();
         for key in [
             Key::Enter,
@@ -1669,6 +1785,151 @@ mod tests {
         assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
     }
 
+    /// `main` (this window's, tab `active` current) with its tabs as the
+    /// live layout has them and as the last session list said, each
+    /// `(name, program, idle)`; then `work`, its tabs idle.
+    fn closing_rows(
+        live: &[(&str, &str, bool)],
+        listed: &[(&str, &str, bool)],
+        active: usize,
+        work: &[&str],
+    ) -> Vec<Row> {
+        let tabs: Vec<&str> = listed.iter().map(|t| t.0).collect();
+        let mut main = running("main", &tabs, listed.len() as u32, 1);
+        for (w, (_, p, idle)) in main.windows.iter_mut().zip(listed) {
+            w.panes = vec![pane(p, *idle, true)];
+        }
+        let mut other = running("work", work, work.len() as u32, 0);
+        for w in other.windows.iter_mut() {
+            w.panes = vec![pane("zsh", true, false)];
+        }
+        let live: Vec<String> = live.iter().map(|t| t.0.to_string()).collect();
+        build_rows(&[main, other], Some("main"), &live, active)
+    }
+
+    /// The complaint: ⌘t `x` closed the tab and the sidebar with it, so
+    /// closing several tabs meant ⌘t again for each. It stays up now, the
+    /// highlight on the tab that took the closed one's place, and `x x x`
+    /// closes three: each once the last is seen gone, a busy one after
+    /// `y`. This window's only tab is replaced, and the group leaves.
+    #[test]
+    fn x_x_x_closes_three_tabs_and_the_sidebar_stays() {
+        let mut f = Finder::new();
+        let (a, b, c, d) = (
+            ("a", "zsh", true),
+            ("b", "zsh", true),
+            ("c", "claude", false),
+            ("d", "zsh", true),
+        );
+        let work = ["1", "logs"];
+        let mut sb = Sidebar::new(
+            Group::Tabs,
+            closing_rows(&[a, b, c, d], &[a, b, c, d], 0, &work),
+            &mut f,
+        );
+        assert_eq!(sb.selected_row().unwrap().name, "a", "on the current tab");
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)));
+        assert!(sb.holds() && !sb.confirming(), "the group stays up");
+        // Typed ahead of plyd: the highlighted row is still `a`, and a
+        // second close would reach `b` unseen. It waits.
+        assert_eq!(sb.close(), Outcome::Handled);
+        assert_eq!(sb.key(Key::Backspace, false, &mut f), Outcome::Handled);
+        assert!(!sb.confirming() && sb.holds());
+        // The layout comes first: `b` is tab 1 and current, but its
+        // programs are still `a`'s by position until the list catches up.
+        sb.set_rows(closing_rows(&[b, c, d], &[a, b, c, d], 0, &work), &mut f);
+        assert_eq!(sb.selected_row().unwrap().name, "b", "the one in its place");
+        assert_eq!(sb.close(), Outcome::Handled, "still waiting on the list");
+        sb.set_rows(closing_rows(&[b, c, d], &[b, c, d], 0, &work), &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)), "x 2");
+        assert!(sb.holds());
+        // `c` runs claude: it asks, `y` closes it, and the group stays.
+        sb.set_rows(closing_rows(&[c, d], &[c, d], 0, &work), &mut f);
+        assert_eq!(sb.selected_row().unwrap().name, "c");
+        assert_eq!(sb.close(), Outcome::Handled);
+        assert!(sb.confirming() && sb.holds());
+        assert_eq!(
+            sb.key(Key::Char('y'), true, &mut f),
+            Outcome::Close(tab("main", 0, true)),
+            "x 3, after y"
+        );
+        assert!(!sb.confirming() && sb.holds(), "still up after y");
+        // The window's last tab closes as it always did: plyd puts a
+        // fresh tab in its place, and the group leaves.
+        sb.set_rows(closing_rows(&[d], &[d], 0, &work), &mut f);
+        assert_eq!(sb.selected_row().unwrap().name, "d");
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)));
+        assert!(!sb.holds(), "the group leaves after the only tab");
+        // Esc leaves at any point, a close on its way or not.
+        let mut sb = Sidebar::new(
+            Group::Tabs,
+            closing_rows(&[a, b], &[a, b], 0, &work),
+            &mut f,
+        );
+        sb.close();
+        assert_eq!(sb.key(Key::Esc, true, &mut f), Outcome::Pass, "Esc leaves");
+    }
+
+    #[test]
+    fn a_closed_last_tab_hands_the_highlight_back_within_its_session() {
+        let mut f = Finder::new();
+        let (a, b, c) = (("a", "zsh", true), ("b", "zsh", true), ("c", "zsh", true));
+        let work = ["1", "logs"];
+        // This window's tab 3, not the current one: the highlight goes
+        // back to tab 2, not on to work's first tab below it.
+        let mut sb = Sidebar::new(
+            Group::Tabs,
+            closing_rows(&[a, b, c], &[a, b, c], 0, &work),
+            &mut f,
+        );
+        highlight_tab(&mut sb, "main", 3, &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 2, true)));
+        sb.set_rows(closing_rows(&[a, b], &[a, b], 0, &work), &mut f);
+        let r = sb.selected_row().unwrap();
+        assert_eq!((r.session.as_str(), r.tab), ("main", Some(1)));
+        // The current tab, last: plyd makes the one before it current,
+        // and the highlight follows.
+        let mut sb = Sidebar::new(
+            Group::Tabs,
+            closing_rows(&[a, b, c], &[a, b, c], 2, &work),
+            &mut f,
+        );
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 2, true)));
+        sb.set_rows(closing_rows(&[a, b], &[a, b], 1, &work), &mut f);
+        assert_eq!(sb.selected_row().unwrap().name, "b");
+        // Another session's: its tab 1 takes the highlight back, and the
+        // next close may go once the list has it gone.
+        let mut sb = Sidebar::new(Group::Tabs, closing_rows(&[a], &[a], 0, &work), &mut f);
+        highlight_tab(&mut sb, "work", 2, &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("work", 1, false)));
+        assert!(sb.holds());
+        sb.set_rows(closing_rows(&[a], &[a], 0, &["1"]), &mut f);
+        let r = sb.selected_row().unwrap();
+        assert_eq!((r.session.as_str(), r.tab), ("work", Some(0)));
+        assert_eq!(
+            sb.message(),
+            None,
+            "nothing waits; its only tab is refused as ever"
+        );
+        assert_eq!(sb.close(), Outcome::Handled);
+        assert_eq!(
+            sb.message().as_deref(),
+            Some("that is its only tab; delete the session instead")
+        );
+    }
+
+    /// plyd refused the close: the tab never goes, so the sidebar stops
+    /// waiting for it rather than take every close after it.
+    #[test]
+    fn a_refused_close_stops_the_wait() {
+        let mut f = Finder::new();
+        let (a, b) = (("a", "zsh", true), ("b", "zsh", true));
+        let mut sb = Sidebar::new(Group::Tabs, closing_rows(&[a, b], &[a, b], 0, &[]), &mut f);
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)));
+        assert!(sb.refused("close window failed: no window 0"));
+        assert_eq!(sb.close(), Outcome::Close(tab("main", 0, true)));
+    }
+
     #[test]
     fn another_sessions_tab_closes_and_renames_by_name_but_does_not_move() {
         let mut f = Finder::new();
@@ -1686,10 +1947,13 @@ mod tests {
             sb.key(Key::Enter, true, &mut f),
             Outcome::RenameTab(tab("work", 0, false), "web".into())
         );
-        // A saved session's tab too.
+        // A saved session's tab too. (Fresh sidebars: each waits to see
+        // the tab it closed go before it closes another.)
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
         highlight_tab(&mut sb, "saved", 2, &mut f);
         assert_eq!(sb.close(), Outcome::Close(tab("saved", 1, false)));
         // Its only tab: refused, as plyd would.
+        let mut sb = Sidebar::new(Group::Tabs, tab_rows(), &mut f);
         highlight_tab(&mut sb, "one", 1, &mut f);
         assert_eq!(sb.close(), Outcome::Handled);
         assert!(!sb.confirming() && sb.holds());
@@ -2034,5 +2298,64 @@ mod tests {
         assert!(!sb.confirming());
         assert_eq!(sb.message(), None);
         assert_eq!(sb.key(Key::Char('y'), true, &mut f), Outcome::Pass);
+    }
+
+    /// Marks reach the rows: the attached session's tabs by the live
+    /// layout's panes, any other's by the list; a tab gets its most
+    /// urgent mark, a session the count; unmarked rows nothing.
+    #[test]
+    fn rows_carry_the_marks_of_their_panes() {
+        use ply_protocol::{Mark, PaneId};
+        let with_id = |id: u64| ply_protocol::PaneSummary {
+            id: PaneId(id),
+            ..pane("zsh", true, false)
+        };
+        let mut work = session("work", &["1", "logs"]);
+        work.windows[0].panes = vec![with_id(10)];
+        work.windows[1].panes = vec![with_id(11), with_id(12)];
+        work.panes = vec![with_id(10), with_id(11), with_id(12)];
+        let list = [session("main", &["1"]), work];
+        let mut rows = build_rows(&list, Some("main"), &names(&["1", "vim"]), 0);
+        // main's live tabs: tab 1 has pane 1, tab 2 panes 2 and 3.
+        let live = vec![vec![PaneId(1)], vec![PaneId(2), PaneId(3)]];
+        let marks: crate::marks::Marks = [
+            (PaneId(3), Mark::Done),
+            (PaneId(11), Mark::Done),
+            (PaneId(12), Mark::Failed),
+            (PaneId(10), Mark::Attention),
+        ]
+        .into_iter()
+        .collect();
+        mark_rows(&mut rows, &list, Some("main"), &live, &marks);
+        let shown: Vec<(String, Vec<String>)> = rows
+            .iter()
+            .map(|r| {
+                let at = match r.tab {
+                    None => r.session.clone(),
+                    Some(t) => format!("{}/{}", r.session, t + 1),
+                };
+                (at, r.marks.iter().map(|(s, _)| s.clone()).collect())
+            })
+            .collect();
+        let want = |v: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            v.iter()
+                .map(|(a, m)| (a.to_string(), m.iter().map(|s| s.to_string()).collect()))
+                .collect()
+        };
+        assert_eq!(
+            shown,
+            want(&[
+                ("main", &["✓"]),
+                ("main/1", &[]),
+                ("main/2", &["✓"]),
+                ("work", &["✗", "•", "✓"]),
+                ("work/1", &["•"]),
+                ("work/2", &["✗"]),
+            ])
+        );
+        // No marks at all: nothing changes.
+        let mut plain = build_rows(&list, Some("main"), &names(&["1", "vim"]), 0);
+        mark_rows(&mut plain, &list, Some("main"), &live, &Default::default());
+        assert!(plain.iter().all(|r| r.marks.is_empty()));
     }
 }

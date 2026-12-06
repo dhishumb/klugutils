@@ -9,7 +9,10 @@ Every product is developed here (since 2026-11-20). The plans are
 [docs/PLAN.md](docs/PLAN.md) and
 [docs/plans/klug-migrate.md](docs/plans/klug-migrate.md); the manifest is
 [klug.toml](klug.toml). Each product keeps its files in
-`~/.klugutils/data/<t>` once migrated, else in its old folder.
+`~/.klugutils/data/<t>`, and never looks in its old folder (`~/.ply`,
+`~/.kludge`, ...). Moving an old folder there ended with the klugutils tag
+`last-migrate`: a machine that still has one checks out that tag, runs
+`./klug update` there, then comes back to `main`.
 
 Run from this checkout (`./klug help` lists everything). On any machine:
 
@@ -21,26 +24,42 @@ Run from this checkout (`./klug help` lists everything). On any machine:
   under products/ or tools/, it pulls (`git pull --ff-only`; offline it
   carries on with what is here, diverged it stops), and when klug's own
   source came in the new klug carries on. Then for every selected product:
-  moves an old folder still there (`migrate`), installs one chosen here but
-  missing, upgrades one whose code or pin changed; then `status`, and
-  `verify` against a snapshot taken first. It stops at the first failure
-  (run it again to carry on), and says "nothing to do" when nothing changed.
-  `--no-pull` skips the pull. On macOS it asks your login keychain password
-  once, at the terminal, so the new builds read their Keychain items with no
-  dialog (Enter on the empty line skips it).
+  installs one chosen here but missing, upgrades one whose code or pin
+  changed; one whose files are still in its old folder is left alone with a
+  `needs you:` line saying how to move them, and the others go on; then `status`, and
+  `verify` against a snapshot taken first; then `check` (below), putting
+  right what it safely can. It stops at the first failure (run it again to
+  carry on), and says "nothing to do" when nothing changed. A product whose
+  old and new folders are both there is updated as usual (it uses the new
+  one) and never holds up the others. `--no-pull` skips the pull,
+  `--no-repair` leaves the check at reporting. On macOS it asks your login
+  keychain password once, at the terminal, so the new builds read their
+  Keychain items with no dialog (Enter on the empty line skips it).
+- `./klug check [products] [--json]`: is this machine what klug installed?
+  For each selected product: one copy of its commands and (macOS) its app,
+  what runs is the installed build, no old folder beside
+  `~/.klugutils/data/<t>`, the installed version is the pin. One line per
+  product; each finding says what is wrong and gives one `fix:` command.
+  Read-only, exit 1 when it finds something. At the end of `setup` and
+  `update` it repairs: a leftover old folder or a stray copy klug put there
+  moves to `~/.klugutils/aside/<t>-<date>-<time>/` (never deleted) once
+  nothing runs on it; a running build older than the installed one is
+  restarted the product's own way after one question for all of them
+  (Enter is yes when each reopens where it was, no when one ends sessions,
+  as Kludge's server does; Ply keeps its own question; Tatami on Linux is
+  only switched in place). An installer never asks that question itself
+  under klug: Kludge's leaves a server with sessions running for it. What
+  it can't do is in the ending with its command.
 - A release is `main`, or a `klug-*` tag, with nothing uncommitted under
-  products/, tools/ or klug.toml; `setup`, `update` and `migrate` install
+  products/, tools/ or klug.toml; `setup` and `update` install
   nothing else without `--allow-unreleased`. Work in progress lives on
   branches.
 - `./klug keyring [--check]` (Linux): the login keyring the products keep
   their store keys in, read without prompting; makes or unlocks it when it
   is missing or locked.
-- `./klug plan migrate`: what `klug migrate` would do on this machine; changes nothing.
-- `./klug migrate`: what `setup`/`update` run for a product still in its old
-  folder. Builds, backs up, snapshots, then moves each product's folder into
-  `~/.klugutils/data/<t>` through its own installer's `--migrate`, verifies,
-  and cleans up. Run it again to carry on after a failure. The backup, the
-  old certificates and `~/.ply`'s link stay for a rollback until `klug cleanup`.
+- `./klug migrate` (and every installer's `--migrate`): ended. It says
+  "moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+  and changes nothing.
 - `./klug install [products]`: a new machine (it asks which), or one more product.
 - `./klug identity create | show | retire`: the one signing certificate.
 - `./klug grant --list`: each product's Keychain items and whether klug can
@@ -48,14 +67,14 @@ Run from this checkout (`./klug help` lists everything). On any machine:
 - `./klug grant --setup`: checks your login keychain password the way
   `klug update` does and lets codesign use the klugutils-codesign key without
   asking. Installs nothing; a quick way to know the next update will grant.
-- `./klug backups [list | delete]`: what migrate backed up; delete asks.
+- `./klug backups [list | delete]`: what the old migrate backed up; delete asks.
 - `./klug cleanup [--dry-run] [--all]`: a week after a migrate, removes what it
   kept for a rollback: the backup (once 7 days old; `--all` for a newer one),
   the old per-product certificates (once every binary is signed by
   klugutils-codesign), the products' scratch-store Keychain items (never
   `db-key`) and the old-folder links like `~/.ply` (once no process from
-  before the move runs). It lists everything, then asks once. `status`,
-  `update` and `migrate` say when it is due.
+  before the move runs). It lists everything, then asks once. `status` and
+  `update` say when it is due.
 - `./klug status`, `plan`, `history`, `snapshot`, `verify`.
 
 On Linux there is no certificate: each installer gets the session's
@@ -63,7 +82,7 @@ On Linux there is no certificate: each installer gets the session's
 terminal in your X session), and the store keys go to the Secret Service. klug
 never runs the installer of a product that keeps its key there (Kludge, Issei,
 Ermine, Pluck; Yoink once it has a vault) while the login keyring is missing
-or locked: `install` and `migrate` stop and name `klug keyring`, `setup` and
+or locked: `install` stops and names `klug keyring`, `setup` and
 `update` run it. An installer that exits 75 changed nothing and
 asks to wait (Ply, while a plyd that can't switch to the new build holds
 shells): klug says so, goes on with the others, and tries it again next run.

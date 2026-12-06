@@ -26,6 +26,7 @@ use tatami_protocol::{Action, IpcEvent, Layout, MonitorTarget, Rect, Response, W
 use tatami_state::SavedState;
 
 use crate::ids::{MonitorId, NodeId, WindowId, WorkspaceId};
+use crate::info;
 use crate::layout::{self, Gaps, Insets, Placement};
 use crate::parking::{self, Corner};
 use crate::platform::{
@@ -80,14 +81,26 @@ pub enum Outcome {
     Info(String),
 }
 
-/// The `info` sheet while it is open.
+/// The `info` sheet while it is open. Closing it drops the history.
 struct InfoSheet {
-    /// `(label, value)` per line of the command's output so far.
-    rows: Vec<(String, String)>,
+    /// The command's last output, row by row.
+    rows: Vec<info::Row>,
+    /// The command has answered since the sheet opened.
+    answered: bool,
+    /// Recent shares of the rows that keep a history line.
+    history: info::History,
     /// When to run the command again; `None` while a run is out, or
     /// when it runs only once.
     next: Option<Instant>,
 }
+
+/// A run of the info command whose answer has not come this long after
+/// it started is taken as lost (the daemon kills one at 5 s), so the
+/// sheet asks again rather than wait for good.
+const INFO_LOST: Duration = Duration::from_secs(15);
+/// The least time between one run's answer and the next run, whatever
+/// `refresh_ms` says: a slow command is not run back to back.
+const INFO_REST: Duration = Duration::from_millis(250);
 
 /// Frame-transaction verify delays after attempt 1, 2 and 3.
 /// How long a failed key's message stays in the menu bar.
@@ -350,6 +363,9 @@ pub struct Reactor<P: Platform> {
     /// A line of text being asked for on the sheet (a profile's name).
     prompt: Option<Prompt>,
     info: Option<InfoSheet>,
+    /// When the info command's run that has not answered yet started.
+    /// Kept across a close and reopen: there is one run at a time.
+    info_run: Option<Instant>,
     /// A window moved without our asking, when to act on it, and whether
     /// a mouse button was down at any of its moves (the user's hand, not
     /// the app resizing itself).
@@ -639,6 +655,7 @@ impl<P: Platform> Reactor<P> {
             overview_help: false,
             prompt: None,
             info: None,
+            info_run: None,
             start_at_login: false,
             desks: Vec::new(),
             desk_since: now,
@@ -1007,11 +1024,19 @@ impl<P: Platform> Reactor<P> {
             self.flash = None;
             self.status_dirty = true;
         }
-        if let Some(i) = self.info.as_mut()
-            && i.next.is_some_and(|t| t <= now)
-        {
-            i.next = None;
-            self.out.push(Outcome::Info(self.cfg.info.command.clone()));
+        if let Some(i) = self.info.as_mut() {
+            if self
+                .info_run
+                .is_some_and(|t| now.saturating_duration_since(t) >= INFO_LOST)
+            {
+                tracing::warn!("info: no answer from the command; asking again");
+                self.info_run = None;
+                i.next = Some(now);
+            }
+            if i.next.is_some_and(|t| t <= now) {
+                i.next = None;
+                self.info_run_command(now);
+            }
         }
         self.finish()
     }
@@ -1024,48 +1049,72 @@ impl<P: Platform> Reactor<P> {
             self.set_overlay(ch);
             return Ok(());
         }
-        let command = self.cfg.info.command.trim();
-        if command.is_empty() {
+        if self.cfg.info.command.trim().is_empty() {
             return Err("info: no command; set `command` under [info] in the config".to_string());
         }
-        self.out.push(Outcome::Info(command.to_string()));
         self.overview = false;
         self.prompt = None;
         self.info = Some(InfoSheet {
             rows: Vec::new(),
+            answered: false,
+            history: info::History::default(),
             next: None,
         });
+        self.info_run_command(self.now);
         let ch = self.keys.pin();
         self.set_overlay(ch);
         self.set_overlay(OverlayChange::Show(Level::Top));
         Ok(())
     }
 
-    /// The info command's output: one row per line, `label<TAB>value`.
-    /// Ignored when the sheet was closed in the meantime.
+    /// Ask the daemon to run the info command, unless a run is already
+    /// out (its answer will do): one run at a time, however often the
+    /// sheet is opened or however slow the command is.
+    fn info_run_command(&mut self, now: Instant) {
+        if self
+            .info_run
+            .is_none_or(|t| now.saturating_duration_since(t) >= INFO_LOST)
+        {
+            self.info_run = Some(now);
+            let cmd = self.cfg.info.command.trim().to_string();
+            self.out.push(Outcome::Info(cmd));
+        }
+    }
+
+    /// The info command's output: one row per line, `label<TAB>value`
+    /// (`info::parse`). Shown if the sheet is still open; the next run is
+    /// due `refresh_ms` after this one started, but never sooner than
+    /// `INFO_REST` from now.
     pub fn set_info_text(&mut self, text: &str, now: Instant) -> Vec<Outcome> {
         self.now = now;
+        let started = self.info_run.take().unwrap_or(now);
         let every = self.cfg.info.refresh_ms;
         if let Some(i) = self.info.as_mut() {
-            i.rows = text
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| match l.split_once('\t') {
-                    Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
-                    None => (String::new(), l.trim_end().to_string()),
-                })
-                .collect();
-            i.next = (every > 0).then(|| now + Duration::from_millis(every));
+            i.rows = info::parse(text);
+            i.answered = true;
+            i.history.record(&i.rows, now);
+            i.next =
+                (every > 0).then(|| (started + Duration::from_millis(every)).max(now + INFO_REST));
             self.set_overlay(OverlayChange::Show(Level::Top));
         }
         self.finish()
     }
 
     fn info_content(&self, info: &InfoSheet) -> OverlayContent {
-        let rows = if info.rows.is_empty() {
-            vec![(String::new(), "…".to_string())]
+        let mut view = info::view(&info.rows, &info.history);
+        let rows: Vec<(String, String)> = if info.rows.is_empty() {
+            let say = if info.answered {
+                "the command printed nothing"
+            } else {
+                "…"
+            };
+            view.plain = vec![(String::new(), say.to_string())];
+            view.plain.clone()
         } else {
-            info.rows.clone()
+            info.rows
+                .iter()
+                .map(|r| (r.label.clone(), r.value.clone()))
+                .collect()
         };
         OverlayContent {
             title: "info".into(),
@@ -1082,6 +1131,7 @@ impl<P: Platform> Reactor<P> {
             columns: Some(1),
             max_desc: Some(100),
             list: true,
+            info: Some(view),
         }
     }
 
@@ -1102,7 +1152,11 @@ impl<P: Platform> Reactor<P> {
         let fl = self.flash.as_ref().map(|(_, t)| *t);
         let dr = self.drag.map(|(_, t, _)| t);
         let pk = self.overview_peek_at;
-        let info = self.info.as_ref().and_then(|i| i.next);
+        // While the sheet is open: its next run, or giving up on the one out.
+        let info = self.info.as_ref().and_then(|i| {
+            let lost = self.info_run.map(|t| t + INFO_LOST);
+            i.next.into_iter().chain(lost).min()
+        });
         [
             self.keys.due(),
             tx,
@@ -1936,6 +1990,7 @@ impl<P: Platform> Reactor<P> {
             columns: Some(1),
             max_desc: Some(80),
             list: true,
+            info: None,
         }
     }
 
@@ -2228,6 +2283,7 @@ impl<P: Platform> Reactor<P> {
             columns: Some(1),
             max_desc: Some(60),
             list: true,
+            info: None,
         }
     }
 
@@ -2268,6 +2324,7 @@ impl<P: Platform> Reactor<P> {
             columns: None,
             max_desc: None,
             list: false,
+            info: None,
         }
     }
 

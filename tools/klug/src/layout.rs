@@ -1,5 +1,8 @@
 //! Where each product's files are, before and after the move to
-//! `<root>/data/<t>` (docs/plans/klug-migrate.md). Every path comes from
+//! `<root>/data/<t>` (docs/plans/klug-migrate.md). Moving them ended with
+//! the `last-migrate` tag; klug still knows the old places, for `klug
+//! check`, `setup`/`update`/`install` (which leave a product whose files
+//! are still there alone) and snapshot/verify. Every path comes from
 //! `shared/klug-paths`, read through [`PathEnv`] so klug's own HOME and
 //! KLUG_HOME (a scratch dir in tests) are the ones it sees.
 
@@ -13,10 +16,27 @@ use crate::manifest::Manifest;
 use crate::registry::Registry;
 use crate::util::expand;
 
-/// The order `klug migrate` moves the products in: simplest first, Pluck
-/// last because it talks to all the others.
+/// The order klug looks at the products' folders in (the order `klug
+/// migrate` moved them in, before it ended): simplest first, Pluck last.
 pub const MIGRATE_ORDER: [&str; 7] = [
     "issei", "kludge", "ermine", "yoink", "tatami", "ply", "pluck",
+];
+
+/// The products that use `<root>/data/<t>` when their old folder is there
+/// too, in their program and in their installer's `--upgrade`, so klug
+/// updates them as usual when both are (src/check.rs names the old one):
+/// - the programs find their folder through klug-paths' `data_dir`, the
+///   new folder once it is one (shared/klug-paths/src/lib.rs `data_dir_in`;
+///   ply-config paths.rs, kludge-core paths.rs, issei db/mod.rs, pluck
+///   paths.rs, yoink-desktop storage.rs, ermine-rpc `ermine_dir_in`,
+///   tatami's `tatami_*_dir`);
+/// - the installers: Ply `PLY_HOME_DIR=$NEW_DIR` once it is a folder,
+///   Kludge `KLUDGE_DIR`, Ermine and Pluck `DATA_DIR`, the same rule; Issei
+///   and Yoink ask the new build (`store where`), Tatami `tatami paths`.
+///
+/// (Their `--migrate` has ended: it refuses at once, src/migrate.rs.)
+pub const NEW_WINS: [&str; 7] = [
+    "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck",
 ];
 
 /// klug-paths' view of the environment: klug's HOME and root, and the
@@ -90,15 +110,6 @@ impl Layout {
     /// Moved: the new folder is there and no old data folder is.
     pub fn migrated(&self) -> bool {
         self.new_exists() && self.present().is_empty()
-    }
-
-    /// What the backup leaves out: each of klug.toml's `backup_exclude`
-    /// under each old folder.
-    pub fn excludes(&self, rel: &[String]) -> Vec<PathBuf> {
-        self.old
-            .iter()
-            .flat_map(|o| rel.iter().map(|r| o.path.join(r)))
-            .collect()
     }
 
     /// Ply's compatibility symlink: the old path when it is a symlink.
@@ -231,15 +242,7 @@ pub fn runtime_dir(ctx: &Ctx) -> Option<PathBuf> {
         .then_some(d)
 }
 
-/// Whether this process may write in `dir` (access(2): nothing is written).
-fn writable(dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c` is a valid NUL-terminated path for the call.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
-}
+use crate::util::writable;
 
 /// The folder the `.app` bundles go in, and why:
 /// 1. `APP_DIR` when set;

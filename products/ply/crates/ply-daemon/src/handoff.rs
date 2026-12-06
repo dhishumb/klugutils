@@ -96,6 +96,44 @@ pub struct HandoffPane {
     /// other end is still running. Not `dump_scrollback`.
     pub screen: Vec<u8>,
     pub seq: u64,
+    /// The command running in the pane (`Term::running_command`): Unix ms
+    /// at its `OSC 133 C`, 0 for none, and its command line. The new
+    /// image's term is rebuilt from `screen`, which can't say a command
+    /// is running; without these a build that ran across the swap would
+    /// finish with no notice. Appended in 3.19.0.
+    pub running_ms: u64,
+    pub running_cmd: String,
+    /// The pane's notice mark (`notices::mark_to_byte`), 0 for none.
+    pub mark: u8,
+}
+
+/// `HandoffPane` as 3.18 and earlier write it, without the notice state.
+#[derive(Deserialize)]
+struct HandoffPaneV1 {
+    id: u64,
+    master_fd: i32,
+    child_pid: i32,
+    rows: u16,
+    cols: u16,
+    screen: Vec<u8>,
+    seq: u64,
+}
+
+impl From<HandoffPaneV1> for HandoffPane {
+    fn from(p: HandoffPaneV1) -> HandoffPane {
+        HandoffPane {
+            id: p.id,
+            master_fd: p.master_fd,
+            child_pid: p.child_pid,
+            rows: p.rows,
+            cols: p.cols,
+            screen: p.screen,
+            seq: p.seq,
+            running_ms: 0,
+            running_cmd: String::new(),
+            mark: 0,
+        }
+    }
 }
 
 /// A value serialized as its own length-prefixed postcard blob. Reading
@@ -111,12 +149,43 @@ impl<T: Serialize> Serialize for Framed<T> {
     }
 }
 
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Framed<T> {
+/// How one frame's bytes become a `T`. Most types take the fields they
+/// know from the front (`take_from_bytes`); a type that has grown a field
+/// also reads the shape from before it, which an older writer sends.
+pub trait FromFrame: Sized {
+    fn from_frame(bytes: &[u8]) -> postcard::Result<Self>;
+}
+
+macro_rules! from_front {
+    ($($t:ty),* $(,)?) => {$(
+        impl FromFrame for $t {
+            fn from_frame(bytes: &[u8]) -> postcard::Result<Self> {
+                postcard::take_from_bytes::<$t>(bytes).map(|(v, _newer_fields)| v)
+            }
+        }
+    )*};
+}
+
+from_front!(Manifest, ManifestV1, HandoffSession, HandoffSessionV1);
+
+impl FromFrame for HandoffPane {
+    fn from_frame(bytes: &[u8]) -> postcard::Result<Self> {
+        match postcard::take_from_bytes::<HandoffPane>(bytes) {
+            Ok((v, _newer_fields)) => Ok(v),
+            // Written by an image from before the notice state.
+            Err(e) => postcard::take_from_bytes::<HandoffPaneV1>(bytes)
+                .map(|(v, _)| v.into())
+                .map_err(|_| e),
+        }
+    }
+}
+
+impl<'de, T: FromFrame> Deserialize<'de> for Framed<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let bytes = Vec::<u8>::deserialize(d)?;
-        let (v, _newer_fields) =
-            postcard::take_from_bytes::<T>(&bytes).map_err(serde::de::Error::custom)?;
-        Ok(Framed(v))
+        T::from_frame(&bytes)
+            .map(Framed)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -215,6 +284,9 @@ mod tests {
                         cols: 80,
                         screen: b"\x1bc hello".to_vec(),
                         seq: 9,
+                        running_ms: 1_765_000_000_000,
+                        running_cmd: "cargo build --release".into(),
+                        mark: 0,
                     }),
                     Framed(HandoffPane {
                         id: 5,
@@ -224,6 +296,9 @@ mod tests {
                         cols: 40,
                         screen: Vec::new(),
                         seq: 0,
+                        running_ms: 0,
+                        running_cmd: String::new(),
+                        mark: 2,
                     }),
                 ],
                 layout: b"layout bytes".to_vec(),
@@ -355,6 +430,76 @@ mod tests {
         let (Framed(theirs), rest) = postcard::take_from_bytes::<Framed<ManifestV1>>(body).unwrap();
         assert!(rest.is_empty());
         assert_eq!(theirs.sessions[0].0.name, "main");
+    }
+
+    /// The notice state crosses a swap both ways: this build adopts from
+    /// a 3.18 image (panes without it: nothing running, no mark), and a
+    /// 3.18 image adopting from this one reads the fields it knows.
+    #[test]
+    fn panes_from_before_the_notice_state_still_adopt() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Pane318 {
+            id: u64,
+            master_fd: i32,
+            child_pid: i32,
+            rows: u16,
+            cols: u16,
+            screen: Vec<u8>,
+            seq: u64,
+        }
+        #[derive(Serialize)]
+        struct Session318 {
+            name: String,
+            panes: Vec<Framed<Pane318>>,
+            layout: Vec<u8>,
+        }
+        #[derive(Serialize)]
+        struct Manifest318 {
+            version: String,
+            listen_fd: i32,
+            next_pane_id: u64,
+            sessions: Vec<Framed<Session318>>,
+        }
+        let old = Manifest318 {
+            version: "3.18.2".into(),
+            listen_fd: 7,
+            next_pane_id: 42,
+            sessions: vec![Framed(Session318 {
+                name: "main".into(),
+                panes: vec![Framed(Pane318 {
+                    id: 3,
+                    master_fd: 11,
+                    child_pid: 4242,
+                    rows: 24,
+                    cols: 80,
+                    screen: b"hi".to_vec(),
+                    seq: 9,
+                })],
+                layout: b"layout".to_vec(),
+            })],
+        };
+        let mut bytes = HANDOFF_MAGIC.to_vec();
+        bytes.extend_from_slice(&postcard::to_allocvec(&Framed(old)).unwrap());
+        let m = decode(&bytes).expect("a 3.18 manifest");
+        let p = &m.sessions[0].0.panes[0].0;
+        assert_eq!((p.id, p.master_fd, p.child_pid, p.seq), (3, 11, 4242, 9));
+        assert_eq!((p.running_ms, p.running_cmd.as_str(), p.mark), (0, "", 0));
+        assert_eq!(m.sessions[0].0.layout, b"layout");
+
+        // Ours, read the way 3.18 reads a pane: the fields it knows, the
+        // notice state skipped.
+        let ours = sample();
+        let pane = &ours.sessions[0].0.panes[0].0;
+        let blob = postcard::to_allocvec(pane).unwrap();
+        let (theirs, rest) = postcard::take_from_bytes::<Pane318>(&blob).unwrap();
+        assert!(!rest.is_empty(), "the new fields are what it skips");
+        assert_eq!(theirs.id, 3);
+        assert_eq!(theirs.screen, pane.screen);
+        // And ours roundtrips with them.
+        let back = decode(&encode(&ours).unwrap()).unwrap();
+        let p = &back.sessions[0].0.panes[0].0;
+        assert_eq!(p.running_cmd, "cargo build --release");
+        assert_eq!(back.sessions[0].0.panes[1].0.mark, 2);
     }
 
     #[test]

@@ -27,8 +27,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `RunPlace::Tab`'s tiling. 24 = `QueryHistory` / `History` (shell
 /// history and directory frecency), `ClearHistory`. 25 =
 /// `PaneSummary::started`. 26 = `SessionInfo::cols` / `rows`. 27 =
-/// `RenameWindowIn` / `CloseWindowIn` (a tab of any session).
-pub const PROTOCOL_VERSION: u32 = 27;
+/// `RenameWindowIn` / `CloseWindowIn` (a tab of any session). 28 =
+/// finished-task notices: `WindowFocus`, `Marks`, `Notice`.
+pub const PROTOCOL_VERSION: u32 = 28;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -603,6 +604,63 @@ pub enum ClientMsg {
         session: String,
         index: usize,
     },
+    /// This window gained (`true`) or lost the keyboard focus. Sent after
+    /// every `Attached` and on every change. The daemon counts a pane as
+    /// looked at only while a focused window shows it: a pane that
+    /// finishes a command or asks for attention while nobody is looking
+    /// gets a mark (`ServerMsg::Marks`), and the marks of what a focused
+    /// window shows are cleared. No reply.
+    WindowFocus {
+        focused: bool,
+    },
+}
+
+/// A pane's mark for something that happened while nobody was looking
+/// at it. Cleared when a focused window shows the pane.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// A command finished with exit 0 (✓).
+    Done,
+    /// A command finished with any other exit (✗).
+    Failed,
+    /// The program rang the bell or sent a notification (`OSC 9`, `777`,
+    /// `99`): it wants you (•).
+    Attention,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneMark {
+    pub pane: PaneId,
+    pub mark: Mark,
+}
+
+/// What `ServerMsg::Notice` tells a window to put on the desktop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A command finished. `cmd` is empty when the shell didn't say.
+    Done {
+        exit: Option<i32>,
+        secs: u64,
+        cmd: String,
+    },
+    /// A program asked for attention: the bell (both empty) or a
+    /// notification's own words.
+    Attention { title: String, body: String },
+}
+
+/// A desktop notice the daemon wants shown, with where it happened.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Notice {
+    pub session: String,
+    /// 0-based tab, and its name (the 1-based number when unnamed).
+    pub tab: u32,
+    pub tab_name: String,
+    pub pane: PaneId,
+    /// 1-based position of the pane in its tab.
+    pub pane_index: u32,
+    /// The user's label for the pane; empty for none.
+    pub pane_name: String,
+    pub kind: NoticeKind,
 }
 
 /// What `ClientMsg::QueryHistory` asks for.
@@ -778,6 +836,14 @@ pub enum ServerMsg {
         kind: HistoryKind,
         items: Vec<HistoryItem>,
     },
+    /// Every pane mark the daemon holds, across all sessions, replacing
+    /// the last set. Sent to each attached window after `Attached` and
+    /// whenever a mark is set or cleared.
+    Marks(Vec<PaneMark>),
+    /// Show this on the desktop. Sent to one attached window only (the
+    /// focused one, else the first), and only when `[notify]` wants a
+    /// desktop notice for it and no focused window shows the pane.
+    Notice(Notice),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -859,6 +925,64 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    /// postcard writes a variant as its index: the notice messages are
+    /// appended after every older one, so an older one keeps its number.
+    #[test]
+    fn notice_messages_are_appended_and_roundtrip() {
+        let index = |frame: Vec<u8>| frame[4];
+        let close = ClientMsg::CloseWindowIn {
+            session: "s".into(),
+            index: 0,
+        };
+        let focus = ClientMsg::WindowFocus { focused: true };
+        assert_eq!(
+            index(encode(&focus).unwrap()),
+            index(encode(&close).unwrap()) + 1
+        );
+        let history = ServerMsg::History {
+            kind: HistoryKind::Dirs,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            index(encode(&history).unwrap()),
+            17,
+            "History kept its place"
+        );
+        let marks = ServerMsg::Marks(vec![
+            PaneMark {
+                pane: PaneId(3),
+                mark: Mark::Failed,
+            },
+            PaneMark {
+                pane: PaneId(9),
+                mark: Mark::Attention,
+            },
+        ]);
+        assert_eq!(index(encode(&marks).unwrap()), 18);
+        let notice = ServerMsg::Notice(Notice {
+            session: "work".into(),
+            tab: 1,
+            tab_name: "2".into(),
+            pane: PaneId(4),
+            pane_index: 1,
+            pane_name: String::new(),
+            kind: NoticeKind::Done {
+                exit: Some(1),
+                secs: 192,
+                cmd: "cargo test".into(),
+            },
+        });
+        assert_eq!(index(encode(&notice).unwrap()), 19);
+        for msg in [marks, notice] {
+            let frame = encode(&msg).unwrap();
+            let back: ServerMsg = decode(&frame[4..]).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{msg:?}"));
+        }
+        let frame = encode(&focus).unwrap();
+        let back: ClientMsg = decode(&frame[4..]).unwrap();
+        assert!(matches!(back, ClientMsg::WindowFocus { focused: true }));
     }
 
     #[test]

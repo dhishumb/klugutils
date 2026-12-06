@@ -8,13 +8,16 @@
 //!    it); when klug's own source came in, the new klug carries on (the
 //!    `./klug` shim rebuilds it). Then the release check
 //!    ([`migrate::check_release`]): `main`, or exactly a `klug-*` tag.
-//! 2. the plan: each selected product whose old folder is still there
-//!    moves (`klug migrate <those>`); the rest install or upgrade (`klug
+//! 2. the plan: the selected products install or upgrade (`klug
 //!    install`'s plan); one installed outside klug at its pin is adopted.
+//!    One whose files are still in its old folder (and `<root>/data/<t>`
+//!    is not there) is left alone with a `needs you:` line: moving old
+//!    folders ended with the `last-migrate` tag (src/migrate.rs); the
+//!    others carry on.
 //! 3. Linux: the login keyring, made or unlocked inline when a product
 //!    about to run needs it ([`keyring`]).
-//! 4. migrate, 5. install/upgrade, 6. status, 7. verify against the
-//!    snapshot taken before anything changed.
+//! 4. (moving old folders: ended), 5. install/upgrade, 6. status,
+//!    7. verify against the snapshot taken before anything changed.
 //!
 //! It stops at the first failure with one line and "run it again": every
 //! step is the existing command's, so a second run carries on from where
@@ -46,13 +49,16 @@ struct Opts {
     fetch: bool,
     dry: bool,
     allow: bool,
+    /// `--no-repair`: the closing check only reports.
+    no_repair: bool,
     /// The arguments as given (for the new klug after a pull).
     args: Vec<String>,
 }
 
-/// `klug setup [products...] [--no-pull] [--dry-run] [--allow-unreleased]`.
+/// `klug setup [products...] [--no-pull] [--dry-run] [--no-repair]
+/// [--allow-unreleased]`.
 pub fn setup(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
-    let mut known = vec!["--no-pull", "--dry-run"];
+    let mut known = vec!["--no-pull", "--dry-run", "--no-repair"];
     known.extend(ALLOW_UNRELEASED);
     let (fl, names) = flags(rest, &known)?;
     run(
@@ -65,19 +71,21 @@ pub fn setup(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
             fetch: false,
             dry: fl.iter().any(|f| f == "--dry-run"),
             allow: fl.iter().any(|f| ALLOW_UNRELEASED.contains(&f.as_str())),
+            no_repair: fl.iter().any(|f| f == "--no-repair"),
             args: rest.to_vec(),
         },
     )
 }
 
-/// `klug update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased]`.
+/// `klug update [--no-pull] [--fetch] [--dry-run] [--no-repair]
+/// [--allow-unreleased]`.
 pub fn update(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
-    let mut known = vec!["--no-pull", "--fetch", "--dry-run"];
+    let mut known = vec!["--no-pull", "--fetch", "--dry-run", "--no-repair"];
     known.extend(ALLOW_UNRELEASED);
     let (fl, names) = flags(rest, &known)?;
     if !names.is_empty() {
         return Err(
-            "usage: klug update [--no-pull] [--fetch] [--dry-run] [--allow-unreleased] (it looks at every selected product; `klug setup <t>` adds one)"
+            "usage: klug update [--no-pull] [--fetch] [--dry-run] [--no-repair] [--allow-unreleased] (it looks at every selected product; `klug setup <t>` adds one)"
                 .to_string(),
         );
     }
@@ -91,6 +99,7 @@ pub fn update(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
             fetch: fl.iter().any(|f| f == "--fetch"),
             dry: fl.iter().any(|f| f == "--dry-run"),
             allow: fl.iter().any(|f| ALLOW_UNRELEASED.contains(&f.as_str())),
+            no_repair: fl.iter().any(|f| f == "--no-repair"),
             args: rest.to_vec(),
         },
     )
@@ -126,6 +135,13 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     let mut ph = Phases(0);
     if !o.dry {
         ctx.run.borrow_mut().started = true;
+    }
+
+    // A locked login keychain is settled first: everything below uses it.
+    if !o.dry
+        && let Some(why) = crate::grant::unlocked_first(ctx, out)?
+    {
+        return stop(ctx, out, verb, &why);
     }
 
     // 1. the code
@@ -238,16 +254,26 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     ph.next(out, "the plan")?;
     let work = Work::find(ctx, &m, &reg, &selected, &explicit)?;
     work.show(out, &ctx.home, &ctx.klug_home)?;
+    // A product with both folders never holds up the others. One whose
+    // program and installer use the new folder when both are there is
+    // updated as usual (its old folder is the closing check's); any other
+    // is left alone, this product only.
     if !work.conflicts.is_empty() {
-        return stop(
-            ctx,
+        writeln!(
             out,
-            verb,
-            &format!(
-                "both the old and the new folder exist for {}: move one aside (`./klug plan migrate` shows them)",
-                work.conflicts.join(" ")
-            ),
+            "  skipped: {}: both the old and the new folder are there, and it may use the old one; the others go on (`./klug check` says what to do)",
+            work.conflicts.join(" ")
+        )
+        .map_err(w)?;
+        ctx.run.borrow_mut().not_run(
+            &work.conflicts,
+            "its old and new folders are both there (the check below says which to keep)",
         );
+    }
+    // Files still in an old folder: moving them ended (src/migrate.rs).
+    // Left alone, this product only.
+    if !o.dry {
+        migrate::skip_unmoved(ctx, &work.plan.unmoved);
     }
     if o.dry {
         return Ok(0);
@@ -260,12 +286,14 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         .map_err(w)?;
         ctx.run.borrow_mut().current(&selected);
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
+        grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
+        closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
         return Ok(0);
     }
 
     // 3. the login keyring (Linux)
-    let mut about: Vec<String> = work.migrate.clone();
+    let mut about: Vec<String> = Vec::new();
     for s in &work.plan.steps {
         if !about.contains(&s.tenant) {
             about.push(s.tenant.clone());
@@ -298,50 +326,6 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     write!(out, "  ").map_err(w)?;
     snapshot::write(ctx, out, &snap, None)?;
 
-    // 4. migrate
-    if !work.migrate.is_empty() {
-        ph.next(
-            out,
-            &format!(
-                "migrate {} (their old folders move)",
-                work.migrate.join(" ")
-            ),
-        )?;
-        let mut args = work.migrate.clone();
-        if o.allow {
-            args.push("--allow-unreleased".to_string());
-        }
-        let code = migrate::command(ctx, out, &args)?;
-        if code != 0 {
-            // Every product moved, and only migrate's own verify failed: it
-            // compares with the snapshot its first run took (megabox: days
-            // ago), so a change made since outside klug fails it although
-            // nothing is half-done; its cleanup waits. This run's verify, at
-            // the end, compares with the snapshot taken above.
-            let result = Registry::open_read(&ctx.klug_home)?
-                .runs()?
-                .first()
-                .and_then(|r| r.result.clone());
-            let reg = Registry::open_read(&ctx.klug_home)?;
-            let still = Work::find(ctx, &m, &reg, &selected, &explicit)?.migrate;
-            if result.as_deref() == Some("verify failed") && still.is_empty() {
-                writeln!(
-                    out,
-                    "  {} moved; migrate's verify, against the snapshot its first run took, found differences (the FAIL lines above), so its cleanup waits (`./klug migrate` runs it once that passes). {verb} goes on and verifies against {snap} at the end",
-                    work.migrate.join(" ")
-                )
-                .map_err(w)?;
-            } else {
-                return stop(
-                    ctx,
-                    out,
-                    verb,
-                    "the migrate did not finish (above, and `./klug history`)",
-                );
-            }
-        }
-    }
-
     // 5. install and upgrade
     ph.next(out, "install and upgrade")?;
     if !work.adopt.is_empty() {
@@ -349,13 +333,9 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     }
     let reg = Registry::open(&ctx.klug_home)?;
     let after = Work::find(ctx, &m, &reg, &selected, &explicit)?;
-    // The plan was shown above; again only when a migrate changed it.
-    let moved = !work.migrate.is_empty();
     if after.plan.steps.is_empty() {
-        if moved {
-            show_plan(out, &after.plan)?;
-        }
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
+        grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
     } else {
         if ctx.os == "macos" && !layout::scratch(ctx) && after.plan.steps.iter().any(|s| !s.upgrade)
@@ -364,10 +344,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             // install` on a new machine does.
             crate::identity::ensure(ctx, out, &m)?;
         }
-        if moved {
-            show_plan(out, &after.plan)?;
-        }
-        let code = apply(ctx, out, &m, &reg, &after.plan, verb)?;
+        let code = apply(ctx, out, &m, &reg, &after.plan, verb, &selected)?;
         if code != 0 {
             return stop(
                 ctx,
@@ -383,7 +360,14 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     crate::status(ctx, out, false)?;
     let mut bad = Vec::new();
     let mut waiting = Vec::new();
+    let mut unmoved = Vec::new();
     for n in &selected {
+        // Its files are still in its old folder: left alone (above), not
+        // a failure of this run.
+        if migrate::unmoved(ctx, n).is_some() {
+            unmoved.push(n.clone());
+            continue;
+        }
         let info = Info::gather(ctx, &reg, n, m.get(n)?)?;
         match info.state().as_str() {
             "failed" => bad.push(format!("{n} failed")),
@@ -409,7 +393,16 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             "verify found differences (the FAIL lines above)",
         );
     }
-    if waiting.is_empty() {
+    // 8. check
+    closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
+    if !unmoved.is_empty() {
+        writeln!(
+            out,
+            "klug {verb}: done; left alone: {} (its files are still in its old folder; the ending says how to move them)",
+            unmoved.join(" ")
+        )
+        .map_err(w)?;
+    } else if waiting.is_empty() {
         writeln!(out, "klug {verb}: done; every selected product is current").map_err(w)?;
     } else {
         writeln!(
@@ -422,11 +415,11 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     Ok(0)
 }
 
-/// What setup/update would do with the selected products.
+/// What setup/update would do with the selected products. One whose
+/// files are still in its old folder is in `plan.unmoved`, left alone.
 struct Work {
-    /// Their old folder is there and not yet moved: `klug migrate`.
-    migrate: Vec<String>,
-    /// Old and new folders both there.
+    /// Old and new folders both there, and the product may use the old
+    /// one: left alone this run (none of the seven today).
     conflicts: Vec<String>,
     /// Installed outside klug at the pin: recorded, nothing runs.
     adopt: Vec<String>,
@@ -452,19 +445,17 @@ impl Work {
         } else {
             migrate::detect(ctx, m, reg, &products)?
         };
-        let migrate: Vec<String> = items
-            .iter()
-            .filter(|i| i.state == State::Pending)
-            .map(|i| i.name.clone())
-            .collect();
+        // Both folders there: only one whose program and installer may
+        // use the old folder is held back ([`layout::NEW_WINS`]).
         let conflicts: Vec<String> = items
             .iter()
             .filter(|i| matches!(i.state, State::Conflict(_)))
+            .filter(|i| !layout::NEW_WINS.contains(&i.name.as_str()))
             .map(|i| i.name.clone())
             .collect();
         let rest: Vec<String> = selected
             .iter()
-            .filter(|n| !migrate.contains(n) && !conflicts.contains(n))
+            .filter(|n| !conflicts.contains(n))
             .cloned()
             .collect();
         let mut plan = if rest.is_empty() {
@@ -487,10 +478,6 @@ impl Work {
             ));
         }
         plan.steps.retain(|s| !fresh.contains(&s.tenant));
-        // One a selected product requires but which moves first (Issei
-        // requires Kludge): the migrate installs it; the plan after it
-        // sees it current.
-        plan.steps.retain(|s| !migrate.contains(&s.tenant));
         let adopt = plan
             .current
             .iter()
@@ -498,7 +485,6 @@ impl Work {
             .map(|(n, _)| n.clone())
             .collect();
         Ok(Work {
-            migrate,
             conflicts,
             adopt,
             plan,
@@ -506,7 +492,7 @@ impl Work {
     }
 
     fn is_empty(&self) -> bool {
-        self.migrate.is_empty() && self.adopt.is_empty() && self.plan.steps.is_empty()
+        self.adopt.is_empty() && self.plan.steps.is_empty()
     }
 
     fn show(
@@ -515,15 +501,7 @@ impl Work {
         home: &std::path::Path,
         root: &std::path::Path,
     ) -> Result<()> {
-        if !self.migrate.is_empty() {
-            writeln!(
-                out,
-                "  migrate: {} (old folder still there; each moves into {}/data/<t>)",
-                self.migrate.join(" "),
-                crate::util::tilde(root, home)
-            )
-            .map_err(w)?;
-        }
+        let _ = (home, root);
         if !self.adopt.is_empty() {
             writeln!(
                 out,
@@ -536,6 +514,66 @@ impl Work {
     }
 }
 
+/// The last phase: `klug check`, and what it puts right by itself
+/// (src/check.rs). A product whose running build its installer switches in
+/// place (Tatami on Linux) has its installer run again, as an upgrade; a
+/// plyd on an older build gets Ply's own restart question. Never fails the
+/// run: what is left is in the ending.
+fn closing_check(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    ph: &mut Phases,
+    m: &Manifest,
+    selected: &[String],
+    o: &Opts,
+) -> Result<()> {
+    ph.next(
+        out,
+        if o.no_repair {
+            "check (--no-repair: it only reports)"
+        } else {
+            "check"
+        },
+    )?;
+    let f = crate::check::after_run(ctx, out, selected, o.no_repair);
+    if !f.swap.is_empty() {
+        let reg = Registry::open(&ctx.klug_home)?;
+        let mut p = plan::make(ctx, m, &reg, &f.swap)?;
+        p.steps.clear();
+        p.current.clear();
+        p.warnings.clear();
+        for n in &f.swap {
+            p.steps.push(plan::Step {
+                tenant: n.clone(),
+                upgrade: true,
+                from: p.info.get(n).and_then(|i| i.installed.clone()),
+                to: m.get(n)?.pin().to_string(),
+                reasons: vec![
+                    "what runs is a replaced build: its installer switches it in place".to_string(),
+                ],
+            });
+        }
+        writeln!(
+            out,
+            "  {}: its installer runs again to switch what runs in place",
+            f.swap.join(" ")
+        )
+        .map_err(w)?;
+        if apply(ctx, out, m, &reg, &p, o.verb, selected)? == 0 {
+            let mut run = ctx.run.borrow_mut();
+            for n in &f.swap {
+                if matches!(run.outcome(n), Some(crate::summary::Outcome::Ok(_))) {
+                    run.repaired(&format!("{n}: switched in place to the installed build"));
+                }
+            }
+        }
+    }
+    if !f.ply.is_empty() {
+        crate::check::restart_ply(ctx, out, &f.ply)?;
+    }
+    Ok(())
+}
+
 /// `klug update`'s install step (and setup's): each step through its
 /// installer, the grants answered on macOS, then Ply's old-folder link
 /// asked about again and the privacy grants checked.
@@ -546,14 +584,20 @@ fn apply(
     reg: &Registry,
     p: &Plan,
     verb: &str,
+    selected: &[String],
 ) -> Result<i32> {
     let tenants: Vec<String> = p.steps.iter().map(|s| s.tenant.clone()).collect();
+    let asked = grant::wanted(ctx, m, &tenants);
     let grants = grant::begin(ctx, out, m, reg, &tenants);
     let mut env = installer_env(ctx, m, reg, false)?;
     if let Some(g) = &grants {
         env.extend(g.env());
     }
     let code = execute(ctx, out, m, reg, p, verb, &env, grants.as_ref())?;
+    // What an earlier run without the password (or a program no installer
+    // sent) left owed, with this run's password; asked here only when the
+    // installers' step didn't ask it.
+    grant::settle(ctx, out, m, reg, selected, grants.as_ref(), !asked);
     drop(grants);
     migrate::ply_link_retry(ctx, out, m, reg)?;
     // An install that ends untrusted is not finished (grant-once.md).

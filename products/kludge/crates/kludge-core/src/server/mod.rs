@@ -1171,6 +1171,9 @@ fn read_caps(reader: &mut UnixStream, writer: &mut UnixStream) -> io::Result<Opt
 
 /// Run the daemon. Blocks until the last session exits.
 pub fn serve() -> color_eyre::Result<()> {
+    // Asked before anything below makes the new folder (its `run/`, the
+    // store); logged with the other start lines.
+    let unmigrated = crate::legacy_store::unmigrated_line();
     let sock_path = paths::socket_path()?;
 
     // A socket file left behind by a crashed server would make `bind`
@@ -1214,6 +1217,10 @@ pub fn serve() -> color_eyre::Result<()> {
     // 7.1.1: an older kludge's plaintext leftovers, one line each, never
     // removed.
     for line in crate::legacy_store::leftover_lines() {
+        eprintln!("kludge server: {line}");
+    }
+    // Files never moved to ~/.klugutils/data/kludge: named, never moved.
+    if let Some(line) = unmigrated {
         eprintln!("kludge server: {line}");
     }
     // The server's own background work - the index's upgrade pass and

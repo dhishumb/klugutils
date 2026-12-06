@@ -127,10 +127,25 @@ Per frame, in order:
    `Chrome` takes the side padding (`[window] padding`) and the
    top / bottom padding (`padding_y`, 0 by default) separately, so with
    no title bar row 0 sits on the window's top edge and the bottom keeps
-   only the sub-row remainder. Pane borders are 1 physical px outside
-   the cell rect; `pane_border` keeps each edge inside the window, so at
-   the top edge the border lands on the pane's first pixel row instead
-   of off screen.
+   only the sub-row remainder. Tiled panes have no frames: panes tile
+   with no gap, so per-pane frames ran side by side into a doubled
+   line. `pane_dividers` draws one `t`-thick line (whole device px,
+   `t` = the scale factor rounded) centred on each boundary between
+   tiled slots (a stack's slot includes its title bars), running on
+   through the padding to the edge of the area the grid owns, and none
+   along the window's edges. The focused pane's sides are drawn over in
+   the accent, as far as each side goes; where a focused side meets the
+   window's edge a two-row accent bracket runs along that edge into the
+   pane (not along a tab strip's hairline), so a single divider still
+   says which side has focus. One tiled pane gets no lines. Only floats
+   keep a frame, `pane_border`, 1 physical px outside the cell rect and
+   kept inside the window. Tiled cells are drawn first, then the
+   dividers, then the floats. `edge_bleed` runs a program-painted
+   background in the grid's first and last columns on through the side
+   padding to the window's edge, so an editor's theme doesn't leave a
+   strip of translucent window background down each side. The bell's
+   flash is a separate frame on the window's edges
+   (`bell_flash_border`).
 
 ### Why per-row buffers?
 
@@ -317,6 +332,37 @@ the old one once the new one is attached). Known gap: a
 chunk the old reader had already `read()` but not fed when the terms
 were locked is lost from the daemon's screen — at most one per pane,
 healed by the program's next repaint.
+
+### Finished-task notices (`ply-daemon::notices`, since 3.19.0)
+
+The daemon's own terms do the noticing, so it works for panes no window
+is attached to. Each term, with `record_notices` on, queues a
+`ply_term::Notice` when an `OSC 133 D` closes a command its `C` started
+(exit, milliseconds since the `C`, command line) and when a program
+sends `OSC 9` / `777;notify` / `99`; its bell count is drained too. The
+PTY reader publishes them as `SessionEvent::Notice` on the pane's
+session bus, and the session's supervisor decides (`notices::decide`):
+a pane a focused window shows gets nothing; any other gets a mark
+(`Mark::Done` / `Failed` / `Attention`, latest wins) in the daemon-wide
+`Notices`, and a desktop notice when `[notify]` wants one (a command
+past `min_seconds`; attention at most every 10 s per pane). "Shows"
+uses each attached connection's own tab (`Session::win_for`) and
+`Window::shown_panes` (a zoom shows one pane, a stack its active member,
+floats only while their layer is up); "focused" comes from the window
+(`ClientMsg::WindowFocus`, after every attach and on every change).
+Marks clear when a focused window shows the pane (attach, focus, any
+`Layout` event) or the pane exits.
+
+Connections that attach (windows) get `ServerMsg::Marks` (every mark,
+whenever it changes) from `connection::pump_notices`; a desktop notice
+(`ServerMsg::Notice`) goes to one window only, the focused one or else
+the first attached, which runs `osascript` / `notify-send`
+(`ply-gui::notify`, rate-limited, never blocking). One-shot CLI
+connections never attach and never see either. Protocol 28; the usual
+handshake keeps 27 and 28 from ever talking (a window follows the
+daemon to its build). Across a hot-swap each `HandoffPane` carries the
+running command's start and line and the pane's mark (appended fields;
+a 3.18 manifest decodes with neither, through `HandoffPaneV1`).
 
 ## AI sidecar (`ply-ai`)
 

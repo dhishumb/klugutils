@@ -69,7 +69,7 @@ fn mode(p: &Path) -> u32 {
 fn the_pinned_lines_are_verbatim() {
     assert_eq!(
         SEAL_NO_RECOVERY_KEY,
-        "kludge: db seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)"
+        "kludge: db seal: no recovery key (put its public half in ~/.klugutils/recovery.pub)"
     );
     assert_eq!(
         RECOVER_NEEDS_SERVER_STOPPED,

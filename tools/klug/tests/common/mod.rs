@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use klug::keychain::Deleted;
 use klug::probe::{Collection, Job, Keyring, PlyRestart, PlyRestarted, Probe, Proc, Reset};
 use klug::util::Result;
-use klug::{Answers, Ctx, run};
+use klug::{Answers, Ctx, Waited, run};
 
 static N: AtomicUsize = AtomicUsize::new(0);
 
@@ -90,6 +90,11 @@ pub struct FakeState {
     pub displays: Rc<RefCell<Option<Vec<u32>>>>,
     /// Each time klug ran itself again through the shim: its arguments.
     pub reruns: Rc<RefCell<Vec<Vec<String>>>>,
+    /// The person pressed Enter: the next wait for a line gets one (the
+    /// scripted answers share this flag).
+    pub enter: Rc<Cell<bool>>,
+    /// Called when klug registers an app with LaunchServices.
+    pub on_register: Rc<RefCell<Option<Hook>>>,
     /// The processes above klug (default: none of them a plyd).
     pub ancestors: Rc<RefCell<Option<Vec<u32>>>>,
     /// Every Ply restart klug did.
@@ -104,6 +109,15 @@ pub struct FakeState {
     pub on_ply_unlock: Rc<RefCell<Option<Hook>>>,
     /// The OS line (`os_version`).
     pub os_version: Rc<RefCell<Option<String>>>,
+    /// Folders this user may not write in (else access(2) decides).
+    pub not_writable: Rc<RefCell<BTreeSet<PathBuf>>>,
+    /// What a rename refuses as on another disk (by its source).
+    pub other_disk: Rc<RefCell<BTreeSet<PathBuf>>>,
+    /// Processes that never go when asked to.
+    pub stays: Rc<RefCell<BTreeSet<u32>>>,
+    /// Programs (file names) whose questions really run, bounded as the
+    /// real probe's are (a hung product).
+    pub real_asks: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl FakeState {
@@ -274,6 +288,11 @@ impl Probe for Fake {
         }
         r
     }
+    fn register_app(&self, app: &Path) -> Result<()> {
+        self.0.act(format!("lsregister {}", app.display()));
+        self.0.hook(&self.0.on_register);
+        Ok(())
+    }
     fn open_accessibility_settings(&self) -> Result<()> {
         self.0.act("open accessibility".to_string());
         Ok(())
@@ -355,13 +374,83 @@ impl Probe for Fake {
     fn os_version(&self) -> Option<String> {
         self.0.os_version.borrow().clone()
     }
+    fn ask_within(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        let name = Path::new(argv.first()?).file_name()?.to_string_lossy();
+        if self.0.real_asks.borrow().contains(name.as_ref()) {
+            return klug::probe::System.ask_within(argv, env, limit);
+        }
+        self.ask(argv, env)
+    }
+    fn writable(&self, dir: &Path) -> bool {
+        !self.0.not_writable.borrow().contains(dir) && klug::util::writable(dir)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.0
+            .act(format!("rename {} {}", from.display(), to.display()));
+        if self.0.other_disk.borrow().contains(from) {
+            return Err(klug::probe::OTHER_DISK.to_string());
+        }
+        klug::probe::rename_same_disk(from, to)
+    }
+    fn run_bounded(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        _limit: std::time::Duration,
+    ) -> Option<String> {
+        // `run [ERMINE_DIR=…] <program's name> <args>`
+        let mut words: Vec<String> = env
+            .iter()
+            .filter(|(k, _)| k == "ERMINE_DIR")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        words.extend(argv.iter().enumerate().map(|(i, a)| {
+            if i == 0 {
+                Path::new(a)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                a.clone()
+            }
+        }));
+        self.0.act(format!("run {}", words.join(" ")));
+        Some(String::new())
+    }
+    fn wait_gone(&self, pids: &[u32], _limit: std::time::Duration) -> bool {
+        self.0.act(format!("wait {pids:?}"));
+        if pids.iter().any(|p| self.0.stays.borrow().contains(p)) {
+            return false;
+        }
+        if let Some(ps) = self.0.processes.borrow_mut().as_mut() {
+            ps.retain(|p| !pids.contains(&p.pid));
+        }
+        true
+    }
+    fn start(&self, prog: &Path, args: &[String], _env: &[(String, String)]) -> Result<()> {
+        self.0
+            .act(format!("start {} {}", prog.display(), args.join(" ")));
+        Ok(())
+    }
 }
 
 /// Scripted answers; past the end each one is Enter (an empty line). The
 /// flag says whether a person is at the terminal (default not: with one,
-/// a tenant with Keychain items would ask the real login keychain).
+/// a tenant with Keychain items would ask the real login keychain). The
+/// third is [`FakeState::enter`]: a wait for a line gets one only when a
+/// test pressed Enter, else returns at once and klug paces with the
+/// probe's (counted) sleep.
 #[derive(Clone, Default)]
-pub struct Script(pub Rc<RefCell<VecDeque<String>>>, pub Rc<Cell<bool>>);
+pub struct Script(
+    pub Rc<RefCell<VecDeque<String>>>,
+    pub Rc<Cell<bool>>,
+    pub Rc<Cell<bool>>,
+);
 
 impl Answers for Script {
     fn line(&self) -> Option<String> {
@@ -369,6 +458,13 @@ impl Answers for Script {
     }
     fn terminal(&self) -> bool {
         self.1.get()
+    }
+    fn line_within(&self, _d: std::time::Duration) -> Waited {
+        if self.2.replace(false) {
+            Waited::Line(String::new())
+        } else {
+            Waited::Unsupported
+        }
     }
 }
 
@@ -530,7 +626,7 @@ impl Fixture {
         *fake.signer.borrow_mut() = "fake-codesign".to_string();
         *fake.processes.borrow_mut() = Some(Vec::new());
         *fake.ancestors.borrow_mut() = Some(vec![1]);
-        let answers = Script::default();
+        let answers = Script(Default::default(), Default::default(), fake.enter.clone());
         let ctx = Ctx {
             repo,
             home,
@@ -635,6 +731,12 @@ impl Fixture {
     /// tenants keep no Keychain items (else the real keychain is asked).
     pub fn terminal(&self, on: bool) {
         self.answers.1.set(on);
+    }
+
+    /// Answers the closing check's restart question yes, as a script
+    /// would (KLUG_RESTART=yes).
+    pub fn set_restart_yes(&self) {
+        self.ctx.set_override(klug::check::RESTART_ENV, "yes");
     }
 
     /// Queues answers to klug's next questions.

@@ -24,19 +24,15 @@ Each release's CHANGELOG entry has an *Upgrading* line saying whether
 anything has to be run afterwards; the store upgrades itself when it is
 opened.
 
-To move the store into klugutils' layout (`klug migrate` runs this for
-you), once per Mac:
+Moving the store from `~/.config/issei` into klugutils' layout
+(`./scripts/install.sh --migrate`) ended with klugutils tag
+`last-migrate`. `--migrate` now refuses at once, and every install mode
+refuses, changing nothing, while the old folder is a real folder and
+`~/.klugutils/data/issei` is missing (`ISSEI_HOME` unset). Either says:
 
-```sh
-./scripts/install.sh --migrate  # ~/.config/issei → ~/.klugutils/data/issei, then --upgrade
 ```
-
-It builds first, renames the folder (one rename, no copy), installs, and
-checks that the store opens there with its key; on a failure the folder
-goes back and so does the previous binary. It refuses, changing nothing,
-when `ISSEI_HOME` is set or the store's key is not under the Keychain
-account `db-key` (a store under `$XDG_CONFIG_HOME`). Run again, it moves
-nothing.
+issei: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main.
+```
 
 An upgrade never leaves the issei you have worse off. The installer
 stages the new binary as `issei.new`, signs it, and has *it* check the
@@ -154,10 +150,13 @@ All optional; issei says in place what is missing.
 
 ## Where things live
 
-`~/.klugutils/data/issei/` once that folder exists (`klug migrate`, or
-`./scripts/install.sh --migrate`, moves it there), else
-`~/.config/issei/` (`$XDG_CONFIG_HOME/issei`); `ISSEI_HOME` overrides
-both:
+`~/.klugutils/data/issei/` (the store moved there from `~/.config/issei/`
+or `$XDG_CONFIG_HOME/issei`; moving it ended with klugutils tag
+`last-migrate`); `ISSEI_HOME` overrides it. Issei never looks in the old
+folder to find its store: on a Mac whose store was never moved it starts
+on an empty new folder and says, once, where the old one is (the
+installer refuses there: check out klugutils tag `last-migrate`, run
+`./klug update` there, then come back to main):
 
 | Path | What |
 |---|---|
@@ -165,7 +164,7 @@ both:
 | `issei.db.pre-<version>` | the store as it was before that release first changed it, encrypted under the same key; the last two are kept |
 | `issei.db.rollback-1x` | the plaintext store from before the 2.0 migration, kept until `issei doctor --apply` (or `doctor` at a terminal) has seen the new issei open the encrypted one (then deleted); `store check` and `doctor --json` only name it |
 | `issei.db.failed-<version>` | an encrypted store the installer set aside when its check failed after the migration; the plaintext went back in its place |
-| `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.klugutils/recovery.pub` when it is there, else `~/.config/dhishumb/recovery.pub`; from `pluck recovery create`), for `issei store recover` on another Mac |
+| `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.klugutils/recovery.pub`; from `pluck recovery create`), for `issei store recover` on another Mac |
 | `launch/<project>.json` | last generated debug attach config |
 | `logs/issei.log` | the tool's own log |
 | `tmp/` | editor round-trip files (deleted after each) |

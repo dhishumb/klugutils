@@ -407,6 +407,11 @@ pub fn main() -> anyhow::Result<()> {
             std::io::stderr().is_terminal(),
         ));
     }
+    // A store never moved to ~/.klugutils/data/issei: say where it is,
+    // once, and carry on with the new folder (nothing is moved here).
+    if let Some(line) = crate::db::unmigrated_line() {
+        eprintln!("{line}");
+    }
     // A CLI call writes no log of its own, but keeps the retention
     // rule for the file the TUI writes (the TUI sweeps as it runs).
     if cli.command.is_some()
@@ -1044,8 +1049,8 @@ pub enum StoreCmd {
         json: bool,
     },
     /// Seal the store key to the recovery recipient
-    /// (`$DHISHUMB_RECOVERY_PUB`, else ~/.klugutils/recovery.pub, else
-    /// ~/.config/dhishumb/recovery.pub); `--check` only reports.
+    /// (`$DHISHUMB_RECOVERY_PUB`, else ~/.klugutils/recovery.pub);
+    /// `--check` only reports.
     Seal {
         #[arg(long)]
         check: bool,

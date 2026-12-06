@@ -6,40 +6,55 @@
 # Two install modes:
 #
 #   default   Full install — build (or reuse) release binaries, install
-#             them, and ensure ~/.ply/ exists. Safe to re-run.
+#             them, and ensure ~/.klugutils/data/ply/ exists. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binaries and stop. No config
-#             touched. Use this when ~/.ply/ is already set up and
+#             touched. Use this when ply's folder is already set up and
 #             you just want fresher binaries on $PATH.
 #
-#   --migrate --upgrade, after moving ~/.ply to ~/.klugutils/data/ply
-#             (klug migrate runs it). It builds first, refuses when the
-#             state's Keychain account isn't the plain `db-key` (a
-#             PLY_STATE_DIR or XDG_DATA_HOME store), renames the folder
-#             while plyd runs (one rename(2): open files stay valid),
-#             leaves ~/.ply as a symlink to it for shells started before,
-#             installs, and hot-swaps plyd as --upgrade does: no shell
-#             ends, nothing is stopped. Then it checks the state opens
-#             with its key, the socket answers in the new folder and
-#             every shell from before is alive. Any failure puts the
-#             folder, the binaries and the daemon back and exits 1. Run
-#             again after a success, it is --upgrade.
-#             KLUG_MIGRATE_FAIL_AFTER=rename|install fails on purpose,
-#             for tests.
+#   --migrate Ended: it refuses at once, changing nothing, and says
+#             "ply: moving files from the old folder ended with klugutils
+#             tag last-migrate. Check out that tag, run ./klug update
+#             there, then come back to main."
+#
+# Every mode refuses the same way, changing nothing, while ~/.ply is a
+# real folder (a symlink to the new one is fine) and ~/.klugutils/data/ply
+# is missing (PLY_STATE_DIR and XDG_DATA_HOME unset). KLUG_GUARD_ONLY=1
+# stops right after that check ("ply: layout ok"), for tests.
 #
 # On Linux, a running plyd that can't switch builds in place (older than
 # 2.0.0, or already running something older than the last install) makes
-# --upgrade and --migrate stop before anything is installed, and exit 75:
-# there is no window to hold back for, and the first new `ply` to meet that
-# daemon would replace it, ending every shell. It says how many shells it
-# holds and how to restart it when you're ready. --migrate waits the same
-# way on macOS. Either way it prints one `klug-signal: ply-restart-needed
-# pid=… shells=… why=…` line: klug explains, asks, and on a yes runs
-# --upgrade with KLUG_PLY_RESTART=1 (install, have the new plyd read the
-# state's key, touch nothing running; the previous build goes back if it
-# can't), restarts the daemon itself and runs --migrate again. The Linux
-# install also puts plyterm.desktop and the icon in ~/.local/share, so
-# launchers list Plyterm.
+# --upgrade stop before anything is installed, and exit 75: there is no
+# window to hold back for, and the first new `ply` to meet that daemon
+# would replace it, ending every shell. It says how many shells it holds
+# and how to restart it when you're ready, and prints one `klug-signal:
+# ply-restart-needed pid=… shells=… why=…` line: klug explains, asks, and
+# on a yes runs --upgrade with KLUG_PLY_RESTART=1 (install, have the new
+# plyd read the state's key, touch nothing running; the previous build
+# goes back if it can't) and restarts the daemon itself. The Linux install
+# also puts plyterm.desktop and the icon in ~/.local/share, so launchers
+# list Plyterm.
+#
+# macOS, 3.20.0: the three binaries live in Plyterm.app
+# ($APP_DIR/Plyterm.app/Contents/MacOS/{ply,plyd,ply-ai}, built and signed
+# by scripts/macapp.sh) and $BIN_DIR/{ply,plyd,ply-ai} are links into it,
+# as Pluck's and Ermine's are. Why: macOS keeps a privacy grant (Screen
+# Recording, Automation, …) for the process responsible for the request,
+# which for every program in a pane is plyd; up to 3.19 that was a bare
+# binary started by whatever window or terminal came first, and Plyterm.app
+# was a script signed under another name than the binary it ran, so the
+# grant System Settings showed never matched what asked. Each install
+# builds the app in dist/, has klug grant its Keychain access there (in a
+# klug run), copies it beside the installed one as .Plyterm.app.new and
+# renames it into place; the one it replaces is kept as .Plyterm.app.prev
+# (and put back if the new plyd can't read the session state's key). The
+# first install of the app keeps the bare binaries as $BIN_DIR/.<bin>.prev.
+# A running plyd is swapped onto the app's plyd in place, as any upgrade;
+# what its panes ask macOS is Plyterm's once plyd restarts (`restart now`,
+# or the next login), since a running process keeps the one responsible
+# for it. An install whose three binaries are unchanged leaves the app
+# alone. PLY_NO_APP=1 installs bare binaries as before 3.20.0 (and moves an
+# installed Plyterm.app aside).
 #
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
@@ -66,6 +81,7 @@
 #   BIN_DIR=...              ./scripts/install.sh   # the bin dir itself (default $PREFIX/bin)
 #   APP_DIR=...              ./scripts/install.sh   # where Plyterm.app goes (default
 #                                                   # /Applications when writable, else ~/Applications)
+#   PLY_NO_APP=1             ./scripts/install.sh   # macOS: bare binaries, no Plyterm.app (before 3.20.0)
 #   SIGN_IDENTITY=...        ./scripts/install.sh   # code-signing identity (default
 #                                                   # klugutils-codesign when it exists, else
 #                                                   # pyre-codesign / ply-codesign); PLY_CODESIGN_CERT wins
@@ -88,7 +104,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
-        --migrate) MODE="migrate" ;;
+        --migrate) MIGRATE_ASKED=1 ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -101,6 +117,14 @@ for arg in "$@"; do
     esac
 done
 
+# Moving ply's folder out of ~/.ply has ended (klugutils tag
+# last-migrate): --migrate refuses before anything is touched.
+MIGRATE_ENDED="ply: moving files from the old folder ended with klugutils tag last-migrate. Check out that tag, run ./klug update there, then come back to main."
+if [[ "${MIGRATE_ASKED:-0}" == "1" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -108,23 +132,28 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="${BIN_DIR:-$PREFIX/bin}"
 
 # KLUG_SCRATCH=1: an install into a scratch HOME (klug's and this repo's
-# migrate tests). Ad-hoc signing, no certificate made, nothing in
+# tests). Ad-hoc signing, no certificate made, nothing in
 # /Applications, and no window relaunched: the windows on this Mac are
 # the user's, whatever HOME says.
 SCRATCH="${KLUG_SCRATCH:-0}"
 
-# Ply's folder: ~/.klugutils/data/ply once it exists (klug migrate), else
-# ~/.ply; the same rule as ply's own (ply_config::paths). A new install on
-# a Mac already laid out by klug (~/.klugutils/data exists) starts there.
+# Ply's folder: ~/.klugutils/data/ply, as ply's own rule
+# (ply_config::paths) has it whether or not the folder exists.
 KLUG_ROOT="${KLUG_HOME:-$HOME/.klugutils}"
 NEW_DIR="$KLUG_ROOT/data/ply"
 OLD_DIR="$HOME/.ply"
-if [[ -d "$NEW_DIR" ]] || { [[ -d "$KLUG_ROOT/data" ]] && [[ ! -e "$OLD_DIR" ]]; }; then
-    PLY_HOME_DIR="$NEW_DIR"
-else
-    PLY_HOME_DIR="$OLD_DIR"
-fi
+PLY_HOME_DIR="$NEW_DIR"
 CONFIG_DIR="${PLY_CONFIG_DIR:-$PLY_HOME_DIR}"
+
+# A ~/.ply never moved (a real folder, and no new one): this ply would
+# not read it, so nothing is built or installed. A symlink there is a
+# moved one. PLY_STATE_DIR / XDG_DATA_HOME put the state elsewhere.
+if [[ -z "${PLY_STATE_DIR:-}" && -z "${XDG_DATA_HOME:-}" ]] \
+    && [[ -d "$OLD_DIR" && ! -L "$OLD_DIR" && ! -e "$NEW_DIR" ]]; then
+    echo "$MIGRATE_ENDED" >&2
+    exit 1
+fi
+if [[ "${KLUG_GUARD_ONLY:-}" == "1" ]]; then echo "ply: layout ok"; exit 0; fi
 
 # Where Plyterm.app goes: /Applications when this user can write there,
 # else ~/Applications (a managed Mac). A scratch install never uses
@@ -137,15 +166,27 @@ if [[ -z "${APP_DIR:-}" ]]; then
     fi
 fi
 
+APP_DIR="${APP_DIR%/}"
+
 BINS=(ply plyd ply-ai)
+
+# macOS from 3.20.0: the binaries are Plyterm.app's (see the top of this
+# file). USE_APP=0 is the bare layout: Linux, or PLY_NO_APP=1.
+USE_APP=0
+if [[ "$(uname -s)" == "Darwin" && "${PLY_NO_APP:-0}" != "1" ]]; then
+    USE_APP=1
+fi
+APP="$APP_DIR/Plyterm.app"
+APP_STAGE="$APP_DIR/.Plyterm.app.new"
+APP_PREV="$APP_DIR/.Plyterm.app.prev"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-# Daemon bookkeeping, defined before anything is built or moved: a
-# failed --migrate puts things back from an EXIT trap, at any step.
+# Daemon bookkeeping, defined before anything is built.
 
 # The plyd release installed last time, read before this install writes
 # its own: it is what a daemon started since then is running.
@@ -209,14 +250,20 @@ exe_of() {
 }
 
 # Is process $1 a plyd started from $BIN_DIR/plyd? Linux's link is the
-# resolved path, so $BIN_DIR is resolved too.
+# resolved path, so $BIN_DIR is resolved too. macOS names the path it was
+# started by: $BIN_DIR/plyd (a link into the app from 3.20.0, a file
+# before), or the app's own when a window opened from Plyterm.app started
+# it (the window starts the plyd beside its own executable).
 runs_installed_plyd() {
     local exe want="$BIN_DIR/plyd"
     exe="$(exe_of "$1")"
-    if [[ "$(uname -s)" != "Darwin" && -d "$BIN_DIR" ]]; then
-        want="$(cd -P "$BIN_DIR" && pwd)/plyd"
+    [[ -n "$exe" ]] || return 1
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        [[ -d "$BIN_DIR" ]] && want="$(cd -P "$BIN_DIR" && pwd)/plyd"
+        [[ "$exe" == "$want" ]]
+        return
     fi
-    [[ -n "$exe" && "$exe" == "$want" ]]
+    [[ "$exe" == "$want" || "$exe" == "$APP/Contents/MacOS/plyd" ]]
 }
 
 # The daemons running the installed binary, one pid per line. Only these
@@ -408,6 +455,11 @@ unmark_stale() {
 # when there is no previous build to put back.
 restore_previous_build() {
     local b
+    if [[ "$USE_APP" == "1" ]]; then
+        restore_previous_app || return 1
+        printf '%s\n' "$PREV_PLYD_VERSION" > "$PLYD_VERSION_FILE"
+        return 0
+    fi
     for b in "${BINS[@]}"; do
         [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
     done
@@ -445,12 +497,6 @@ swap_back() {
 # version that install recorded), and that version hot-swaps. Anything
 # else returns 1 and the caller falls back to "restart when ready".
 # On success the daemon is no longer stale.
-#
-# Under --migrate the folder has to go back before the build does, so
-# this never puts the previous build back itself there: a key the new
-# build can't read returns 1, and a state the new daemon couldn't open
-# returns 3 (swapped, and to be swapped back), for the migrate's
-# rollback.
 hot_swap_daemon() {
     local running pid dir status i=0
     [[ -n "$PREV_PLYD_VERSION" ]] || return 1
@@ -462,7 +508,6 @@ hot_swap_daemon() {
         return 1   # running something older than the last install
     fi
     if ! check_new_build_key; then
-        [[ "$MODE" == "migrate" ]] && return 1
         if restore_previous_build; then
             unmark_stale "$pid"
             warn "this build was not installed: the previous one is back in $BIN_DIR"
@@ -499,7 +544,6 @@ hot_swap_daemon() {
             if "$BIN_DIR/ply" store status 2>/dev/null | grep -q '^state: locked'; then
                 warn "the new daemon couldn't open the session state:"
                 "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
-                [[ "$MODE" == "migrate" ]] && return 3
                 if swap_back "$pid" "$dir"; then
                     unmark_stale "$pid"
                     warn "switched back to plyd $PREV_PLYD_VERSION; every shell, layout and the state are as they were"
@@ -508,7 +552,7 @@ hot_swap_daemon() {
                 fi
                 warn "nothing is being saved until  ply store unlock"
             fi
-            [[ "$MODE" == "migrate" ]] || drop_legacy_state
+            drop_legacy_state
             return 0
             ;;
         failed\ *)
@@ -631,7 +675,7 @@ klug_restart_signal() { # pid shells why
 linux_wait_for_unswappable_daemon() {
     [[ "$(uname -s)" == "Linux" && -z "${PLY_NO_RELAUNCH:-}" ]] || return 0
     [[ "${KLUG_PLY_RESTART:-}" != "1" ]] || return 0
-    [[ "$MODE" == "upgrade" || "$MODE" == "migrate" || "$MODE" == "full" ]] || return 0
+    [[ "$MODE" == "upgrade" || "$MODE" == "full" ]] || return 0
     local running pid why count
     running="$(installed_daemons)"
     [[ -n "$running" ]] || return 0
@@ -654,267 +698,8 @@ linux_wait_for_unswappable_daemon() {
 }
 linux_wait_for_unswappable_daemon
 
-# 1b. --migrate: move ~/.ply to ~/.klugutils/data/ply under a running plyd.
-#
-# Nothing is stopped. The move is one rename(2) on one filesystem, so
-# every file plyd and the shells have open stays valid, and ~/.ply is
-# left as a symlink to the new folder: shells started before hold
-# ~/.ply paths (ZDOTDIR, PLY_SHELL_INTEGRATION) and keep working. The
-# install and the hot-swap below are --upgrade's; the new plyd then
-# resolves everything to the new folder. Any failure from the move on
-# puts the folder, the binaries and the daemon back (migrate_on_exit).
-MIGRATING=0         # the folder was moved by this run
-INSTALLED=0         # the new binaries are in $BIN_DIR
-SWAPPED=0           # the running plyd was swapped onto them
-SWAP_PID=""         # that plyd
-SHELLS_BEFORE=""    # its children (every pane's process) before the move
-MIGRATE_AT=""       # Unix seconds of the move
-MIGRATE_MADE=""     # the topmost folder the move had to create
-MIGRATE_OLD_ACCOUNT=""  # a scratch store's hashed account, re-filed after
-REFILED_KEY=""      # the scratch test-keystore copy made for the new account
-MIGRATE_DONE=0
-
-dev_of() {
-    if [[ "$(uname -s)" == "Darwin" ]]; then stat -f %d "$1"; else stat -c %d "$1"; fi
-}
-
-canon_dir() {
-    (cd -P "$1" 2>/dev/null && pwd)
-}
-
-migrate_refuse() {
-    warn "--migrate: $*"
-    warn "nothing was changed"
-    exit 1
-}
-
-# Everything that has to hold before anything is touched.
-migrate_preflight() {
-    if [[ -n "${PLY_STATE_DIR:-}" || -n "${XDG_DATA_HOME:-}" ]]; then
-        migrate_refuse "the session state isn't in ~/.ply (PLY_STATE_DIR or XDG_DATA_HOME is set); its key's Keychain account is a hashed one, which a move would strand"
-    fi
-    if [[ -L "$OLD_DIR" || ! -e "$OLD_DIR" ]]; then
-        if [[ -d "$NEW_DIR" ]]; then
-            info "ply's folder is already $NEW_DIR: nothing to move, upgrading"
-            MODE="upgrade"
-            return 0
-        fi
-        if [[ ! -L "$OLD_DIR" ]]; then
-            info "there is no $OLD_DIR to move: upgrading"
-            MODE="upgrade"
-            return 0
-        fi
-        migrate_refuse "$OLD_DIR is a symlink, but $NEW_DIR isn't a folder"
-    fi
-    [[ -d "$OLD_DIR" ]] || migrate_refuse "$OLD_DIR isn't a folder"
-    if [[ -e "$NEW_DIR" || -L "$NEW_DIR" ]]; then
-        migrate_refuse "both $OLD_DIR and $NEW_DIR exist; move one of them aside by hand first"
-    fi
-    # One filesystem, or `mv` would copy instead of rename: plyd's open
-    # files would then point at the old copy.
-    local anc
-    anc="$(dirname "$NEW_DIR")"
-    while [[ ! -e "$anc" ]]; do anc="$(dirname "$anc")"; done
-    if [[ "$(dev_of "$OLD_DIR")" != "$(dev_of "$anc")" ]]; then
-        migrate_refuse "$NEW_DIR would be on another filesystem than $OLD_DIR; the move has to be a rename"
-    fi
-    # The key: the real ~/.ply's is filed under `db-key`, and so is the
-    # new folder's (klug-paths' rule; the symlink resolves to it). Any
-    # other account is a hash of the folder's path, which the move
-    # changes: refused, but in a scratch install on a debug build, whose
-    # keys are files in the folder itself and are re-filed after the move.
-    local out account kind
-    out="$("$SOURCE_DIR/plyd" --key-account "$OLD_DIR")" \
-        || migrate_refuse "the new plyd couldn't say which account the state's key is under"
-    account="$(awk '$1 == "account" {print $2}' <<<"$out")"
-    kind="$(awk '$1 == "keystore" {print $2}' <<<"$out")"
-    if [[ "$account" != "db-key" ]]; then
-        if [[ "$SCRATCH" == "1" && "$kind" == "test" ]]; then
-            MIGRATE_OLD_ACCOUNT="$account"
-        else
-            migrate_refuse "the state's key is filed under $account, not db-key: this isn't your real ~/.ply (a scratch HOME, or KLUG_HOME set), and the move would strand the key"
-        fi
-    fi
-    # The running daemon has to switch builds in place: nothing is ever
-    # stopped, and the folder goes back only onto a build that can. One
-    # that can't makes this wait (exit 75, nothing changed), as on Linux:
-    # under klug the line klug_restart_signal prints lets klug restart it
-    # once the user says yes, then run this again.
-    local running pid b why count
-    running="$(installed_daemons)"
-    if [[ -n "$running" ]]; then
-        if [[ "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" != "1" ]]; then
-            migrate_refuse "more than one plyd runs $BIN_DIR/plyd"
-        fi
-        pid="$running"
-        why="$(cannot_switch_why "$running")"
-        if [[ -n "$why" ]]; then
-            count="$(daemon_shell_count "$running")"
-            warn "--migrate: the running plyd (pid $pid) can't switch to a new build in place ($why); it holds $count shell$([[ "$count" == 1 ]] || echo s), which end when it restarts"
-            warn "nothing was changed"
-            if [[ "${KLUG:-}" == "1" ]]; then
-                echo "  klug says what restarting it means and offers to do it."
-            else
-                echo "  Run --upgrade, type \`restart now\` in the palette when ready, then --migrate."
-            fi
-            klug_restart_signal "$pid" "$count" "$why"
-            exit "$WAIT_FOR_RESTART"
-        fi
-        for b in "${BINS[@]}"; do
-            [[ -x "$BIN_DIR/$b" ]] || migrate_refuse "no installed $BIN_DIR/$b to go back to if the move fails"
-        done
-    fi
-    return 0
-}
-
-migrate_fail() {
-    warn "--migrate failed: $*"
-    exit 1   # migrate_on_exit puts everything back
-}
-
-# Rename the folder, leave the symlink, re-file a scratch key.
-migrate_move() {
-    if [[ ! -d "$KLUG_ROOT" ]]; then
-        MIGRATE_MADE="$KLUG_ROOT"
-    elif [[ ! -d "$KLUG_ROOT/data" ]]; then
-        MIGRATE_MADE="$KLUG_ROOT/data"
-    fi
-    if [[ -n "$MIGRATE_MADE" ]]; then
-        mkdir -p "$KLUG_ROOT/data"
-        chmod 700 "$MIGRATE_MADE" "$KLUG_ROOT/data"
-    fi
-    SWAP_PID="$(installed_daemons)"
-    if [[ -n "$SWAP_PID" ]]; then
-        SHELLS_BEFORE="$(daemon_children "$SWAP_PID" | tr '\n' ' ')"
-    fi
-    MIGRATE_AT="$(date +%s)"
-    [[ ! -e "$NEW_DIR" && ! -L "$NEW_DIR" ]] || migrate_fail "$NEW_DIR appeared"
-    info "moving $OLD_DIR to $NEW_DIR (plyd keeps running; its open files stay valid)…"
-    mv "$OLD_DIR" "$NEW_DIR" || migrate_fail "couldn't rename $OLD_DIR to $NEW_DIR"
-    MIGRATING=1
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "rename" ]]; then
-        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=rename"
-    fi
-    ln -s "$NEW_DIR" "$OLD_DIR" || migrate_fail "couldn't link $OLD_DIR to $NEW_DIR"
-    ok "moved $OLD_DIR to $NEW_DIR; $OLD_DIR links to it for the shells already running"
-    if [[ -n "$MIGRATE_OLD_ACCOUNT" ]]; then
-        local out account store from
-        out="$("$SOURCE_DIR/plyd" --key-account "$NEW_DIR")" \
-            || migrate_fail "the new plyd couldn't name the new folder's account"
-        account="$(awk '$1 == "account" {print $2}' <<<"$out")"
-        store="$(awk '$1 == "keystore" {print $3}' <<<"$out")"
-        from="$store/$MIGRATE_OLD_ACCOUNT"
-        if [[ -n "$account" && "$account" != "$MIGRATE_OLD_ACCOUNT" && -f "$from" && ! -e "$store/$account" ]]; then
-            cp -p "$from" "$store/$account" || migrate_fail "couldn't re-file the scratch key"
-            REFILED_KEY="$store/$account"
-            info "scratch: the test key is re-filed from $MIGRATE_OLD_ACCOUNT to $account"
-        fi
-    fi
-    # When the move happened, for klug's cleanup: it removes the symlink
-    # once no shell from before then is alive (ply daemon shells --before).
-    (umask 077 && printf '%s\n' "$MIGRATE_AT" > "$NEW_DIR/migrated-at") \
-        || migrate_fail "couldn't write $NEW_DIR/migrated-at"
-}
-
-# After the install: swap plyd onto the new build, then check the state
-# opens with its key, the socket answers in the new folder and every
-# shell from before the move is alive.
-migrate_switch_and_check() {
-    local rc=0 out sock st db p ppid n
-    if [[ -n "$SWAP_PID" ]]; then
-        hot_swap_daemon && rc=0 || rc=$?
-        case "$rc" in
-            0) SWAPPED=1 ;;
-            3) SWAPPED=1; migrate_fail "the new plyd couldn't open the session state in $NEW_DIR" ;;
-            *) migrate_fail "plyd (pid $SWAP_PID) didn't switch to the new build" ;;
-        esac
-    else
-        info "no plyd is running; the next one starts in $NEW_DIR"
-    fi
-    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "install" ]]; then
-        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=install"
-    fi
-    if ! out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
-        migrate_fail "the state in $NEW_DIR doesn't open with its key: ${out#plyd: }"
-    fi
-    ok "$out"
-    [[ -n "$SWAP_PID" ]] || return 0
-    sock="$(ply_runtime_dir)/sock"
-    [[ -S "$sock" ]] || migrate_fail "no socket at $sock"
-    if [[ -z "${XDG_RUNTIME_DIR:-}" && "$(canon_dir "$(dirname "$sock")")" != "$(canon_dir "$NEW_DIR")/run" ]]; then
-        migrate_fail "the socket isn't in $NEW_DIR/run: $sock"
-    fi
-    st="$("$BIN_DIR/ply" store status --json 2>&1)" || migrate_fail "plyd doesn't answer at $sock: $st"
-    [[ "$st" == *'"state":"open"'* ]] || migrate_fail "the state isn't open after the switch: $st"
-    db="$(grep -o '"db":"[^"]*"' <<<"$st" | head -1 | cut -d'"' -f4)"
-    if [[ "$(canon_dir "$(dirname "$db")")" != "$(canon_dir "$NEW_DIR")" ]]; then
-        migrate_fail "plyd has the state open from $db, not from $NEW_DIR"
-    fi
-    ok "plyd answers at $sock with the state open from $NEW_DIR"
-    n=0
-    for p in $SHELLS_BEFORE; do
-        ppid="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
-        [[ "$ppid" == "$SWAP_PID" ]] || migrate_fail "pane process $p from before the move is gone"
-        n=$((n + 1))
-    done
-    ok "plyd (pid $SWAP_PID) kept all $n of its shells from before the move"
-}
-
-# EXIT trap of a migrate: unless it finished, put back what it changed,
-# in the order that leaves plyd consistent: the folder first, so the
-# build swapped back in resolves ~/.ply again.
-migrate_on_exit() {
-    local rc=$?
-    trap - EXIT
-    if [[ "$MIGRATE_DONE" == "1" ]]; then
-        exit "$rc"
-    fi
-    set +e
-    if [[ "$MIGRATING" == "1" || "$INSTALLED" == "1" ]]; then
-        warn "putting everything back as it was…"
-    fi
-    [[ -n "$REFILED_KEY" ]] && rm -f "$REFILED_KEY"
-    if [[ "$MIGRATING" == "1" ]]; then
-        rm -f "$NEW_DIR/migrated-at"
-        [[ -L "$OLD_DIR" ]] && rm -f "$OLD_DIR"
-        if [[ ! -e "$OLD_DIR" ]] && mv "$NEW_DIR" "$OLD_DIR"; then
-            ok "$OLD_DIR is back where it was"
-        else
-            warn "couldn't move $NEW_DIR back to $OLD_DIR: do that by hand"
-        fi
-    fi
-    if [[ -n "$MIGRATE_MADE" ]]; then
-        rmdir "$KLUG_ROOT/data" 2>/dev/null
-        [[ "$MIGRATE_MADE" == "$KLUG_ROOT" ]] && rmdir "$KLUG_ROOT" 2>/dev/null
-    fi
-    if [[ "$SWAPPED" == "1" ]]; then
-        if swap_back "$SWAP_PID" "$(ply_runtime_dir)"; then
-            unmark_stale "$SWAP_PID"
-            ok "plyd (pid $SWAP_PID) is back on plyd $PREV_PLYD_VERSION, every shell kept; the previous build is in $BIN_DIR"
-        else
-            warn "plyd (pid $SWAP_PID) didn't switch back; its shells are still running"
-        fi
-    elif [[ "$INSTALLED" == "1" ]]; then
-        if restore_previous_build; then
-            ok "the previous build is back in $BIN_DIR"
-        else
-            warn "there was no previous build to put back in $BIN_DIR"
-        fi
-    fi
-    exit 1
-}
-
-if [[ "$MODE" == "migrate" ]]; then
-    migrate_preflight
-fi
-if [[ "$MODE" == "migrate" ]]; then
-    trap migrate_on_exit EXIT
-    migrate_move
-fi
-
 # 2. Install binaries. Retire the pre-1.2 names (pyre / pyred / pyre-ai)
-# so two daemons never fight over the state file; the old daemon itself
-# is stopped by the first `ply` launch, which also moves ~/.pyre to ~/.ply.
+# so two daemons never fight over the state file.
 mkdir -p "$BIN_DIR"
 for old in pyre pyred pyre-ai; do
     if [[ -e "$BIN_DIR/$old" ]]; then
@@ -940,21 +725,21 @@ binary_changed() {
 
 PLY_CHANGED=0
 PLYD_CHANGED=0
+AI_CHANGED=0
 for b in "${BINS[@]}"; do
-    sidecar="$BIN_DIR/.$b.sha256"
     changed=0
-    if binary_changed "$SOURCE_DIR/$b" "$sidecar"; then changed=1; fi
+    if binary_changed "$SOURCE_DIR/$b" "$BIN_DIR/.$b.sha256"; then changed=1; fi
     case "$b" in   # ply-ai needs no relaunch: each AI pane starts it afresh
-        ply)  PLY_CHANGED=$changed ;;
-        plyd) PLYD_CHANGED=$changed ;;
+        ply)    PLY_CHANGED=$changed ;;
+        plyd)   PLYD_CHANGED=$changed ;;
+        ply-ai) AI_CHANGED=$changed ;;
     esac
-    # What was installed before, signed as it was, so a swap that leaves
-    # the daemon worse off can go back to it (`swap_back`). All three: a
-    # new `ply` meeting an old plyd would start the upgrade path again.
-    if [[ -x "$BIN_DIR/$b" ]]; then
-        cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.prev" 2>/dev/null || rm -f "$BIN_DIR/.$b.prev"
-    fi
-    install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
+done
+
+# The hash of the unsigned build beside the installed binary, and for
+# plyd its release, for the next install's checks.
+record_build() {
+    local b="$1" sidecar="$BIN_DIR/.$1.sha256" hash v
     if hash="$(sha256_of "$SOURCE_DIR/$b")" && [[ -n "$hash" ]]; then
         printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
     else
@@ -969,13 +754,251 @@ for b in "${BINS[@]}"; do
             rm -f "$PLYD_VERSION_FILE"
         fi
     fi
-    if [[ "$changed" == "1" ]]; then
-        ok "installed $BIN_DIR/$b"
-    else
-        ok "installed $BIN_DIR/$b (unchanged)"
+}
+
+# The bare layout (Linux; macOS with PLY_NO_APP=1).
+install_bare() {
+    local b changed
+    for b in "${BINS[@]}"; do
+        case "$b" in
+            ply)    changed=$PLY_CHANGED ;;
+            plyd)   changed=$PLYD_CHANGED ;;
+            ply-ai) changed=$AI_CHANGED ;;
+        esac
+        # What was installed before, signed as it was, so a swap that leaves
+        # the daemon worse off can go back to it (`swap_back`). All three: a
+        # new `ply` meeting an old plyd would start the upgrade path again.
+        if [[ -x "$BIN_DIR/$b" ]]; then
+            cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.prev" 2>/dev/null || rm -f "$BIN_DIR/.$b.prev"
+        fi
+        # A link into Plyterm.app (3.20.0 on, now PLY_NO_APP=1): replaced,
+        # never written through.
+        if [[ -L "$BIN_DIR/$b" ]]; then rm -f "$BIN_DIR/$b"; fi
+        install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
+        record_build "$b"
+        if [[ "$changed" == "1" ]]; then
+            ok "installed $BIN_DIR/$b"
+        else
+            ok "installed $BIN_DIR/$b (unchanged)"
+        fi
+    done
+    # macOS with PLY_NO_APP=1: an installed Plyterm.app holds its own plyd,
+    # which a window opened from it would start beside this one's. Aside.
+    if [[ "$(uname -s)" == "Darwin" && -d "$APP/Contents/MacOS" && -f "$APP/Contents/MacOS/plyd" ]]; then
+        rm -rf "$APP_PREV"
+        if mv "$APP" "$APP_PREV"; then
+            ok "moved $APP aside as $APP_PREV (PLY_NO_APP=1 runs $BIN_DIR/plyd)"
+        else
+            warn "could not move $APP aside"
+        fi
     fi
-done
-INSTALLED=1
+}
+
+# --- macOS: Plyterm.app (see the top of this file) ----------------------
+APP_SWAPPED=0      # this run renamed a new Plyterm.app into place
+APP_HAD=0          # ... and kept the one it replaced as .Plyterm.app.prev
+KEPT_BARE=0        # this run found bare binaries and kept them as .<bin>.prev
+APP_FIRST=0        # the app this run put in is the first real one here
+
+# A Plyterm.app with the binaries in it (3.20.0 on), not the script that
+# exec'd ~/.local/bin/ply before.
+real_app() {
+    [[ -f "$1/Contents/MacOS/plyd" && -f "$1/Contents/MacOS/ply-ai" && -f "$1/Contents/Info.plist" ]] \
+        && ! head -c 2 "$1/Contents/MacOS/ply" 2>/dev/null | grep -q '#!'
+}
+
+# Nothing to do: the three builds are the ones installed, in an app that
+# verifies and is signed as this install would sign it, with the links in
+# place. The .prev of the last real change stays.
+app_unchanged() {
+    local b
+    [[ "$PLY_CHANGED$PLYD_CHANGED$AI_CHANGED" == "000" ]] || return 1
+    real_app "$APP" || return 1
+    for b in "${BINS[@]}"; do
+        [[ -L "$BIN_DIR/$b" && "$(readlink "$BIN_DIR/$b")" == "$APP/Contents/MacOS/$b" ]] || return 1
+    done
+    [[ "${PLY_SKIP_CODESIGN:-0}" == "1" ]] && return 0
+    codesign --verify --deep --strict "$APP" >/dev/null 2>&1 || return 1
+    [[ "$SCRATCH" == "1" ]] && return 0
+    { codesign -dvv "$APP" 2>&1 || true; } | grep -qx "Authority=$(signing_identity)"
+}
+
+# Builds and signs dist/Plyterm.app (scripts/macapp.sh), has klug add each
+# build to the session state's Keychain item there (klug only grants a
+# path inside products/ply or where the product installs), and copies it
+# beside the installed app as .Plyterm.app.new. Nothing installed changes.
+stage_app() {
+    local b cert
+    if [[ ! -x "$REPO_ROOT/scripts/macapp.sh" ]]; then
+        warn "scripts/macapp.sh is missing"
+        return 1
+    fi
+    cert="$(signing_identity)"
+    if [[ "$cert" != "-" && "${PLY_SKIP_CODESIGN:-0}" != "1" ]] && ! has_identity "$cert"; then
+        if [[ "$cert" == "ply-codesign" ]]; then
+            create_codesign_cert "$cert" || return 1
+        else
+            warn "no '$cert' code-signing identity in your login keychain (SIGN_IDENTITY / PLY_CODESIGN_CERT,"
+            warn "or see docs/CODE_SIGNING.md); Plyterm.app can't be signed, so nothing was installed"
+            return 1
+        fi
+    fi
+    info "building Plyterm.app (ply, plyd and ply-ai inside) and signing it with '$cert'…"
+    if ! PLY_APP_BINS="$SOURCE_DIR" SIGN_IDENTITY="$cert" KLUG_SCRATCH="$SCRATCH" \
+            "$REPO_ROOT/scripts/macapp.sh" --target "$REPO_ROOT/dist" >/dev/null; then
+        warn "Plyterm.app was not built (\`./scripts/macapp.sh --bins $SOURCE_DIR\` shows why)"
+        return 1
+    fi
+    if [[ "$cert" != "-" ]]; then
+        # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in
+        # a klug run, adds each build to the product's Keychain items so macOS
+        # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+        for b in plyd ply-ai; do
+            "${KLUG_GRANT:-:}" "$REPO_ROOT/dist/Plyterm.app/Contents/MacOS/$b" || true
+        done
+        "${KLUG_GRANT:-:}" "$REPO_ROOT/dist/Plyterm.app" || true
+    fi
+    mkdir -p "$APP_DIR" || return 1
+    rm -rf "$APP_STAGE"
+    ditto "$REPO_ROOT/dist/Plyterm.app" "$APP_STAGE" || { rm -rf "$APP_STAGE"; return 1; }
+    if [[ "${PLY_SKIP_CODESIGN:-0}" != "1" ]] && ! codesign --verify --deep --strict "$APP_STAGE" 2>/dev/null; then
+        warn "the staged Plyterm.app does not verify"
+        rm -rf "$APP_STAGE"
+        return 1
+    fi
+    if ! "$APP_STAGE/Contents/MacOS/ply" --version >/dev/null 2>&1; then
+        warn "the staged \`ply --version\` does not run"
+        rm -rf "$APP_STAGE"
+        return 1
+    fi
+}
+
+# Two renames: the installed app to .Plyterm.app.prev, the staged one into
+# its place. Either failing leaves the installed one where it was.
+swap_app() {
+    if [[ -e "$APP" || -L "$APP" ]]; then
+        real_app "$APP" || APP_FIRST=1
+        rm -rf "$APP_PREV"
+        if ! mv "$APP" "$APP_PREV"; then
+            rm -rf "$APP_STAGE"
+            warn "could not move $APP aside; nothing was changed"
+            exit 1
+        fi
+        APP_HAD=1
+    else
+        APP_FIRST=1
+    fi
+    if ! mv "$APP_STAGE" "$APP"; then
+        if [[ "$APP_HAD" == "1" ]]; then mv "$APP_PREV" "$APP" || true; fi
+        rm -rf "$APP_STAGE"
+        warn "could not rename $APP_STAGE to $APP; the installed one is as it was"
+        exit 1
+    fi
+    APP_SWAPPED=1
+    touch "$APP"
+    if [[ "$APP_HAD" == "1" ]]; then
+        ok "installed $APP (the one it replaced is kept as $APP_PREV)"
+    else
+        ok "installed $APP"
+    fi
+    # LaunchServices learns the bundle now, not at some later scan: Spotlight,
+    # `open -a Plyterm` and System Settings' privacy lists find it at once.
+    if [[ "$SCRATCH" != "1" && -x "$LSREGISTER" ]]; then
+        "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+    fi
+}
+
+# $BIN_DIR/{ply,plyd,ply-ai} become links into the app, each made beside
+# its place and renamed over it, so the path is never missing (a running
+# plyd swaps to what its own path names). Bare binaries there (before
+# 3.20.0) are kept as .<bin>.prev first, for a switch back.
+link_into_app() {
+    local b dst tmp
+    for b in "${BINS[@]}"; do
+        dst="$BIN_DIR/$b"
+        if [[ -f "$dst" && ! -L "$dst" ]]; then
+            rm -f "$BIN_DIR/.$b.prev"
+            if ! cp -p "$dst" "$BIN_DIR/.$b.prev"; then
+                warn "could not keep $dst as $BIN_DIR/.$b.prev"
+                exit 1
+            fi
+            KEPT_BARE=1
+        fi
+        tmp="$BIN_DIR/.$b.link.new"
+        rm -f "$tmp"
+        if ! { ln -s "$APP/Contents/MacOS/$b" "$tmp" && mv -f "$tmp" "$dst"; }; then
+            rm -f "$tmp"
+            warn "could not link $dst to $APP/Contents/MacOS/$b"
+            exit 1
+        fi
+    done
+    if [[ "$KEPT_BARE" == "1" ]]; then
+        ok "kept the bare binaries of the build before as $BIN_DIR/.{ply,plyd,ply-ai}.prev"
+    fi
+    ok "linked $BIN_DIR/{ply,plyd,ply-ai} → $APP/Contents/MacOS/"
+}
+
+install_app() {
+    local b
+    if [[ "$SCRATCH" == "1" && ( "$APP_DIR" == "/Applications" || "$APP_DIR" == /Applications/* ) ]]; then
+        warn "KLUG_SCRATCH=1 never installs into /Applications (APP_DIR=$APP_DIR)"
+        exit 1
+    fi
+    if [[ "${PLY_SKIP_MACAPP:-0}" == "1" ]]; then
+        info "PLY_SKIP_MACAPP=1 no longer applies: the binaries live in Plyterm.app (PLY_NO_APP=1 is the bare layout)"
+    fi
+    mkdir -p "$BIN_DIR"
+    if app_unchanged; then
+        ok "$APP is unchanged (ply, plyd and ply-ai)"
+    else
+        if ! stage_app; then
+            rm -rf "$APP_STAGE"
+            warn "nothing installed was changed"
+            exit 1
+        fi
+        swap_app
+    fi
+    link_into_app
+    for b in "${BINS[@]}"; do
+        record_build "$b"
+    done
+}
+
+# The swap that followed this install went wrong: what this run replaced
+# goes back. The app before (it kept it as .Plyterm.app.prev) trades places
+# with this one; after the first install of the app, the bare binaries
+# kept as .<bin>.prev go back over the links and the app goes aside.
+restore_previous_app() {
+    local b tmp="$APP_DIR/.Plyterm.app.back"
+    [[ "$APP_SWAPPED" == "1" ]] || return 1
+    if [[ "$KEPT_BARE" == "1" ]]; then
+        for b in "${BINS[@]}"; do
+            [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
+        done
+        for b in "${BINS[@]}"; do
+            cp -p "$BIN_DIR/.$b.prev" "$BIN_DIR/.$b.back" && mv -f "$BIN_DIR/.$b.back" "$BIN_DIR/$b"
+            rm -f "$BIN_DIR/.$b.sha256"
+        done
+        rm -rf "$tmp"
+        mv "$APP" "$tmp" || return 1
+        if [[ "$APP_HAD" == "1" ]]; then mv "$APP_PREV" "$APP" || true; fi
+        rm -rf "$APP_PREV"
+        mv "$tmp" "$APP_PREV" || true
+        return 0
+    fi
+    [[ "$APP_HAD" == "1" ]] && real_app "$APP_PREV" || return 1
+    rm -rf "$tmp"
+    mv "$APP" "$tmp" || return 1
+    if ! mv "$APP_PREV" "$APP"; then
+        mv "$tmp" "$APP"
+        return 1
+    fi
+    mv "$tmp" "$APP_PREV" || true
+    for b in "${BINS[@]}"; do
+        rm -f "$BIN_DIR/.$b.sha256"
+    done
+}
+
 
 # A plyd that was running when a different plyd was installed keeps
 # running the old code until it restarts, and the *next* install may
@@ -998,8 +1021,7 @@ note_stale_daemons() {
 }
 # Daemons already stale before this install run code older than the
 # last install, of no known version: never hot-swapped (see below).
-PREV_STALE_PIDS="$(cat "$STALE_DAEMONS" 2>/dev/null || true)"
-note_stale_daemons
+# Read and written after the install below (a failed one changes nothing).
 
 # 2a-pre. macOS-only: code-sign the binaries with a stable self-signed
 # identity so TCC permission grants (Documents/Downloads/Desktop access)
@@ -1175,7 +1197,14 @@ sign_for_tcc() {
         ok "signed binaries with '$cert'"
     fi
 }
-sign_for_tcc
+if [[ "$USE_APP" == "1" ]]; then
+    install_app
+else
+    install_bare
+    sign_for_tcc
+fi
+PREV_STALE_PIDS="$(cat "$STALE_DAEMONS" 2>/dev/null || true)"
+note_stale_daemons
 
 # 2a. Smoke-test the freshly-installed ply. `--version` is cheap.
 if version_out="$("$BIN_DIR/ply" --version 2>&1)"; then
@@ -1198,35 +1227,8 @@ if resolved="$(command -v ply 2>/dev/null)" && [[ -n "$resolved" ]] \
     warn "Put $BIN_DIR earlier in PATH, or remove the other copy."
 fi
 
-# 2b. macOS-only: build & install Plyterm.app so the Dock / Launchpad /
-# Cmd-Tab show the real ply icon. The .app is a thin shim around
-# the binary we just installed, so updates flow through automatically.
-maybe_install_macapp() {
-    if [[ "${PLY_SKIP_MACAPP:-0}" == "1" ]]; then
-        info "PLY_SKIP_MACAPP=1 — skipping Plyterm.app build"
-        return
-    fi
-    if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
-    if [[ ! -x "$REPO_ROOT/scripts/macapp.sh" ]]; then return; fi
-    if [[ ! -f "$REPO_ROOT/assets/plyterm.icns" ]]; then
-        info "no assets/plyterm.icns in tree — skipping Plyterm.app build"
-        info "(rebuild it with \`iconutil -c icns assets/plyterm.iconset -o assets/plyterm.icns\`)"
-        return
-    fi
-    if [[ "$SCRATCH" == "1" && "$APP_DIR" == "/Applications" ]]; then
-        warn "KLUG_SCRATCH=1 never installs into /Applications — skipping Plyterm.app"
-        return
-    fi
-    info "building Plyterm.app for the Dock + Launchpad…"
-    if PLY_SHIM_BIN="$BIN_DIR/ply" APP_DIR="$APP_DIR" KLUG_SCRATCH="$SCRATCH" \
-        SIGN_IDENTITY="$(signing_identity)" \
-        "$REPO_ROOT/scripts/macapp.sh" --install >/dev/null 2>&1; then
-        ok "installed $APP_DIR/Plyterm.app (drag onto Dock to pin)"
-    else
-        warn "Plyterm.app build/install failed — ply still works from CLI"
-        warn "(run \`./scripts/macapp.sh\` directly for the error)"
-    fi
-}
+# 2b. macOS: Plyterm.app was installed with the binaries (install_app), or
+# is not wanted (PLY_NO_APP=1).
 
 # 2c. Linux: a desktop entry and the icon, so app launchers (and Pluck's)
 # list Plyterm. Refreshed on every install, like the Mac's .app; Exec is
@@ -1247,6 +1249,22 @@ maybe_install_desktop_entry() {
     [[ -f "$REPO_ROOT/assets/plyterm.svg" ]] \
         && cp -f "$REPO_ROOT/assets/plyterm.svg" "$data/icons/hicolor/scalable/apps/plyterm.svg"
     ok "installed $data/applications/plyterm.desktop (app launchers list Plyterm)"
+}
+
+# The first install of the real Plyterm.app on this Mac: macOS sees a new
+# app, so what programs in Ply's panes were granted before (under the old
+# script's name, or ply, or plyd) does not carry over. Said once, here;
+# a klug run says it at its end instead (klug privacy).
+app_first_note() {
+    [[ "$APP_FIRST" == "1" && -z "${KLUG:-}" ]] || return 0
+    echo
+    bold "Plyterm is now a real app ($APP, com.dhishumb.plyterm)."
+    echo "  Programs in Ply's panes ask macOS as Plyterm from plyd's next restart"
+    echo "  (\`restart now\` in the palette, or the next login). Grant Plyterm once what"
+    echo "  they ask for (Screen Recording, Accessibility, Automation, …): it is kept across"
+    echo "  updates. Entries named Plyterm, ply or plyd from before no longer match and can"
+    echo "  be removed with − in System Settings → Privacy & Security (or, for Plyterm's"
+    echo "  own: tccutil reset All com.dhishumb.plyterm)."
 }
 
 # Linux, after plyd switched builds: the windows still on the build it
@@ -1436,9 +1454,7 @@ relaunch_running_app() {
         # running $BIN_DIR/plyd) still switches builds, as --upgrade's.
         # On Linux its own windows (running $BIN_DIR/ply) follow too.
         local scratch_swapped=0
-        if [[ "$MODE" == "migrate" ]]; then
-            [[ "$SWAPPED" == "1" ]] && scratch_swapped=1
-        elif [[ -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
+        if [[ -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
             hot_swap_daemon && scratch_swapped=1 || true
         fi
         if [[ "$scratch_swapped" == "1" && "$(uname -s)" == "Linux" ]]; then
@@ -1453,10 +1469,7 @@ relaunch_running_app() {
         return   # nothing running; the next launch picks up the new binaries
     fi
     local swapped=0 rc=1
-    if [[ "$MODE" == "migrate" ]]; then
-        # The migrate swapped (or found no daemon) already.
-        [[ "$SWAPPED" == "1" ]] && rc=0
-    elif [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
+    if [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
         hot_swap_daemon && rc=0 || rc=$?
     fi
     if [[ "$rc" == "0" ]]; then
@@ -1572,12 +1585,9 @@ klug_restart_check() {
     exit 1
 }
 
-# 3. Upgrade mode stops here — leave config alone (but still refresh
-# the Mac .app so its shim points at the new binary). A migrate is an
-# upgrade whose daemon swap (forced: the new build must resolve the new
-# folder) and checks decide whether the move stays.
-if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
-    maybe_install_macapp
+# 3. Upgrade mode stops here — leave config alone (but still refresh the
+# Linux desktop entry).
+if [[ "$MODE" == "upgrade" ]]; then
     maybe_install_desktop_entry
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -1587,20 +1597,10 @@ if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
             echo "    export PATH=\"$BIN_DIR:\$PATH\""
             ;;
     esac
+    app_first_note
     echo
-    if [[ "$MODE" == "migrate" ]]; then
-        migrate_switch_and_check
-        drop_legacy_state
-        MIGRATE_DONE=1
-        trap - EXIT
-        bold "ply migrated: its folder is now $NEW_DIR"
-        echo "  $OLD_DIR links there for the shells started before the move. klug"
-        echo "  removes the link once none of them is left:"
-        echo "    ply daemon shells --before $((MIGRATE_AT + 1))"
-    else
-        bold "ply upgraded."
-    fi
-    if [[ "$MODE" == "upgrade" && "${KLUG_PLY_RESTART:-}" == "1" ]]; then
+    bold "ply upgraded."
+    if [[ "${KLUG_PLY_RESTART:-}" == "1" ]]; then
         klug_restart_check
     fi
     relaunch_running_app
@@ -1679,12 +1679,11 @@ EOF
     ok "wrote default config to $CONFIG_FILE"
 fi
 
-# 4b. Build & install Plyterm.app (macOS only — silently no-ops elsewhere),
-# or the desktop entry (Linux).
-maybe_install_macapp
+# 4b. The desktop entry (Linux; Plyterm.app is installed with the binaries).
 maybe_install_desktop_entry
 
 # 5. Tell the user what to do next.
+app_first_note
 echo
 bold "ply installed."
 echo
@@ -1725,6 +1724,7 @@ Layout under $CONFIG_DIR:
 
 Full reference: docs/USER_GUIDE.md
 
-Uninstall: rm $BIN_DIR/{ply,plyd,ply-ai}   (and $CONFIG_DIR for a clean slate)
+Uninstall: rm $BIN_DIR/{ply,plyd,ply-ai}   (macOS also: rm -rf $APP)
+           (and $CONFIG_DIR for a clean slate)
 EOF
 relaunch_running_app

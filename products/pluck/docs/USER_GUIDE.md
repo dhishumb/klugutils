@@ -509,6 +509,64 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   (your words percent-encoded), so Google is Google whatever Ermine's
   own default engine is. **Show Browser** (`browser_hotkey`, off by
   default) opens Browser ready to type: the hotkey, the words, `Enter`.
+- **Text results (3.41.0).** "can it instead show me a text layout of
+  top 10 results with an ai preview". With Ermine 3.9 or newer,
+  `Enter` on `Search Google: …` stays in the panel: Ermine loads Google's
+  results page out of sight (no tab, no history entry, your Google
+  cookies) and Pluck lists what it read. `Shift+Enter` and `Ctrl+Enter`
+  on the row open the page in a pane or privately, as before.
+
+  ```
+  Browser › Google          (the field holds the words)  │ Sports Results · Matches  table · 6 rows
+    Sports Results · Matches  6 rows · Today 1:00 PM…     │ Today  1:00 PM  Bengals     Browns
+    AI Overview               There are no NFL games…     │ Today  1:00 PM  Lions       Falcons
+        NFL.com · nfl.com                       source     │ Today  1:00 PM  Chargers    Buccaneers
+    ──                                                     │ …
+    NFL Schedules: Games, Times…   NFL.com                 │
+    Open the results page: nfl games tomorrow              │
+  ```
+
+  **3.44.0: the list and the pane.** The level is laid out as Repos'
+  `/word` code search: the list on the left, and on the right the
+  highlighted row whole. First come Google's answers to the search, when
+  its page has any (Ermine 3.11, `search-answers`): a sports schedule or
+  a league table as aligned columns, the weather as `label: value` facts
+  with the days ahead as a table, a conversion or a clock as text, a
+  knowledge panel's description, facts and opening hours. Information
+  only, never graphics. Then the AI Overview (its whole text and sources
+  in the pane), then the results (title, site, the full snippet and the
+  address). A table's columns fit the pane (the widest gives way first,
+  a cut cell ends in `…`); prose wraps to it. A table Google's page
+  shows more of than Ermine read says `+ more` and, under it, `Google's page has more: Enter opens it` (3.44.2) unless the
+  rest comes with the overview. With an older Ermine the
+  level simply has no answer rows. `Enter` on the overview shows it all
+  with its sources, `Ctrl+c` copies it (on an answer's row, that answer,
+  a table's cells tab-separated); `Enter` on an answer opens the page it
+  quotes, else the results page, where Google shows it. A result, a
+  source and `Open the results page` open with `Enter` (new tab),
+  `Shift+Enter` (pane) and
+  `Ctrl+Enter` (private). Typing in the level searches again after a
+  short pause. **Ask:** start with `?` (`?why is the sky blue`): the row
+  is `Ask Google: …` and the answer leads, all of it with all its
+  sources, the results below. When Google shows a consent page, a
+  CAPTCHA or a sign-in, when Ermine cannot read the page or it does not
+  answer in time, or Ermine is older, the results page opens as before
+  and Ermine's statusbar says why. **Ermine not running:** `Enter` still
+  stays in the panel, says `searching Google…`, and starts Ermine
+  hidden (`ermine --hidden`): no window, no Dock icon, the focus stays
+  where it is. Pluck waits for it (8 seconds at most) and searches; the
+  results show in the panel as with Ermine running. Opening a result
+  shows Ermine, with your last session and the page in a new tab. Left
+  alone, the hidden Ermine quits by itself 5 minutes after the search.
+  An Ermine without the hidden start opens its window as before (on its
+  start page), and the panel takes the focus back when Ermine answers
+  and when the results come. Ermine not answering in time, or older
+  than 3.9, opens the results page as above (never a second Ermine: if
+  it is still starting, nothing opens and the log says why). `Esc`,
+  leaving the level or hiding the panel stops the wait; Ermine goes on
+  starting. Settings › Browser › **Searches show
+  text results** (`browser_search`: `text`, or `page` for the page) turns
+  it off.
 - **Private.** With an Ermine that has private tabs (its `ermine-cli
   --json version` lists `private-tabs`), `Ctrl+Enter` opens the page in
   a private tab; its jump row says `private`. With an older Ermine,
@@ -594,20 +652,23 @@ is Settings › Browser's **GitHub host**, else Ermine's extras.toml,
 else `github.com`, so a GitHub Enterprise login works as it is.
 
 ```
-Repos                type owner/repo, a GitHub link, or words to search GitHub
+Repos                type owner/repo, a link, or words to search GitHub · /word searches inside the highlighted repository
   From clipboard: rust-lang/cargo/src/cargo/core
   tokio-rs/axum                                         recent
   dhishumb/pluck                                        clone
 typed "axum"         tokio-rs/axum  HTTP routing and …  ★ 28k · 2d
                      (after you stop typing)
 
-Search Repos › tokio-rs/axum @ main /
+Search Repos › tokio-rs/axum @ main / · /word searches inside the files
   ▸ axum/                                               folder
   ▸ examples/                                           folder
   Cargo.toml                                            1.6 KB
   README.md  symlink (can't be grabbed)                 (grey)
 typed "rout mod"     axum/src/routing/mod.rs
                      axum/src/routing/tests/mod.rs
+typed "/route_layer" axum/src/routing/mod.rs  pub fn route_layer<L>(self, layer: L) -> Self
+                     axum/src/docs/routing/route_layer.md  Use `Router::route_layer` to …
+                     (after you stop typing; the preview pane shows each file's fragments)
 ```
 
 - **The top:** `From clipboard: …` when the newest clip is a GitHub link
@@ -646,6 +707,90 @@ typed "rout mod"     axum/src/routing/mod.rs
   rule: folders open one at a time and the search says it covers only
   those. `Enter` on a folder found goes into it;
   `Left` comes back to the search.
+- **`/word` searches inside the files** (3.40.0): "the search is mostly
+  going to be on a single repo and a word search is fine. local search i
+  can just use kludge search". Typed with `/` first (as Ermine's find on
+  a page), the text goes to GitHub's code search for that repository
+  (`gh api -X GET search/code -f q='<words> repo:<owner>/<repo>'`, on
+  the same host and login): nothing is cloned or downloaded, and the
+  path list is not fetched.
+  - It runs once you stop typing for 400 ms, with 3 characters or more
+    after the `/`; typing on cancels the search running, and only one
+    `gh` runs at a time (the top's repository search included). A
+    `repo:`, `org:` or `user:` you type is left out, so it stays in this
+    repository; other qualifiers (`path:src`, `language:rust`) pass.
+  - One row per file, 30 at most (`30 of N files shown · type more to
+    narrow it` past that): its path, and the line that matched with the
+    match in the accent. The preview pane (below the list, or beside it
+    on a wide panel) shows every fragment GitHub sent for the highlighted
+    file, the matches in the accent, a `⋯` between fragments; GitHub
+    gives no line numbers, so none are shown.
+  - `Enter` previews the file as from the tree, at the first line that
+    matched; `Ctrl+c` copies its text, `Ctrl+p` its raw link,
+    `Shift+Enter` opens it on GitHub at that line. Files found are not
+    marked or saved from here (open their folder in the tree for that).
+  - `Esc` (or clearing the field) gives the tree back as it was, its row
+    highlighted. `Ctrl+r` asks GitHub again.
+  - GitHub searches only a repository's default branch. Opened at
+    another branch, tag or pull request, the rows say `@ <branch>`, a
+    note at the end says so, and `Enter` opens the file from the default
+    branch (Repos asks `repos/<owner>/<repo>` for it once when it does
+    not know it yet).
+  - GitHub allows about 10 code searches a minute. Past that the list is
+    one grey row, `GitHub's code search limit (about 10 a minute) · wait
+    a minute, then Ctrl+r`; nothing retries by itself and no other code
+    search starts for a minute (what you typed meanwhile runs then).
+    Without `gh`, without a login, for a repository GitHub will not
+    search (HTTP 422), or with an answer Pluck cannot read, the list is
+    one grey row saying so, and the tree is untouched.
+- **Where `/word` looks** (unreleased). On your first real use GitHub's
+  code search found nothing at all in your own repository: its API
+  searches only GitHub's older index, which leaves many repositories
+  (and most forks) out, and answers `total 0, incomplete` for them.
+  Now `/word` looks where the files are, in this order:
+  1. **Your clone.** When the repository has a clone under your clone
+     roots (a `clone` row on the list), `git grep` runs in it at the
+     open branch or tag (`<ref>`, else `origin/<ref>`, else its `HEAD`,
+     which a grey row then says), never the working tree: instant,
+     exact, offline, no rate limit. A grey row says `in your clone at
+     ~/source/<repo> (<ref>)`. `Ctrl+r` looks for clones again.
+  2. **A copy fetched once.** Without a clone, where GitHub has not
+     indexed the code, the list says `GitHub hasn't indexed
+     <owner>/<repo>'s code: its search can't look inside it` (not "no
+     files") and offers `Fetch this repository to search it (26 MB,
+     once)`. Only `Enter` fetches: the open ref is downloaded
+     (`gh api repos/<o>/<r>/tarball/<ref>`), its names checked (none
+     absolute, none with `..`), unpacked, symlinks taken out, and kept in
+     `~/.klugutils/data/pluck/cache/repos/<host>/<owner>/<repo>/<sha>/`;
+     then it is searched with `grep`. The row shows how far it is;
+     `Enter` on it stops it and nothing is kept. Over 200 MB is not
+     fetched; at most 5 copies and 500 MB are kept, the least recently
+     searched going first; a branch that has moved since offers the
+     fetch again. Nothing in a copy is ever run.
+  3. **GitHub's code search**, as above, for a repository with neither.
+  - From a clone or a copy, each file's row shows its line number
+    (`line 42`), the preview pane numbers the lines, `Enter` opens the
+    file (read from the clone or the copy) at exactly that line, and
+    `Shift+Enter` opens it on GitHub there. The text you type is one
+    phrase, matched literally in any case (`read timeout` finds those two
+    words together); binary files are skipped; at most 5 lines a file
+    and 30 files are shown.
+- **`/word` on the list** (unreleased): with a repository highlighted,
+  `/timeout` searches inside it. The list and its highlight stay as
+  they are while you type (no repository search); once you stop typing,
+  Repos goes into that repository with the search and lists what it
+  found. `Esc` comes back to the list, the repository still
+  highlighted. With nothing to highlight, one grey row says so. The
+  field's hint on the list ends `/word searches inside the highlighted
+  repository`.
+- **`Enter` after `/word`** (unreleased): "it jumps to the first
+  location" (the user). The `Enter` that ends your typing never opens a
+  file: on the list it goes into the highlighted repository with the
+  search at once; in a repository it starts the search at once if it
+  has not run, and leaves the files as a list (the footer says `Enter
+  again opens the highlighted one`). The next `Enter`, or any after
+  `Down` or `Up`, opens the highlighted file at its line; `Esc` from it
+  comes back to the same files, the same row highlighted.
 - **Preview:** `Enter` on a file shows it in the code view (coloured,
   expanded; `Ctrl+f` find, `Ctrl+y` a line). Files over 1 MB, binary
   files and Git LFS pointers say what they are instead. `Esc` comes back
@@ -2061,6 +2206,10 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` · `Ctrl+Backspace` (Repos' top) | Open the repository · forget a recent one (3.29.0) |
 | `Enter` · `Left` or `Backspace` · `Space` (Repos, a repository) | Open a folder or preview a file · back up (with nothing typed) · mark a file or folder (with nothing typed) |
 | `Ctrl+s` · `Ctrl+c` · `Ctrl+p` · `Shift+Enter` (Repos, a file or folder) | Save what is marked, or the row · copy the file's text · copy its raw link (a folder: its page) · open it on GitHub in a pane |
+| `/word` · `Enter` · `Esc` (Repos, a repository) | Search inside its files with GitHub's code search (after a pause, 30 files at most) · preview the file found at the line that matched · back to the tree as it was (3.40.0); unreleased: your clone first (`git grep`, line numbers), else a fetched copy, else GitHub |
+| `/word` · `Esc` (Repos, the list) | Search inside the highlighted repository (after a pause, Repos goes into it with the search) · back to the list, the repository highlighted (unreleased) |
+| `Enter` after `/word` (Repos) | On the list: into the highlighted repository with the search at once; in a repository, the first `Enter` searches at once and leaves the files as a list, the next (or any after `Down` or `Up`) opens the highlighted file (unreleased) |
+| `Enter` (Repos, `Fetch this repository to search it`) | Download the open ref into Pluck's cache once and search it; `Enter` again while it runs stops it, keeping nothing (unreleased) |
 | `Enter` · `Ctrl+Enter` · `Left` `Right` · `Esc` (Repos' save form) | Save (done: open the folder) · save, overwriting · the destination's choices · stop a save, or close the form |
 | `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |

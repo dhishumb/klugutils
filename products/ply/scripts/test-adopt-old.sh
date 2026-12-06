@@ -6,7 +6,7 @@
 #   OLD_BIN=<dir with the old ply, plyd, ply-ai>  (release builds of the
 #   old tag; scripts/test-adopt-old.sh doesn't build them)
 #
-# Four scratch HOMEs, each with its own XDG_RUNTIME_DIR, a window of the
+# Two scratch HOMEs, each with its own XDG_RUNTIME_DIR, a window of the
 # old release on a private Xvfb display (never :0), and the old plyd
 # holding a zsh:
 #
@@ -16,13 +16,13 @@
 #      plaintext state is migrated, and the installer replaces the old
 #      window (too old to follow the daemon by itself) with a new one on
 #      the same display, attached to the same session.
-#   B. --migrate with the debug build, failing on purpose after the
-#      install (KLUG_MIGRATE_FAIL_AFTER=install): swapped to the new build
-#      and back to the old one in place, the folder back, the shell alive.
-#   C. --migrate with the debug build for real: moved, swapped, checked,
-#      and the old window replaced as in A.
 #   D. a plyd too old to switch (its version file says 1.9.0): --upgrade
 #      installs nothing, stops nothing, and exits 75 saying so.
+#
+# Both keep the old release's state in ~/.ply through PLY_STATE_DIR: a
+# ~/.ply never moved to ~/.klugutils/data/ply otherwise stops the
+# installer before anything (moving it ended with klugutils tag
+# last-migrate; the B and C cases that drove --migrate went with it).
 #
 # Every daemon, window, Xvfb and gnome-keyring here is started by this
 # script and stopped by exact pid; `ps` is checked at the end. Never a
@@ -44,7 +44,6 @@ fail() {
 for b in ply plyd ply-ai; do
     [[ -x "$OLD_BIN/$b" ]] || fail "no $OLD_BIN/$b"
     [[ -x "target/release/$b" ]] || fail "no target/release/$b (cargo build --release)"
-    [[ -x "target/debug/$b" ]] || fail "no target/debug/$b (cargo build)"
 done
 OLD_VERSION="$("$OLD_BIN/plyd" --version | head -1 | awk '{print $2}')"
 NEW_VERSION="$(target/release/plyd --version | head -1 | awk '{print $2}')"
@@ -145,7 +144,7 @@ setup() {   # setup <name> [state-dir-too]
     export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
     unset PLY_STATE_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME PLY_CONFIG PLY_CONFIG_DIR \
         PLY_TEST_KEYSTORE PLY_TEST_RECOVERY_PUB DHISHUMB_RECOVERY_PUB PLY_SESSION ZDOTDIR \
-        PREFIX BIN_DIR SIGN_IDENTITY PLY_CODESIGN_CERT KLUG_MIGRATE_FAIL_AFTER PLY_NO_RELAUNCH
+        PREFIX BIN_DIR SIGN_IDENTITY PLY_CODESIGN_CERT PLY_NO_RELAUNCH
     mkdir -p "$HOME/.local/bin" "$XDG_RUNTIME_DIR"
     chmod 700 "$HOME" "$XDG_RUNTIME_DIR"
     : >"$HOME/.zshrc"
@@ -242,50 +241,8 @@ shell_answers A2 AFTER
 stop_world
 unset PLY_STATE_DIR
 
-step "B. --migrate failing after the install: swapped there and back in place"
-setup b
-HASHES="$(cd "$BIN" && sha256sum ply plyd ply-ai)"
-if KLUG_MIGRATE_FAIL_AFTER=install PLY_BIN="$REPO_ROOT/target/debug" ./scripts/install.sh --migrate >"$W/m1.log" 2>&1; then
-    cat "$W/m1.log"
-    fail "B: --migrate with KLUG_MIGRATE_FAIL_AFTER=install exited 0"
-fi
-LOGS+=("$W/m1.log")
-grep -q 'KLUG_MIGRATE_FAIL_AFTER=install' "$W/m1.log" || { cat "$W/m1.log"; fail "B: it failed for another reason"; }
-grep -q 'same pid; every shell kept' "$W/m1.log" || { cat "$W/m1.log"; fail "B: plyd wasn't swapped to the new build"; }
-grep -q "is back on plyd $OLD_VERSION" "$W/m1.log" || { cat "$W/m1.log"; fail "B: plyd wasn't swapped back"; }
-[[ -d "$HOME/.ply" && ! -L "$HOME/.ply" && ! -e "$KLUG_HOME" ]] || fail "B: the folder isn't back"
-[[ -s "$HOME/.ply/state.redb" && ! -e "$HOME/.ply/state.db" && -e "$HOME/.ply/state.db.rolled-back" ]] \
-    || fail "B: the plaintext state isn't back for $OLD_VERSION: $(ls "$HOME/.ply")"
-[[ "$(cd "$BIN" && sha256sum ply plyd ply-ai)" == "$HASHES" ]] || fail "B: the old binaries aren't back"
-kill -0 "$PLYD_PID" || fail "B: plyd $PLYD_PID is gone"
-[[ "$(exe_of "$PLYD_PID")" == "$BIN/plyd" ]] || fail "B: plyd runs $(exe_of "$PLYD_PID")"
-[[ "$("$BIN/plyd" --version | head -1)" == "plyd $OLD_VERSION" ]] || fail "B: the installed plyd isn't $OLD_VERSION"
-shell_answers B BACK
-[[ "$(pgrep -P "$PLYD_PID" | wc -l | tr -d ' ')" == "$N_SHELLS" ]] || fail "B: shells before $N_SHELLS, after"
-pass "B: exit 1; plyd $PLYD_PID went to $NEW_VERSION and back to $OLD_VERSION in place, zsh $SHELL_PID answers the old ply"
-
-step "C. --migrate: moved, swapped in place, checked"
-if ! PLY_BIN="$REPO_ROOT/target/debug" ./scripts/install.sh --migrate >"$W/m2.log" 2>&1; then
-    cat "$W/m2.log"
-    fail "C: --migrate failed"
-fi
-LOGS+=("$W/m2.log")
-NEW="$KLUG_HOME/data/ply"
-[[ -L "$HOME/.ply" && "$(readlink "$HOME/.ply")" == "$NEW" && -d "$NEW" ]] || fail "C: ~/.ply isn't a link to $NEW"
-grep -q "kept all $N_SHELLS of its shells" "$W/m2.log" || { cat "$W/m2.log"; fail "C: the installer didn't check the shells"; }
-[[ ! -e "$NEW/state.redb" && ! -e "$NEW/state.redb.pre-swap" && -s "$NEW/state.db" ]] || fail "C: state files: $(ls "$NEW")"
-kill -0 "$PLYD_PID" || fail "C: plyd $PLYD_PID is gone"
-shell_answers C MIGRATED
-st="$("$BIN/ply" store status --json)"
-[[ "$st" == *'"state":"open"'* && "$st" == *"\"db\":\"$NEW/state.db\""* ]] || fail "C: the state isn't open from $NEW: $st"
-pass "C: ~/.ply → $NEW, plyd $PLYD_PID $NEW_VERSION in place, zsh $SHELL_PID answers, state open from $NEW"
-window_replaced C "$W/m2.log"
-echo "    what --migrate printed:"
-sed 's/\x1b\[[0-9;]*m//g; s/^/      /' "$W/m2.log"
-stop_world
-
 step "D. a plyd too old to switch in place: --upgrade waits, exit 75"
-setup d
+setup d state-dir
 printf '1.9.0\n' >"$BIN/.plyd.version"
 HASHES="$(cd "$BIN" && sha256sum ply plyd ply-ai)"
 rc=0

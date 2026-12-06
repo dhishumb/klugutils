@@ -11,7 +11,8 @@ learned from a real bug.
 ```sh
 cargo fmt --all --check && cargo clippy --workspace --all-targets   # must be silent
 cargo test --workspace --no-fail-fast                               # ~150 tests, all green
-PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade                      # builds, installs, relaunches
+./scripts/install.sh --upgrade                                        # builds, installs, relaunches
+scripts/test-app.sh                                                   # macOS: Plyterm.app and the installer in scratch HOMEs
 ```
 
 `install.sh` runs `cargo build --release` itself; `SKIP_BUILD=1` only
@@ -33,9 +34,18 @@ reuses `target/release` from a build you already did (say, for tests).
   `open -a Plyterm` — never `nohup .../MacOS/ply &` (Dock loses the
   icon). Layouts and scrollback survive a cold restart; running shells
   do not — plyd owns the PTYs.
-- `PLY_SKIP_MACAPP=1` skips the .app rebuild, whose codesign step hangs
-  on a Keychain prompt. `/Applications/Plyterm.app` is a shim onto
-  `~/.local/bin/ply`, so installing the binaries is enough.
+- macOS (3.20.0): ply, plyd and ply-ai live in `Plyterm.app`
+  (`scripts/macapp.sh` builds and signs it) and `~/.local/bin/*` are
+  links into it. plyd is the process macOS charges every pane's
+  permission requests to, so: plyd and ply-ai keep their signing
+  identifiers (`plyd`, `ply-ai`: the state key's Keychain item trusts
+  `identifier plyd`), every code object in the app carries the one
+  designated requirement macapp.sh writes, and the window starts plyd
+  responsible for itself (`spawn_plyd.rs`). Never install by copying
+  binaries into `~/.local/bin` over the links; `PLY_NO_APP=1` is the bare
+  layout. The installer stages the app as `.Plyterm.app.new` and renames
+  it into place (`.Plyterm.app.prev` kept), so a running plyd swaps to
+  whatever its own path names.
 - Looking at a change in a live window: never type into or launch
   windows that take the user's focus; their panes hold live sessions.
   `PLY_NO_FOCUS=1 PLY_CONFIG=<scratch>/config.toml ply attach plytest`

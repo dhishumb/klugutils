@@ -1,44 +1,72 @@
 #!/usr/bin/env bash
-# Build a macOS app bundle (Plyterm.app) around the installed binaries.
+# Build Plyterm.app: the real macOS app, with ply, plyd and ply-ai inside.
 #
-# Why an .app: macOS Dock icons come from a bundle's `Contents/
-# Resources/<icon>.icns` + `Info.plist`. Running the raw `ply`
-# binary from $PATH shows the generic Terminal icon in the Dock; an
-# .app gives the user the real ply flame.
+# Why the binaries live in the app (3.20.0). macOS keeps a privacy grant
+# (Screen Recording, Automation, Accessibility, Camera, …) for the process
+# responsible for the request, and every program in a Ply pane is plyd's
+# child, so plyd is that process. Up to 3.19 Plyterm.app was a shell
+# script that exec'd ~/.local/bin/ply, signed `com.dhishumb.plyterm`
+# while the binary it became was signed `ply`, and plyd was a bare binary
+# beside it: System Settings showed Plyterm (or ply, or plyd) switched on
+# and the process that asked matched none of them, so the grant never
+# held. Now plyd is Plyterm.app's, the window spawns it as responsible
+# for itself (crates/ply-gui/src/client.rs `spawn_plyd`), and every code
+# object in the app is signed with one designated requirement (below),
+# so a grant made for Plyterm, or for plyd, keeps matching every later
+# build signed with the same certificate.
 #
 # What gets built:
 #
-#   dist/Plyterm.app/
+#   <target>/Plyterm.app/
 #     Contents/
-#       Info.plist          — bundle metadata + CFBundleIconFile
+#       Info.plist          bundle id com.dhishumb.plyterm, the icon, and
+#                           the usage strings macOS shows when a program
+#                           in a pane asks for something
+#       PkgInfo
 #       MacOS/
-#         ply              — thin shim that execs the real binary so
-#                             config lives in ~/.ply/ and ~/.local/bin
-#                             stays the canonical install location.
+#         ply               the window (the app's executable)
+#         plyd              the daemon: every pane's shell is its child
+#         ply-ai            the AI sidecar
 #       Resources/
-#         plyterm.icns         — copied from assets/
+#         plyterm.icns
 #
-# The shim model means the .app stays ~6 KiB; reinstalling the
-# real binary via `./scripts/install.sh` updates Plyterm.app
-# automatically (because it just calls the binary on PATH).
+# Signing. Nested code first, then the app:
+#   plyd, ply-ai   --identifier plyd / ply-ai: unchanged from the bare
+#                  binaries, because the session state's Keychain item
+#                  trusts `identifier plyd and certificate leaf = H"…"`,
+#                  and klug's grant adds each build to it only while that
+#                  holds (no Keychain prompt per update).
+#   the app        its identifier is the bundle id (com.dhishumb.plyterm);
+#                  `ply` is signed as part of it.
+# Each one's designated requirement is the same explicit one:
+#   certificate leaf = H"<sha1 of the signing certificate>" and
+#   (identifier "com.dhishumb.plyterm" or identifier "plyd" or identifier "ply-ai")
+# macOS stores a grant with the requirement of the code it was made for
+# (the app when it is added in System Settings, plyd when plyd asked) and
+# checks the process that asks against it; with one requirement for all
+# three, either way matches. Ad hoc (`-`, a scratch install) has no
+# certificate, so it keeps codesign's default requirement.
 #
 # Usage:
-#   ./scripts/macapp.sh                   # build dist/Plyterm.app
-#   ./scripts/macapp.sh --install         # also copy it into $APP_DIR
-#   ./scripts/macapp.sh --target <path>   # write to a custom dir instead
+#   ./scripts/macapp.sh                       # build dist/Plyterm.app from target/release
+#   ./scripts/macapp.sh --bins <dir>          # take ply, plyd and ply-ai from <dir>
+#   ./scripts/macapp.sh --target <dir>        # write <dir>/Plyterm.app instead of dist/
+#   ./scripts/macapp.sh --install             # also put it in $APP_DIR (by hand;
+#                                             # scripts/install.sh does its own)
 #
-# Environment (install.sh sets these):
+# Environment (scripts/install.sh sets these):
+#   PLY_APP_BINS   same as --bins
 #   APP_DIR        where --install puts it: /Applications when writable,
 #                  else ~/Applications
-#   PLY_SHIM_BIN   the installed `ply` the shim execs first
 #   SIGN_IDENTITY  the code-signing identity (PLY_CODESIGN_CERT wins;
 #                  default klugutils-codesign when it exists, else
 #                  ply-codesign; `-` signs ad hoc)
+#   PLY_SKIP_CODESIGN=1  leave it unsigned (grants will not persist)
 #   KLUG_SCRATCH=1 a scratch HOME: ad-hoc signing, never /Applications
 #
 # Exit codes:
-#   0  success
-#   1  usage / missing dependency / wrong platform
+#   0  built (and installed with --install), signed and verified
+#   1  usage / missing input / wrong platform / signing or verify failed
 
 set -euo pipefail
 
@@ -47,117 +75,80 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
+BUNDLE_ID="com.dhishumb.plyterm"
 INSTALL=0
 TARGET_DIR=""
+BINS_DIR="${PLY_APP_BINS:-}"
+PREV=""
 for arg in "$@"; do
+    case "$PREV" in
+        --target) TARGET_DIR="$arg"; PREV=""; continue ;;
+        --bins)   BINS_DIR="$arg"; PREV=""; continue ;;
+    esac
     case "$arg" in
         --install) INSTALL=1 ;;
-        --target)  ;;            # value handled below
+        --target|--bins) PREV="$arg" ;;
         --target=*) TARGET_DIR="${arg#--target=}" ;;
+        --bins=*)   BINS_DIR="${arg#--bins=}" ;;
         -h|--help)
-            sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            if [[ "${PREV:-}" == "--target" ]]; then
-                TARGET_DIR="$arg"
-            else
-                printf '\033[33m⚠\033[0m unknown arg: %s\n' "$arg" >&2
-                exit 1
-            fi
+            printf '\033[33m⚠\033[0m unknown arg: %s\n' "$arg" >&2
+            exit 1
             ;;
     esac
-    PREV="$arg"
 done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-# Requirements: an .icns + a binary on PATH (or in target/release).
 ICNS="$REPO_ROOT/assets/plyterm.icns"
 if [[ ! -f "$ICNS" ]]; then
     warn "missing $ICNS — run \`iconutil -c icns assets/plyterm.iconset -o assets/plyterm.icns\`"
-    warn "(the iconset comes from rsvg-convert + assets/plyterm.svg; see RELEASING.md)"
     exit 1
 fi
-
-# Resolve a `ply` binary so the .app's shim can exec it. Preference:
-#   1. ~/.local/bin/ply   — what install.sh dropped
-#   2. /usr/local/bin/ply — PREFIX=/usr/local install
-#   3. target/release/ply — dev builds
-#   4. `ply` on PATH       — anything else; fall back to letting the
-#                             shim resolve at run-time.
-RESOLVED=""
-for candidate in \
-    "${PLY_SHIM_BIN:-}" \
-    "$HOME/.local/bin/ply" \
-    "/usr/local/bin/ply" \
-    "$REPO_ROOT/target/release/ply" \
-    "$(command -v ply 2>/dev/null || true)"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
-        RESOLVED="$candidate"
-        break
+BINS_DIR="${BINS_DIR:-$REPO_ROOT/target/release}"
+for b in ply plyd ply-ai; do
+    if [[ ! -x "$BINS_DIR/$b" || -L "$BINS_DIR/$b" ]]; then
+        warn "no $b binary at $BINS_DIR/$b (cargo build --release, or --bins <dir>)"
+        exit 1
     fi
 done
-if [[ -z "$RESOLVED" ]]; then
-    info "no installed ply found — the .app shim will resolve \`ply\` from PATH at launch"
-else
-    info "shim will exec: $RESOLVED"
-fi
 
-# Version: prefer the source-tree's Cargo.toml when we're running from
-# a checkout; fall back to the resolved binary's `--version` output for
-# release-tarball flows where there's no Cargo.toml in tree.
-VERSION=""
-if [[ -f "Cargo.toml" ]]; then
+# The release, from the window binary itself (`ply 3.20.0`), so the
+# bundle never says another version than what it holds.
+VERSION="$("$BINS_DIR/ply" --version 2>/dev/null | head -1 | awk '{print $2}' || true)"
+if [[ -z "$VERSION" && -f Cargo.toml ]]; then
     VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
-fi
-if [[ -z "$VERSION" && -n "$RESOLVED" ]]; then
-    VERSION="$("$RESOLVED" --version 2>/dev/null | awk '{print $2}')"
 fi
 VERSION="${VERSION:-0.0.0}"
 
-# Stage.
-DEFAULT_TARGET="$REPO_ROOT/dist"
-TARGET_DIR="${TARGET_DIR:-$DEFAULT_TARGET}"
+TARGET_DIR="${TARGET_DIR:-$REPO_ROOT/dist}"
 APP="$TARGET_DIR/Plyterm.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-
-# The shim. It does ONE thing: exec the real ply with the same
-# argv. Using a shim (vs copying the binary in) keeps Plyterm.app
-# tiny and lets a fresh `./scripts/install.sh` update the .app
-# without us having to rebuild the bundle.
-cat > "$APP/Contents/MacOS/ply" <<EOF
-#!/usr/bin/env bash
-# Plyterm.app shim. Find the real binary and exec it.
-set -e
-for cand in \\
-    "$RESOLVED" \\
-    "\$HOME/.local/bin/ply" \\
-    "/usr/local/bin/ply" \\
-    "\$(command -v ply 2>/dev/null || true)"; do
-    if [[ -n "\$cand" && -x "\$cand" ]]; then
-        exec "\$cand" "\$@"
-    fi
+for b in ply plyd ply-ai; do
+    install -m 755 "$BINS_DIR/$b" "$APP/Contents/MacOS/$b"
 done
-osascript -e 'display alert "ply binary not found" message "Install via ./scripts/install.sh in the ply source tree, then re-launch Plyterm.app." as critical'
-exit 1
-EOF
-chmod 755 "$APP/Contents/MacOS/ply"
-
-# Icon.
 cp "$ICNS" "$APP/Contents/Resources/plyterm.icns"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# Info.plist. Minimal but correct — enough for the Dock to pick up
-# the icon, for Spotlight to index, and for macOS to treat it as
-# a real app rather than a sandbox-restricted toy.
-cat > "$APP/Contents/Info.plist" <<EOF
+# The usage strings are what macOS shows in its prompt when a program in a
+# pane asks for that resource: Plyterm is the app responsible for it, as
+# Terminal is for its shells. Without one, some of those requests are
+# refused without a prompt. Screen Recording, Accessibility, Input
+# Monitoring and Full Disk Access have no string; they are asked by name.
+usage() {
+    printf '    <key>%s</key>\n    <string>A program running in Plyterm wants to use %s.</string>\n' "$1" "$2"
+}
+{
+    cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -167,7 +158,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key>
     <string>Plyterm</string>
     <key>CFBundleIdentifier</key>
-    <string>com.dhishumb.plyterm</string>
+    <string>$BUNDLE_ID</string>
     <key>CFBundleVersion</key>
     <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
@@ -175,11 +166,13 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleExecutable</key>
     <string>ply</string>
     <key>CFBundleIconFile</key>
-    <string>ply</string>
+    <string>plyterm</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
@@ -190,53 +183,103 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <true/>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
+EOF
+    usage NSAppleEventsUsageDescription "AppleScript to control other apps"
+    usage NSSystemAdministrationUsageDescription "administrator privileges"
+    usage NSCameraUsageDescription "the camera"
+    usage NSMicrophoneUsageDescription "the microphone"
+    usage NSContactsUsageDescription "your contacts"
+    usage NSCalendarsUsageDescription "your calendars"
+    usage NSRemindersUsageDescription "your reminders"
+    usage NSPhotoLibraryUsageDescription "your photo library"
+    usage NSLocationUsageDescription "your location"
+    usage NSLocationWhenInUseUsageDescription "your location"
+    usage NSBluetoothAlwaysUsageDescription "Bluetooth"
+    usage NSLocalNetworkUsageDescription "the local network"
+    usage NSSpeechRecognitionUsageDescription "speech recognition"
+    usage NSDesktopFolderUsageDescription "files in your Desktop folder"
+    usage NSDocumentsFolderUsageDescription "files in your Documents folder"
+    usage NSDownloadsFolderUsageDescription "files in your Downloads folder"
+    usage NSNetworkVolumesUsageDescription "files on a network volume"
+    usage NSRemovableVolumesUsageDescription "files on a removable volume"
+    cat <<EOF
 </dict>
 </plist>
 EOF
-
-# Make Finder pick up the new icon. `touch` on the .app bumps its
-# mtime; without it Finder sometimes caches the previous icon.
+} > "$APP/Contents/Info.plist"
+if ! plutil -lint -s "$APP/Contents/Info.plist"; then
+    warn "Info.plist does not parse"
+    exit 1
+fi
 touch "$APP"
 
-# Code-sign the bundle with a stable self-signed identity so macOS TCC
-# grants persist across rebuilds (mirrors what install.sh does for the
-# loose binaries). Skipped silently if the cert isn't around — see
-# docs/CODE_SIGNING.md for the one-time setup.
 SCRATCH="${KLUG_SCRATCH:-0}"
 has_identity() {
     security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$1\""
 }
-sign_app_for_tcc() {
-    local target="$1" cert
-    if [[ "$SCRATCH" == "1" ]]; then
-        cert="-"
-    elif [[ -n "${PLY_CODESIGN_CERT:-}" ]]; then
-        cert="$PLY_CODESIGN_CERT"
-    elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
-        cert="$SIGN_IDENTITY"
-    elif has_identity klugutils-codesign; then
-        cert="klugutils-codesign"
-    else
-        cert="ply-codesign"
-    fi
-    if [[ "$cert" != "-" ]] && ! has_identity "$cert"; then
-        return
-    fi
-    if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
-        ok "signed $(basename "$target") with '$cert'"
-        if [[ "$cert" != "-" ]]; then
-            # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in a
-            # klug run, adds this build to the product's Keychain items so macOS
-            # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
-            "${KLUG_GRANT:-:}" "$target" >&2 || true
-        fi
-    else
-        warn "codesign failed for $target — bundle stays unsigned"
-    fi
+# The signing certificate's SHA-1, as `security find-identity` lists it
+# (the hash a `certificate leaf = H"…"` requirement names). Empty when not
+# found.
+identity_sha1() {
+    security find-identity -p codesigning -v 2>/dev/null \
+        | grep -F "\"$1\"" | head -1 | awk '{print $2}' | tr 'A-F' 'a-f'
 }
-sign_app_for_tcc "$APP"
+signing_identity() {
+    if [[ "$SCRATCH" == "1" ]]; then echo "-"; return; fi
+    if [[ -n "${PLY_CODESIGN_CERT:-}" ]]; then echo "$PLY_CODESIGN_CERT"; return; fi
+    if [[ -n "${SIGN_IDENTITY:-}" ]]; then echo "$SIGN_IDENTITY"; return; fi
+    if has_identity klugutils-codesign; then echo "klugutils-codesign"; return; fi
+    echo "ply-codesign"
+}
+# The requirement every code object in the app is signed with (see the
+# top of this file); empty for ad hoc.
+designated_requirement() {
+    local sha1
+    sha1="$(identity_sha1 "$1")"
+    [[ -n "$sha1" ]] || return 1
+    printf 'designated => certificate leaf = H"%s" and (identifier "%s" or identifier "plyd" or identifier "ply-ai")' \
+        "$sha1" "$BUNDLE_ID"
+}
 
-ok "built $APP"
+sign_app() {
+    local cert req="" b
+    local -a dr=()
+    if [[ "${PLY_SKIP_CODESIGN:-0}" == "1" ]]; then
+        info "PLY_SKIP_CODESIGN=1 — Plyterm.app is not signed (privacy grants will not persist)"
+        return 0
+    fi
+    cert="$(signing_identity)"
+    if [[ "$cert" != "-" ]]; then
+        if ! has_identity "$cert"; then
+            warn "no '$cert' code-signing identity in the login keychain; Plyterm.app is not signed"
+            warn "(scripts/install.sh creates ply-codesign; klug creates klugutils-codesign)"
+            return 1
+        fi
+        if ! req="$(designated_requirement "$cert")"; then
+            warn "could not read the SHA-1 of '$cert'; Plyterm.app is not signed"
+            return 1
+        fi
+        dr=(-r="$req")
+    fi
+    for b in plyd ply-ai; do
+        if ! codesign --force --sign "$cert" --identifier "$b" ${dr[@]+"${dr[@]}"} \
+                "$APP/Contents/MacOS/$b" 2>/dev/null; then
+            warn "codesign failed for $APP/Contents/MacOS/$b"
+            return 1
+        fi
+    done
+    if ! codesign --force --sign "$cert" ${dr[@]+"${dr[@]}"} "$APP" 2>/dev/null; then
+        warn "codesign failed for $APP"
+        return 1
+    fi
+    if ! codesign --verify --deep --strict "$APP" 2>/dev/null; then
+        warn "Plyterm.app does not verify (\`codesign --verify --deep --strict --verbose=2 $APP\`)"
+        return 1
+    fi
+    ok "signed Plyterm.app with '$cert'"
+}
+sign_app || exit 1
+ok "built $APP ($VERSION)"
 
 if [[ "$INSTALL" == "1" ]]; then
     if [[ -z "${APP_DIR:-}" ]]; then
@@ -246,39 +289,21 @@ if [[ "$INSTALL" == "1" ]]; then
             APP_DIR="$HOME/Applications"
         fi
     fi
-    if [[ "$SCRATCH" == "1" && "$APP_DIR" == "/Applications" ]]; then
+    APP_DIR="${APP_DIR%/}"
+    if [[ "$SCRATCH" == "1" && ( "$APP_DIR" == "/Applications" || "$APP_DIR" == /Applications/* ) ]]; then
         warn "KLUG_SCRATCH=1 never installs into /Applications"
         exit 1
     fi
     mkdir -p "$APP_DIR"
-    DEST="$APP_DIR/Plyterm.app"
-    info "installing to $DEST (will overwrite any existing Plyterm.app)"
-    rm -rf "$DEST"
-    cp -R "$APP" "$DEST"
-    # Re-sign the installed copy. `cp -R` preserves the extended
-    # attributes that carry the signature, but re-signing is cheap
-    # and pins the identity to the canonical /Applications path so
-    # TCC's bundle-path heuristic kicks in.
-    sign_app_for_tcc "$DEST"
-    ok "installed $DEST"
-    cat <<EOF
-
-Launch options:
-  - Spotlight / Launchpad: search for "Plyterm"
-  - Finder:                open $DEST
-  - Drag $DEST onto the Dock to pin it
-
-The .app is a thin shim — it execs whatever \`ply\` is on PATH,
-so re-running ./scripts/install.sh updates the bundle for free.
-EOF
-else
-    cat <<EOF
-
-Next:
-  - Test by launching:  open $APP
-  - Drop it in /Applications:
-      cp -R $APP /Applications/
-      open /Applications/Plyterm.app
-  - Or pin the dist copy: drag $APP onto the Dock.
-EOF
+    # Staged beside it, then renamed: a running window or plyd keeps the
+    # files it started from, and the path never names half an app.
+    rm -rf "$APP_DIR/.Plyterm.app.new"
+    ditto "$APP" "$APP_DIR/.Plyterm.app.new"
+    rm -rf "$APP_DIR/.Plyterm.app.prev"
+    if [[ -e "$APP_DIR/Plyterm.app" ]]; then
+        mv "$APP_DIR/Plyterm.app" "$APP_DIR/.Plyterm.app.prev"
+    fi
+    mv "$APP_DIR/.Plyterm.app.new" "$APP_DIR/Plyterm.app"
+    ok "installed $APP_DIR/Plyterm.app (the one it replaced is $APP_DIR/.Plyterm.app.prev)"
+    info "~/.local/bin/{ply,plyd,ply-ai} are links into it when scripts/install.sh installed it"
 fi

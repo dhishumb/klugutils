@@ -4,7 +4,10 @@
 //! login without touching a running daemon (the menu's "Start at login");
 //! `start`/`stop`/`restart` are the daemon's lifecycle. The agent points
 //! at the `tatamid` next to this binary, so installing new binaries in
-//! place is enough.
+//! place is enough. On macOS from 1.10.0 that `tatamid` is a link into
+//! Tatami.app, and the agent names the app's executable itself: macOS
+//! keeps the Accessibility grant for the app (its bundle id), and only a
+//! process started as the app's executable is the app to it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,10 +23,24 @@ fn plist_path() -> Option<PathBuf> {
     )
 }
 
+/// The `tatamid` next to this binary, for the agent to run. This binary
+/// is often run through a link (`~/.local/bin/tatami`, and `current_exe`
+/// is then the link's path), so the `tatamid` beside it may be a link too.
 fn daemon_path() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
     let sibling = me.parent()?.join("tatamid");
-    sibling.exists().then_some(sibling)
+    sibling.exists().then(|| program_of(sibling))
+}
+
+/// What launchd is to run for `daemon`: a link is followed to the file
+/// (the app's `Contents/MacOS/tatamid`), anything else is itself.
+fn program_of(daemon: PathBuf) -> PathBuf {
+    let linked = fs::symlink_metadata(&daemon).is_ok_and(|m| m.file_type().is_symlink());
+    if linked {
+        fs::canonicalize(&daemon).unwrap_or(daemon)
+    } else {
+        daemon
+    }
 }
 
 fn log_dir() -> PathBuf {
@@ -31,8 +48,8 @@ fn log_dir() -> PathBuf {
 }
 
 /// Mirrors tatami-state's resolution without depending on the crate:
-/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir` (the new
-/// `data/tatami/state` once it exists, else the old folder).
+/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir`
+/// (`data/tatami/state`, whether or not it exists).
 pub(crate) fn tatami_state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("TATAMI_STATE_DIR") {
         return PathBuf::from(d);
@@ -72,6 +89,27 @@ fn is_loaded(target: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The plist's `AssociatedBundleIdentifiers` when the daemon is an app's
+/// executable: System Settings' Login Items then lists the agent as
+/// Tatami, the app, rather than as an unnamed background item of
+/// whoever signed it. The bare binary has no app to name.
+fn associated(daemon: &Path) -> String {
+    let in_app = daemon
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|d| d.parent())
+        .and_then(|a| a.extension())
+        .is_some_and(|x| x == "app")
+        && daemon
+            .parent()
+            .is_some_and(|d| d.ends_with("Contents/MacOS"));
+    if in_app {
+        format!("\n\t<key>AssociatedBundleIdentifiers</key><array><string>{LABEL}</string></array>")
+    } else {
+        String::new()
+    }
+}
+
 /// The agent: start at login, restart only after a crash (`SuccessfulExit
 /// = false`), so `tatami quit` stays quit and `tatami service start`
 /// brings it back.
@@ -80,6 +118,7 @@ fn write_plist(plist: &Path) -> Result<PathBuf, String> {
         .ok_or("no `tatamid` next to this binary; install both to the same directory")?;
     let logs = log_dir();
     let _ = tatami_protocol::private::create_dir(&logs);
+    let assoc = associated(&daemon);
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -92,7 +131,7 @@ fn write_plist(plist: &Path) -> Result<PathBuf, String> {
 	<key>ProcessType</key><string>Interactive</string>
 	<key>StandardOutPath</key><string>{out}</string>
 	<key>StandardErrorPath</key><string>{out}</string>
-	<key>EnvironmentVariables</key><dict><key>RUST_LOG</key><string>info</string></dict>
+	<key>EnvironmentVariables</key><dict><key>RUST_LOG</key><string>info</string></dict>{assoc}
 </dict>
 </plist>
 "#,
@@ -375,4 +414,36 @@ pub fn doctor() -> ExitCode {
     }
     println!("Accessibility trust is reported by the daemon: `tatami ping`");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ~/.local/bin/tatamid linking into Tatami.app: the agent runs the
+    /// app's executable, not the link (macOS would not see the app). A
+    /// bare binary is named as it is, links in its folders and all.
+    #[test]
+    fn the_agent_runs_the_file_a_link_names() {
+        let root = std::env::temp_dir().join(format!("tatami-service-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let macos = root.join("Tatami.app/Contents/MacOS");
+        let bin = root.join("bin");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(macos.join("tatamid"), "").unwrap();
+        std::os::unix::fs::symlink(macos.join("tatamid"), bin.join("tatamid")).unwrap();
+        fs::write(bin.join("bare"), "").unwrap();
+        let real = fs::canonicalize(macos.join("tatamid")).unwrap();
+        assert_eq!(program_of(bin.join("tatamid")), real);
+        assert!(real.ends_with("Tatami.app/Contents/MacOS/tatamid"));
+        assert_eq!(program_of(bin.join("bare")), bin.join("bare"));
+        // A broken link is left as it is (and fails to start, visibly).
+        std::os::unix::fs::symlink(root.join("gone"), bin.join("dangling")).unwrap();
+        assert_eq!(program_of(bin.join("dangling")), bin.join("dangling"));
+        // Only the app's executable names the app to Login Items.
+        assert!(associated(&real).contains("<string>com.vgupta.tatami</string>"));
+        assert_eq!(associated(&bin.join("bare")), "");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

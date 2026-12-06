@@ -435,10 +435,13 @@ three terminal tests in `tests/cli.rs` need expect(1): on a Linux box
 without it they say so and do not run (macOS ships it).
 
 Current count: **46 tests** (29 in yoink-core, 4 in yoink-desktop unit,
-13 in yoink-desktop integration). The installer's
-`--migrate` has a scratch-HOME test of its own,
-`scripts/migrate-test.sh` (a test vault with a known test password;
-needs `expect`).
+13 in yoink-desktop integration). The installer has a scratch-HOME test
+of its own, `scripts/migrate-test.sh` (a test vault with a known test
+password; needs `expect`), and `scripts/old-folder-test.sh` checks in
+seconds, with no build, that moving `~/.yoink` has ended (klugutils tag
+`last-migrate`): `--migrate` refuses with the pointer line, and every
+mode refuses while `~/.yoink` is a real folder and
+`~/.klugutils/data/yoink` is missing.
 
 ### Test placement
 

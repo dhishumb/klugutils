@@ -75,13 +75,22 @@ yet: `[border]` and font options, and `tatami service`.
 
 ```sh
 git clone https://github.com/dhishumb/tatami.git && cd tatami
-scripts/install.sh            # build, install to ~/.local/bin, sign, start at login, run
+scripts/install.sh            # build Tatami.app, link ~/.local/bin to it, sign, start at login, run
 ```
 
-The first run asks for Accessibility; tick `tatamid` in System Settings →
-Privacy & Security → Accessibility and run `tatami service restart`. The
-binaries are signed with a self-signed identity created once in your login
-keychain, so that grant survives upgrades. `scripts/install.sh --upgrade`
+On macOS (1.10.0) `tatamid` runs inside `Tatami.app` (in /Applications
+when you can write there, else ~/Applications; no Dock icon, no window),
+and `~/.local/bin/tatamid` and `tatami` are links into it. The first run
+asks for Accessibility; switch `Tatami` on in System Settings → Privacy &
+Security → Accessibility (`klug privacy fix tatami` walks it through and
+restarts the daemon once it is on). The app is signed with a self-signed
+identity created once in your login keychain, so that grant survives
+upgrades; macOS keeps it under the bundle id, which `tccutil reset
+Accessibility com.vgupta.tatami` can clear if it ever goes stale. From
+1.9 or older, the first install of the app costs that one grant, and an
+old `tatamid` entry left in the list is harmless (remove it with − if you
+like). `scripts/install.sh --rollback` goes back to the build the last
+install replaced (the bare binaries, after the first). `scripts/install.sh --upgrade`
 reinstalls the binaries and hot-swaps the running daemon onto the new
 build: a new process that launchd starts (so it keeps the grant), no window moves (`tatami hot-swap` or
 `alt+s u` does it by hand). The daemon starts at login; `tatami quit`
@@ -219,8 +228,10 @@ config watcher are std threads that poke it.
 
 State: `~/.local/state/tatami/state.json`, profiles in `profiles/`,
 desks in `desks/`. Socket: `$XDG_RUNTIME_DIR/tatami/sock` or
-`~/.tatami/run/sock`. After `scripts/install.sh --migrate` all three
-folders are one, `~/.klugutils/data/tatami/{config,state,run}`;
+`~/.tatami/run/sock`, before the three folders became one,
+`~/.klugutils/data/tatami/{config,state,run}` (moving them, `install.sh
+--migrate`, ended with klugutils tag `last-migrate`; the installer refuses
+while an old folder is real and the new one is missing);
 `tatami paths` prints where this binary looks. Logs with
 `RUST_LOG=debug tatamid`.
 

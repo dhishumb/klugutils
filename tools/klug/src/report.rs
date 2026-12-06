@@ -229,7 +229,7 @@ fn data(ctx: &Ctx, n: &str) -> String {
     match (l.new_exists(), old.is_empty()) {
         (true, true) => format!("{} (new)", tilde(&l.new, &ctx.home)),
         (false, false) => format!(
-            "{} (old; `klug migrate` moves it)",
+            "{} (old; moving it ended with klugutils tag last-migrate)",
             old.iter()
                 .map(|p| tilde(p, &ctx.home))
                 .collect::<Vec<_>>()

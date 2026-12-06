@@ -75,6 +75,10 @@ Features at a glance:
 - **Shell integration** — automatic for zsh: prompt jumps, copy last
   output, pickers in the pane's directory, `⌘`-click on paths and
   links.
+- **Finished-task notices** — a command that finishes, or a program
+  (Claude Code) that asks for you, in a tab or session you aren't
+  looking at marks its tab ✓ / ✗ / • and, past 10 seconds, puts up a
+  desktop notification.
 - **AI sidecar** — `⌘i` opens a streaming chat pane that sees the
   pane's directory, last command output and screen, and can type or
   run its answers back into the pane. Selection in copy mode rides
@@ -114,7 +118,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=3.17.1
+VERSION=3.18.0
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -128,15 +132,17 @@ PLY_BIN=. ./scripts/install.sh --upgrade # binary-only update, config untouched
 not on your `PATH`, and on a first install seeds
 `~/.ply/config.toml` (`PLY_CONFIG_DIR=<dir>` to relocate).
 
-On macOS the installer also signs the binaries with a local
-certificate so file-access permissions survive upgrades (one password
-prompt the first time) and drops `/Applications/Plyterm.app` — a thin
-shim around the binary so the Dock, Launchpad, and ⌘-Tab show the
-real plyterm flame. Drag it onto the Dock once to pin. Skip either with
-`PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
+On macOS the three binaries live in `Plyterm.app` (`/Applications`, or
+`~/Applications` where that isn't writable), signed with a local
+certificate, and `~/.local/bin/{ply,plyd,ply-ai}` are links into it.
+What programs in your panes ask macOS for (Screen Recording,
+Automation, …) is asked as Plyterm, granted once, and kept across
+upgrades. Drag the app onto the Dock once to pin. `PLY_NO_APP=1`
+installs bare binaries instead; `PLY_SKIP_CODESIGN=1` skips signing
+(grants then don't survive an upgrade).
 
 ```sh
-ply --version   # → ply 3.17.1
+ply --version   # → ply 3.18.0
 ply             # or: open -a Plyterm
 ```
 
@@ -162,7 +168,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v3.17.1
+git checkout v3.18.0
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```
@@ -604,6 +610,13 @@ give you:
   sitting at a prompt, and only if the program is installed.
 - `⌘`-click a URL, an OSC 8 hyperlink, or a `path:line` token to open
   it (files open in `$EDITOR` at that line).
+- Finished-task notices: a command finishing in a pane you aren't
+  looking at (another tab, another session, or Ply in the background)
+  marks its tab ✓ or ✗, and one that ran 10 seconds or more puts up a
+  desktop notification. The bell and programs' own notifications
+  (`OSC 9`, `777`, `99`: Claude Code's) mark it • and notify at once.
+  The corner badge counts the marks in every session; looking at the
+  pane clears its mark. See the user guide.
 
 Turn it off with `[shell] integration = false`, or source
 `~/.ply/shell/ply.zsh` yourself from another shell setup. `[shell]
@@ -728,8 +741,7 @@ fullscreen  = "native"         # Control+Command+f: a Space of its own; "overlay
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between the window's sides and the grid
-padding_y   = 0                # logical px above and below it (default 0: no bands;
-                               # pane borders are drawn inside the window instead)
+padding_y   = 0                # logical px above and below it (default 0: no bands)
 cols        = 100              # initial grid size when not maximized
 rows        = 32
 
@@ -742,8 +754,14 @@ blink    = true
 lines = 10000
 
 [bell]
-visual  = true                 # flash the focus border
+visual  = true                 # flash a border round the window
 audible = false                # system alert sound
+
+[notify]                       # what finishes where you aren't looking
+enabled = true                 # ✓ ✗ • marks + desktop notices (`notify off`)
+min_seconds = 10               # a finished command notifies from this long
+desktop = true                 # false: marks only
+sound = false                  # the notification plays a sound
 
 [mouse]
 enabled = true                 # drag-select, click-to-focus, divider drag

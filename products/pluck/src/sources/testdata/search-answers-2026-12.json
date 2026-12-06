@@ -1,0 +1,1030 @@
+{
+ "nfl games tomorrow": [
+  {
+   "columns": [],
+   "kind": "table",
+   "rows": [
+    [
+     "Today",
+     "1:00 PM",
+     "Bengals",
+     "Browns"
+    ],
+    [
+     "Today",
+     "1:00 PM",
+     "Lions",
+     "Falcons"
+    ],
+    [
+     "Today",
+     "1:00 PM",
+     "Chargers",
+     "Buccaneers"
+    ],
+    [
+     "Today",
+     "1:00 PM",
+     "Packers",
+     "Saints"
+    ],
+    [
+     "Today",
+     "1:00 PM",
+     "Jaguars",
+     "Bears"
+    ],
+    [
+     "Today",
+     "1:00 PM",
+     "Commanders",
+     "Titans"
+    ]
+   ],
+   "title": "Sports Results · Matches"
+  }
+ ],
+ "weather in seattle": [
+  {
+   "facts": [
+    [
+     "Temperature",
+     "43°F (6°C)"
+    ],
+    [
+     "Conditions",
+     "Cloudy"
+    ],
+    [
+     "Precipitation",
+     "10%"
+    ],
+    [
+     "Humidity",
+     "89%"
+    ],
+    [
+     "Wind",
+     "2 mph (3 km/h)"
+    ],
+    [
+     "As of",
+     "Saturday 10:00 PM"
+    ]
+   ],
+   "kind": "facts",
+   "title": "Weather"
+  },
+  {
+   "columns": [
+    "Day",
+    "Conditions",
+    "High",
+    "Low"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "Saturday",
+     "Cloudy",
+     "49°F (9°C)",
+     "42°F (6°C)"
+    ],
+    [
+     "Sunday",
+     "Mostly cloudy",
+     "48°F (9°C)",
+     "40°F (4°C)"
+    ],
+    [
+     "Monday",
+     "Light rain",
+     "49°F (9°C)",
+     "46°F (8°C)"
+    ],
+    [
+     "Tuesday",
+     "Rain",
+     "53°F (12°C)",
+     "48°F (9°C)"
+    ],
+    [
+     "Wednesday",
+     "Rain showers",
+     "53°F (12°C)",
+     "48°F (9°C)"
+    ],
+    [
+     "Thursday",
+     "Rain",
+     "53°F (12°C)",
+     "42°F (6°C)"
+    ],
+    [
+     "Friday",
+     "Mostly cloudy",
+     "46°F (8°C)",
+     "40°F (4°C)"
+    ],
+    [
+     "Saturday",
+     "Light rain",
+     "46°F (8°C)",
+     "42°F (6°C)"
+    ]
+   ],
+   "title": "Forecast"
+  }
+ ],
+ "100 usd in eur": [
+  {
+   "kind": "text",
+   "text": "100 United States Dollar equals\n92.32 Euro\nDec 6, 5:41 AM UTC · From Morningstar",
+   "title": "Currency Converter"
+  }
+ ],
+ "premier league table": [
+  {
+   "columns": [
+    "Rank",
+    "Club",
+    "MP",
+    "W",
+    "D",
+    "L",
+    "GF",
+    "GA",
+    "GD",
+    "Pts",
+    "Last 5"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Arsenal",
+     "13",
+     "9",
+     "3",
+     "1",
+     "20",
+     "10",
+     "10",
+     "30",
+     "Win · Win · Draw · Draw · Draw"
+    ],
+    [
+     "2",
+     "Man City",
+     "14",
+     "8",
+     "3",
+     "3",
+     "27",
+     "17",
+     "10",
+     "27",
+     "Loss · Draw · Draw · Win · Draw"
+    ],
+    [
+     "3",
+     "Liverpool",
+     "14",
+     "7",
+     "4",
+     "3",
+     "21",
+     "15",
+     "6",
+     "25",
+     "Win · Win · Draw · Win · Loss"
+    ],
+    [
+     "4",
+     "Brighton",
+     "14",
+     "7",
+     "3",
+     "4",
+     "26",
+     "10",
+     "16",
+     "24",
+     "Win · Loss · Loss · Draw · Draw"
+    ],
+    [
+     "5",
+     "Leeds",
+     "14",
+     "6",
+     "5",
+     "3",
+     "19",
+     "12",
+     "7",
+     "23",
+     "Win · Win · Win · Loss · Win"
+    ],
+    [
+     "6",
+     "Brentford",
+     "14",
+     "5",
+     "7",
+     "2",
+     "26",
+     "13",
+     "13",
+     "22",
+     "Loss · Win · Win · Draw · Draw"
+    ],
+    [
+     "7",
+     "Chelsea",
+     "14",
+     "7",
+     "1",
+     "6",
+     "27",
+     "24",
+     "3",
+     "22",
+     "Loss · Loss · Loss · Win · Win"
+    ],
+    [
+     "8",
+     "Bournemouth",
+     "14",
+     "6",
+     "4",
+     "4",
+     "20",
+     "17",
+     "3",
+     "22",
+     "Win · Win · Win · Draw · Loss"
+    ],
+    [
+     "9",
+     "Hull",
+     "14",
+     "5",
+     "6",
+     "3",
+     "19",
+     "14",
+     "5",
+     "21",
+     "Loss · Win · Win · Draw · Win"
+    ],
+    [
+     "10",
+     "Spurs",
+     "13",
+     "5",
+     "4",
+     "4",
+     "15",
+     "12",
+     "3",
+     "19",
+     "Win · Loss · Win · Win · Draw"
+    ],
+    [
+     "11",
+     "Newcastle",
+     "13",
+     "5",
+     "4",
+     "4",
+     "18",
+     "19",
+     "-1",
+     "19",
+     "Loss · Draw · Draw · Win · Win"
+    ],
+    [
+     "12",
+     "Aston Villa",
+     "14",
+     "4",
+     "7",
+     "3",
+     "21",
+     "23",
+     "-2",
+     "19",
+     "Draw · Draw · Draw · Win · Draw"
+    ],
+    [
+     "13",
+     "Everton",
+     "13",
+     "4",
+     "5",
+     "4",
+     "14",
+     "17",
+     "-3",
+     "17",
+     "Win · Win · Loss · Draw · Loss"
+    ],
+    [
+     "14",
+     "Coventry",
+     "14",
+     "5",
+     "0",
+     "9",
+     "16",
+     "27",
+     "-11",
+     "15",
+     "Loss · Win · Loss · Win · Loss"
+    ],
+    [
+     "15",
+     "Nottm Forest",
+     "14",
+     "3",
+     "5",
+     "6",
+     "13",
+     "18",
+     "-5",
+     "14",
+     "Win · Loss · Win · Draw · Draw"
+    ],
+    [
+     "16",
+     "Fulham",
+     "13",
+     "2",
+     "6",
+     "5",
+     "13",
+     "16",
+     "-3",
+     "12",
+     "Draw · Draw · Draw · Loss · Draw"
+    ],
+    [
+     "17",
+     "Ipswich Town",
+     "14",
+     "3",
+     "3",
+     "8",
+     "18",
+     "28",
+     "-10",
+     "12",
+     "Loss · Loss · Draw · Loss · Loss"
+    ],
+    [
+     "18",
+     "Man Utd",
+     "14",
+     "2",
+     "5",
+     "7",
+     "18",
+     "30",
+     "-12",
+     "11",
+     "Draw · Loss · Loss · Loss · Win"
+    ],
+    [
+     "19",
+     "Sunderland",
+     "13",
+     "2",
+     "3",
+     "8",
+     "9",
+     "21",
+     "-12",
+     "9",
+     "Loss · Win · Draw · Loss · Loss"
+    ],
+    [
+     "20",
+     "Palace",
+     "14",
+     "2",
+     "2",
+     "10",
+     "18",
+     "35",
+     "-17",
+     "8",
+     "Loss · Loss · Loss · Loss · Draw"
+    ]
+   ],
+   "title": "Standings"
+  },
+  {
+   "columns": [
+    "Rank",
+    "Player",
+    "Goals"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Erling Haaland · Man City",
+     "11"
+    ],
+    [
+     "2",
+     "Dominic Calvert-Lewin · Leeds",
+     "8"
+    ],
+    [
+     "3",
+     "Alexander Isak · Liverpool",
+     "7"
+    ]
+   ],
+   "title": "Stat Leaders · Goals"
+  }
+ ],
+ "time in tokyo": [
+  {
+   "kind": "text",
+   "text": "Sunday, December 6, 2026 (GMT+9)\nTokyo, Japan",
+   "title": "3:04:12 PM"
+  }
+ ],
+ "eiffel tower": [
+  {
+   "kind": "text",
+   "title": "Eiffel Tower",
+   "text": "The Eiffel Tower is a lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.",
+   "source": {
+    "title": "Wikipedia",
+    "url": "https://www.google.com/goto?url=fixture-opaque-token-14",
+    "site": "Wikipedia"
+   }
+  },
+  {
+   "kind": "facts",
+   "title": "Eiffel Tower",
+   "facts": [
+    [
+     "Located in",
+     "Champ de Mars"
+    ],
+    [
+     "Address",
+     "Av. Gustave Eiffel, 75007 Paris, France"
+    ],
+    [
+     "Height",
+     "984′, 1,083′ to tip"
+    ],
+    [
+     "Floors",
+     "3"
+    ],
+    [
+     "Architects",
+     "Maurice Koechlin, Stephen Sauvestre, Émile Nouguier"
+    ],
+    [
+     "Construction started",
+     "January 26, 1887"
+    ],
+    [
+     "Contractor",
+     "Compagnie des Etablissements Eiffel"
+    ],
+    [
+     "Opened",
+     "May 15, 1889"
+    ],
+    [
+     "Architecture firm",
+     "Compagnie des Etablissements Eiffel"
+    ]
+   ]
+  },
+  {
+   "kind": "table",
+   "title": "Hours",
+   "rows": [
+    [
+     "Sunday",
+     "9 AM–12 AM"
+    ],
+    [
+     "Monday",
+     "9 AM–12 AM"
+    ],
+    [
+     "Tuesday",
+     "9 AM–12 AM"
+    ],
+    [
+     "Wednesday",
+     "9 AM–12 AM"
+    ],
+    [
+     "Thursday",
+     "9 AM–12 AM"
+    ],
+    [
+     "Friday",
+     "9 AM–12 AM"
+    ],
+    [
+     "Saturday",
+     "9 AM–12 AM"
+    ]
+   ]
+  }
+ ],
+ "premier league table, with the results": [
+  {
+   "columns": [
+    "Rank",
+    "Club",
+    "MP",
+    "W",
+    "D",
+    "L",
+    "GF",
+    "GA",
+    "GD",
+    "Pts",
+    "Last 5"
+   ],
+   "kind": "table",
+   "more": true,
+   "rows": [
+    [
+     "1",
+     "Arsenal",
+     "13",
+     "9",
+     "3",
+     "1",
+     "20",
+     "10",
+     "10",
+     "30",
+     "Win · Win · Draw · Draw · Draw"
+    ],
+    [
+     "2",
+     "Man City",
+     "14",
+     "8",
+     "3",
+     "3",
+     "27",
+     "17",
+     "10",
+     "27",
+     "Loss · Draw · Draw · Win · Draw"
+    ],
+    [
+     "3",
+     "Liverpool",
+     "14",
+     "7",
+     "4",
+     "3",
+     "21",
+     "15",
+     "6",
+     "25",
+     "Win · Win · Draw · Win · Loss"
+    ],
+    [
+     "4",
+     "Brighton",
+     "14",
+     "7",
+     "3",
+     "4",
+     "26",
+     "10",
+     "16",
+     "24",
+     "Win · Loss · Loss · Draw · Draw"
+    ],
+    [
+     "5",
+     "Leeds",
+     "14",
+     "6",
+     "5",
+     "3",
+     "19",
+     "12",
+     "7",
+     "23",
+     "Win · Win · Win · Loss · Win"
+    ]
+   ],
+   "title": "Standings"
+  },
+  {
+   "columns": [
+    "Rank",
+    "Player",
+    "Goals"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Erling Haaland · Man City",
+     "11"
+    ],
+    [
+     "2",
+     "Dominic Calvert-Lewin · Leeds",
+     "8"
+    ],
+    [
+     "3",
+     "Alexander Isak · Liverpool",
+     "7"
+    ]
+   ],
+   "title": "Stat Leaders · Goals"
+  }
+ ],
+ "premier league table, with the summary": [
+  {
+   "columns": [
+    "Rank",
+    "Club",
+    "MP",
+    "W",
+    "D",
+    "L",
+    "GF",
+    "GA",
+    "GD",
+    "Pts",
+    "Last 5"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Arsenal",
+     "13",
+     "9",
+     "3",
+     "1",
+     "20",
+     "10",
+     "10",
+     "30",
+     "Win · Win · Draw · Draw · Draw"
+    ],
+    [
+     "2",
+     "Man City",
+     "14",
+     "8",
+     "3",
+     "3",
+     "27",
+     "17",
+     "10",
+     "27",
+     "Loss · Draw · Draw · Win · Draw"
+    ],
+    [
+     "3",
+     "Liverpool",
+     "14",
+     "7",
+     "4",
+     "3",
+     "21",
+     "15",
+     "6",
+     "25",
+     "Win · Win · Draw · Win · Loss"
+    ],
+    [
+     "4",
+     "Brighton",
+     "14",
+     "7",
+     "3",
+     "4",
+     "26",
+     "10",
+     "16",
+     "24",
+     "Win · Loss · Loss · Draw · Draw"
+    ],
+    [
+     "5",
+     "Leeds",
+     "14",
+     "6",
+     "5",
+     "3",
+     "19",
+     "12",
+     "7",
+     "23",
+     "Win · Win · Win · Loss · Win"
+    ],
+    [
+     "6",
+     "Brentford",
+     "14",
+     "5",
+     "7",
+     "2",
+     "26",
+     "13",
+     "13",
+     "22",
+     "Loss · Win · Win · Draw · Draw"
+    ],
+    [
+     "7",
+     "Chelsea",
+     "14",
+     "7",
+     "1",
+     "6",
+     "27",
+     "24",
+     "3",
+     "22",
+     "Loss · Loss · Loss · Win · Win"
+    ],
+    [
+     "8",
+     "Bournemouth",
+     "14",
+     "6",
+     "4",
+     "4",
+     "20",
+     "17",
+     "3",
+     "22",
+     "Win · Win · Win · Draw · Loss"
+    ],
+    [
+     "9",
+     "Hull",
+     "14",
+     "5",
+     "6",
+     "3",
+     "19",
+     "14",
+     "5",
+     "21",
+     "Loss · Win · Win · Draw · Win"
+    ],
+    [
+     "10",
+     "Everton · 2-1",
+     "14",
+     "5",
+     "5",
+     "4",
+     "16",
+     "18",
+     "-2",
+     "20",
+     "Win · Win · Loss · Draw · Loss"
+    ],
+    [
+     "11",
+     "Spurs",
+     "13",
+     "5",
+     "4",
+     "4",
+     "15",
+     "12",
+     "3",
+     "19",
+     "Win · Loss · Win · Win · Draw"
+    ],
+    [
+     "12",
+     "Aston Villa",
+     "14",
+     "4",
+     "7",
+     "3",
+     "21",
+     "23",
+     "-2",
+     "19",
+     "Draw · Draw · Draw · Win · Draw"
+    ],
+    [
+     "13",
+     "Newcastle · 0-1",
+     "14",
+     "5",
+     "4",
+     "5",
+     "18",
+     "20",
+     "-2",
+     "19",
+     "Loss · Draw · Draw · Win · Win"
+    ],
+    [
+     "14",
+     "Coventry",
+     "14",
+     "5",
+     "0",
+     "9",
+     "16",
+     "27",
+     "-11",
+     "15",
+     "Loss · Win · Loss · Win · Loss"
+    ],
+    [
+     "15",
+     "Nottm Forest",
+     "14",
+     "3",
+     "5",
+     "6",
+     "13",
+     "18",
+     "-5",
+     "14",
+     "Win · Loss · Win · Draw · Draw"
+    ],
+    [
+     "16",
+     "Fulham · 1-2",
+     "14",
+     "2",
+     "6",
+     "6",
+     "14",
+     "18",
+     "-4",
+     "12",
+     "Draw · Draw · Draw · Loss · Draw"
+    ],
+    [
+     "17",
+     "Ipswich Town",
+     "14",
+     "3",
+     "3",
+     "8",
+     "18",
+     "28",
+     "-10",
+     "12",
+     "Loss · Loss · Draw · Loss · Loss"
+    ],
+    [
+     "18",
+     "Sunderland · 1-0",
+     "14",
+     "3",
+     "3",
+     "8",
+     "10",
+     "21",
+     "-11",
+     "12",
+     "Loss · Win · Draw · Loss · Loss"
+    ],
+    [
+     "19",
+     "Man Utd",
+     "14",
+     "2",
+     "5",
+     "7",
+     "18",
+     "30",
+     "-12",
+     "11",
+     "Draw · Loss · Loss · Loss · Win"
+    ],
+    [
+     "20",
+     "Palace",
+     "14",
+     "2",
+     "2",
+     "10",
+     "18",
+     "35",
+     "-17",
+     "8",
+     "Loss · Loss · Loss · Loss · Draw"
+    ]
+   ],
+   "title": "Standings"
+  },
+  {
+   "columns": [
+    "Rank",
+    "Player",
+    "Goals"
+   ],
+   "kind": "table",
+   "rows": [
+    [
+     "1",
+     "Erling Haaland · Man City",
+     "11"
+    ],
+    [
+     "2",
+     "Dominic Calvert-Lewin · Leeds",
+     "8"
+    ],
+    [
+     "3",
+     "Alexander Isak · Liverpool",
+     "7"
+    ]
+   ],
+   "title": "Stat Leaders · Goals"
+  }
+ ],
+ "nfl games tomorrow, one game": [
+  {
+   "facts": [
+    [
+     "Game",
+     "Cowboys (5 - 7) at Seahawks (6 - 5)"
+    ],
+    [
+     "When",
+     "tomorrow, 8:15 PM"
+    ]
+   ],
+   "kind": "facts",
+   "title": "NFL"
+  }
+ ],
+ "nba games today": [
+  {
+   "columns": [],
+   "kind": "table",
+   "more": true,
+   "rows": [
+    [
+     "Today",
+     "3:30 PM",
+     "Suns",
+     "Rockets"
+    ],
+    [
+     "Today",
+     "5:00 PM",
+     "Bucks",
+     "Jazz"
+    ],
+    [
+     "Today",
+     "6:00 PM",
+     "Wizards",
+     "Knicks"
+    ],
+    [
+     "Today",
+     "6:00 PM",
+     "Magic",
+     "Cavaliers"
+    ],
+    [
+     "Today",
+     "7:00 PM",
+     "Clippers",
+     "Timberwolves"
+    ],
+    [
+     "Today",
+     "7:00 PM",
+     "Lakers",
+     "Thunder"
+    ]
+   ],
+   "title": "Sports Results · Matches"
+  }
+ ]
+}

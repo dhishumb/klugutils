@@ -159,6 +159,18 @@ pub fn run_env(
     run_full(bin, args, None, env, timeout, None, usize::MAX)
 }
 
+/// `run_env` that `cancel` stops (3.41.0: a text search a newer one
+/// replaces).
+pub fn run_env_with(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> (Option<i32>, Result<Output, Failure>) {
+    run_full(bin, args, None, env, timeout, cancel, usize::MAX)
+}
+
 fn run_full(
     bin: &Path,
     args: &[&str],
@@ -298,6 +310,23 @@ pub fn stream_input(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn(bin, args, input, &[]) {
+        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
+        Err(f) => (None, Err(f)),
+    }
+}
+
+/// `stream_input` with stdin closed and `env` added to the child's
+/// environment (Repos' fetch of a repository: `gh api …/tarball/<ref>`
+/// written to a file as it comes, never held in memory).
+pub fn stream_env(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    match spawn(bin, args, None, env) {
         Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
         Err(f) => (None, Err(f)),
     }

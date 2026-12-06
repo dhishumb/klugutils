@@ -90,6 +90,51 @@
 //! never executable, and nothing runs from them. The log has the verbs,
 //! the counts, the exit codes and the times: never a file's contents, and
 //! no repository path past `owner/repo`.
+//!
+//! 3.40.0: "the search is mostly going to be on a single repo and a word
+//! search is fine. local search i can just use kludge search" (the user).
+//! In a repository, text typed with `/` first (`CODE_PREFIX`, as Ermine's
+//! find on a page) searches inside its files with GitHub's code search
+//! (`github::Gh::search_code`): nothing is cloned, downloaded or indexed
+//! here, and the path list is not asked for. Like the top's search it
+//! runs `PAUSE` after the last key, `SEARCH_MIN` characters or more, one
+//! `gh` at a time (`Pause`, shared with the top: a newer text cancels the
+//! one running and starts once it has ended, and neither search starts
+//! while the other's process is alive). One row per file (`CODE_MAX`, one
+//! page): its path, the line of its first fragment that matched; the
+//! preview pane shows every fragment, the match in the accent
+//! (`sources::Hits`). Enter previews the file as in the tree, at the
+//! first line holding the match; Ctrl+c, Ctrl+p and Shift+Enter work on
+//! it too. GitHub searches the default branch only: the file is fetched
+//! from it, its rows say `@ <branch>` and a note says so when the open
+//! ref is another (the default branch asked once with `repos/o/r` when
+//! not known). GitHub's rate limit (about 10 a minute) is one dim row,
+//! and no code search starts for `CODE_HOLD` after it; nothing retries
+//! by itself. Clearing the field, or Esc, gives the tree back as it was.
+//!
+//! ```text
+//! tokio-rs/axum @ main · /word searches inside the files
+//! typed "/route_layer"  axum/src/routing/mod.rs   pub fn route_layer<L>(self, layer: L) -> Self
+//!                       axum/src/docs/routing/route_layer.md   # Example
+//! ```
+//!
+//! Unreleased (`repos_local.rs`): on the user's first real use, `/timeout`
+//! typed on the list searched repository names, and inside their own
+//! repository GitHub answered `total_count: 0, incomplete_results: true`
+//! for any word (its API's legacy index does not cover the repository),
+//! which Pluck showed as "found no files". Now a repository's files are
+//! searched where they are, in this order: a clone on disk (`git grep`
+//! at the open ref, instant, with line numbers); a copy fetched once on
+//! Enter (`Fetch this repository to search it (26 MB, once)`, kept in
+//! Pluck's cache); else GitHub's code search, whose empty-and-incomplete
+//! answer (or nothing in a fork) now says GitHub has not indexed the
+//! code and offers the fetch. On the list, `/word` keeps the list as it
+//! is and, after the pause, goes into the highlighted repository with
+//! the search (`list_search_due`); Esc comes back to the list. The Enter
+//! that ends `/words` never opens a file ("it jumps to the first
+//! location", the user): it starts the search at once (`search_now`;
+//! from the list, in the highlighted repository) and leaves the files as
+//! a list; the next Enter opens one (`app::repos`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -101,9 +146,16 @@ use std::time::{Duration, Instant};
 
 use super::browser::{self, Starter, Typed, Where};
 use super::cli::Runner;
-use super::github::{self, Cache, Content, Entry, Found, Gh, GhError, Kind, Link, RepoInfo};
-use super::{Action, Body, CodeView, Detail, Source, SourceId, Waker};
+use super::github::{
+    self, Cache, CodeFound, CodeHit, Content, Entry, Found, Gh, GhError, Kind, Link, RepoInfo,
+};
+use super::kludge::code::Preview;
+use super::{Action, Body, CodeView, Detail, Hits, Source, SourceId, Span, Tone, Waker};
 use crate::app::Row;
+
+#[path = "repos_local.rs"]
+pub mod local;
+use local::{Local, Tools};
 
 /// The entry's name and the first crumb.
 pub const NAME: &str = "Repos";
@@ -129,6 +181,27 @@ const WALK_MAX: usize = 2000;
 /// The tag of a row from the recent list, and of a clone.
 pub const RECENT_TAG: &str = "recent";
 pub const CLONE_TAG: &str = "clone";
+/// 3.40.0: typed text that starts with this, in a repository, searches
+/// inside its files (GitHub's code search) instead of its paths.
+pub const CODE_PREFIX: char = '/';
+/// What typing does in a repository, after the crumbs.
+pub const REPO_TIP: &str = "/word searches inside the files";
+/// Unreleased: what `/` does on the list.
+pub const LIST_TIP: &str = "/word searches inside the highlighted repository";
+/// The search field's hint on the list.
+pub const LIST_HINT: &str = "type owner/repo, a link, or words to search GitHub · /word searches inside the highlighted repository";
+/// Unreleased: the footer after the Enter that ended the typing, on the
+/// files a `/word` search found (the next Enter opens one).
+pub const ENTER_AGAIN: &str = "the files found · Enter again opens the highlighted one";
+/// `/word` on the list with no repository to search in.
+pub const LIST_NONE: &str =
+    "highlight a repository first: /word searches inside the highlighted one";
+/// After GitHub said to slow down, no code search starts for this long
+/// (its limit is about 10 a minute).
+pub const CODE_HOLD: Duration = Duration::from_secs(60);
+/// The row GitHub's code search limit shows.
+pub const CODE_LIMIT_ROW: &str =
+    "GitHub's code search limit (about 10 a minute) · wait a minute, then Ctrl+r";
 
 /// A file or folder of target `t`: `ENTRY_ID | t << 32 | index`.
 const ENTRY_ID: u64 = 1 << 62;
@@ -141,6 +214,12 @@ const DIRECT_ID: u64 = 1 << 57;
 const DEFAULT_ID: u64 = 1 << 56;
 /// A row of the save form.
 const SAVE_ID: u64 = 1 << 55;
+/// 3.40.0: a code search's file of target `t`: `CODE_ID | t << 32 |
+/// index`.
+const CODE_ID: u64 = 1 << 54;
+/// Unreleased: `Fetch this repository to search it` of target `t`
+/// (`FETCH_ID | t`).
+const FETCH_ID: u64 = 1 << 53;
 /// A dim note.
 pub const INFO_ID: u64 = u64::MAX;
 const LOW: u64 = 0xFFFF_FFFF;
@@ -213,6 +292,9 @@ pub struct Tree {
     pub owner: String,
     pub repo: String,
     pub r#ref: String,
+    /// Unreleased: the tree's own sha at the ref (`github::tree_sha`;
+    /// empty when not known): a fetched copy is kept under it.
+    pub sha: String,
     pub entries: Vec<Entry>,
     /// Each entry's path, lower case (what the search matches).
     lower: Vec<String>,
@@ -238,6 +320,7 @@ impl Tree {
             owner: owner.into(),
             repo: repo.into(),
             r#ref: r#ref.into(),
+            sha: String::new(),
             entries: Vec::new(),
             lower: Vec::new(),
             index: HashMap::new(),
@@ -639,6 +722,7 @@ fn load(gh: &Gh, target: &Target, default: Option<String>) -> Result<Loaded, Fai
     };
     let (entries, truncated) = github::parse_tree(&json).map_err(Fail::said)?;
     let mut tree = Tree::lazy(&owner, &repo, &r#ref);
+    tree.sha = github::tree_sha(&json).unwrap_or_default();
     if truncated {
         // A top folder too big for one answer (rare): its `contents`.
         let j = gh
@@ -1173,14 +1257,266 @@ struct SaveForm {
 
 // ───────────────────────── the source ─────────────────────────
 
+/// A search typed in the field (3.29.0's for the top; 3.40.0: the code
+/// search's too): it starts `PAUSE` after the last key, one at a time; a
+/// newer text cancels the one running and starts once it has ended.
+struct Pause {
+    /// The text (a search's key), and when it last changed.
+    typed: String,
+    at: Instant,
+    /// The search running: its key and its cancel flag.
+    running: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl Pause {
+    fn new() -> Pause {
+        Pause {
+            typed: String::new(),
+            at: Instant::now(),
+            running: None,
+        }
+    }
+
+    /// `key` is typed now (`can`: it would search): a new text starts the
+    /// pause, and the panel is woken once it is over.
+    fn typed(&mut self, key: &str, can: bool, wake: &Waker, now: Instant) {
+        if key == self.typed {
+            return;
+        }
+        self.typed = key.to_string();
+        self.at = now;
+        if can {
+            let wake = wake.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(PAUSE + Duration::from_millis(10));
+                wake();
+            });
+        }
+    }
+
+    /// Whether a search of `key` starts now: it can, the pause is over and
+    /// it has no answer (`have`). One running for another text (or none
+    /// wanted) is cancelled, and this one waits for it to end.
+    fn due(&mut self, key: &str, can: bool, have: bool, now: Instant) -> bool {
+        let want = can && now.saturating_duration_since(self.at) >= PAUSE && !have;
+        if let Some((k, cancel)) = &self.running {
+            if !want || k != key {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return false;
+        }
+        want
+    }
+
+    /// A search of `key` starts: its cancel flag.
+    fn start(&mut self, key: &str) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running = Some((key.to_string(), cancel.clone()));
+        cancel
+    }
+
+    /// Its process has ended.
+    fn ended(&mut self) {
+        self.running = None;
+    }
+
+    /// Whether a search's process is alive.
+    fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The one running is cancelled (its answer will be dropped); it still
+    /// counts as running until it has ended.
+    fn stop(&mut self) {
+        if let Some((k, cancel)) = &mut self.running {
+            cancel.store(true, Ordering::Relaxed);
+            k.clear();
+        }
+    }
+}
+
+/// 3.40.0: a code search's answer: what was found, and where.
+#[derive(Clone, Debug)]
+struct CodeAnswer {
+    found: CodeFound,
+    from: Searched,
+}
+
+/// Unreleased: where a code search looked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Searched {
+    /// GitHub's code search: the branch it searched (the default; None:
+    /// not known), and what the repository's answer said of it (a fork;
+    /// its size in KB) when it was had.
+    GitHub {
+        branch: Option<String>,
+        fork: bool,
+        size_kb: Option<u64>,
+    },
+    /// A clone on disk at a commit.
+    Clone(local::CloneAt),
+    /// A copy fetched from GitHub, kept under the tree's sha.
+    Copy { dir: PathBuf },
+}
+
+impl CodeAnswer {
+    /// The branch GitHub searched, when it is GitHub's answer.
+    fn branch(&self) -> Option<&String> {
+        match &self.from {
+            Searched::GitHub { branch, .. } => branch.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Where a hit's file is read from, when not GitHub.
+    fn local(&self) -> Option<Local> {
+        match &self.from {
+            Searched::GitHub { .. } => None,
+            Searched::Clone(c) => Some(Local::Clone {
+                dir: c.dir.clone(),
+                commit: c.commit.clone(),
+            }),
+            Searched::Copy { dir } => Some(Local::Copy { dir: dir.clone() }),
+        }
+    }
+}
+
+/// Unreleased: how a repository's code search is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Way {
+    /// `git grep` in the clone at this folder.
+    Clone(PathBuf),
+    /// `grep -r` over the fetched copy at this folder.
+    Copy(PathBuf),
+    /// GitHub's code search.
+    GitHub,
+}
+
+/// Unreleased: a fetch under way (one at a time).
+struct Fetching {
+    t: usize,
+    progress: Arc<local::Progress>,
+    cancel: Arc<AtomicBool>,
+    /// GitHub's size of the repository, in KB.
+    size_kb: Option<u64>,
+}
+
+/// The code search's last answer: its target, words and (unreleased)
+/// the way it was answered (another way, as a copy fetched since, asks
+/// again).
+#[derive(Clone, Debug)]
+struct Code {
+    t: usize,
+    words: String,
+    way: Way,
+    r: Result<CodeAnswer, GhError>,
+}
+
+/// A file a row names (3.40.0): a tree entry's, or a code search hit's at
+/// the branch searched.
+#[derive(Clone, Debug)]
+struct FileAt {
+    owner: String,
+    repo: String,
+    r#ref: String,
+    path: String,
+    /// Known for a tree's file; a hit's is not.
+    size: Option<u64>,
+    /// A hit's matched text: the preview opens at the first line with it.
+    find: Option<String>,
+    /// Unreleased: a local hit's line (the preview opens there), and
+    /// where its file is read from (not GitHub).
+    line: Option<u32>,
+    local: Option<Local>,
+}
+
+impl FileAt {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+}
+
+/// The key a code search of `words` in target `t` runs under.
+fn code_key(t: usize, words: &str) -> String {
+    format!("{t}|{words}")
+}
+
+/// The words of a code search typed in a repository (`/` first), trimmed;
+/// None: a search of the paths.
+pub fn code_query(q: &str) -> Option<&str> {
+    q.trim_start().strip_prefix(CODE_PREFIX).map(str::trim)
+}
+
+/// The first line of `text` holding `find` (exactly, else ignoring ASCII
+/// case), counted from 1.
+fn line_of(text: &str, find: &str) -> Option<u32> {
+    if find.is_empty() {
+        return None;
+    }
+    let at = |hit: &dyn Fn(&str) -> bool| text.lines().position(hit).map(|i| i as u32 + 1);
+    let low = find.to_ascii_lowercase();
+    at(&|l| l.contains(find)).or_else(|| at(&|l| l.to_ascii_lowercase().contains(&low)))
+}
+
+/// `line` as pieces, `mark` (a byte range) in the accent; cut to about
+/// `room` characters, from a little before the mark when it would not
+/// show.
+fn marked_spans(line: &str, mark: Option<(usize, usize)>, room: usize) -> Vec<Span> {
+    let room = room.max(8);
+    let Some((a, b)) = mark.filter(|&(a, b)| {
+        a < b && b <= line.len() && line.is_char_boundary(a) && line.is_char_boundary(b)
+    }) else {
+        return vec![Span::plain(cut(line, room))];
+    };
+    let before = line[..a].chars().count();
+    // Start a few characters before the mark when it would be cut off.
+    let skip = if before + line[a..b].chars().count() + 4 > room {
+        before.saturating_sub(8)
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    let head: String = line[..a].chars().skip(skip).collect();
+    if skip > 0 {
+        out.push(Span::dim("…"));
+    }
+    out.push(Span::plain(head));
+    out.push(Span::toned(&line[a..b], Tone::Key));
+    let used: usize = out.iter().map(|s| s.text.chars().count()).sum();
+    let tail = &line[b..];
+    if !tail.is_empty() {
+        out.push(Span::plain(cut(tail, room.saturating_sub(used).max(2))));
+    }
+    out
+}
+
 /// A finished piece of work, from its thread.
 enum Done {
-    Clones(Vec<String>),
+    /// The clones under the roots (unreleased: with their folders).
+    Clones(Vec<(String, PathBuf)>),
+    /// Unreleased: a fetch of target `t` ended: the copy's folder, or why
+    /// not (`cancelled`: stopped).
+    Fetched(usize, Result<PathBuf, String>),
     Loaded(usize, Box<Result<Loaded, Fail>>),
     Folder(usize, String, Result<Vec<Entry>, String>),
     /// Every path of target `t` (3.32.0), and whether GitHub cut it short.
     Index(usize, Result<(Vec<Entry>, bool), String>),
     Found(String, Result<Vec<Found>, GhError>),
+    /// 3.40.0: a code search's answer, the repository's answer asked on
+    /// the way (its default branch), and, after GitHub's rate limit, until
+    /// when no other starts.
+    Code {
+        t: usize,
+        words: String,
+        way: Way,
+        r: Box<Result<CodeAnswer, GhError>>,
+        info: Option<(String, RepoInfo)>,
+        hold: Option<Instant>,
+    },
     Preview(u64, Result<Content, String>),
     Status(String),
     Pane(Option<(String, String)>),
@@ -1199,6 +1535,8 @@ enum Load<T> {
 pub enum Op {
     /// Open the GitHub link (or `owner/repo`) typed in the field.
     OpenTyped,
+    /// Unreleased: fetch target `t` to search it (or stop its fetch).
+    Fetch(usize),
 }
 
 /// Copies to the clipboard (the real one, or a recorder in tests).
@@ -1219,17 +1557,35 @@ pub struct ReposSource {
     recent: Vec<String>,
     last_dest: String,
     clones: Load<Vec<String>>,
+    /// Unreleased: each clone's folder, by `owner/repo` lower case.
+    clone_dirs: HashMap<String, PathBuf>,
+    /// Unreleased: `git`, `tar`, `grep` and the cache (fakes in tests).
+    tools: Tools,
+    /// Unreleased: the fetch under way, why a target's last one failed,
+    /// and its progress last shown (rows are built again as it moves).
+    fetch: Option<Fetching>,
+    fetch_failed: HashMap<usize, String>,
+    fetch_seen: u64,
+    /// Unreleased: `/words` typed on the list (its pause), whether it has
+    /// gone into the highlighted repository, and the target it went
+    /// into (Esc there comes back to the list).
+    list: Pause,
+    list_went: bool,
+    from_list: Option<usize>,
     targets: RefCell<Vec<Target>>,
     opened: HashMap<usize, Opened>,
     repos: Cache<RepoInfo>,
     trees: Cache<Arc<Tree>>,
-    /// The text typed at the top, and when it last changed.
-    typed: String,
-    typed_at: Instant,
+    /// The top's search (`gh search repos`): what was typed, the one
+    /// running.
+    top: Pause,
     found: Option<(String, Result<Vec<Found>, GhError>)>,
-    /// The search running, and its cancel flag.
-    searching: Option<(String, Arc<AtomicBool>)>,
-    /// Searches running now, and the most at once (tests).
+    /// 3.40.0: the code search in a repository (`/words`), its last
+    /// answer, and until when none starts after GitHub's rate limit.
+    code_pause: Pause,
+    code: Option<Code>,
+    code_hold: Option<Instant>,
+    /// Searches running now (both kinds), and the most at once (tests).
     live: Arc<AtomicUsize>,
     pub peak: Arc<AtomicUsize>,
     previews: HashMap<u64, Load<Result<Content, String>>>,
@@ -1262,7 +1618,15 @@ impl ReposSource {
             r.home = home;
             r.place = r.resolve();
         }
+        r.tools = Tools::detect();
         r
+    }
+
+    /// Unreleased: the programs a search without GitHub runs and the
+    /// cache (`Tools::detect`; fakes and a temp dir in tests).
+    #[cfg(test)]
+    pub fn set_tools(&mut self, tools: Tools) {
+        self.tools = tools;
     }
 
     /// Repos over `gh` and `ply` (fakes in tests), no extras.toml, home
@@ -1289,14 +1653,23 @@ impl ReposSource {
             recent: Vec::new(),
             last_dest: String::new(),
             clones: Load::Idle,
+            clone_dirs: HashMap::new(),
+            tools: Tools::default(),
+            fetch: None,
+            fetch_failed: HashMap::new(),
+            fetch_seen: 0,
+            list: Pause::new(),
+            list_went: false,
+            from_list: None,
             targets: RefCell::new(Vec::new()),
             opened: HashMap::new(),
             repos: Cache::new(github::REPO_FRESH),
             trees: Cache::new(github::REPO_FRESH),
-            typed: String::new(),
-            typed_at: Instant::now(),
+            top: Pause::new(),
             found: None,
-            searching: None,
+            code_pause: Pause::new(),
+            code: None,
+            code_hold: None,
             live: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
             previews: HashMap::new(),
@@ -1330,6 +1703,7 @@ impl ReposSource {
         if place != self.place {
             self.place = place;
             self.clones = Load::Idle;
+            self.clone_dirs.clear();
             self.found = None;
         }
     }
@@ -1396,6 +1770,50 @@ impl ReposSource {
         }))
     }
 
+    /// Unreleased: on the list, `/words` (`SEARCH_MIN` characters or more)
+    /// with the pause over: true once per text. The panel then goes into
+    /// the highlighted repository with it (`enter_from_list`).
+    pub fn list_search_due(&mut self, query: &str) -> bool {
+        let Some(words) = code_query(query).map(github::scoped_words) else {
+            return false;
+        };
+        let due = !self.list_went
+            && words.chars().count() >= SEARCH_MIN
+            && words == self.list.typed
+            && self.list.at.elapsed() >= PAUSE;
+        if due {
+            self.list_went = true;
+        }
+        due
+    }
+
+    /// Unreleased: the panel goes into target `t` from the list with
+    /// `query` (`/words`): its code search starts as soon as the tree is
+    /// in (the pause was had on the list), and Esc in it comes back.
+    pub fn enter_from_list(&mut self, t: usize, query: &str) {
+        self.from_list = Some(t);
+        self.search_now(t, query);
+    }
+
+    /// Unreleased: the code search of `query` (`/words`) in target `t`
+    /// starts as soon as it can, its pause over (Enter ends the typing).
+    /// One `gh` at a time and GitHub's hold still apply (`drive_code`).
+    pub fn search_now(&mut self, t: usize, query: &str) {
+        let words = code_query(query)
+            .map(github::scoped_words)
+            .unwrap_or_default();
+        self.code_pause.typed = code_key(t, &words);
+        self.code_pause.at = Instant::now()
+            .checked_sub(PAUSE)
+            .unwrap_or_else(Instant::now);
+    }
+
+    /// Unreleased: whether the level at `path` is a search the list
+    /// started (Esc there goes back to the list).
+    pub fn came_from_list(&self, path: &[usize]) -> bool {
+        path.len() == 1 && self.from_list == path.first().copied()
+    }
+
     fn tree_of(&self, t: usize) -> Option<&Arc<Tree>> {
         match &self.opened.get(&t)?.stage {
             Stage::Ready { tree, .. } => Some(tree),
@@ -1421,6 +1839,53 @@ impl ReposSource {
         let t = ((id >> 32) & 0x00FF_FFFF) as usize;
         let i = (id & LOW) as usize;
         Some((t, i, self.tree_of(t)?.entries.get(i)?))
+    }
+
+    /// 3.40.0: the code search hit a row names: its target, the hit and
+    /// the answer it is in (only while it is the answer kept).
+    fn hit_of(&self, id: u64) -> Option<(usize, &CodeHit, &CodeAnswer)> {
+        if id == INFO_ID || id & (ENTRY_ID | CODE_ID) != CODE_ID {
+            return None;
+        }
+        let t = ((id >> 32) & 0xFFFF) as usize;
+        let i = (id & LOW) as usize;
+        let c = self.code.as_ref().filter(|c| c.t == t)?;
+        let a = c.r.as_ref().ok()?;
+        Some((t, a.found.hits.get(i)?, a))
+    }
+
+    /// The file row `id` names (3.40.0): a tree's file at the tree's ref,
+    /// or a code search hit at the branch GitHub searched. None for a
+    /// folder.
+    fn file_at(&self, id: u64) -> Option<FileAt> {
+        if let Some((t, _, e)) = self.entry_of(id) {
+            if e.is_dir() {
+                return None;
+            }
+            let tree = self.tree_of(t)?;
+            return Some(FileAt {
+                owner: tree.owner.clone(),
+                repo: tree.repo.clone(),
+                r#ref: tree.r#ref.clone(),
+                path: e.path.clone(),
+                size: Some(e.size),
+                find: None,
+                line: None,
+                local: None,
+            });
+        }
+        let (t, hit, a) = self.hit_of(id)?;
+        let tree = self.tree_of(t)?;
+        Some(FileAt {
+            owner: tree.owner.clone(),
+            repo: tree.repo.clone(),
+            r#ref: a.branch().cloned().unwrap_or_else(|| tree.r#ref.clone()),
+            path: hit.path.clone(),
+            size: None,
+            find: hit.first_match(),
+            line: hit.first_line_no(),
+            local: a.local(),
+        })
     }
 
     fn info(hint: &str) -> Row {
@@ -1451,6 +1916,23 @@ impl ReposSource {
 
     fn top_rows(&self, q: &str) -> Vec<Row> {
         let q = q.trim();
+        // Unreleased: `/words` searches inside the highlighted repository:
+        // the list stays as it is (nothing filtered, no `search repos`).
+        if code_query(q).is_some() {
+            let rows = self.top_rows("");
+            if rows
+                .iter()
+                .any(|r| matches!(r, Row::Node { child: Some(_), .. }))
+            {
+                return rows;
+            }
+            let mut v: Vec<Row> = rows
+                .into_iter()
+                .filter(|r| !matches!(r, Row::Node { hint, .. } if hint == TOP_HINT))
+                .collect();
+            v.push(Self::info(LIST_NONE));
+            return v;
+        }
         let mut out = Vec::new();
         if q.is_empty() {
             if let Some(l) = &self.clip {
@@ -1608,6 +2090,10 @@ impl ReposSource {
             return self.stage_rows(t, &o.stage);
         };
         let q = q.trim();
+        // 3.40.0: `/words` searches inside the files.
+        if let Some(words) = code_query(q) {
+            return self.code_rows(t, tree, words);
+        }
         if !q.is_empty() {
             let key = format!("{t}|{}|{q}", self.version);
             if let Some((k, rows)) = &*self.memo.borrow()
@@ -1632,6 +2118,261 @@ impl ReposSource {
         kids.iter()
             .map(|&i| Self::entry_row(t, tree, i, &o.marks, false))
             .collect()
+    }
+
+    /// Unreleased: how target `t`'s code search is answered: its clone
+    /// when there is one (None while the clones are still being looked
+    /// for), else a copy fetched for this tree, else GitHub.
+    fn way(&self, tree: &Tree) -> Option<Way> {
+        if self.tools.git.is_some() {
+            if !matches!(self.clones, Load::Ready(_)) {
+                return None;
+            }
+            if let Some(d) = self.clone_dirs.get(&tree.slug().to_ascii_lowercase()) {
+                return Some(Way::Clone(d.clone()));
+            }
+        }
+        if self.tools.grep.is_some()
+            && let Some(d) = self
+                .tools
+                .copies()
+                .and_then(|c| c.find(&self.place.host, &tree.owner, &tree.repo, &tree.sha))
+        {
+            return Some(Way::Copy(d));
+        }
+        Some(Way::GitHub)
+    }
+
+    /// 3.40.0: the code search's rows for `typed` (what follows the `/`)
+    /// in target `t`: one per file, its path and the line that matched
+    /// (`@ <branch>` when GitHub searched another than the open ref; the
+    /// line number from a clone or a fetched copy), then what was not
+    /// shown and where it looked; or one dim row (too short, searching,
+    /// the rate limit, an error). Unreleased: GitHub's answer that it has
+    /// not indexed the repository says so and offers the fetch.
+    fn code_rows(&self, t: usize, tree: &Tree, typed: &str) -> Vec<Row> {
+        let host = &self.place.host;
+        let way = self.way(tree);
+        if way == Some(Way::GitHub) && self.gh_bin.is_none() {
+            return vec![Self::info(&GhError::Missing.row(host))];
+        }
+        let words = github::scoped_words(typed);
+        if words.chars().count() < SEARCH_MIN {
+            return vec![Self::info(&format!(
+                "type {SEARCH_MIN} letters or more after {CODE_PREFIX} to search inside {}'s files",
+                tree.slug()
+            ))];
+        }
+        let held = way == Some(Way::GitHub) && self.code_hold.is_some_and(|h| Instant::now() < h);
+        let answer = self
+            .code
+            .as_ref()
+            .filter(|c| c.t == t && c.words == words && Some(&c.way) == way.as_ref())
+            .map(|c| &c.r);
+        let a = match (answer, &way) {
+            (Some(Ok(a)), _) => a,
+            (Some(Err(GhError::RateLimited)), _) => return vec![Self::info(CODE_LIMIT_ROW)],
+            (Some(Err(GhError::Failed(e))), Some(Way::Clone(_) | Way::Copy(_))) => {
+                return vec![Self::info(e)];
+            }
+            (Some(Err(e)), _) => {
+                let mut v = vec![Self::info(&code_error_row(e, host))];
+                if matches!(e, GhError::Failed(s) if s.contains("HTTP 422")) {
+                    v.extend(self.fetch_rows(t, tree, None));
+                }
+                return v;
+            }
+            (None, _) if held => return vec![Self::info(CODE_LIMIT_ROW)],
+            (None, Some(Way::Clone(_))) => return vec![Self::info("searching your clone…")],
+            (None, Some(Way::Copy(_))) => return vec![Self::info("searching the fetched copy…")],
+            (None, None) => return vec![Self::info("looking for a clone of it…")],
+            (None, Some(Way::GitHub)) => {
+                return vec![Self::info("searching inside the files on GitHub…")];
+            }
+        };
+        if let Searched::GitHub { fork, size_kb, .. } = &a.from
+            && a.found.not_indexed(*fork)
+        {
+            let why = if *fork {
+                format!(
+                    "GitHub doesn't index the code of forks like {}: its search can't look inside it",
+                    tree.slug()
+                )
+            } else {
+                format!(
+                    "GitHub hasn't indexed {}'s code: its search can't look inside it",
+                    tree.slug()
+                )
+            };
+            let mut v = vec![Self::info(&why)];
+            v.extend(self.fetch_rows(t, tree, *size_kb));
+            return v;
+        }
+        let other = a.branch().map(String::as_str).filter(|b| *b != tree.r#ref);
+        let at_tag = other.map(|b| format!("@ {b}")).unwrap_or_default();
+        let mut rows: Vec<Row> = a
+            .found
+            .hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let hint = match h.first_line() {
+                    Some((line, _)) => cut(&line, 160),
+                    None => "(its path matched)".into(),
+                };
+                let tag = match h.first_line_no() {
+                    Some(n) => format!("line {n}"),
+                    None => at_tag.clone(),
+                };
+                Self::node(
+                    h.path.clone(),
+                    hint,
+                    tag,
+                    CODE_ID | ((t as u64) << 32) | i as u64,
+                    None,
+                )
+            })
+            .collect();
+        let n = rows.len();
+        match &a.from {
+            Searched::GitHub { branch, .. } => {
+                if n == 0 {
+                    rows.push(Self::info(&format!(
+                        "GitHub found no files with that in {}",
+                        tree.slug()
+                    )));
+                } else if a.found.total > n as u64 {
+                    rows.push(Self::info(&format!(
+                        "{n} of {} files shown · type more to narrow it",
+                        a.found.total
+                    )));
+                }
+                if a.found.incomplete {
+                    rows.push(Self::info(
+                        "GitHub's search stopped early: there may be more files",
+                    ));
+                }
+                match (branch, other) {
+                    (Some(b), Some(_)) => rows.push(Self::info(&format!(
+                        "from {b}, the default branch: GitHub searches only that one, not {}",
+                        tree.r#ref
+                    ))),
+                    (None, _) => rows.push(Self::info(&format!(
+                        "GitHub searches only the default branch, which may not be {}",
+                        tree.r#ref
+                    ))),
+                    _ => {}
+                }
+            }
+            Searched::Clone(c) => {
+                let place = format!(
+                    "your clone at {} ({})",
+                    tilde(&c.dir.to_string_lossy(), &self.home),
+                    c.label
+                );
+                rows.push(Self::info(&if n == 0 {
+                    format!("no files with that in {place}")
+                } else {
+                    format!("in {place}")
+                }));
+                if a.found.incomplete {
+                    rows.push(Self::info(
+                        "more matched than was read · type more to narrow it",
+                    ));
+                }
+                if let Some(note) = &c.note {
+                    rows.push(Self::info(note));
+                }
+            }
+            Searched::Copy { .. } => {
+                let place = format!(
+                    "the copy of {} fetched from GitHub ({})",
+                    tree.slug(),
+                    tree.r#ref
+                );
+                rows.push(Self::info(&if n == 0 {
+                    format!("no files with that in {place}")
+                } else {
+                    format!("in {place}")
+                }));
+                if a.found.incomplete {
+                    rows.push(Self::info(
+                        "more matched than was read · type more to narrow it",
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Unreleased: what the code search offers when GitHub's index can't
+    /// answer for target `t`: `Fetch this repository to search it (26 MB,
+    /// once)`, or the fetch under way (Enter stops it), or why it is not
+    /// offered (too big; nothing to fetch with: clone it instead).
+    fn fetch_rows(&self, t: usize, tree: &Tree, size_kb: Option<u64>) -> Vec<Row> {
+        let clone_it = || {
+            let root = self
+                .place
+                .roots
+                .first()
+                .map(|r| tilde(&r.to_string_lossy(), &self.home))
+                .unwrap_or_else(|| github::DEFAULT_ROOT.into());
+            Self::info(&format!(
+                "clone it under {root} and /word searches your clone instead"
+            ))
+        };
+        if self.tools.copies().is_none() || self.gh_bin.is_none() {
+            return vec![clone_it()];
+        }
+        if let Some(f) = self.fetch.as_ref().filter(|f| f.t == t) {
+            let got = f.progress.bytes.load(Ordering::Relaxed);
+            let what = if f.progress.unpacking.load(Ordering::Relaxed) {
+                format!("unpacking {}…", github::size_label(got))
+            } else {
+                match f.size_kb {
+                    Some(kb) if kb > 0 => {
+                        format!("{} of about {}…", github::size_label(got), mb_label(kb))
+                    }
+                    _ => format!("{}…", github::size_label(got)),
+                }
+            };
+            return vec![Self::node(
+                format!("Fetching {}: {what}", tree.slug()),
+                "Enter stops it (nothing is kept)".into(),
+                String::new(),
+                FETCH_ID | t as u64,
+                None,
+            )];
+        }
+        let mut v = Vec::new();
+        if let Some(kb) = size_kb.filter(|&kb| kb.saturating_mul(1024) > local::FETCH_MAX) {
+            v.push(Self::info(&format!(
+                "too big to fetch for a search: {} (at most {})",
+                mb_label(kb),
+                github::size_label(local::FETCH_MAX)
+            )));
+            v.push(clone_it());
+            return v;
+        }
+        if !github::valid_sha(&tree.sha) {
+            v.push(clone_it());
+            return v;
+        }
+        let size = size_kb.map_or_else(
+            || "once".to_string(),
+            |kb| format!("{}, once", mb_label(kb)),
+        );
+        v.push(Self::node(
+            format!("Fetch this repository to search it ({size})"),
+            "downloads it into Pluck's cache; nothing in it is run".into(),
+            String::new(),
+            FETCH_ID | t as u64,
+            None,
+        ));
+        if let Some(why) = self.fetch_failed.get(&t) {
+            v.push(Self::info(&format!("the last fetch failed: {why}")));
+        }
+        v
     }
 
     fn stage_rows(&self, t: usize, stage: &Stage) -> Vec<Row> {
@@ -1661,7 +2402,30 @@ impl ReposSource {
             // 3.32.0: whatever came in, kept rows are built again.
             self.version += 1;
             match d {
-                Done::Clones(c) => self.clones = Load::Ready(c),
+                Done::Clones(c) => {
+                    self.clone_dirs = c
+                        .iter()
+                        .map(|(s, p)| (s.to_ascii_lowercase(), p.clone()))
+                        .collect();
+                    self.clones = Load::Ready(c.into_iter().map(|(s, _)| s).collect());
+                }
+                Done::Fetched(t, r) => {
+                    self.fetch = None;
+                    let slug = self.target(t).map(|x| x.slug()).unwrap_or_default();
+                    match r {
+                        Ok(_) => {
+                            self.fetch_failed.remove(&t);
+                            self.status.push(format!("fetched {slug}: searching it"));
+                        }
+                        Err(e) if e == "cancelled" => {
+                            self.status.push("fetch stopped: nothing kept".into());
+                        }
+                        Err(e) => {
+                            self.status.push(format!("fetch failed: {e}"));
+                            self.fetch_failed.insert(t, e);
+                        }
+                    }
+                }
                 Done::Loaded(t, r) => self.loaded(t, *r),
                 Done::Folder(t, folder, r) => {
                     if let Some(o) = self.opened.get_mut(&t) {
@@ -1687,10 +2451,40 @@ impl ReposSource {
                 }
                 Done::Index(t, r) => self.indexed(t, r),
                 Done::Found(q, r) => {
-                    self.searching = None;
+                    self.top.ended();
                     let cancelled = matches!(&r, Err(GhError::Failed(e)) if e == "cancelled");
                     if !cancelled {
                         self.found = Some((q, r));
+                    }
+                }
+                Done::Code {
+                    t,
+                    words,
+                    way,
+                    r,
+                    info,
+                    hold,
+                } => {
+                    self.code_pause.ended();
+                    if let Some((slug, i)) = info {
+                        let key = Cache::<()>::key(&self.place.host, &slug, None);
+                        self.repos.put(key, i, Instant::now());
+                    }
+                    if hold.is_some() {
+                        self.code_hold = hold;
+                    }
+                    let cancelled =
+                        matches!(r.as_ref(), Err(GhError::Failed(e)) if e == "cancelled");
+                    if !cancelled {
+                        // A hit's row id names its place in the answer: a
+                        // new answer's rows are other files.
+                        self.previews.retain(|k, _| k & CODE_ID == 0);
+                        self.code = Some(Code {
+                            t,
+                            words,
+                            way,
+                            r: *r,
+                        });
                     }
                 }
                 Done::Preview(id, r) => {
@@ -1977,7 +2771,7 @@ impl ReposSource {
         let (tx, wake) = (self.tx.clone(), wake.clone());
         std::thread::spawn(move || {
             let t = Instant::now();
-            let found = github::scan(&roots, &host);
+            let found = github::scan_paths(&roots, &host);
             say!(
                 "repos: {} clones under {} roots in {} ms",
                 found.len(),
@@ -1995,34 +2789,22 @@ impl ReposSource {
     fn drive_search(&mut self, q: &str, wake: &Waker) {
         let q = q.trim().to_string();
         let now = Instant::now();
-        if q != self.typed {
-            self.typed = q.clone();
-            self.typed_at = now;
-            if searchable(&q, &self.place.host) {
-                let wake = wake.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(PAUSE + Duration::from_millis(10));
-                    wake();
-                });
-            }
-        }
-        let want = searchable(&q, &self.place.host)
-            && now.saturating_duration_since(self.typed_at) >= PAUSE
-            && self.found.as_ref().is_none_or(|(fq, _)| *fq != q);
-        if let Some((sq, cancel)) = &self.searching {
-            if !want || *sq != q {
-                cancel.store(true, Ordering::Relaxed);
-            }
+        let can = searchable(&q, &self.place.host);
+        self.top.typed(&q, can, wake, now);
+        // 3.40.0: a code search's process still alive is stopped first
+        // (one gh at a time).
+        if self.code_pause.busy() {
+            self.code_pause.stop();
             return;
         }
-        if !want {
+        let have = self.found.as_ref().is_some_and(|(fq, _)| *fq == q);
+        if !self.top.due(&q, can, have, now) {
             return;
         }
         let Some(gh) = self.gh() else {
             return;
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.searching = Some((q.clone(), cancel.clone()));
+        let cancel = self.top.start(&q);
         let (tx, wake) = (self.tx.clone(), wake.clone());
         let (live, peak) = (self.live.clone(), self.peak.clone());
         std::thread::spawn(move || {
@@ -2033,6 +2815,261 @@ impl ReposSource {
             let _ = tx.send(Done::Found(q, r));
             wake();
         });
+    }
+
+    /// 3.40.0: the code search in target `t` for what `query` holds after
+    /// its `/` (nothing else typed: none, and one running is cancelled).
+    /// As the top's (`Pause`): `PAUSE` after the last key, `SEARCH_MIN`
+    /// characters or more, one process at a time, a newer text cancelling
+    /// the one running; none while the top's process is alive, none
+    /// during `CODE_HOLD` after GitHub's rate limit, and never again for
+    /// words that have an answer the same way (Ctrl+r drops it).
+    /// Unreleased: answered by the repository's clone, else a copy
+    /// fetched for this tree, else GitHub (`way`).
+    fn drive_code(&mut self, t: usize, query: &str, wake: &Waker) {
+        let typed = code_query(query);
+        let words = typed.map(github::scoped_words).unwrap_or_default();
+        let key = if typed.is_some() {
+            code_key(t, &words)
+        } else {
+            String::new()
+        };
+        let now = Instant::now();
+        let tree = self.tree_of(t).cloned();
+        // A clone is searched first: the clones are looked for once.
+        if typed.is_some() && self.tools.git.is_some() {
+            self.ask_clones(wake);
+        }
+        let way = tree.as_deref().and_then(|tr| self.way(tr));
+        let typing = typed.is_some() && words.chars().count() >= SEARCH_MIN && tree.is_some();
+        let can = typing
+            && match &way {
+                Some(Way::GitHub) => self.gh_bin.is_some(),
+                Some(_) => true,
+                None => false,
+            };
+        self.code_pause.typed(&key, typing, wake, now);
+        if self.top.busy() {
+            self.top.stop();
+            return;
+        }
+        let held = way == Some(Way::GitHub) && self.code_hold.is_some_and(|h| now < h);
+        let have = self
+            .code
+            .as_ref()
+            .is_some_and(|c| c.t == t && c.words == words && Some(&c.way) == way.as_ref());
+        if !self.code_pause.due(&key, can && !held, have, now) {
+            return;
+        }
+        let (Some(tree), Some(way)) = (tree, way) else {
+            return;
+        };
+        let cancel = self.code_pause.start(&key);
+        self.version += 1;
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        let (live, peak) = (self.live.clone(), self.peak.clone());
+        // A local search's failure, as the row says it (`cancelled` too).
+        let said = |r: Result<CodeAnswer, String>| r.map_err(|e| GhError::Failed(cut(&e, 200)));
+        match way.clone() {
+            Way::Clone(dir) => {
+                let Some(git) = self.tools.git.clone() else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    let r = local::search_clone(git.as_ref(), &dir, &tree.r#ref, &words, &cancel)
+                        .map(|(found, at)| CodeAnswer {
+                            found,
+                            from: Searched::Clone(at),
+                        });
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    let r = said(r);
+                    let _ = tx.send(Done::Code {
+                        t,
+                        words,
+                        way,
+                        r: Box::new(r),
+                        info: None,
+                        hold: None,
+                    });
+                    wake();
+                });
+            }
+            Way::Copy(dir) => {
+                let Some(grep) = self.tools.grep.clone() else {
+                    return;
+                };
+                if let Some(c) = self.tools.copies() {
+                    c.touch(&dir, github::now_secs());
+                }
+                std::thread::spawn(move || {
+                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    let r = local::search_copy(grep.as_ref(), &dir, &words, &cancel).map(|found| {
+                        CodeAnswer {
+                            found,
+                            from: Searched::Copy { dir: dir.clone() },
+                        }
+                    });
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    let r = said(r);
+                    let _ = tx.send(Done::Code {
+                        t,
+                        words,
+                        way,
+                        r: Box::new(r),
+                        info: None,
+                        hold: None,
+                    });
+                    wake();
+                });
+            }
+            Way::GitHub => {
+                let Some(gh) = self.gh() else {
+                    return;
+                };
+                let known = self
+                    .repos
+                    .get(&Cache::<()>::key(&self.place.host, &tree.slug(), None), now);
+                // The branch GitHub searches: the open ref when it is the
+                // default (a repository opened at its top), else the
+                // default if known.
+                let branch = match self.target(t).map(|x| x.at) {
+                    Some(At::Default) => Some(tree.r#ref.clone()),
+                    _ => known.as_ref().map(|i| i.default_branch.clone()),
+                };
+                std::thread::spawn(move || {
+                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    let mut info = None;
+                    // The repository's answer (its default branch, whether
+                    // it is a fork, its size), asked when not kept.
+                    let asked = match known {
+                        Some(i) => Some(i),
+                        None => gh
+                            .api_json(
+                                "repo",
+                                &github::repo_path(&tree.owner, &tree.repo),
+                                Some(&cancel),
+                            )
+                            .ok()
+                            .and_then(|j| github::parse_repo(&j).ok())
+                            .inspect(|i| info = Some((tree.slug(), i.clone()))),
+                    };
+                    let branch =
+                        branch.or_else(|| asked.as_ref().map(|i| i.default_branch.clone()));
+                    let from = Searched::GitHub {
+                        branch,
+                        fork: asked.as_ref().is_some_and(|i| i.fork),
+                        size_kb: asked.as_ref().map(|i| i.size),
+                    };
+                    let r = if cancel.load(Ordering::Relaxed) {
+                        Err(GhError::Failed("cancelled".into()))
+                    } else {
+                        gh.search_code(&tree.owner, &tree.repo, &words, Some(&cancel))
+                            .map(|found| CodeAnswer { found, from })
+                    };
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    let limited = matches!(r, Err(GhError::RateLimited));
+                    let hold = limited.then(|| Instant::now() + CODE_HOLD);
+                    let _ = tx.send(Done::Code {
+                        t,
+                        words,
+                        way,
+                        r: Box::new(r),
+                        info,
+                        hold,
+                    });
+                    wake();
+                    // Woken again once the hold is over, so a search typed
+                    // meanwhile then runs (once; nothing retries the one
+                    // limited).
+                    if let Some(h) = hold {
+                        std::thread::sleep(h.saturating_duration_since(Instant::now()) + PAUSE);
+                        wake();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Unreleased: Enter on `Fetch this repository to search it` of
+    /// target `t`: its open ref downloaded into the cache on a thread
+    /// (one fetch at a time), then searched; Enter on the fetch under way
+    /// stops it. The footer line.
+    pub fn fetch_op(&mut self, t: usize, wake: &Waker) -> String {
+        if let Some(f) = &self.fetch {
+            if f.t == t {
+                f.cancel.store(true, Ordering::Relaxed);
+                return "stopping the fetch…".into();
+            }
+            let slug = self.target(f.t).map(|x| x.slug()).unwrap_or_default();
+            return format!("{slug} is being fetched: Enter on its row stops it");
+        }
+        let Some(gh) = self.gh() else {
+            return GhError::Missing.row(&self.place.host);
+        };
+        let (Some(tar), Some(copies)) = (self.tools.tar.clone(), self.tools.copies()) else {
+            return "can't fetch here: tar or grep is missing".into();
+        };
+        let Some(tree) = self.tree_of(t).cloned() else {
+            return "not loaded yet".into();
+        };
+        let now = Instant::now();
+        let size_kb = self
+            .code
+            .as_ref()
+            .filter(|c| c.t == t)
+            .and_then(|c| match &c.r {
+                Ok(CodeAnswer {
+                    from: Searched::GitHub { size_kb, .. },
+                    ..
+                }) => *size_kb,
+                _ => None,
+            })
+            .or_else(|| {
+                self.repos
+                    .get(&Cache::<()>::key(&self.place.host, &tree.slug(), None), now)
+                    .map(|i| i.size)
+            });
+        if let Some(kb) = size_kb.filter(|&kb| kb.saturating_mul(1024) > local::FETCH_MAX) {
+            return format!(
+                "too big to fetch: {} (at most {})",
+                mb_label(kb),
+                github::size_label(local::FETCH_MAX)
+            );
+        }
+        if !github::valid_sha(&tree.sha) {
+            return "can't fetch it: GitHub gave no sha for this ref".into();
+        }
+        let progress = Arc::new(local::Progress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.fetch = Some(Fetching {
+            t,
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            size_kb,
+        });
+        self.fetch_failed.remove(&t);
+        self.version += 1;
+        let job = local::Fetch {
+            gh,
+            tar,
+            copies,
+            owner: tree.owner.clone(),
+            repo: tree.repo.clone(),
+            r#ref: tree.r#ref.clone(),
+            sha: tree.sha.clone(),
+            max: local::FETCH_MAX,
+        };
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let r = local::fetch(&job, &cancel, &progress);
+            let _ = tx.send(Done::Fetched(t, r));
+            wake();
+        });
+        format!("fetching {}…", tree.slug())
     }
 
     // ── keys the panel asks about ──
@@ -2124,6 +3161,33 @@ impl ReposSource {
                 v.push(format!("{m}p link"));
                 v.push("Shift+Enter on GitHub".into());
             }
+            // Unreleased: the fetch row, or the fetch under way.
+            _ if row.is_some_and(
+                |r| matches!(r, Row::Node { id, .. } if *id != INFO_ID && id & !LOW == FETCH_ID),
+            ) =>
+            {
+                let fetching = self
+                    .fetch
+                    .as_ref()
+                    .is_some_and(|f| Some(f.t) == path.first().copied());
+                v.push(if fetching {
+                    "Enter stop".into()
+                } else {
+                    "Enter fetch".into()
+                });
+            }
+            // 3.40.0: a code search's file (not marked or saved from here).
+            _ if row.is_some_and(
+                |r| matches!(r, Row::Node { id, .. } if self.hit_of(*id).is_some()),
+            ) =>
+            {
+                v.extend([
+                    "Enter preview".to_string(),
+                    format!("{m}c copy"),
+                    format!("{m}p link"),
+                    "Shift+Enter on GitHub".into(),
+                ]);
+            }
             _ if n > 0 => v.push(format!("{m}s save")),
             _ => {}
         }
@@ -2136,25 +3200,20 @@ impl ReposSource {
     /// Ctrl+p on `row` (or in the preview of `id`): the file's raw link,
     /// a folder's page. Some(footer line).
     pub fn copy_link(&self, id: u64) -> Option<String> {
-        let (t, _, e) = self.entry_of(id)?;
-        let tree = self.tree_of(t)?;
-        let link = if e.is_dir() {
-            github::page_link(
-                &self.place.host,
-                &tree.owner,
-                &tree.repo,
-                &tree.r#ref,
-                &e.path,
-                true,
-            )
-        } else {
-            github::raw_link(
-                &self.place.host,
-                &tree.owner,
-                &tree.repo,
-                &tree.r#ref,
-                &e.path,
-            )
+        let link = match self.entry_of(id) {
+            Some((t, _, e)) if e.is_dir() => {
+                let tree = self.tree_of(t)?;
+                github::page_link(
+                    &self.place.host,
+                    &tree.owner,
+                    &tree.repo,
+                    &tree.r#ref,
+                    &e.path,
+                    true,
+                )
+            }
+            // A file of the tree, or (3.40.0) of a code search.
+            _ => self.raw_link(id)?,
         };
         Some(match (self.copier)(&link) {
             Ok(()) => format!("copied {link}"),
@@ -2164,48 +3223,58 @@ impl ReposSource {
 
     /// The raw link of file `id` (the code view's Ctrl+p).
     pub fn raw_link(&self, id: u64) -> Option<String> {
-        let (t, _, e) = self.entry_of(id)?;
-        let tree = self.tree_of(t)?;
-        (!e.is_dir()).then(|| {
-            github::raw_link(
-                &self.place.host,
-                &tree.owner,
-                &tree.repo,
-                &tree.r#ref,
-                &e.path,
-            )
-        })
+        let f = self.file_at(id)?;
+        Some(github::raw_link(
+            &self.place.host,
+            &f.owner,
+            &f.repo,
+            &f.r#ref,
+            &f.path,
+        ))
     }
 
     /// Ctrl+c on file `id`: its text to the clipboard (at most 1 MB, text
     /// only), from the preview when it is in, else fetched. Some(footer
     /// line).
     pub fn copy_contents(&mut self, id: u64, wake: &Waker) -> Option<String> {
-        let (t, _, e) = self.entry_of(id)?;
-        if e.is_dir() {
+        if self.entry_of(id).is_some_and(|(_, _, e)| e.is_dir()) {
             return Some(format!(
                 "a folder: {}s saves it",
                 crate::platform::MOD_LABEL
             ));
         }
-        if e.size > github::PREVIEW_MAX {
+        // A file of the tree, or (3.40.0) of a code search.
+        let f = self.file_at(id)?;
+        if let Some(size) = f.size.filter(|&s| s > github::PREVIEW_MAX) {
             return Some(format!(
                 "too big to copy · {} (at most {})",
-                github::size_label(e.size),
+                github::size_label(size),
                 github::size_label(github::PREVIEW_MAX)
             ));
         }
-        let name = e.name().to_string();
-        let tree = self.tree_of(t)?.clone();
-        let path = e.path.clone();
+        let name = f.name().to_string();
         if let Some(Load::Ready(Ok(c))) = self.previews.get(&id) {
             return Some(copy_line(&self.copier, c, &name));
         }
-        let gh = self.gh()?;
         let said = format!("copying {name}…");
+        // Unreleased: a file a clone or a fetched copy found is read there.
+        if let Some(l) = f.local.clone() {
+            let (tx, wake, copier) = (self.tx.clone(), wake.clone(), self.copier.clone());
+            let git = self.tools.git.clone();
+            std::thread::spawn(move || {
+                let line = match local::read_file(git.as_deref(), &l, &f.path) {
+                    Ok(c) => copy_line(&copier, &c, &name),
+                    Err(e) => e,
+                };
+                let _ = tx.send(Done::Status(line));
+                wake();
+            });
+            return Some(said);
+        }
+        let gh = self.gh()?;
         let (tx, wake, copier) = (self.tx.clone(), wake.clone(), self.copier.clone());
         std::thread::spawn(move || {
-            let p = github::contents_path(&tree.owner, &tree.repo, &path, &tree.r#ref);
+            let p = github::contents_path(&f.owner, &f.repo, &f.path, &f.r#ref);
             let line = match gh.api(
                 "contents",
                 &p,
@@ -2237,6 +3306,23 @@ impl ReposSource {
                 &e.path,
                 e.is_dir(),
             );
+            return Some(browser::Op::Page {
+                url,
+                to: Where::Pane,
+            });
+        }
+        // 3.40.0: a code search's file, at its line once its preview is in
+        // (unreleased: at once when the search gave its line).
+        if let Some(f) = self.file_at(id) {
+            let mut url = github::page_link(host, &f.owner, &f.repo, &f.r#ref, &f.path, false);
+            if let Some(n) = f.line {
+                url.push_str(&format!("#L{n}"));
+            } else if let (Some(m), Some(Load::Ready(Ok(Content::Text(text))))) =
+                (f.find.as_deref(), self.previews.get(&id))
+                && let Some(n) = line_of(text, m)
+            {
+                url.push_str(&format!("#L{n}"));
+            }
             return Some(browser::Op::Page {
                 url,
                 to: Where::Pane,
@@ -2681,6 +3767,104 @@ fn searchable(q: &str, host: &str) -> bool {
         && github::parse_link(q, host).is_none()
 }
 
+/// 3.40.0: a code search's failure as its row: GitHub refusing the
+/// search (HTTP 422: a repository it has not indexed, words it will not
+/// take) said so; anything else as every `gh` failure is (no `gh`, no
+/// login, not found).
+fn code_error_row(e: &GhError, host: &str) -> String {
+    match e {
+        GhError::Failed(s) if s.contains("HTTP 422") => {
+            "GitHub won't search this repository's code (not indexed yet, or the words were refused)"
+                .into()
+        }
+        e => e.row(host),
+    }
+}
+
+/// 3.40.0: a code search hit in the preview pane: the file's name, its
+/// folder, then each fragment GitHub sent, the matched text in the accent
+/// and a dim `⋯` between fragments (no line numbers: GitHub gives none;
+/// unreleased: a clone's or a fetched copy's lines each with its number,
+/// dim, before it).
+impl Hits for ReposSource {
+    fn is_hit(&self, id: u64) -> bool {
+        self.hit_of(id).is_some()
+    }
+
+    fn hit_preview(&self, id: u64) -> Option<Preview> {
+        let (_, hit, _) = self.hit_of(id)?;
+        let f = self.file_at(id)?;
+        let mut lines: Vec<Vec<Span>> = Vec::new();
+        let width = hit
+            .fragments
+            .iter()
+            .filter_map(|f| f.line)
+            .max()
+            .map_or(0, |n| n.to_string().len());
+        let mut last: Option<u32> = None;
+        for (k, frag) in hit.fragments.iter().enumerate() {
+            // GitHub's fragments are apart; a local search's lines are
+            // when their numbers are not next to each other.
+            let apart = match (last, frag.line) {
+                (Some(l), Some(n)) => n != l + 1,
+                _ => true,
+            };
+            if k > 0 && apart {
+                lines.push(vec![Span::dim("⋯")]);
+            }
+            last = frag.line;
+            let mut at = 0;
+            for raw in frag.text.split('\n') {
+                let start = at;
+                at += raw.len() + 1;
+                let line = raw.trim_end_matches('\r');
+                let mut spans = Vec::new();
+                if let Some(n) = frag.line {
+                    spans.push(Span::dim(format!("{n:>width$}  ")));
+                }
+                let mut from = 0;
+                for &(a, b) in &frag.marks {
+                    let (a, b) = (a.max(start), b.min(start + line.len()));
+                    if a >= b || a < start + from {
+                        continue;
+                    }
+                    let (a, b) = (a - start, b - start);
+                    if !line.is_char_boundary(a) || !line.is_char_boundary(b) {
+                        continue;
+                    }
+                    spans.push(Span::plain(&line[from..a]));
+                    spans.push(Span::toned(&line[a..b], Tone::Key));
+                    from = b;
+                }
+                spans.push(Span::plain(&line[from..]));
+                spans.retain(|s| !s.text.is_empty());
+                lines.push(spans);
+            }
+        }
+        if lines.is_empty() {
+            lines.push(vec![Span::dim("its path matched: Enter shows the file")]);
+        }
+        let total = lines.len();
+        let (dir, _) = f.path.rsplit_once('/').unwrap_or(("", ""));
+        Some(Preview {
+            symbol: f.name().to_string(),
+            kind: dir.to_string(),
+            at: String::new(),
+            place: format!("{}/{}", f.slug(), f.path),
+            first: 1,
+            lines,
+            total,
+            lit: None,
+            bare: true,
+        })
+    }
+}
+
+/// GitHub's size of a repository (KB) as whole MB: `26 MB` (at least 1).
+fn mb_label(kb: u64) -> String {
+    format!("{} MB", kb.div_ceil(1024).max(1))
+}
+
 /// `s` cut to `n` characters with `…`.
 fn cut(s: &str, n: usize) -> String {
     let s = s.trim();
@@ -2750,6 +3934,12 @@ impl Source for ReposSource {
                 ..
             } => match self.entry_of(*id) {
                 Some((_, _, e)) if e.grabbable() && !e.is_dir() => Action::Detail(*id),
+                // 3.40.0: a code search's file previews as a tree's does.
+                None if self.hit_of(*id).is_some() => Action::Detail(*id),
+                // Unreleased: fetch the repository (or stop its fetch).
+                None if *id != INFO_ID && id & !LOW == FETCH_ID => {
+                    Action::Repos(Op::Fetch((id & LOW) as usize))
+                }
                 _ => Action::Nothing,
             },
             _ => Action::Nothing,
@@ -2782,7 +3972,7 @@ impl Source for ReposSource {
     }
 
     fn detail(&self, id: u64) -> Option<Detail> {
-        let (_, _, e) = self.entry_of(id)?;
+        let f = self.file_at(id)?;
         let body = match self.previews.get(&id) {
             None | Some(Load::Idle) | Some(Load::Loading) => Body::Loading,
             Some(Load::Ready(Err(e))) => Body::Failed(e.clone()),
@@ -2800,7 +3990,7 @@ impl Source for ReposSource {
             },
         };
         Some(Detail {
-            title: e.name().to_string(),
+            title: f.name().to_string(),
             body,
         })
     }
@@ -2827,14 +4017,42 @@ impl Source for ReposSource {
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
+        // Unreleased: a fetch's rows are built again as it moves (each
+        // 256 KB, and once it unpacks).
+        if let Some(f) = &self.fetch {
+            let seen = (f.progress.bytes.load(Ordering::Relaxed) >> 18)
+                + u64::from(f.progress.unpacking.load(Ordering::Relaxed)) * (1 << 40);
+            if seen != self.fetch_seen {
+                self.fetch_seen = seen;
+                self.version += 1;
+            }
+        }
         let Some(&t) = path.first() else {
+            self.from_list = None;
             self.ask_clones(wake);
+            // Unreleased: `/words` on the list searches inside the
+            // highlighted repository (`list_search_due`), never its names.
+            let words = code_query(query).map(github::scoped_words);
+            let can = words
+                .as_ref()
+                .is_some_and(|w| w.chars().count() >= SEARCH_MIN);
+            let key = words.unwrap_or_default();
+            if key != self.list.typed {
+                self.list_went = false;
+            }
+            self.list.typed(&key, can, wake, Instant::now());
+            if code_query(query).is_some() {
+                self.top.stop();
+                return;
+            }
             self.drive_search(query, wake);
             return;
         };
-        if let Some((_, sq)) = self.searching.take() {
-            sq.store(true, Ordering::Relaxed);
-            self.searching = Some((String::new(), sq));
+        self.top.stop();
+        // Unreleased: Esc goes back to the list only from the search the
+        // list started.
+        if code_query(query).is_none() {
+            self.from_list = None;
         }
         let idle = self
             .opened
@@ -2849,8 +4067,11 @@ impl Source for ReposSource {
         {
             self.ask_folder(t, &folder, wake);
         }
+        // 3.40.0: `/words` searches inside the files on GitHub (and asks
+        // for no path list); anything else stops a code search running.
+        self.drive_code(t, query, wake);
         // 3.32.0: typing asks for every path.
-        if !query.trim().is_empty() {
+        if !query.trim().is_empty() && code_query(query).is_none() {
             self.ask_index(t, wake);
         }
     }
@@ -2879,6 +4100,11 @@ impl Source for ReposSource {
         if q.is_empty() {
             return None;
         }
+        // 3.40.0: a code search's rows are few and built already.
+        if let Some(words) = code_query(&q) {
+            let rows = self.code_rows(t, tree, words);
+            return Some(Box::new(move |_: &AtomicBool| rows));
+        }
         let (tree, marks) = (tree.clone(), o.marks.clone());
         let note = index_note(&tree, &o.index);
         Some(Box::new(move |stop: &AtomicBool| {
@@ -2890,8 +4116,14 @@ impl Source for ReposSource {
     /// the folders opened so far.
     fn busy_note(&self, path: &[usize], query: &str) -> Option<String> {
         let o = self.opened.get(path.first()?)?;
-        (!query.trim().is_empty() && o.index == Index::Loading)
+        (!query.trim().is_empty() && code_query(query).is_none() && o.index == Index::Loading)
             .then(|| "indexing paths…".to_string())
+    }
+
+    /// 3.40.0: inside a repository, `/word` searches inside its files;
+    /// unreleased: on the list, inside the highlighted repository.
+    fn search_tip(&self, path: &[usize]) -> Option<&'static str> {
+        Some(if path.is_empty() { LIST_TIP } else { REPO_TIP })
     }
 
     fn reload(&mut self, path: &[usize]) {
@@ -2899,10 +4131,19 @@ impl Source for ReposSource {
             None => {
                 self.clones = Load::Idle;
                 self.found = None;
-                self.typed.clear();
+                self.top.typed.clear();
             }
             Some(&t) => {
                 let host = self.place.host.clone();
+                // 3.40.0: a code search is asked again (once); unreleased:
+                // the clones are looked for again, a failed fetch forgotten.
+                if self.code.as_ref().is_some_and(|c| c.t == t) {
+                    self.code = None;
+                }
+                if !matches!(self.clones, Load::Loading) {
+                    self.clones = Load::Idle;
+                }
+                self.fetch_failed.remove(&t);
                 if let Some(target) = self.target(t) {
                     self.repos
                         .drop_key(&Cache::<()>::key(&host, &target.slug(), None));
@@ -2926,11 +4167,11 @@ impl Source for ReposSource {
         }
     }
 
+    /// A tree's file at the tree's ref; 3.40.0: a code search hit at the
+    /// branch searched (its size not known: the call's cap stops a big
+    /// one).
     fn open_detail(&mut self, id: u64, wake: &Waker) {
-        let Some((t, size, path)) = self
-            .entry_of(id)
-            .map(|(t, _, e)| (t, e.size, e.path.clone()))
-        else {
+        let Some(f) = self.file_at(id) else {
             return;
         };
         if matches!(
@@ -2939,15 +4180,28 @@ impl Source for ReposSource {
         ) {
             return;
         }
-        if size > github::PREVIEW_MAX {
+        if let Some(size) = f.size.filter(|&s| s > github::PREVIEW_MAX) {
             self.previews
                 .insert(id, Load::Ready(Ok(Content::TooBig(size))));
             return;
         }
-        let (Some(gh), Some(tree)) = (self.gh(), self.tree_of(t).cloned()) else {
+        // Unreleased: a file a clone or a fetched copy found is read there
+        // (the lines the search gave are the preview's).
+        if let Some(l) = f.local.clone() {
+            self.previews.insert(id, Load::Loading);
+            let (tx, wake) = (self.tx.clone(), wake.clone());
+            let git = self.tools.git.clone();
+            std::thread::spawn(move || {
+                let r = local::read_file(git.as_deref(), &l, &f.path);
+                let _ = tx.send(Done::Preview(id, r));
+                wake();
+            });
+            return;
+        }
+        let Some(gh) = self.gh() else {
             return;
         };
-        let p = github::contents_path(&tree.owner, &tree.repo, &path, &tree.r#ref);
+        let p = github::contents_path(&f.owner, &f.repo, &f.path, &f.r#ref);
         self.previews.insert(id, Load::Loading);
         let (tx, wake) = (self.tx.clone(), wake.clone());
         std::thread::spawn(move || {
@@ -2979,36 +4233,67 @@ impl Source for ReposSource {
     }
 
     fn on_hide(&mut self) {
-        if let Some((_, c)) = &self.searching {
-            c.store(true, Ordering::Relaxed);
-        }
+        self.top.stop();
+        self.code_pause.stop();
     }
 
     fn copy_detail(&mut self, id: u64, wake: &Waker) -> Option<String> {
         self.copy_contents(id, wake)
     }
 
+    /// 3.40.0: a code search hit's opens at the first line holding what
+    /// matched.
     fn code_view(&self, id: u64) -> Option<CodeView> {
-        let (t, _, e) = self.entry_of(id)?;
+        let f = self.file_at(id)?;
         let Some(Load::Ready(Ok(Content::Text(text)))) = self.previews.get(&id) else {
             return None;
         };
         if text.is_empty() {
             return None;
         }
-        let tree = self.tree_of(t)?;
+        // Unreleased: the line a clone or a fetched copy gave, exactly.
+        let lines = text.lines().count().max(1) as u32;
+        let hit = f
+            .line
+            .filter(|&n| n <= lines)
+            .or_else(|| f.find.as_deref().and_then(|m| line_of(text, m)))
+            .unwrap_or(1);
         Some(CodeView {
-            file: e.path.clone(),
-            label: format!("{}/{}", tree.slug(), e.path),
+            file: f.path.clone(),
+            label: format!("{}/{}", f.slug(), f.path),
             first: 1,
             lines: text.lines().count().max(1),
-            hit: 1,
+            hit,
             link: self.raw_link(id),
         })
     }
 
+    fn row_spans(
+        &self,
+        id: u64,
+        _text: &str,
+        _hint: &str,
+        room: usize,
+    ) -> Option<(Vec<Span>, Vec<Span>)> {
+        let (_, hit, _) = self.hit_of(id)?;
+        let (dir, name) = match hit.path.rsplit_once('/') {
+            Some((d, n)) => (format!("{d}/"), n.to_string()),
+            None => (String::new(), hit.path.clone()),
+        };
+        let mut text = Vec::new();
+        if !dir.is_empty() {
+            text.push(Span::dim(dir));
+        }
+        text.push(Span::plain(name));
+        let hint = match hit.first_line() {
+            Some((line, mark)) => marked_spans(&line, mark, room),
+            None => vec![Span::dim("(its path matched)")],
+        };
+        Some((text, hint))
+    }
+
     fn detail_keys(&self, id: u64) -> Vec<String> {
-        if self.entry_of(id).is_none() {
+        if self.file_at(id).is_none() {
             return Vec::new();
         }
         vec![

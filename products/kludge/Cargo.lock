@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aalpaca-gguf"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-kernels-portable",
  "bytemuck",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-kernels-metal"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-kernels-portable"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "bytemuck",
  "half",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-lite"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-gguf",
  "aalpaca-kernels-metal",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-quant"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-gguf",
  "aalpaca-kernels-portable",
@@ -65,14 +65,14 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-sample"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "aalpaca-tensor"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-kernels-portable",
  "bytemuck",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-tokenize"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-gguf",
  "regex",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agent-azure-oauth"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "kludge-agents",
  "kludge-config",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-lite",
  "fastembed",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "crossterm",
  "edtui",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "klug-paths",
  "serde",
@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "age",
  "arboard",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "dirs 5.0.1",
  "kludge-log",
@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-ipc"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "bincode",
  "crossterm",
@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-kg"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "ignore",
  "kludge-config",
@@ -2764,11 +2764,11 @@ dependencies = [
 
 [[package]]
 name = "kludge-log"
-version = "8.10.2"
+version = "8.11.1"
 
 [[package]]
 name = "kludge-lsp"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "async-lsp",
  "futures",
@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-oauth"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-profiles"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "regex",
  "serde",
@@ -2798,14 +2798,14 @@ dependencies = [
 
 [[package]]
 name = "kludge-sigv4"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "kludge-storage"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "age",
  "dbus",
@@ -2822,7 +2822,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "crossterm",
  "kludge-config",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-cloud"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2857,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2896,7 +2896,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "aalpaca-lite",
  "arboard",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2969,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-notes"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "chrono",
  "crossterm",
@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-settings"
-version = "8.10.2"
+version = "8.11.1"
 dependencies = [
  "arboard",
  "crossterm",

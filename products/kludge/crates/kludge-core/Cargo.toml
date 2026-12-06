@@ -64,8 +64,8 @@ kludge-agents       = { path = "../kludge-agents", default-features = false }
 kludge-kg           = { path = "../kludge-kg" }
 kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
 # 8.8.0: where the data dir, the socket and the logs are (`~/.klugutils/
-# data/kludge` once it exists, else `~/.kludge`) - klugutils' shared
-# crate, one copy of the rules every product follows. libc and sha2 only.
+# data/kludge`) - klugutils' shared crate, one copy of the rules every
+# product follows. libc and sha2 only.
 klug-paths = { path = "../../../../shared/klug-paths" }
 
 # External

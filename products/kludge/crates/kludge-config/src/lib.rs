@@ -1803,9 +1803,8 @@ impl Default for BundledEmbedConfig {
 
 impl BundledEmbedConfig {
     /// Resolve `model_dir` against `$KLUDGE_MODELS_DIR` → `models/` in
-    /// the data dir (8.8.0, klug-paths: `~/.klugutils/data/kludge/models`
-    /// once that folder exists, else `~/.kludge/models`). Tilde expansion
-    /// handled here.
+    /// the data dir (klug-paths: `~/.klugutils/data/kludge/models`).
+    /// Tilde expansion handled here.
     pub fn resolved_model_dir(&self) -> PathBuf {
         if !self.model_dir.is_empty() {
             return expand_tilde(&self.model_dir);

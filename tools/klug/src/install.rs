@@ -185,6 +185,9 @@ pub fn show_plan(out: &mut dyn Write, plan: &Plan) -> Result<()> {
     for warning in &plan.warnings {
         writeln!(out, "  warning: {warning}").map_err(w)?;
     }
+    for (n, _) in &plan.unmoved {
+        writeln!(out, "  left alone: {}", crate::migrate::ended_line(n)).map_err(w)?;
+    }
     Ok(())
 }
 
@@ -472,6 +475,7 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
     }
     let plan = plan::make(ctx, &m, &reg, &only)?;
     show_plan(out, &plan)?;
+    crate::migrate::skip_unmoved(ctx, &plan.unmoved);
     ctx.run.borrow_mut().current(
         &plan
             .current
@@ -497,12 +501,16 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
         sum.next(crate::summary::NEXT_KEYRING, "./klug keyring");
         return Ok(1);
     }
+    let asked = grant::wanted(ctx, &m, &tenants);
     let grants = grant::begin(ctx, out, &m, &reg, &tenants);
     let mut env = installer_env(ctx, &m, &reg, false)?;
     if let Some(g) = &grants {
         env.extend(g.env());
     }
     let code = execute(ctx, out, &m, &reg, &plan, &command, &env, grants.as_ref());
+    // The products this run installed: a program their installers didn't
+    // send, or a run with no terminal (the ending names `klug grant --fix`).
+    grant::settle(ctx, out, &m, &reg, &tenants, grants.as_ref(), !asked);
     drop(grants);
     // An install that ends untrusted is not finished (grant-once.md).
     crate::privacy::after_run(ctx, out);
@@ -768,18 +776,10 @@ pub fn adopt(ctx: &Ctx, out: &mut dyn Write, only: &[String]) -> Result<i32> {
             None => writeln!(out, "  {n}: not installed, nothing to adopt").map_err(w)?,
             Some(v) if v != t.pin() => {
                 refused = true;
-                // Still in its old folder: migrate's --migrate upgrades it
-                // and moves the folder in one step.
-                let how = match layout::layout(ctx, n).map(|l| (l.present(), l.new)) {
-                    Some((olds, new)) if !olds.is_empty() => format!(
-                        "`klug migrate` upgrades it and moves {} into {}",
-                        olds.iter()
-                            .map(|p| tilde(p, &ctx.home))
-                            .collect::<Vec<_>>()
-                            .join(" + "),
-                        tilde(&new, &ctx.home)
-                    ),
-                    _ => format!("`klug install {n}` installs the pin"),
+                // Still in its old folder: moving it ended (src/migrate.rs).
+                let how = match crate::migrate::unmoved(ctx, n) {
+                    Some(_) => crate::migrate::ended_line(n),
+                    None => format!("`klug install {n}` installs the pin"),
                 };
                 writeln!(
                     out,

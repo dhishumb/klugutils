@@ -50,7 +50,7 @@ auto_keep = 8                # automatic profiles kept (the oldest go; a profile
 
 [info]
 command = ""                 # `info` (alt+i) shows this command's output on the sheet, one "label<TAB>value" row per line
-refresh_ms = 2000            # and runs it again this often while the sheet is open (0: once)
+refresh_ms = 1000            # and runs it again this often while the sheet is open (0: once)
 
 # Rules are checked in order, yours before the built-in ones (System
 # Settings, Calculator, Archive Utility, Installer, Digital Color Meter and

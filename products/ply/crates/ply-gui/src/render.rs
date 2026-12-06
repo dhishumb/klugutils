@@ -736,6 +736,10 @@ pub struct PaneRender<'a> {
     pub id: PaneId,
     /// Cell-space rect within the window grid.
     pub cell_rect: ply_mux::Rect,
+    /// The tiled slot the pane shows in: `cell_rect` plus the title bars
+    /// of its stack, if it heads one. The dividers go round slots, not
+    /// round a stack's content alone. A float's is its `cell_rect`.
+    pub slot_rect: ply_mux::Rect,
     pub term: &'a ply_term::Term,
     pub selection: Option<&'a Selection>,
     pub is_focused: bool,
@@ -757,6 +761,8 @@ pub struct PaneRender<'a> {
 pub struct TabLabel {
     pub name: String,
     pub active: bool,
+    /// Its most urgent pane mark (`marks`), drawn after the name.
+    pub mark: Option<ply_protocol::Mark>,
 }
 
 /// A collapsed stack member's one-row title bar.
@@ -802,6 +808,9 @@ pub struct WindowRender<'a> {
     /// With `tab_bar = "sidebar"`: the ⌘t / ⌘s group's sessions ▸ tabs
     /// list down the left edge.
     pub sidebar: Option<SidebarOverlay<'a>>,
+    /// Every pane mark in every session, counted (`marks::Tally::parts`):
+    /// the corner badge shows them, whatever the bar.
+    pub marks: &'a [(String, ply_protocol::Mark)],
 }
 
 /// One line of the sidebar's tree.
@@ -819,6 +828,8 @@ pub struct SidebarItem<'a> {
     /// The row's name being edited in place: the field's text and its
     /// cursor (a byte offset).
     pub edit: Option<(&'a str, usize)>,
+    /// A tab's mark, a session's count (`sidebar::Row::marks`).
+    pub marks: &'a [(String, ply_protocol::Mark)],
 }
 
 /// The tab sidebar (`sidebar.rs`): a panel floating over the grid's top
@@ -1745,9 +1756,6 @@ impl Renderer {
         let mut t_panes_us = 0u64;
         let mut t_overlays_us = 0u64;
 
-        let multi = panes.len() > 1;
-        let pane_total = panes.len();
-
         // ---- Pre-pass: bucket decoded images by pane, sort by z so the
         // draw order below is back-to-front, and compute the cell rect
         // each image covers. `update_pane` reads the coverage map so
@@ -1803,19 +1811,36 @@ impl Renderer {
             }
         }
 
-        // ---- Pass 1: update each pane's buffer + collect bg rects + borders.
+        // ---- Pass 1: update each pane's buffer + collect bg rects, then
+        // the dividers between the tiled panes, then the floats (their
+        // opaque canvas and frame go over the dividers).
         let t_panes = std::time::Instant::now();
-        for pr in panes {
-            let pane_coverage = coverage.get(&pr.id);
-            self.update_pane(
-                pr,
-                &win,
-                window_focused,
-                blink_on,
-                multi,
-                pane_total,
-                pane_coverage,
-            );
+        let slots: Vec<[f32; 4]> = panes
+            .iter()
+            .filter(|p| !p.floating)
+            .map(|p| self.px_rect(p.slot_rect))
+            .collect();
+        let tiled_px = bounding(&slots);
+        let win_w = self.config.width as f32;
+        for floating in [false, true] {
+            for pr in panes.iter().filter(|p| p.floating == floating) {
+                let bleed = if floating {
+                    [0.0; 2]
+                } else {
+                    edge_bleed(self.px_rect(pr.cell_rect), tiled_px, win_w)
+                };
+                self.update_pane(
+                    pr,
+                    &win,
+                    window_focused,
+                    blink_on,
+                    bleed,
+                    coverage.get(&pr.id),
+                );
+            }
+            if !floating {
+                self.push_dividers(panes, &slots, window_focused);
+            }
         }
         for pr in panes {
             self.push_cursor_overlay(pr, window_focused, blink_on);
@@ -1890,7 +1915,7 @@ impl Renderer {
                 h,
             ]
         });
-        let badge_rect = badge.as_ref().map(|(text, _)| {
+        let badge_rect = badge.as_ref().map(|(text, _, _)| {
             // One cell of pill either side of the text.
             let w = (text.chars().count() + 2) as f32 * self.cell_width;
             let h = self.line_height + self.padding;
@@ -2081,8 +2106,9 @@ impl Renderer {
             let pad_px = TAB_PAD as f32 * self.cell_width;
             let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
             if let Some(range) = &st.session {
-                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
-                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                let (col, len) = st.cols(range);
+                let x = x0 + (col as f32) * self.cell_width - pad_px;
+                let w = (len as f32) * self.cell_width + pad_px * 2.0;
                 push_pill(
                     &mut self.rects,
                     x,
@@ -2113,8 +2139,9 @@ impl Renderer {
                 );
             }
             for (range, accent_chip) in &st.chips {
-                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
-                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                let (col, len) = st.cols(range);
+                let x = x0 + (col as f32) * self.cell_width - pad_px;
+                let w = (len as f32) * self.cell_width + pad_px * 2.0;
                 let color = if *accent_chip {
                     self.theme.border_active
                 } else {
@@ -2160,12 +2187,17 @@ impl Renderer {
                     Some(self.config.width as f32 - x0 - self.padding),
                     Some(self.line_height),
                 );
+                let mark_attrs = |c: [u8; 3]| {
+                    base.color(Color::rgb(c[0], c[1], c[2]))
+                        .weight(Weight::BOLD)
+                };
                 let spans_iter = st.spans.iter().map(|(r, kind)| {
                     let attrs = match kind {
                         0 => inactive_attrs,
                         1 => active_attrs,
                         2 => sep_attrs,
                         4 => notice_attrs,
+                        5..=7 => mark_attrs(mark_rgb(&self.theme, *kind - 5)),
                         _ => meta_attrs,
                     };
                     (&st.text[r.clone()], attrs)
@@ -2922,6 +2954,12 @@ impl Renderer {
                     base.color(Color::rgba(fg[0], fg[1], fg[2], 0x80)),
                     base.color(rgb(fg)),
                     base.color(rgb(self.theme.ansi[2])).weight(Weight::BOLD),
+                    base.color(rgb(mark_rgb(&self.theme, 0)))
+                        .weight(Weight::BOLD),
+                    base.color(rgb(mark_rgb(&self.theme, 1)))
+                        .weight(Weight::BOLD),
+                    base.color(rgb(mark_rgb(&self.theme, 2)))
+                        .weight(Weight::BOLD),
                 ];
                 self.sidebar_buffer.set_size(
                     &mut self.font_system,
@@ -2933,7 +2971,7 @@ impl Renderer {
                 let spans_iter = st
                     .spans
                     .iter()
-                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(3)]));
+                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(6)]));
                 self.sidebar_buffer.set_rich_text(
                     &mut self.font_system,
                     spans_iter,
@@ -3098,12 +3136,13 @@ impl Renderer {
 
         // ---- The hidden bar's badge: the sticky key mode on the accent
         // and SYNC on grey, the strip's own chips, bottom-right.
-        if let (Some((text, chips)), Some([x, y, _, h])) = (badge.as_ref(), badge_rect) {
+        if let (Some((text, chips, marks)), Some([x, y, _, h])) = (badge.as_ref(), badge_rect) {
             let accent = self.scale_factor.max(1.0).round();
             let text_left = x + self.cell_width;
             let pill_y = y + ((h - self.line_height) * 0.5).floor();
             let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
-            let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::with_capacity(4);
+            // 0 on grey, 1 on the accent, 2 / 3 / 4 a ✓ / ✗ / • mark.
+            let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::with_capacity(8);
             let mut at = 0;
             for (range, on_accent) in chips {
                 let col = text[..range.start].chars().count();
@@ -3122,13 +3161,27 @@ impl Renderer {
                     },
                 );
                 if range.start > at {
-                    spans.push((at..range.start, false));
+                    spans.push((at..range.start, 0));
                 }
-                spans.push((range.clone(), *on_accent));
+                // The marks chip: each count in its own colour.
+                let mut inner = range.start;
+                for (r, m) in marks
+                    .iter()
+                    .filter(|(r, _)| r.start >= range.start && r.end <= range.end)
+                {
+                    if r.start > inner {
+                        spans.push((inner..r.start, 0));
+                    }
+                    spans.push((r.clone(), mark_kind(*m, 2)));
+                    inner = r.end;
+                }
+                if range.end > inner {
+                    spans.push((inner..range.end, u8::from(*on_accent)));
+                }
                 at = range.end;
             }
             let mut key = text.clone();
-            key.extend(chips.iter().map(|(_, a)| if *a { '1' } else { '0' }));
+            key.extend(spans.iter().map(|(_, k)| char::from(b'0' + k)));
             if self.badge_last != key {
                 let base = Attrs::new().family(fam(&self.family)).weight(Weight::BOLD);
                 let on_accent = base.color(Color::rgb(
@@ -3146,9 +3199,18 @@ impl Renderer {
                     Some((text.chars().count() + 1) as f32 * self.cell_width),
                     Some(self.line_height),
                 );
-                let spans_iter = spans
-                    .iter()
-                    .map(|(r, a)| (&text[r.clone()], if *a { on_accent } else { on_grey }));
+                let theme = &self.theme;
+                let spans_iter = spans.iter().map(|(r, k)| {
+                    let attrs = match k {
+                        0 => on_grey,
+                        1 => on_accent,
+                        _ => {
+                            let c = mark_rgb(theme, k - 2);
+                            base.color(Color::rgb(c[0], c[1], c[2]))
+                        }
+                    };
+                    (&text[r.clone()], attrs)
+                });
                 self.badge_buffer.set_rich_text(
                     &mut self.font_system,
                     spans_iter,
@@ -3649,44 +3711,23 @@ impl Renderer {
             });
         }
 
-        // Bell flash: paint a thick border accent for ~120ms after a BEL.
+        // Bell flash: paint a thick border accent for ~120ms after a BEL,
+        // on the window's edges, so it shows with a lone pane too (which
+        // has no lines of its own) and along the edges dividers never
+        // run.
         if bell_flash {
             let t = (self.scale_factor * 4.0).max(4.0).round();
-            let w = self.config.width as f32;
-            let h = self.config.height as f32;
-            let c = self.theme.border_active;
-            self.rects.push(Rect {
-                x: 0.0,
-                y: 0.0,
-                w,
-                h: t,
-                color: c,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: 0.0,
-                y: h - t,
-                w,
-                h: t,
-                color: c,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: 0.0,
-                y: 0.0,
-                w: t,
-                h,
-                color: c,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: w - t,
-                y: 0.0,
-                w: t,
-                h,
-                color: c,
-                ..Default::default()
-            });
+            let win = (self.config.width as f32, self.config.height as f32);
+            for [x, y, w, h] in bell_flash_border(win, t) {
+                self.rects.push(Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color: self.theme.border_active,
+                    ..Default::default()
+                });
+            }
         }
 
         self.viewport.update(
@@ -4101,15 +4142,64 @@ impl Renderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A cell rect in window px.
+    fn px_rect(&self, r: ply_mux::Rect) -> [f32; 4] {
+        [
+            r.x as f32 * self.cell_width + self.padding,
+            r.y as f32 * self.line_height + self.grid_top(),
+            r.w as f32 * self.cell_width,
+            r.h as f32 * self.line_height,
+        ]
+    }
+
+    /// The lines between the tiled panes (`pane_dividers`); `slots` are
+    /// their slots in px, in the order the tiled panes appear in `panes`.
+    fn push_dividers(&mut self, panes: &[PaneRender], slots: &[[f32; 4]], window_focused: bool) {
+        let focused = panes
+            .iter()
+            .filter(|p| !p.floating)
+            .position(|p| p.is_focused)
+            .filter(|_| window_focused);
+        let chrome = self.chrome();
+        let area = [
+            0.0,
+            chrome.top_reserve(),
+            chrome.width,
+            chrome.height - chrome.top_reserve() - chrome.bottom_reserve(),
+        ];
+        let t = self.scale_factor.max(1.0).round();
+        // Two rows long: enough to catch the eye, short enough to read
+        // as a corner rather than a line.
+        let brackets = Brackets {
+            len: (self.line_height * 2.0).round(),
+            ruled: [
+                chrome.tab_bar == TabBar::Top,
+                chrome.tab_bar == TabBar::Bottom,
+            ],
+        };
+        for s in pane_dividers(slots, focused, area, t, brackets) {
+            let [x, y, w, h] = s.rect;
+            self.rects.push(Rect {
+                x,
+                y,
+                w,
+                h,
+                color: match s.edge {
+                    PaneEdge::Active => self.theme.border_active,
+                    PaneEdge::Inactive => self.theme.border_inactive,
+                },
+                ..Default::default()
+            });
+        }
+    }
+
     fn update_pane(
         &mut self,
         pr: &PaneRender,
         win: &WindowRender,
         window_focused: bool,
         _blink_on: bool,
-        multi: bool,
-        pane_total: usize,
+        bleed: [f32; 2],
         coverage: Option<&std::collections::HashSet<(u16, u16)>>,
     ) {
         let pane_w_px = pr.cell_rect.w as f32 * self.cell_width;
@@ -4175,11 +4265,8 @@ impl Renderer {
         state.last_pane_w_px = pane_w_px;
         let _ = pane_h_px;
 
-        // ---- Border + label strip. We draw the border for every pane (a
-        // single muted line when unfocused / single-pane, a brighter accent
-        // when this pane is the focus). On the focused pane we also paint a
-        // 1-cell-tall label strip showing the session + pane index so the
-        // user always knows what they're looking at.
+        // ---- A float's canvas and frame. Tiled panes have no frame of
+        // their own: the lines between them are `push_dividers`'.
         let draw_focus_label = pr.is_focused && window_focused;
         if pr.floating {
             // Opaque canvas so whatever is underneath doesn't show through.
@@ -4191,8 +4278,6 @@ impl Renderer {
                 color: self.theme.bg,
                 alpha: 1.0,
             });
-        }
-        if multi || draw_focus_label || pr.floating {
             let color = if draw_focus_label {
                 self.theme.border_active
             } else {
@@ -4212,10 +4297,8 @@ impl Renderer {
             }
         }
         // Per-pane labels live in the global title strip; nothing to draw on
-        // the pane itself beyond the border. (See `draw_title_strip` below.)
+        // the pane itself. (See `draw_title_strip` below.)
         let _ = win;
-        let _ = pane_total;
-        let _ = draw_focus_label;
 
         // ---- Per-row processing: push rects always, build text + reshape
         // only for rows whose hash changed. Reshape work (set_rich_text +
@@ -4240,6 +4323,9 @@ impl Renderer {
                     Some(rev) => {
                         let mut k = fnv_mix(0xcbf29ce484222325, rev);
                         k = fnv_mix(k, pane_w_px.to_bits() as u64);
+                        // The edge columns' run into the side padding.
+                        k = fnv_mix(k, bleed[0].to_bits() as u64);
+                        k = fnv_mix(k, bleed[1].to_bits() as u64);
                         k
                     }
                 }
@@ -4382,12 +4468,21 @@ impl Renderer {
 
                 let cell_w_px = self.cell_width * span_cells;
                 if effective_bg != self.theme.bg {
-                    let bleed = if dial_back() { 0.0 } else { 1.0 };
+                    let overlap = if dial_back() { 0.0 } else { 1.0 };
+                    // The program's own background (not a selection or a
+                    // match) runs on to the window's edge: `edge_bleed`.
+                    let own = highlight.is_none() && !is_selected;
+                    let left = if own && col == 0 { bleed[0] } else { 0.0 };
+                    let right = if own && col + span_cells as u16 >= cols {
+                        bleed[1].max(overlap)
+                    } else {
+                        overlap
+                    };
                     self.rects.push(Rect {
-                        x: cell_x,
+                        x: cell_x - left,
                         y: cell_y,
-                        w: cell_w_px + bleed,
-                        h: self.line_height + bleed,
+                        w: left + cell_w_px + right,
+                        h: self.line_height + overlap,
                         color: effective_bg,
                         ..Default::default()
                     });
@@ -4646,6 +4741,25 @@ fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, 
 /// taller than that.
 /// Cells of padding inside each strip pill, either side of its label.
 const TAB_PAD: usize = 1;
+/// A mark's span kind: `base` for ✓, `base + 1` for ✗, `base + 2` for •.
+fn mark_kind(m: ply_protocol::Mark, base: u8) -> u8 {
+    base + match m {
+        ply_protocol::Mark::Done => 0,
+        ply_protocol::Mark::Failed => 1,
+        ply_protocol::Mark::Attention => 2,
+    }
+}
+
+/// A mark's colour (`mark_kind` less its base): the theme's green, red
+/// and yellow, so it reads with the rest of the palette.
+fn mark_rgb(theme: &ThemeColors, which: u8) -> [u8; 3] {
+    match which {
+        0 => theme.ansi[2],
+        1 => theme.ansi[1],
+        _ => theme.ansi[3],
+    }
+}
+
 /// Spaces between two tabs in the strip.
 const TAB_GAP: usize = 1;
 /// A tab name longer than this is cut with `…`.
@@ -4686,10 +4800,10 @@ fn staged_tail(staged: &str) -> std::borrow::Cow<'_, str> {
 struct StripText {
     text: String,
     /// `(range, kind)`: 0 label-inactive, 1 label-active, 2 padding,
-    /// 3 meta, 4 notice.
+    /// 3 meta, 4 notice, 5 / 6 / 7 a tab's ✓ / ✗ / • mark.
     spans: Vec<(std::ops::Range<usize>, u8)>,
     /// Tab labels: `(range, active, hit-box key)`, the key being the
-    /// tab's index.
+    /// tab's index. The range takes in the tab's mark.
     tabs: Vec<(std::ops::Range<usize>, bool, String)>,
     session: Option<std::ops::Range<usize>>,
     /// Status chips: `(range, on the accent)`.
@@ -4697,6 +4811,16 @@ struct StripText {
 }
 
 impl StripText {
+    /// `range` as columns: where it starts and how wide it is. Ranges
+    /// are bytes, and a tab's mark (or a cut name's `…`) is one column
+    /// of three bytes.
+    fn cols(&self, range: &std::ops::Range<usize>) -> (usize, usize) {
+        (
+            self.text[..range.start].chars().count(),
+            self.text[range.clone()].chars().count(),
+        )
+    }
+
     /// Append `s` as one span of `kind`; returns its range.
     fn push(&mut self, s: &str, kind: u8) -> std::ops::Range<usize> {
         let start = self.text.len();
@@ -4744,11 +4868,17 @@ fn compose_strip(win: &WindowRender, meta: &str) -> StripText {
         } else {
             s.name.clone()
         };
-        let r = st.push(
-            &truncate_chars(&label, TAB_NAME_MAX),
-            if s.active { 1 } else { 0 },
-        );
-        st.tabs.push((r, s.active, i.to_string()));
+        let kind = if s.active { 1 } else { 0 };
+        let r = st.push(&truncate_chars(&label, TAB_NAME_MAX), kind);
+        // What happened there while nobody looked, inside the pill.
+        let end = match s.mark {
+            Some(m) => {
+                st.push(" ", kind);
+                st.push(crate::marks::symbol(m), mark_kind(m, 5)).end
+            }
+            None => r.end,
+        };
+        st.tabs.push((r.start..end, s.active, i.to_string()));
         st.push(&pad, 2);
     }
     // Fallback when daemon hasn't replied yet: show the current
@@ -4827,8 +4957,9 @@ fn strip_tab_bounds(
     st.tabs
         .iter()
         .map(|(range, _, key)| {
-            let x = x0 + range.start as f32 * cw - pad_px;
-            let w = range.len() as f32 * cw + pad_px * 2.0;
+            let (col, len) = st.cols(range);
+            let x = x0 + col as f32 * cw - pad_px;
+            let w = len as f32 * cw + pad_px * 2.0;
             (key.clone(), [x, y, w, h])
         })
         .collect()
@@ -4937,37 +5068,60 @@ fn compose_popup(win: &WindowRender, tab_bar: TabBar) -> Option<PopupText> {
     Some(p)
 }
 
-/// The badge a hidden bar puts in the bottom-right corner: the sticky
-/// key mode you are in (keys repeat until Esc, so it matters that you
-/// know), and SYNC (every keystroke goes to every pane of the tab).
-/// `(text, chips)` with each chip's byte range and whether it takes the
-/// accent; `None` when there is neither, or the bar shows them itself.
-type Badge = (String, Vec<(std::ops::Range<usize>, bool)>);
+/// The badge in the bottom-right corner. With the bar hidden: the
+/// sticky key mode you are in (keys repeat until Esc, so it matters that
+/// you know), and SYNC (every keystroke goes to every pane of the tab).
+/// Whatever the bar: the pane marks of every session, counted ("✗ 2✓"),
+/// the one place a window shows what finished in a session it isn't on.
+/// `(text, chips, marks)`: each chip's byte range and whether it takes
+/// the accent, and each mark's range in the marks chip; `None` when
+/// there is nothing to show.
+type Badge = (
+    String,
+    Vec<(std::ops::Range<usize>, bool)>,
+    Vec<(std::ops::Range<usize>, ply_protocol::Mark)>,
+);
 
 fn compose_badge(win: &WindowRender, tab_bar: TabBar) -> Option<Badge> {
-    if tab_bar.strip() {
-        return None;
-    }
-    let mode = win.key_mode.filter(|_| win.sticky_mode);
-    if mode.is_none() && !win.sync {
+    let hidden = !tab_bar.strip();
+    let mode = win.key_mode.filter(|_| win.sticky_mode && hidden);
+    let sync = win.sync && hidden;
+    if mode.is_none() && !sync && win.marks.is_empty() {
         return None;
     }
     let mut text = String::new();
     let mut chips = Vec::new();
-    for (label, accent) in [
-        (mode.map(str::to_uppercase), true),
-        (win.sync.then(|| "SYNC".to_string()), false),
-    ] {
-        let Some(label) = label else { continue };
+    // Pills reach a cell past their label each side.
+    let gap = |text: &mut String| {
         if !text.is_empty() {
-            // Pills reach a cell past their label each side.
             text.push_str("   ");
         }
+    };
+    for (label, accent) in [
+        (mode.map(str::to_uppercase), true),
+        (sync.then(|| "SYNC".to_string()), false),
+    ] {
+        let Some(label) = label else { continue };
+        gap(&mut text);
         let start = text.len();
         text.push_str(&label);
         chips.push((start..text.len(), accent));
     }
-    Some((text, chips))
+    let mut marks = Vec::new();
+    if !win.marks.is_empty() {
+        gap(&mut text);
+        let start = text.len();
+        for (i, (part, m)) in win.marks.iter().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            let at = text.len();
+            text.push_str(part);
+            marks.push((at..text.len(), *m));
+        }
+        chips.push((start..text.len(), false));
+    }
+    Some((text, chips, marks))
 }
 
 /// Columns of text the tab sidebar takes: as wide as its longest row,
@@ -5001,7 +5155,8 @@ struct SidebarGeom {
 #[derive(Debug)]
 struct SidebarText {
     text: String,
-    /// `(range, kind)`: 0 accent bold, 1 dim, 2 text, 3 session.
+    /// `(range, kind)`: 0 accent bold, 1 dim, 2 text, 3 session, 4 / 5 /
+    /// 6 a ✓ / ✗ / • mark.
     spans: Vec<(std::ops::Range<usize>, u8)>,
     /// The highlighted row's line.
     select_line: Option<usize>,
@@ -5085,8 +5240,17 @@ fn sidebar_tab_label(tab: usize, name: &str) -> String {
 /// space.
 const SIDEBAR_GUTTER: usize = 3;
 
-/// Columns a row wants: its name, and its program or "saved" two cells
-/// off to the right.
+/// Columns a row's marks take after its name: a space, then each part
+/// with a space between. 0 for none.
+fn sidebar_marks_cols(it: &SidebarItem) -> usize {
+    if it.marks.is_empty() {
+        return 0;
+    }
+    it.marks.iter().map(|(s, _)| s.chars().count() + 1).sum()
+}
+
+/// Columns a row wants: its name and marks, and its program or "saved"
+/// two cells off to the right.
 fn sidebar_item_cols(it: &SidebarItem) -> usize {
     let right = |s: &str| {
         if s.is_empty() {
@@ -5095,12 +5259,13 @@ fn sidebar_item_cols(it: &SidebarItem) -> usize {
             2 + s.chars().count()
         }
     };
-    match it.tab {
-        None => it.name.chars().count() + right(if it.running { "" } else { "saved" }),
-        Some(t) => {
-            SIDEBAR_GUTTER + sidebar_tab_label(t, it.name).chars().count() + right(it.process)
+    sidebar_marks_cols(it)
+        + match it.tab {
+            None => it.name.chars().count() + right(if it.running { "" } else { "saved" }),
+            Some(t) => {
+                SIDEBAR_GUTTER + sidebar_tab_label(t, it.name).chars().count() + right(it.process)
+            }
         }
-    }
 }
 
 /// The text size the sidebar wants: as wide as its longest row (24 to
@@ -5139,9 +5304,10 @@ fn edit_window(text: &str, cursor: usize, room: usize) -> (String, usize) {
 }
 
 /// One row of the tree at `cols`. A tab: the gutter (`●` on the current
-/// tab), its number and name, and its program right-aligned and dim; the
-/// name is cut before the program is. A session: its name, and "saved"
-/// at the right when it isn't running. An edit field replaces the name.
+/// tab), its number and name, its mark, and its program right-aligned
+/// and dim; the name is cut before the program is. A session: its name,
+/// its marks counted, and "saved" at the right when it isn't running.
+/// The marks are never cut. An edit field replaces the name.
 /// Returns the line and, for an edit field, the cursor's byte in it.
 fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
     let fit = |s: &str, n: usize| truncate_chars(s, n).into_owned();
@@ -5172,6 +5338,8 @@ fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
         None => (it.name.to_string(), if it.running { "" } else { "saved" }),
     };
     let label_n = label.chars().count();
+    let marks_n = sidebar_marks_cols(it);
+    let avail = avail.saturating_sub(marks_n);
     // The program keeps what the label doesn't need, down to a cell or
     // two of name; past that the program is cut too, then dropped.
     let keep = label_n.min(match it.tab {
@@ -5198,6 +5366,10 @@ fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
             line.push((rest.to_string(), rk));
         }
         None => line.push((label.clone(), if it.current { 0 } else { 3 })),
+    }
+    for (part, m) in it.marks {
+        line.push((" ".to_string(), 1));
+        line.push((part.clone(), mark_kind(*m, 4)));
     }
     if right_n > 0 {
         let pad = avail.saturating_sub(label.chars().count() + right_n);
@@ -5573,12 +5745,13 @@ impl Chrome {
     }
 }
 
-/// A pane's border: four `t`-thick edges just outside its cell rect
-/// `[x, y, w, h]` (top, bottom, left, right), kept inside the window. With
-/// no top / bottom padding the outside of a pane on the window's edge is
-/// off screen, and a border there would simply vanish; that edge is drawn
-/// on the pane's own first (or last) pixel row or column instead, so the
-/// panes stay told apart without giving up a row for it.
+/// A float's border: four `t`-thick edges just outside its cell rect
+/// `[x, y, w, h]` (top, bottom, left, right), kept inside the window. A
+/// float on the window's edge with no top / bottom padding has its
+/// outside off screen; that edge is drawn on the float's own first (or
+/// last) pixel row or column instead. Tiled panes don't use this: two
+/// neighbours' frames ran side by side into one doubled line, see
+/// `pane_dividers`.
 fn pane_border(cell_rect: [f32; 4], t: f32, win: (f32, f32)) -> [[f32; 4]; 4] {
     let [x, y, w, h] = cell_rect;
     let x0 = (x - t).max(0.0);
@@ -5591,6 +5764,225 @@ fn pane_border(cell_rect: [f32; 4], t: f32, win: (f32, f32)) -> [[f32; 4]; 4] {
         [x0, y1 - t, bw, t],
         [x0, y0, t, bh],
         [x1 - t, y0, t, bh],
+    ]
+}
+
+/// Which colour a line between panes takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneEdge {
+    /// The accent: it touches the pane with the keyboard, in a focused
+    /// window.
+    Active,
+    /// The muted line everywhere else.
+    Inactive,
+}
+
+/// One `[x, y, w, h]` rect of the lines between tiled panes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stroke {
+    rect: [f32; 4],
+    edge: PaneEdge,
+}
+
+/// The focus brackets of `pane_dividers`: `len` px long, and none along
+/// a `ruled` edge of the area (top, bottom): one a tab strip's hairline
+/// already runs along, where an accent bracket would lie right beside it.
+#[derive(Debug, Clone, Copy)]
+struct Brackets {
+    len: f32,
+    ruled: [bool; 2],
+}
+
+/// The lines between tiled panes: one `t`-thick divider on each shared
+/// edge, centred on it, on whole pixels. `panes` are the tiled slots in
+/// px (a stack's slot includes its title bars), `focused` the one with
+/// the keyboard when the window has focus, `area` the part of the
+/// window the grid owns (the window less the tab strip and banner).
+///
+/// Panes tile with no gap, so a frame round each pane put two lines side
+/// by side on every shared edge (a 2`t` band, the accent on the wrong
+/// pane's side of it) and a third line a padding's width inside the
+/// window's edge, next to the window manager's own: the doubled look.
+/// Here the window's edge is the only line there, and a divider meeting
+/// it runs on to it through the padding.
+///
+/// The focused pane colours the divider along its own sides with the
+/// accent, exactly as far as each side goes, drawn over the muted rest.
+/// Two panes sharing one divider would light it alike, so where a
+/// focused side meets the window's edge an accent bracket (`Brackets`)
+/// runs from the divider's end along that edge, into the focused pane:
+/// it says which side the focus is on without a second line beside the
+/// first. A lone pane has nothing to divide, and gets nothing.
+fn pane_dividers(
+    panes: &[[f32; 4]],
+    focused: Option<usize>,
+    area: [f32; 4],
+    t: f32,
+    brackets: Brackets,
+) -> Vec<Stroke> {
+    const EPS: f32 = 0.5;
+    if panes.len() < 2 {
+        return Vec::new();
+    }
+    let near = |a: f32, b: f32| (a - b).abs() < EPS;
+    let [left, top, gw, gh] = bounding(panes);
+    let (right, bottom) = (left + gw, top + gh);
+    let [ax, ay, aw, ah] = area;
+    let (ax0, ay0, ax1, ay1) = (ax.round(), ay.round(), (ax + aw).round(), (ay + ah).round());
+    // Where a `t` line centred on the pane boundary `v` starts.
+    let snap = |v: f32| (v - t / 2.0).round();
+    // A divider from boundary `lo` to `hi` along one axis: from the
+    // dividers it meets (covering the joint), or from the area's edge
+    // where it reaches the grid's.
+    let span = |lo: f32, hi: f32, min: f32, max: f32, edge0: f32, edge1: f32| {
+        let s = if near(lo, min) { edge0 } else { snap(lo) };
+        let e = if near(hi, max) { edge1 } else { snap(hi) + t };
+        (s, (e - s).max(0.0))
+    };
+    let mut out = Vec::new();
+    for (i, a) in panes.iter().enumerate() {
+        for (j, b) in panes.iter().enumerate() {
+            let edge = if focused == Some(i) || focused == Some(j) {
+                PaneEdge::Active
+            } else {
+                PaneEdge::Inactive
+            };
+            // `a` left of `b`: a vertical divider where their rows meet.
+            if near(a[0] + a[2], b[0]) {
+                let (lo, hi) = (a[1].max(b[1]), (a[1] + a[3]).min(b[1] + b[3]));
+                if hi - lo >= EPS {
+                    let (y, h) = span(lo, hi, top, bottom, ay0, ay1);
+                    out.push(Stroke {
+                        rect: [snap(b[0]), y, t, h],
+                        edge,
+                    });
+                }
+            }
+            // `a` above `b`: a horizontal one where their columns meet.
+            if near(a[1] + a[3], b[1]) {
+                let (lo, hi) = (a[0].max(b[0]), (a[0] + a[2]).min(b[0] + b[2]));
+                if hi - lo >= EPS {
+                    let (x, w) = span(lo, hi, left, right, ax0, ax1);
+                    out.push(Stroke {
+                        rect: [x, snap(b[1]), w, t],
+                        edge,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(f) = focused.and_then(|i| panes.get(i)) {
+        let [x, y, w, h] = *f;
+        let (on_l, on_t) = (near(x, left), near(y, top));
+        let (on_r, on_b) = (near(x + w, right), near(y + h, bottom));
+        // A side on the window's edge gets a bracket at each end where it
+        // meets a divider, along the edge, as long as `tick` or half the
+        // side, whichever is shorter.
+        let along = |lo: f32, hi: f32, lo_div: bool, hi_div: bool, len: f32| {
+            let mut v = Vec::new();
+            let len = len.min(((hi - lo) / 2.0).floor()).max(0.0);
+            if lo_div {
+                v.push((snap(lo), len));
+            }
+            if hi_div {
+                v.push((snap(hi) + t - len, len));
+            }
+            v
+        };
+        let mut ticks = Vec::new();
+        let tick = brackets.len;
+        let [ruled_t, ruled_b] = brackets.ruled;
+        if on_t && !ruled_t {
+            for (s, l) in along(x, x + w, !on_l, !on_r, tick) {
+                ticks.push([s, ay0, l, t]);
+            }
+        }
+        if on_b && !ruled_b {
+            for (s, l) in along(x, x + w, !on_l, !on_r, tick) {
+                ticks.push([s, ay1 - t, l, t]);
+            }
+        }
+        if on_l {
+            for (s, l) in along(y, y + h, !on_t, !on_b, tick) {
+                ticks.push([ax0, s, t, l]);
+            }
+        }
+        if on_r {
+            for (s, l) in along(y, y + h, !on_t, !on_b, tick) {
+                ticks.push([ax1 - t, s, t, l]);
+            }
+        }
+        out.extend(
+            ticks
+                .into_iter()
+                .filter(|r| r[2] > 0.0 && r[3] > 0.0)
+                .map(|rect| Stroke {
+                    rect,
+                    edge: PaneEdge::Active,
+                }),
+        );
+    }
+    // Muted first, so the accent lies on top where they cross.
+    out.sort_by_key(|s| s.edge == PaneEdge::Active);
+    out
+}
+
+/// How far a pane's edge columns' background runs on past its left and
+/// right side: to the window's edge for a tiled pane on the grid's edge,
+/// through the side padding, so a program that paints its own
+/// background (an editor's theme) fills the window edge to edge instead
+/// of leaving a strip of the window's translucent background down each
+/// side that reads as a border. Floats and inner sides keep to the pane.
+fn edge_bleed(slot: [f32; 4], tiled: [f32; 4], win_w: f32) -> [f32; 2] {
+    if tiled[2] <= 0.0 {
+        return [0.0; 2];
+    }
+    let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+    let [x, _, w, _] = slot;
+    let [gx, _, gw, _] = tiled;
+    [
+        if near(x, gx) { x.max(0.0) } else { 0.0 },
+        if near(x + w, gx + gw) {
+            (win_w - (x + w)).max(0.0)
+        } else {
+            0.0
+        },
+    ]
+}
+
+#[cfg(test)]
+#[path = "render_dividers_tests.rs"]
+mod dividers_tests;
+
+#[cfg(test)]
+#[path = "render_marks_tests.rs"]
+mod marks_tests;
+
+/// The smallest `[x, y, w, h]` holding every rect; all zero for none.
+fn bounding(rects: &[[f32; 4]]) -> [f32; 4] {
+    let Some(first) = rects.first() else {
+        return [0.0; 4];
+    };
+    let (mut x0, mut y0) = (first[0], first[1]);
+    let (mut x1, mut y1) = (first[0] + first[2], first[1] + first[3]);
+    for r in rects {
+        x0 = x0.min(r[0]);
+        y0 = y0.min(r[1]);
+        x1 = x1.max(r[0] + r[2]);
+        y1 = y1.max(r[1] + r[3]);
+    }
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// The bell's visual flash: four `t`-thick bars on the window's own
+/// edges (top, bottom, left, right), whatever the panes inside draw.
+fn bell_flash_border(win: (f32, f32), t: f32) -> [[f32; 4]; 4] {
+    let (w, h) = win;
+    [
+        [0.0, 0.0, w, t],
+        [0.0, h - t, w, t],
+        [0.0, 0.0, t, h],
+        [w - t, 0.0, t, h],
     ]
 }
 
@@ -5777,6 +6169,29 @@ mod tab_bar_tests {
         assert_eq!((left[0], right[0]), (0.0, 1000.0 - t));
     }
 
+    /// The bell's flash is the window's own frame, not the pane's, so a
+    /// lone pane (no lines of its own) still flashes, on all four edges.
+    #[test]
+    fn a_bell_flash_shows_with_a_lone_pane() {
+        let lone = [[PAD, 0.0, 980.0, 684.0]];
+        assert!(
+            pane_dividers(
+                &lone,
+                Some(0),
+                [0.0, 0.0, 1000.0, 700.0],
+                2.0,
+                dividers_tests::OPEN
+            )
+            .is_empty()
+        );
+        let (win, t) = ((1000.0, 700.0), 4.0);
+        let [top, bottom, left, right] = bell_flash_border(win, t);
+        assert_eq!(top, [0.0, 0.0, 1000.0, t]);
+        assert_eq!(bottom, [0.0, 700.0 - t, 1000.0, t]);
+        assert_eq!(left, [0.0, 0.0, t, 700.0]);
+        assert_eq!(right, [1000.0 - t, 0.0, t, 700.0]);
+    }
+
     fn tabs() -> Vec<TabLabel> {
         ["1", "vim", "3"]
             .iter()
@@ -5784,6 +6199,7 @@ mod tab_bar_tests {
             .map(|(i, n)| TabLabel {
                 name: n.to_string(),
                 active: i == 1,
+                mark: None,
             })
             .collect()
     }
@@ -5803,6 +6219,7 @@ mod tab_bar_tests {
             tab_popup: false,
             sticky_mode: false,
             sidebar: None,
+            marks: &[],
         }
     }
 
@@ -6012,11 +6429,11 @@ mod tab_bar_tests {
         );
         w.key_mode = Some("resize");
         w.sticky_mode = true;
-        let (text, chips) = compose_badge(&w, TabBar::Hidden).unwrap();
+        let (text, chips, _) = compose_badge(&w, TabBar::Hidden).unwrap();
         assert_eq!(text, "RESIZE");
         assert_eq!(chips, vec![(0..6, true)]);
         w.sync = true;
-        let (text, chips) = compose_badge(&w, TabBar::Hidden).unwrap();
+        let (text, chips, _) = compose_badge(&w, TabBar::Hidden).unwrap();
         assert_eq!(text, "RESIZE   SYNC");
         assert_eq!(chips[1], (9..13, false));
         assert!(compose_badge(&w, TabBar::Sidebar).is_some());
@@ -6061,6 +6478,7 @@ mod tab_bar_tests {
             process,
             running,
             edit: None,
+            marks: &[],
         }
     }
 

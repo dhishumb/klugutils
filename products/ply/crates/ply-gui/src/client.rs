@@ -14,7 +14,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::app::UserEvent;
 
 /// plyd's socket: `$XDG_RUNTIME_DIR/ply/sock`, else `run/sock` in ply's
-/// folder (`~/.klugutils/data/ply` once migrated, else `~/.ply`).
+/// folder (`~/.klugutils/data/ply`).
 pub fn daemon_socket_path() -> PathBuf {
     ply_config::paths::socket_path()
 }
@@ -125,12 +125,12 @@ pub async fn ensure_connection() -> Result<UnixStream> {
     let cmd_path = plyd_path();
 
     tracing::info!(?cmd_path, "spawning daemon");
-    let _child = std::process::Command::new(&cmd_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    // macOS: responsible for itself, so what runs in its panes asks macOS
+    // as Plyterm, not as this window or the terminal that ran it.
+    let spawned = crate::spawn_plyd::spawn(&cmd_path, &[])
         .with_context(|| format!("spawn plyd via {cmd_path:?}"))?;
+    tracing::info!(pid = spawned.pid, own = spawned.own, "plyd started");
+    crate::spawn_plyd::note(&path, spawned);
 
     // Poll the socket until it appears.
     for _ in 0..50 {
