@@ -666,7 +666,7 @@ tab <n>               go to tab n; also new tab, close tab, next tab, prev tab, 
 rename tab|session <name>   rename it; a bare `rename pane` / `rename tab` edits in place
 sessions              the sessions sidebar, searching (Cmd+o)
 new session <name>    create / switch to a session
-copy mode             enter copy mode (vi keys, v / Ctrl+v visual, y yank)
+copy mode             enter copy mode (vi motions; v / V / Ctrl+v select, y yank)
 copy | paste          the selection to / from the clipboard
 search | find         incremental scrollback search
 scroll <how>          up, down, page up, page down, half up, half down, bottom

@@ -28,18 +28,42 @@ pub struct BuiltinMode {
     pub keys: &'static [(&'static str, &'static str)],
 }
 
+/// Copy mode's keys, which `copy_mode::copy_key` reads; a test there holds
+/// the two together both ways. The motions work the same with a selection
+/// up: the cursor is the end that moves.
 pub static COPY_MODE: BuiltinMode = BuiltinMode {
     name: "copy mode",
     opened_by: Some(Action::CopyMode),
     keys: &[
-        ("h/j/k/l, left/down/up/right", "move"),
-        ("0, $", "line start / end"),
-        ("g, G", "oldest line / bottom"),
-        ("pageup, pagedown, ctrl+b, ctrl+f", "page up / down"),
-        ("ctrl+u, ctrl+d", "half page up / down"),
-        ("v", "linear visual"),
-        ("ctrl+v", "block visual"),
-        ("y", "yank to clipboard"),
+        (
+            "h/j/k/l, left/down/up/right, J/K",
+            "move the cursor; with a selection up, extend it",
+        ),
+        ("w/b/e", "word: next / back / end"),
+        ("W/B/E", "WORD, split on spaces only: next / back / end"),
+        (
+            "0, ^, $, home, end",
+            "line start / first non-blank / line end",
+        ),
+        ("g/gg, G", "top (oldest line) / bottom"),
+        ("H/M/L", "top / middle / bottom of the view"),
+        ("{, }", "paragraph: previous / next blank line"),
+        ("ctrl+u/d", "half page up / down"),
+        ("ctrl+b/f, pageup, pagedown", "page up / down"),
+        ("1-9", "count before a motion (3j, 2w)"),
+        (
+            "v",
+            "visual: select characters (v again drops the selection)",
+        ),
+        ("V", "visual line: select whole lines"),
+        ("ctrl+v", "visual block: select a rectangle"),
+        ("o", "swap the selection's ends"),
+        (
+            "y, enter",
+            "yank: copy the selection to the clipboard and leave",
+        ),
+        ("esc", "drop the selection, or leave copy mode"),
+        ("q", "leave copy mode"),
         ("d", "stage file for delta diff (twice = run)"),
         ("c", "cancel diff staging"),
         ("t", "gtrash put file at cursor"),
@@ -209,6 +233,17 @@ pub fn build(km: &Keymap) -> Help {
         };
         for (keys, what) in b.keys {
             help.product(&group, keys, what);
+        }
+        // Copy mode has no `/` of its own; whoever looks for one there
+        // should find where searching the scrollback is.
+        if std::ptr::eq(b, &COPY_MODE)
+            && let Some(search) = keys_for(km, &Action::Search).into_iter().next()
+        {
+            help.product(
+                &group,
+                "(search)",
+                &format!("not in copy mode: q, then {search} searches the scrollback"),
+            );
         }
     }
     help
@@ -797,6 +832,46 @@ mod tests {
                 .iter()
                 .any(|r| { help_title(&panes, r).starts_with("panes") && r.key == "s" })
         );
+    }
+
+    /// The words someone types to find copy mode's keys each find one of
+    /// its rows by the row's own text, not only by the group's title.
+    #[test]
+    fn copy_mode_keys_are_found_by_the_obvious_words() {
+        for preset in ["ply", "zellij"] {
+            let help = build(&Keymap::preset(preset));
+            let mut m = ply_finder::Finder::new();
+            for word in [
+                "copy",
+                "select",
+                "selection",
+                "visual",
+                "line",
+                "word",
+                "yank",
+                "page",
+                "top",
+                "bottom",
+                "search",
+            ] {
+                let v = view(&help, word, 0, &mut m);
+                let hit = v.rows.iter().any(|r| {
+                    help_title(&v, r).starts_with("copy mode")
+                        && format!("{} {}", r.key, r.desc)
+                            .to_lowercase()
+                            .contains(word)
+                });
+                assert!(hit, "{preset}: `{word}` finds no copy-mode row");
+            }
+            // The search pointer names the chord the keymap really binds.
+            let rows = help.rows();
+            let note = rows
+                .iter()
+                .find(|r| r.group.starts_with("copy mode") && r.keys == "(search)")
+                .expect("search pointer");
+            let chord = keys_for(&Keymap::preset(preset), &Action::Search)[0].clone();
+            assert!(note.what.contains(&chord), "{preset}: {}", note.what);
+        }
     }
 
     fn help_title<'a>(v: &'a HelpView, r: &ViewRow) -> &'a str {

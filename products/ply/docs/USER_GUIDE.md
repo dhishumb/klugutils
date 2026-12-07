@@ -675,19 +675,41 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 
 ## Selecting and yanking
 
-`⌘g [` (`copy mode` in the palette) enters vim-style copy mode. Pause and the which-key sheet lists everything; the high-value chords:
+`⌘g [` (`copy mode` in the palette) enters vim-style copy mode, with
+the cursor where the shell's is. Pause and the which-key sheet lists
+every key; `⌘?` lists them too (type `copy`, `word`, `yank`, ...).
 
-- **`hjkl`** / arrows move; past the top or bottom of the screen the
-  view scrolls with the cursor, through the whole scrollback.
+Every motion works the same before and after you start a selection:
+it moves the cursor, and with a selection up the cursor is the end
+that moves. Past the top or bottom of the screen the view scrolls with
+the cursor, through the whole scrollback.
+
+- **`h j k l`** / arrows move a cell or a line.
+- **`w b e`** next word / back / word end; **`W B E`** the same with
+  words split on spaces only (`bar-baz` is one). Words run across a
+  soft-wrapped line and across line breaks.
+- **`0`** line start, **`^`** first non-blank, **`$`** last non-blank
+  (or `Home` / `End`). A line the terminal wrapped is one line.
+- **`gg`** (or `g`) the oldest line, **`G`** the bottom; **`H M L`**
+  the top, middle and bottom of the view; **`{ }`** the blank line
+  before / after the paragraph.
 - **`Ctrl+u`/`Ctrl+d`** half a page, **`Ctrl+b`/`Ctrl+f`** (or
-  `PgUp`/`PgDn`) a page; **`g`** the oldest line, **`G`** the bottom;
-  **`0`/`$`** line ends.
-- **`v`** linear visual; **`Ctrl+v`** block visual.
-- **`y`** copies the selection to the system clipboard.
+  `PgUp`/`PgDn`) a page.
+- A count before a motion repeats it: `3j`, `2w`.
+- **`v`** selects characters, **`V`** whole lines, **`Ctrl+v`** a
+  block. The same key again drops the selection; another of the three
+  reshapes it, keeping its ends. **`o`** swaps the ends.
+- **`y`** (or `Enter`) copies the selection to the system clipboard
+  and leaves copy mode. A wrapped line comes out as one line, and wide
+  characters (`中文`) come out without gaps.
+- **`Esc`** drops the selection; with none, it leaves. **`q`** leaves.
+  Leaving goes back to the live screen.
 - **`d`** stages the word at cursor as a file path; `d` on a second
   path opens the two in a diff viewer pane. `c` cancels staging.
 - **`t`** runs `gtrash put` on the file at the cursor.
-- **`Esc`** exits copy mode without yanking, back to the live screen.
+
+Copy mode has no `/` search of its own: `q`, then `⌘g /` searches the
+scrollback.
 
 `d` and `t` only type into a pane that is sitting at a shell prompt
 and only if the tool is installed. `copy output` in the palette puts
