@@ -15,6 +15,13 @@ const VIEW_IN_TAB: &str = "\0view-in-tab";
 /// answers only that prompt).
 pub(super) const LOCATION_PROMPT: &str = "Save file to:";
 
+/// How long a finished download's row stays in the bar: a success briefly, a failure or
+/// cancellation long enough to be noticed. Only the row goes; the entry stays in the list
+/// for the `download-*` commands (`download-retry` finds a failed one) until
+/// `downloads.remove_finished` or `download-remove`/`download-clear` removes it.
+const DONE_IN_BAR: Duration = Duration::from_secs(4);
+const FAILED_IN_BAR: Duration = Duration::from_secs(12);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DlState {
     /// Waiting for the location prompt.
@@ -39,6 +46,9 @@ pub struct Download {
     pub speed: i64,
     pub percent: i32,
     pub finished_at: Option<Instant>,
+    /// A finished download's row leaves the bar at this time (`DONE_IN_BAR`,
+    /// `FAILED_IN_BAR`); None once it has left (or while it runs: running rows always show).
+    bar_until: Option<Instant>,
     /// The location callback while the prompt is open.
     before: Option<BeforeDownloadCallback>,
     /// CEF's control callback, from the latest update.
@@ -52,12 +62,74 @@ pub struct Download {
 }
 
 impl Download {
+    fn new(id: u32, browser: i32, url: String, name: String, path: PathBuf, total: i64) -> Self {
+        Download {
+            id,
+            browser,
+            url,
+            name,
+            path,
+            state: DlState::Pending,
+            total,
+            received: 0,
+            speed: 0,
+            percent: -1,
+            finished_at: None,
+            bar_until: None,
+            before: None,
+            control: None,
+            cancel_requested: false,
+            open_after: None,
+            chosen_path: None,
+        }
+    }
+
     pub(super) fn finished(&self) -> bool {
         matches!(
             self.state,
             DlState::Done | DlState::Canceled | DlState::Error(_)
         )
     }
+
+    /// The download just finished (in its current state): stamp it and start its row's
+    /// time in the bar, from now (a later finish restarts it).
+    fn mark_finished(&mut self, now: Instant) {
+        self.finished_at = Some(now);
+        let shown = if self.state == DlState::Done {
+            DONE_IN_BAR
+        } else {
+            FAILED_IN_BAR
+        };
+        self.bar_until = Some(now + shown);
+    }
+
+    /// Whether its row is in the bar: running or waiting always, finished until its time
+    /// is up or the user acted on it.
+    fn in_bar(&self) -> bool {
+        !self.finished() || self.bar_until.is_some()
+    }
+
+    /// The user acted on it (opened it): its row leaves the bar now.
+    fn leave_bar(&mut self) {
+        self.bar_until = None;
+    }
+}
+
+/// Take the finished rows whose time is up out of the bar; true when one left.
+fn expire_bar(downloads: &mut [Download], now: Instant) -> bool {
+    let mut changed = false;
+    for d in downloads {
+        if d.bar_until.is_some_and(|t| t <= now) {
+            d.bar_until = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// When the next row leaves the bar.
+fn bar_deadline(downloads: &[Download]) -> Option<Instant> {
+    downloads.iter().filter_map(|d| d.bar_until).min()
 }
 
 /// Snapshot of a CEF `DownloadItem`, taken inside the callback.
@@ -134,24 +206,14 @@ impl Shell {
                 i
             }
             None => {
-                self.downloads.push(Download {
+                self.downloads.push(Download::new(
                     id,
-                    browser: 0,
-                    url: url.clone(),
-                    name: name.clone(),
-                    path: PathBuf::new(),
-                    state: DlState::Pending,
-                    total: -1,
-                    received: 0,
-                    speed: 0,
-                    percent: -1,
-                    finished_at: None,
-                    before: None,
-                    control: None,
-                    cancel_requested: false,
-                    open_after: None,
-                    chosen_path: None,
-                });
+                    0,
+                    url.clone(),
+                    name.clone(),
+                    PathBuf::new(),
+                    -1,
+                ));
                 self.downloads.len() - 1
             }
         };
@@ -207,7 +269,9 @@ impl Shell {
                             s.downloads[i].path = tmp.clone();
                             s.downloads[i].cancel_requested = true;
                             s.downloads[i].state = DlState::Canceled;
+                            s.downloads[i].mark_finished(Instant::now());
                             cb.cont(Some(&CefString::from(tmp.to_string_lossy().as_ref())), 0);
+                            s.schedule_download_cleanup();
                             s.refresh_downloads();
                         }
                     }
@@ -234,24 +298,14 @@ impl Shell {
         let idx = match self.downloads.iter().position(|d| d.id == u.id) {
             Some(i) => i,
             None => {
-                self.downloads.push(Download {
-                    id: u.id,
-                    browser: u.browser,
-                    url: u.url.clone(),
-                    name: safe_filename(&u.name),
-                    path: PathBuf::from(&u.path),
-                    state: DlState::Pending,
-                    total: u.total,
-                    received: 0,
-                    speed: 0,
-                    percent: -1,
-                    finished_at: None,
-                    before: None,
-                    control: None,
-                    cancel_requested: false,
-                    open_after: None,
-                    chosen_path: None,
-                });
+                self.downloads.push(Download::new(
+                    u.id,
+                    u.browser,
+                    u.url.clone(),
+                    safe_filename(&u.name),
+                    PathBuf::from(&u.path),
+                    u.total,
+                ));
                 self.downloads.len() - 1
             }
         };
@@ -287,11 +341,13 @@ impl Shell {
         }
         let now_finished = d.finished();
         if now_finished && !was_finished {
-            d.finished_at = Some(Instant::now());
+            d.mark_finished(Instant::now());
             tracing::info!(id = d.id, state = ?d.state, "download finished: {}", d.path.display());
             if d.state == DlState::Done
                 && let Some(cmdline) = d.open_after.take()
             {
+                // Opened for the user (`prompt-open-download`): nothing left to notice.
+                d.leave_bar();
                 let path = d.path.clone();
                 if cmdline == VIEW_IN_TAB {
                     // `--pdfjs`: Chromium's own viewer shows the file (PDFs and more).
@@ -401,6 +457,8 @@ impl Shell {
                 }
                 let path = self.downloads[i].path.clone();
                 let cmdline = args.pos(0).unwrap_or("").to_string();
+                self.downloads[i].leave_bar();
+                self.refresh_downloads();
                 self.open_download_file(&path, &cmdline, args.flag("dir"));
             }
             "download-remove" => {
@@ -498,7 +556,7 @@ impl Shell {
             Some(cb) => {
                 cb.cancel();
                 d.state = DlState::Canceled;
-                d.finished_at = Some(Instant::now());
+                d.mark_finished(Instant::now());
             }
             None => d.cancel_requested = true,
         }
@@ -559,11 +617,18 @@ impl Shell {
         self.downloads_cleanup = Some(self.downloads_cleanup.map_or(at, |t| t.min(at)));
     }
 
+    /// The next `downloads.remove_finished` sweep or row leaving the bar.
     pub(super) fn downloads_cleanup_deadline(&self) -> Option<Instant> {
-        self.downloads_cleanup
+        [self.downloads_cleanup, bar_deadline(&self.downloads)]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(super) fn download_tick(&mut self, now: Instant) {
+        if expire_bar(&mut self.downloads, now) {
+            self.refresh_downloads();
+        }
         let Some(at) = self.downloads_cleanup else {
             return;
         };
@@ -588,11 +653,14 @@ impl Shell {
     }
 
     /// Mirror the list into the chrome state and re-lay-out the web view if the bar changed.
+    /// Rows keep their list numbers (what the `download-*` counts mean), so the bar may
+    /// skip numbers of downloads whose rows have left it.
     pub(super) fn refresh_downloads(&mut self) {
         let rows: Vec<ui::DownloadRow> = self
             .downloads
             .iter()
             .enumerate()
+            .filter(|(_, d)| d.in_bar())
             .map(|(i, d)| {
                 let (text, kind, progress) = match &d.state {
                     DlState::Pending => (
@@ -740,6 +808,119 @@ fn resolve_dest(text: &str, dir: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dl(id: u32) -> Download {
+        let mut d = Download::new(
+            id,
+            1,
+            format!("https://x/{id}"),
+            format!("f{id}"),
+            PathBuf::new(),
+            10,
+        );
+        d.state = DlState::Running;
+        d
+    }
+
+    fn finish(d: &mut Download, state: DlState, now: Instant) {
+        d.state = state;
+        d.mark_finished(now);
+    }
+
+    /// The list numbers of the rows in the bar.
+    fn bar(list: &[Download]) -> Vec<u32> {
+        list.iter().filter(|d| d.in_bar()).map(|d| d.id).collect()
+    }
+
+    #[test]
+    fn running_rows_stay_in_the_bar() {
+        let t0 = Instant::now();
+        let mut list = vec![
+            dl(1),
+            Download::new(2, 0, String::new(), "p".into(), PathBuf::new(), -1),
+        ];
+        assert_eq!(bar_deadline(&list), None);
+        assert!(!expire_bar(&mut list, t0 + Duration::from_secs(3600)));
+        assert_eq!(bar(&list), [1, 2]);
+    }
+
+    #[test]
+    fn success_leaves_the_bar_after_its_time() {
+        let t0 = Instant::now();
+        let mut list = vec![dl(1)];
+        finish(&mut list[0], DlState::Done, t0);
+        assert_eq!(bar_deadline(&list), Some(t0 + DONE_IN_BAR));
+        assert!(!expire_bar(
+            &mut list,
+            t0 + DONE_IN_BAR - Duration::from_millis(1)
+        ));
+        assert_eq!(bar(&list), [1]);
+        assert!(expire_bar(&mut list, t0 + DONE_IN_BAR));
+        assert_eq!(bar(&list), [] as [u32; 0]);
+        assert_eq!(bar_deadline(&list), None, "no wakeup left once it has gone");
+        assert_eq!(list.len(), 1, "the entry stays in the list");
+    }
+
+    #[test]
+    fn failure_and_cancel_stay_longer_and_stay_listed() {
+        assert!(FAILED_IN_BAR > DONE_IN_BAR);
+        let t0 = Instant::now();
+        let mut list = vec![dl(1), dl(2)];
+        finish(&mut list[0], DlState::Error("NETWORK_FAILED".into()), t0);
+        finish(&mut list[1], DlState::Canceled, t0);
+        assert!(!expire_bar(&mut list, t0 + DONE_IN_BAR));
+        assert_eq!(bar(&list), [1, 2]);
+        assert!(!expire_bar(
+            &mut list,
+            t0 + FAILED_IN_BAR - Duration::from_millis(1)
+        ));
+        assert!(expire_bar(&mut list, t0 + FAILED_IN_BAR));
+        assert_eq!(bar(&list), [] as [u32; 0]);
+        // Still there for `download-retry`, which looks for the last failed entry.
+        assert!(
+            list.iter()
+                .any(|d| matches!(d.state, DlState::Error(_) | DlState::Canceled))
+        );
+    }
+
+    #[test]
+    fn a_later_finish_has_its_own_full_time() {
+        let t0 = Instant::now();
+        let mut list = vec![dl(1), dl(2), dl(3)];
+        finish(&mut list[0], DlState::Done, t0);
+        let t1 = t0 + Duration::from_secs(3);
+        finish(&mut list[1], DlState::Done, t1);
+        // The first one's time is up; the newer one shows on, as does the running one.
+        assert!(expire_bar(&mut list, t0 + DONE_IN_BAR));
+        assert_eq!(bar(&list), [2, 3]);
+        assert_eq!(bar_deadline(&list), Some(t1 + DONE_IN_BAR));
+        assert!(expire_bar(&mut list, t1 + DONE_IN_BAR));
+        assert_eq!(bar(&list), [3]);
+        // Marking the same entry finished again restarts its time from then.
+        let t2 = t1 + Duration::from_secs(10);
+        finish(&mut list[2], DlState::Canceled, t2);
+        let t3 = t2 + Duration::from_secs(5);
+        finish(&mut list[2], DlState::Error("x".into()), t3);
+        assert!(!expire_bar(&mut list, t2 + FAILED_IN_BAR));
+        assert_eq!(bar(&list), [3]);
+        assert!(expire_bar(&mut list, t3 + FAILED_IN_BAR));
+        assert_eq!(bar(&list), [] as [u32; 0]);
+    }
+
+    #[test]
+    fn acting_on_a_row_takes_it_out_at_once() {
+        let t0 = Instant::now();
+        let mut list = vec![dl(1), dl(2)];
+        finish(&mut list[0], DlState::Done, t0);
+        finish(&mut list[1], DlState::Error("x".into()), t0);
+        list[0].leave_bar();
+        assert_eq!(bar(&list), [2]);
+        assert_eq!(bar_deadline(&list), Some(t0 + FAILED_IN_BAR));
+        // A running download cannot be taken out of the bar.
+        let mut running = dl(3);
+        running.leave_bar();
+        assert!(running.in_bar());
+    }
 
     #[test]
     fn sizes_and_times() {

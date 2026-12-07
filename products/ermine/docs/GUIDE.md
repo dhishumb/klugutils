@@ -503,7 +503,8 @@ load when you select them (see [Memory](#memory)).
 `;d` downloads a link, `gd` the page. Ermine asks where to save
 (`downloads.location.prompt`), starting in `downloads.location.directory` (default
 `~/Downloads`); in the prompt `<Ctrl-x>` opens the file when it is done. The downloads bar
-shows progress. `ad` cancels, `cd` clears finished downloads, `:download-open` opens the
+shows progress; a finished row leaves it after a few seconds (a failed or canceled one after
+12), while the download stays listed for the commands below. `ad` cancels, `cd` clears finished downloads, `:download-open` opens the
 last one, `:download-retry` retries a failed one.
 
 ## Editing in your editor
