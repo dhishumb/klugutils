@@ -12,6 +12,7 @@ pub mod node;
 pub mod ports;
 pub mod python;
 pub mod rust;
+pub mod vscode;
 
 use std::path::{Path, PathBuf};
 
@@ -53,6 +54,9 @@ pub struct Draft {
     /// Things worth telling the user (a workspace container skipped,
     /// a missing lockfile, a sample used from the root).
     pub notes: Vec<String>,
+    /// The project's own VS Code launch configs (`vscode`); the checked
+    /// ones are stored as apps too.
+    pub vscode: Vec<vscode::Candidate>,
 }
 
 /// Marker files the walk collects, in walk order.
@@ -130,6 +134,10 @@ pub fn scan(root: &Path, cfg: &Config) -> anyhow::Result<Draft> {
     draft
         .apps
         .sort_by(|a, b| a.dir.cmp(&b.dir).then(a.app_id.cmp(&b.app_id)));
+    // Read only: nothing is written beside them.
+    let (configs, notes) = vscode::read(&root, &draft.apps);
+    draft.vscode = configs;
+    draft.notes.extend(notes);
     Ok(draft)
 }
 

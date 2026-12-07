@@ -534,9 +534,16 @@ pub(crate) fn scanned(
 ) {
     let mut w = ws.borrow_mut();
     let project: Result<Project, String> = match result {
-        Ok(draft) if !draft.apps.is_empty() => crate::onboard::onboard(&w.db, draft.clone())
-            .map(|(p, _)| p)
-            .map_err(|e| e.to_string()),
+        Ok(draft) if !draft.apps.is_empty() => {
+            // Nothing is asked here, so no launch config is taken.
+            let mut draft = draft.clone();
+            for c in &mut draft.vscode {
+                c.checked = false;
+            }
+            crate::onboard::onboard(&w.db, draft)
+                .map(|(p, _)| p)
+                .map_err(|e| e.to_string())
+        }
         Ok(_) | Err(_) => {
             if let Err(e) = result {
                 tracing::warn!("{}: scan: {e}", path.display());

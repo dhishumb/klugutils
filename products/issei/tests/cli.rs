@@ -3294,3 +3294,174 @@ fn story_find_looks_issues_up_by_key_and_assignee_without_storing() {
             .stderr(predicates::str::contains("Jira refused the credentials"));
     }
 }
+
+/// A copy of the `vscode-mono` fixture (a node app at the root and a
+/// `.vscode/launch.json` of invented configs) under `dir/name`.
+fn vscode_fixture(dir: &Path, name: &str) -> std::path::PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let t = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy(&e.path(), &t);
+            } else {
+                std::fs::copy(e.path(), t).unwrap();
+            }
+        }
+    }
+    let repo = dir.join(name);
+    copy(&fixture("vscode-mono"), &repo);
+    repo
+}
+
+#[test]
+fn onboard_vscode_chooses_launch_configs() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let onboard = |repo: &Path, extra: &[&str]| {
+        let mut cmd = Command::cargo_bin("issei").unwrap();
+        cmd.env("ISSEI_HOME", home.path())
+            .arg("onboard")
+            .arg(repo)
+            .args(["--no-github", "--no-gitops"])
+            .args(extra)
+            .write_stdin("");
+        cmd.assert()
+    };
+    let apps_of = |slug: &str| -> Vec<String> {
+        let db = issei::db::Db::open(home.path()).unwrap();
+        db.get_project(slug)
+            .unwrap()
+            .unwrap()
+            .apps
+            .into_iter()
+            .map(|a| a.app_id)
+            .collect()
+    };
+
+    // The default, as JSON: a stable `vscode` field, keys and no value.
+    let repo = vscode_fixture(&tmp, "dflt");
+    let before = std::fs::read(repo.join(".vscode/launch.json")).unwrap();
+    let out = onboard(&repo, &["--json"]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(!text.contains("fake-"), "a value in the report: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let vs = v["vscode"].as_array().unwrap();
+    assert_eq!(vs.len(), 5, "{text}");
+    let row = |name: &str| vs.iter().find(|r| r["name"] == name).unwrap().clone();
+    assert_eq!(
+        row("Gadget worker"),
+        json!({
+            "name": "Gadget worker",
+            "type": "debugpy",
+            "file": ".vscode/launch.json",
+            "dir": "worker",
+            "command": "python run.py --port 8211",
+            "app_id": "gadget-worker",
+            "onboarded": true,
+            "reason": null,
+            "env_keys": ["GADGET_QUEUE", "GADGET_SECRET_KEY"],
+        })
+    );
+    assert_eq!(row("Widget web")["onboarded"], false, "an app sits there");
+    assert_eq!(
+        row("Attach gadget")["reason"],
+        "attach only, nothing to run"
+    );
+    assert_eq!(row("Attach gadget")["app_id"], serde_json::Value::Null);
+    assert_eq!(
+        apps_of("dflt"),
+        vec!["widget-web", "gadget-worker", "sprocket-tool"]
+    );
+    assert_eq!(
+        std::fs::read(repo.join(".vscode/launch.json")).unwrap(),
+        before,
+        "the launch.json is left as it was"
+    );
+
+    // all / none / names, in text.
+    let repo = vscode_fixture(&tmp, "every");
+    let out = onboard(&repo, &["--vscode", "all"]).success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.contains(
+            "VS Code launch configs: 5 found in .vscode/launch.json, 3 onboarded as apps"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("[x] Widget web (node) in .: node src/index.js  → app widget-web-2"),
+        "{text}"
+    );
+    assert!(
+        text.contains(" -  Current file (debugpy): needs the open file (${file})"),
+        "{text}"
+    );
+    assert_eq!(
+        apps_of("every"),
+        vec![
+            "widget-web",
+            "widget-web-2",
+            "gadget-worker",
+            "sprocket-tool"
+        ]
+    );
+    let repo = vscode_fixture(&tmp, "nothing");
+    onboard(&repo, &["--vscode", "none"]).success();
+    assert_eq!(apps_of("nothing"), vec!["widget-web"]);
+    let repo = vscode_fixture(&tmp, "named");
+    onboard(&repo, &["--vscode", "sprocket tool, Widget web"]).success();
+    assert_eq!(
+        apps_of("named"),
+        vec!["widget-web", "widget-web-2", "sprocket-tool"]
+    );
+
+    // A name not there, or one that cannot run: a usage error, nothing
+    // stored.
+    let repo = vscode_fixture(&tmp, "bad");
+    onboard(&repo, &["--vscode", "Nope"])
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--vscode: no launch config `Nope` (found: Widget web, Gadget worker",
+        ));
+    onboard(&repo, &["--vscode", "Attach gadget"])
+        .code(2)
+        .stderr(predicates::str::contains(
+            "`Attach gadget` cannot run: attach only, nothing to run",
+        ));
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.get_project("bad").unwrap().is_none());
+}
+
+/// `add` asks nothing, so it lists the launch configs and takes none.
+#[test]
+fn add_lists_launch_configs_and_takes_none() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let repo = vscode_fixture(&tmp, "add");
+    let out = Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .arg("add")
+        .arg(&repo)
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("Gadget worker"), "{text}");
+    assert!(text.contains("0 onboarded as apps"), "{text}");
+    assert!(text.contains("--vscode"), "{text}");
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let slug = db.list_projects().unwrap()[0].slug.clone();
+    let apps: Vec<String> = db
+        .get_project(&slug)
+        .unwrap()
+        .unwrap()
+        .apps
+        .into_iter()
+        .map(|a| a.app_id)
+        .collect();
+    assert_eq!(apps, ["widget-web"]);
+}

@@ -260,7 +260,26 @@ and pre-flight see that PATH instead of the system's.
 ## Onboarding: GitHub, gitops and the env in the store
 
 `issei onboard <path>` (or, in the TUI, the steps after a scan, and `o`
-on a project row for one already stored) asks four things:
+on a project row for one already stored) first shows a new project's
+**apps**: the detected apps, and under them, in a group headed
+`found in .vscode/launch.json` (or the file they came from: an app
+folder's `.vscode/launch.json`, a `*.code-workspace` at the root), the
+project's own VS Code debug configs. Each one issei can run (`python` /
+`debugpy`, `node` / `pwa-node`, `lldb` / `codelldb` with a program or a
+`cargo` build) shows its command and is checked, unless a detected app
+already sits in its folder; Space ticks it, `v` makes it a service or a
+task. A ticked one becomes an app of its own (named after the config;
+its `env` goes into the app's local env, its `envFile` is its env file,
+a `--port N` or a `PORT` in its env its port). The ones it cannot run
+say why, dimmed (attach only, needs the open file, asks for input, a
+type not handled yet). issei's own attach entries are not listed, and
+compounds and `tasks.json` are not read. These files are only read:
+onboarding never writes, reformats or creates anything in `.vscode` or
+a workspace file. On the CLI they are listed with the report;
+`--vscode all|none|'Name,Name'` chooses (default as above), and
+`--json` has them as `vscode`.
+
+Then it asks four things:
 
 1. **A library?** Then it is stored with its GitHub and nothing else is
    asked: a library has nothing to run and no env.

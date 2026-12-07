@@ -7,6 +7,13 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.8.0] — 2026-12-07
+
+### Added
+- **Onboarding reads the project's VS Code debug configs.** The apps step lists, under the detected apps, every `"request": "launch"` config in `.vscode/launch.json`, in each app folder's `.vscode/launch.json` and in a root `*.code-workspace` (`launch.configurations`), grouped by file: name, type, folder and the command issei would run (`python` / `debugpy` program or module, `node` / `pwa-node` program or runtime, `lldb` / `codelldb` program or `cargo` build; `${workspaceFolder}`, `${workspaceFolder:name}` and `${workspaceFolderBasename}` resolved). One that can run is checked unless a detected app already sits in its folder; a checked one is stored as an app of its own (id from its name, unique in the project), its `env` in the app's local env (dev / qa / prod get the keys blank), `envFile` as its env file, a `--port N` / `-p N` / `PORT` in env as its port. Attach entries, `${file}`, `${input:…}`, `${command:…}` and unknown types are listed dimmed with the reason and cannot be ticked; issei's own attach entries are not listed. A broken or huge file is one note. The files are only read, never written.
+- `issei onboard --vscode all|none|'Name,Name'` chooses which configs become apps (default as in the TUI); the report lists them, and `--json` has a `vscode` array (`name`, `type`, `file`, `dir`, `command`, `app_id`, `onboarded`, `reason`, `env_keys`; never a value).
+- `issei add` and the story pick-up, which ask nothing, list the configs and take none.
+
 ## [3.7.0] — 2026-12-07
 
 Onboarding cannot dead-end any more (from the first use at work: the env file was not recognised, and the gitops repo's URL typed at the gitops step was taken for a folder, so nothing could be tested). *Upgrading:* nothing to run: the store migrates itself to schema v13 on the first open (a copy from before is kept as `issei.db.pre-<version>`); projects onboarded with a gitops folder keep working as they are.

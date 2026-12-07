@@ -1,0 +1,6 @@
+{
+  "name": "widget-web",
+  "scripts": {
+    "dev": "node src/index.js"
+  }
+}

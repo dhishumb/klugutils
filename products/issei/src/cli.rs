@@ -293,6 +293,12 @@ pub struct OnboardArgs {
     /// The environment `launch --env prod` uses (default `prod`).
     #[arg(long, value_name = "NAME")]
     pub prod_env: Option<String>,
+    /// Which of the project's VS Code launch configs (.vscode/launch.json,
+    /// an app folder's, a *.code-workspace) become apps: `all`, `none`,
+    /// or their names, comma separated. Default: each one that can run,
+    /// unless a detected app sits in its folder. A new project only.
+    #[arg(long, value_name = "all|none|NAME,NAME")]
+    pub vscode: Option<String>,
     /// The report as one JSON object (keys and counts, no values); asks
     /// nothing.
     #[arg(long)]
@@ -634,6 +640,21 @@ fn add(path: &std::path::Path, dry_run: bool) -> anyhow::Result<()> {
             println!("  {:<18} sample: {}", "", s.display());
         }
     }
+    // `add` asks nothing, so it takes no launch config: they are listed,
+    // and `onboard --vscode` (or the TUI) is where one is chosen.
+    let mut draft = draft;
+    for c in &mut draft.vscode {
+        c.checked = false;
+    }
+    let shown: Vec<_> = draft.vscode.iter().map(|c| c.summary(false)).collect();
+    for l in crate::projenv::vscode_lines(&shown) {
+        println!("{l}");
+    }
+    if draft.vscode.iter().any(|c| c.selectable()) {
+        println!(
+            "  (to take launch configs as apps: issei onboard <path> --vscode all|'Name,Name')"
+        );
+    }
     for n in &draft.notes {
         println!("  note: {n}");
     }
@@ -683,6 +704,24 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
     } else {
         anyhow::bail!("{}: not a folder or a stored project", a.path);
     };
+    let mut target = target;
+    if let Target::New(d) = &mut target {
+        if let Some(choice) = &a.vscode {
+            choose_vscode(&mut d.vscode, choice);
+        }
+        if asking && !d.vscode.is_empty() {
+            let shown: Vec<_> = d.vscode.iter().map(|c| c.summary(false)).collect();
+            for l in projenv::vscode_lines(&shown) {
+                eprintln!("{}", l.trim_start());
+            }
+            eprintln!("(choose with --vscode all|none|'Name,Name')");
+        }
+    } else if a.vscode.is_some() && !a.json {
+        eprintln!(
+            "note: --vscode is for a new project; {} is stored already (its apps are edited on the Apps tab)",
+            a.path
+        );
+    }
     let (root, app_list, names) = match &target {
         Target::New(d) => (d.root.clone(), d.apps.clone(), vec![d.name.clone()]),
         Target::Stored(p) => (
@@ -691,7 +730,12 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
             vec![p.slug.clone(), p.name.clone()],
         ),
     };
-    let apps = app_list.len();
+    // The launch configs checked count as apps to run.
+    let apps = app_list.len()
+        + match &target {
+            Target::New(d) => d.vscode.iter().filter(|c| c.checked).count(),
+            Target::Stored(_) => 0,
+        };
     let before = match &target {
         Target::Stored(p) => p.id.map(|id| db.onboarding(id)).transpose()?.flatten(),
         Target::New(_) => None,
@@ -857,6 +901,54 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `--vscode`: `all` checks every launch config that can run, `none`
+/// none, else exactly the ones named (comma separated; any case). A name
+/// not found, or one that cannot run, is a usage error (exit 2).
+fn choose_vscode(cands: &mut [crate::detect::vscode::Candidate], choice: &str) {
+    let choice = choice.trim();
+    match choice {
+        "all" => cands.iter_mut().for_each(|c| c.checked = c.selectable()),
+        "none" | "" => cands.iter_mut().for_each(|c| c.checked = false),
+        list => {
+            let names: Vec<&str> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .collect();
+            for n in &names {
+                let found = cands
+                    .iter()
+                    .find(|c| c.name == *n)
+                    .or_else(|| cands.iter().find(|c| c.name.eq_ignore_ascii_case(n)));
+                match found {
+                    None => {
+                        let have: Vec<&str> = cands.iter().map(|c| c.name.as_str()).collect();
+                        cli_out::usage(&format!(
+                            "--vscode: no launch config `{n}` (found: {})",
+                            if have.is_empty() {
+                                "none".to_string()
+                            } else {
+                                have.join(", ")
+                            }
+                        ));
+                    }
+                    Some(c) if !c.selectable() => cli_out::usage(&format!(
+                        "--vscode: `{}` cannot run: {}",
+                        c.name,
+                        c.reason.as_deref().unwrap_or_default()
+                    )),
+                    Some(_) => {}
+                }
+            }
+            for c in cands.iter_mut() {
+                c.checked = names
+                    .iter()
+                    .any(|n| c.name == *n || c.name.eq_ignore_ascii_case(n));
+            }
+        }
+    }
 }
 
 /// The env file question at a terminal: the files found (the first is

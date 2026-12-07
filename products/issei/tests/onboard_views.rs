@@ -640,3 +640,217 @@ fn the_settings_tab_has_the_gitops_group() {
         "{text}"
     );
 }
+
+/// The bytes and the modified time of a file: unchanged = untouched.
+fn stamp(p: &Path) -> (Vec<u8>, std::time::SystemTime) {
+    (
+        std::fs::read(p).unwrap(),
+        std::fs::metadata(p).unwrap().modified().unwrap(),
+    )
+}
+
+/// The frame line holding `s`.
+fn line_with<'a>(text: &'a str, s: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.contains(s))
+        .unwrap_or_else(|| panic!("no line with {s}:\n{text}"))
+}
+
+#[test]
+fn the_apps_step_lists_the_vscode_configs_and_stores_the_checked_ones() {
+    let w = world();
+    let repo = w.tmp.join("vscode-mono");
+    copy_dir(&fixture("vscode-mono"), &repo);
+    let launch = repo.join(".vscode/launch.json");
+    let before = stamp(&launch);
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&repo, &Config::default()).unwrap();
+    assert_eq!(stamp(&launch), before, "detection reads only");
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    let text = picture("onboard-1-apps-vscode", &mut v, 120, 24);
+    assert!(text.contains("found in .vscode/launch.json"), "{text}");
+    assert!(!text.contains("issei: "), "issei's own entries: {text}");
+    // A detected app sits in the root: its config starts unchecked; the
+    // others that can run are checked; the rest say why not.
+    assert!(
+        line_with(&text, "Widget web").contains("[ ] Widget web"),
+        "{text}"
+    );
+    let gadget = line_with(&text, "Gadget worker");
+    assert!(gadget.contains("[x] Gadget worker"), "{text}");
+    assert!(
+        gadget.contains("debugpy service worker") && gadget.contains("python run.py --port 8211"),
+        "{gadget}"
+    );
+    assert!(
+        line_with(&text, "Sprocket tool").contains("[x] Sprocket tool"),
+        "{text}"
+    );
+    let attach = line_with(&text, "Attach gadget");
+    assert!(attach.contains(" -  Attach gadget"), "{attach}");
+    assert!(attach.contains("attach only, nothing to run"), "{attach}");
+    assert!(
+        line_with(&text, "Current file").contains("needs the open file"),
+        "{text}"
+    );
+
+    // Space on the first config checks it; on Sprocket tool unchecks
+    // it; on a config that cannot run does nothing. `v` flips a role.
+    v.on_key(code(KeyCode::Down)); // Widget web
+    v.on_key(key(' '));
+    v.on_key(code(KeyCode::Down)); // Gadget worker
+    v.on_key(key('v'));
+    let text = picture("onboard-1-apps-vscode-role", &mut v, 120, 24);
+    assert!(
+        line_with(&text, "Gadget worker").contains("debugpy task"),
+        "{text}"
+    );
+    v.on_key(key('v'));
+    v.on_key(code(KeyCode::Down)); // Sprocket tool
+    v.on_key(key(' '));
+    v.on_key(code(KeyCode::Down)); // Attach gadget
+    v.on_key(key(' '));
+    v.on_key(key('v'));
+    v.on_key(code(KeyCode::Down)); // Current file
+    v.on_key(key(' '));
+    v.on_key(code(KeyCode::Down)); // stays on the last row
+    let text = picture("onboard-1-apps-vscode-toggled", &mut v, 120, 24);
+    assert!(
+        line_with(&text, "Widget web").contains("[x] Widget web"),
+        "{text}"
+    );
+    assert!(
+        line_with(&text, "Gadget worker").contains("debugpy service"),
+        "{text}"
+    );
+    assert!(
+        line_with(&text, "Sprocket tool").contains("[ ] Sprocket tool"),
+        "{text}"
+    );
+    assert!(
+        line_with(&text, "Attach gadget").contains(" -  Attach gadget"),
+        "{text}"
+    );
+    assert!(
+        line_with(&text, "Current file").contains(" -  Current file"),
+        "{text}"
+    );
+
+    // On to the end: no env file, no GitHub, no gitops.
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(key('n'));
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(code(KeyCode::Enter));
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Goto(0)
+    ));
+    let ws = w.ws.borrow();
+    let notice = ws.notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("2 VS Code launch config(s) as apps"),
+        "{notice}"
+    );
+    let p = ws.db.get_project("vscode-mono").unwrap().unwrap();
+    let ids: Vec<&str> = p.apps.iter().map(|a| a.app_id.as_str()).collect();
+    assert_eq!(ids, vec!["widget-web", "widget-web-2", "gadget-worker"]);
+    let g = p.apps.iter().find(|a| a.app_id == "gadget-worker").unwrap();
+    assert_eq!(g.name, "Gadget worker");
+    assert_eq!(g.dir, PathBuf::from("worker"));
+    assert_eq!(g.run, vec!["python", "run.py", "--port", "8211"]);
+    assert_eq!(g.debug_kind, issei::model::DebugKind::Debugpy);
+    assert_eq!(g.default_port, Some(8211));
+    assert_eq!(g.role, issei::model::AppRole::Service);
+    let w2 = p.apps.iter().find(|a| a.app_id == "widget-web-2").unwrap();
+    assert_eq!(w2.run, vec!["node", "src/index.js"]);
+    assert_eq!(w2.debug_kind, issei::model::DebugKind::Node);
+    // Its env: local has the values, the other envs the keys, blank.
+    use issei::model::EnvName;
+    let gid = g.id.unwrap();
+    let get = |e: EnvName, k: &str| ws.db.env_get(gid, e, k).unwrap();
+    assert_eq!(get(EnvName::Local, "GADGET_QUEUE").unwrap().value, "fast");
+    let secret = get(EnvName::Local, "GADGET_SECRET_KEY").unwrap();
+    assert_eq!(secret.value, "fake-gadget-secret");
+    assert!(secret.secret);
+    assert_eq!(get(EnvName::Dev, "GADGET_QUEUE").unwrap().value, "");
+    drop(ws);
+    // Untouched: the launch.json (bytes and mtime) and its folder.
+    assert_eq!(stamp(&launch), before, "onboarding reads only");
+    let names: Vec<_> = std::fs::read_dir(repo.join(".vscode"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("launch.json")]);
+    let fixture_text = std::fs::read(fixture("vscode-mono/.vscode/launch.json")).unwrap();
+    assert_eq!(before.0, fixture_text);
+}
+
+#[test]
+fn with_no_launch_configs_the_apps_step_is_as_before_and_no_vscode_folder_is_made() {
+    let w = world();
+    let repo = w.tmp.join("widget-api");
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&repo, &Config::default()).unwrap();
+    assert!(draft.vscode.is_empty());
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    let text = picture("onboard-1-apps-no-vscode", &mut v, 120, 24);
+    assert!(!text.contains("found in"), "{text}");
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("[x]") || l.contains("[ ]") || l.contains(" -  "))
+        .collect();
+    assert_eq!(rows.len(), 1, "{text}");
+    assert!(rows[0].contains("[x] web"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(key('n'));
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(code(KeyCode::Enter));
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Goto(0)
+    ));
+    assert!(
+        w.ws.borrow()
+            .db
+            .get_project("widget-api")
+            .unwrap()
+            .is_some()
+    );
+    assert!(!repo.join(".vscode").exists(), "onboarding made a .vscode");
+}
+
+#[test]
+fn a_long_list_of_launch_configs_scrolls() {
+    let w = world();
+    let repo = w.tmp.join("many-configs");
+    std::fs::create_dir_all(repo.join(".vscode")).unwrap();
+    let configs: Vec<String> = (1..=40)
+        .map(|i| {
+            format!(
+                r#"{{ "name": "Thing {i:02}", "type": "node", "request": "launch", "program": "t{i}.js" }}"#
+            )
+        })
+        .collect();
+    std::fs::write(
+        repo.join(".vscode/launch.json"),
+        format!("{{ \"configurations\": [{}] }}", configs.join(",")),
+    )
+    .unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&repo, &Config::default()).unwrap();
+    assert_eq!(draft.vscode.len(), 40);
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    let text = picture("onboard-1-apps-many", &mut v, 120, 24);
+    assert!(
+        text.contains("Thing 01") && !text.contains("Thing 40"),
+        "{text}"
+    );
+    v.on_key(code(KeyCode::End));
+    v.on_key(key(' '));
+    let text = picture("onboard-1-apps-many-end", &mut v, 120, 24);
+    assert!(
+        line_with(&text, "Thing 40").contains("[ ] Thing 40"),
+        "{text}"
+    );
+}

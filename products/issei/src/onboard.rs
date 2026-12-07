@@ -34,12 +34,17 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
         );
     }
     let slug = db.free_slug(&draft.root)?;
+    // The launch configs the user kept: apps like the detected ones,
+    // with the values of their `env`.
+    let chosen = detect::vscode::chosen(&draft.vscode);
+    let mut apps = draft.apps;
+    apps.extend(chosen.iter().map(|(a, _)| a.clone()));
     let mut project = Project {
         id: None,
         slug: slug.clone(),
         name: draft.name,
         root: draft.root,
-        apps: draft.apps,
+        apps,
         added_at: String::new(),
     };
     db.insert_project(&mut project)?;
@@ -92,8 +97,59 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
                 Err(e) => report.notes.push(format!("{}: {e}", app.app_id)),
             }
         }
+        if let (Some(id), Some((_, env))) =
+            (app.id, chosen.iter().find(|(a, _)| a.app_id == app.app_id))
+            && !env.0.is_empty()
+        {
+            report.env_rows += config_env(db, id, &app.app_id, env, &mut report.notes)?;
+        }
     }
     Ok((project, report))
+}
+
+/// A launch config's `env` goes where an app's local values go (over
+/// its env file's, as in the editor), its keys blank in dev / qa / prod.
+/// The note names keys and counts, never a value.
+fn config_env(
+    db: &Db,
+    id: i64,
+    app_id: &str,
+    env: &detect::vscode::EnvPairs,
+    notes: &mut Vec<String>,
+) -> anyhow::Result<usize> {
+    let text: String = env
+        .0
+        .iter()
+        .filter(|(k, _)| crate::envfile::is_valid_key(k))
+        .map(|(k, v)| format!("{}\n", crate::envfile::dotenv_line(k, v)))
+        .collect();
+    let blank: String = env
+        .0
+        .iter()
+        .filter(|(k, _)| crate::envfile::is_valid_key(k))
+        .map(|(k, _)| format!("{k}=\n"))
+        .collect();
+    let c = envops::import_values(db, id, EnvName::Local, &text)?;
+    let mut rows = c.added;
+    for e in [EnvName::Dev, EnvName::Qa, EnvName::Prod] {
+        rows += envops::import_values(db, id, e, &blank)?.added;
+    }
+    let skipped = env
+        .0
+        .iter()
+        .filter(|(k, _)| !crate::envfile::is_valid_key(k))
+        .count();
+    notes.push(format!(
+        "{app_id}: {} value(s) from its launch config imported into local ({}){}; dev / qa / prod got the keys blank",
+        c.added + c.changed,
+        env.keys().join(", "),
+        if skipped > 0 {
+            format!(", {skipped} key(s) that are not env names skipped")
+        } else {
+            String::new()
+        }
+    ));
+    Ok(rows)
 }
 
 /// Create the four env skeletons for one app from its sample (no-op
@@ -135,11 +191,15 @@ pub fn rescan(db: &Db, cfg: &Config, project: &Project) -> anyhow::Result<Onboar
             .notes
             .push(format!("{}: new app added (disabled)", app.app_id));
     }
+    let now = detect::scan(&project.root, cfg)?;
     for have in &project.apps {
-        let still = detect::scan(&project.root, cfg)?
-            .apps
-            .iter()
-            .any(|a| same(a, have));
+        // An app taken from a launch config is detected while it is
+        // still there.
+        let still = now.apps.iter().any(|a| same(a, have))
+            || now
+                .vscode
+                .iter()
+                .any(|c| c.app_id == have.app_id && c.dir == have.dir);
         if !still {
             report.notes.push(format!(
                 "{}: no longer detected at {} (kept; delete it if it is gone)",

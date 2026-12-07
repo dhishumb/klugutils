@@ -919,6 +919,9 @@ pub struct Report {
     pub configs: usize,
     pub master_keys: usize,
     pub notes: Vec<String>,
+    /// The project's VS Code launch configs found at onboarding (a new
+    /// project only): which became apps, and why the others cannot.
+    pub vscode: Vec<crate::detect::vscode::Summary>,
 }
 
 impl Report {
@@ -1031,12 +1034,47 @@ impl Report {
             ));
         }
         out.push(format!("  run/debug configs: {} copied", self.configs));
+        out.extend(vscode_lines(&self.vscode));
         out.push(format!("  master env: {} key(s)", self.master_keys));
         for n in &self.notes {
             out.push(format!("  note: {n}"));
         }
         out
     }
+}
+
+/// The VS Code launch configs found, one line each: chosen `[x]`, left
+/// `[ ]`, or `-` and why it cannot run. Nothing when none were found.
+pub fn vscode_lines(v: &[crate::detect::vscode::Summary]) -> Vec<String> {
+    if v.is_empty() {
+        return Vec::new();
+    }
+    let mut files: Vec<&str> = v.iter().map(|s| s.file.as_str()).collect();
+    files.dedup();
+    let mut out = vec![format!(
+        "  VS Code launch configs: {} found in {}, {} onboarded as apps",
+        v.len(),
+        files.join(", "),
+        v.iter().filter(|s| s.onboarded).count()
+    )];
+    for s in v {
+        out.push(match &s.reason {
+            Some(r) => format!("     -  {} ({}): {r}", s.name, s.type_),
+            None => format!(
+                "    [{}] {} ({}) in {}: {}{}",
+                if s.onboarded { "x" } else { " " },
+                s.name,
+                s.type_,
+                s.dir,
+                s.command,
+                match (&s.app_id, s.onboarded) {
+                    (Some(id), true) => format!("  → app {id}"),
+                    _ => String::new(),
+                }
+            ),
+        });
+    }
+    out
 }
 
 /// Onboard a project: store it (a new scan) or take the stored one, ask
@@ -1089,6 +1127,14 @@ pub fn onboard(
         .or_else(|| before.as_ref().map(|b| b.env_file.clone()))
         .unwrap_or_default();
     let mut notes = Vec::new();
+    let vscode: Vec<crate::detect::vscode::Summary> = match (&stored, &target) {
+        (None, Target::New(d)) => d
+            .vscode
+            .iter()
+            .map(|c| c.summary(answers.library))
+            .collect(),
+        _ => Vec::new(),
+    };
     let project = match (stored, target) {
         (Some(p), _) => p,
         (None, Target::New(draft)) => {
@@ -1159,6 +1205,7 @@ pub fn onboard(
         apps: project.apps.len(),
         dev_env: layout.dev_env.clone(),
         notes,
+        vscode,
         ..Default::default()
     };
     if !answers.library {

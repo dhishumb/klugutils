@@ -1,0 +1,31 @@
+{
+  // Invented configs for issei's onboarding tests.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Widget web",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/src/index.js",
+    },
+    {
+      "name": "Gadget worker",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/worker/run.py",
+      "cwd": "${workspaceFolder}/worker",
+      "args": ["--port", "8211"],
+      "env": { "GADGET_QUEUE": "fast", "GADGET_SECRET_KEY": "fake-gadget-secret" },
+    },
+    {
+      "name": "Sprocket tool",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["build", "--bin=sprocket"] },
+      "cwd": "${workspaceFolder}/tools",
+    },
+    { "name": "Attach gadget", "type": "debugpy", "request": "attach", "connect": { "port": 5678 } },
+    { "name": "Current file", "type": "debugpy", "request": "launch", "program": "${file}" },
+    { "name": "issei: widget-web (local)", "type": "node", "request": "attach", "port": 9229 },
+  ],
+}

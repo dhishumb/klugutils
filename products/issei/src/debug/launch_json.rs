@@ -34,7 +34,7 @@ pub fn config_name(app_id: &str, env: EnvName) -> String {
 }
 
 /// Whether a configuration or compound name is issei's.
-fn ours(name: &str) -> bool {
+pub(crate) fn ours(name: &str) -> bool {
     name.starts_with(PREFIX) || name.starts_with(OLD_PREFIX)
 }
 

@@ -36,7 +36,7 @@ use crate::{
         input::clean,
         locate::{self, Choice, Located},
     },
-    model::Project,
+    model::{AppRole, Project},
     projenv::{self, Answers, EnvFile, GithubAnswer, Target},
     tui::{
         app::{KeyOutcome, View},
@@ -48,6 +48,29 @@ use crate::{
         workspace::Shared,
     },
 };
+
+/// One row of the apps step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    /// A detected app.
+    App(usize),
+    /// The heading over the launch configs of one file (the first of
+    /// them).
+    Head(usize),
+    /// A launch config.
+    Config(usize),
+}
+
+/// `s` in `w` columns: padded, or cut with `…`, then a space.
+fn col(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n < w {
+        format!("{s:<w$}")
+    } else {
+        let cut: String = s.chars().take(w.saturating_sub(2)).collect();
+        format!("{cut}… ")
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -170,6 +193,7 @@ impl DraftReview {
             name: project.slug.clone(),
             apps: project.apps.clone(),
             notes: Vec::new(),
+            vscode: Vec::new(),
         };
         Self {
             draft,
@@ -192,8 +216,74 @@ impl DraftReview {
         }
     }
 
+    /// Nothing to run: no detected app and no launch config checked.
     fn no_apps(&self) -> bool {
-        self.draft.apps.is_empty()
+        self.draft.apps.is_empty() && !self.draft.vscode.iter().any(|c| c.checked)
+    }
+
+    /// The apps step's rows: the detected apps, then each launch file's
+    /// heading and its configs.
+    fn rows(&self) -> Vec<Row> {
+        let mut out: Vec<Row> = (0..self.draft.apps.len()).map(Row::App).collect();
+        let mut last: Option<&std::path::Path> = None;
+        for (i, c) in self.draft.vscode.iter().enumerate() {
+            if last != Some(c.file.as_path()) {
+                out.push(Row::Head(i));
+                last = Some(c.file.as_path());
+            }
+            out.push(Row::Config(i));
+        }
+        out
+    }
+
+    /// The rows the cursor moves over (every row but the headings).
+    fn items(&self) -> Vec<Row> {
+        self.rows()
+            .into_iter()
+            .filter(|r| !matches!(r, Row::Head(_)))
+            .collect()
+    }
+
+    /// Space / `v` on the apps step: an app, or a launch config that can
+    /// run (one that cannot is never toggled).
+    fn apps_key(&mut self, code: KeyCode) {
+        let items = self.items();
+        let n = items.len();
+        let toggle_role = |r: AppRole| match r {
+            AppRole::Service => AppRole::Task,
+            AppRole::Task => AppRole::Service,
+        };
+        match (code, items.get(self.cursor).copied()) {
+            (KeyCode::Char(' '), Some(Row::App(i))) => {
+                let a = &mut self.draft.apps[i];
+                a.enabled = !a.enabled;
+            }
+            (KeyCode::Char(' '), Some(Row::Config(i))) => {
+                let c = &mut self.draft.vscode[i];
+                if c.selectable() {
+                    c.checked = !c.checked;
+                }
+            }
+            (KeyCode::Char('v'), Some(Row::App(i))) => {
+                let a = &mut self.draft.apps[i];
+                a.role = toggle_role(a.role);
+            }
+            (KeyCode::Char('v'), Some(Row::Config(i))) => {
+                let c = &mut self.draft.vscode[i];
+                if c.selectable() {
+                    c.role = toggle_role(c.role);
+                }
+            }
+            (KeyCode::Char('j') | KeyCode::Down, _) if n > 0 => {
+                self.cursor = (self.cursor + 1).min(n - 1);
+            }
+            (KeyCode::Char('k') | KeyCode::Up, _) => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            (KeyCode::Home | KeyCode::Char('g'), _) => self.cursor = 0,
+            (KeyCode::End | KeyCode::Char('G'), _) if n > 0 => self.cursor = n - 1,
+            _ => {}
+        }
     }
 
     fn back(&mut self) -> KeyOutcome<Msg> {
@@ -432,7 +522,7 @@ impl DraftReview {
             Constraint::Length(notes_h + u16::from(notes_h > 0)),
         ])
         .areas(area);
-        if self.no_apps() {
+        if self.draft.apps.is_empty() && self.draft.vscode.is_empty() {
             f.render_widget(
                 Paragraph::new(vec![
                     Line::from(Span::styled(
@@ -447,42 +537,25 @@ impl DraftReview {
                 list_area,
             );
         } else {
-            let items: Vec<ListItem> = self
-                .draft
-                .apps
+            let rows = self.rows();
+            let selected = self
+                .items()
+                .get(self.cursor)
+                .and_then(|it| rows.iter().position(|r| r == it));
+            let items: Vec<ListItem> = rows
                 .iter()
-                .map(|a| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            if a.enabled { "[x] " } else { "[ ] " },
-                            Style::default().fg(if a.enabled { theme.ok } else { theme.muted }),
-                        ),
-                        Span::styled(
-                            format!("{:<18}", a.app_id),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{:<8}", a.kind.to_string()),
-                            Style::default().fg(theme.muted),
-                        ),
-                        Span::styled(
-                            format!("{:<8}", a.role.to_string()),
-                            Style::default().fg(theme.muted),
-                        ),
-                        Span::raw(format!("{:<20} ", a.dir.display())),
-                        Span::styled(
-                            match (&a.port_key, a.default_port) {
-                                (Some(k), Some(p)) => format!("{k}={p}  "),
-                                (Some(k), None) => format!("{k}  "),
-                                _ => String::new(),
-                            },
-                            Style::default().fg(theme.muted),
-                        ),
-                        Span::raw(a.run.join(" ")),
-                    ]))
+                .map(|r| match *r {
+                    Row::App(i) => self.app_item(i, theme),
+                    Row::Head(i) => ListItem::new(Line::from(Span::styled(
+                        format!("found in {}", self.draft.vscode[i].file.display()),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ))),
+                    Row::Config(i) => self.config_item(i, theme),
                 })
                 .collect();
-            let mut state = ListState::default().with_selected(Some(self.cursor));
+            let mut state = ListState::default().with_selected(selected);
             f.render_stateful_widget(
                 List::new(items).highlight_style(Style::default().bg(theme.selection)),
                 list_area,
@@ -490,20 +563,89 @@ impl DraftReview {
             );
         }
         if notes_h > 0 {
-            let text: Vec<Line> = self
-                .draft
-                .notes
-                .iter()
-                .take(6)
-                .map(|n| {
-                    Line::from(Span::styled(
-                        format!("• {n}"),
-                        Style::default().fg(theme.warn),
-                    ))
-                })
-                .collect();
-            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), notes_area);
+            self.render_notes(f, notes_area, theme);
         }
+    }
+
+    /// A detected app's row.
+    fn app_item(&self, i: usize, theme: &Theme) -> ListItem<'static> {
+        let a = &self.draft.apps[i];
+        ListItem::new(Line::from(vec![
+            Span::styled(
+                if a.enabled { "[x] " } else { "[ ] " },
+                Style::default().fg(if a.enabled { theme.ok } else { theme.muted }),
+            ),
+            Span::styled(
+                format!("{:<18}", a.app_id),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<8}", a.kind.to_string()),
+                Style::default().fg(theme.muted),
+            ),
+            Span::styled(
+                format!("{:<8}", a.role.to_string()),
+                Style::default().fg(theme.muted),
+            ),
+            Span::raw(format!("{:<20} ", a.dir.display())),
+            Span::styled(
+                match (&a.port_key, a.default_port) {
+                    (Some(k), Some(p)) => format!("{k}={p}  "),
+                    (Some(k), None) => format!("{k}  "),
+                    _ => String::new(),
+                },
+                Style::default().fg(theme.muted),
+            ),
+            Span::raw(a.run.join(" ")),
+        ]))
+    }
+
+    /// A launch config's row: like an app's, or dim with why it cannot
+    /// run.
+    fn config_item(&self, i: usize, theme: &Theme) -> ListItem<'static> {
+        let c = &self.draft.vscode[i];
+        let muted = Style::default().fg(theme.muted);
+        let dir = format!("{:<20} ", c.dir.display());
+        match &c.reason {
+            Some(reason) => ListItem::new(Line::from(vec![
+                Span::styled(" -  ", muted),
+                Span::styled(col(&c.name, 18), muted),
+                Span::styled(col(&c.type_, 8), muted),
+                Span::styled(col("-", 8), muted),
+                Span::styled(dir, muted),
+                Span::styled(reason.clone(), muted),
+            ])),
+            None => ListItem::new(Line::from(vec![
+                Span::styled(
+                    if c.checked { "[x] " } else { "[ ] " },
+                    Style::default().fg(if c.checked { theme.ok } else { theme.muted }),
+                ),
+                Span::styled(
+                    col(&c.name, 18),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(col(&c.type_, 8), muted),
+                Span::styled(col(&c.role.to_string(), 8), muted),
+                Span::raw(dir),
+                Span::raw(crate::model::shell_join(&c.run)),
+            ])),
+        }
+    }
+
+    fn render_notes(&self, f: &mut Frame, notes_area: Rect, theme: &Theme) {
+        let text: Vec<Line> = self
+            .draft
+            .notes
+            .iter()
+            .take(6)
+            .map(|n| {
+                Line::from(Span::styled(
+                    format!("• {n}"),
+                    Style::default().fg(theme.warn),
+                ))
+            })
+            .collect();
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), notes_area);
     }
 
     /// The error block under a step: what went wrong, and that empty
@@ -777,6 +919,10 @@ fn summary(r: &projenv::Report) -> String {
         parts.push("no gitops: its own env values, as before".into());
     }
     parts.push(format!("{} run/debug config(s)", r.configs));
+    let taken = r.vscode.iter().filter(|v| v.onboarded).count();
+    if taken > 0 {
+        parts.push(format!("{taken} VS Code launch config(s) as apps"));
+    }
     parts.join(" · ")
 }
 
@@ -854,7 +1000,7 @@ impl View<Msg> for DraftReview {
         let w = (area.width * 9 / 10).clamp(40.min(area.width), 120);
         let body = match self.step {
             Step::Apps => {
-                self.draft.apps.len().max(2) as u16 + self.draft.notes.len().min(6) as u16 + 1
+                self.rows().len().max(2) as u16 + self.draft.notes.len().min(6) as u16 + 1
             }
             Step::EnvFile => self.env_found.len() as u16 + 12,
             // Room for the error, which names what was looked for.
@@ -978,27 +1124,9 @@ impl View<Msg> for DraftReview {
         }
         match self.step {
             Step::Apps => {
-                let n = self.draft.apps.len();
                 match key.code {
                     KeyCode::Enter => self.step = Step::Library,
-                    KeyCode::Char(' ') if n > 0 => {
-                        let a = &mut self.draft.apps[self.cursor];
-                        a.enabled = !a.enabled;
-                    }
-                    KeyCode::Char('v') if n > 0 => {
-                        let a = &mut self.draft.apps[self.cursor];
-                        a.role = match a.role {
-                            crate::model::AppRole::Service => crate::model::AppRole::Task,
-                            crate::model::AppRole::Task => crate::model::AppRole::Service,
-                        };
-                    }
-                    KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                        self.cursor = (self.cursor + 1).min(n - 1);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.cursor = self.cursor.saturating_sub(1);
-                    }
-                    _ => {}
+                    c => self.apps_key(c),
                 }
                 KeyOutcome::Consumed
             }
