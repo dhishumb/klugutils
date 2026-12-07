@@ -42,6 +42,10 @@ pub struct SavedWorkspace {
     /// Index into the dfs order of `root`'s windows.
     #[serde(default)]
     pub focused: Option<usize>,
+    /// Made or named by hand: kept when empty (absent before named
+    /// workspaces; such a file is put right by `named::migrate`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

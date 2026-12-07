@@ -963,36 +963,47 @@ chars)`).
 
 If you use [Tatami](https://github.com/dhishumb/tatami) (the tiling
 window manager), the launcher has a **Tatami** source: the list its own
-`Alt+o` overview shows, every window on every monitor and workspace.
-It appears when Pluck finds the `tatami` command in your `PATH`,
+`Alt+o` overview shows, every workspace by name on every monitor, each
+with its windows under it. With Tatami's named workspaces this is one of
+the two ways to switch (the other is `Alt+o`; Tatami has no numbered
+keys). It appears when Pluck finds the `tatami` command in your `PATH`,
 `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (macOS only).
 
 ```
-┌────────────────────────────────────────────────────────┐
-│ Search Tatami                                          │
-│ ▸ Plyterm         ply                  1 · CQ32G4  focused │
-│   Google Chrome   dhishumb/hippo: …    2 · ZOWIE RL LCD    │
-│ Enter focus  Ctrl+1–9 to workspace  Ctrl+Backspace close  Left back
-└────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│ Search Tatami                                                │
+│   mail            workspace · Built-in   1 window   shown    │
+│   Mail            Inbox   mail · Built-in                    │
+│   notes           workspace · Built-in   empty               │
+│   code            workspace · DELL U2720Q   1 window   shown │
+│ ▸ Code            main.rs   code · DELL U2720Q   focused     │
+│   web             workspace · DELL U2720Q   2 windows        │
+│   Google Chrome   Pull requests   web · DELL U2720Q          │
+│ Enter show or focus  Ctrl+m move to a workspace  Ctrl+Backspace close
+└──────────────────────────────────────────────────────────────┘
 ```
 
-Each row is the app, then in grey the window title, `<workspace> ·
+A workspace's row is its name, then in grey `workspace · <monitor>`, its
+window count (`empty` for none) and `shown` when its monitor shows it.
+A window's row is the app, then the window title, `<workspace> ·
 <monitor>`, and `focused` or `minimized`. Rows are in the overview's
-order (monitor, then workspace). Typing filters on app, title,
-workspace or monitor name. The list refreshes every 2 s while it is
-open.
+order (monitor left to right, then workspace). Typing filters on a
+workspace's name or monitor, and on a window's app, title, workspace or
+monitor. The list refreshes every 2 s while it is open.
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Focus the window (switching its monitor to its workspace) |
-| `Ctrl+1` … `Ctrl+9` | Send the window to workspace N |
+| `Enter` | On a workspace: show it (on its own monitor). On a window: focus it (switching its monitor to its workspace) |
+| `Ctrl+m` | On a window: move it to a workspace picked by name. The list becomes the workspaces (`move Code here`, `the window is here`); type to narrow, `Enter` moves it there without following it, `Esc` goes back |
 | `Ctrl+Backspace` | Close the window |
 | `Left` `Esc` | Back to the root |
 
-Each action closes the panel first, then runs `tatami focus --window-id
-<id>` and, for the last two, `tatami move-node-to-workspace N` or
-`tatami close`. If Tatami is not running, the list is empty and the
-footer says `tatami is not running`.
+Each action closes the panel first. A workspace is shown with `tatami
+workspace <name>`; a window action runs `tatami focus --window-id <id>`
+and then, for a move or a close, `tatami move-node-to-workspace <name>`
+or `tatami close`. If Tatami is not running, the list is empty and the
+footer says `tatami is not running`. With a Tatami from before named
+workspaces the list works the same, its workspaces called by number.
 
 **A hotkey for it.** Settings → Hotkeys → **Show Tatami windows**
 (`tatami_hotkey` in `config.json`) opens the panel straight into this
@@ -2217,8 +2228,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |
 | `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
 | `Ctrl+o` (Notes) | View the note read-only, JSON formatted; the note is not changed (3.21.0) |
-| `Enter` (Tatami) | Focus the window                                                      |
-| `Ctrl+1`..`Ctrl+9` · `Ctrl+Backspace` (Tatami) | Send the window to workspace N · close it     |
+| `Enter` (Tatami) | Show the workspace · focus the window                                 |
+| `Ctrl+m` · `Ctrl+Backspace` (Tatami) | Move the window to a workspace picked by name · close it |
 | `Enter` (Containers) | Shell inside the container in a terminal; on a stopped one: start it; on `podman machine`: `podman machine ssh` |
 | `Ctrl+l` · `Ctrl+s` (Containers) | Follow the logs in a terminal · stop (a stopped one: start) |
 | `Ctrl+a` (Containers) | Show stopped containers too, or running ones only again (saved)  |

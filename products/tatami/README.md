@@ -9,12 +9,13 @@ one core, so the layouts, keys, sheet, profiles and desks are the same.
 
 What it does differently from AeroSpace:
 
-- **Workspaces belong to monitors, and windows get their own.** Each
-  monitor has its own `1`…`9`; `alt+3` switches *this* monitor's 3, and
-  two monitors can both show a `2`. A new window takes the lowest empty
-  workspace on its monitor and fills it; tiling is a deliberate move of
-  one window into another's workspace (`alt+shift+8`). AeroSpace's shared
-  pool and i3's tile-on-open are each one config line away.
+- **Named workspaces that belong to monitors.** You start with one
+  workspace per monitor, not ten numbered ones. `alt+shift+n` makes
+  another on the monitor under the pointer and asks its name (`web`,
+  `code`, `mail`); names are unique across the desk, and you switch by
+  name on the `alt+o` overview or in Pluck (there are no `alt+1`…`9`). A
+  rule can tie an app to a workspace: every Chrome window into `web`,
+  quietly. AeroSpace's shared pool is one config line away.
 - **plyterm-style keys.** The chord you press is the prefix. One-press
   Alt chords for the every-minute actions, four group chords
   (`alt+w` workspaces, `alt+m` move, `alt+r` resize, `alt+s` service) that
@@ -25,7 +26,7 @@ What it does differently from AeroSpace:
   relaunched and their windows slotted back as they appear. Each set of
   monitors (a desk) keeps its own layout: unplug at work, plug in at
   home, and each arrangement comes back; unplugged down to the laptop,
-  windows the monitors showed get a workspace each instead of piling
+  each monitor's workspaces come along whole, by name, instead of piling
   into one. Named profiles too, from the menu, and an automatic one
   every 15 minutes when the layout changed.
 
@@ -112,8 +113,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+←/→/↑/↓` | resize the focused window by 50 px (width, height) |
 | `alt+shift+←/→/↑/↓` | move the window, same as `alt+shift+h/j/k/l` |
 | `alt+v` / `alt+b` | split: the next window opens below / beside the focused one |
-| `alt+1`…`alt+9` | workspace N on the focused monitor |
-| `alt+shift+1`…`9` | move the window to workspace N and follow |
+| `alt+shift+n` | a new workspace on this monitor, shown at once; the sheet asks its name |
 | `alt+tab` | workspace back and forth |
 | `alt+f` | fullscreen toggle |
 | `alt+t` | floating / tiling toggle |
@@ -123,9 +123,9 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: tall master on the left / wide master on top |
 | `alt+/` | pin the which-key sheet |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
-| `alt+o` | overview on the main monitor, an outline of monitors: `↑↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses; `Enter` or a letter focuses a window; `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧1-9` to that workspace; `/` searches windows and keys (`Enter` on a key runs it), `?` lists the keys |
-| `alt+w` | **workspaces**: `h`/`l` prev/next, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `1-9` |
-| `alt+m` | **move** (sticky): `hjkl` move, `HJKL` move to monitor, `n` swap next, `1-9` move to workspace |
+| `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `+` new workspace, `=` rename, `-` delete (empty); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name; `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
+| `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `c` new, `r` rename, `d` delete (empty) |
+| `alt+m` | **move** (sticky): `hjkl` move, `HJKL` move to monitor, `n` swap next |
 | `alt+r` | **resize** (sticky): `h`/`l` width, `j`/`k` height, `-`/`+` smart, `=` balance |
 | `alt+s` | **service**: `r` reload config, `f` flatten, `c` save a profile, `e` enable toggle, `b` balance, `u` hot-swap to the installed build, `q` quit |
 
@@ -160,9 +160,9 @@ master_ratio = 0.55            # the master window's share, until you resize it
 accordion_padding = 30
 
 [workspaces]
-model = "per-monitor"          # or "shared" (AeroSpace semantics)
-names = ["1","2","3","4","5","6","7","8","9"]
-persistent = []                # never garbage-collected when empty
+model = "per-monitor"          # one workspace per monitor to start with; or "shared" (AeroSpace semantics)
+names = []                     # what tatami calls workspaces it makes itself; else the lowest free number
+persistent = []                # kept when empty, like one you made or named
 
 [restore]
 enabled = true
@@ -171,7 +171,7 @@ timeout_s = 60
 ignore = []                    # bundle ids never relaunched
 
 [desks]
-fewer_monitors = "spread"      # tiles an unplug piled together go one per workspace; "keep" only folds
+fewer_monitors = "spread"      # an unplug moves workspaces over whole; tiles of unnamed ones go one per workspace; "keep" only moves
 
 [profiles]
 auto_every_min = 15            # an automatic profile this often when the layout changed (0: off)
@@ -179,7 +179,11 @@ auto_keep = 8                  # the newest kept; named profiles are never touch
 
 [[rules]]                      # yours are checked first; built-in rules float System Settings,
 app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digital Color Meter, Picture in Picture
-float = true                   # or workspace = "3", or ignore = true
+float = true                   # or ignore = true
+
+[[rules]]
+app_id = "com.google.Chrome"   # macOS bundle id; on Linux the WM_CLASS class ("Google-chrome")
+workspace = "web"              # every new window goes to the workspace called web, quietly; none: it stays put
 
 [keys]
 preset = "tatami"              # built-in, or ~/.config/tatami/keymaps/<name>.toml
@@ -196,9 +200,13 @@ otherwise the mode is sticky. `tatami keymap tatami` prints the preset.
 ## CLI
 
 Any command you can bind, you can run: `tatami focus left`,
-`tatami workspace 3`, `tatami layout tiles horizontal vertical`,
+`tatami workspace web`, `tatami layout tiles horizontal vertical`,
 `tatami list-windows --json`, `tatami reload-config`, `tatami quit`.
 Names follow AeroSpace. Plus:
+
+- `tatami workspace-new [name]`, `rename-workspace [[old] new]`,
+  `delete-workspace [name]` (an empty one); `list-workspaces --all`
+  shows each with its monitor and `kept` for the ones you made or named
 
 - `tatami profile save [name]` / `restore <name>` / `list` / `delete <name>`
   (the menu's Profiles section; the automatic ones are `auto/<time>`)

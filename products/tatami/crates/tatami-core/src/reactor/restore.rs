@@ -72,14 +72,6 @@ impl RestoreSession {
         self.specs.values().any(|s| s.ws == ws)
     }
 
-    pub(super) fn retarget(&mut self, from: WorkspaceId, into: WorkspaceId) {
-        for s in self.specs.values_mut() {
-            if s.ws == from {
-                s.ws = into;
-            }
-        }
-    }
-
     /// Best-scoring spec for a live window; ties go to the earliest spec.
     fn best(&self, input: &MatchInput<'_>) -> Option<u32> {
         let mut best: Option<(u32, u32)> = None;
@@ -228,6 +220,7 @@ impl<P: Platform> Reactor<P> {
             root,
             floating,
             focused,
+            keep: self.model.is_kept(ws),
         }
     }
 
@@ -403,7 +396,7 @@ impl<P: Platform> Reactor<P> {
     /// instead of its visible one.
     pub(super) fn restore_inner(
         &mut self,
-        saved: SavedState,
+        mut saved: SavedState,
         launch: bool,
         out: bool,
         spread: bool,
@@ -417,19 +410,39 @@ impl<P: Platform> Reactor<P> {
             return false;
         }
         self.drop_session();
+        // A layout from before named workspaces (each monitor its own
+        // 1…9) or one hand-edited: names made unique, empty ones dropped.
+        // A `persistent` name is kept, as it always was.
+        for w in saved
+            .monitors
+            .iter_mut()
+            .flat_map(|m| m.workspaces.iter_mut())
+        {
+            w.keep |= self.cfg.workspaces.persistent.contains(&w.name);
+        }
+        let migrated = tatami_state::named::migrate(&mut saved);
+        if !migrated.is_empty() {
+            tracing::info!(
+                renamed = ?migrated.renamed,
+                dropped = migrated.dropped.len(),
+                "restore: workspace names made unique"
+            );
+        }
 
         // Every tiled window leaves its tree; matched ones get a slot, the
-        // rest go back to their monitor's visible workspace.
-        let mut loose: Vec<(WindowId, MonitorId)> = Vec::new();
+        // rest go back to the workspace they were in when it is one made
+        // or named by hand, or to their rule's, else to their monitor's
+        // visible workspace.
+        let mut loose: Vec<(WindowId, MonitorId, WorkspaceId)> = Vec::new();
         for ws in self.model.all() {
             let mon = self.ws_monitor(ws);
             for id in self.ws_windows(ws) {
                 if self.wins[id].leaf.is_some() {
-                    loose.push((id, mon));
+                    loose.push((id, mon, ws));
                 }
             }
         }
-        for &(id, _) in &loose {
+        for &(id, _, _) in &loose {
             self.detach(id);
         }
 
@@ -440,6 +453,23 @@ impl<P: Platform> Reactor<P> {
                 let Some(ws) = self.create_ws(m, &sw.name) else {
                     continue;
                 };
+                // Names are unique: the workspace may live on another
+                // monitor now (a monitor that left took it along), and the
+                // layout says where it belongs.
+                if self.ws_monitor(ws) != m {
+                    let layout = self.cfg.layout.default;
+                    self.model.relocate(
+                        ws,
+                        m,
+                        &mut super::creator(&mut self.tree, &mut self.workspaces, layout),
+                    );
+                    if let Some(w) = self.workspaces.get_mut(ws) {
+                        w.monitor = m;
+                    }
+                }
+                if sw.keep {
+                    self.model.set_kept(ws, true);
+                }
                 let root = self.workspaces[ws].root;
                 let mut idx = 0;
                 match &sw.root {
@@ -528,8 +558,17 @@ impl<P: Platform> Reactor<P> {
             }
         }
         let mut unplaced: Vec<(MonitorId, Vec<WindowId>)> = Vec::new();
-        for (ci, &(id, mon)) in loose.iter().enumerate() {
+        for (ci, &(id, mon, own)) in loose.iter().enumerate() {
             if used[ci] {
+                continue;
+            }
+            // What a workspace made or named by hand held stays there; a
+            // window a rule names a workspace for goes to it.
+            let home = Some(own)
+                .filter(|&w| self.workspaces.contains_key(w) && self.model.is_kept(w))
+                .or_else(|| self.rule_workspace(id));
+            if let Some(ws) = home {
+                self.attach(id, ws, false);
                 continue;
             }
             if spread {
@@ -557,7 +596,7 @@ impl<P: Platform> Reactor<P> {
 
         for sm in &saved.monitors {
             let m = self.map_monitor(sm);
-            if let Some(ws) = self.model.find(m, &sm.active) {
+            if let Some(ws) = self.model.find(&sm.active) {
                 // Visibility only; `relayout_all` below parks and shows.
                 let _ = self.model.switch(m, ws);
             }

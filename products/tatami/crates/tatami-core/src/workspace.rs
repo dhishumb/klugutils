@@ -1,14 +1,25 @@
-//! Which workspace is shown where. Two models:
+//! Which workspace is shown where. Every workspace has a name no other
+//! workspace has, and lives on one monitor at a time. Two models:
 //!
-//! - `PerMonitor`: every monitor has its own namespace, so `1` on the left
-//!   display and `1` on the right are different workspaces, both visible.
-//! - `Shared` (AeroSpace): one global namespace; a workspace is assigned to
-//!   one monitor at a time and switching to one visible elsewhere focuses
-//!   that monitor instead of stealing it.
+//! - `PerMonitor` (the default): each monitor has workspaces of its own,
+//!   one to start with; more are made by hand (`workspace-new`) and named.
+//!   Switching to a workspace shows it on its own monitor and focuses that
+//!   monitor.
+//! - `Shared` (AeroSpace): one pool; a workspace is assigned to one
+//!   monitor at a time, switching to one visible elsewhere focuses that
+//!   monitor instead of stealing it, and a hidden one comes to the
+//!   focused monitor.
+//!
+//! A workspace made or named by hand is *kept*: it stays, empty or not,
+//! until it is deleted. One made on the way (a monitor's first, a
+//! `workspace <new name>`, a spread) is forgotten once it is empty and
+//! hidden.
 //!
 //! The model only tracks ids, names and placement. The caller owns the
 //! `Workspace` structs (trees, focus), creating them through the `create`
 //! callbacks, and acts on the returned `Switch`.
+
+use std::cmp::Ordering;
 
 use slotmap::SecondaryMap;
 use tatami_protocol::{Dir, Rect, WorkspaceTarget};
@@ -63,30 +74,32 @@ pub struct Switch {
     pub target: WorkspaceId,
     /// Nothing changes, not even the focused monitor.
     pub noop: bool,
-    /// `target` no longer exists in the model: move its windows into this
-    /// workspace, then drop it (per-monitor name clash on a move).
-    pub merge_into: Option<WorkspaceId>,
 }
 
-/// A workspace displaced by a monitor removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rehome {
-    pub ws: WorkspaceId,
-    /// Per-monitor only: the fallback monitor already had this name; move
-    /// `ws`'s windows here and drop `ws`.
-    pub merge_into: Option<WorkspaceId>,
+/// Names in list order: numbers by value (`2` before `10`), then words
+/// alphabetically, case aside.
+pub fn cmp_names(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)),
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Entry {
     name: String,
     monitor: MonitorId,
+    /// Made or named by hand: never forgotten for being empty.
+    kept: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceModel {
     kind: ModelKind,
-    /// Configured order, for next/prev and sorting.
+    /// Configured names: what tatami calls the workspaces it makes on its
+    /// own, and the order lists show them in.
     names: Vec<String>,
     entries: SecondaryMap<WorkspaceId, Entry>,
     monitors: Vec<MonitorId>,
@@ -118,6 +131,11 @@ impl WorkspaceModel {
         &self.monitors
     }
 
+    /// Replace the configured names (a reload).
+    pub fn set_names(&mut self, names: Vec<String>) {
+        self.names = names;
+    }
+
     /// Replace the force-assignment table (re-resolve after screen changes).
     pub fn set_forced(&mut self, forced: Vec<(String, MonitorId)>) {
         self.forced = forced;
@@ -134,20 +152,17 @@ impl WorkspaceModel {
             .map(|(_, m)| *m)
     }
 
-    fn order_key<'a>(&self, name: &'a str) -> (usize, &'a str) {
-        (
-            self.names
-                .iter()
-                .position(|n| n == name)
-                .unwrap_or(usize::MAX),
-            name,
-        )
+    /// Configured names first, in their order; then `cmp_names`.
+    fn cmp_order(&self, a: &str, b: &str) -> Ordering {
+        let pos = |n: &str| self.names.iter().position(|c| c == n).unwrap_or(usize::MAX);
+        pos(a).cmp(&pos(b)).then_with(|| cmp_names(a, b))
     }
 
     fn insert(
         &mut self,
         name: &str,
         m: MonitorId,
+        kept: bool,
         create: &mut impl FnMut(&str, MonitorId) -> WorkspaceId,
     ) -> WorkspaceId {
         let id = create(name, m);
@@ -156,6 +171,7 @@ impl WorkspaceModel {
             Entry {
                 name: name.to_string(),
                 monitor: m,
+                kept,
             },
         );
         id
@@ -189,16 +205,26 @@ impl WorkspaceModel {
         self.entries.get(ws).map(|e| e.name.as_str())
     }
 
-    /// Per-monitor: `name` on `m`. Shared: `name` anywhere (`m` ignored).
-    pub fn find(&self, m: MonitorId, name: &str) -> Option<WorkspaceId> {
-        let per = self.kind == ModelKind::PerMonitor;
+    /// Made or named by hand: kept when empty.
+    pub fn is_kept(&self, ws: WorkspaceId) -> bool {
+        self.entries.get(ws).is_some_and(|e| e.kept)
+    }
+
+    pub fn set_kept(&mut self, ws: WorkspaceId, kept: bool) {
+        if let Some(e) = self.entries.get_mut(ws) {
+            e.kept = kept;
+        }
+    }
+
+    /// The workspace called `name`, wherever it is.
+    pub fn find(&self, name: &str) -> Option<WorkspaceId> {
         self.entries
             .iter()
-            .find(|(_, e)| e.name == name && (!per || e.monitor == m))
+            .find(|(_, e)| e.name == name)
             .map(|(id, _)| id)
     }
 
-    /// Sorted by configured order, then lexically.
+    /// Sorted by configured order, then `cmp_names`.
     pub fn workspaces_on(&self, m: MonitorId) -> Vec<WorkspaceId> {
         let mut v: Vec<WorkspaceId> = self
             .entries
@@ -206,10 +232,7 @@ impl WorkspaceModel {
             .filter(|(_, e)| e.monitor == m)
             .map(|(id, _)| id)
             .collect();
-        v.sort_by(|a, b| {
-            self.order_key(&self.entries[*a].name)
-                .cmp(&self.order_key(&self.entries[*b].name))
-        });
+        v.sort_by(|a, b| self.cmp_order(&self.entries[*a].name, &self.entries[*b].name));
         v
     }
 
@@ -234,11 +257,20 @@ impl WorkspaceModel {
         (self.entries.contains_key(p) && self.visible_on(m) != Some(p)).then_some(p)
     }
 
+    /// The lowest number no workspace is called: a new workspace's name
+    /// until it is given one.
+    pub fn free_number(&self) -> String {
+        (1u64..)
+            .map(|i| i.to_string())
+            .find(|n| self.find(n).is_none())
+            .expect("unbounded")
+    }
+
     // ---- monitors ------------------------------------------------------
 
     /// A workspace for a monitor that needs something to show: a hidden one
     /// already living there, else the first configured name free for it,
-    /// else the lowest unused number.
+    /// else the lowest free number.
     fn pick_replacement(
         &mut self,
         m: MonitorId,
@@ -251,24 +283,20 @@ impl WorkspaceModel {
         {
             return ws;
         }
-        let free = |me: &Self, name: &str| match me.kind {
-            ModelKind::PerMonitor => me.find(m, name).is_none(),
-            ModelKind::Shared => {
-                me.find(m, name).is_none() && me.forced_monitor(name).is_none_or(|f| f == m)
-            }
-        };
         let name = self
             .names
             .iter()
-            .find(|n| free(self, n))
+            .find(|n| self.find(n).is_none() && self.forced_monitor(n).is_none_or(|f| f == m))
             .cloned()
             .unwrap_or_else(|| {
-                (1..)
+                (1u64..)
                     .map(|i| i.to_string())
-                    .find(|n| free(self, n))
+                    .find(|n| {
+                        self.find(n).is_none() && self.forced_monitor(n).is_none_or(|f| f == m)
+                    })
                     .expect("unbounded")
             });
-        self.insert(&name, m, create)
+        self.insert(&name, m, false, create)
     }
 
     /// Register a monitor and make sure it shows a workspace.
@@ -288,58 +316,118 @@ impl WorkspaceModel {
         ws
     }
 
-    /// Unregister `m`; its workspaces move (hidden) to `fallback`. The
-    /// caller parks their windows and performs any merges.
-    pub fn remove_monitor(&mut self, m: MonitorId, fallback: MonitorId) -> Vec<Rehome> {
+    /// Unregister `m`; its workspaces move, whole and hidden, to
+    /// `fallback` (names are unique, so nothing merges). Returns them; the
+    /// caller parks their windows.
+    pub fn remove_monitor(&mut self, m: MonitorId, fallback: MonitorId) -> Vec<WorkspaceId> {
         self.monitors.retain(|&x| x != m);
         self.visible.remove(m);
         self.prev.remove(m);
-        let mut out = Vec::new();
-        for ws in self.workspaces_on(m) {
-            let clash = match self.kind {
-                ModelKind::PerMonitor => self.find(fallback, &self.entries[ws].name),
-                ModelKind::Shared => None,
-            };
-            match clash {
-                Some(_) => self.forget(ws),
-                None => self.entries[ws].monitor = fallback,
-            }
-            out.push(Rehome {
-                ws,
-                merge_into: clash,
-            });
+        let moved = self.workspaces_on(m);
+        for &ws in &moved {
+            self.entries[ws].monitor = fallback;
         }
-        out
+        moved
+    }
+
+    // ---- making, naming, deleting --------------------------------------
+
+    /// A workspace called `name` on `m`, hidden; `kept` when made by hand.
+    /// Refused when the name is taken or not a name.
+    pub fn create(
+        &mut self,
+        m: MonitorId,
+        name: &str,
+        kept: bool,
+        create: &mut impl FnMut(&str, MonitorId) -> WorkspaceId,
+    ) -> Result<WorkspaceId, String> {
+        tatami_protocol::check_workspace_name(name)?;
+        if self.find(name).is_some() {
+            return Err(format!("there is already a workspace called {name}"));
+        }
+        Ok(self.insert(name, m, kept, create))
+    }
+
+    /// Call `ws` `name` from now on. Refused when another workspace has
+    /// the name or it is not a name; the same name is no change.
+    pub fn rename(&mut self, ws: WorkspaceId, name: &str) -> Result<(), String> {
+        tatami_protocol::check_workspace_name(name)?;
+        match self.find(name) {
+            Some(o) if o == ws => return Ok(()),
+            Some(_) => return Err(format!("there is already a workspace called {name}")),
+            None => {}
+        }
+        let e = self
+            .entries
+            .get_mut(ws)
+            .ok_or_else(|| "no such workspace".to_string())?;
+        e.name = name.to_string();
+        Ok(())
+    }
+
+    /// Forget `ws` (the caller checked it is empty and not shown).
+    pub fn remove(&mut self, ws: WorkspaceId) {
+        self.forget(ws);
+    }
+
+    /// Give `ws` to monitor `to`, hidden there (a restore puts a saved
+    /// workspace back on its own monitor). The monitor it leaves gets a
+    /// replacement when it was showing it, which is returned.
+    pub fn relocate(
+        &mut self,
+        ws: WorkspaceId,
+        to: MonitorId,
+        create: &mut impl FnMut(&str, MonitorId) -> WorkspaceId,
+    ) -> Option<WorkspaceId> {
+        let from = self.entries.get(ws)?.monitor;
+        if from == to {
+            return None;
+        }
+        let was_visible = self.is_visible(ws);
+        self.entries[ws].monitor = to;
+        if self.prev.get(from) == Some(&ws) {
+            self.prev.remove(from);
+        }
+        if !was_visible {
+            return None;
+        }
+        self.visible.remove(from);
+        if !self.monitors.contains(&from) {
+            return None;
+        }
+        let r = self.pick_replacement(from, create);
+        self.visible.insert(from, r);
+        Some(r)
     }
 
     // ---- switching -----------------------------------------------------
 
-    /// Names `workspace next/prev` cycles through on `m`: per-monitor, the
-    /// configured names plus any ad-hoc ones there; shared, the workspaces
-    /// assigned to `m` plus configured names not yet created (and not
-    /// pinned to another monitor).
+    /// Names `workspace next/prev` cycles through on `m`: the workspaces
+    /// there. Shared (AeroSpace): also configured names no workspace has
+    /// yet and not pinned to another monitor. Per monitor a workspace is
+    /// made by hand, so the walk never makes one (a config from before
+    /// named workspaces lists `1`…`9`, and the walk went through all
+    /// nine).
     fn cycle_names(&self, m: MonitorId) -> Vec<String> {
         let mut v: Vec<String> = self
             .workspaces_on(m)
             .into_iter()
             .map(|w| self.entries[w].name.clone())
             .collect();
-        for n in &self.names {
-            let include = match self.kind {
-                ModelKind::PerMonitor => true,
-                ModelKind::Shared => {
-                    self.find(m, n).is_none() && self.forced_monitor(n).is_none_or(|f| f == m)
-                }
-            };
-            if include && !v.contains(n) {
+        for n in self.names.iter().filter(|_| self.kind == ModelKind::Shared) {
+            if self.find(n).is_none()
+                && self.forced_monitor(n).is_none_or(|f| f == m)
+                && !v.contains(n)
+            {
                 v.push(n.clone());
             }
         }
-        v.sort_by(|a, b| self.order_key(a).cmp(&self.order_key(b)));
+        v.sort_by(|a, b| self.cmp_order(a, b));
         v
     }
 
-    /// Turn a target into a workspace id, creating a named one on demand.
+    /// Turn a target into a workspace id, making a named one on demand (on
+    /// the focused monitor, or the one it is pinned to; not kept).
     pub fn resolve(
         &mut self,
         focused: MonitorId,
@@ -349,11 +437,12 @@ impl WorkspaceModel {
     ) -> Option<WorkspaceId> {
         match target {
             WorkspaceTarget::Name(n) => {
-                if let Some(ws) = self.find(focused, n) {
+                if let Some(ws) = self.find(n) {
                     return Some(ws);
                 }
+                tatami_protocol::check_workspace_name(n).ok()?;
                 let m = self.forced_monitor(n).unwrap_or(focused);
-                Some(self.insert(n, m, create))
+                Some(self.insert(n, m, false, create))
             }
             WorkspaceTarget::Next | WorkspaceTarget::Prev => {
                 let cur = self.visible_on(focused)?;
@@ -382,7 +471,6 @@ impl WorkspaceModel {
             focus_monitor: m,
             target,
             noop: false,
-            merge_into: None,
         };
         if old == Some(target) {
             sw.noop = m == focused;
@@ -406,7 +494,6 @@ impl WorkspaceModel {
                 focus_monitor: focused,
                 target,
                 noop: true,
-                merge_into: None,
             };
         };
         let home = match self.kind {
@@ -439,26 +526,13 @@ impl WorkspaceModel {
             return self.show_on(to, ws, to);
         }
         let was_visible = self.is_visible(ws);
-        let clash = match self.kind {
-            ModelKind::PerMonitor => self.find(to, &e.name),
-            ModelKind::Shared => None,
-        };
-        let mut sw = match clash {
-            Some(into) => {
-                self.forget(ws);
-                let mut sw = self.show_on(to, into, to);
-                sw.target = ws;
-                sw.merge_into = Some(into);
-                sw.noop = false;
-                sw
-            }
-            None => {
-                if was_visible {
-                    self.visible.remove(from);
-                }
-                self.show_on(to, ws, to)
-            }
-        };
+        if was_visible {
+            self.visible.remove(from);
+        }
+        if self.prev.get(from) == Some(&ws) {
+            self.prev.remove(from);
+        }
+        let mut sw = self.show_on(to, ws, to);
         if was_visible && self.visible_on(from).is_none() && self.monitors.contains(&from) {
             let r = self.pick_replacement(from, create);
             self.visible.insert(from, r);
@@ -467,8 +541,8 @@ impl WorkspaceModel {
         sw
     }
 
-    /// Remove workspaces that are empty, hidden and not persistent. Returns
-    /// them so the caller can free their trees.
+    /// Remove workspaces that are empty, hidden, not kept and not
+    /// persistent. Returns them so the caller can free their trees.
     pub fn gc(
         &mut self,
         is_empty: impl Fn(WorkspaceId) -> bool,
@@ -478,7 +552,7 @@ impl WorkspaceModel {
             .entries
             .iter()
             .filter(|(id, e)| {
-                !self.is_visible(*id) && !persistent.contains(&e.name) && is_empty(*id)
+                !e.kept && !self.is_visible(*id) && !persistent.contains(&e.name) && is_empty(*id)
             })
             .map(|(id, _)| id)
             .collect();
@@ -630,17 +704,23 @@ mod tests {
     }
 
     #[test]
-    fn per_monitor_same_name_visible_on_two_monitors() {
-        let mut w = World::new(2);
-        let m = model(ModelKind::PerMonitor, &mut w);
-        let (a, b) = (
-            m.visible_on(w.mons[0]).unwrap(),
-            m.visible_on(w.mons[1]).unwrap(),
-        );
-        assert_ne!(a, b);
-        assert_eq!(m.name_of(a), Some("1"));
-        assert_eq!(m.name_of(b), Some("1"));
-        assert!(m.is_visible(a) && m.is_visible(b));
+    fn per_monitor_starts_with_one_workspace_per_monitor_named_apart() {
+        for n in 1..=3 {
+            let mut w = World::new(n);
+            let mut m = WorkspaceModel::new(ModelKind::PerMonitor, Vec::new());
+            for &mon in &w.mons.clone() {
+                m.add_monitor(mon, &mut w.create());
+            }
+            assert_eq!(m.all().len(), n, "one each, nothing more");
+            let names: Vec<&str> = w
+                .mons
+                .iter()
+                .map(|&mon| m.name_of(m.visible_on(mon).unwrap()).unwrap())
+                .collect();
+            let want: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            assert_eq!(names, want, "numbered left to right, no two alike");
+            assert!(m.all().iter().all(|&ws| !m.is_kept(ws)), "unnamed yet");
+        }
     }
 
     #[test]
@@ -648,24 +728,80 @@ mod tests {
         let mut w = World::new(2);
         let mut m = model(ModelKind::PerMonitor, &mut w);
         let one = m.visible_on(w.mons[1]).unwrap();
-        let two = by_name(&mut m, w.mons[1], &mut w, "2");
-        assert_eq!(m.monitor_of(two), Some(w.mons[1]));
+        let three = by_name(&mut m, w.mons[1], &mut w, "3");
+        assert_eq!(m.monitor_of(three), Some(w.mons[1]));
         assert_eq!(
-            by_name(&mut m, w.mons[1], &mut w, "2"),
-            two,
-            "found, not recreated"
+            by_name(&mut m, w.mons[0], &mut w, "3"),
+            three,
+            "found wherever it is, not made again"
         );
-        let sw = m.switch(w.mons[1], two);
+        let sw = m.switch(w.mons[1], three);
         assert_eq!(sw.hide, vec![one]);
-        assert_eq!(sw.show, vec![two]);
+        assert_eq!(sw.show, vec![three]);
         assert_eq!(sw.focus_monitor, w.mons[1]);
         assert!(!sw.noop);
-        assert!(m.switch(w.mons[1], two).noop);
+        assert!(m.switch(w.mons[1], three).noop);
         assert_eq!(
             name(&m, m.visible_on(w.mons[0])),
             "1",
             "other monitor untouched"
         );
+        assert_eq!(
+            m.resolve(
+                w.mons[0],
+                &WorkspaceTarget::Name("a b".into()),
+                false,
+                &mut w.create()
+            ),
+            None,
+            "not a name"
+        );
+    }
+
+    #[test]
+    fn names_are_unique_and_a_workspace_can_be_renamed_or_removed() {
+        let mut w = World::new(2);
+        let mut m = WorkspaceModel::new(ModelKind::PerMonitor, Vec::new());
+        for &mon in &w.mons.clone() {
+            m.add_monitor(mon, &mut w.create());
+        }
+        let (l, r) = (w.mons[0], w.mons[1]);
+        let web = m.create(r, "web", true, &mut w.create()).unwrap();
+        assert!(m.is_kept(web) && !m.is_visible(web));
+        assert_eq!(m.monitor_of(web), Some(r));
+        let e = m.create(l, "web", true, &mut w.create()).unwrap_err();
+        assert!(e.contains("already"), "{e}");
+        assert!(m.create(l, "my web", true, &mut w.create()).is_err());
+        assert_eq!(m.free_number(), "3");
+        // Rename: unique, the same name is no change.
+        let one = m.visible_on(l).unwrap();
+        assert!(m.rename(one, "web").unwrap_err().contains("already"));
+        assert_eq!(m.rename(web, "web"), Ok(()));
+        m.rename(one, "mail").unwrap();
+        assert_eq!(m.find("mail"), Some(one));
+        assert_eq!(m.find("1"), None);
+        assert_eq!(m.free_number(), "1", "its number is free again");
+        // Removed: gone from every list.
+        m.remove(web);
+        assert_eq!(m.find("web"), None);
+        assert_eq!(m.workspaces_on(r).len(), 1);
+    }
+
+    #[test]
+    fn numbers_sort_by_value_and_words_after_them() {
+        let mut w = World::new(1);
+        let mut m = WorkspaceModel::new(ModelKind::PerMonitor, Vec::new());
+        let mon = w.mons[0];
+        m.add_monitor(mon, &mut w.create());
+        for n in ["10", "web", "2", "Chat"] {
+            m.create(mon, n, true, &mut w.create()).unwrap();
+        }
+        let order: Vec<&str> = m
+            .workspaces_on(mon)
+            .into_iter()
+            .map(|ws| m.name_of(ws).unwrap())
+            .collect();
+        assert_eq!(order, ["1", "2", "10", "Chat", "web"]);
     }
 
     #[test]
@@ -679,17 +815,20 @@ mod tests {
     }
 
     #[test]
-    fn per_monitor_next_prev_walks_configured_names() {
+    fn per_monitor_next_prev_walks_the_workspaces_there_only() {
         let mut w = World::new(1);
         let mut m = model(ModelKind::PerMonitor, &mut w);
         let mon = w.mons[0];
-        let next = m.resolve(mon, &WorkspaceTarget::Next, false, &mut w.create());
         assert_eq!(
-            name(&m, next),
-            "2",
-            "configured but not yet created still counts"
+            m.resolve(mon, &WorkspaceTarget::Next, false, &mut w.create()),
+            None,
+            "a configured name no workspace has is not walked into"
         );
-        m.switch(mon, next.unwrap());
+        assert_eq!(m.all().len(), 1, "nor made");
+        let two = m.create(mon, "2", true, &mut w.create()).unwrap();
+        let next = m.resolve(mon, &WorkspaceTarget::Next, false, &mut w.create());
+        assert_eq!(next, Some(two));
+        m.switch(mon, two);
         let three = by_name(&mut m, mon, &mut w, "3");
         m.switch(mon, three);
         assert_eq!(
@@ -715,61 +854,64 @@ mod tests {
     }
 
     #[test]
-    fn per_monitor_move_to_monitor_with_same_name_merges() {
+    fn per_monitor_move_to_monitor_relocates_and_leaves_a_replacement() {
         let mut w = World::new(2);
         let mut m = model(ModelKind::PerMonitor, &mut w);
         let (l, r) = (w.mons[0], w.mons[1]);
-        let left1 = m.visible_on(l).unwrap();
-        let right1 = m.visible_on(r).unwrap();
-        let sw = m.move_workspace_to_monitor(left1, r, &mut w.create());
-        assert_eq!(sw.merge_into, Some(right1));
-        assert_eq!(sw.target, left1);
+        let one = m.visible_on(l).unwrap();
+        let two = m.visible_on(r).unwrap();
+        let sw = m.move_workspace_to_monitor(one, r, &mut w.create());
+        assert_eq!(sw.target, one);
         assert_eq!(sw.focus_monitor, r);
-        assert!(m.name_of(left1).is_none(), "merged away");
+        assert_eq!(m.visible_on(r), Some(one), "moved whole, not merged");
+        assert_eq!(sw.hide, vec![two]);
         let replacement = m.visible_on(l).unwrap();
-        assert_eq!(m.name_of(replacement), Some("1"), "left gets a fresh 1");
-        assert!(sw.show.contains(&replacement));
-    }
-
-    #[test]
-    fn per_monitor_move_to_monitor_without_clash_relocates() {
-        let mut w = World::new(2);
-        let mut m = model(ModelKind::PerMonitor, &mut w);
-        let (l, r) = (w.mons[0], w.mons[1]);
-        let two = by_name(&mut m, l, &mut w, "2");
-        m.switch(l, two);
-        let sw = m.move_workspace_to_monitor(two, r, &mut w.create());
-        assert_eq!(sw.merge_into, None);
-        assert_eq!(m.monitor_of(two), Some(r));
-        assert_eq!(m.visible_on(r), Some(two));
-        assert_eq!(sw.hide.len(), 1, "right's old workspace hidden");
         assert_eq!(
-            name(&m, m.visible_on(l)),
-            "1",
-            "left falls back to its hidden 1"
+            m.name_of(replacement),
+            Some("3"),
+            "left gets the next free name"
         );
+        assert!(sw.show.contains(&replacement));
+        // A hidden one on the left is what it falls back to next time.
+        let four = by_name(&mut m, l, &mut w, "4");
+        let sw = m.move_workspace_to_monitor(replacement, r, &mut w.create());
+        assert_eq!(m.visible_on(l), Some(four));
+        assert!(sw.show.contains(&four));
     }
 
     #[test]
-    fn per_monitor_remove_monitor_merges_clashes() {
+    fn per_monitor_remove_monitor_moves_its_workspaces_whole() {
         let mut w = World::new(2);
         let mut m = model(ModelKind::PerMonitor, &mut w);
         let (l, r) = (w.mons[0], w.mons[1]);
-        let right1 = m.visible_on(r).unwrap();
+        let right2 = m.visible_on(r).unwrap();
         let right9 = by_name(&mut m, r, &mut w, "9");
         let left1 = m.visible_on(l).unwrap();
-        let moved = m.remove_monitor(r, l);
-        assert!(moved.contains(&Rehome {
-            ws: right1,
-            merge_into: Some(left1)
-        }));
-        assert!(moved.contains(&Rehome {
-            ws: right9,
-            merge_into: None
-        }));
-        assert_eq!(m.monitor_of(right9), Some(l));
-        assert!(!m.is_visible(right9));
+        let mut moved = m.remove_monitor(r, l);
+        moved.sort();
+        let mut want = vec![right2, right9];
+        want.sort();
+        assert_eq!(moved, want);
+        for ws in [right2, right9] {
+            assert_eq!(m.monitor_of(ws), Some(l));
+            assert!(!m.is_visible(ws));
+        }
+        assert_eq!(m.visible_on(l), Some(left1));
         assert_eq!(m.monitors(), &[l]);
+        assert_eq!(m.all().len(), 3, "nothing merged away");
+    }
+
+    #[test]
+    fn relocate_hands_a_workspace_to_another_monitor_hidden() {
+        let mut w = World::new(2);
+        let mut m = model(ModelKind::PerMonitor, &mut w);
+        let (l, r) = (w.mons[0], w.mons[1]);
+        let two = m.visible_on(r).unwrap();
+        let repl = m.relocate(two, l, &mut w.create()).unwrap();
+        assert_eq!(m.monitor_of(two), Some(l));
+        assert!(!m.is_visible(two));
+        assert_eq!(m.visible_on(r), Some(repl), "right still shows one");
+        assert_eq!(m.relocate(two, l, &mut w.create()), None, "already there");
     }
 
     #[test]
@@ -787,6 +929,19 @@ mod tests {
         let dead = m.gc(|_| true, &names(&["1"]));
         assert_eq!(dead, vec![tmp], "visible 1 survives; hidden empty tmp goes");
         assert_eq!(m.back_and_forth(mon), None, "prev cleared with it");
+    }
+
+    #[test]
+    fn gc_keeps_a_workspace_made_or_named_by_hand() {
+        let mut w = World::new(1);
+        let mut m = model(ModelKind::PerMonitor, &mut w);
+        let mon = w.mons[0];
+        let web = m.create(mon, "web", true, &mut w.create()).unwrap();
+        let tmp = by_name(&mut m, mon, &mut w, "tmp");
+        assert_eq!(m.gc(|_| true, &[]), vec![tmp]);
+        assert!(m.name_of(web).is_some(), "kept, empty or not");
+        m.set_kept(web, false);
+        assert_eq!(m.gc(|_| true, &[]), vec![web]);
     }
 
     #[test]
@@ -897,13 +1052,7 @@ mod tests {
         let (l, r) = (w.mons[0], w.mons[1]);
         let two = m.visible_on(r).unwrap();
         let moved = m.remove_monitor(r, l);
-        assert_eq!(
-            moved,
-            vec![Rehome {
-                ws: two,
-                merge_into: None
-            }]
-        );
+        assert_eq!(moved, vec![two]);
         assert_eq!(m.monitor_of(two), Some(l));
         assert!(!m.is_visible(two));
         let one = m.visible_on(l).unwrap();

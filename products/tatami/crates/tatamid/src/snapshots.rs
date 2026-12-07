@@ -175,6 +175,7 @@ mod tests {
                     },
                     floating: Vec::new(),
                     focused: None,
+                    keep: false,
                 }],
             }],
         }

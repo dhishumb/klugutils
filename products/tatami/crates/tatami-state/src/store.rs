@@ -170,6 +170,7 @@ mod tests {
                     },
                     floating: vec![],
                     focused: None,
+                    keep: false,
                 }],
             }],
         }

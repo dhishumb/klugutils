@@ -16,7 +16,7 @@ pub mod sock;
 
 pub use action::{
     Action, ActionError, DeskCmd, Dir, Layout, LayoutArg, MonitorTarget, ProfileCmd, ResizeDelta,
-    ResizeDim, SplitArg, Toggle, WorkspaceTarget,
+    ResizeDim, SplitArg, Toggle, WORKSPACE_NAME_MAX, WorkspaceTarget, check_workspace_name,
 };
 pub use frame::{FrameError, MAX_FRAME, read_frame, write_frame};
 pub use geom::{Axis, Point, Rect, Size};

@@ -239,7 +239,10 @@ usage: tatami <command> [args...]      send a command to the running daemon
        tatami --version
 
 Commands are the same words you bind in config.toml: focus left, move right,
-workspace 3, move-node-to-workspace 3, layout tiles horizontal vertical,
+workspace web, move-node-to-workspace web, list-workspaces --all,
+workspace-new [name] (a workspace on the monitor under the pointer; no name
+asks for one on the sheet), rename-workspace [[old] new], delete-workspace
+[name] (an empty one), layout tiles horizontal vertical,
 fullscreen, resize width +50, list-windows --json, reload-config,
 profile save <name>, profile restore <name>, desk list|save|restore|delete <id>,
 desk spread (the focused monitor's windows one per workspace),

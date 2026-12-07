@@ -1,16 +1,21 @@
-//! Tatami's windows (decisions 7 and 8 of the notes/Tatami plan): the list
-//! Tatami's `Alt+o` overview shows, every window on every monitor and
-//! workspace, from the user's own tiling window manager's CLI.
+//! Tatami's workspaces and windows (decisions 7 and 8 of the notes/Tatami
+//! plan): the list Tatami's `Alt+o` overview shows, every workspace by
+//! name on every monitor with its windows under it, from the user's own
+//! tiling window manager's CLI.
 //!
-//! `tatami list-windows --all --json` gives the windows, `tatami
-//! list-monitors --json` the monitor names and order; both run on entry
-//! and every 2 s while the source is open (like Processes), on a worker
-//! thread (3.31.3, "plucks interface is feeling a little choppy": they
-//! took up to 70 ms on the drawing thread), with a short timeout so a
-//! wedged daemon cannot leave the list stale for long. Tatami takes a
-//! window id only on `focus`, so every action is `focus --window-id H`
-//! and then the follow-up (`close`, `move-node-to-workspace N`), run off
-//! the UI thread after the panel has hidden.
+//! `tatami list-workspaces --all --json` gives the workspaces (empty ones
+//! included: a workspace is made and named by hand, and kept), `tatami
+//! list-windows --all --json` the windows, `tatami list-monitors --json`
+//! the monitor names and order; all run on entry and every 2 s while the
+//! source is open (like Processes), on a worker thread (3.31.3, "plucks
+//! interface is feeling a little choppy": they took up to 70 ms on the
+//! drawing thread), with a short timeout so a wedged daemon cannot leave
+//! the list stale for long. Enter on a workspace is `tatami workspace
+//! <name>`. Tatami takes a window id only on `focus`, so every window
+//! action is `focus --window-id H` and then the follow-up (`close`,
+//! `move-node-to-workspace <name>`), run off the UI thread after the panel
+//! has hidden. Moving a window is a pick by name: Ctrl+m on it lists the
+//! workspaces (`start_move`), typing narrows them, Enter moves it there.
 //!
 //! macOS only: elsewhere `detect` finds nothing and the source is absent.
 
@@ -26,15 +31,19 @@ use serde::Deserialize;
 use super::{Action, Source, SourceId};
 use crate::app::Row;
 
-/// What happens after `tatami focus --window-id H`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What happens after `tatami focus --window-id H`, or instead of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TatamiThen {
-    /// Nothing more: Enter.
+    /// Nothing more: Enter on a window.
     Focus,
     /// `close`: Ctrl+Backspace.
     Close,
-    /// `move-node-to-workspace N`: Ctrl+1 … Ctrl+9.
-    ToWorkspace(u8),
+    /// `move-node-to-workspace <name>`: Enter on a workspace while the
+    /// window is being moved (Ctrl+m).
+    ToWorkspace(String),
+    /// `workspace <name>` alone, no window focused first: Enter on a
+    /// workspace.
+    ShowWorkspace(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +58,50 @@ pub struct Win {
     pub monitor_index: u32,
     pub focused: bool,
     pub minimized: bool,
+}
+
+/// A workspace: its name (unique across the desk), where it lives, and
+/// whether its monitor shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub name: String,
+    /// The monitor's name, or its uuid when unknown.
+    pub monitor: String,
+    pub monitor_index: u32,
+    pub windows: usize,
+    pub visible: bool,
+    /// Shown on the monitor Tatami acts on.
+    pub focused: bool,
+}
+
+/// One listing: the workspaces in Tatami's order (by monitor, then by
+/// name) and the windows. A Tatami from before named workspaces lists
+/// its workspaces too; an empty `spaces` (a test's fake) lists the
+/// windows alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub spaces: Vec<Space>,
+    pub wins: Vec<Win>,
+}
+
+impl Listing {
+    /// Windows only (no workspace rows): a test's fake.
+    #[cfg(test)]
+    pub fn windows(wins: Vec<Win>) -> Listing {
+        Listing {
+            spaces: Vec::new(),
+            wins,
+        }
+    }
+}
+
+/// Row ids at and above this are workspaces (`WORKSPACE_ROW | index`);
+/// a window's id is its handle, a window server number far below it.
+pub const WORKSPACE_ROW: u64 = 1 << 62;
+
+/// A row id that stands for a workspace, not a window.
+pub fn is_workspace_row(id: u64) -> bool {
+    id & WORKSPACE_ROW != 0
 }
 
 #[derive(Deserialize)]
@@ -72,6 +125,21 @@ struct WireMonitor {
     index: u32,
     name: String,
     uuid: String,
+}
+
+#[derive(Deserialize)]
+struct WireSpace {
+    name: String,
+    #[serde(default)]
+    monitor: String,
+    #[serde(default)]
+    monitor_index: Option<u32>,
+    #[serde(default)]
+    windows: usize,
+    #[serde(default)]
+    visible: bool,
+    #[serde(default)]
+    focused: bool,
 }
 
 /// Workspace names sort numerically when they are numbers (`2` before
@@ -114,6 +182,33 @@ pub fn parse(windows: &str, monitors: Option<&str>) -> Result<Vec<Win>, String> 
             .cmp(&(b.monitor_index, workspace_key(&b.workspace)))
     });
     Ok(wins)
+}
+
+/// The workspaces from `list-workspaces --all --json`, monitors named by
+/// `list-monitors --json`; Tatami's order (monitor left to right, then
+/// its own order of names) is kept.
+pub fn parse_spaces(spaces: &str, monitors: Option<&str>) -> Result<Vec<Space>, String> {
+    let wire: Vec<WireSpace> =
+        serde_json::from_str(spaces).map_err(|e| format!("tatami list-workspaces: {e}"))?;
+    let mons: Vec<WireMonitor> = monitors
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_default();
+    let mut out: Vec<Space> = wire
+        .into_iter()
+        .map(|s| {
+            let mon = mons.iter().find(|m| m.uuid == s.monitor);
+            Space {
+                name: s.name,
+                monitor: mon.map_or(s.monitor.clone(), |m| m.name.clone()),
+                monitor_index: mon.map(|m| m.index).or(s.monitor_index).unwrap_or(u32::MAX),
+                windows: s.windows,
+                visible: s.visible,
+                focused: s.focused,
+            }
+        })
+        .collect();
+    out.sort_by_key(|s| s.monitor_index);
+    Ok(out)
 }
 
 /// The first `tatami` that `is_exe` accepts among `$PATH`'s directories,
@@ -244,21 +339,30 @@ pub fn failure_text(stderr: &str) -> String {
     }
 }
 
-/// Focus window `handle`, then the follow-up. Blocking; run it on a
-/// thread once the panel has hidden. Returns the log line.
+/// Focus window `handle`, then the follow-up; or, for a workspace, show
+/// it. Blocking; run it on a thread once the panel has hidden. Returns
+/// the log line.
 pub fn act(bin: &Path, handle: u64, then: TatamiThen) -> String {
+    let msg = match then {
+        TatamiThen::ShowWorkspace(name) => match run(bin, &["workspace", &name], ACT_TIMEOUT) {
+            Ok(_) => format!("tatami: workspace {name}"),
+            Err(e) => format!("tatami: workspace {name} failed: {e}"),
+        },
+        then => focus_then(bin, handle, then),
+    };
+    say!("{msg}");
+    msg
+}
+
+fn focus_then(bin: &Path, handle: u64, then: TatamiThen) -> String {
     let id = handle.to_string();
-    let msg = match run(bin, &["focus", "--window-id", &id], ACT_TIMEOUT) {
+    match run(bin, &["focus", "--window-id", &id], ACT_TIMEOUT) {
         Err(e) => format!("tatami: focus {handle} failed: {e}"),
         Ok(_) => {
-            let ws;
-            let follow: Option<Vec<&str>> = match then {
-                TatamiThen::Focus => None,
+            let follow: Option<Vec<&str>> = match &then {
+                TatamiThen::Focus | TatamiThen::ShowWorkspace(_) => None,
                 TatamiThen::Close => Some(vec!["close"]),
-                TatamiThen::ToWorkspace(n) => {
-                    ws = n.to_string();
-                    Some(vec!["move-node-to-workspace", &ws])
-                }
+                TatamiThen::ToWorkspace(name) => Some(vec!["move-node-to-workspace", name]),
             };
             match follow {
                 None => format!("tatami: focus {handle}"),
@@ -268,28 +372,45 @@ pub fn act(bin: &Path, handle: u64, then: TatamiThen) -> String {
                 },
             }
         }
-    };
-    say!("{msg}");
-    msg
+    }
 }
 
-/// The windows from `list-windows` and `list-monitors`, sorted (`parse`).
-/// Blocking (up to 70 ms; `LIST_TIMEOUT` each); run on a worker thread.
-pub fn list(bin: &Path) -> Result<Vec<Win>, String> {
+/// The workspaces and windows from `list-workspaces`, `list-windows` and
+/// `list-monitors`. Blocking (up to 70 ms; `LIST_TIMEOUT` each); run on a
+/// worker thread. A failed workspace listing leaves the windows alone in
+/// the list rather than nothing.
+pub fn list(bin: &Path) -> Result<Listing, String> {
     let w = run(bin, &["list-windows", "--all", "--json"], LIST_TIMEOUT)?;
     let m = run(bin, &["list-monitors", "--json"], LIST_TIMEOUT).ok();
-    parse(&w, m.as_deref())
+    let s = run(bin, &["list-workspaces", "--all", "--json"], LIST_TIMEOUT).ok();
+    Ok(Listing {
+        spaces: s
+            .and_then(|s| parse_spaces(&s, m.as_deref()).ok())
+            .unwrap_or_default(),
+        wins: parse(&w, m.as_deref())?,
+    })
 }
 
-/// What lists the windows: `list` on the CLI, or a test's fake.
-pub type Lister = Arc<dyn Fn() -> Result<Vec<Win>, String> + Send + Sync>;
+/// What lists the workspaces and windows: `list` on the CLI, or a test's
+/// fake.
+pub type Lister = Arc<dyn Fn() -> Result<Listing, String> + Send + Sync>;
+
+/// A window being moved (Ctrl+m): its handle and app, for the rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Moving {
+    handle: u64,
+    app: String,
+    from: String,
+}
 
 pub struct TatamiSource {
     bin: PathBuf,
-    wins: Vec<Win>,
+    listing: Listing,
     /// Why the last listing failed (`tatami is not running`), for the footer.
     error: Option<String>,
     lister: Lister,
+    /// The window Ctrl+m is moving: the rows are the workspaces to pick.
+    moving: Option<Moving>,
 }
 
 impl TatamiSource {
@@ -297,21 +418,29 @@ impl TatamiSource {
         let b = bin.clone();
         TatamiSource {
             bin,
-            wins: Vec::new(),
+            listing: Listing::default(),
             error: None,
             lister: Arc::new(move || list(&b)),
+            moving: None,
         }
     }
 
     /// The given windows, which every refresh lists again (no CLI).
     #[cfg(test)]
     pub fn with_windows(wins: Vec<Win>) -> TatamiSource {
-        let again = wins.clone();
+        TatamiSource::with_listing(Listing::windows(wins))
+    }
+
+    /// The given workspaces and windows, listed again by every refresh.
+    #[cfg(test)]
+    pub fn with_listing(listing: Listing) -> TatamiSource {
+        let again = listing.clone();
         TatamiSource {
             bin: PathBuf::from("/nonexistent/tatami"),
-            wins,
+            listing,
             error: None,
             lister: Arc::new(move || Ok(again.clone())),
+            moving: None,
         }
     }
 
@@ -336,19 +465,67 @@ impl TatamiSource {
 
     /// Take a refresh's result. On failure the list is emptied and the
     /// reason kept for the footer (logged once per change of reason).
-    pub fn apply(&mut self, listed: Result<Vec<Win>, String>) {
+    pub fn apply(&mut self, listed: Result<Listing, String>) {
         match listed {
-            Ok(wins) => {
-                self.wins = wins;
+            Ok(listing) => {
+                self.listing = listing;
                 self.error = None;
             }
             Err(e) => {
                 if self.error.as_deref() != Some(e.as_str()) {
                     say!("tatami: {e}");
                 }
-                self.wins.clear();
+                self.listing = Listing::default();
                 self.error = Some(e);
             }
+        }
+    }
+
+    /// Ctrl+m on window `handle`: the rows become the workspaces to move
+    /// it to. False for a row that is not a window.
+    pub fn start_move(&mut self, handle: u64) -> bool {
+        let Some(w) = self.listing.wins.iter().find(|w| w.handle == handle) else {
+            return false;
+        };
+        self.moving = Some(Moving {
+            handle,
+            app: w.app.clone(),
+            from: w.workspace.clone(),
+        });
+        true
+    }
+
+    /// Back to the list (Esc, a pick, the source opened again). Whether a
+    /// move was under way.
+    pub fn cancel_move(&mut self) -> bool {
+        self.moving.take().is_some()
+    }
+
+    /// The app of the window being moved, for the footer.
+    pub fn moving_app(&self) -> Option<&str> {
+        self.moving.as_ref().map(|m| m.app.as_str())
+    }
+
+    fn space_row(&self, i: usize, s: &Space) -> Row {
+        let hint = match &self.moving {
+            Some(m) if m.from == s.name => format!("{}   the window is here", s.monitor),
+            Some(m) => format!("{}   move {} here", s.monitor, m.app),
+            None => space_hint(s),
+        };
+        Row::Line {
+            source: SourceId::Tatami,
+            text: s.name.clone(),
+            hint,
+            id: WORKSPACE_ROW | i as u64,
+        }
+    }
+
+    fn win_row(w: &Win) -> Row {
+        Row::Line {
+            source: SourceId::Tatami,
+            text: w.app.clone(),
+            hint: hint(w),
+            id: w.handle,
         }
     }
 }
@@ -382,6 +559,21 @@ fn hint(w: &Win) -> String {
     parts.join("   ")
 }
 
+/// A workspace row's dim part: `workspace · <monitor>`, its window count,
+/// and `shown` when its monitor shows it.
+fn space_hint(s: &Space) -> String {
+    let mut parts = vec![format!("workspace · {}", s.monitor)];
+    parts.push(match s.windows {
+        0 => "empty".to_string(),
+        1 => "1 window".to_string(),
+        n => format!("{n} windows"),
+    });
+    if s.visible {
+        parts.push("shown".into());
+    }
+    parts.join("   ")
+}
+
 impl Source for TatamiSource {
     fn id(&self) -> SourceId {
         SourceId::Tatami
@@ -396,36 +588,77 @@ impl Source for TatamiSource {
         &[]
     }
 
-    /// App, title, workspace or monitor name, case-insensitive substring.
+    /// Each workspace (by name, or monitor name) followed by its windows
+    /// (by app, title, workspace or monitor name), case-insensitive
+    /// substring. While a window is moved, the workspaces alone.
     fn rows(&self, _section: usize, query: &str) -> Vec<Row> {
         let q = query.trim().to_lowercase();
-        self.wins
-            .iter()
-            .filter(|w| {
-                [&w.app, &w.title, &w.workspace, &w.monitor]
-                    .iter()
-                    .any(|t| super::matches(t, &q))
-            })
-            .map(|w| Row::Line {
-                source: SourceId::Tatami,
-                text: w.app.clone(),
-                hint: hint(w),
-                id: w.handle,
-            })
-            .collect()
+        let space_hit = |s: &Space| [&s.name, &s.monitor].iter().any(|t| super::matches(t, &q));
+        let win_hit = |w: &Win| {
+            [&w.app, &w.title, &w.workspace, &w.monitor]
+                .iter()
+                .any(|t| super::matches(t, &q))
+        };
+        let spaces = &self.listing.spaces;
+        if self.moving.is_some() {
+            return spaces
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| space_hit(s))
+                .map(|(i, s)| self.space_row(i, s))
+                .collect();
+        }
+        let mut rows = Vec::new();
+        let mut placed = vec![false; self.listing.wins.len()];
+        for (i, s) in spaces.iter().enumerate() {
+            if space_hit(s) {
+                rows.push(self.space_row(i, s));
+            }
+            for (j, w) in self.listing.wins.iter().enumerate() {
+                if !placed[j] && w.workspace == s.name && w.monitor_index == s.monitor_index {
+                    placed[j] = true;
+                    if win_hit(w) {
+                        rows.push(Self::win_row(w));
+                    }
+                }
+            }
+        }
+        // Windows no workspace listed (none, from a fake or an old list).
+        for (j, w) in self.listing.wins.iter().enumerate() {
+            if !placed[j] && win_hit(w) {
+                rows.push(Self::win_row(w));
+            }
+        }
+        rows
     }
 
     fn activate(&self, row: &Row) -> Action {
-        match row {
-            Row::Line {
-                source: SourceId::Tatami,
-                id,
-                ..
-            } => Action::Tatami {
+        let Row::Line {
+            source: SourceId::Tatami,
+            id,
+            ..
+        } = row
+        else {
+            return Action::Nothing;
+        };
+        if !is_workspace_row(*id) {
+            return Action::Tatami {
                 handle: *id,
                 then: TatamiThen::Focus,
+            };
+        }
+        let Some(s) = self.listing.spaces.get((*id & !WORKSPACE_ROW) as usize) else {
+            return Action::Nothing;
+        };
+        match &self.moving {
+            Some(m) => Action::Tatami {
+                handle: m.handle,
+                then: TatamiThen::ToWorkspace(s.name.clone()),
             },
-            _ => Action::Nothing,
+            None => Action::Tatami {
+                handle: 0,
+                then: TatamiThen::ShowWorkspace(s.name.clone()),
+            },
         }
     }
 }
@@ -555,6 +788,141 @@ mod tests {
         );
         assert_eq!(w[0].monitor, "X", "no monitor list: the uuid");
         assert!(parse("not json", None).is_err());
+    }
+
+    /// `tatami list-workspaces --all --json` from a Tatami with named
+    /// workspaces: two monitors, `mail` and an empty `notes` on the
+    /// laptop, `code` and `web` on the external one.
+    const SPACES: &str = r#"[
+  {"name": "mail", "monitor": "LAP", "monitor_name": "Built-in Retina Display",
+   "monitor_index": 1, "visible": true, "focused": false, "windows": 1, "kept": true},
+  {"name": "notes", "monitor": "LAP", "monitor_name": "Built-in Retina Display",
+   "monitor_index": 1, "visible": false, "focused": false, "windows": 0, "kept": true},
+  {"name": "code", "monitor": "DELL", "monitor_name": "DELL U2720Q",
+   "monitor_index": 2, "visible": true, "focused": true, "windows": 1, "kept": true},
+  {"name": "web", "monitor": "DELL", "monitor_name": "DELL U2720Q",
+   "monitor_index": 2, "visible": false, "focused": false, "windows": 2, "kept": true}
+]"#;
+
+    const NAMED_WINDOWS: &str = r#"[
+  {"app": "Mail", "handle": 11, "monitor": "LAP", "title": "Inbox", "workspace": "mail"},
+  {"app": "Code", "handle": 21, "monitor": "DELL", "title": "main.rs", "workspace": "code",
+   "focused": true},
+  {"app": "Google Chrome", "handle": 31, "monitor": "DELL", "title": "Pull requests",
+   "workspace": "web"},
+  {"app": "Google Chrome", "handle": 32, "monitor": "DELL", "title": "Docs", "workspace": "web"}
+]"#;
+
+    const NAMED_MONITORS: &str = r#"[
+  {"index": 1, "name": "Built-in Retina Display", "uuid": "LAP"},
+  {"index": 2, "name": "DELL U2720Q", "uuid": "DELL"}
+]"#;
+
+    fn named() -> TatamiSource {
+        TatamiSource::with_listing(Listing {
+            spaces: parse_spaces(SPACES, Some(NAMED_MONITORS)).unwrap(),
+            wins: parse(NAMED_WINDOWS, Some(NAMED_MONITORS)).unwrap(),
+        })
+    }
+
+    #[test]
+    fn workspaces_are_listed_by_name_with_their_windows_under_them() {
+        let src = named();
+        let rows = lines(&src.rows(0, ""));
+        let shown: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(_, t, h)| (t.as_str(), h.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "mail",
+                    "workspace · Built-in Retina Display   1 window   shown"
+                ),
+                ("Mail", "Inbox   mail · Built-in Retina Display"),
+                ("notes", "workspace · Built-in Retina Display   empty"),
+                ("code", "workspace · DELL U2720Q   1 window   shown"),
+                ("Code", "main.rs   code · DELL U2720Q   focused"),
+                ("web", "workspace · DELL U2720Q   2 windows"),
+                ("Google Chrome", "Pull requests   web · DELL U2720Q"),
+                ("Google Chrome", "Docs   web · DELL U2720Q"),
+            ]
+        );
+        assert!(is_workspace_row(rows[0].0) && !is_workspace_row(rows[1].0));
+        // A name finds its workspace and the windows in it.
+        let hits: Vec<String> = lines(&src.rows(0, "web"))
+            .into_iter()
+            .map(|l| l.1)
+            .collect();
+        assert_eq!(hits, ["web", "Google Chrome", "Google Chrome"]);
+        // Enter on a workspace shows it, by name; on a window focuses it.
+        let rows = src.rows(0, "");
+        assert_eq!(
+            src.activate(&rows[5]),
+            Action::Tatami {
+                handle: 0,
+                then: TatamiThen::ShowWorkspace("web".into())
+            }
+        );
+        assert_eq!(
+            src.activate(&rows[4]),
+            Action::Tatami {
+                handle: 21,
+                then: TatamiThen::Focus
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_is_moved_to_a_workspace_picked_by_name() {
+        let mut src = named();
+        assert!(!src.start_move(WORKSPACE_ROW), "only a window moves");
+        assert!(src.start_move(21));
+        assert_eq!(src.moving_app(), Some("Code"));
+        let rows = lines(&src.rows(0, ""));
+        let shown: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(_, t, h)| (t.as_str(), h.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("mail", "Built-in Retina Display   move Code here"),
+                ("notes", "Built-in Retina Display   move Code here"),
+                ("code", "DELL U2720Q   the window is here"),
+                ("web", "DELL U2720Q   move Code here"),
+            ],
+            "the workspaces alone"
+        );
+        let rows = src.rows(0, "we");
+        assert_eq!(rows.len(), 1, "typing narrows by name");
+        assert_eq!(
+            src.activate(&rows[0]),
+            Action::Tatami {
+                handle: 21,
+                then: TatamiThen::ToWorkspace("web".into())
+            }
+        );
+        assert!(src.cancel_move());
+        assert!(!src.cancel_move(), "once");
+        assert_eq!(src.rows(0, "").len(), 8, "the whole list again");
+    }
+
+    #[test]
+    fn an_empty_or_failed_workspace_list_leaves_the_windows() {
+        // A listing with no workspaces (a fake, or `list-workspaces`
+        // failing) lists the windows as before.
+        let src = source();
+        assert_eq!(src.rows(0, "").len(), 5);
+        assert!(src.rows(0, "").iter().all(|r| match r {
+            Row::Line { id, .. } => !is_workspace_row(*id),
+            _ => false,
+        }));
+        assert!(parse_spaces("nope", None).is_err());
+        let s = parse_spaces(SPACES, None).unwrap();
+        assert_eq!(s[0].monitor, "LAP", "no monitor list: the uuid");
+        assert_eq!(s[2].monitor_index, 2, "the index Tatami gave");
     }
 
     #[test]

@@ -238,14 +238,13 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+t` | floating ↔ tiling |
 | `alt+a` | accordion: horizontal ↔ vertical; `alt+shift+e` goes back to tiles |
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: a tall master on the left with the rest stacked beside it / a wide master on top with the rest in a row; `alt+shift+e` goes back to tiles |
-| `alt+1` … `alt+9` | workspace N on the monitor under the pointer |
-| `alt+shift+1` … `9` | move the tile to workspace N and follow it |
+| `alt+shift+n` | a new workspace on the monitor under the pointer, shown at once; the sheet asks its name (see [Workspaces and monitors](#workspaces-and-monitors)) |
 | `alt+tab` | the previous workspace |
 | `alt+/` | pin the key sheet |
 | `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
-| `alt+o` | the desk on the main monitor as an outline: `↑`/`↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses it, `Enter` or a letter focuses a window, `/` searches; `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧1`…`⇧9` to that workspace of its monitor; `Esc` or `alt+o` closes |
-| `alt+w` + | **workspaces**: `h`/`l` previous/next, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `1-9` |
-| `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile, `1-9` move to workspace N |
+| `alt+o` | the desk on the main monitor as an outline, every workspace by name: `↑`/`↓` move (resting on a workspace or a window shows it), `→`/`←` show or hide a monitor's windows, `Enter` shows the workspace or focuses the window, a letter focuses that window, `/` searches; `+` a new workspace, `=` rename one, `-` delete an empty one; `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧Enter` to a workspace picked by name; `Esc` or `alt+o` closes |
+| `alt+w` + | **workspaces**: `h`/`l` previous/next workspace on this monitor, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `c` a new workspace, `r` rename this one, `d` delete this one (when empty) |
+| `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile |
 | `alt+r` + (sticky) | **resize**: `h`/`l` width, `j`/`k` height, `-`/`+` smart (along the container's axis), `=` balance |
 | `alt+s` + | **service**: `r` reload config, `f` flatten the workspace, `b` balance, `c` save a profile named by the time, `e` tiling on/off, `u` hot-swap to the installed build, `q` quit |
 
@@ -253,7 +252,7 @@ Unbound Alt chords pass through to the app. Inside a mode every key is
 captured until you leave. A chord that cannot act (nothing to the left,
 not tiled) shows its reason in the menu bar for a couple of seconds.
 
-Keys are physical: `alt+shift+1` is its own chord, and `+` in the resize
+Keys are physical: `alt+shift+n` is its own chord, and `+` in the resize
 mode means shift and `=`.
 
 ## Working with tiles
@@ -276,14 +275,15 @@ default = "h_tiles"          # i3: equal columns, a new window beside the focuse
 new_window = "own-workspace" # a new window gets a workspace of its own
 ```
 
-With `own-workspace` a new window takes the lowest of `1`…`9` with
-nothing in it, which tatami switches to, so it fills the screen. Ten VS
-Code windows land on `1`…`9` and the tenth tiles into the visible one.
+With `own-workspace` a new window takes the lowest of `1`…`9` that no
+workspace is called and has nothing in it, which tatami switches to, so
+it fills the screen (a workspace you made or named is never taken). Ten
+VS Code windows land on `1`…`9` and the tenth tiles into the visible one.
 Tiling is then a deliberate act: move a window into another's workspace
-(`alt+shift+8` moves the focused one to 8 and follows it; `alt+m` `8`
-moves it without following) and the two share that screen. An empty
-workspace is forgotten when you leave it, so its number is free again.
-`alt+o` is the map of it all.
+(`⇧Enter` on it in `alt+o`, then the workspace's name) and the two share
+that screen. A workspace tatami made this way is forgotten when you
+leave it empty, so its number is free again. `alt+o` is the map of it
+all.
 
 In the i3 shape, `alt+v` first makes the next window open below instead
 (`alt+b`: beside, when the container is a column); the split takes
@@ -314,11 +314,12 @@ it, and `alt+f` again puts it back. Focus keys still work while a window
 is fullscreen; the newly focused tile is raised over it. macOS's own
 green-button fullscreen takes the window out of tatami's hands until it
 leaves that mode; its pane closes behind it. From such a window a
-direction key goes back to its workspace's tiles, and `alt+<n>` for
-that same workspace brings the desktop back. Switching to another
-workspace and back brings the fullscreen window back, and
-`alt+shift+<n>` takes it out of fullscreen and onto workspace `<n>` as
-a tile. Restoring a profile, docking and undocking do the same for
+direction key goes back to its workspace's tiles, and showing that
+same workspace again (`alt+o`, `tatami workspace <name>`) brings the
+desktop back. Switching to another workspace and back brings the
+fullscreen window back, and moving it to another workspace
+(`move-node-to-workspace <name>`, `⇧Enter` in `alt+o`) takes it out of
+fullscreen and onto that workspace as a tile. Restoring a profile, docking and undocking do the same for
 every fullscreen window: each comes back to the desktop as a tile in
 the pane it was saved with (a fullscreen window is saved as a tile of
 its workspace), and the app's own fullscreen key puts it back. A window that is hidden
@@ -330,11 +331,87 @@ again tiles it back beside the focused tile.
 
 ## Workspaces and monitors
 
-Each monitor has its own workspaces `1`…`9`. `alt+3` with the pointer over
-the left monitor shows that monitor's 3; the right monitor can show its
-own 3 at the same time. A workspace is created when first used and
-forgotten when it is empty and not visible, unless listed under
-`persistent` in the config.
+Each monitor starts with one workspace, called `1`, `2`… left to right.
+More are made by hand and named; you never get ten you did not ask for.
+A workspace lives on one monitor, and its name is unique across the
+desk: there is one `web`, wherever it is.
+
+**Make one.** `alt+shift+n` (or `alt+w` `c`, or the menu bar's **New
+workspace…**) makes a workspace on the monitor under the pointer and
+shows it, empty, and the sheet asks its name:
+
+```
+Name workspace 3: web▏                       Enter  name it  ·  Esc  leave it
+  on DELL U2720Q: one word, no two workspaces alike (space types -); Esc keeps 3
+```
+
+A name is one word: letters, digits, `-`, `_` (a space types `-`). A name
+another workspace has, or one that cannot be a name (`next`, `prev`, one
+starting with `-`), is said on the sheet, which stays for another try;
+`Esc` keeps the number it was given. From a shell, `tatami workspace-new
+web` makes it with that name at once.
+
+**Rename, delete.** `alt+w` `r` (**Rename workspace…**) asks a new name
+for the workspace the monitor shows; `=` on the overview renames the
+highlighted one. `alt+w` `d` deletes the one shown, `-` on the overview
+the highlighted one, but only when it is empty: a workspace with windows
+is refused ("web has 2 windows; move or close them first"), and so is a
+monitor's only workspace. Deleting the one shown puts its monitor back
+on the workspace it showed before. From a shell:
+
+```sh
+tatami rename-workspace web             # the one shown on this monitor
+tatami rename-workspace 3 web           # any, by its name
+tatami delete-workspace notes           # an empty one
+tatami list-workspaces --all            # name monitor=N windows=N visible kept
+```
+
+A workspace you made or named stays, empty or not, until you delete it
+(`kept` in the listing). One tatami made on its own (a monitor's first
+before you name it, a spread, `own-workspace`, a `tatami workspace
+<new name>` from a script) is forgotten once it is empty and not shown.
+
+**Switch.** By name, on the overview (`alt+o`, see [Seeing what is
+where](#seeing-what-is-where)) or in Pluck's Windows list: there are no
+`alt+1`…`alt+9`. `alt+tab` goes back to the previous workspace, `alt+w`
+`h`/`l` walk the workspaces of the monitor under the pointer, and
+`tatami workspace web` shows `web` on its own monitor, the pointer
+coming along, wherever you ran it from.
+
+A config of your own that still binds `workspace 3` (as the old preset
+did) keeps working and means what it says: the workspace called `3`. A
+layout from before named workspaces keeps its numbered workspaces under
+their numbers (below), so such a key still reaches them; when no
+workspace is called `3`, it makes one on this monitor that goes again
+when you leave it empty.
+
+**Send a window to one.** `⇧Enter` on a window in `alt+o` turns the list
+into the workspaces: type part of a name, `Enter` moves the window there
+(it is not followed; the list stays open, the highlight on the window in
+its new place). A name no workspace has makes one, on the window's
+monitor, named that. From a shell (or a binding):
+`move-node-to-workspace web`.
+
+**Tie an app to a workspace.** A rule sends every new window of an app
+to a workspace by name, without taking you there:
+
+```toml
+[[rules]]
+app_id = "com.google.Chrome"   # Linux: app_id = "Google-chrome"
+workspace = "web"
+```
+
+The window waits, parked with `web`, until you go there; if `web` is on
+show, it tiles in at once. With no workspace called `web` the window
+stays where it opened, and the rule never makes one; make `web` once and
+it is kept. `app_id` is the bundle id on macOS (`tatami list-apps` lists
+them) and the `WM_CLASS` class on Linux (`xprop WM_CLASS`, the second
+word); `app_name_regex` and `title_regex` match too (see [Configuration
+recipes](#configuration-recipes)). If the app itself brings its new
+window to the front (you opened it from inside Chrome), its workspace is
+shown, as for any hidden window, so the keyboard is never on a window
+you cannot see. A start or a restore puts a window its saved layout has
+no slot for into its rule's workspace too.
 
 Hidden workspaces keep their windows **parked** one point inside their
 own monitor's edge, in a corner no neighbouring monitor touches, so they
@@ -347,25 +424,27 @@ order), and `alt+h/j/k/l` past the edge of a monitor crosses to the one
 in that direction. Either way the pointer comes along, so the next chord
 acts on the monitor you just reached (`mouse_follows_focus = false`
 under `[general]` turns that off, at which point the keys and the pointer
-rule disagree). `alt+w` `m` carries the whole visible workspace to the
-next monitor, merging it with a same-named workspace there. `alt+m`
-`H`…`L` move one tile onto the monitor in that direction.
+rule disagree). `alt+w` `m` carries the whole visible workspace, name
+and all, to the next monitor. `alt+m` `H`…`L` move one tile onto the
+monitor in that direction.
 
 Unplug a monitor and the layout you had is filed under that set of
 monitors (a **desk**, see "Layouts that survive a restart"); a dock
 that lights its monitors one by one counts once, after they have been
 still for two seconds. Its
-workspaces move onto the leftmost remaining monitor meanwhile, unless
-the smaller desk has a saved layout of its own, which is then applied.
-Swap one dock for another and the monitors pair up left to right: the
-layout from work's left monitor lands on home's left one. On a desk never
-saved, every app gets a workspace to itself with its windows tiled
-together, the way macOS groups windows by app: the laptop alone shows
-one app at a time, `alt+1`…`alt+9` between them, and nine is plenty.
-That is with `new_window = "own-workspace"`; by default the workspaces
-merge by name instead. Plug
-the monitor back in and the filed layout returns. Monitors
-are identified by their hardware UUID, so this survives a reboot.
+workspaces move onto the leftmost remaining monitor meanwhile, whole:
+same names, same windows, hidden there (names are unique, so nothing
+merges), and the one holding the window you were in is shown. If the
+smaller desk has a saved layout of its own, it is then applied. Swap one
+dock for another and the monitors pair up left to right: work's left
+monitor's workspaces land on home's left one, which shows what the left
+one showed. On a desk never saved, with `new_window = "own-workspace"`,
+every app in a workspace tatami made gets a workspace to itself with its
+windows tiled together, the way macOS groups windows by app; your named
+workspaces are left as they are. Plug the monitor back in and the filed
+layout returns, every workspace back on its own monitor by name.
+Monitors are identified by their hardware UUID, so this survives a
+reboot.
 
 AeroSpace's model, one shared pool of workspaces each pinned to a
 monitor, is `model = "shared"` under `[workspaces]`; `summon-workspace`
@@ -497,40 +576,67 @@ always something to edit.
 `[general]` changes that: `pointer`, `focused`, a monitor number counted
 left to right, or part of a monitor's name), keyboard first. It is an
 outline: one header per monitor, left to right (the monitor you're on
-marked `◆`); the monitor you're on opens expanded (`▾`), the others
-collapsed (`▸`) with their window count. Under an expanded monitor, one
-line per window with a letter (`~` marks a floating one), grouped by
-workspace (visible one starred) when it has more than one. The sheet
-is a list, not a legend: `?` adds the keys under it, and again hides
-them.
+marked `◆`), and under each its workspaces by name, the one it shows
+starred. The monitor you're on opens expanded (`▾`): under each
+workspace, one line per window with a letter (`~` marks a floating
+one). The others are collapsed (`▸`): their workspaces with a window
+count each. The sheet is a list, not a legend: `?` adds the keys under
+it, and again hides them.
 
-- `↑`/`↓` move the highlight over headers and windows; it starts on the
-  window you're in. What the highlight is on is outlined on the desk
-  itself, the way Displays settings marks the display you pick: a header
-  outlines its monitor, a window is outlined where it stands.
-  Rest on a window and, after a moment, you see it: its monitor switches
-  to its workspace if that was hidden, and it comes to the front if
-  something covered it (a floating window behind a tile). A peek:
-  nothing is focused, and closing the overview without picking it puts
-  the monitor back on what it was showing and the front window back in
-  front.
-- `→` expands the highlighted monitor, `←` collapses it (from one of its
-  windows too, landing on the header); `Enter` on a header toggles it.
-  `1`…`9` expand monitor N and jump to it.
+```
+desk                                    ?  keys  ·  Esc  close
+▸    1  Built-in Retina Display  (1)
+       mail *  (1 window)
+       notes
+
+▾    2  DELL U2720Q ◆
+       code *
+a      ▶ Code — main.rs — tatami
+b        Ghostty — ~/src
+       web
+c        Google Chrome — Pull requests
+d        Google Chrome — Docs
+```
+
+- `↑`/`↓` move the highlight over headers, workspaces and windows; it
+  starts on the window you're in. What the highlight is on is outlined
+  on the desk itself, the way Displays settings marks the display you
+  pick: a header or a workspace outlines its monitor, a window is
+  outlined where it stands. Rest on a workspace or a window and, after a
+  moment, you see it: its monitor switches to that workspace if it was
+  hidden, and a window comes to the front if something covered it (a
+  floating window behind a tile). A peek: nothing is focused, and closing
+  the overview without picking puts the monitor back on what it was
+  showing and the front window back in front.
+- `Enter` on a workspace shows it on its monitor and focuses what it had
+  focused; the pointer goes there. This, and Pluck's list, is how you
+  switch workspaces.
+- `→` shows the highlighted monitor's windows, `←` hides them (from one
+  of its workspaces or windows too, landing on the header); `Enter` on a
+  header toggles it. `1`…`9` expand monitor N and jump to it.
+- `+` makes a workspace on the highlighted monitor (or the highlighted
+  workspace's or window's) and asks its name; `=` renames the
+  highlighted workspace, or the highlighted window's; `-` deletes the
+  highlighted workspace when it is empty (else the menu bar says why).
 - `q` closes the highlighted window (no window gets `q` as its letter;
   while searching, where `q` is text, `⇧⌫` closes). Hold shift to send
   it, the way the chords send the focused one: `⇧←`/`⇧→` to the monitor
-  beside (its visible workspace), `⇧1`…`⇧9` to that workspace of its
-  own monitor, made on the spot if need be. The window is not followed:
-  the list stays open, the monitor it went to expanded, the highlight
-  on the window in its new place, and the peek shows it there.
+  beside (its visible workspace), `⇧Enter` to a workspace picked by name:
+  the list becomes the workspaces (the window's own marked `(here)`),
+  typing narrows them, `↑`/`↓` pick, `Enter` moves the window there, and
+  a name no workspace has makes one on the window's monitor (`Esc` goes
+  back). The window is not followed: the list stays open, the monitor it
+  went to expanded, the highlight on the window in its new place, and the
+  peek shows it there.
 - `Enter` on a window focuses it; **or press a window's letter**. Either
   way the window is focused wherever it is: its workspace is switched to
   and the pointer moves to its monitor.
 - `/` (or space) starts a search over every monitor, collapsed or not:
   type, and the list narrows to windows whose app, title, workspace or
-  monitor contains the text; `↑`/`↓` and `Enter` work the same, Backspace
-  edits (past an empty search you're back to the outline).
+  monitor contains the text, under their workspace; a workspace whose
+  name contains it is a line of its own to pick. `↑`/`↓` and `Enter`
+  work the same, Backspace edits (past an empty search you're back to
+  the outline).
 - The same search looks through your keys. Below the windows a `keys`
   section lists every binding whose chord, command or mode starts a word
   with the text: `swap` finds `alt+s u  hot-swap`, `resize` the `alt+r`
@@ -550,7 +656,7 @@ From a shell:
 
 ```sh
 tatami list-monitors              # index, uuid, name, frame, which is focused
-tatami list-workspaces --all      # per monitor: name, window count, visible, focused
+tatami list-workspaces --all      # per monitor: name, window count, visible, focused, kept
 tatami list-windows --all         # every window: handle, app, title, workspace, frame
 tatami list-windows --all --json  # the same with monitor, kind, focus
 ```
@@ -661,18 +767,20 @@ the monitors present are not the ones `state.json` was saved on but
 their desk has a file, that file is restored instead.
 
 **Fewer monitors.** A monitor that leaves hands its workspaces to the
-one that stays, same-named ones merging. Where that would put tiles
-from two monitors' workspaces into one (the laptop alone after a
-three-monitor desk, every split squeezed onto one small screen), each
-tile on that monitor gets a workspace of its own instead; the tile
-focused in each workspace stays where it is. When there are more tiles
-than free workspaces each app gets one, its windows tiled together, and
-past the last workspace the rest share the visible one. Floating
-windows stay, and the focused window's workspace is the one shown. If
-the laptop's desk was saved, its layout is then restored: the windows it
-knows take their slots, and windows opened since go to free workspaces
-the same way. Swapping one monitor for another, plugging more in, and
-locking the screen spread nothing. `tatami desk spread` does the same by
+one that stays, whole: same names, same windows (names are unique, so
+nothing merges). A big monitor's row of tiles would then be squeezed onto
+the laptop's small screen, so where tiles arrived, each tile of a
+workspace tatami made on its own gets a workspace of its own instead;
+the tile focused in each workspace stays where it is. When there are
+more tiles than free workspaces each app gets one, its windows tiled
+together, and past the last workspace the rest share the visible one. A
+workspace you made or named is never split up or filled this way (all
+of Chrome stays in `web`). Floating windows stay, and the focused
+window's workspace is the one shown. If the laptop's desk was saved, its
+layout is then restored: the windows it knows take their slots, a window
+in a workspace you named stays there, and the other windows opened
+since go to free workspaces the same way. Swapping one monitor for
+another, plugging more in, and locking the screen spread nothing. `tatami desk spread` does the same by
 hand for the monitor you are on (no key by default; bind
 `desk spread` if you want one). To keep the plain fold:
 
@@ -682,10 +790,17 @@ fewer_monitors = "keep"   # default "spread"
 ```
 
 With `"keep"` and `new_window = "own-workspace"`, a desk never saved
-gives every app a workspace of its own on the monitor its windows
-landed on, the windows tiled together there; with `"tile"` the folded
-workspaces stay merged. The arrangement you then build is the one filed
-for that desk from then on.
+gives every app of the workspaces tatami made a workspace of its own on
+the monitor its windows landed on, the windows tiled together there;
+with `"tile"` every workspace stays as it arrived. The arrangement you
+then build is the one filed for that desk from then on.
+
+A layout saved before named workspaces (1.10.0 and older: `state.json`,
+a desk, a profile, an automatic one) loads as it is, nothing on disk
+rewritten: each monitor had its own `1`…`9` then, so a workspace with
+windows keeps its number as its name, one another monitor already used
+gets the lowest number none of them has (a word gets `-2`), and empty
+ones are left out unless the monitor showed it.
 
 A desk file that will not load is renamed `<id>.corrupt.json` (or
 `<id>.corrupt-2.json`, never over an earlier one) the first time that
@@ -729,7 +844,7 @@ outer = { top = 12, bottom = 12, left = 12, right = 12 }
 default = "v_tiles"
 ```
 
-Float an app, send another to a workspace, leave a third alone:
+Float an app, send another to a workspace by name, leave a third alone:
 
 ```toml
 [[rules]]
@@ -737,8 +852,8 @@ app_id = "com.apple.MobileSMS"
 float = true
 
 [[rules]]
-app_id = "com.tinyspeck.slackmacgap"
-workspace = "9"
+app_id = "com.tinyspeck.slackmacgap"   # Linux: the WM_CLASS class, "Slack"
+workspace = "chat"                     # a workspace you made and named; none: the window stays put
 
 [[rules]]
 app_name_regex = "zoom.us"      # case-insensitive substring; ^ and $ anchor
@@ -761,7 +876,7 @@ preset = "tatami"
 A whole preset of your own: `tatami keymap > ~/.config/tatami/keymaps/mine.toml`,
 edit it, set `preset = "mine"`. A file can start from another with
 `extends = "tatami"`. Commands are AeroSpace's names
-(`focus left`, `move-node-to-workspace 3`, `layout accordion`), chained
+(`focus left`, `move-node-to-workspace web`, `layout accordion`), chained
 with `;` or as a list; a list ending in `"normal"` leaves the mode.
 
 Use Ctrl+Alt as the leader instead of Alt, keep the pointer where it is
@@ -776,14 +891,21 @@ mouse_follows_focus = false
 overview_monitor = "CQ32G4"     # or "pointer", "focused", or a number (left to right)
 ```
 
-Workspace names of your own and ones that are never forgotten:
+What tatami calls the workspaces it makes on its own (a monitor's first,
+a spread, `own-workspace`), in this order before plain numbers, and
+names kept even when tatami made them (a workspace you make or name is
+kept anyway):
 
 ```toml
 [workspaces]
-names = ["web", "code", "chat", "4", "5"]
-persistent = ["chat"]
+names = ["main", "side"]
+persistent = ["scratch"]
 new_window = "own-workspace" # default "tile": a new window joins the visible workspace
 ```
+
+A `config.toml` from before named workspaces may still say `names = ["1",
+"2", …, "9"]`: harmless, it only names what tatami makes, and `alt+w`
+`h`/`l` walk the workspaces a monitor has.
 
 ## The CLI and scripting
 
@@ -791,7 +913,8 @@ Any command you can bind, you can run:
 
 ```sh
 tatami focus left
-tatami workspace 3
+tatami workspace web
+tatami workspace-new chat
 tatami move-node-to-monitor right --focus-follows-window
 tatami layout tiles horizontal vertical
 tatami list-windows --all --json

@@ -282,6 +282,8 @@ const K_X: u16 = 0x07;
 const K_W: u16 = 0x0D;
 const K_R: u16 = 0x0F;
 const K_3: u16 = 0x14;
+const K_N: u16 = 0x2D;
+const K_C: u16 = 0x08;
 
 fn set_frames(calls: &[FakeCall], h: WindowHandle) -> Vec<SetOrder> {
     calls
@@ -311,7 +313,11 @@ fn adoption_tiles_two_windows_side_by_side_on_each_monitor() {
     assert_eq!(t.frame(h[2]), r(W, 0.0, 500.0, H));
     assert_eq!(t.frame(h[3]), r(1500.0, 0.0, 500.0, H));
     assert_eq!(t.visible_name("m1"), "1");
-    assert_eq!(t.visible_name("m2"), "1", "per-monitor: first name on each");
+    assert_eq!(
+        t.visible_name("m2"),
+        "2",
+        "one workspace each, no two called the same"
+    );
 }
 
 #[test]
@@ -561,20 +567,98 @@ fn rules_float_ignore_and_workspace() {
         ],
     );
     let mut t = start(f, c, None);
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "only `a` tiles here");
     assert_eq!(
         t.frame(h[1]),
         r(200.0, 100.0, 300.0, 300.0),
         "floating left alone"
     );
     assert!(!t.r.by_handle.contains_key(&h[2]), "ignored");
-    let mail = t.frame(h[3]);
-    assert!(
-        is_parked(&mail, &[r(0.0, 0.0, W, H)]),
-        "on hidden 3: {mail:?}"
+    // No workspace is called 3: a rule never makes one, and the window
+    // stays where it opened.
+    assert!(t.r.model.find("3").is_none());
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[3]), r(500.0, 0.0, 500.0, H), "mail tiles here");
+}
+
+/// The owner's Chrome: every window of the app goes to the workspace he
+/// named `web`, on whichever monitor it lives, without taking him there.
+#[test]
+fn an_app_rule_sends_new_windows_to_their_named_workspace_quietly() {
+    let mut c = cfg();
+    c.rules = vec![
+        Rule {
+            app_id: Some("com.google.Chrome".into()),
+            workspace: Some("web".into()),
+            ..Rule::default()
+        },
+        Rule {
+            app_id: Some("com.slack".into()),
+            workspace: Some("chat".into()),
+            ..Rule::default()
+        },
+    ];
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.term", "shell", 0.0), win("com.mail", "inbox", W)],
     );
-    t.ok("workspace 3");
-    assert_eq!(t.frame(h[3]), r(0.0, 0.0, W, H));
+    let mut t = start(f, c, None);
+    // `web` made by hand on the right monitor, which then goes back to 2.
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.ok("workspace-new web");
+    t.ok("workspace 2");
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    t.out.clear();
+    let web = t.r.model.find("web").unwrap();
+    let m2 = t.mon_id("m2");
+    // Chrome opens a window on the left monitor.
+    let page = t.open("com.google.Chrome", "page", 100.0);
+    assert_eq!(t.ws_of(page), web, "into web");
+    assert!(
+        is_parked(&t.frame(page), &[r(0.0, 0.0, W, H), r(W, 0.0, W, H)]),
+        "parked with web, out of sight: {:?}",
+        t.frame(page)
+    );
+    assert_eq!(t.focused(), Some(h[0]), "quiet: focus stays");
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.visible_name("m2"), "2");
+    assert!(
+        !t.broadcasts()
+            .iter()
+            .any(|e| matches!(e, IpcEvent::WorkspaceChanged { .. })),
+        "nothing was switched"
+    );
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, W, H),
+        "the shell keeps the screen"
+    );
+    // A second window goes the same way; web shows them together.
+    let docs = t.open("com.google.Chrome", "docs", 300.0);
+    assert_eq!(t.ws_of(docs), web);
+    t.ok("workspace web");
+    assert_eq!(
+        t.r.model.visible_on(m2),
+        Some(web),
+        "shown on its own monitor"
+    );
+    assert_eq!(t.tiles_in(web), [page, docs]);
+    assert_eq!(t.frame(page), r(W, 0.0, 500.0, H));
+    // No workspace called chat: Slack stays where it opened, and none is
+    // made.
+    let slack = t.open("com.slack", "general", 100.0);
+    assert!(t.r.model.find("chat").is_none());
+    assert_eq!(t.ws_of(slack), t.ws_of(h[0]));
+    // Once chat exists, Slack's next window goes there.
+    t.ok("workspace-new chat");
+    let chat = t.r.model.find("chat").unwrap();
+    t.ok("workspace 1");
+    let dm = t.open("com.slack", "dm", 100.0);
+    assert_eq!(t.ws_of(dm), chat);
 }
 
 // ---- frame transactions ------------------------------------------------------
@@ -723,7 +807,7 @@ fn switching_parks_on_the_free_corner_and_returning_unparks() {
         &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
     );
     t.focus(h[0]);
-    t.ok("workspace 2");
+    t.ok("workspace-new web");
     // m2 is to the right, so m1 parks bottom-left: 1pt left on screen.
     assert_eq!(t.frame(h[0]), r(1.0 - 500.0, H - 1.0, 500.0, H));
     assert_eq!(t.frame(h[1]), r(1.0 - 500.0, H - 1.0, 500.0, H));
@@ -731,7 +815,7 @@ fn switching_parks_on_the_free_corner_and_returning_unparks() {
     let ev = t.broadcasts();
     assert!(ev.contains(&IpcEvent::WorkspaceChanged {
         monitor: "m1".into(),
-        workspace: "2".into(),
+        workspace: "web".into(),
         prev: Some("1".into()),
     }));
     t.ok("workspace 1");
@@ -756,24 +840,306 @@ fn floating_window_gets_its_frame_back_after_parking() {
     assert_eq!(t.frame(h[0]), r(200.0, 100.0, 300.0, 300.0));
 }
 
-#[test]
-fn per_monitor_model_shows_the_same_name_on_both_monitors() {
-    let (mut t, _) = setup(vec![mon("m1", 0.0), mon("m2", W)], &[]);
-    t.ok("workspace 2");
-    t.ok("focus-monitor next");
-    t.ok("workspace 2");
-    assert_eq!(t.visible_name("m1"), "2");
-    assert_eq!(t.visible_name("m2"), "2");
-    let resp = t.run("list-workspaces --json");
-    let rows = resp.data.unwrap();
-    let visible: Vec<_> = rows
+/// `list-workspaces --all --json` as `(name, monitor index, visible, kept)`.
+fn workspaces(t: &mut T) -> Vec<(String, u64, bool, bool)> {
+    let resp = t.run("list-workspaces --all --json");
+    assert!(resp.ok, "{}", resp.error);
+    resp.data
+        .unwrap()
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| r["visible"] == true)
-        .map(|r| r["name"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(visible, ["2", "2"]);
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap().to_string(),
+                r["monitor_index"].as_u64().unwrap(),
+                r["visible"] == true,
+                r["kept"] == true,
+            )
+        })
+        .collect()
+}
+
+fn ws_row(name: &str, monitor: u64, visible: bool, kept: bool) -> (String, u64, bool, bool) {
+    (name.to_string(), monitor, visible, kept)
+}
+
+#[test]
+fn a_fresh_start_has_one_workspace_per_monitor() {
+    for n in 1..=3usize {
+        let mons: Vec<MonitorInfo> = (0..n)
+            .map(|i| mon(&format!("m{}", i + 1), i as f64 * W))
+            .collect();
+        let (mut t, _) = setup(mons, &[]);
+        let want: Vec<_> = (1..=n as u64)
+            .map(|i| ws_row(&i.to_string(), i, true, false))
+            .collect();
+        assert_eq!(workspaces(&mut t), want, "{n} monitor(s): one each, no ten");
+    }
+}
+
+#[test]
+fn switching_by_name_shows_the_workspace_on_its_own_monitor() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", W + 10.0)],
+    );
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.focus(h[1]);
+    t.ok("workspace-new web");
+    t.ok("workspace 2");
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    // From the left monitor: web is the right monitor's, and shows there.
+    t.ok("workspace web");
+    assert_eq!(t.visible_name("m1"), "1", "the left keeps its own");
+    assert_eq!(t.visible_name("m2"), "web");
+    assert_eq!(t.r.focused_monitor, t.mon_id("m2"), "focus went with it");
+    let p = t.fake().mouse_location().unwrap();
+    assert!(p.x >= W, "and the pointer, for the next chord: {p:?}");
+    assert!(is_parked(
+        &t.frame(h[1]),
+        &[r(0.0, 0.0, W, H), r(W, 0.0, W, H)]
+    ));
+    // And back by name, from anywhere.
+    t.ok("workspace 2");
+    assert_eq!(t.frame(h[1]), r(W, 0.0, W, H));
+    assert_eq!(t.focused(), Some(h[1]));
+}
+
+#[test]
+fn a_new_workspace_is_made_on_this_monitor_and_named_on_the_sheet() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0)],
+    );
+    t.focus(h[0]);
+    // alt+shift+n with the pointer on the right monitor.
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    let shift_alt = Mods {
+        alt: true,
+        shift: true,
+        ..Mods::default()
+    };
+    assert_eq!(t.key(down(K_N, shift_alt)), KeyDisposition::Swallow);
+    t.drain();
+    let made = t.r.model.visible_on(t.mon_id("m2")).unwrap();
+    assert_eq!(t.r.ws_name(made), "3", "the lowest free number for now");
+    assert!(t.r.model.is_kept(made), "made by hand: kept");
+    let p = t.r.prompt.as_ref().expect("the sheet asks its name");
+    assert_eq!(p.title, "Name workspace 3");
+    assert_eq!(p.command, ["rename-workspace", "3"]);
+    assert_eq!(t.visible_name("m1"), "1", "the other monitor is left alone");
+    let plain = |code: u16| RawKeyEvent::Down {
+        keycode: code,
+        mods: Mods::default(),
+        repeat: false,
+    };
+    // A clash is said on the sheet, which stays for another try.
+    t.key(plain(18)); // `1`
+    t.key(plain(36));
+    let p = t.r.prompt.as_ref().expect("still asking");
+    assert!(p.hint.contains("already"), "{}", p.hint);
+    t.key(plain(51)); // ⌫
+    // `my web`: a space is a dash, one word.
+    for k in [46, 16, 49, 13, 14, 11] {
+        t.key(plain(k));
+    }
+    assert_eq!(t.r.prompt.as_ref().unwrap().text, "my-web");
+    t.key(plain(36));
+    t.drain();
+    assert!(t.r.prompt.is_none());
+    assert_eq!(t.r.ws_name(made), "my-web");
+    assert_eq!(t.visible_name("m2"), "my-web");
+    assert_eq!(
+        workspaces(&mut t),
+        [ws_row("1", 1, true, false), ws_row("my-web", 2, true, true)],
+        "the right's 2 was empty and made on the way: gone once left"
+    );
+    // Esc keeps the number it was given (2 is free again).
+    t.ok("workspace-new");
+    t.key(plain(53));
+    t.drain();
+    assert!(t.r.prompt.is_none());
+    assert!(t.r.model.find("2").is_some_and(|ws| t.r.model.is_kept(ws)));
+    assert_eq!(t.visible_name("m2"), "2");
+    // From the CLI, a name at once; a taken or bad one is refused.
+    t.ok("workspace-new mail");
+    assert_eq!(t.visible_name("m2"), "mail");
+    assert!(t.r.prompt.is_none(), "named already: nothing asked");
+    let resp = t.run("workspace-new mail");
+    assert!(!resp.ok && resp.error.contains("already"), "{}", resp.error);
+    let resp = t.run("workspace-new next");
+    assert!(!resp.ok, "next is a word of `workspace`");
+}
+
+#[test]
+fn a_workspace_is_renamed_and_kept_and_names_stay_unique() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", W + 10.0)],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    t.out.clear();
+    // The one shown here, by one word.
+    t.ok("rename-workspace code");
+    assert_eq!(t.visible_name("m1"), "code");
+    assert!(t.broadcasts().contains(&IpcEvent::WorkspaceChanged {
+        monitor: "m1".into(),
+        workspace: "code".into(),
+        prev: Some("1".into()),
+    }));
+    // Any by its name, from anywhere.
+    t.ok("rename-workspace 2 web");
+    assert_eq!(t.visible_name("m2"), "web");
+    let resp = t.run("rename-workspace web code");
+    assert!(!resp.ok && resp.error.contains("already"), "{}", resp.error);
+    let resp = t.run("rename-workspace nope x");
+    assert!(!resp.ok && resp.error.contains("no workspace called nope"));
+    let resp = t.run("rename-workspace web a;b");
+    assert!(!resp.ok, "not a name");
+    assert_eq!(
+        workspaces(&mut t),
+        [ws_row("code", 1, true, true), ws_row("web", 2, true, true)]
+    );
+    // Its windows went nowhere, and a name survives being left empty.
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    t.ok("workspace-new empty");
+    t.ok("rename-workspace empty spare");
+    t.ok("workspace code");
+    assert!(t.r.model.find("spare").is_some(), "named: kept while empty");
+    // `rename-workspace` alone asks on the sheet.
+    t.ok("rename-workspace");
+    assert_eq!(
+        t.r.prompt.as_ref().map(|p| p.command.clone()),
+        Some(vec!["rename-workspace".to_string(), "code".to_string()])
+    );
+}
+
+#[test]
+fn deleting_a_workspace_needs_it_empty() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", W + 10.0)],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    let resp = t.run("delete-workspace 1");
+    assert!(
+        !resp.ok && resp.error.contains("has a window"),
+        "{}",
+        resp.error
+    );
+    t.ok("workspace-new notes");
+    t.ok("workspace-new web");
+    // A hidden empty one goes at once.
+    t.ok("delete-workspace notes");
+    assert!(t.r.model.find("notes").is_none());
+    // The one shown: its monitor goes back to what it showed before.
+    t.ok("delete-workspace");
+    assert!(t.r.model.find("web").is_none());
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert_eq!(t.focused(), Some(h[0]));
+    // A monitor's only workspace stays, even empty.
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.ok("move-node-to-workspace 1");
+    let resp = t.run("delete-workspace 2");
+    assert!(
+        !resp.ok && resp.error.contains("only workspace"),
+        "{}",
+        resp.error
+    );
+    assert_eq!(
+        workspaces(&mut t),
+        [ws_row("1", 1, true, false), ws_row("2", 2, true, false)]
+    );
+}
+
+#[test]
+fn a_window_moves_to_a_workspace_by_name() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.ok("rename-workspace 2 web");
+    t.focus(h[1]);
+    // From the CLI (Pluck does this after `focus --window-id`).
+    t.ok("move-node-to-workspace web");
+    let web = t.r.model.find("web").unwrap();
+    assert_eq!(t.ws_of(h[1]), web);
+    assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "on web, shown on m2");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    // On the overview: shift+Enter on a, type `we`, Enter.
+    t.focus(h[0]);
+    t.ok("overview");
+    let a = t.r.by_handle[&h[0]];
+    assert_eq!(
+        t.r.overview_items[t.r.overview_sel],
+        OverviewItem::Window(a)
+    );
+    let key = |code: u16, shift: bool| RawKeyEvent::Down {
+        keycode: code,
+        mods: Mods {
+            shift,
+            ..Mods::default()
+        },
+        repeat: false,
+    };
+    assert_eq!(t.key(key(36, true)), KeyDisposition::Swallow);
+    assert_eq!(t.r.overview_moving, Some(a));
+    let (rows, items) = t.r.overview_rows();
+    assert_eq!(items.len(), 2, "every workspace, nothing else: {rows:?}");
+    assert!(
+        items
+            .iter()
+            .all(|i| matches!(i, OverviewItem::Workspace(_)))
+    );
+    for k in [13, 14] {
+        t.key(key(k, false)); // w e
+    }
+    assert_eq!(t.r.overview_items, vec![OverviewItem::Workspace(web)]);
+    assert_eq!(t.key(key(36, false)), KeyDisposition::Swallow);
+    assert!(t.r.overview, "the list stays open");
+    assert_eq!(t.r.overview_moving, None);
+    assert_eq!(t.ws_of(h[0]), web);
+    assert_eq!(
+        t.r.overview_items[t.r.overview_sel],
+        OverviewItem::Window(a),
+        "the highlight follows the window to its new place"
+    );
+    // A name no workspace has: Enter makes it, on the window's monitor.
+    t.key(key(36, true));
+    for k in [40, 31, 38, 15] {
+        t.key(key(k, false)); // k o j r... any word
+    }
+    let typed = t.r.overview_query.clone().unwrap();
+    let (rows, items) = t.r.overview_rows();
+    assert!(items.is_empty());
+    assert!(
+        rows.iter().any(|r| r.desc.contains("new workspace")),
+        "{rows:?}"
+    );
+    t.key(key(36, false));
+    let made = t.r.model.find(&typed).expect("made by the move");
+    assert_eq!(t.ws_of(h[0]), made);
+    assert_eq!(t.r.ws_monitor(made), t.mon_id("m2"));
+    assert!(t.r.model.is_kept(made));
 }
 
 #[test]
@@ -813,7 +1179,9 @@ fn move_node_creates_the_workspace_and_gc_drops_it_when_left_empty() {
     t.focus(h[0]);
     let m1 = t.mon_id("m1");
     t.ok("move-node-to-workspace 5");
-    assert!(t.r.model.find(m1, "5").is_some());
+    let five = t.r.model.find("5").expect("made on the way");
+    assert_eq!(t.r.ws_monitor(five), m1);
+    assert!(!t.r.model.is_kept(five));
     assert!(is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]));
     assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H));
     assert_eq!(
@@ -825,7 +1193,7 @@ fn move_node_creates_the_workspace_and_gc_drops_it_when_left_empty() {
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
     t.ok("move-node-to-workspace 1 --focus-follows-window");
     assert_eq!(t.visible_name("m1"), "1");
-    assert!(t.r.model.find(m1, "5").is_none(), "empty 5 collected");
+    assert!(t.r.model.find("5").is_none(), "empty 5 collected");
     assert_eq!(t.focused(), Some(h[0]));
 }
 
@@ -1278,7 +1646,7 @@ fn a_flash_is_said_in_the_status_for_as_long_as_asked() {
 }
 
 #[test]
-fn alt_w_then_3_switches_workspace_and_leaves_the_mode() {
+fn alt_w_then_c_makes_a_workspace_asks_its_name_and_leaves_the_mode() {
     let (mut t, _) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     t.key(RawKeyEvent::Flags { mods: alt() });
     assert_eq!(t.key(down(K_W, alt())), KeyDisposition::Swallow);
@@ -1288,11 +1656,18 @@ fn alt_w_then_3_switches_workspace_and_leaves_the_mode() {
         t.calls()
             .contains(&FakeCall::Status("[1] WORKSPACES".into()))
     );
+    // `3` is no longer bound: workspaces are picked by name on alt+o.
     assert_eq!(t.key(down(K_3, alt())), KeyDisposition::Swallow);
     t.drain();
-    assert_eq!(t.visible_name("m1"), "3");
+    assert_eq!(t.visible_name("m1"), "1");
+    t.key(down(K_W, alt()));
+    t.drain();
+    assert_eq!(t.key(down(K_C, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(t.visible_name("m1"), "2");
     assert_eq!(t.r.keys.mode(), None);
-    assert!(t.calls().contains(&FakeCall::Status("[3]".into())));
+    assert!(t.r.prompt.is_some(), "the sheet asks the name, mode or not");
+    assert!(t.calls().contains(&FakeCall::Status("[2]".into())));
     let ev = t.broadcasts();
     assert!(ev.contains(&IpcEvent::ModeChanged {
         mode: Some("workspaces".into())
@@ -1408,6 +1783,7 @@ fn saved_two(first: SavedWindow, second: SavedWindow) -> SavedState {
                 },
                 floating: Vec::new(),
                 focused: Some(0),
+                keep: false,
             }],
         }],
     }
@@ -1778,20 +2154,56 @@ fn cfg_keep() -> Config {
 }
 
 #[test]
-fn removed_monitor_merges_its_workspace_into_the_remaining_one() {
-    // `fewer_monitors = "keep"`: the fold alone, as before the spread.
+fn a_removed_monitor_hands_its_workspaces_over_whole_and_gets_them_back() {
+    // `fewer_monitors = "keep"`: the move alone. Names are unique, so
+    // nothing merges: `web` arrives on m1 as it was, hidden, and a keeps
+    // m1. Plugged back with the desk saved, web goes home.
     let (f, h) = fake_with(
         vec![mon("m1", 0.0), mon("m2", W)],
-        &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.c", "c", 1200.0),
+            win("com.d", "d", 1600.0),
+        ],
     );
     let mut t = start(f, cfg_keep(), None);
+    t.focus(h[0]);
+    t.ok("rename-workspace 2 web");
+    let web = t.ws_of(h[1]);
+    let saved = t.r.snapshot();
     t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(t.r.order.len(), 1);
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
-    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+    let m1 = t.mon_id("m1");
+    assert_eq!(t.r.ws_monitor(web), m1);
+    assert_eq!(t.r.ws_name(web), "web", "same name");
+    assert_eq!(t.tiles_in(web), [h[1], h[2]], "same windows, together");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps m1 to itself");
+    let mons = [r(0.0, 0.0, W, H)];
+    assert!(is_parked(&t.frame(h[1]), &mons) && is_parked(&t.frame(h[2]), &mons));
     assert!(t.broadcasts().contains(&IpcEvent::MonitorsChanged {
         monitors: vec!["m1".into()]
     }));
+    // On the laptop it is one name away.
+    t.ok("workspace web");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, 500.0, H));
+    t.ok("workspace 1");
+    // m2 returns: the daemon restores the desk it filed.
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    let out = t.r.restore_desk(saved, false, t.now);
+    t.out.extend(out);
+    t.settle();
+    let m2 = t.mon_id("m2");
+    assert_eq!(t.r.ws_monitor(web), m2, "web is m2's again");
+    assert_eq!(t.r.model.visible_on(m2), Some(web));
+    assert!(t.r.model.is_kept(web));
+    assert_eq!(t.frame(h[1]), r(W, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[2]), r(W + 500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert_eq!(
+        workspaces(&mut t),
+        [ws_row("1", 1, true, false), ws_row("web", 2, true, true)],
+        "the placeholder m2 came back with is gone"
+    );
 }
 
 impl T {
@@ -1934,25 +2346,31 @@ fn more_tiles_than_workspaces_are_grouped_by_app_and_none_is_lost() {
 }
 
 #[test]
-fn keep_folds_three_monitors_as_before() {
+fn keep_moves_three_monitors_workspaces_over_whole() {
+    // `keep`: no spread. Each monitor's workspace arrives as it was (no
+    // two have the same name, so nothing merges); the one holding the
+    // focused window is shown.
     let (mut t, h) = three_monitors_split(cfg_keep());
     t.replug(vec![mon("lap", 0.0)]);
     assert_eq!(t.desk_change_spread(), Some(false));
-    let ws = t.ws_of(h[0]);
-    assert_eq!(
-        t.tiles_in(ws),
-        [h[0], h[1], h[2], h[3], h[4], h[5]],
-        "every tile in the laptop's first workspace"
-    );
+    let lap = t.mon_id("lap");
+    assert_eq!(t.tiles_in(t.ws_of(h[0])), [h[0], h[1]], "the laptop's own");
+    assert_eq!(t.tiles_in(t.ws_of(h[2])), [h[2], h[3], h[4]], "w1's, whole");
+    assert_eq!(t.tiles_in(t.ws_of(h[5])), [h[5]], "w2's");
+    for w in [h[0], h[2], h[5]] {
+        assert_eq!(t.r.ws_monitor(t.ws_of(w)), lap);
+    }
+    assert_eq!(t.r.model.visible_on(lap), Some(t.ws_of(h[3])), "d's shows");
     let mut x = 0.0;
-    for (i, &w) in h[..6].iter().enumerate() {
+    for (i, &w) in h[2..5].iter().enumerate() {
         let f = t.frame(w);
         assert!(
-            (f.x - x).abs() < 1.0 && (f.w - W / 6.0).abs() < 3.0,
-            "{i}: a sixth of the laptop each: {f:?}"
+            (f.x - x).abs() < 1.0 && (f.w - W / 3.0).abs() < 3.0,
+            "{i}: a third of the laptop each: {f:?}"
         );
         x = f.x + f.w;
     }
+    assert!(is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]));
 }
 
 #[test]
@@ -2275,11 +2693,10 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
         saved_at: String::new(),
     }]);
     t.replug(vec![mon("m1", 0.0)]);
-    assert_eq!(
-        t.frame(h[0]),
-        r(0.0, 0.0, 500.0, H),
-        "a saved desk is only folded; the daemon restores it"
-    );
+    // A saved desk is only moved over; the daemon restores it.
+    let ws = |t: &T, i: usize| t.r.wins[t.r.by_handle[&h[i]]].ws;
+    assert_ne!(ws(&t, 1), ws(&t, 2), "b's windows not regrouped");
+    assert_eq!(t.tiles_in(ws(&t, 0)), [h[0]], "nothing merged into a's");
 }
 
 #[test]
@@ -2527,18 +2944,20 @@ fn leaf_bookkeeping_survives_a_busy_session() {
 }
 
 #[test]
-fn move_workspace_to_monitor_merges_on_a_name_clash() {
+fn move_workspace_to_monitor_carries_it_whole() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],
         &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
     );
     t.focus(h[0]);
     t.ok("move-workspace-to-monitor next");
-    assert_eq!(t.frame(h[1]), r(W, 0.0, 500.0, H));
-    assert_eq!(t.frame(h[0]), r(1500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(W, 0.0, W, H), "1 shows on m2, whole");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(is_parked(&t.frame(h[1]), &mons), "m2's 2 is hidden there");
+    assert_ne!(t.ws_of(h[0]), t.ws_of(h[1]), "nothing merged");
     let m1 = t.mon_id("m1");
     let fresh = t.r.model.visible_on(m1).unwrap();
-    assert_eq!(t.visible_name("m1"), "1", "first free name on m1 again");
+    assert_eq!(t.visible_name("m1"), "3", "m1 gets the first free name");
     assert!(t.r.tree.children(t.r.workspaces[fresh].root).is_empty());
     assert_eq!(t.r.focused_monitor, t.mon_id("m2"));
 }
@@ -3289,7 +3708,7 @@ fn focusing_another_monitor_by_key_brings_the_pointer_along() {
     let p = t.fake().mouse_location().expect("pointer");
     assert!(p.x >= W, "pointer moved to the second monitor: {p:?}");
     // The next chord therefore acts on the second monitor.
-    t.ok("workspace 2");
+    t.ok("workspace-new web");
     let m2 =
         t.r.monitors
             .iter()
@@ -3297,13 +3716,13 @@ fn focusing_another_monitor_by_key_brings_the_pointer_along() {
             .map(|(i, _)| i)
             .unwrap();
     let vis = t.r.model.visible_on(m2).unwrap();
-    assert_eq!(t.r.model.name_of(vis), Some("2"));
+    assert_eq!(t.r.model.name_of(vis), Some("web"));
     // And focus crossing an edge does the same on the way back.
     t.fake().set_mouse(tatami_protocol::Point {
         x: W + 100.0,
         y: 100.0,
     });
-    t.ok("workspace 1");
+    t.ok("workspace 2");
     t.ok("focus left");
     let p = t.fake().mouse_location().unwrap();
     assert!(
@@ -3334,20 +3753,26 @@ fn overview_is_an_outline_with_the_current_monitor_expanded() {
         .map(|r| format!("{}|{}\n", r.key, r.desc))
         .collect();
     assert!(
-        text.contains("▸|  1  Display m1  (1)\n") && text.contains("▾|  2  Display m2 ◆"),
+        text.contains("▸|  1  Display m1  (1)\n")
+            && text.contains("|    1 *  (1 window)\n")
+            && text.contains("▾|  2  Display m2 ◆\n")
+            && text.contains("|    2 *\n"),
         "{text}"
     );
+    let (w1, w2) = (t.ws_of(h[0]), t.ws_of(h[1]));
     assert_eq!(
         items,
         vec![
             OverviewItem::Monitor(m1),
+            OverviewItem::Workspace(w1),
             OverviewItem::Monitor(m2),
+            OverviewItem::Workspace(w2),
             OverviewItem::Window(b)
         ],
-        "m1 collapsed, m2 expanded: {text}"
+        "m1 collapsed to its workspaces, m2 expanded: {text}"
     );
     assert_eq!(
-        t.r.overview_sel, 2,
+        t.r.overview_sel, 4,
         "highlight starts on the focused window"
     );
     assert_eq!(
@@ -3377,15 +3802,17 @@ fn overview_is_an_outline_with_the_current_monitor_expanded() {
         t.r.overview_rows().1,
         vec![
             OverviewItem::Monitor(m1),
+            OverviewItem::Workspace(w1),
             OverviewItem::Window(a),
             OverviewItem::Monitor(m2),
+            OverviewItem::Workspace(w2),
             OverviewItem::Window(b)
         ]
     );
     assert_eq!(t.r.overview_sel, 0);
     t.event(PlatformEvent::Command(vec!["overview".into(), "2".into()]));
-    assert_eq!(t.r.overview_rows().1.len(), 4, "m1 stays open");
-    assert_eq!(t.r.overview_sel, 2, "the clicked header is highlighted");
+    assert_eq!(t.r.overview_rows().1.len(), 6, "m1 stays open");
+    assert_eq!(t.r.overview_sel, 3, "the clicked header is highlighted");
     // A second `overview` closes.
     t.ok("overview");
     assert!(!t.r.overview);
@@ -3408,32 +3835,42 @@ fn overview_arrows_walk_the_outline_and_expand_or_collapse_monitors() {
         mods: Mods::default(),
         repeat: false,
     };
+    let (w1, w2) = (t.ws_of(h[0]), t.ws_of(h[1]));
     assert_eq!(
         t.r.overview_items[t.r.overview_sel],
         OverviewItem::Window(a)
     );
     // → on a window changes nothing.
     assert_eq!(t.key(down(124)), KeyDisposition::Swallow);
-    assert_eq!(t.r.overview_items.len(), 3);
-    // ← from a window collapses its monitor and lands on the header.
+    assert_eq!(t.r.overview_items.len(), 5);
+    // ← from a window hides its monitor's windows and lands on the header;
+    // the workspaces stay listed.
     assert_eq!(t.key(down(123)), KeyDisposition::Swallow);
     assert_eq!(
         t.r.overview_items,
-        vec![OverviewItem::Monitor(m1), OverviewItem::Monitor(m2)]
+        vec![
+            OverviewItem::Monitor(m1),
+            OverviewItem::Workspace(w1),
+            OverviewItem::Monitor(m2),
+            OverviewItem::Workspace(w2)
+        ]
     );
     assert_eq!(t.r.overview_sel, 0);
-    // ↓ to m2, → expands it in place, ↓ onto b, Enter focuses b.
+    // ↓↓ to m2, → expands it in place, ↓↓ onto b, Enter focuses b.
+    t.key(down(125));
     assert_eq!(t.key(down(125)), KeyDisposition::Swallow);
     assert_eq!(t.key(down(124)), KeyDisposition::Swallow);
     assert_eq!(
         t.r.overview_items,
         vec![
             OverviewItem::Monitor(m1),
+            OverviewItem::Workspace(w1),
             OverviewItem::Monitor(m2),
+            OverviewItem::Workspace(w2),
             OverviewItem::Window(b)
         ]
     );
-    assert_eq!(t.r.overview_sel, 1, "the highlight stays on the header");
+    assert_eq!(t.r.overview_sel, 2, "the highlight stays on the header");
     let (rows, _) = t.r.overview_rows();
     assert!(
         rows.iter()
@@ -3442,9 +3879,10 @@ fn overview_arrows_walk_the_outline_and_expand_or_collapse_monitors() {
     );
     // Enter on a header toggles it too.
     assert_eq!(t.key(down(36)), KeyDisposition::Swallow);
-    assert_eq!(t.r.overview_items.len(), 2);
+    assert_eq!(t.r.overview_items.len(), 4);
     assert_eq!(t.key(down(36)), KeyDisposition::Swallow);
-    assert_eq!(t.r.overview_items.len(), 3);
+    assert_eq!(t.r.overview_items.len(), 5);
+    t.key(down(125));
     assert_eq!(t.key(down(125)), KeyDisposition::Swallow);
     assert_eq!(t.key(down(36)), KeyDisposition::Swallow);
     t.drain();
@@ -3453,7 +3891,7 @@ fn overview_arrows_walk_the_outline_and_expand_or_collapse_monitors() {
     // A search looks under collapsed monitors too.
     t.ok("overview");
     t.key(down(123)); // collapse m2 (focused now)
-    assert_eq!(t.r.overview_items.len(), 2);
+    assert_eq!(t.r.overview_items.len(), 4);
     assert_eq!(t.key(down(44)), KeyDisposition::Swallow); // `/`
     assert_eq!(t.key(down(46)), KeyDisposition::Swallow); // `m`
     assert_eq!(t.key(down(18)), KeyDisposition::Swallow); // `1`: "Display m1"
@@ -3489,11 +3927,18 @@ fn the_overview_outlines_the_highlighted_monitor_on_screen() {
         repeat: false,
     };
     t.key(down(123)); // ← collapses m1 onto its header
+    t.key(down(125)); // ↓ to m1's workspace
     t.key(down(125)); // ↓ to m2's header
     t.drain();
     assert!(
         t.calls().contains(&FakeCall::Mark(Some(r(W, 0.0, W, H)))),
         "a header outlines its monitor"
+    );
+    t.key(down(126)); // ↑ to m1's workspace: its monitor
+    t.drain();
+    assert!(
+        t.calls().contains(&FakeCall::Mark(Some(r(0.0, 0.0, W, H)))),
+        "a workspace outlines its monitor"
     );
     t.key(down(53)); // Esc
     t.drain();
@@ -3566,7 +4011,7 @@ fn overview_search_filters_the_windows_and_enter_focuses_the_highlighted_match()
     );
     assert!(
         rows.iter()
-            .any(|r| r.key.is_empty() && r.desc.starts_with("  ▶ ") && r.desc.contains("gamma")),
+            .any(|r| r.key.is_empty() && r.desc.starts_with("    ▶ ") && r.desc.contains("gamma")),
         "{rows:?}"
     );
     assert!(!rows.iter().any(|r| r.desc.contains("alpha")), "{rows:?}");
@@ -3671,10 +4116,10 @@ fn a_parked_sibling_window_surfacing_after_our_raise_does_not_switch_workspaces(
         ],
     );
     t.focus(h[1]);
-    t.ok("move-node-to-workspace 2");
+    t.ok("move-node-to-workspace 5");
     let b = t.r.by_handle[&h[1]];
     let ws_b = t.r.wins[b].ws;
-    assert!(!t.r.model.is_visible(ws_b), "b is parked on m2's 2");
+    assert!(!t.r.model.is_visible(ws_b), "b is parked on m2's 5");
     let m2 = t.mon_id("m2");
     let shown = t.r.model.visible_on(m2);
     t.focus(h[2]);
@@ -3732,8 +4177,8 @@ fn a_menu_workspace_row_switches_the_monitor_it_is_listed_under() {
         &[win("com.a", "a", 0.0), win("com.b", "b", W)],
     );
     t.focus(h[1]);
-    t.ok("workspace 2");
-    assert_eq!(t.visible_name("m2"), "2");
+    t.ok("workspace 5");
+    assert_eq!(t.visible_name("m2"), "5");
     t.focus(h[0]);
     assert_eq!(t.r.focused_monitor, t.mon_id("m1"));
     let rows = t.r.menu_items();
@@ -3743,12 +4188,15 @@ fn a_menu_workspace_row_switches_the_monitor_it_is_listed_under() {
         .unwrap();
     let row = rows[m2 + 1..]
         .iter()
-        .find(|r| r.title.starts_with("1 "))
+        .find(|r| r.title.starts_with("2 "))
         .unwrap();
     t.event(PlatformEvent::Command(row.command.clone()));
-    assert_eq!(t.visible_name("m2"), "1", "m2 switched");
+    assert_eq!(t.visible_name("m2"), "2", "m2 switched");
     assert_eq!(t.visible_name("m1"), "1", "m1 untouched");
     assert_eq!(t.r.focused_monitor, t.mon_id("m2"));
+    // The menu makes and names workspaces too, on the sheet.
+    assert!(rows.iter().any(|r| r.command == ["workspace-new"]));
+    assert!(rows.iter().any(|r| r.command == ["rename-workspace"]));
 }
 
 #[test]
@@ -3829,7 +4277,7 @@ fn by_default_each_new_window_gets_its_own_workspace_and_is_shown() {
     );
     assert_eq!(t.frame(b).w + t.frame(c).w, W, "b and c share workspace 2");
     // Workspace 3 is empty and hidden: gone, so the next window reuses it.
-    assert!(t.r.model.find(m1, "3").is_none());
+    assert!(t.r.model.find("3").is_none());
     let d = t.fake().add_window(pid, "x.rs", r(0.0, 0.0, 100.0, 100.0));
     t.settle();
     assert_eq!(t.r.model.name_of(t.r.wins[t.r.by_handle[&d]].ws), Some("3"));
@@ -3872,13 +4320,13 @@ fn overview_arrows_and_enter_work_without_a_search() {
     t.focus(h[1]);
     t.ok("overview");
     assert_eq!(
-        t.r.overview_sel, 2,
-        "highlight starts on the focused window"
+        t.r.overview_sel, 3,
+        "highlight starts on the focused window (under the header and 1)"
     );
     let (rows, _) = t.r.overview_rows();
     assert!(
         rows.iter()
-            .any(|r| r.key == "b" && r.desc.starts_with("  ▶ ")),
+            .any(|r| r.key == "b" && r.desc.starts_with("    ▶ ")),
         "{rows:?}"
     );
     let down = |code: u16| RawKeyEvent::Down {
@@ -4040,8 +4488,8 @@ fn resting_on_a_hidden_window_in_the_overview_peeks_at_its_workspace() {
 fn shift_on_the_overview_sends_the_highlighted_window_or_closes_it() {
     // Shift acts on the highlighted window as the chords do on the
     // focused one: ⇧→ sends it to the next monitor's visible workspace,
-    // ⇧2 to workspace 2 of its monitor (made on the spot); `q` closes it.
-    // The overview stays open through all of it.
+    // ⇧Enter to a workspace picked by name (a new name makes one on its
+    // monitor); `q` closes it. The overview stays open through all of it.
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],
         &[
@@ -4083,17 +4531,26 @@ fn shift_on_the_overview_sends_the_highlighted_window_or_closes_it() {
         Some(t.r.by_handle[&h[1]]),
         "focus stays on the workspace a left, as after the chord"
     );
-    assert_eq!(t.key(shifted(19)), KeyDisposition::Swallow); // ⇧2
-    t.settle();
-    assert_eq!(t.r.ws_name(t.r.wins[a].ws), "2", "a is on workspace 2");
-    assert_eq!(t.r.ws_monitor(t.r.wins[a].ws), m2, "of the second monitor");
-    assert_ne!(t.r.wins[a].ws, t.r.wins[c].ws);
-    t.calls();
     let plain = |code: u16| RawKeyEvent::Down {
         keycode: code,
         mods: Mods::default(),
         repeat: false,
     };
+    assert_eq!(t.key(shifted(36)), KeyDisposition::Swallow); // ⇧Enter
+    for k in [46, 0, 34, 37] {
+        t.key(plain(k)); // m a i l
+    }
+    assert_eq!(t.key(plain(36)), KeyDisposition::Swallow); // Enter
+    t.settle();
+    assert_eq!(t.r.ws_name(t.r.wins[a].ws), "mail", "a is on mail");
+    assert_eq!(t.r.ws_monitor(t.r.wins[a].ws), m2, "of the second monitor");
+    assert_ne!(t.r.wins[a].ws, t.r.wins[c].ws);
+    assert_eq!(
+        t.r.overview_items.get(t.r.overview_sel),
+        Some(&OverviewItem::Window(a)),
+        "the highlight follows the window"
+    );
+    t.calls();
     assert_eq!(t.key(plain(12)), KeyDisposition::Swallow); // q
     t.settle();
     assert!(t.calls().contains(&FakeCall::Close(h[0])));
@@ -4111,8 +4568,8 @@ fn shift_on_the_overview_sends_the_highlighted_window_or_closes_it() {
 #[test]
 fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     // The title is one word, a collapsed monitor carries its window
-    // count, an open one lists the windows instead, a monitor with one
-    // workspace has no workspace line, and `?` adds the keys.
+    // count and lists its workspaces by name, an open one lists the
+    // windows under each workspace, and `?` adds the keys.
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],
         &[win("com.a", "a", 0.0), win("com.b", "b", W + 10.0)],
@@ -4133,7 +4590,14 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
             .any(|x| x.contains("1  Display m1") && !x.contains('(')),
         "{d:?}"
     );
-    assert!(!d.iter().any(|x| x.contains("workspace")), "{d:?}");
+    assert!(
+        d.iter().any(|x| x == "    1 *"),
+        "m1's one workspace: {d:?}"
+    );
+    assert!(
+        d.iter().any(|x| x == "    2 *  (1 window)"),
+        "m2's, with its count: {d:?}"
+    );
     assert!(!d.iter().any(|x| x.contains("close the window")), "{d:?}");
     let shifted = RawKeyEvent::Down {
         keycode: 44,
@@ -4153,14 +4617,20 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
             .iter()
             .any(|x| x.contains("close the window"))
     );
-    // A second workspace on a monitor brings the workspace lines back.
-    t.ok("workspace 2");
+    // A second workspace on a monitor is a line of its own, by name.
+    t.ok("overview");
+    assert!(!t.r.overview);
+    t.ok("workspace-new web");
     t.ok("workspace 1");
-    t.ok("move-node-to-workspace 2");
+    t.ok("move-node-to-workspace web");
     t.ok("overview");
     let d = descs(&t.r.overview_content());
-    assert!(d.iter().any(|x| x.contains("workspace 1 *")), "{d:?}");
-    assert!(d.iter().any(|x| x.contains("workspace 2")), "{d:?}");
+    assert!(
+        d.iter().any(|x| x == "  ▶ 1 *"),
+        "the empty shown one, highlighted (no window is focused): {d:?}"
+    );
+    assert!(d.iter().any(|x| x == "    web"), "{d:?}");
+    assert!(d.iter().any(|x| x == "      a"), "a under web: {d:?}");
 }
 
 #[test]
@@ -4177,7 +4647,11 @@ fn the_platform_is_told_which_keys_to_grab() {
     };
     let c = chords(&mut t);
     assert!(c.contains(&KeyChord::parse("alt+h").unwrap()));
-    assert!(c.contains(&KeyChord::parse("alt+shift+1").unwrap()));
+    assert!(c.contains(&KeyChord::parse("alt+shift+n").unwrap()));
+    assert!(
+        !c.contains(&KeyChord::parse("alt+1").unwrap()),
+        "numbered workspaces are gone, and their keys reach the apps"
+    );
     assert!(c.iter().all(|c| c.mods.alt), "only leader chords: {c:?}");
     t.ok("mode resize");
     assert_eq!(t.fake().key_scope(), Some(KeyScope::All));
@@ -4372,9 +4846,9 @@ fn two_and_one() -> (T, Vec<WindowHandle>) {
         ],
     );
     t.focus(h[2]);
-    t.ok("move-node-to-workspace 2");
-    t.ok("workspace 2");
-    assert_eq!(t.frame(h[2]), r(0.0, 0.0, W, H), "bruno has workspace 2");
+    t.ok("move-node-to-workspace 5");
+    t.ok("workspace 5");
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, W, H), "bruno has workspace 5");
     (t, h)
 }
 
@@ -4932,8 +5406,11 @@ fn a_change_of_desk_brings_fullscreen_windows_onto_the_desktop() {
     t.replug(vec![mon("m1", 0.0)]);
     assert!(t.calls().contains(&FakeCall::SetFullscreen(h[1], false)));
     assert_eq!(t.r.wins[c].w.kind, WindowKind::Tiled);
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
-    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H), "c is a tile on m1");
+    // m2's workspace came over whole, and holds the window in use: it is
+    // the one m1 shows.
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H), "c is a tile on m1");
+    assert!(is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]));
+    assert_ne!(t.ws_of(h[0]), t.ws_of(h[1]), "nothing merged");
     let filed = t
         .out
         .iter()
@@ -4951,8 +5428,10 @@ fn a_change_of_desk_brings_fullscreen_windows_onto_the_desktop() {
 
     // Docked again, in fullscreen again (on m1 this time), behind a lock:
     // the first ask is not answered. The slot waits.
+    // (Alone on m1 its frame does not change either; the rescan sees it.)
     t.fake()
         .set_native_fullscreen(h[1], true, r(0.0, 0.0, W, H));
+    t.elapse(super::APP_SCAN_EVERY);
     t.settle();
     assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
     t.fake().set_behaviour(
@@ -5404,4 +5883,466 @@ fn a_window_that_snaps_its_width_is_where_it_was_asked_to_be() {
         t.settle();
     }
     assert!(set_frames(&t.calls(), h[1]).is_empty(), "left alone");
+}
+
+// ---- named workspaces: layouts from before them, spread, pictures ----------
+
+/// A workspace of `state.json` as 1.10.0 wrote it: no `keep`.
+fn ws_1_10(name: &str, windows: &[(&str, &str)]) -> String {
+    let children: Vec<String> = windows
+        .iter()
+        .map(|(bundle, title)| {
+            format!(
+                r#"{{"weight":1.0,"window":{{"bundle_id":"{bundle}","app":"{}","title":"{title}","subrole":"AXStandardWindow","pid":null,"cg_id":null,"size":null}}}}"#,
+                bundle.replace("com.", "")
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"name":"{name}","root":{{"layout":"h_tiles","weight":1.0,"children":[{}]}},"floating":[],"focused":{}}}"#,
+        children.join(","),
+        if windows.is_empty() { "null" } else { "0" }
+    )
+}
+
+/// 1.10.0's shape: each monitor its own numbered workspaces, the left
+/// with ten (1…9 and 10, most of them empty), the right with its own 1,
+/// 2 and 5.
+fn state_1_10() -> SavedState {
+    let left: Vec<String> = (1..=10)
+        .map(|i| match i {
+            1 => ws_1_10("1", &[("com.term", "shell")]),
+            3 => ws_1_10("3", &[("com.chrome", "inbox"), ("com.chrome", "docs")]),
+            n => ws_1_10(&n.to_string(), &[]),
+        })
+        .collect();
+    let right = [
+        ws_1_10("1", &[("com.slack", "general")]),
+        ws_1_10("2", &[]),
+        ws_1_10("5", &[("com.music", "radio")]),
+    ];
+    let json = format!(
+        r#"{{"version":1,"saved_at":"2026-12-05T10:00:00Z","model":"per-monitor","focused_monitor":"m1",
+"monitors":[
+ {{"uuid":"m1","name":"Display m1","frame":{{"x":0.0,"y":0.0,"w":1000.0,"h":800.0}},"active":"1","workspaces":[{}]}},
+ {{"uuid":"m2","name":"Display m2","frame":{{"x":1000.0,"y":0.0,"w":1000.0,"h":800.0}},"active":"1","workspaces":[{}]}}
+]}}"#,
+        left.join(","),
+        right.join(",")
+    );
+    serde_json::from_str(&json).expect("1.10.0's state.json parses")
+}
+
+fn windows_1_10() -> Vec<Win> {
+    vec![
+        win("com.term", "shell", 0.0),
+        win("com.chrome", "inbox", 200.0),
+        win("com.chrome", "docs", 400.0),
+        win("com.slack", "general", W + 100.0),
+        win("com.music", "radio", W + 300.0),
+    ]
+}
+
+/// Where the windows of `state_1_10` ended up: per window, its
+/// workspace's name and whether it shows.
+fn placed_1_10(t: &T, h: &[WindowHandle]) -> Vec<(String, bool)> {
+    h.iter()
+        .map(|&w| {
+            let ws = t.ws_of(w);
+            (t.r.ws_name(ws).to_string(), t.r.model.is_visible(ws))
+        })
+        .collect()
+}
+
+fn want_1_10() -> Vec<(String, bool)> {
+    [
+        ("1", true),
+        ("3", false),
+        ("3", false),
+        ("2", true),
+        ("5", false),
+    ]
+    .iter()
+    .map(|(n, v)| (n.to_string(), *v))
+    .collect()
+}
+
+#[test]
+fn a_ten_workspace_state_from_1_10_starts_with_unique_names_and_no_empty_ones() {
+    let (f, h) = fake_with(vec![mon("m1", 0.0), mon("m2", W)], &windows_1_10());
+    let mut t = start(f, cfg(), Some(state_1_10()));
+    // The right's 1 is called by the lowest number the left does not
+    // use; the empty ones (2, 4…10 on the left, the right's 2) are gone.
+    assert_eq!(placed_1_10(&t, &h), want_1_10());
+    assert_eq!(
+        workspaces(&mut t),
+        [
+            ws_row("1", 1, true, false),
+            ws_row("3", 1, false, false),
+            ws_row("2", 2, true, false),
+            ws_row("5", 2, false, false),
+        ]
+    );
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "shell where it was");
+    assert_eq!(t.frame(h[3]), r(W, 0.0, W, H), "slack where it was");
+    assert_eq!(t.tiles_in(t.ws_of(h[1])), [h[1], h[2]], "chrome together");
+    // An old numbered key binding still reaches what it reached.
+    t.ok("workspace 3");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, 500.0, H));
+    // A hot swap from 1.10.0 hands the same layout over: nothing moves,
+    // nothing is launched.
+    let (f, h) = fake_with(vec![mon("m1", 0.0), mon("m2", W)], &windows_1_10());
+    let now = Instant::now();
+    f.set_now(now);
+    let mut r = Reactor::new_with(f, cfg(), Some(state_1_10()), now, false);
+    r.forget_pending();
+    let launched = r
+        .platform()
+        .take_calls()
+        .into_iter()
+        .any(|c| matches!(c, FakeCall::Launch(_)));
+    assert!(!launched);
+    let mut t = T {
+        r,
+        now,
+        out: Vec::new(),
+    };
+    t.settle();
+    assert_eq!(placed_1_10(&t, &h), want_1_10());
+}
+
+#[test]
+fn a_profile_or_desk_from_1_10_restores_under_unique_names() {
+    // A named profile, an automatic one (the same file, under
+    // `profiles/auto/`) and a desk all go through the same restore.
+    for how in ["profile", "auto profile", "desk"] {
+        let (mut t, h) = setup(vec![mon("m1", 0.0), mon("m2", W)], &windows_1_10());
+        let out = match how {
+            "desk" => t.r.restore_desk(state_1_10(), false, t.now),
+            _ => t.r.restore(state_1_10(), t.now),
+        };
+        t.out.extend(out);
+        t.settle();
+        assert_eq!(placed_1_10(&t, &h), want_1_10(), "{how}");
+        assert_eq!(workspaces(&mut t).len(), 4, "{how}");
+        // Saved again, the names are the new ones, and kept as they are.
+        let again = t.r.snapshot();
+        let names: Vec<&str> = again
+            .monitors
+            .iter()
+            .flat_map(|m| m.workspaces.iter().map(|w| w.name.as_str()))
+            .collect();
+        assert_eq!(names, ["1", "3", "2", "5"], "{how}");
+        assert_eq!(again.monitors[1].active, "2", "{how}");
+    }
+}
+
+#[test]
+fn a_kept_workspace_survives_a_save_and_restart_empty() {
+    let (mut t, _) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    t.ok("workspace-new web");
+    t.ok("workspace 1");
+    let saved = t.r.snapshot();
+    let web = &saved.monitors[0].workspaces[1];
+    assert_eq!((web.name.as_str(), web.keep), ("web", true));
+    let json = serde_json::to_string(&saved).unwrap();
+    assert!(json.contains(r#""keep":true"#), "{json}");
+    let (f, _) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg(), Some(serde_json::from_str(&json).unwrap()));
+    let web = t.r.model.find("web").expect("still there, empty");
+    assert!(t.r.model.is_kept(web));
+    assert_eq!(
+        workspaces(&mut t),
+        [ws_row("1", 1, true, false), ws_row("web", 1, false, true)]
+    );
+}
+
+#[test]
+fn an_unplug_spread_leaves_a_named_workspace_whole() {
+    // The laptop and one monitor; on the monitor, `web` (named) holds
+    // three Chrome windows and its other workspace holds two tiles. Unplugged,
+    // the unnamed one spreads as in 1.10.0, and web keeps its three.
+    let (f, h) = fake_with(
+        vec![mon("lap", 0.0), mon("w1", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.chrome", "c1", W),
+            win("com.chrome", "c2", W + 300.0),
+            win("com.chrome", "c3", W + 600.0),
+        ],
+    );
+    let mut t = start(f, cfg(), None);
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.ok("rename-workspace 2 web");
+    t.ok("workspace-new code");
+    let e = t.open("com.e", "e", W + 100.0);
+    let f2 = t.open("com.f", "f", W + 400.0);
+    t.focus(e);
+    let web = t.ws_of(h[1]);
+    let code = t.ws_of(e);
+    assert_eq!(t.tiles_in(code), [e, f2]);
+    // `code` is named too; make an unnamed pair beside it.
+    t.ok("rename-workspace code 7");
+    let seven = t.r.model.find("7").unwrap();
+    t.r.model.set_kept(seven, false);
+    t.replug(vec![mon("lap", 0.0)]);
+    assert_eq!(t.desk_change_spread(), Some(true));
+    assert_eq!(t.tiles_in(web), [h[1], h[2], h[3]], "web stays whole");
+    assert_eq!(t.r.ws_name(web), "web");
+    assert_ne!(t.ws_of(e), t.ws_of(f2), "the unnamed pair is spread");
+    assert_eq!(t.r.wins.len(), 6, "nothing lost");
+}
+
+/// The overview as the sheet lays it out (`sheet::compose`, what the X11
+/// backend draws; macOS shows the same rows), for the owner to read
+/// before this is merged. Printed with `--nocapture`.
+fn picture(t: &T, what: &str) -> String {
+    let c = t.r.overview_content();
+    let (runs, _) = crate::sheet::compose(&c, 72, 40);
+    let text: String = runs.iter().map(|(_, s)| s.as_str()).collect();
+    let body = text
+        .lines()
+        .map(|l| format!("  │ {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("── {what}\n{body}\n")
+}
+
+fn desk_of_two() -> (T, Vec<WindowHandle>) {
+    let lap = MonitorInfo {
+        uuid: "lap".into(),
+        name: "Built-in Retina Display".into(),
+        frame: Rect::new(0.0, 0.0, W, H),
+        visible: Rect::new(0.0, 0.0, W, H),
+        is_main: true,
+    };
+    let dell = MonitorInfo {
+        uuid: "dell".into(),
+        name: "DELL U2720Q".into(),
+        frame: Rect::new(W, 0.0, W, H),
+        visible: Rect::new(W, 0.0, W, H),
+        is_main: false,
+    };
+    let f = FakePlatform::new(vec![lap, dell]);
+    let mail = f.add_app("com.apple.mail", "Mail");
+    let chrome = f.add_app("com.google.Chrome", "Google Chrome");
+    let mut h = vec![
+        f.add_window(mail, "Inbox", r(0.0, 100.0, 300.0, 300.0)),
+        f.add_window(chrome, "Pull requests", r(W, 100.0, 300.0, 300.0)),
+        f.add_window(chrome, "Docs", r(W + 300.0, 100.0, 300.0, 300.0)),
+    ];
+    f.take_events();
+    let mut c = cfg();
+    c.rules = vec![Rule {
+        app_id: Some("com.google.Chrome".into()),
+        workspace: Some("web".into()),
+        ..Rule::default()
+    }];
+    let mut t = start(f, c, None);
+    let at = |t: &mut T, x: f64| t.fake().set_mouse(tatami_protocol::Point { x, y: 100.0 });
+    at(&mut t, 100.0);
+    t.ok("rename-workspace mail");
+    t.ok("workspace-new notes");
+    t.ok("workspace mail");
+    at(&mut t, W + 100.0);
+    t.ok("rename-workspace 2 web");
+    t.ok("workspace-new code");
+    let open = |t: &mut T, bundle: &str, name: &str, title: &str, x: f64| {
+        let pid = t.fake().add_app(bundle, name);
+        let w = t.fake().add_window(pid, title, r(x, 100.0, 300.0, 300.0));
+        t.settle();
+        w
+    };
+    let code = open(
+        &mut t,
+        "com.microsoft.VSCode",
+        "Code",
+        "main.rs — tatami",
+        W + 100.0,
+    );
+    let term = open(
+        &mut t,
+        "com.mitchellh.ghostty",
+        "Ghostty",
+        "~/src",
+        W + 500.0,
+    );
+    // A new Chrome window, opened while code shows: to web, quietly.
+    let pr = t
+        .fake()
+        .add_window(chrome, "Issue 42", r(W + 200.0, 100.0, 300.0, 300.0));
+    t.settle();
+    t.focus(code);
+    t.out.clear();
+    h.extend([code, term, pr]);
+    (t, h)
+}
+
+#[test]
+fn the_overview_shows_named_workspaces_on_two_monitors() {
+    let (mut t, h) = desk_of_two();
+    let web = t.r.model.find("web").unwrap();
+    assert_eq!(t.ws_of(h[5]), web, "the rule put Issue 42 in web");
+    assert_eq!(t.visible_name("dell"), "code", "and nothing switched");
+    let key = |code: u16, shift: bool| RawKeyEvent::Down {
+        keycode: code,
+        mods: Mods {
+            shift,
+            ..Mods::default()
+        },
+        repeat: false,
+    };
+    let mut pics = String::new();
+    t.ok("overview");
+    pics.push_str(&picture(
+        &t,
+        "alt+o: the monitor you are on open, the other one's workspaces by name",
+    ));
+    let (rows, _) = t.r.overview_rows();
+    let text: Vec<String> = rows
+        .iter()
+        .map(|r| format!("{}|{}", r.key, r.desc))
+        .collect();
+    assert!(
+        text.contains(&"▸|  1  Built-in Retina Display  (1)".to_string()),
+        "{text:#?}"
+    );
+    assert!(
+        text.contains(&"|    mail *  (1 window)".to_string()),
+        "{text:#?}"
+    );
+    assert!(text.contains(&"|    notes".to_string()), "{text:#?}");
+    assert!(
+        text.contains(&"▾|  2  DELL U2720Q ◆".to_string()),
+        "{text:#?}"
+    );
+    assert!(text.contains(&"|    code *".to_string()), "{text:#?}");
+    assert!(text.contains(&"|    web".to_string()), "{text:#?}");
+    t.key(key(18, false)); // 1: the laptop open too
+    pics.push_str(&picture(&t, "1: both monitors open"));
+    t.key(key(53, false));
+    t.drain();
+    t.ok("overview");
+    t.key(key(36, true)); // ⇧Enter on main.rs
+    pics.push_str(&picture(
+        &t,
+        "shift+Enter on a window: where to? (the list is the workspaces)",
+    ));
+    for k in [13, 14] {
+        t.key(key(k, false)); // w e
+    }
+    pics.push_str(&picture(&t, "typing narrows by name: `we`"));
+    for k in [51, 51, 11, 31, 31, 40, 1] {
+        t.key(key(k, false)); // ⌫⌫ b o o k s
+    }
+    pics.push_str(&picture(&t, "a name no workspace has: Enter makes it"));
+    t.key(key(53, false)); // back to the outline
+    t.key(key(44, false)); // `/`
+    for k in [8, 31] {
+        t.key(key(k, false)); // c o
+    }
+    pics.push_str(&picture(
+        &t,
+        "search `co`: the workspace `code` is a line to pick",
+    ));
+    t.key(key(53, false));
+    t.drain();
+    t.ok("workspace-new");
+    let p = t.r.prompt.clone().unwrap();
+    let c = t.r.prompt_content(&p);
+    let (runs, _) = crate::sheet::compose(&c, 72, 40);
+    let text: String = runs.iter().map(|(_, s)| s.as_str()).collect();
+    pics.push_str(&format!(
+        "── alt+shift+n: a new workspace here, and its name asked\n{}\n",
+        text.lines()
+            .map(|l| format!("  │ {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ));
+    println!("{pics}");
+    assert!(pics.contains("move Code to:"), "{pics}");
+}
+
+#[test]
+fn the_overview_makes_renames_and_deletes_workspaces() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", W + 10.0)],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    let key = |code: u16, shift: bool| RawKeyEvent::Down {
+        keycode: code,
+        mods: Mods {
+            shift,
+            ..Mods::default()
+        },
+        repeat: false,
+    };
+    // `+` on m2's header: a workspace there, its name asked.
+    t.ok("overview");
+    let m2 = t.mon_id("m2");
+    let at =
+        t.r.overview_items
+            .iter()
+            .position(|&i| i == OverviewItem::Monitor(m2))
+            .unwrap();
+    t.r.overview_sel = at;
+    assert_eq!(t.key(key(24, true)), KeyDisposition::Swallow); // +
+    t.drain();
+    assert!(!t.r.overview, "the sheet asks instead");
+    assert_eq!(t.visible_name("m2"), "3");
+    for k in [37, 34, 0, 37] {
+        t.key(key(k, false)); // l i a l
+    }
+    t.key(key(36, false));
+    t.drain();
+    assert_eq!(t.visible_name("m2"), "lial");
+    // `=` on a's line renames a's workspace.
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    t.ok("overview");
+    let a = t.r.by_handle[&h[0]];
+    assert_eq!(
+        t.r.overview_items[t.r.overview_sel],
+        OverviewItem::Window(a)
+    );
+    t.key(key(24, false)); // =
+    t.drain();
+    assert_eq!(
+        t.r.prompt.as_ref().map(|p| p.command.clone()),
+        Some(vec!["rename-workspace".to_string(), "1".to_string()])
+    );
+    for k in [46, 0, 34, 37] {
+        t.key(key(k, false)); // m a i l
+    }
+    t.key(key(36, false));
+    t.drain();
+    assert_eq!(t.visible_name("m1"), "mail");
+    // `-` on a workspace with a window is refused, said in the menu bar;
+    // on the empty one it deletes it.
+    t.ok("overview");
+    t.key(key(27, false)); // - on a's line: mail has a window
+    assert!(t.r.model.find("mail").is_some());
+    assert!(
+        t.r.flash
+            .as_ref()
+            .is_some_and(|f| f.0.contains("has a window"))
+    );
+    let lial = t.r.model.find("lial").unwrap();
+    let at =
+        t.r.overview_items
+            .iter()
+            .position(|&i| i == OverviewItem::Workspace(lial))
+            .unwrap();
+    t.r.overview_sel = at;
+    t.key(key(27, false));
+    assert!(t.r.model.find("lial").is_none(), "deleted");
+    assert!(t.r.overview, "the list stays");
+    assert_eq!(t.visible_name("m2"), "2", "m2 back on what it showed");
 }

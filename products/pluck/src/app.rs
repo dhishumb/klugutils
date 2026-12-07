@@ -39,6 +39,8 @@ use crate::sources::http::form::{self, Field};
 use crate::sources::http::{AS_SENT_KEY, SAVE_KEY};
 use crate::sources::processes::Proc;
 use crate::sources::root::{self, GroupId, Node};
+use crate::sources::tatami::Listing;
+#[cfg(test)]
 use crate::sources::tatami::Win;
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
@@ -355,14 +357,14 @@ impl Row {
         }
     }
 
-    /// The Tatami window a row stands for.
+    /// The Tatami window a row stands for (not a workspace's row).
     fn tatami_handle(&self) -> Option<u64> {
         match self {
             Row::Line {
                 source: SourceId::Tatami,
                 id,
                 ..
-            } => Some(*id),
+            } if !sources::tatami::is_workspace_row(*id) => Some(*id),
             _ => None,
         }
     }
@@ -898,7 +900,7 @@ pub struct PluckApp {
     /// `ps` on its worker thread (3.31.3), one at a time.
     ps_run: frames::OneRun<Result<Vec<Proc>, String>>,
     /// Tatami's listing on its worker thread, one at a time.
-    tatami_run: frames::OneRun<Result<Vec<Win>, String>>,
+    tatami_run: frames::OneRun<Result<Listing, String>>,
     /// The next `ps` result to land keeps the highlight on its process
     /// (off for the first after Processes opens: it starts at the top).
     ps_keep: bool,
@@ -1780,6 +1782,9 @@ impl PluckApp {
             a.reload();
         }
         if opened == Some(SourceId::Tatami) {
+            if let Some(t) = self.registry.tatami.as_mut() {
+                t.cancel_move();
+            }
             self.refresh_tatami(false);
         }
         if opened == Some(SourceId::Containers)
@@ -2756,6 +2761,9 @@ impl PluckApp {
         let Some(bin) = self.registry.tatami.as_ref().map(|t| t.bin().to_path_buf()) else {
             return;
         };
+        if let Some(t) = self.registry.tatami.as_mut() {
+            t.cancel_move();
+        }
         self.hide(ctx);
         std::thread::spawn(move || {
             // Let the hide land before the focus moves.
@@ -6191,6 +6199,20 @@ impl PluckApp {
             consume(Modifiers::NONE, Key::Escape);
             return;
         }
+        // Esc while a Tatami window is being moved: back to the list.
+        if !in_save
+            && self.open_source() == Some(SourceId::Tatami)
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && self
+                .registry
+                .tatami
+                .as_mut()
+                .is_some_and(|t| t.cancel_move())
+        {
+            consume(Modifiers::NONE, Key::Escape);
+            self.query.clear();
+            return;
+        }
         if consume(Modifiers::NONE, Key::Escape) {
             if in_save {
                 let mut back = None;
@@ -6425,14 +6447,21 @@ impl PluckApp {
                         return;
                     }
                 }
-                // Ctrl+1–9 on a window: send it to that workspace.
-                if let Some(handle) = selected.and_then(Row::tatami_handle) {
-                    for (key, n) in DIGIT_KEYS {
-                        if chord(key) {
-                            self.tatami_action(ctx, handle, TatamiThen::ToWorkspace(n));
-                            return;
-                        }
-                    }
+                // Ctrl+m on a window: pick the workspace to move it to, by
+                // name (Tatami's workspaces are named; Ctrl+1–9 went with
+                // its numbered ones).
+                if let Some(handle) = selected.and_then(Row::tatami_handle)
+                    && chord(Key::M)
+                    && self
+                        .registry
+                        .tatami
+                        .as_mut()
+                        .is_some_and(|t| t.start_move(handle))
+                {
+                    self.query.clear();
+                    self.selected = 0;
+                    self.focus_search = true;
+                    return;
                 }
             }
         }
@@ -7149,12 +7178,18 @@ impl PluckApp {
                 }
             }
             Some(SourceId::Tatami) => {
-                if let Some(e) = self.registry.tatami.as_ref().and_then(|t| t.error()) {
+                let t = self.registry.tatami.as_ref();
+                if let Some(e) = t.and_then(|t| t.error()) {
                     return e.to_string();
                 }
+                if let Some(app) = t.and_then(|t| t.moving_app()) {
+                    return format!(
+                        "move {app}: type a workspace's name  ·  Enter move  ·  Esc back"
+                    );
+                }
                 vec![
-                    "Enter focus".into(),
-                    format!("{m}1–9 to workspace"),
+                    "Enter show or focus".into(),
+                    format!("{m}m move to a workspace"),
                     format!("{m}Backspace close"),
                 ]
             }
@@ -15398,7 +15433,11 @@ mod tests {
         ]));
         let mut app = PluckApp::for_test(reg);
         let (list, gate, calls, next) = gated(Ok(vec![win(1, "Code"), win(2, "Ermine")]));
-        app.registry.tatami.as_mut().unwrap().set_lister(list);
+        app.registry
+            .tatami
+            .as_mut()
+            .unwrap()
+            .set_lister(Arc::new(move || list().map(Listing::windows)));
         app.enter_view(View::open(SourceId::Tatami, 0, false));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -15426,6 +15465,52 @@ mod tests {
         frames_until(&mut app, &ctx, |a| texts(a).is_empty());
         assert_eq!(app.footer_text(), "tatami is not running");
         assert_eq!(app.empty_message(), "tatami is not running");
+    }
+
+    fn space(name: &str, windows: usize, visible: bool) -> crate::sources::tatami::Space {
+        crate::sources::tatami::Space {
+            name: name.into(),
+            monitor: "Built-in".into(),
+            monitor_index: 1,
+            windows,
+            visible,
+            focused: visible,
+        }
+    }
+
+    /// Tatami's workspaces are named and picked by name: Ctrl+m on a
+    /// window lists the workspaces, typing narrows them, Esc goes back to
+    /// the list (Ctrl+1–9 went with the numbered workspaces).
+    #[test]
+    fn ctrl_m_on_a_tatami_window_lists_the_workspaces_by_name() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.tatami = Some(crate::sources::TatamiSource::with_listing(Listing {
+            spaces: vec![space("1", 1, true), space("web", 0, false)],
+            wins: vec![win(1, "Code")],
+        }));
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Tatami, 0, false));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app), ["1", "Code", "web"]);
+        assert_eq!(app.rows()[0].tatami_handle(), None, "a workspace's row");
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.rows()[app.selected].tatami_handle(), Some(1));
+        press(&mut app, &ctx, Key::M, Modifiers::CTRL);
+        assert_eq!(texts(&app), ["1", "web"], "the workspaces to pick from");
+        assert!(
+            app.footer_text().starts_with("move Code:"),
+            "{}",
+            app.footer_text()
+        );
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("we".into())]);
+        assert_eq!(app.query, "we");
+        assert_eq!(texts(&app), ["web"]);
+        key(&mut app, &ctx, Key::Escape);
+        assert!(app.visible, "Esc leaves the move, not the panel");
+        assert_eq!(texts(&app), ["1", "Code", "web"]);
+        assert!(app.footer_text().contains("m move to a workspace"));
     }
 
     #[test]
