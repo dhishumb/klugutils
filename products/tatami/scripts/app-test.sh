@@ -317,9 +317,12 @@ export APP_DIR="$SCR/given/apps"
 run || die "install failed"
 [[ -d "$APP_DIR/Tatami.app" ]] && ok "APP_DIR wins (klug passes the folder it recorded)" || die "APP_DIR ignored"
 export APP_DIR=/Applications
+# The real Tatami.app may be installed there: it must be left as it was.
+real_before="$(stat -f '%i %m' /Applications/Tatami.app 2>/dev/null || echo none)"
 run && die "a scratch install used /Applications"
 said "never uses /Applications" && ok "a scratch install refuses /Applications" || die "no refusal"
-[[ ! -e /Applications/Tatami.app ]] || die "/Applications/Tatami.app exists"
+[[ "$(stat -f '%i %m' /Applications/Tatami.app 2>/dev/null || echo none)" == "$real_before" ]] \
+    && ok "/Applications/Tatami.app is as it was" || die "/Applications/Tatami.app changed"
 unset APP_DIR KLUG_SCRATCH_SYSTEM_APPS
 
 # ---------------------------------------------------------------------------
