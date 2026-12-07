@@ -6,6 +6,50 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Performance
+
+Typing, measured and cut (`crates/kludge-core/src/typing_perf_tests.rs`,
+`#[ignore]`d probes on the scroll probe's pipe: key -> handle -> poll ->
+render -> wire -> the client's blit, 200x50, release with debug
+assertions, M1 Max; 100 keys each).
+
+- **Typing in the chat no longer slows down as the conversation grows.**
+  Every frame of the chat pane turned the whole transcript into lines
+  and word-wrapped all of it (ratatui wraps every row above the scroll
+  offset to find it), and a key in the chat input draws a frame: key to
+  frame p50 0.71 ms on an empty transcript, 23.3 ms at 200 exchanges,
+  228 ms at 2,000 - characters came in bursts. The transcript now keeps
+  a revision that moves on every change, each session keeps its own
+  layout (the lines and each line's exact wrapped height at its width),
+  and a frame hands ratatui only the lines on screen: 0.73 ms at 200
+  exchanges, 0.73 ms at 2,000 (maximized 0.94 ms), a 2,000-character
+  line typed into 0.69 ms. A token streaming in re-wraps only the entry
+  it grew: typing while an answer streams, 1.7 ms at 200 exchanges and
+  9.7 ms at 2,000 (each frame still rebuilds every entry's lines to
+  compare them). The same frame is drawn on any key while the chat pane
+  is shown (an Editor key with the chat open paid it too), and the chat
+  lock, which every attached session renders through, is held for
+  0.15 ms a frame instead of the whole wrap.
+- The chat's scroll height is the wrapped height ratatui draws (it was
+  a character count, short of the word-wrapped one, so following the
+  newest line could leave its last rows below the pane), and a
+  transcript taller than 65,535 rows no longer scrolls to the wrong
+  place (the scroll offset was cut to 16 bits).
+- **A typed key in a big Editor file hashes the file faster.** Each text
+  change hashes every row twice (the folds' line hashes, the syntax
+  prefix's), and `[char]`'s `Hash` fed SipHash one 4-byte write per
+  character - a fifth of the key's frame in a profile. Rows are hashed
+  with FNV-1a now (kludge-buffer `syntax::hash_chars`; compared within
+  one process only, never stored). Insert-mode typing on the repo's
+  11,034-line file: p50 9.4 -> 6.9 ms, p95 15.5 -> 7.4 ms (handle 4.8 ->
+  2.9 ms, render 4.4 -> 3.4 ms); 1,405 lines 5.3 -> 4.8 ms; 155 lines
+  2.9 -> 2.7 ms.
+- Tests: `typing_perf_tests::{a_key_in_the_chat_input_wraps_no_transcript,
+  typing_in_a_long_transcript_stays_cheap}`, `chat::transcript_view::tests`
+  (the window draws exactly what the whole paragraph draws, at five
+  widths and every seventh offset; only the changed entry is wrapped
+  again).
+
 ## [8.11.2] — 2026-12-06
 
 ### Changed

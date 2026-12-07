@@ -16,7 +16,6 @@
 //!   per line.
 
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -611,10 +610,19 @@ fn row_hash(lines: &Lines, row: usize) -> u64 {
     hash_chars(row_slice(lines, row))
 }
 
-fn hash_chars(chars: &[char]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    chars.hash(&mut h);
-    h.finish()
+/// A row's hash, for finding the rows an edit changed (the syntax
+/// prefix here, the folds' line hashes). FNV-1a over the chars and the
+/// length: `[char]`'s `Hash` feeds SipHash one `write_u32` per char,
+/// and both callers hash every row of the file on each text change - on
+/// an 11,000-line file that was a fifth of a typed key's frame. Compared
+/// only within one process, never stored.
+pub(crate) fn hash_chars(chars: &[char]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ chars.len() as u64;
+    for &c in chars {
+        h = (h ^ u64::from(u32::from(c))).wrapping_mul(PRIME);
+    }
+    h
 }
 
 #[cfg(test)]

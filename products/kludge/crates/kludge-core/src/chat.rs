@@ -36,6 +36,7 @@ use kludge_tab_api::{Attachment, ChatContext, SessionCtx};
 
 mod commands;
 mod kg;
+mod transcript_view;
 pub(crate) use commands::CHAT_COMMANDS;
 #[cfg(test)]
 pub(crate) use kg::sample_why_card;
@@ -113,6 +114,10 @@ pub struct ChatView {
 
     /// `@`-picker UX. While open, the next keystroke is a picker action.
     at_picker_open: bool,
+
+    /// The transcript laid out at this view's width, kept between frames
+    /// (`transcript_view`): a key in the input wraps nothing.
+    layout: transcript_view::Layout,
 
     /// In-flight `!grep` / `!sh` / `!file` jobs whose output attaches to
     /// *this* view's next turn. Per-view, not on the shared pane: with
@@ -213,6 +218,12 @@ impl ChatView {
         &self.input
     }
 
+    /// Transcript entries this view has wrapped so far (`transcript_view`).
+    #[cfg(test)]
+    pub(crate) fn layout_wraps(&self) -> usize {
+        self.layout.wraps()
+    }
+
     /// Context queued for this session's next turn.
     #[cfg(test)]
     pub fn pending_attachments(&self) -> &[Attachment] {
@@ -233,7 +244,9 @@ impl ChatView {
 
 pub struct ChatPane {
     goal: String,
-    transcript: Vec<Entry>,
+    /// The shared conversation; every mutable access moves its revision
+    /// (`transcript_view`), which is what each view's layout keys on.
+    transcript: transcript_view::Transcript,
 
     agents: AgentManager,
     config: Arc<Config>,
@@ -794,7 +807,7 @@ impl ChatPane {
         )));
         let mut chat = Self {
             goal: goal.to_string(),
-            transcript,
+            transcript: transcript_view::Transcript::new(transcript),
             agents,
             config,
             config_warning,
@@ -887,6 +900,28 @@ impl ChatPane {
     #[cfg(test)]
     pub fn transcript_len(&self) -> usize {
         self.transcript.len()
+    }
+
+    /// Append a finished exchange (a user line, then `agent`'s answer) to
+    /// the transcript, as a turn would leave it. For tests and probes.
+    #[cfg(test)]
+    pub(crate) fn push_exchange_for_test(&mut self, user: &str, agent: &str, body: &str) {
+        self.transcript.push(Entry::User(user.to_string()));
+        self.transcript.push(Entry::Assistant {
+            agent: agent.to_string(),
+            body: body.to_string(),
+            streaming: false,
+            plan: None,
+            turn_id: 0,
+            broadcast_role: None,
+            usage: None,
+        });
+    }
+
+    /// A token from `agent`, as a streaming turn delivers it. For probes.
+    #[cfg(test)]
+    pub(crate) fn stream_token_for_test(&mut self, agent: &str, text: &str) {
+        self.append_token(agent, text);
     }
 
     /// Does any transcript line contain `needle`? For tests.
@@ -1074,21 +1109,27 @@ impl ChatPane {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner)
         };
 
-        let mut lines: Vec<Line<'static>> = Vec::new();
+        // The transcript is laid out once per change and width
+        // (`transcript_view`); only the lines on screen reach ratatui.
+        // What follows it here is this view's own: the goal on an empty
+        // transcript, the queue, the picker - a few lines a frame.
+        let viewport_w = layout[0].width;
+        let viewport_h = layout[0].height;
+        view.layout.update(&self.transcript, viewport_w);
+        let mut tail: Vec<Line<'static>> = Vec::new();
         if self.transcript.is_empty() {
-            lines.push(Line::from(Span::styled(
+            tail.push(Line::from(Span::styled(
                 self.goal.clone(),
                 Style::default().italic().fg(Color::Cyan).dim(),
             )));
         }
-        for entry in &self.transcript {
-            for l in entry_lines(entry) {
-                lines.push(l);
-            }
-        }
         if !view.pending_attachments.is_empty() {
-            let sticky = if view.sticky_attachments { " | sticky" } else { "" };
-            lines.push(Line::from(Span::styled(
+            let sticky = if view.sticky_attachments {
+                " | sticky"
+            } else {
+                ""
+            };
+            tail.push(Line::from(Span::styled(
                 format!(
                     "[{} attachment(s) queued{sticky} - @x or !detach to clear]",
                     view.pending_attachments.len()
@@ -1097,25 +1138,33 @@ impl ChatPane {
             )));
         }
         if view.at_picker_open {
-            lines.push(Line::from(Span::styled(
+            tail.push(Line::from(Span::styled(
                 "@-picker | p=process | @=sticky toggle | x=clear | ?=help | Esc=cancel",
                 Style::default().fg(Color::LightCyan).bold(),
             )));
         }
-        let viewport_w = layout[0].width;
-        let viewport_h = layout[0].height;
-        let total_lines = total_wrapped_height(&lines, viewport_w);
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let tail: Vec<(Line<'static>, usize)> = tail
+            .into_iter()
+            .map(|l| {
+                let h = transcript_view::line_rows(&l, viewport_w);
+                (l, h)
+            })
+            .collect();
+        let total_lines = view.layout.total() + tail.iter().map(|(_, h)| h).sum::<usize>();
         let max_offset = total_lines.saturating_sub(viewport_h as usize);
         if view.auto_follow {
             view.viewport_top = max_offset;
         } else if view.viewport_top > max_offset {
             view.viewport_top = max_offset;
         }
+        let (lines, skip) = view
+            .layout
+            .window(&tail, view.viewport_top, viewport_h as usize);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
         view.last_viewport_height = viewport_h;
         view.last_max_offset = max_offset;
         frame.render_widget(
-            para.scroll((view.viewport_top as u16, 0)),
+            para.scroll((skip.min(u16::MAX as usize) as u16, 0)),
             layout[0],
         );
         if !view.auto_follow && max_offset > view.viewport_top {
@@ -1588,7 +1637,7 @@ impl ChatPane {
         expected: &BTreeSet<String>,
     ) -> Option<(String, f32)> {
         let mut best: Option<(String, f32)> = None;
-        for entry in &self.transcript {
+        for entry in self.transcript.iter() {
             if let Entry::Assistant {
                 agent,
                 turn_id: t,
@@ -5739,28 +5788,6 @@ fn entry_from_saved(s: SavedEntry) -> Entry {
         SavedEntry::System(text) => Entry::System(text),
         SavedEntry::Error(text) => Entry::Error(text),
     }
-}
-
-fn total_wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
-    if width == 0 {
-        return lines.len();
-    }
-    let w = width as usize;
-    lines
-        .iter()
-        .map(|l| {
-            let chars: usize = l
-                .spans
-                .iter()
-                .map(|s| s.content.chars().count())
-                .sum();
-            if chars == 0 {
-                1
-            } else {
-                (chars + w - 1) / w
-            }
-        })
-        .sum()
 }
 
 /// Arg parsing for `!ship`. The user passes either a list of

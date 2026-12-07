@@ -7,7 +7,7 @@
 //! (`EditorState::hidden`); everything else lives here.
 
 use std::collections::BTreeSet;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 
 /// The hidden-row set a [`FoldState`] yields, for hosts that walk visible
 /// rows themselves (the HTTP tab's response view).
@@ -457,11 +457,7 @@ pub fn from_lsp(ranges: &[lsp_types::FoldingRange]) -> Vec<FoldRange> {
 pub fn line_hashes(lines: &Lines) -> Vec<u64> {
     lines
         .iter_row()
-        .map(|r| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            r.hash(&mut h);
-            h.finish()
-        })
+        .map(|r| crate::syntax::hash_chars(r))
         .collect()
 }
 

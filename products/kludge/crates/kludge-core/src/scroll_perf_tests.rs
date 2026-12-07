@@ -36,8 +36,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
-const W: u16 = 200;
-const H: u16 = 50;
+pub(super) const W: u16 = 200;
+pub(super) const H: u16 = 50;
 
 /// A `Write` that counts and drops: the client's terminal.
 struct Sink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -55,34 +55,34 @@ impl std::io::Write for Sink {
 
 /// One key's cost, stage by stage.
 #[derive(Default, Clone, Copy)]
-struct Sample {
-    handle: Duration,
-    poll: Duration,
-    render: Duration,
+pub(super) struct Sample {
+    pub(super) handle: Duration,
+    pub(super) poll: Duration,
+    pub(super) render: Duration,
     /// `Terminal::draw` minus the render: ratatui's diff, the
     /// normalizing pass, the `WireCell` conversion, the skip scan.
-    flush: Duration,
-    encode: Duration,
+    pub(super) flush: Duration,
+    pub(super) encode: Duration,
     /// Socket write to the reader thread's decoded message.
-    socket: Duration,
+    pub(super) socket: Duration,
     /// The client: mirror update + blit (ratatui diff + escape writes).
-    client: Duration,
+    pub(super) client: Duration,
     cells: usize,
     bytes: usize,
     esc: usize,
 }
 
 impl Sample {
-    fn server(&self) -> Duration {
+    pub(super) fn server(&self) -> Duration {
         self.handle + self.poll + self.render + self.flush
     }
-    fn total(&self) -> Duration {
+    pub(super) fn total(&self) -> Duration {
         self.server() + self.encode + self.socket + self.client
     }
 }
 
 /// The server's terminal, the socket pair and the client's mirror.
-struct Pipe {
+pub(super) struct Pipe {
     term: Terminal<NormalizingBackend<WireBackend>>,
     frames: mpsc::Receiver<ServerMsg>,
     sock: UnixStream,
@@ -93,7 +93,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (tx, frames) = mpsc::channel();
         let term = Terminal::new(NormalizingBackend::new(
             WireBackend::new(W, H, tx),
@@ -134,7 +134,7 @@ impl Pipe {
 
     /// One frame through the whole path; the caller already handled the
     /// key and polled.
-    fn frame(&mut self, app: &mut App, s: &mut Sample) {
+    pub(super) fn frame(&mut self, app: &mut App, s: &mut Sample) {
         let t = Instant::now();
         let mut render = Duration::ZERO;
         let mut skip: Vec<(u16, u16)> = Vec::new();
@@ -227,7 +227,7 @@ impl Pipe {
     }
 }
 
-fn key(c: char) -> Event {
+pub(super) fn key(c: char) -> Event {
     let m = if c.is_ascii_uppercase() {
         KeyModifiers::SHIFT
     } else {
@@ -236,12 +236,12 @@ fn key(c: char) -> Event {
     Event::Key(crossterm::event::KeyEvent::new(KeyCode::Char(c), m))
 }
 
-fn code(c: KeyCode) -> Event {
+pub(super) fn code(c: KeyCode) -> Event {
     Event::Key(crossterm::event::KeyEvent::new(c, KeyModifiers::NONE))
 }
 
 /// Handle `ev` and push one frame through the pipe.
-fn step(app: &mut App, pipe: &mut Pipe, ev: &Event) -> Sample {
+pub(super) fn step(app: &mut App, pipe: &mut Pipe, ev: &Event) -> Sample {
     let mut s = Sample::default();
     let t = Instant::now();
     app.handle_event(ev);
@@ -260,13 +260,13 @@ fn quiet(app: &mut App, pipe: &mut Pipe, keys: &str) {
     }
 }
 
-fn pct(v: &[Duration], p: f64) -> Duration {
+pub(super) fn pct(v: &[Duration], p: f64) -> Duration {
     let mut v = v.to_vec();
     v.sort();
     v[((v.len() as f64 - 1.0) * p).round() as usize]
 }
 
-fn ms(d: Duration) -> String {
+pub(super) fn ms(d: Duration) -> String {
     format!("{:.2}", d.as_secs_f64() * 1e3)
 }
 
@@ -295,7 +295,7 @@ fn report(file: &str, scenario: &str, v: &[Sample]) {
 }
 
 /// The three files: the repo's biggest, a mid-size one, a small one.
-fn files() -> Vec<(&'static str, std::path::PathBuf)> {
+pub(super) fn files() -> Vec<(&'static str, std::path::PathBuf)> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let all = [
         ("a", root.join("crates/kludge-tab-http/src/lib.rs")),
@@ -310,7 +310,7 @@ fn files() -> Vec<(&'static str, std::path::PathBuf)> {
 }
 
 /// An `App` with `path` open in the Editor, settled, drawn once.
-fn open(path: &std::path::Path, pipe: &mut Pipe) -> App {
+pub(super) fn open(path: &std::path::Path, pipe: &mut Pipe) -> App {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut app = test_app(test_services(), root);
     app.activate_named("Editor");
@@ -338,7 +338,7 @@ fn open(path: &std::path::Path, pipe: &mut Pipe) -> App {
     app
 }
 
-struct NoTty;
+pub(super) struct NoTty;
 
 impl Frontend for NoTty {
     fn draw(&mut self, _: &mut App) -> std::io::Result<()> {

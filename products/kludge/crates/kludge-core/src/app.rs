@@ -12987,6 +12987,10 @@ mod app_local_chat_tests;
 mod scroll_perf_tests;
 
 #[cfg(test)]
+#[path = "typing_perf_tests.rs"]
+mod typing_perf_tests;
+
+#[cfg(test)]
 #[path = "app_frame_tests.rs"]
 mod app_frame_tests;
 

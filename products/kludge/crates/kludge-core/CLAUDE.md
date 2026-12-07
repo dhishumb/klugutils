@@ -708,6 +708,20 @@ what holds now:
 - The client wakes on a frame (see kludge-ipc, "The client's paint
   loop"); the buffer copies nothing on a key that changes no text
   (kludge-buffer `seen_lines`).
+- **Typing (unreleased): the chat pane never wraps the whole transcript
+  per frame.** `ChatPane::transcript` is a `chat/transcript_view.rs`
+  `Transcript` (derefs to `Vec<Entry>`; every `DerefMut` takes a new
+  process-unique revision), and each `ChatView` keeps a `Layout`: every
+  entry's lines and each line's exact wrapped height
+  (`Paragraph::line_count`, ratatui's `unstable-rendered-line-info`) at
+  that view's width. `render` updates it (nothing when the revision and
+  width did not move; else entries whose lines came out equal keep their
+  heights) and hands ratatui only `Layout::window` - the lines on screen
+  with the scroll inside the first. Keep transcript writes going through
+  the field (a `DerefMut`); a frame must not re-wrap on a key
+  (`typing_perf_tests::a_key_in_the_chat_input_wraps_no_transcript`).
+  Probes: `typing_perf_tests.rs` (`#[ignore]`d `typing_perf_*`, the
+  scroll probe's pipe; numbers in the CHANGELOG's Unreleased).
 
 ## Chat — `@`-picker for ad-hoc context
 
