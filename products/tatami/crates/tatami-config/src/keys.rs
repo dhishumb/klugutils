@@ -475,6 +475,14 @@ pub fn command_words(a: &Action) -> String {
             }
             s
         }
+        Action::RenameMonitor { from, to } => {
+            let mut s = String::from("rename-monitor");
+            for w in [from, to].into_iter().flatten() {
+                s.push(' ');
+                s.push_str(w);
+            }
+            s
+        }
         Action::DeleteWorkspace(None) => "delete-workspace".into(),
         Action::DeleteWorkspace(Some(n)) => format!("delete-workspace {n}"),
         Action::FocusMonitor { target, .. } => format!("focus-monitor {}", mon(target)),

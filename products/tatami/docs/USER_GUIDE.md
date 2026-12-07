@@ -242,7 +242,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+tab` | the previous workspace |
 | `alt+/` | the key help (type to filter) |
 | `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
-| `alt+o` | the desk on the main monitor as an outline, every workspace by name: `↑`/`↓` move (resting on a workspace or a window shows it), `→`/`←` show or hide a monitor's windows, `Enter` shows the workspace or focuses the window, a letter focuses that window, `/` searches; `+` a new workspace, `=` rename one, `-` delete an empty one; `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧Enter` to a workspace picked by name; `Esc` or `alt+o` closes |
+| `alt+o` | the desk on the main monitor as an outline, every workspace by name: `↑`/`↓` move (resting on a workspace or a window shows it), `→`/`←` show or hide a monitor's windows, `Enter` shows the workspace or focuses the window, a letter focuses that window, `/` searches; `ctrl+n` a new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete an empty workspace (`+`, `=`, `-` do the same); `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧Enter` to a workspace picked by name; `Esc` or `alt+o` closes |
 | `alt+w` + | **workspaces**: `h`/`l` previous/next workspace on this monitor, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `c` a new workspace, `r` rename this one, `d` delete this one (when empty) |
 | `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile |
 | `alt+r` + (sticky) | **resize**: `h`/`l` width, `j`/`k` height, `-`/`+` smart (along the container's axis), `=` balance |
@@ -352,9 +352,10 @@ starting with `-`), is said on the sheet, which stays for another try;
 web` makes it with that name at once.
 
 **Rename, delete.** `alt+w` `r` (**Rename workspace…**) asks a new name
-for the workspace the monitor shows; `=` on the overview renames the
-highlighted one. `alt+w` `d` deletes the one shown, `-` on the overview
-the highlighted one, but only when it is empty: a workspace with windows
+for the workspace the monitor shows; `ctrl+r` (or `=`) on the overview
+renames the highlighted one. `alt+w` `d` deletes the one shown, `ctrl+d`
+(or `-`) on the overview the highlighted one, but only when it is empty:
+a workspace with windows
 is refused ("web has 2 windows; move or close them first"), and so is a
 monitor's only workspace. Deleting the one shown puts its monitor back
 on the workspace it showed before. From a shell:
@@ -364,6 +365,28 @@ tatami rename-workspace web             # the one shown on this monitor
 tatami rename-workspace 3 web           # any, by its name
 tatami delete-workspace notes           # an empty one
 tatami list-workspaces --all            # name monitor=N windows=N visible kept
+```
+
+**Name a monitor.** A monitor shows under its own name (`DELL U2720Q`,
+`Built-in Retina Display`) until you give it one: `ctrl+r` (or `=`) on
+its header in the overview asks for it on the sheet (up to 32 letters,
+digits, spaces, `-` or `_`; a name another monitor has is refused there;
+`Enter` on nothing gives it its own name back). The name is used
+wherever the monitor is named: the overview, the menu bar's menu, the
+naming prompts ("on Desk left"), `list-monitors`, and `list-workspaces
+--json` as `monitor_given_name` beside the own `monitor_name`
+(`given_name` beside `name` in `list-monitors --json`). It is kept by
+the monitor's uuid in `monitor-names.json` in the state folder, so it
+survives a restart and an unplug: the monitor has it again when it is
+plugged back in. Two monitors of one model that report the same uuid
+are told apart left to right (`<uuid>#2`), so each can be named, but if
+they swap places their names swap too. From a shell:
+
+```sh
+tatami rename-monitor                       # asks on the sheet, for the focused monitor
+tatami rename-monitor "Desk left"           # the focused monitor
+tatami rename-monitor 2 "Desk right"        # by its number (list-monitors), uuid or name
+tatami rename-monitor "Desk right" ""       # its own name back
 ```
 
 A workspace you made or named stays, empty or not, until you delete it
@@ -482,12 +505,22 @@ resolves it.
 `alt+/` from normal mode (or `tatami keys`) opens the **key help**, the
 layout every klugutils product shares: first what you can type (this
 list's filter, the overview's `/` search, `tatami <command>`), then the
-keys every product has in the same words (help, focus and move
-h/j/k/l, resize, workspace 1-9, fullscreen; only the leader differs, Alt
-here), then tatami's own chords and each mode's keys under its chord.
-It is built from the keymap when it opens, so it lists what is bound.
-Type to filter (every word must match: `move mon` finds the move mode's
-`H J K L`); Backspace edits; `Esc` clears the text, a second `Esc`
+keys every product has in the same words (focus and move h/j/k/l,
+resize, fullscreen; only the leader differs, Alt here), then tatami's
+own: the **basics** first in plain words (move a window to another
+monitor, split, flip, balance sizes, the layouts, float, the window
+and workspace list, new workspace), then the other chords, and each
+mode as one line with its count (`alt+m  move: 9 keys`). It is built
+from the keymap when it opens, so it lists what is bound (a basic with
+no key has no line). Typing searches every key, the modes' included
+(every word must match: `move mon` finds the move mode's `H J K L`),
+so a mode's name lists its keys under it; it also searches the
+overview's own keys ("in the alt+o list": `ctrl+r` rename, `ctrl+n`
+new, `ctrl+d` delete, `⇧Enter` move a window, `/` search…, from the
+table its `?` shows) and the workspace and monitor commands ("in a
+terminal": `tatami rename-monitor`, `rename-workspace`, …), so `rename`,
+`label` or `delete` finds them; Backspace edits; `Esc`
+clears the text and brings the short sheet back, a second `Esc`
 closes; any Alt chord closes it and runs as usual.
 `which_key_delay_ms` under `[general]` changes the delay (0 opens at
 once).
@@ -626,10 +659,15 @@ d        Google Chrome — Docs
 - `→` shows the highlighted monitor's windows, `←` hides them (from one
   of its workspaces or windows too, landing on the header); `Enter` on a
   header toggles it. `1`…`9` expand monitor N and jump to it.
-- `+` makes a workspace on the highlighted monitor (or the highlighted
-  workspace's or window's) and asks its name; `=` renames the
-  highlighted workspace, or the highlighted window's; `-` deletes the
-  highlighted workspace when it is empty (else the menu bar says why).
+- `ctrl+n` makes a workspace on the highlighted monitor (or the
+  highlighted workspace's or window's) and asks its name; `ctrl+r`
+  renames the highlighted workspace (or the highlighted window's), or on
+  a monitor's header names the monitor; `ctrl+d` deletes the highlighted
+  workspace when it is empty (else the menu bar says why). The footer
+  says so. They are ctrl chords because every plain letter but `q` is a
+  window's letter wherever the highlight is (and text while searching,
+  where the ctrl chords still work). `+`, `=` and `-` do the same
+  outside a search, as in 1.11.0.
 - `q` closes the highlighted window (no window gets `q` as its letter;
   while searching, where `q` is text, `⇧⌫` closes). Hold shift to send
   it, the way the chords send the focused one: `⇧←`/`⇧→` to the monitor
@@ -667,7 +705,7 @@ menu lists the same workspaces with window counts.
 From a shell:
 
 ```sh
-tatami list-monitors              # index, uuid, name, frame, which is focused
+tatami list-monitors              # index, uuid, name, frame, the name you gave it, which is focused
 tatami list-workspaces --all      # per monitor: name, window count, visible, focused, kept
 tatami list-windows --all         # every window: handle, app, title, workspace, frame
 tatami list-windows --all --json  # the same with monitor, kind, focus

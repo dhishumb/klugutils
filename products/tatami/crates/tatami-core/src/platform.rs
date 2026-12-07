@@ -260,7 +260,8 @@ pub struct OverlayContent {
     /// How to leave, shown dim on the right (`Esc  back`).
     pub exit_hint: String,
     pub rows: Vec<OverlayRow>,
-    /// At most this many columns (`None`: as many as fit).
+    /// At most this many columns (`None`: as many as fit; for a list, as
+    /// few as hold every row).
     pub columns: Option<usize>,
     /// Description cut-off in characters (`None`: the sheet's default).
     pub max_desc: Option<usize>,

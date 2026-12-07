@@ -316,6 +316,14 @@ pub enum Action {
     /// `delete-workspace [name]`: an empty workspace only (the focused
     /// monitor's shown one without a name).
     DeleteWorkspace(Option<String>),
+    /// `rename-monitor [[monitor] new-name]`: no words asks on the sheet
+    /// for the focused monitor's name; one renames that one; an empty
+    /// name gives the monitor its own name back. `monitor` is its number,
+    /// uuid, given or own name.
+    RenameMonitor {
+        from: Option<String>,
+        to: Option<String>,
+    },
     FocusMonitor {
         target: MonitorTarget,
         wrap: bool,
@@ -653,6 +661,26 @@ impl Action {
                     to: Some(to.clone()),
                 },
                 _ => return Err(usage(cmd, "usage: rename-workspace [[old-name] new-name]")),
+            },
+            "rename-monitor" => match pos.as_slice() {
+                [] => Action::RenameMonitor {
+                    from: None,
+                    to: None,
+                },
+                [to] => Action::RenameMonitor {
+                    from: None,
+                    to: Some(to.clone()),
+                },
+                [from, to] => Action::RenameMonitor {
+                    from: Some(from.clone()),
+                    to: Some(to.clone()),
+                },
+                _ => {
+                    return Err(usage(
+                        cmd,
+                        "usage: rename-monitor [[monitor] new-name] (quote a name with spaces)",
+                    ));
+                }
             },
             "delete-workspace" => Action::DeleteWorkspace(match pos.as_slice() {
                 [] => None,
@@ -1049,6 +1077,29 @@ mod tests {
             Action::DeleteWorkspace(Some("web".into()))
         );
         assert!(Action::parse(&["rename-workspace", "a", "b", "c"]).is_err());
+        // A monitor's name may have spaces (one argument, quoted in a
+        // shell) and may be empty (its own name back).
+        assert_eq!(
+            Action::parse(&["rename-monitor", "2", "Desk left"]).unwrap(),
+            Action::RenameMonitor {
+                from: Some("2".into()),
+                to: Some("Desk left".into())
+            }
+        );
+        assert_eq!(
+            Action::parse(&["rename-monitor", ""]).unwrap(),
+            Action::RenameMonitor {
+                from: None,
+                to: Some(String::new())
+            }
+        );
+        assert_eq!(
+            p("rename-monitor"),
+            Action::RenameMonitor {
+                from: None,
+                to: None
+            }
+        );
         assert!(Action::parse(&["workspace-new", "a", "b"]).is_err());
         assert_eq!(
             p("list-windows --json --all"),

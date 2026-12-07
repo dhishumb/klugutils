@@ -17,7 +17,7 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use slotmap::SlotMap;
@@ -80,6 +80,9 @@ pub enum Outcome {
     /// `info`: run this command (off the main thread) and hand its
     /// output back with `set_info_text`.
     Info(String),
+    /// A monitor was named (`rename-monitor`): every given name, by
+    /// uuid, for the daemon to write (`tatami_state::save_monitor_names`).
+    MonitorNames(BTreeMap<String, String>),
 }
 
 /// The `info` sheet while it is open. Closing it drops the history.
@@ -370,6 +373,10 @@ pub struct Reactor<P: Platform> {
     help_view: Option<crate::help::HelpView>,
     /// A line of text being asked for on the sheet (a profile's name).
     prompt: Option<Prompt>,
+    /// Names given to monitors (`rename-monitor`), by uuid: the identity
+    /// a desk and a restore know a monitor by. Kept while a monitor is
+    /// unplugged, so plugging it back finds its name.
+    monitor_names: BTreeMap<String, String>,
     info: Option<InfoSheet>,
     /// When the info command's run that has not answered yet started.
     /// Kept across a close and reopen: there is one run at a time.
@@ -531,8 +538,10 @@ pub(crate) enum OverviewItem {
     },
 }
 
-/// The overview's keys, listed on `?`.
-const OVERVIEW_KEYS: [(&str, &str); 12] = [
+/// The overview's keys, listed on `?` and in the key help (`alt+/`,
+/// `help::build`), so both say what `overview_key` does. A line reads on
+/// its own: the highlighted line is "this".
+pub(crate) const OVERVIEW_KEYS: [(&str, &str); 13] = [
     ("↑ ↓", "move the highlight"),
     ("→ ←", "show or hide a monitor's windows"),
     ("Enter", "show the workspace, focus the window"),
@@ -540,12 +549,34 @@ const OVERVIEW_KEYS: [(&str, &str); 12] = [
     ("1–9", "open monitor N"),
     ("/", "search windows, workspaces and keys"),
     ("q", "close the window"),
-    ("⇧← ⇧→", "send it to the monitor beside"),
-    ("⇧Enter", "move it to a workspace, by name"),
-    ("+  =", "new workspace here, rename this one"),
-    ("-", "delete this workspace (when empty)"),
+    ("⇧← ⇧→", "send the window to the monitor beside"),
+    ("⇧Enter", "move the window to a workspace, by name"),
+    ("ctrl+n  +", "new workspace on this monitor"),
+    ("ctrl+r  =", "rename (label) this workspace or monitor"),
+    ("ctrl+d  -", "delete this workspace (when empty)"),
     ("Esc", "close"),
 ];
+
+/// The longest name a monitor can be given, in characters.
+const MONITOR_NAME_MAX: usize = 32;
+
+/// A monitor's given name: what the sheet's prompt can type (letters,
+/// digits, spaces, `-`, `_`), at most [`MONITOR_NAME_MAX`]. Empty is
+/// allowed: it gives the monitor its own name back.
+fn check_monitor_name(name: &str) -> Result<(), String> {
+    if name.chars().count() > MONITOR_NAME_MAX {
+        return Err(format!(
+            "a monitor's name is at most {MONITOR_NAME_MAX} characters"
+        ));
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| !(c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')))
+    {
+        return Err(format!("`{c}` cannot be in a monitor's name"));
+    }
+    Ok(())
+}
 
 /// Letters for the overview's windows: `a`…`z` then `A`…`Z`, less `q`,
 /// which closes the highlighted window.
@@ -672,6 +703,7 @@ impl<P: Platform> Reactor<P> {
             overview_help: false,
             help_view: None,
             prompt: None,
+            monitor_names: BTreeMap::new(),
             info: None,
             info_run: None,
             start_at_login: false,
@@ -901,10 +933,18 @@ impl<P: Platform> Reactor<P> {
         {
             return self.prompt_key(keycode, mods, now);
         }
+        // Ctrl and cmd chords go on as usual over the overview, but for
+        // its own ctrl+n / ctrl+r / ctrl+d (workspaces and monitors).
         if self.overview
             && let RawKeyEvent::Down { keycode, mods, .. } = raw
-            && !mods.ctrl
             && !mods.cmd
+            && (!mods.ctrl
+                || (!mods.alt
+                    && !mods.shift
+                    && matches!(
+                        self.p.keyname(keycode),
+                        Some(KeyName::Char('n' | 'r' | 'd'))
+                    )))
         {
             return self.overview_key(keycode, mods, now);
         }
@@ -1395,7 +1435,8 @@ impl<P: Platform> Reactor<P> {
             } else {
                 ""
             };
-            rows.push(MenuItem::header(format!("{}{mark}", info.name)));
+            let label = self.monitor_names.get(&info.uuid).unwrap_or(&info.name);
+            rows.push(MenuItem::header(format!("{label}{mark}")));
             // The row switches the monitor it is listed under, not the
             // focused one: the menu bar is on one monitor and the pointer
             // sits there while the menu is open. Its index is the one
@@ -1530,9 +1571,10 @@ impl<P: Platform> Reactor<P> {
     /// windows, `→` shows the highlighted monitor's windows and `←` hides
     /// them (from a workspace or window too), Enter shows the workspace or
     /// focuses the window (or toggles the monitor); a letter picks its
-    /// window directly, `1`-`9` expand monitor N. `+` makes a workspace on
-    /// the highlighted monitor, `=` renames the highlighted workspace (or
-    /// the window's) and `-` deletes it when empty; `⇧Enter` on a window
+    /// window directly, `1`-`9` expand monitor N. `ctrl+n` (or `+`) makes a
+    /// workspace on the highlighted monitor, `ctrl+r` (`=`) renames the
+    /// highlighted monitor or workspace (or the window's) and `ctrl+d`
+    /// (`-`) deletes the workspace when empty; `⇧Enter` on a window
     /// moves it to a workspace picked by name (`overview_move_key`). `/`
     /// (or space) starts a search over every monitor and over the keymap;
     /// typing filters, Backspace edits, Enter on a key row runs that
@@ -1554,8 +1596,9 @@ impl<P: Platform> Reactor<P> {
             Some(OverviewItem::Window(w)) if mods.shift => Some(w),
             _ => None,
         };
-        // The workspace `=` and `-` act on: the highlighted one, or the
-        // highlighted window's.
+        let ctrl_only = mods.ctrl && !mods.alt && !mods.cmd && !mods.shift;
+        // The workspace a rename or delete acts on: the highlighted one, or
+        // the highlighted window's.
         let on_ws = match current {
             Some(OverviewItem::Workspace(ws)) => Some(ws),
             Some(OverviewItem::Window(w)) => self.wins.get(w).map(|m| m.ws),
@@ -1601,35 +1644,35 @@ impl<P: Platform> Reactor<P> {
                 rebuild(self, here);
                 KeyDisposition::Swallow
             }
-            // `+` (shift and `=`): a new workspace on the highlighted
-            // monitor, named on the sheet.
+            // ctrl+n a new workspace on the highlighted monitor (named on
+            // the sheet), ctrl+r renames the highlighted line (a monitor,
+            // a workspace, or a window's workspace), ctrl+d deletes the
+            // workspace when empty. Ctrl, because every plain letter but
+            // `q` picks a window wherever the highlight is, and while
+            // searching it is text. `+`, `=` and `-` (1.11.0) do the same
+            // outside a search.
+            (_, Some(KeyName::Char('n'))) if ctrl_only => {
+                self.overview_ws_new(current);
+                KeyDisposition::Swallow
+            }
             (false, Some(KeyName::Char('='))) if mods.shift => {
-                let m = self.overview_item_monitor(current);
-                self.overview_leave();
-                if let Err(e) = self.workspace_new(m, None) {
-                    self.flash = Some((e, self.now + FLASH_FOR));
-                    self.status_dirty = true;
-                }
+                self.overview_ws_new(current);
+                KeyDisposition::Swallow
+            }
+            (_, Some(KeyName::Char('r'))) if ctrl_only => {
+                self.overview_rename(current, on_ws);
                 KeyDisposition::Swallow
             }
             (false, Some(KeyName::Char('='))) => {
-                if let Some(ws) = on_ws {
-                    self.overview_leave();
-                    self.rename_prompt(ws);
-                }
+                self.overview_rename(current, on_ws);
+                KeyDisposition::Swallow
+            }
+            (_, Some(KeyName::Char('d'))) if ctrl_only => {
+                self.overview_ws_delete(on_ws);
                 KeyDisposition::Swallow
             }
             (false, Some(KeyName::Char('-'))) => {
-                if let Some(ws) = on_ws {
-                    let m = self.ws_monitor(ws);
-                    match self.workspace_delete(ws) {
-                        Ok(_) => rebuild(self, Some(OverviewItem::Monitor(m))),
-                        Err(e) => {
-                            self.flash = Some((e, self.now + FLASH_FOR));
-                            self.status_dirty = true;
-                        }
-                    }
-                }
+                self.overview_ws_delete(on_ws);
                 KeyDisposition::Swallow
             }
             (false, Some(KeyName::Right)) => {
@@ -1778,6 +1821,43 @@ impl<P: Platform> Reactor<P> {
             (false, _) => {
                 close(self);
                 KeyDisposition::Pass
+            }
+        }
+    }
+
+    /// A new workspace on the monitor of the overview's highlighted line;
+    /// the sheet then asks its name.
+    fn overview_ws_new(&mut self, current: Option<OverviewItem>) {
+        let m = self.overview_item_monitor(current);
+        self.overview_leave();
+        if let Err(e) = self.workspace_new(m, None) {
+            self.flash = Some((e, self.now + FLASH_FOR));
+            self.status_dirty = true;
+        }
+    }
+
+    /// Ask a new name for the highlighted line on the sheet: a monitor's
+    /// header names the monitor, else `ws` (the workspace or the window's).
+    fn overview_rename(&mut self, current: Option<OverviewItem>, ws: Option<WorkspaceId>) {
+        if let Some(OverviewItem::Monitor(m)) = current {
+            self.overview_leave();
+            self.monitor_rename_prompt(m);
+        } else if let Some(ws) = ws {
+            self.overview_leave();
+            self.rename_prompt(ws);
+        }
+    }
+
+    /// Delete `ws` if it may go (empty, not its monitor's only one); the
+    /// refusal is flashed in the menu bar and the list stays.
+    fn overview_ws_delete(&mut self, ws: Option<WorkspaceId>) {
+        let Some(ws) = ws else { return };
+        let m = self.ws_monitor(ws);
+        match self.workspace_delete(ws) {
+            Ok(_) => self.overview_rebuild(Some(OverviewItem::Monitor(m))),
+            Err(e) => {
+                self.flash = Some((e, self.now + FLASH_FOR));
+                self.status_dirty = true;
             }
         }
     }
@@ -2148,7 +2228,22 @@ impl<P: Platform> Reactor<P> {
                     return KeyDisposition::Swallow;
                 };
                 let text = p.text.trim().to_string();
-                if text.is_empty() {
+                // A monitor's name may be emptied (its own name back) and
+                // a bad one is said on the sheet, as a workspace's below.
+                let monitor = (p.command.first().map(String::as_str) == Some("rename-monitor"))
+                    .then(|| p.command.get(1))
+                    .flatten()
+                    .and_then(|u| self.order.iter().copied().find(|&m| self.mon_uuid(m) == *u));
+                if text.is_empty() && monitor.is_none() {
+                    return KeyDisposition::Swallow;
+                }
+                if let Some(m) = monitor
+                    && let Some(e) = self.monitor_name_problem(m, &text)
+                {
+                    if let Some(p) = self.prompt.as_mut() {
+                        p.hint = e;
+                    }
+                    self.set_overlay(OverlayChange::Show(Level::Top));
                     return KeyDisposition::Swallow;
                 }
                 // A workspace's name: a clash or a bad name is said on the
@@ -2251,9 +2346,9 @@ impl<P: Platform> Reactor<P> {
             command: Vec::new(),
         };
         for (i, &m) in self.monitors_left_to_right().iter().enumerate() {
-            let Some(mon) = self.monitors.get(m) else {
+            if !self.monitors.contains_key(m) {
                 continue;
-            };
+            }
             let names: Vec<(WorkspaceId, &str)> = self
                 .model
                 .workspaces_on(m)
@@ -2267,7 +2362,7 @@ impl<P: Platform> Reactor<P> {
             if !rows.is_empty() {
                 rows.push(line(String::new(), true));
             }
-            rows.push(line(format!("  {}  {}", i + 1, mon.info.name), true));
+            rows.push(line(format!("  {}  {}", i + 1, self.mon_label(m)), true));
             for (ws, name) in names {
                 let sel = if items.len() == self.overview_sel {
                     "▶ "
@@ -2283,11 +2378,7 @@ impl<P: Platform> Reactor<P> {
         // monitor, and moves the window there.
         if !typed.is_empty() && items.is_empty() {
             let m = from.map_or(self.focused_monitor, |ws| self.ws_monitor(ws));
-            let mon = self
-                .monitors
-                .get(m)
-                .map(|m| m.info.name.as_str())
-                .unwrap_or("");
+            let mon = self.mon_label(m);
             rows.push(line(
                 match tatami_protocol::check_workspace_name(typed) {
                     Ok(()) => format!("  Enter  new workspace {typed} on {mon}"),
@@ -2326,9 +2417,9 @@ impl<P: Platform> Reactor<P> {
             command,
         };
         for (i, &id) in mons.iter().enumerate() {
-            let Some(mon) = self.monitors.get(id) else {
+            if !self.monitors.contains_key(id) {
                 continue;
-            };
+            }
             let open = searching || self.overview_open.contains(&id);
             let count: usize = self
                 .model
@@ -2366,7 +2457,7 @@ impl<P: Platform> Reactor<P> {
             };
             rows.push(line(
                 if open { "▾" } else { "▸" },
-                format!("{sel}{}  {}{count}{here}", i + 1, mon.info.name),
+                format!("{sel}{}  {}{count}{here}", i + 1, self.mon_label(id)),
                 vec!["overview".into(), (i + 1).to_string()],
                 true,
             ));
@@ -2411,9 +2502,15 @@ impl<P: Platform> Reactor<P> {
                     if let Some(q) = &query
                         && !q.is_empty()
                         && !named
-                        && !format!("{} {} {} {}", m.w.app_name, m.w.title, name, mon.info.name)
-                            .to_lowercase()
-                            .contains(q.as_str())
+                        && !format!(
+                            "{} {} {} {}",
+                            m.w.app_name,
+                            m.w.title,
+                            name,
+                            self.mon_label(id)
+                        )
+                        .to_lowercase()
+                        .contains(q.as_str())
                     {
                         continue;
                     }
@@ -2614,7 +2711,7 @@ impl<P: Platform> Reactor<P> {
         } else if self.overview_help {
             "?  hide keys  ·  Esc  close"
         } else {
-            "?  keys  ·  Esc  close"
+            "ctrl+n new  ctrl+r rename  ctrl+d delete  ·  ?  keys  ·  Esc  close"
         };
         OverlayContent {
             title,
@@ -2776,6 +2873,97 @@ impl<P: Platform> Reactor<P> {
             .unwrap_or_default()
     }
 
+    /// A monitor as it is shown: the name it was given, else its own
+    /// (`DELL U2720Q`). Empty for a monitor that is gone.
+    fn mon_label(&self, m: MonitorId) -> &str {
+        self.monitors.get(m).map_or("", |mon| {
+            self.monitor_names
+                .get(&mon.info.uuid)
+                .map_or(mon.info.name.as_str(), String::as_str)
+        })
+    }
+
+    /// The names given to monitors, by uuid, as the daemon read them from
+    /// its file at start.
+    pub fn set_monitor_names(&mut self, names: BTreeMap<String, String>) {
+        self.monitor_names = names
+            .into_iter()
+            .filter(|(_, n)| check_monitor_name(n).is_ok() && !n.is_empty())
+            .collect();
+        self.status_dirty = true;
+    }
+
+    /// Ask a name for `m` on the sheet.
+    pub(super) fn monitor_rename_prompt(&mut self, m: MonitorId) {
+        let Some(mon) = self.monitors.get(m) else {
+            return;
+        };
+        let uuid = mon.info.uuid.clone();
+        let own = mon.info.name.clone();
+        let label = self.mon_label(m).to_string();
+        self.prompt_show(
+            &format!("Name monitor {label}"),
+            &format!(
+                "up to {MONITOR_NAME_MAX} letters, digits, spaces, - or _; Enter on nothing goes back to {own}; Esc keeps {label}"
+            ),
+            &["rename-monitor", &uuid],
+            false,
+        );
+    }
+
+    /// Why `to` cannot be `m`'s name: not a name, or another monitor's
+    /// (given, or its own while plugged in). Empty is fine: it clears.
+    fn monitor_name_problem(&self, m: MonitorId, to: &str) -> Option<String> {
+        if let Err(e) = check_monitor_name(to) {
+            return Some(e);
+        }
+        if to.is_empty() {
+            return None;
+        }
+        let uuid = self.mon_uuid(m);
+        let low = to.to_lowercase();
+        let given = self
+            .monitor_names
+            .iter()
+            .any(|(u, n)| *u != uuid && n.to_lowercase() == low);
+        let own = self.order.iter().any(|&o| {
+            o != m
+                && self
+                    .monitors
+                    .get(o)
+                    .is_some_and(|mon| mon.info.name.to_lowercase() == low)
+        });
+        (given || own).then(|| format!("another monitor is called {to}"))
+    }
+
+    /// Call `m` `to` from now on; an empty `to` gives it its own name back.
+    pub(super) fn monitor_rename(&mut self, m: MonitorId, to: &str) -> Result<String, String> {
+        let to = to.trim();
+        if let Some(e) = self.monitor_name_problem(m, to) {
+            return Err(e);
+        }
+        let Some(mon) = self.monitors.get(m) else {
+            return Err("no such monitor".into());
+        };
+        let (uuid, own) = (mon.info.uuid.clone(), mon.info.name.clone());
+        let from = self.mon_label(m).to_string();
+        let msg = if to.is_empty() {
+            self.monitor_names.remove(&uuid);
+            format!("monitor {from} is {own} again")
+        } else {
+            self.monitor_names.insert(uuid.clone(), to.to_string());
+            format!("monitor {from} is now {to}")
+        };
+        tracing::info!(uuid = %uuid, from = %from, to = %to, "monitor renamed");
+        self.out
+            .push(Outcome::MonitorNames(self.monitor_names.clone()));
+        self.status_dirty = true;
+        if self.overview {
+            self.overview_redraw();
+        }
+        Ok(msg)
+    }
+
     fn visible_ws(&self, m: MonitorId) -> Option<WorkspaceId> {
         self.model.visible_on(m)
     }
@@ -2865,11 +3053,7 @@ impl<P: Platform> Reactor<P> {
     /// Ask on the sheet for `ws`'s name; Enter runs `rename-workspace`.
     pub(super) fn rename_prompt(&mut self, ws: WorkspaceId) {
         let name = self.ws_name(ws).to_string();
-        let mon = self
-            .monitors
-            .get(self.ws_monitor(ws))
-            .map(|m| m.info.name.clone())
-            .unwrap_or_default();
+        let mon = self.mon_label(self.ws_monitor(ws)).to_string();
         self.prompt_show(
             &format!("Name workspace {name}"),
             &format!(
@@ -2930,11 +3114,7 @@ impl<P: Platform> Reactor<P> {
                 .back_and_forth(m)
                 .or_else(|| self.model.workspaces_on(m).into_iter().find(|&o| o != ws));
             let Some(other) = other else {
-                let mon = self
-                    .monitors
-                    .get(m)
-                    .map(|m| m.info.name.clone())
-                    .unwrap_or_default();
+                let mon = self.mon_label(m);
                 return Err(format!("{name} is the only workspace on {mon}"));
             };
             let sw = self.model.switch(m, other);
