@@ -7,6 +7,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 mod app;
 mod cli;
 mod client;
+mod copy_mode;
 mod follow;
 mod from_script;
 mod heal;

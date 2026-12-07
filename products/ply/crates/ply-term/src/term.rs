@@ -1795,6 +1795,17 @@ impl Term {
             .and_then(|row| row.cells.get(col as usize))
     }
 
+    /// Whether absolute row `abs` soft-wraps onto the next: one line the
+    /// program printed, split only by the width. Copy mode's word and line
+    /// motions run across it and a yank rejoins it.
+    pub fn abs_wrapped(&self, abs: u64) -> bool {
+        let st = &self.state;
+        if abs < st.abs_base && st.mode.contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        st.abs_row(abs).is_some_and(|(_, w)| w)
+    }
+
     /// Scroll so absolute row `abs` is the top of the viewport (clamped to
     /// what exists). Returns true if the viewport moved.
     pub fn scroll_to_abs_row(&mut self, abs: u64) -> bool {

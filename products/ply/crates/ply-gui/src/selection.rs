@@ -112,25 +112,36 @@ impl Selection {
             SelectionMode::Linear => self.ordered(),
         };
         let (_rows, cols) = term.size();
+        // The view's rows as absolute ones, for the wrap flags (the alt
+        // screen's view top can sit above what `cell` shows).
+        let top = term.viewport_top_abs().max(term.abs_rows().0);
         text_between(
             self.mode,
             (start.row as u64, start.col),
             (end.row as u64, end.col),
             cols,
             |row, col| term.cell(row as u16, col),
+            |row| term.abs_wrapped(top + row),
         )
     }
 }
 
 /// The text from `start` to `end` (row, col; in reading order, or the
-/// rectangle's corners for a block), with `cell` reading a row. Rows are
-/// u64 so copy mode can pass absolute rows, which reach past the screen.
+/// rectangle's corners for a block), with `cell` reading a row and
+/// `wrapped` saying whether a row soft-wraps onto the next. Rows are u64
+/// so copy mode can pass absolute rows, which reach past the screen.
+///
+/// A wide character is its first cell; the second adds nothing (it used
+/// to add a space: `中文` came out `中 文`). A soft-wrapped row runs on into
+/// the next with no newline, so a long command line pastes back as the
+/// one line it was.
 pub fn text_between<'a>(
     mode: SelectionMode,
     start: (u64, u16),
     end: (u64, u16),
     cols: u16,
     cell: impl Fn(u64, u16) -> Option<&'a ply_term::Cell>,
+    wrapped: impl Fn(u64) -> bool,
 ) -> String {
     let mut out = String::new();
     for row in start.0..=end.0 {
@@ -146,16 +157,33 @@ pub fn text_between<'a>(
                 (s, e)
             }
         };
-        let mut line = String::new();
+        // Never-written cells are "", so a wrapped row can drop the gap a
+        // wide character left at the edge while keeping typed spaces.
+        let mut cells: Vec<&str> = Vec::new();
         for col in c_start..=c_end {
-            match cell(row, col).map(|c| c.contents()) {
-                Some(c) if !c.is_empty() => line.push_str(c),
-                _ => line.push(' '),
+            match cell(row, col) {
+                Some(c) if c.is_wide_continuation() => {}
+                Some(c) => cells.push(c.contents()),
+                None => cells.push(""),
             }
         }
-        out.push_str(line.trim_end_matches(' '));
-        if row != end.0 {
-            out.push('\n');
+        let joins = mode == SelectionMode::Linear && row != end.0 && wrapped(row);
+        if joins {
+            while cells.last() == Some(&"") {
+                cells.pop();
+            }
+        }
+        let line: String = cells
+            .iter()
+            .map(|c| if c.is_empty() { " " } else { c })
+            .collect();
+        if joins {
+            out.push_str(&line);
+        } else {
+            out.push_str(line.trim_end_matches(' '));
+            if row != end.0 {
+                out.push('\n');
+            }
         }
     }
     out

@@ -67,9 +67,10 @@ Features at a glance:
 - **GPU rendering** — wgpu textured-quad pipeline + glyphon for text,
   parallel row-reshape on a rayon pool. p95 frame time ~60 ms on a
   full 76×302 maximised grid.
-- **Vim-style copy mode** — `⌘g [` enters; `hjkl`/arrows move; `v`
-  linear / `Ctrl+v` block visual; `y` yank; selection-aware actions
-  for delta diffs (`d`) and trash (`t`).
+- **Vim-style copy mode** — `⌘g [` enters; vim motions (`hjkl`,
+  `w b e`, `0 ^ $`, `gg G`, `H M L`, `{ }`, counts) with or without a
+  selection; `v` / `V` / `Ctrl+v` select; `y` yank; selection-aware
+  actions for delta diffs (`d`) and trash (`t`).
 - **Fzf/ripgrep overlays** — `⌘e` file picker, `⌘f` ripgrep (both
   with previews), `⌘:` command palette, `⌘g /` scrollback search.
 - **Shell integration** — automatic for zsh: prompt jumps, copy last
@@ -690,17 +691,25 @@ which-key sheet shows the available chords.
 | Key             | Action                                            |
 | --------------- | ------------------------------------------------- |
 | `hjkl` / arrows | Move (past the screen's edge scrolls)             |
+| `w b e`, `W B E` | Word: next / back / end (`W B E`: split on spaces) |
+| `0` / `^` / `$` | Line start / first non-blank / line end           |
+| `gg` / `G`      | Oldest line of the scrollback / bottom            |
+| `H` / `M` / `L` | Top / middle / bottom of the view                 |
+| `{` / `}`       | Previous / next blank line                        |
 | `Ctrl+u` / `Ctrl+d` | Half page up / down                           |
 | `Ctrl+b` / `Ctrl+f`, `PgUp` / `PgDn` | Page up / down               |
-| `0` / `$`       | Line start / end                                  |
-| `g` / `G`       | Oldest line of the scrollback / bottom            |
-| `v`             | Linear visual                                     |
-| `Ctrl+v`        | Block visual (trims trailing blanks on yank)      |
-| `y`             | Yank to clipboard                                 |
+| `1`-`9`         | Count before a motion (`3j`, `2w`)                |
+| `v` / `V` / `Ctrl+v` | Select characters / lines / a block (again: drop) |
+| `o`             | Swap the selection's ends                         |
+| `y`, `Enter`    | Yank to clipboard and leave                       |
 | `d`             | Stage file path at cursor for delta diff          |
 | `c`             | Cancel diff staging                               |
 | `t`             | `gtrash put` file at cursor                       |
-| `Esc`           | Exit copy mode, back to the live screen           |
+| `Esc`           | Drop the selection; with none, leave              |
+| `q`             | Exit copy mode, back to the live screen           |
+
+The motions work the same with a selection up; the cursor is the end
+that moves.
 
 With a selection live, `⌘i` feeds the selection to the AI sidecar
 as context for your next question.
