@@ -74,6 +74,16 @@ impl DetailState {
         }
     }
 
+    /// Which rows of the key table apply now.
+    pub fn scope(&self) -> crate::keys::Scope {
+        use crate::keys::Scope;
+        match (self.mode, self.edit_mode) {
+            (Mode::View, _) => Scope::View,
+            (Mode::Edit, EditMode::Insert) => Scope::Insert,
+            (Mode::Edit, EditMode::Normal) => Scope::Normal,
+        }
+    }
+
     pub fn move_down(&mut self) {
         if self.cursor + 1 < self.fields.len() {
             self.cursor += 1;
@@ -394,14 +404,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
         }
     }
 
-    let help = match (state.mode, state.edit_mode) {
-        (Mode::View, _) => "e edit  y copy password  Esc back",
-        (Mode::Edit, EditMode::Insert) => "type to edit  Tab/↓ next field  ↑ prev  Esc → NORMAL",
-        (Mode::Edit, EditMode::Normal) => {
-            "i insert  j/k nav  r reveal  g generate  s save  q discard"
-        }
-    };
-    let help_line = state.status.as_deref().unwrap_or(help).to_string();
+    let help_line = state
+        .status
+        .clone()
+        .unwrap_or_else(|| crate::keys::footer(state.scope()));
     let footer = Paragraph::new(help_line).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);
 }

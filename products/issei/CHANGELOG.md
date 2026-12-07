@@ -25,6 +25,10 @@ Project onboarding with the env in the store (part 1). *Upgrading:* nothing to r
 ### Changed
 - Schema v12: `project_onboarding`, `project_envs`, `project_env_vars`, `master_env`, `master_env_projects`, `run_configs`. Nothing existing is changed.
 
+### Changed
+- **`?` shows the keys in the layout every klugutils product shares** (`shared/klug-help`): **Type** first (what you can type into from the tab and the key that opens it: a story's key, the agent's chat, the env filter, a profile name, …), then **Shared keys** (`?`, `1-9`, `[, ]`, `q, ctrl+c`), then **Issei keys**: the tab's own (its status-bar hints, under the tab's name) and the ones every tab has (`h/j/k/l`, arrows, `g G J K`, Esc). It is built each time from the shell's key table (`tui::keys::SHELL_KEYS`, which the status bar reads too) and the tab's hints, so it cannot drift from the keys. Browse's own `?` uses the same layout.
+- **The help filters as you type** (every word must match a row, its group or its section) and **scrolls** with the arrows, PgUp / PgDn and Home / End when it does not fit (it was cut off). Backspace edits the filter, Esc clears it and then closes the help, `?` and Enter close it while the filter is empty. `q` is now filter text inside the help (Ctrl-C still quits).
+
 ## [3.5.0] — 2026-12-05
 
 ### Changed

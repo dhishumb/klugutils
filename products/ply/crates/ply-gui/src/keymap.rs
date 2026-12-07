@@ -239,6 +239,45 @@ impl KeyChord {
         s
     }
 
+    /// Spelled the way keymap files spell it: `cmd+d`, `cmd+shift+p`,
+    /// `ctrl+cmd+f`, `H` (a shifted letter alone is its capital), `left`.
+    /// The help's key column: `klug_help` folds these (`cmd+h/j/k/l`) and
+    /// reads them back, so a test can find every binding in the help.
+    pub fn name(&self) -> String {
+        let key = match self.key {
+            KeyName::Char(c) if self.shift && !(self.ctrl || self.alt || self.cmd) => {
+                return c.to_uppercase().to_string();
+            }
+            KeyName::Char(c) => c.to_string(),
+            KeyName::Enter => "enter".into(),
+            KeyName::Tab => "tab".into(),
+            KeyName::Escape => "esc".into(),
+            KeyName::Space => "space".into(),
+            KeyName::Backspace => "backspace".into(),
+            KeyName::Up => "up".into(),
+            KeyName::Down => "down".into(),
+            KeyName::Left => "left".into(),
+            KeyName::Right => "right".into(),
+            KeyName::PageUp => "pageup".into(),
+            KeyName::PageDown => "pagedown".into(),
+            KeyName::Home => "home".into(),
+            KeyName::End => "end".into(),
+            KeyName::F(n) => format!("f{n}"),
+        };
+        let mut s = String::new();
+        for (on, m) in [
+            (self.ctrl, "ctrl+"),
+            (self.alt, "alt+"),
+            (self.cmd, "cmd+"),
+            (self.shift, "shift+"),
+        ] {
+            if on {
+                s.push_str(m);
+            }
+        }
+        s + &key
+    }
+
     /// Compact display for the which-key sheet and help: `⌘⇧D`, `Ctrl+G`, `Alt+←`.
     pub fn display(&self) -> String {
         let mut s = String::new();
@@ -417,36 +456,25 @@ impl Keymap {
             .map(|c| c.spell())
     }
 
-    /// Sections for the help overlay: every direct chord, then each key
-    /// mode's bindings.
-    pub fn help_sections(&self) -> Vec<(String, Vec<(String, String)>)> {
-        let mut out = vec![("Key bindings".to_string(), self.hints(None))];
-        for m in &self.mode_order {
-            let entry = self
-                .direct
-                .order
-                .iter()
-                .find(|c| {
-                    self.direct
-                        .binds
-                        .get(c)
-                        .map(|a| a.iter().any(|x| matches!(x, Action::Mode(n) if n == m)))
-                        .unwrap_or(false)
-                })
-                .map(|c| format!(" (enter with {})", c.display()))
-                .unwrap_or_default();
-            out.push((format!("{m} mode{entry}"), self.hints(Some(m))));
-        }
-        out
+    /// Every binding of one level (`None` = the direct chords), in
+    /// definition order: what the help (`crate::help`) is built from.
+    pub fn bindings(&self, mode: Option<&str>) -> Vec<(KeyChord, &[Action])> {
+        let map = match mode {
+            None => &self.direct,
+            Some(m) => match self.modes.get(m) {
+                Some(mm) => mm,
+                None => return Vec::new(),
+            },
+        };
+        map.order
+            .iter()
+            .filter_map(|c| map.binds.get(c).map(|a| (*c, a.as_slice())))
+            .collect()
     }
 
-    /// `(chord, label)` pairs for the help overlay and the AI's keymap
-    /// reference: the active mode's binds, or the direct chords.
-    pub fn hints(&self, mode: Option<&str>) -> Vec<(String, String)> {
-        self.entries(mode, false, false)
-            .into_iter()
-            .map(|e| (e.key, e.desc))
-            .collect()
+    /// The key modes, in definition order.
+    pub fn mode_names(&self) -> &[String] {
+        &self.mode_order
     }
 
     /// The which-key panel for one level: what a key does from here,
@@ -490,7 +518,7 @@ impl Keymap {
         Vec::new()
     }
 
-    /// The shared walk behind `hints` and `which_key`: one entry per
+    /// The walk behind `which_key`: one entry per
     /// distinct action, in definition order. `strip_cmd` drops ⌘ from
     /// the displayed chord; `plus_prefix` spells a mode switch `+panes`
     /// instead of `panes mode`.
@@ -984,17 +1012,7 @@ extends = "ply"
         );
         // The generated help lists it under go, and so does the sheet.
         let km = Keymap::preset("ply");
-        let go = km
-            .help_sections()
-            .into_iter()
-            .find(|(t, _)| t.starts_with("go mode"))
-            .expect("go mode section");
-        assert!(
-            go.1.iter()
-                .any(|(k, l)| k.eq_ignore_ascii_case("x") && l == "fix last command"),
-            "{:?}",
-            go.1
-        );
+        assert!(go_row(&km, "x", "fix last command"));
         assert!(
             km.which_key(Some("go"))
                 .iter()
@@ -1020,34 +1038,59 @@ extends = "ply"
                 "{preset}"
             );
         }
-        let go = Keymap::preset("ply")
-            .help_sections()
-            .into_iter()
-            .find(|(t, _)| t.starts_with("go mode"))
-            .expect("go mode section");
+        let km = Keymap::preset("ply");
         for (key, label) in [("r", "command history"), ("d", "recent directories")] {
-            assert!(
-                go.1.iter()
-                    .any(|(k, l)| k.eq_ignore_ascii_case(key) && l == label),
-                "{key}: {:?}",
-                go.1
-            );
+            assert!(go_row(&km, key, label), "{key}");
         }
     }
 
+    /// The help's `go` group has a row `key  label`.
+    fn go_row(km: &Keymap, key: &str, label: &str) -> bool {
+        crate::help::build(km)
+            .rows()
+            .iter()
+            .any(|r| r.group.starts_with("go ") && r.keys == key && r.what == label)
+    }
+
     #[test]
-    fn hints_collapse_aliases_and_hide_back() {
+    fn help_collapses_aliases_and_hides_back() {
+        let rows = |km: &Keymap| -> Vec<(String, String, String)> {
+            crate::help::build(km)
+                .rows()
+                .iter()
+                .map(|r| (r.group.clone(), r.keys.clone(), r.what.clone()))
+                .collect()
+        };
         let km = Keymap::preset("ply");
-        let h = km.hints(None);
-        assert!(h.iter().filter(|(_, l)| l == "open file").count() == 1);
-        // Nine tab chords fold into one chip.
-        assert!(h.iter().any(|(k, l)| k == "⌘1-9" && l == "tab 1-9"));
-        assert!(!h.iter().any(|(_, l)| l == "tab 2"));
-        let h = km.hints(Some("tabs"));
-        assert!(h.iter().any(|(k, l)| k == "1-9" && l == "tab 1-9"));
+        let h = rows(&km);
+        // ⌘e and ⌘g f both open the file picker: one row in each place
+        // (the direct chords, the go group), and the Type row lists both.
+        assert_eq!(
+            h.iter()
+                .filter(|(g, _, w)| g.is_empty() && w == "open file")
+                .count(),
+            0
+        );
+        assert!(h.iter().any(|(_, k, _)| k == "cmd+e, cmd+g f"), "{h:?}");
+        // Nine tab chords fold into one row.
+        assert!(
+            h.iter()
+                .any(|(g, k, w)| g.is_empty() && k == "cmd+1-9" && w == "go to tab 1-9")
+        );
+        assert!(!h.iter().any(|(_, _, w)| w == "tab 2"));
+        assert!(
+            h.iter()
+                .any(|(g, k, w)| g.starts_with("tabs ") && k == "1-9" && w == "go to tab 1-9")
+        );
+        // Esc / Enter → normal is one row, not one per group.
+        assert_eq!(h.iter().filter(|(_, k, _)| k == "esc, enter").count(), 1);
         let km = Keymap::preset("zellij");
-        let h = km.hints(Some("pane"));
-        assert!(h.iter().any(|(k, l)| k == "D" && l == "split ↓"));
+        let h = rows(&km);
+        assert!(
+            h.iter()
+                .any(|(g, k, w)| g.starts_with("pane ") && k == "d" && w == "split ↓"),
+            "{h:?}"
+        );
     }
 
     #[test]
@@ -1127,11 +1170,12 @@ extends = "ply"
         let pos = |k: &str| keys.iter().position(|x| *x == k).unwrap();
         assert!(pos("D") < pos("E") && pos("E") < pos("P") && pos("P") < pos("⇧P"));
         assert!(pos("Z") < pos("←"));
-        // The help overlay keeps its own spelling.
+        // The help spells chords the way keymap files do.
         assert!(
-            km.hints(None)
+            crate::help::build(&km)
+                .rows()
                 .iter()
-                .any(|(k, l)| k == "⌘P" && l == "panes mode")
+                .any(|r| r.keys == "cmd+p" && r.what.starts_with("panes group"))
         );
     }
 

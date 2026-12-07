@@ -478,3 +478,49 @@ pub(crate) fn tables() -> Vec<&'static HelpTable> {
 pub(crate) fn sections() -> Vec<HelpSection> {
     tables().iter().map(|t| t.section()).collect()
 }
+
+/// The title of the `?` modal's **Type** category ([`type_section`]).
+pub(crate) const TYPE_TITLE: &str = "Type";
+
+/// What you can type into, in the order the Type category lists it:
+/// the command palette, the chat input and its `!` commands, the
+/// workspace search, and `/` in the `?` modal itself. Each is a row of
+/// the table that already holds that key - nothing here is worded twice.
+pub(crate) const TYPE_ROWS: &[(&HelpTable, &str)] = &[
+    (&GLOBAL, "F4"),
+    (&GLOBAL, "i / <leader> i"),
+    (&crate::chat::CHAT_COMMANDS, "!help"),
+    (&SEARCH, "<leader> f / F3"),
+    (&SEARCH, "<leader> /"),
+    (&HELP_MODAL, "/"),
+];
+
+/// The `?` modal's **Type** category, right after Here: [`TYPE_ROWS`]
+/// looked up in their tables, the full description, prefixed with the
+/// table's title where that is not [`GLOBAL`] (`Chat commands (!): List
+/// the chat commands ...`). Built once: the rows are `'static` like
+/// every other help row. Not a section of `keys.md` - it repeats rows
+/// that are there already.
+pub(crate) fn type_section() -> HelpSection {
+    static ROWS: std::sync::OnceLock<Vec<(&'static str, &'static str)>> =
+        std::sync::OnceLock::new();
+    let rows = ROWS.get_or_init(|| {
+        TYPE_ROWS
+            .iter()
+            .filter_map(|(table, key)| {
+                let (k, _, full) = table.keys.iter().find(|(k, ..)| k == key)?;
+                // By title: a `const`'s address is not one address.
+                if table.title == GLOBAL.title {
+                    return Some((*k, *full));
+                }
+                let desc: &'static str =
+                    Box::leak(format!("{}: {full}", table.title).into_boxed_str());
+                Some((*k, desc))
+            })
+            .collect()
+    });
+    HelpSection {
+        title: TYPE_TITLE,
+        bindings: rows.clone(),
+    }
+}

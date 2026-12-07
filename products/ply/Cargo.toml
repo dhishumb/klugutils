@@ -20,6 +20,9 @@ ply-term = { path = "crates/ply-term" }
 # Where ply's folder, socket and Keychain account are: ~/.klugutils/data/ply
 # once it exists, else ~/.ply (docs/plans/klug-migrate.md in klugutils).
 klug-paths = { path = "../../shared/klug-paths" }
+# The help's one layout across klugutils products (Type, shared keys,
+# Ply's keys): the ⌘? overlay is built as a `klug_help::Help`.
+klug-help = { path = "../../shared/klug-help" }
 
 # Errors
 anyhow = "1"

@@ -58,6 +58,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # rule for it, and where the
 # recovery recipient is: one copy for every klugutils product.
 klug-paths = { path = "../../shared/klug-paths" }
+# The `?` overlay's layout (Type, Shared keys, Issei keys) and its filter:
+# one copy for every klugutils product (docs/plans/help-across-products.md).
+klug-help = { path = "../../shared/klug-help" }
 # The recovery key: the store key sealed to an age X25519 recipient
 # (`db::recovery`); no plugins, no ssh keys.
 age = { version = "0.12", default-features = false }

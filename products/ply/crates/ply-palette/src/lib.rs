@@ -636,14 +636,16 @@ pub fn split_dir(a: &Action) -> Option<SplitDir> {
 }
 
 /// Every palette command, one per line, for the help overlay and the AI
-/// sidecar's self-knowledge. Keep in step with `parse`.
+/// sidecar's self-knowledge. Keep in step with `parse`. Each line is the
+/// command, two or more spaces, then what it does: `commands` splits on
+/// that gap, so the help can put the two in its columns.
 pub const COMMAND_REFERENCE: &str = "\
 split | sp            split the focused pane downward
 vsplit | vsp          split the focused pane to the right
 new pane              new pane (split right)
 close | x             close the focused pane
-focus left|right|up|down|next
-resize left|right|up|down | grow | shrink
+focus <dir> | next    move focus: left, right, up, down (or h j k l), or the next pane
+resize <dir> | grow | shrink   push the focused pane's divider
 move pane [dir]       swap the pane with its neighbour
 zoom                  toggle zoom of the focused pane
 sync                  toggle synchronized input for the tab
@@ -652,22 +654,22 @@ move pane to          pick a tab of any session; the pane moves there, still run
 float | embed         move the pane into / out of the floating layer
 floating              show / hide the floating layer
 new floating pane     spawn a shell as a float
-move float <dir>, grow float, shrink float
+move float <dir>      nudge a float; grow float / shrink float resize it
 stack | unstack       stack the pane with its sibling / split it back out
 new stacked pane      spawn a shell stacked on the focused pane
 stack next | stack prev   show another member of the stack
-layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
+layout <name> | next  even-horizontal, even-vertical, main-vertical, main-horizontal, tiled; next cycles
 layout master         toggle dwm tiling for the tab: a master pane left, the rest stacked right
 promote | master      make the pane the master (dwm zoom); from the master, the next pane takes over
-masters + | masters - one more / one fewer pane in the master column (dwm's nmaster)
-new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
-rename pane | rename tab <name> | rename session <name>
+masters + | masters -   one more / one fewer pane in the master column (dwm's nmaster)
+tab <n>               go to tab n; also new tab, close tab, next tab, prev tab, move tab left|right
+rename tab|session <name>   rename it; a bare `rename pane` / `rename tab` edits in place
 sessions              the sessions sidebar, searching (Cmd+o)
 new session <name>    create / switch to a session
 copy mode             enter copy mode (vi keys, v / Ctrl+v visual, y yank)
-copy | paste
+copy | paste          the selection to / from the clipboard
 search | find         incremental scrollback search
-scroll up|down|page up|page down|half up|half down|bottom
+scroll <how>          up, down, page up, page down, half up, half down, bottom
 prompt prev | prompt next   jump between shell prompts
 copy output           copy the last command's output
 fix last              ask the AI pane for a corrected version of the last failed command
@@ -697,9 +699,32 @@ unlock                open locked saved sessions: what `ply store unlock` does (
 upgrade               switch the daemon to the newly installed plyd — every shell keeps running
 ";
 
+/// `COMMAND_REFERENCE` as `(command, what it does)` pairs, split at each
+/// line's first gap of two or more spaces.
+pub fn commands() -> impl Iterator<Item = (&'static str, &'static str)> {
+    COMMAND_REFERENCE
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| match l.find("  ") {
+            Some(i) => (l[..i].trim(), l[i..].trim()),
+            None => (l.trim(), ""),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The help shows each command beside its description; a line whose
+    /// gap is a single space would show as one long command with none.
+    #[test]
+    fn every_command_reference_line_has_a_description() {
+        let all: Vec<_> = commands().collect();
+        assert!(all.len() > 40);
+        for (cmd, what) in all {
+            assert!(!cmd.is_empty() && !what.is_empty(), "{cmd:?} {what:?}");
+        }
+    }
 
     #[test]
     fn parses_notify_on_and_off() {

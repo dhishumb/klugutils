@@ -6,6 +6,10 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The `⌘?` help starts with what you can type, and says only what the keys really do.** Before, the palette (`⌘:` / `⌘;`) and the commands it takes were nowhere in the help, so you could use Ply for months without knowing you can type `split`, `tab 3` or `theme nord`; and half of the help was eight hand-written lists that had drifted from the keymap (`⌘p` was still "splits" though it is the panes group). Now the help is the one layout every klugutils product shares, built from the live keymap each time it opens: **Type** first (the palette with every command it takes, the file / ripgrep / session / history / directory / theme finders, this help's own filter), then **Shared keys** in the wording every product uses (help, palette, focus, resize, go to tab 1-9, next / previous tab, fullscreen, close, quit), then **Ply keys**: the other ⌘ chords and each group as its own category (`panes  cmd+p`, `go  cmd+g`, `resize  cmd+p r`, copy mode, search). Chords are spelled the way keymap files spell them (`cmd+h/j/k/l`, `cmd+1-9`), and a long list of chords wraps between chords instead of being cut off. The hand-written lists are gone. The fuzzy search is as before and also matches a group's name (`panes split`); Esc now clears a search before it closes the help. The AI sidecar's keymap reference is the same text. The copy-mode and search sheets spell their keys the same way (`h/j/k/l, left/down/up/right`).
+
 ## [3.20.0] — 2026-12-06
 
 ### Fixed

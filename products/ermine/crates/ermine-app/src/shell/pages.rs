@@ -916,12 +916,21 @@ impl Shell {
         let keys = self
             .first_key("normal", "keys")
             .map_or_else(|| ":keys".to_string(), |k| key_label(&k).to_string());
+        // The `:keys` list as text, in the layout every klugutils product shares.
+        let key_help = ermine_core::help::KeyHelp::build(
+            &self.all_bindings(),
+            &self.core.registry,
+            cfg!(target_os = "macos"),
+        );
         let mut body = format!(
             "<h1>Help</h1><p>Coming from Chrome? <a href=\"ermine://help/guide#coming-from-chrome\">\
              Chrome's shortcuts and Ermine's</a>, and bookmark folders step by step. \
-             <code>{}</code> searches every key by what it does (back, find, copy, folder).</p>\
+             <code>{0}</code> searches every key by what it does (back, find, copy, folder).</p>\
+             <details id=\"keys\"><summary>Every key in effect, as <code>{0}</code> lists \
+             them</summary><pre>{1}</pre></details>\
              <h2 id=\"guides\">Guides</h2>",
-            esc(&keys)
+            esc(&keys),
+            esc(&key_help.help.render(100))
         );
         body.push_str(&rows_html(ermine_core::docs::HELP_PAGES.iter().map(
             |(topic, _, title)| {

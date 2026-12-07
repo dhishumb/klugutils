@@ -1172,11 +1172,18 @@ Contents are rebuilt on every open (`App::open_help`) from, in order:
 the active tab's **`help_here()`** — the focused pane / state's keys with
 full descriptions, titled `Here: <state>` (`Here:
 Profiles list`, `Here: insert mode`), category 0 and so
-**selected on open**; an empty one adds no category — then its
+**selected on open**; an empty one adds no category — then **Type**
+(`global_help::type_section`: what you can type into - the `F4`
+palette, the chat input and `!help`, the workspace search, the help's
+own `/` - each a row of the table that holds it, `TYPE_ROWS`; not in
+`keys.md`, whose rows it repeats), then its
 `hints()` as "<Tab> - most used", `global_help_sections()` and the tab's
 `help_sections()`. `/` search ranks every category, Here included.
-`HelpState::new(here, global, tab, name, hints, ..)`. Test:
+`HelpState::new(here, typing, global, tab, name, hints, ..)`. Test:
 `help::tests::the_here_section_leads_and_is_selected`,
+`help::tests::type_follows_here_and_leads_the_key_tables`,
+`app_help_type_tests` (the order, the rows, the filter, and the picture
+written to `$KLUG_HELP_PICTURES/kludge.txt` when set),
 `picker_tests::help_opens_on_the_here_section` (the HTTP Profiles
 list's row is `Enter app  s http-only  = follow  n new  l edit`), and the
 glyph guard's `help` screen (`Here: browse` on it).

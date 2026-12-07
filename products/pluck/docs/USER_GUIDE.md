@@ -295,7 +295,7 @@ before 3.25.3 keeps your setting.
   in the note editor `Ctrl+Shift+m` is still monospace.)
 - A compact reading view's footer shows its keys in order until they no
   longer fit and ends with `Ctrl+Shift+m more room`; expanded, it has
-  room for all of them. Each view's Help lists them all.
+  room for all of them. The Help view (`Ctrl+/`) lists them all.
 - Secrets are masked as before in both sizes: a multi-line secret is one
   masked block until `Ctrl+e`.
 
@@ -2162,6 +2162,14 @@ differs from macOS:
   paste are X11's).
 
 ## Keybinds
+
+`Ctrl+/` in the panel shows every key below as a list (Help), in the
+layout every klugutils product shares: what you can type first, then the
+shared keys (leader `Ctrl`), then Pluck's keys by view and the global
+hotkeys Settings sets. Type to filter it (each word must match: `copy
+json`); `Esc` clears what you typed, then closes it, and the view under it
+is as you left it. In the note editor `Ctrl+/` stays the editing keys
+sheet. Settings › Help shows the same list.
 
 
 ### Global (work anywhere on the system)

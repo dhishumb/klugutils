@@ -484,6 +484,7 @@ command line.
 | `Ctrl+1`–`Ctrl+9` | panel | Bind the item to slot N |
 | `Ctrl+Backspace` | panel | Delete the item |
 | `Ctrl+,` | panel | Open Settings |
+| `Ctrl+/` | panel | Help: every key above, as rows you filter by typing (`Esc` clears, then closes); the note editor keeps `Ctrl+/` for its editing keys. Also in Settings › Help |
 | `Esc` | panel | Close (in a source opened from the launcher: back). Clicking elsewhere leaves the panel open (3.22.1) |
 | `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was |
 | `Ctrl+Shift+h` | anywhere, only while something is tucked | Bring it back as it was, even after another view opened meanwhile (3.25.3) |

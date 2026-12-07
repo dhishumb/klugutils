@@ -2920,6 +2920,7 @@ impl App {
     fn open_help(&mut self) {
         let mut help = HelpState::new(
             self.here_help(),
+            crate::global_help::type_section(),
             self.global_help(),
             self.tabs[self.active].help_sections(),
             self.tabs[self.active].name(),
@@ -12988,6 +12989,10 @@ mod scroll_perf_tests;
 #[cfg(test)]
 #[path = "app_frame_tests.rs"]
 mod app_frame_tests;
+
+#[cfg(test)]
+#[path = "app_help_type_tests.rs"]
+mod app_help_type_tests;
 
 /// The shipped key reference (`docs/guides/keys.md`, read in by
 /// `help_corpus`) against the one every tab of the default build gives,

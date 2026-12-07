@@ -421,7 +421,7 @@ impl eframe::App for SettingsApp {
                     self.form.artifactory(ui, &mut self.cfg, &mut edits);
                     self.form.browser(ui, &mut self.cfg, &mut edits);
                     settings::appearance(ui, &mut self.cfg, &mut edits);
-                    settings::help(ui);
+                    self.form.help(ui, &self.cfg);
                     self.security.ui(ui);
                     op = self.daemon_section(ui, &v);
                     about_section(ui);

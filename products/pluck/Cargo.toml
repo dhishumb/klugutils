@@ -27,6 +27,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # and extras.toml, the shared recovery.pub) and the Keychain account rule:
 # ~/.klugutils/data/<t>.
 klug-paths = { path = "../../shared/klug-paths" }
+# The one help layout every klugutils product shows (Type, Shared keys,
+# Pluck keys; filtered as you type): the Help view (Ctrl+/) and
+# Settings › Help, built from `keys::KEYS`.
+klug-help = { path = "../../shared/klug-help" }
 raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"

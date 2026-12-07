@@ -43,6 +43,8 @@ libc = "0.2"
 # Where the klugutils products keep their files (~/.klugutils/data/ermine)
 # and the Keychain account rule; one copy for all seven products.
 klug-paths = { path = "../../shared/klug-paths" }
+# The one help layout of the klugutils products (`:keys`).
+klug-help = { path = "../../shared/klug-help" }
 
 [profile.dev]
 opt-level = 1

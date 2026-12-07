@@ -10,6 +10,7 @@ mod client;
 mod follow;
 mod from_script;
 mod heal;
+mod help;
 mod image_pipeline;
 mod input_map;
 mod keymap;

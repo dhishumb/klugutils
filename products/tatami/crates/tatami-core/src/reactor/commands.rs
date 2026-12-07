@@ -295,6 +295,7 @@ impl<P: Platform> Reactor<P> {
             Action::Help => {
                 self.overview = false;
                 let ch = self.keys.pin();
+                self.help_sync();
                 self.set_overlay(ch);
                 ok()
             }

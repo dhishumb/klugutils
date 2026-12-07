@@ -47,7 +47,10 @@ Bookmark folders, step by step:
 ## Things you might be missing
 
 - `:help` opens the help index; `:help :open` or `:help tabs.position` one topic.
-- `<Space>?` (or `F1`) lists every binding, searchable; Enter runs one.
+- `<Space>?` (or `F1`) lists every binding as all klugutils products lay out their help:
+  what you can type first (`:`, `o`, `/`), then the keys they share (help, focus a pane,
+  go to a tab, close, quit), then Ermine's own by mode. Words typed after `:keys` narrow
+  it to the rows with every word; Enter runs one.
 - Wait after a prefix key (`g`, `;`, `<Meta-p>`) and a sheet shows what can follow.
 - `v` starts [caret mode](#caret-mode): select text with the keyboard, `y` copies it.
 - `;p` opens a link in a [pane](#tabs-and-panes) beside the page.

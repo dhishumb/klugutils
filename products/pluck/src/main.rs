@@ -12,6 +12,7 @@ mod editing;
 mod focus;
 mod fullscreen;
 mod ipc;
+mod keys;
 mod launchagent;
 mod log;
 mod migrate;

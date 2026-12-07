@@ -1,6 +1,7 @@
 pub mod detail;
 pub mod first_run;
 pub mod generator;
+pub mod help;
 pub mod list;
 pub mod settings;
 pub mod unlock;

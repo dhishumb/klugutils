@@ -193,7 +193,7 @@ cargo run --release -p ply-gui
    in `~/.ply/config.toml` and relaunch: `Ctrl+p` pane, `Ctrl+t` tab,
    `Ctrl+n` resize, `Ctrl+h` move, `Ctrl+s` scroll, `Ctrl+o` session,
    `Ctrl+g` lock. Presets are TOML files — `ply keymap ply` prints one.
-3. Press **`⌘?`** for the help overlay — the live keymap, per mode.
+3. Press **`⌘?`** for the help overlay — what you can type into (the `⌘:` palette and its commands, the finders) first, then the live keymap, per group; type to filter.
 4. Press **`⌘d`** to split right, **`⌘⇧p`** to split down, move focus
    with **`⌘⇧arrows`** (or `⌘h/j/k/l`), resize with **`⌘arrows`**; `new tab`, `float`, `layout tiled` from the
    **`⌘:`** palette.

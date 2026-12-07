@@ -44,10 +44,11 @@ use crate::sources::tatami::Listing;
 use crate::sources::tatami::Win;
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
-use crate::{Event, focus, notes, paste, terminal};
+use crate::{Event, focus, keys, notes, paste, terminal};
 
 mod editor;
 mod frames;
+mod help;
 mod jsonui;
 mod preview;
 mod repos;
@@ -746,7 +747,7 @@ pub const TUCK_KEY: &str = "Ctrl+Shift+h";
 
 /// A reading view's footer (3.22.0): compact, its keys in their order
 /// while they `fit`, then `Ctrl+Shift+m more room` (the full list is in
-/// each view's Help); expanded, every key and `Ctrl+Shift+m less room`.
+/// the Help view, `Ctrl+/`); expanded, every key and `Ctrl+Shift+m less room`.
 fn fit_footer(text: &str, expanded: bool, fits: impl Fn(&str) -> bool) -> String {
     let keys: Vec<&str> = text.split("   ").filter(|k| !k.is_empty()).collect();
     if expanded {
@@ -985,6 +986,9 @@ pub struct PluckApp {
     /// Jump mode (3.35.0): the main menu lists the jump keys, and a
     /// letter opens its entry.
     jump: bool,
+    /// The Help view (`Ctrl+/`, `app/help.rs`): Pluck's keys over the
+    /// view that was showing, filtered by what is typed. None: closed.
+    help: Option<help::HelpOpen>,
     /// Where Passwords' values go (3.35.0): `paste`'s functions; tests
     /// record them instead of writing the system clipboard.
     pastes: Pastes,
@@ -1145,6 +1149,7 @@ impl PluckApp {
             edit_ui: EditUi::new(),
             menu_note: false,
             jump: false,
+            help: None,
             pastes: Pastes::SYSTEM,
             frame_size: None,
             snap_gen: u64::MAX,
@@ -1230,6 +1235,7 @@ impl PluckApp {
             edit_ui: EditUi::new(),
             menu_note: false,
             jump: false,
+            help: None,
             pastes: Pastes::RECORDED,
             frame_size: None,
             snap_gen: u64::MAX,
@@ -1457,7 +1463,7 @@ impl PluckApp {
     /// The list length the panel sizes for: the editor always takes the
     /// full panel.
     fn list_len(&self, rows: usize) -> usize {
-        if self.in_note() || self.detail.is_some() {
+        if self.in_note() || self.detail.is_some() || self.help.is_some() {
             usize::MAX
         } else {
             rows
@@ -3655,6 +3661,8 @@ impl PluckApp {
         // Every way out of the editor saves it (Esc, Ctrl+Enter, the
         // hotkey again, a handoff to an outside editor).
         self.commit_note();
+        // The Help view is not where the next show starts.
+        self.help = None;
         // A detail's token or secret does not outlive the panel; nor do
         // revealed profile values or a value being typed.
         self.drop_detail();
@@ -6130,6 +6138,16 @@ impl PluckApp {
             }
             return;
         }
+        // The Help view (`Ctrl+/`, `app/help.rs`), over any view but the
+        // note editor, whose `Ctrl+/` is its own editing keys sheet.
+        if self.help.is_some() {
+            self.handle_help_keys(ctx);
+            return;
+        }
+        if !self.in_note() && help::help_key(ctx) {
+            self.open_help();
+            return;
+        }
         // Ctrl+Shift+m (3.22.0): a reading view expanded or compact (in
         // the note editor, which is no reading view, it is monospace).
         if self.reading_kind().is_some()
@@ -6869,6 +6887,11 @@ impl PluckApp {
             ui.label(RichText::new(msg.as_str()).size(11.0).color(pal.fg));
             return;
         }
+        // The Help view's own keys, whatever is under it.
+        if self.help.is_some() {
+            ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
+            return;
+        }
         let clipboard = self.open_source() == Some(SourceId::Clipboard);
         let needs_ax = self.cfg.paste_on_select && !self.accessibility_ok;
         if clipboard && needs_ax && matches!(self.mode, Mode::Search) {
@@ -6934,6 +6957,9 @@ impl PluckApp {
     }
 
     fn view_footer_text(&self) -> String {
+        if self.help.is_some() {
+            return self.help_footer_text();
+        }
         if self.in_note() {
             return self.note_footer_text();
         }
@@ -6999,7 +7025,7 @@ impl PluckApp {
             // A run (3.22.1): it can be put out of the way and keep going
             // (3.25.3: with something set aside, the key goes back to it).
             if self.detail_run && self.aside.is_none() {
-                hints.push(format!("{TUCK_KEY} tuck away"));
+                hints.push(keys::TUCK.hint());
             }
             hints.push(format!("{m}c copy"));
             let src = self.registry.get(d.source);
@@ -7016,9 +7042,9 @@ impl PluckApp {
                 hints.extend(src.map(|s| s.detail_keys(d.id)).unwrap_or_default());
             }
             if !json {
-                hints.push("Left back".into());
+                hints.push(keys::BACK.hint());
             }
-            hints.push("Esc".into());
+            hints.push(keys::ESC.hint());
             return hints.join("   ");
         }
         // A closed store says why on every screen of its data, even when
@@ -7038,7 +7064,7 @@ impl PluckApp {
             return MENU_NOTE.to_string();
         }
         let mut hints: Vec<String> = match self.open_source() {
-            None => vec!["Enter open".into(), format!("{m}, settings")],
+            None => vec![keys::OPEN.hint(), keys::SETTINGS.hint(), keys::HELP.hint()],
             Some(SourceId::Clipboard) => {
                 let enter = if self.cfg.paste_on_select {
                     "paste"
@@ -7054,7 +7080,7 @@ impl PluckApp {
                         format!("Enter {enter}"),
                         format!("{m}o view"),
                         format!("{m}n name"),
-                        format!("{m}, settings"),
+                        keys::SETTINGS.hint(),
                     ]
                 } else {
                     let mut v = vec![
@@ -7075,7 +7101,7 @@ impl PluckApp {
                     {
                         v.push(format!("{m}i import into HTTP"));
                     }
-                    v.push(format!("{m}, settings"));
+                    v.push(keys::SETTINGS.hint());
                     v
                 }
             }
@@ -7195,9 +7221,9 @@ impl PluckApp {
             }
         };
         if self.opened_from_root() || self.depth() > 0 {
-            hints.push("Left back".into());
+            hints.push(keys::BACK.hint());
         }
-        hints.push("Esc".into());
+        hints.push(keys::ESC.hint());
         // 3.32.0: a big level's text on its worker; a level still filling
         // in (Repos' paths).
         if let Some(w) = &self.filter_want {
@@ -8085,12 +8111,15 @@ impl PluckApp {
                 let in_note = self.in_note();
                 let in_form = self.in_form();
                 let in_edit = self.in_edit();
+                let in_help = self.help.is_some();
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(header.shrink2(egui::vec2(PAD, 0.0)))
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        if in_note {
+                        if in_help {
+                            self.draw_help_header(ui, &pal)
+                        } else if in_note {
                             self.draw_note_header(ui, &pal)
                         } else if in_form {
                             self.draw_form_header(ui, &pal)
@@ -8108,7 +8137,10 @@ impl PluckApp {
                 );
                 let clicked = ui
                     .scope_builder(UiBuilder::new().max_rect(list), |ui| {
-                        if in_note {
+                        if in_help {
+                            self.draw_help(ui, &pal);
+                            None
+                        } else if in_note {
                             self.draw_note_body(ui, &pal);
                             None
                         } else if in_form {
@@ -14121,7 +14153,10 @@ mod tests {
         assert!(MENU_NOTE.contains("Settings › Help"));
         app.hide(&ctx);
         app.handle_event(&ctx, crate::Event::ShowMenu);
-        assert_eq!(app.footer_text(), "Enter open   Ctrl+, settings   Esc");
+        assert_eq!(
+            app.footer_text(),
+            "Enter open   Ctrl+, settings   Ctrl+/ help   Esc"
+        );
     }
 
     /// 3.25.3: a run and a text view open compact (3.22.0 opened them

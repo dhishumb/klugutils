@@ -1729,6 +1729,72 @@ fn mode_sheet_title_names_the_path() {
 }
 
 #[test]
+fn alt_slash_opens_the_key_help_typing_filters_and_esc_closes() {
+    const K_SLASH: u16 = 0x2C;
+    const K_ESC: u16 = 0x35;
+    const K_O: u16 = 0x1F;
+    const K_K: u16 = 0x28;
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.focus(h[1]);
+    t.calls();
+    assert_eq!(t.key(down(K_SLASH, alt())), KeyDisposition::Swallow);
+    t.key(RawKeyEvent::Flags {
+        mods: Mods::default(),
+    });
+    t.drain();
+    assert!(t.calls().contains(&FakeCall::Overlay(Some("keys".into()))));
+    let none = Mods::default();
+    for k in [K_W, K_O, K_R, K_K] {
+        assert_eq!(t.key(down(k, none)), KeyDisposition::Swallow);
+    }
+    t.drain();
+    let titles: Vec<String> = t
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            FakeCall::Overlay(Some(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        titles
+            .last()
+            .is_some_and(|s| s.starts_with("keys: work  (")),
+        "{titles:?}"
+    );
+    let view = t.r.help_view.as_ref().unwrap();
+    assert_eq!(view.query, "work");
+    let all = crate::help::content(&view.help, "").rows.len();
+    assert!(view.content().rows.len() < all);
+    // Esc clears the text, a second Esc closes.
+    t.key(down(K_ESC, none));
+    t.drain();
+    assert!(t.calls().contains(&FakeCall::Overlay(Some("keys".into()))));
+    t.key(down(K_ESC, none));
+    t.drain();
+    assert!(t.calls().contains(&FakeCall::Overlay(None)));
+    assert!(t.r.help_view.is_none());
+    // A leader chord closes it and still does its job.
+    t.key(down(K_SLASH, alt()));
+    t.drain();
+    assert!(t.r.help_view.is_some());
+    assert_eq!(t.key(down(K_H, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert!(t.r.help_view.is_none());
+    assert_eq!(t.focused(), Some(h[0]));
+    // `tatami keys` opens it too; alt+/ closes it again.
+    t.ok("keys");
+    assert!(t.r.help_view.is_some());
+    assert_eq!(t.key(down(K_SLASH, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert!(t.r.help_view.is_none());
+    assert!(t.calls().contains(&FakeCall::Overlay(None)));
+}
+
+#[test]
 fn trigger_binding_runs_the_bound_actions() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],

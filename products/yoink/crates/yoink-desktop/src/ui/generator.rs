@@ -150,9 +150,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &GeneratorState) {
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(entropy, chunks[5]);
 
-    let help = state.status.clone().unwrap_or_else(|| {
-        "Tab format  +/- length  Space regenerate  y copy  Esc back".to_string()
-    });
+    let help = state
+        .status
+        .clone()
+        .unwrap_or_else(|| crate::keys::footer(crate::keys::Scope::Generator));
     let footer = Paragraph::new(help).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[6]);
 }

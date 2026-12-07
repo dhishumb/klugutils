@@ -191,7 +191,8 @@ folder; **rename** renames or nests one (`Work` to `Archive/Work`).
 Type the start of a binding (`g`, `;`, `<Meta-p>`) and wait half a second: a sheet lists
 the keys that can follow and what they do. `keyhint.delay` sets the wait,
 `keyhint.blacklist = ["*"]` turns it off. `<Space>?` (or `F1`, `<Meta-?>`) opens the
-searchable list of every binding; Enter runs the selected one.
+searchable list of every binding (what you can type, the shared keys, then each mode's);
+Enter runs the selected one.
 
 ## Things you might be missing
 

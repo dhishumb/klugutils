@@ -141,7 +141,7 @@ Everything is done from inside, with one set of keys everywhere:
 | Space, Enter | toggle, open / do |
 | Esc | back: closes a popup, cancels an edit, else returns to the list on the left |
 | `1`-`9`, `[` `]` | the tab with that number (from anywhere), previous / next tab |
-| `?` `q` | the current tab's keys, quit |
+| `?` `q` | the current tab's keys (type to filter them), quit |
 
 The projects list on the left is a folded tree: `j` / `k` go project
 to project and the tabs follow, `l` on a project opens its apps (and
@@ -167,7 +167,13 @@ fields.
 | **8 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
 | **9 logs** | issei's own log |
 
-`?` shows the keys of the current tab. Plain keys only, no Alt/Ctrl
+`?` shows the keys of the current tab in the layout every klugutils
+product shares: **Type** (what you can type into from here, and the key
+that opens it), **Shared keys** (`?`, `1`-`9`, `[` `]`, `q`), then
+**Issei keys** (this tab's, then the ones every tab has). Type to
+filter it (every word must match), Backspace edits, Esc clears the
+filter and then closes; the arrows and PgUp / PgDn scroll it when it
+does not fit. Plain keys only, no Alt/Ctrl
 chords (except Ctrl-C to quit), so it works under zellij and tmux.
 
 The same things exist as subcommands for scripts and CI-less automation:

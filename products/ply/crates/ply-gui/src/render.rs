@@ -856,12 +856,6 @@ pub struct PaletteOverlay<'a> {
     pub error: Option<&'a str>,
 }
 
-/// One `key: desc` chip of the help overlay.
-pub struct HintChip<'a> {
-    pub key: &'a str,
-    pub desc: &'a str,
-}
-
 /// Cells between two which-key columns.
 const WK_COL_GAP: usize = 3;
 
@@ -898,19 +892,39 @@ pub struct WhichKeyOverlay<'a> {
     pub items: &'a [WhichKeyItem<'a>],
 }
 
-/// Section of the help overlay — a category title plus the chips that live
-/// under it. The app flattens these into `HelpRow`s for the renderer.
-pub struct HelpSection<'a> {
-    pub title: &'a str,
-    pub chips: &'a [HintChip<'a>],
-}
-
-/// One entry in the help sidebar.
+/// One entry in the help sidebar: a section of the help (`Type`, `Shared
+/// keys`, `Ply keys`) or a group in one (`panes  cmd+p`).
 pub struct HelpCategory<'a> {
     pub title: &'a str,
-    /// Matches inside this category for the live query (all chips when
+    /// A group: drawn indented under its section.
+    pub nested: bool,
+    /// Matches inside this category for the live query (all rows when
     /// the query is empty).
     pub count: usize,
+}
+
+impl<'a> HelpCategory<'a> {
+    pub fn of(c: &'a crate::help::Category) -> Self {
+        HelpCategory {
+            title: &c.title,
+            nested: c.nested,
+            count: c.count,
+        }
+    }
+}
+
+impl<'a> HelpRow<'a> {
+    /// A row of the app's `help::view`; `tagged` shows its category (while
+    /// searching, when rows come from every category).
+    pub fn of(r: &'a crate::help::ViewRow, v: &'a crate::help::HelpView, tagged: bool) -> Self {
+        HelpRow {
+            key: &r.key,
+            desc: &r.desc,
+            category: tagged.then(|| v.categories[r.category].title.as_str()),
+            key_hl: &r.key_hl,
+            desc_hl: &r.desc_hl,
+        }
+    }
 }
 
 /// One body row of the help modal, already filtered/ranked by the app.
@@ -3265,207 +3279,16 @@ impl Renderer {
             let card_y = ((self.config.height as f32 - card_h) / 2.0).round();
             let inner_left = card_x + self.padding * 2.0;
             let inner_top = card_y + self.padding * 2.0;
-            // Sidebar: wide enough for the longest title plus a count.
-            let side_cols = h
-                .categories
-                .iter()
-                .map(|c| c.title.chars().count() + 7)
-                .max()
-                .unwrap_or(12)
-                .clamp(12, inner_cols / 3);
-            // " │ " divider between sidebar and body.
-            let body_left_col = side_cols + 3;
-            let body_cols = inner_cols.saturating_sub(body_left_col).max(20);
-
-            // Styles: 0 accent bold (title, section, chord), 2 fg (desc),
-            // 3 dim, 4 fg bold (live query), 5 coral bold (fuzzy hit),
-            // 6 selected sidebar row (fg bold on the accent bar).
-            // Push `s` styled, with the chars at `hl` in the match style.
-            fn push_hl(row: &mut Vec<(String, u8)>, s: &str, style: u8, hl: &[usize]) {
-                if hl.is_empty() {
-                    row.push((s.to_string(), style));
-                    return;
-                }
-                let mut cur = String::new();
-                let mut cur_style = style;
-                for (i, ch) in s.chars().enumerate() {
-                    let st = if hl.binary_search(&i).is_ok() {
-                        5
-                    } else {
-                        style
-                    };
-                    if st != cur_style && !cur.is_empty() {
-                        row.push((std::mem::take(&mut cur), cur_style));
-                    }
-                    cur_style = st;
-                    cur.push(ch);
-                }
-                if !cur.is_empty() {
-                    row.push((cur, cur_style));
-                }
-            }
-            // Word-wrap by cell count (monospace: one char ≈ one cell).
-            // Returns (line, char offset of the line's start in `s`).
-            fn wrap_cols(s: &str, cols: usize) -> Vec<(String, usize)> {
-                let mut out = Vec::new();
-                let mut cur = String::new();
-                let mut cur_len = 0usize;
-                let mut cur_start = 0usize;
-                let mut pos = 0usize;
-                for word in s.split(' ') {
-                    let wl = word.chars().count();
-                    if cur_len > 0 && cur_len + 1 + wl > cols {
-                        out.push((std::mem::take(&mut cur), cur_start));
-                        cur_len = 0;
-                        cur_start = pos;
-                    }
-                    if cur_len > 0 {
-                        cur.push(' ');
-                        cur_len += 1;
-                    }
-                    cur.push_str(word);
-                    cur_len += wl;
-                    pos += wl + 1;
-                }
-                if !cur.is_empty() || out.is_empty() {
-                    out.push((cur, cur_start));
-                }
-                out
-            }
-
-            // ---- Body rows as styled spans (body column only).
-            let mut rows: Vec<Vec<(String, u8)>> = Vec::new();
-            if h.rows.is_empty() {
-                let msg = if searching {
-                    format!("no matches for “{}”", h.query)
-                } else {
-                    "nothing in this category".to_string()
-                };
-                rows.push(vec![(msg, 3)]);
-            }
-            // Truncate `s` to `cols` cells with a trailing ellipsis.
-            fn clip(s: &str, cols: usize) -> String {
-                if s.chars().count() <= cols {
-                    s.to_string()
-                } else {
-                    s.chars()
-                        .take(cols.saturating_sub(1))
-                        .chain(std::iter::once('…'))
-                        .collect()
-                }
-            }
-            // Line range [start, end) of the expanded hit, for the
-            // highlight bar and scroll-follow.
-            let mut sel_lines: (usize, usize) = (0, 0);
-            if searching {
-                // fzf-style: one line per hit — chord, two spaces,
-                // description — clipped to the row, no column alignment
-                // (long recipe labels would otherwise push every
-                // description off the right edge). The category sits in a
-                // fixed-width dim column on the right so tags line up.
-                let tag_cols = h
-                    .categories
-                    .iter()
-                    .map(|c| c.title.chars().count())
-                    .max()
-                    .unwrap_or(0)
-                    .min(body_cols / 3);
-                let text_cols = body_cols.saturating_sub(tag_cols + 2).max(10);
-                let cursor = h.cursor.min(h.rows.len().saturating_sub(1));
-                for (i, r) in h.rows.iter().enumerate() {
-                    let tag = clip(r.category.unwrap_or(""), tag_cols);
-                    if i == cursor {
-                        // Expanded: "▸ chord" on the first line, then the
-                        // full description word-wrapped underneath.
-                        sel_lines.0 = rows.len();
-                        let mut row: Vec<(String, u8)> = Vec::new();
-                        row.push(("▸ ".to_string(), 0));
-                        let key = clip(r.key, text_cols.saturating_sub(2));
-                        push_hl(&mut row, &key, 0, r.key_hl);
-                        let used = 2 + key.chars().count();
-                        let gap = body_cols.saturating_sub(used + tag.chars().count()).max(2);
-                        row.push((" ".repeat(gap), 3));
-                        row.push((tag, 3));
-                        rows.push(row);
-                        for (l, off) in wrap_cols(r.desc, text_cols.saturating_sub(2)) {
-                            let mut row: Vec<(String, u8)> = Vec::new();
-                            row.push(("  ".to_string(), 3));
-                            let hl: Vec<usize> = r
-                                .desc_hl
-                                .iter()
-                                .filter_map(|&i| i.checked_sub(off))
-                                .filter(|&i| i < l.chars().count())
-                                .collect();
-                            push_hl(&mut row, &l, 2, &hl);
-                            rows.push(row);
-                        }
-                        sel_lines.1 = rows.len();
-                        continue;
-                    }
-                    let mut row: Vec<(String, u8)> = Vec::new();
-                    row.push(("  ".to_string(), 3));
-                    let key = clip(r.key, text_cols.saturating_sub(2));
-                    let key_len = key.chars().count();
-                    push_hl(&mut row, &key, 0, r.key_hl);
-                    let rest = text_cols.saturating_sub(key_len + 4);
-                    let mut used = 2 + key_len;
-                    if rest >= 4 {
-                        let desc = clip(r.desc, rest);
-                        row.push(("  ".to_string(), 3));
-                        push_hl(&mut row, &desc, 2, r.desc_hl);
-                        used += 2 + desc.chars().count();
-                    }
-                    let gap = body_cols.saturating_sub(used + tag.chars().count()).max(2);
-                    row.push((" ".repeat(gap), 3));
-                    row.push((tag, 3));
-                    rows.push(row);
-                }
-            } else {
-                // Browse: two aligned columns, descriptions word-wrapped
-                // under their own column.
-                let key_cols = h
-                    .rows
-                    .iter()
-                    .map(|r| r.key.chars().count())
-                    .max()
-                    .unwrap_or(0)
-                    .min(body_cols / 2);
-                let desc_cols = body_cols.saturating_sub(key_cols + 2).max(10);
-                for r in h.rows {
-                    let key = clip(r.key, key_cols);
-                    let pad = key_cols.saturating_sub(key.chars().count());
-                    let lines = wrap_cols(r.desc, desc_cols);
-                    for (i, (l, _)) in lines.iter().enumerate() {
-                        let mut row: Vec<(String, u8)> = Vec::new();
-                        if i == 0 {
-                            row.push((key.clone(), 0));
-                            row.push((" ".repeat(pad + 2), 3));
-                        } else {
-                            row.push((" ".repeat(key_cols + 2), 3));
-                        }
-                        row.push((l.clone(), 2));
-                        rows.push(row);
-                    }
-                }
-            }
-
-            // Clamp the scroll against what fits and publish the bounds.
-            // While searching the scroll follows the cursor instead of the
-            // app's value.
-            let max_scroll = rows.len().saturating_sub(body_rows);
-            let scroll = if searching {
-                let mut sc = self.help_search_scroll;
-                if sel_lines.0 < sc {
-                    sc = sel_lines.0;
-                } else if sel_lines.1 > sc + body_rows {
-                    sc = sel_lines.1.saturating_sub(body_rows);
-                }
-                sc.min(max_scroll)
-            } else {
-                h.scroll.min(max_scroll)
-            };
+            // The text, and where its pieces landed, from the pure
+            // composer the tests read too.
+            let ht = compose_help(h, inner_cols, body_rows, self.help_search_scroll);
+            let side_cols = ht.side_cols;
+            let body_left_col = ht.body_left_col;
+            let body_cols = ht.body_cols;
+            let scroll = ht.scroll;
+            let sel_lines = ht.sel_lines;
             self.help_search_scroll = if searching { scroll } else { 0 };
-            self.help_scroll_max = max_scroll;
+            self.help_scroll_max = ht.max_scroll;
             self.help_page_rows = body_rows;
             self.help_hit_count = if searching { h.rows.len() } else { 0 };
 
@@ -3548,101 +3371,12 @@ impl Renderer {
                 });
             }
 
-            // ---- Text.
-            let pad_between = |left: usize, right: usize| -> String {
-                " ".repeat(inner_cols.saturating_sub(left + right).max(1))
-            };
-            let mut text = String::new();
-            let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
-            let mut push = |s: &str, kind: u8| push_span(s, kind, &mut text, &mut ranges);
-
-            // Row 0: title, entry count on the right.
-            let title = "plyterm help";
-            let count = format!("{} entries", h.total);
-            push(title, 0);
-            push(
-                &pad_between(title.chars().count(), count.chars().count()),
-                3,
-            );
-            push(&count, 3);
-            push("\n", 3);
-            // Row 1: search input with a cursor; hit count on the right while
-            // a query is active.
-            let prompt = " ▸ ";
-            push(prompt, 0);
-            let shown: usize = h.categories.iter().map(|c| c.count).sum();
-            let right = if searching {
-                format!("{shown}/{} ", h.total)
-            } else {
-                String::new()
-            };
-            let left_len = if searching {
-                push(h.query, 4);
-                push("▏", 0);
-                prompt.chars().count() + h.query.chars().count() + 1
-            } else {
-                let placeholder = "type to search (fuzzy, fzf-style)";
-                push(placeholder, 3);
-                prompt.chars().count() + placeholder.chars().count()
-            };
-            push(&pad_between(left_len, right.chars().count()), 3);
-            push(&right, 3);
-            push("\n", 3);
-            push("\n", 3);
-            // Body: sidebar cell | divider | body row, for each body row.
-            for i in 0..body_rows {
-                let mut used = 0usize;
-                if let Some(c) = h.categories.get(i) {
-                    let sel = !searching && i == h.selected;
-                    let title_max = side_cols.saturating_sub(6);
-                    let t: String = if c.title.chars().count() > title_max {
-                        c.title
-                            .chars()
-                            .take(title_max.saturating_sub(1))
-                            .chain(std::iter::once('…'))
-                            .collect()
-                    } else {
-                        c.title.to_string()
-                    };
-                    let n = format!("{}", c.count);
-                    let gap = side_cols.saturating_sub(1 + t.chars().count() + n.chars().count());
-                    let style = if sel {
-                        6
-                    } else if searching && c.count == 0 {
-                        3
-                    } else {
-                        2
-                    };
-                    push(" ", style);
-                    push(&t, style);
-                    push(&" ".repeat(gap), style);
-                    push(&n, if sel { 6 } else { 3 });
-                    used = side_cols;
-                }
-                push(&" ".repeat(side_cols.saturating_sub(used)), 3);
-                push(" │ ", 3);
-                if let Some(row) = rows.get(scroll + i) {
-                    for (s, kind) in row {
-                        push(s, *kind);
-                    }
-                }
-                push("\n", 3);
-            }
-            push("\n", 3);
-            // Footer: key hints left, scroll position right.
-            let hints = if searching {
-                "↑↓ PgUp PgDn move · Backspace edit · Esc close"
-            } else {
-                "↑↓ ←→ Tab category · PgUp PgDn scroll · type to search · Esc close"
-            };
-            let pos = if max_scroll > 0 {
-                format!("{}–{} of {}", scroll + 1, scroll + body_rows, rows.len())
-            } else {
-                String::new()
-            };
-            push(hints, 3);
-            push(&pad_between(hints.chars().count(), pos.chars().count()), 3);
-            push(&pos, 3);
+            // ---- Text (`compose_help`).
+            let HelpText {
+                text,
+                spans: ranges,
+                ..
+            } = ht;
 
             let key_color = Color::rgb(
                 self.theme.border_active[0],
@@ -5451,6 +5185,363 @@ fn compose_sidebar(sb: &SidebarOverlay, cols: usize, lines: usize) -> SidebarTex
         spans,
         select_line,
         caret,
+    }
+}
+
+/// The help card's text for one frame, and where its pieces landed: what
+/// the renderer shapes, and what it lays its rects (selection bars) by.
+#[derive(Debug)]
+struct HelpText {
+    text: String,
+    /// `(range, style)`: 0 accent bold (title, chord), 2 text, 3 dim, 4
+    /// text bold (the query), 5 a fuzzy hit, 6 the selected category.
+    spans: Vec<(std::ops::Range<usize>, u8)>,
+    /// The category column's width, and where the body column starts.
+    side_cols: usize,
+    body_left_col: usize,
+    body_cols: usize,
+    /// First body line shown, and the most it can be.
+    scroll: usize,
+    max_scroll: usize,
+    /// Body lines `[start, end)` of the expanded hit while searching.
+    sel_lines: (usize, usize),
+}
+
+/// Push `s` styled, with the chars at `hl` in the match style.
+fn push_hl(row: &mut Vec<(String, u8)>, s: &str, style: u8, hl: &[usize]) {
+    if hl.is_empty() {
+        row.push((s.to_string(), style));
+        return;
+    }
+    let mut cur = String::new();
+    let mut cur_style = style;
+    for (i, ch) in s.chars().enumerate() {
+        let st = if hl.binary_search(&i).is_ok() {
+            5
+        } else {
+            style
+        };
+        if st != cur_style && !cur.is_empty() {
+            row.push((std::mem::take(&mut cur), cur_style));
+        }
+        cur_style = st;
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        row.push((cur, cur_style));
+    }
+}
+
+/// Word-wrap by cell count (monospace: one char ≈ one cell). Returns
+/// (line, char offset of the line's start in `s`).
+fn wrap_cols(s: &str, cols: usize) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    let mut cur_start = 0usize;
+    let mut pos = 0usize;
+    for word in s.split(' ') {
+        let wl = word.chars().count();
+        if cur_len > 0 && cur_len + 1 + wl > cols {
+            out.push((std::mem::take(&mut cur), cur_start));
+            cur_len = 0;
+            cur_start = pos;
+        }
+        if cur_len > 0 {
+            cur.push(' ');
+            cur_len += 1;
+        }
+        cur.push_str(word);
+        cur_len += wl;
+        pos += wl + 1;
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push((cur, cur_start));
+    }
+    out
+}
+
+/// A key column entry in lines of at most `cols` cells, broken after a
+/// `, ` or a `|` (`cmd+h/j/k/l,` / `cmd+shift+left/down/up/right`); a
+/// piece longer than a line is clipped.
+fn wrap_keys(s: &str, cols: usize) -> Vec<String> {
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        let end = i + c.len_utf8();
+        if c == '|' || (c == ' ' && s[..i].ends_with(',')) {
+            pieces.push(&s[start..end]);
+            start = end;
+        }
+    }
+    pieces.push(&s[start..]);
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for p in pieces {
+        if !cur.is_empty() && cur.trim_end().chars().count() + p.trim_end().chars().count() > cols {
+            out.push(clip_cols(cur.trim_end(), cols));
+            cur.clear();
+        }
+        cur.push_str(p);
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(clip_cols(cur.trim_end(), cols));
+    }
+    out
+}
+
+/// Truncate `s` to `cols` cells with a trailing ellipsis.
+fn clip_cols(s: &str, cols: usize) -> String {
+    if s.chars().count() <= cols {
+        s.to_string()
+    } else {
+        s.chars()
+            .take(cols.saturating_sub(1))
+            .chain(std::iter::once('…'))
+            .collect()
+    }
+}
+
+/// Lay the help card out in `inner_cols` × (`body_rows` + 5): the title
+/// and entry count, the search field, then the category column beside the
+/// body (the selected category's rows, or the ranked hits with the
+/// selected one expanded), then the footer. `search_scroll` is last
+/// frame's scroll while searching, which follows the cursor from there.
+fn compose_help(
+    h: &HelpOverlay,
+    inner_cols: usize,
+    body_rows: usize,
+    search_scroll: usize,
+) -> HelpText {
+    let searching = !h.query.is_empty();
+    let indent = |c: &HelpCategory| if c.nested { 2 } else { 0 };
+    // Category column: wide enough for the longest title plus a count.
+    let side_cols = h
+        .categories
+        .iter()
+        .map(|c| indent(c) + c.title.chars().count() + 7)
+        .max()
+        .unwrap_or(12)
+        .clamp(12, (inner_cols / 3).max(12));
+    // " │ " divider between the category column and the body.
+    let body_left_col = side_cols + 3;
+    let body_cols = inner_cols.saturating_sub(body_left_col).max(20);
+
+    // ---- Body rows as styled spans (body column only).
+    let mut rows: Vec<Vec<(String, u8)>> = Vec::new();
+    if h.rows.is_empty() {
+        let msg = if searching {
+            format!("no matches for “{}”", h.query)
+        } else {
+            "nothing in this category".to_string()
+        };
+        rows.push(vec![(msg, 3)]);
+    }
+    // Line range [start, end) of the expanded hit, for the highlight bar
+    // and scroll-follow.
+    let mut sel_lines: (usize, usize) = (0, 0);
+    if searching {
+        // fzf-style: one line per hit — chord, two spaces, description —
+        // clipped to the row, no column alignment (a long chord would
+        // otherwise push every description off the right edge). The
+        // category sits in a fixed-width dim column on the right so tags
+        // line up.
+        let tag_cols = h
+            .categories
+            .iter()
+            .map(|c| c.title.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(body_cols / 3);
+        let text_cols = body_cols.saturating_sub(tag_cols + 2).max(10);
+        let cursor = h.cursor.min(h.rows.len().saturating_sub(1));
+        for (i, r) in h.rows.iter().enumerate() {
+            let tag = clip_cols(r.category.unwrap_or(""), tag_cols);
+            if i == cursor {
+                // Expanded: "▸ chord" on the first line, then the full
+                // description word-wrapped underneath.
+                sel_lines.0 = rows.len();
+                let mut row: Vec<(String, u8)> = Vec::new();
+                row.push(("▸ ".to_string(), 0));
+                let key = clip_cols(r.key, text_cols.saturating_sub(2));
+                push_hl(&mut row, &key, 0, r.key_hl);
+                let used = 2 + key.chars().count();
+                let gap = body_cols.saturating_sub(used + tag.chars().count()).max(2);
+                row.push((" ".repeat(gap), 3));
+                row.push((tag, 3));
+                rows.push(row);
+                for (l, off) in wrap_cols(r.desc, text_cols.saturating_sub(2)) {
+                    let mut row: Vec<(String, u8)> = Vec::new();
+                    row.push(("  ".to_string(), 3));
+                    let hl: Vec<usize> = r
+                        .desc_hl
+                        .iter()
+                        .filter_map(|&i| i.checked_sub(off))
+                        .filter(|&i| i < l.chars().count())
+                        .collect();
+                    push_hl(&mut row, &l, 2, &hl);
+                    rows.push(row);
+                }
+                sel_lines.1 = rows.len();
+                continue;
+            }
+            let mut row: Vec<(String, u8)> = Vec::new();
+            row.push(("  ".to_string(), 3));
+            let key = clip_cols(r.key, text_cols.saturating_sub(2));
+            let key_len = key.chars().count();
+            push_hl(&mut row, &key, 0, r.key_hl);
+            let rest = text_cols.saturating_sub(key_len + 4);
+            let mut used = 2 + key_len;
+            if rest >= 4 {
+                let desc = clip_cols(r.desc, rest);
+                row.push(("  ".to_string(), 3));
+                push_hl(&mut row, &desc, 2, r.desc_hl);
+                used += 2 + desc.chars().count();
+            }
+            let gap = body_cols.saturating_sub(used + tag.chars().count()).max(2);
+            row.push((" ".repeat(gap), 3));
+            row.push((tag, 3));
+            rows.push(row);
+        }
+    } else {
+        // Browse: two aligned columns, each wrapped in its own column (a
+        // long chord list breaks between its chords).
+        let key_cols = h
+            .rows
+            .iter()
+            .map(|r| r.key.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(body_cols / 2);
+        let desc_cols = body_cols.saturating_sub(key_cols + 2).max(10);
+        for r in h.rows {
+            let keys = wrap_keys(r.key, key_cols);
+            let lines = wrap_cols(r.desc, desc_cols);
+            for i in 0..keys.len().max(lines.len()) {
+                let key = keys.get(i).map_or("", String::as_str);
+                let pad = key_cols.saturating_sub(key.chars().count());
+                let desc = lines.get(i).map_or(String::new(), |(l, _)| l.clone());
+                rows.push(vec![
+                    (key.to_string(), 0),
+                    (" ".repeat(pad + 2), 3),
+                    (desc, 2),
+                ]);
+            }
+        }
+    }
+
+    // Clamp the scroll against what fits. While searching the scroll
+    // follows the cursor instead of the app's value.
+    let max_scroll = rows.len().saturating_sub(body_rows);
+    let scroll = if searching {
+        let mut sc = search_scroll;
+        if sel_lines.0 < sc {
+            sc = sel_lines.0;
+        } else if sel_lines.1 > sc + body_rows {
+            sc = sel_lines.1.saturating_sub(body_rows);
+        }
+        sc.min(max_scroll)
+    } else {
+        h.scroll.min(max_scroll)
+    };
+
+    // ---- Text.
+    let pad_between =
+        |left: usize, right: usize| " ".repeat(inner_cols.saturating_sub(left + right).max(1));
+    let mut text = String::new();
+    let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+    let mut push = |s: &str, kind: u8| push_span(s, kind, &mut text, &mut spans);
+
+    // Row 0: title, entry count on the right.
+    let title = "plyterm help";
+    let count = format!("{} entries", h.total);
+    push(title, 0);
+    push(
+        &pad_between(title.chars().count(), count.chars().count()),
+        3,
+    );
+    push(&count, 3);
+    push("\n", 3);
+    // Row 1: search input with a cursor; hit count on the right while a
+    // query is active.
+    let prompt = " ▸ ";
+    push(prompt, 0);
+    let shown: usize = h.categories.iter().map(|c| c.count).sum();
+    let right = if searching {
+        format!("{shown}/{} ", h.total)
+    } else {
+        String::new()
+    };
+    let left_len = if searching {
+        push(h.query, 4);
+        push("▏", 0);
+        prompt.chars().count() + h.query.chars().count() + 1
+    } else {
+        let placeholder = "type to search (fuzzy, fzf-style)";
+        push(placeholder, 3);
+        prompt.chars().count() + placeholder.chars().count()
+    };
+    push(&pad_between(left_len, right.chars().count()), 3);
+    push(&right, 3);
+    push("\n", 3);
+    push("\n", 3);
+    // Body: category cell | divider | body row, for each body row.
+    for i in 0..body_rows {
+        let mut used = 0usize;
+        if let Some(c) = h.categories.get(i) {
+            let sel = !searching && i == h.selected;
+            let pad = indent(c);
+            let title_max = side_cols.saturating_sub(6 + pad);
+            let t = clip_cols(c.title, title_max);
+            let n = format!("{}", c.count);
+            let gap = side_cols.saturating_sub(1 + pad + t.chars().count() + n.chars().count());
+            let style = if sel {
+                6
+            } else if searching && c.count == 0 {
+                3
+            } else {
+                2
+            };
+            push(&" ".repeat(1 + pad), style);
+            push(&t, style);
+            push(&" ".repeat(gap), style);
+            push(&n, if sel { 6 } else { 3 });
+            used = side_cols;
+        }
+        push(&" ".repeat(side_cols.saturating_sub(used)), 3);
+        push(" │ ", 3);
+        if let Some(row) = rows.get(scroll + i) {
+            for (s, kind) in row {
+                push(s, *kind);
+            }
+        }
+        push("\n", 3);
+    }
+    push("\n", 3);
+    // Footer: key hints left, scroll position right. Esc clears a query
+    // before it closes.
+    let hints = if searching {
+        "↑↓ PgUp PgDn move · Backspace edit · Esc clear"
+    } else {
+        "↑↓ ←→ Tab category · PgUp PgDn scroll · type to search · Esc close"
+    };
+    let pos = if max_scroll > 0 {
+        format!("{}–{} of {}", scroll + 1, scroll + body_rows, rows.len())
+    } else {
+        String::new()
+    };
+    push(hints, 3);
+    push(&pad_between(hints.chars().count(), pos.chars().count()), 3);
+    push(&pos, 3);
+    HelpText {
+        text,
+        spans,
+        side_cols,
+        body_left_col,
+        body_cols,
+        scroll,
+        max_scroll,
+        sel_lines,
     }
 }
 
@@ -7674,6 +7765,150 @@ mod tests {
             }
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label:>22}: {us:7.1} us/row  {stats:?}");
+        }
+    }
+}
+
+/// The ⌘? card as text, without a window: `compose_help` over the help
+/// the live ply preset builds.
+#[cfg(test)]
+mod help_card_tests {
+    use super::*;
+    use crate::help::{HelpView, build, view};
+    use crate::keymap::Keymap;
+
+    /// The card for `v`, at the overlay's widest (110 columns less the
+    /// padding), `rows` of body.
+    fn card(v: &HelpView, query: &str, rows: usize) -> HelpText {
+        let cats: Vec<HelpCategory> = v.categories.iter().map(HelpCategory::of).collect();
+        let body: Vec<HelpRow> = v
+            .rows
+            .iter()
+            .map(|r| HelpRow::of(r, v, !query.is_empty()))
+            .collect();
+        let h = HelpOverlay {
+            query,
+            categories: &cats,
+            selected: v.selected,
+            rows: &body,
+            total: v.total,
+            scroll: 0,
+            cursor: 0,
+        };
+        compose_help(&h, 106, rows, 0)
+    }
+
+    fn lines(t: &HelpText) -> Vec<String> {
+        t.text
+            .split('\n')
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    }
+
+    /// The span style at the first `needle`.
+    fn style_at(t: &HelpText, needle: &str) -> u8 {
+        let at = t.text.find(needle).unwrap();
+        t.spans.iter().find(|(r, _)| r.contains(&at)).unwrap().1
+    }
+
+    #[test]
+    fn the_card_opens_on_what_you_can_type() {
+        let help = build(&Keymap::preset("ply"));
+        let mut m = ply_finder::Finder::new();
+        let v = view(&help, "", 0, &mut m);
+        let t = card(&v, "", 26);
+        let l = lines(&t);
+        assert!(l[0].starts_with("plyterm help"), "{}", l[0]);
+        assert!(l[0].ends_with(&format!("{} entries", v.total)), "{}", l[0]);
+        // The categories down the side: sections, their groups indented.
+        assert!(l[3].starts_with(" Type "), "{}", l[3]);
+        assert!(l[4].starts_with("   palette commands  cmd+:"), "{}", l[4]);
+        assert!(
+            l.iter()
+                .any(|s| s.starts_with(" Shared keys (leader: cmd)"))
+        );
+        assert!(l.iter().any(|s| s.starts_with("   panes  cmd+p")));
+        // The first body row is the palette, its chords in the key style.
+        assert!(l[3].contains("│ cmd+:, cmd+;  "), "{}", l[3]);
+        assert!(l[3].contains("the palette: type a command"), "{}", l[3]);
+        assert_eq!(style_at(&t, "cmd+:, cmd+;"), 0);
+        // The selected category is drawn selected.
+        assert_eq!(style_at(&t, "Type"), 6);
+        assert!(l.last().unwrap().contains("Esc close"));
+    }
+
+    #[test]
+    fn a_long_chord_list_wraps_between_chords() {
+        assert_eq!(
+            wrap_keys("cmd+h/j/k/l, cmd+shift+left/down/up/right", 33),
+            ["cmd+h/j/k/l,", "cmd+shift+left/down/up/right"]
+        );
+        assert_eq!(wrap_keys("cmd+d", 33), ["cmd+d"]);
+        assert_eq!(
+            wrap_keys("diff [staged|<rev>|<a> <b>|<file.patch>]", 20),
+            ["diff [staged|<rev>|", "<a> <b>|", "<file.patch>]"]
+        );
+        // The shared keys' focus row reads whole in the card.
+        let help = build(&Keymap::preset("ply"));
+        let mut m = ply_finder::Finder::new();
+        let shared = view(&help, "", 0, &mut m)
+            .categories
+            .iter()
+            .position(|c| c.title.starts_with("Shared keys"))
+            .unwrap();
+        let t = card(&view(&help, "", shared, &mut m), "", 26);
+        assert!(
+            t.text.contains("cmd+shift+left/down/up/right"),
+            "{}",
+            t.text
+        );
+    }
+
+    #[test]
+    fn a_query_lists_hits_from_every_category_tagged() {
+        let help = build(&Keymap::preset("ply"));
+        let mut m = ply_finder::Finder::new();
+        let v = view(&help, "split", 0, &mut m);
+        let t = card(&v, "split", 26);
+        let l = lines(&t);
+        assert!(l[1].contains("split▏"), "{}", l[1]);
+        // The first hit is expanded under a ▸, with its category on the
+        // right; Esc clears the query first.
+        assert!(l[3].contains("│ ▸ "), "{}", l[3]);
+        assert!(l.iter().any(|s| s.ends_with("panes  cmd+p")), "{l:#?}");
+        assert!(l.last().unwrap().contains("Esc clear"));
+        assert_eq!(style_at(&t, "split▏"), 4);
+    }
+
+    /// The text picture of the whole help, one card per category (and
+    /// one filtered), written where `KLUG_HELP_PICTURES` says for review.
+    #[test]
+    fn help_pictures() {
+        let help = build(&Keymap::preset("ply"));
+        let mut m = ply_finder::Finder::new();
+        let n = view(&help, "", 0, &mut m).categories.len();
+        let mut all = String::new();
+        for c in 0..n {
+            let v = view(&help, "", c, &mut m);
+            // Just tall enough that nothing scrolls: a one-row card's
+            // scroll bound says how many body lines there are.
+            let body = card(&v, "", 1).max_scroll + 1;
+            for l in card(&v, "", body.max(n)).text.lines() {
+                all.push_str(l.trim_end());
+                all.push('\n');
+            }
+            all.push('\n');
+        }
+        let v = view(&help, "tab next", 0, &mut m);
+        let filtered = card(&v, "tab next", 26).text;
+        assert!(all.contains("Ply keys"));
+        assert!(filtered.contains("next / previous tab"));
+        if let Some(dir) = std::env::var_os("KLUG_HELP_PICTURES") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ply.txt"), all).unwrap();
+            let filtered: Vec<&str> = filtered.lines().map(str::trim_end).collect();
+            std::fs::write(dir.join("ply-filtered.txt"), filtered.join("\n") + "\n").unwrap();
         }
     }
 }

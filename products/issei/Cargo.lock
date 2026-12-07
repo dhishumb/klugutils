@@ -1700,6 +1700,7 @@ dependencies = [
  "jiff",
  "keyring",
  "keyring-core",
+ "klug-help",
  "klug-paths",
  "nix 0.31.3",
  "predicates",
@@ -1850,6 +1851,10 @@ checksum = "29fbf4b551298c67925f38cf341a1ada797a75f1837bdf8ae1fc8e2ebc6efb59"
 dependencies = [
  "log",
 ]
+
+[[package]]
+name = "klug-help"
+version = "0.1.0"
 
 [[package]]
 name = "klug-paths"

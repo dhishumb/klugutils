@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+- **`?` shows every key.** On the list, an entry's popup and the edit
+  screen (in NORMAL), `?` opens a help over the screen in the layout all
+  klugutils products share: what you can type (`/` search, an entry's
+  fields, the settings' fields), the shared keys (`?`, `j/k`, Enter,
+  Esc, `q`), then Yoink's keys by screen. Typing filters it, Backspace
+  takes a character back, the arrows scroll, Esc clears the filter and
+  then closes. Where `?` is text (the search, a field in INSERT) it is
+  still text. No other key changed.
+- **The footers come from the same key table as the help**, so neither
+  can drift. A few read slightly differently: `? help` leads where it
+  works, the generator says `+ longer  - shorter`, the popup `y copy
+  password`, the search `ctrl+u clear`.
+
 ## v2.2.0 (2026-12-05)
 
 - **The vault's folder is always `~/.klugutils/data/yoink`.** It was used

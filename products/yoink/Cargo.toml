@@ -52,6 +52,8 @@ yoink-core = { path = "crates/yoink-core" }
 # Where every klugutils product keeps its files: ~/.klugutils/data/yoink once
 # it exists, else ~/.yoink (docs/plans/klug-migrate.md in klugutils).
 klug-paths = { path = "../../shared/klug-paths" }
+# One layout for every product's key help (the TUI's `?` help).
+klug-help = { path = "../../shared/klug-help" }
 
 # Argon2id at the vault's real cost (64 MiB, 3 passes) takes seconds in an
 # unoptimised build; the tests unwrap keys at that cost on purpose, so the

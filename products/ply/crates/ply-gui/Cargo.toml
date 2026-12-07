@@ -28,6 +28,7 @@ ply-palette = { workspace = true }
 ply-finder = { workspace = true }
 ply-config = { workspace = true }
 ply-term = { workspace = true }
+klug-help = { workspace = true }
 vte = { workspace = true }
 # vt100 was replaced by our own ply-term crate.
 base64 = { workspace = true }

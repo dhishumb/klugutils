@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod engine;
 pub mod event;
 pub mod host;
+pub mod keys;
 pub mod msg;
 pub mod overlay;
 pub mod text;
