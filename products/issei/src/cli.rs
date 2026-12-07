@@ -34,13 +34,14 @@ pub enum Command {
         dry_run: bool,
     },
     /// Onboard a project (a repo path, or a stored project's slug): its
-    /// GitHub, whether it is a library, and its folder in the gitops
-    /// repo, whose env values (per environment) go into the store with
-    /// the secrets from its .env. At a terminal, what the flags leave
-    /// open is asked. Run again to change the answers.
+    /// GitHub, whether it is a library, its env file, and its folder in
+    /// the gitops repo (a folder on disk, or the repo's URL: read through
+    /// gh, nothing cloned), whose env values (per environment) go into
+    /// the store with the secrets from its env file. At a terminal, what
+    /// the flags leave open is asked. Run again to change the answers.
     Onboard(OnboardArgs),
-    /// Read an onboarded project's gitops folder again (values change):
-    /// environments and values replaced, secrets kept.
+    /// Read an onboarded project's gitops again (a folder, or the repo
+    /// through gh): environments and values replaced, secrets kept.
     Refresh {
         slug: String,
         /// The report as one JSON object (keys and counts, no values).
@@ -256,12 +257,20 @@ pub struct OnboardArgs {
     /// It has no GitHub.
     #[arg(long)]
     pub no_github: bool,
-    /// Its folder in the gitops repo (holding values.yaml and envs/).
-    #[arg(long, conflicts_with = "no_gitops")]
+    /// Its gitops: a folder (holding values.yaml and envs/), or the
+    /// gitops repo's URL (https://host/org/repo, git@host:org/repo.git,
+    /// org/repo; /tree/<branch>/<folder> or #<folder> names the folder).
+    /// A repo is read from a clone found on disk, else through gh.
+    #[arg(long, conflicts_with = "no_gitops", value_name = "FOLDER|URL")]
     pub gitops: Option<String>,
     /// It has no gitops folder (launches keep issei's own env values).
     #[arg(long)]
     pub no_gitops: bool,
+    /// The env file its secrets are read from, relative to the project
+    /// (`.env.local`, `env/dev.env`, …), or `none`. Default: the one
+    /// chosen before, else the first found (`.env`, `.env.local`, …).
+    #[arg(long, value_name = "PATH|none")]
+    pub env_file: Option<String>,
     /// This project's name for the mapping holding the env values
     /// (default: the gitops-values-key setting, `environmentVars`).
     #[arg(long, value_name = "NAME")]
@@ -674,10 +683,15 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
     } else {
         anyhow::bail!("{}: not a folder or a stored project", a.path);
     };
-    let (root, apps) = match &target {
-        Target::New(d) => (d.root.clone(), d.apps.len()),
-        Target::Stored(p) => (p.root.clone(), p.apps.len()),
+    let (root, app_list, names) = match &target {
+        Target::New(d) => (d.root.clone(), d.apps.clone(), vec![d.name.clone()]),
+        Target::Stored(p) => (
+            p.root.clone(),
+            p.apps.clone(),
+            vec![p.slug.clone(), p.name.clone()],
+        ),
     };
+    let apps = app_list.len();
     let before = match &target {
         Target::Stored(p) => p.id.map(|id| db.onboarding(id)).transpose()?.flatten(),
         Target::New(_) => None,
@@ -719,25 +733,15 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
             None => GithubAnswer::Detect,
         }
     };
-    let gitops = if library || a.no_gitops {
+    // The env file secrets come from.
+    let env_file = if library {
         None
-    } else if let Some(g) = &a.gitops {
-        Some(projenv::absolute(g))
+    } else if let Some(e) = &a.env_file {
+        Some(projenv::env_file_answer(&root, e).map_err(anyhow::Error::msg)?)
     } else if asking {
-        let had = before.as_ref().and_then(|b| b.gitops_path.clone());
-        let q = match &had {
-            Some(h) => format!("its gitops folder [{}] (- for none):", h.display()),
-            None => "its folder in the gitops repo (values.yaml, envs/<env>/…), or Enter for none:"
-                .into(),
-        };
-        let g = ask(&q)?;
-        match (g.as_str(), had) {
-            ("-", _) => None,
-            ("", had) => had,
-            (g, _) => Some(projenv::absolute(g)),
-        }
+        Some(ask_env_file(&root, &app_list, before.as_ref())?)
     } else {
-        before.as_ref().and_then(|b| b.gitops_path.clone())
+        None
     };
     let layout = crate::gitops::LayoutOverride {
         values_key: a.values_key,
@@ -748,12 +752,102 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
         qa_env: a.qa_env,
         prod_env: a.prod_env,
     };
+    // The gitops: a folder, or the repo by its URL.
+    let had = before.as_ref().and_then(|b| b.gitops_text());
+    let typed = if library || a.no_gitops {
+        None
+    } else if let Some(g) = &a.gitops {
+        Some(g.clone())
+    } else if asking {
+        let q = match &had {
+            Some(h) => format!("its gitops: a folder, or the repo's URL [{h}] (- for none):"),
+            None => {
+                "its gitops: a folder, or the repo's URL (values.yaml, envs/<env>/…), or Enter for none:"
+                    .into()
+            }
+        };
+        let g = ask(&q)?;
+        match g.as_str() {
+            "-" => None,
+            "" => had.clone(),
+            g => Some(g.to_string()),
+        }
+    } else {
+        had.clone()
+    };
+    let github_url = match &github {
+        GithubAnswer::Url(u) => Some(u.clone()),
+        GithubAnswer::Detect => detected.clone(),
+        GithubAnswer::No => None,
+    };
+    let stored_id = match &target {
+        Target::Stored(p) => p.id,
+        Target::New(_) => None,
+    };
+    let read_layout = projenv::layout_with(&db, &cfg, stored_id, &layout)?;
+    let ctx = projenv::locate_ctx(&db, &cfg, &root, &names, github_url.as_deref(), read_layout);
+    let gh = crate::gitops::remote::GhCli::find();
+    let mut typed = typed;
+    let located = loop {
+        let Some(t) = typed.as_deref() else {
+            break crate::gitops::locate::Located::Empty;
+        };
+        if !a.json {
+            eprintln!("{}", crate::gitops::locate::working_on(t, &ctx));
+        }
+        let at = crate::gitops::locate::resolve(t, &ctx, &gh).map_err(anyhow::Error::msg)?;
+        let crate::gitops::locate::Located::Choose { where_, options } = &at else {
+            break at;
+        };
+        // Several folders could be it: pick one at a terminal, else
+        // name them with the exact flag.
+        let list: Vec<String> = options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| format!("  {}. {}    --gitops '{}'", i + 1, o.label, o.input))
+            .collect();
+        if asking {
+            eprintln!(
+                "several folders in {where_} hold {}:\n{}",
+                ctx.layout.files_text(),
+                list.join("\n")
+            );
+            let n = ask("which one (its number, or - for none)?")?;
+            if n == "-" {
+                typed = None;
+                continue;
+            }
+            match n
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| options.get(i.wrapping_sub(1)))
+            {
+                Some(o) => typed = Some(o.input.clone()),
+                None => anyhow::bail!("`{n}` is not one of 1-{}", options.len()),
+            }
+            continue;
+        }
+        anyhow::bail!(
+            "several folders in {where_} hold {}; name the project's own with --gitops:\n{}",
+            ctx.layout.files_text(),
+            list.join("\n")
+        );
+    };
+    if !a.json
+        && let crate::gitops::locate::Located::Local { notes, .. } = &located
+    {
+        for n in notes {
+            eprintln!("note: {n}");
+        }
+    }
     let answers = Answers {
         library,
         github,
-        gitops,
+        env_file,
         layout,
-    };
+        ..Answers::default()
+    }
+    .with_located(located);
     let (_, report) = projenv::onboard(&db, &cfg, target, answers)?;
     if a.json {
         print_json(&serde_json::to_value(&report)?);
@@ -765,13 +859,64 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The env file question at a terminal: the files found (the first is
+/// Enter's answer, or the one chosen before), a path, or `-` for none.
+fn ask_env_file(
+    root: &std::path::Path,
+    apps: &[crate::model::App],
+    before: Option<&crate::projenv::Onboarding>,
+) -> anyhow::Result<crate::projenv::EnvFile> {
+    use crate::projenv::{self, EnvFile};
+    let found = crate::detect::env_files(root, apps);
+    let kept = before
+        .map(|b| b.env_file.clone())
+        .filter(|e| *e != EnvFile::Auto);
+    if found.is_empty() {
+        eprintln!("no env file found in {}", root.display());
+    } else {
+        eprintln!("env files found:");
+        for (i, f) in found.iter().enumerate() {
+            eprintln!("  {}. {}", i + 1, f.display());
+        }
+    }
+    loop {
+        let default = match (&kept, found.first()) {
+            (Some(k), _) => k.text(),
+            (None, Some(f)) => f.display().to_string(),
+            (None, None) => "none".into(),
+        };
+        let ans = ask(&format!(
+            "its env file (secrets come from it): a number, a path, or - for none [{default}]:"
+        ))?;
+        if ans.is_empty() {
+            return Ok(match (&kept, found.first()) {
+                (Some(k), _) => k.clone(),
+                (None, Some(f)) => EnvFile::File(f.clone()),
+                (None, None) => EnvFile::None,
+            });
+        }
+        if let Some(f) = ans
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| found.get(i.wrapping_sub(1)))
+        {
+            return Ok(EnvFile::File(f.clone()));
+        }
+        match projenv::env_file_answer(root, &ans) {
+            Ok(e) => return Ok(e),
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+}
+
 fn refresh_cmd(slug: &str, json: bool) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
     let project = db
         .get_project(slug)?
         .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
-    let report = crate::projenv::refresh(&db, &cfg, &project)?;
+    let gh = crate::gitops::remote::GhCli::find();
+    let report = crate::projenv::refresh(&db, &cfg, &project, &gh)?;
     if json {
         print_json(&serde_json::to_value(&report)?);
     } else {

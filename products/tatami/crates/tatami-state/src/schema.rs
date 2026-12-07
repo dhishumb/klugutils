@@ -17,6 +17,11 @@ pub struct SavedState {
     pub model: String,
     #[serde(default)]
     pub focused_monitor: Option<String>,
+    /// `[workspaces] one_window_each` was in force when this was saved:
+    /// a start that finds it in force again does not spread the windows
+    /// (two put side by side on purpose stay so). Absent before 1.13.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_window_each: bool,
     pub monitors: Vec<SavedMonitor>,
 }
 

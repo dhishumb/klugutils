@@ -35,6 +35,14 @@ model = "per-monitor"        # each monitor its own workspaces; "shared" = AeroS
 names = []                   # names for workspaces tatami makes itself, in order; then the lowest free number
 persistent = []              # names kept when empty even if tatami made them
 new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own
+# While the laptop's own screen is the only monitor, every new tiled window
+# opens on a workspace of its own named after its app (chrome, chrome-2)
+# and you are taken there; its last window closing takes you back. Dialogs
+# and floating windows stay put, and a rule's workspace wins. Turning on
+# (start, unplug) spreads the windows already open the same way, except
+# in workspaces you made or named. Plugging a monitor in merges nothing
+# back. "always" on every monitor, "never" leaves it to new_window.
+one_window_each = "laptop"
 # Shared model only, AeroSpace's syntax: pin a workspace to a monitor.
 # [workspaces.monitor-force-assignment]
 # "1" = "main"

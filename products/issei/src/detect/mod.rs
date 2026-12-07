@@ -185,6 +185,140 @@ fn dedup_ids(apps: &mut [App]) {
     }
 }
 
+/// Words that make an env-looking file a sample, a backup or not env
+/// text at all (`.env.example`, `prod.env.bak`, `.env.vault`, issei's
+/// own `.env.issei.bak`).
+const NOT_ENV: &[&str] = &[
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "template",
+    "templates",
+    "tmpl",
+    "tpl",
+    "dist",
+    "default",
+    "defaults",
+    "schema",
+    "vault",
+    "keys",
+    "bak",
+    "backup",
+    "orig",
+    "old",
+    "swp",
+    "save",
+    "issei",
+    "gpg",
+    "enc",
+    "age",
+    "lock",
+    "md",
+    "txt",
+    "sh",
+    "json",
+    "yaml",
+    "yml",
+];
+
+/// How likely a file name is to be a project's own env file: `.env`
+/// (0), `.env.local` (1), another `.env.<name>` naming dev or local (2)
+/// or anything else (3), `<name>.env` likewise (4, 5), `env` (6).
+/// `None` = not one (a sample, a backup, an encrypted vault, `.envrc`).
+pub fn env_file_rank(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    let not = |rest: &str| {
+        rest.split('.')
+            .any(|w| w.is_empty() || NOT_ENV.contains(&w))
+    };
+    let devish = |rest: &str| rest.contains("dev") || rest.contains("local");
+    match lower.as_str() {
+        ".env" => Some(0),
+        ".env.local" => Some(1),
+        "env" => Some(6),
+        _ => {
+            if let Some(rest) = lower.strip_prefix(".env.") {
+                (!not(rest)).then_some(if devish(rest) { 2 } else { 3 })
+            } else if let Some(stem) = lower.strip_suffix(".env")
+                && !stem.starts_with('.')
+                && !stem.is_empty()
+            {
+                (!not(stem)).then_some(if devish(stem) { 4 } else { 5 })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Env files directly in `dir` with their rank.
+fn env_files_in(dir: &Path) -> Vec<(u8, String)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u8, String)> = rd
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| e.metadata().map(|m| m.len() <= 1 << 20).unwrap_or(false))
+        .filter_map(|e| {
+            let n = e.file_name().to_str()?.to_string();
+            env_file_rank(&n).map(|r| (r, n))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The project's own env files (not samples), the likeliest first:
+/// `.env`, `.env.local`, then other `.env.<name>`, `<name>.env` and
+/// `env` files, at the root, in its `env/` and `config/` folders and in
+/// each app's folder. Paths relative to `root`.
+pub fn env_files(root: &Path, apps: &[App]) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = vec![PathBuf::new(), "env".into(), "config".into()];
+    for a in apps {
+        if a.dir.as_os_str() != "." && !places.contains(&a.dir) {
+            places.push(a.dir.clone());
+        }
+    }
+    let mut found: Vec<(u8, usize, PathBuf)> = Vec::new();
+    for (i, place) in places.iter().enumerate() {
+        for (rank, name) in env_files_in(&root.join(place)) {
+            found.push((rank, i, place.join(name)));
+        }
+    }
+    found.sort();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (_, _, p) in found {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// An app's own filled-in env file: its env target, else the likeliest
+/// env file in its folder, then in the folders above it up to the root.
+/// Relative to `root`.
+pub fn own_env_file(root: &Path, app: &App) -> Option<PathBuf> {
+    if root.join(&app.env_target).is_file() {
+        return Some(app.env_target.clone());
+    }
+    let mut dir = root.join(&app.dir);
+    loop {
+        if let Some((_, n)) = env_files_in(&dir).into_iter().next() {
+            return Some(rel(root, &dir.join(n)));
+        }
+        if dir == root {
+            return None;
+        }
+        match dir.parent() {
+            Some(p) if p.starts_with(root) => dir = p.to_path_buf(),
+            _ => return None,
+        }
+    }
+}
+
 /// Find the app's env sample (its own dir first, then up to the root),
 /// read the port key, default port and required keys from it, and fix
 /// the role of kinds that depend on having a port.
@@ -209,20 +343,23 @@ fn attach_sample(root: &Path, app: &mut App, cfg: &Config, notes: &mut Vec<Strin
         }
     }
     let Some(sample) = found else {
-        // No sample, but a filled-in `.env` is as good a list of keys:
-        // onboarding imports it as the local env and seeds the other
-        // envs with its keys, blank.
-        let env_file = root.join(&app.env_target);
-        if env_file.is_file() {
-            let text = std::fs::read_to_string(&env_file).unwrap_or_default();
+        // No sample, but a filled-in env file (`.env`, `.env.local`,
+        // `.env.dev`, …) is as good a list of keys: onboarding imports
+        // it as the local env and seeds the other envs with its keys,
+        // blank.
+        if let Some(own) = own_env_file(root, app) {
+            let text = std::fs::read_to_string(root.join(&own)).unwrap_or_default();
             keys_from_sample(app, &text);
             notes.push(format!(
-                "{}: no env sample; {} is used instead (imported as local, its keys blank in dev / qa / prod)",
+                "{}: no env sample; its env file {} is used instead (imported as local, its keys blank in dev / qa / prod)",
                 app.app_id,
-                app.env_target.display()
+                own.display()
             ));
         } else {
-            notes.push(format!("{}: no env sample found", app.app_id));
+            notes.push(format!(
+                "{}: no env sample and no env file found (onboarding asks for the env file)",
+                app.app_id
+            ));
         }
         finish_role(app);
         return;
@@ -576,6 +713,92 @@ mod tests {
         assert_eq!(e.run[0], "locust", "no pyproject above it → bare locust");
         assert!(e.sample.is_none());
         assert!(d.notes.iter().any(|n| n.contains("no env sample")));
+    }
+
+    #[test]
+    fn env_files_are_found_by_likelihood_and_samples_are_not() {
+        for (n, want) in [
+            (".env", Some(0)),
+            (".env.local", Some(1)),
+            (".ENV.Development", Some(2)),
+            (".env.dev.local", Some(2)),
+            (".env.production", Some(3)),
+            ("local.env", Some(4)),
+            ("prod.env", Some(5)),
+            ("env", Some(6)),
+            (".env.example", None),
+            (".env.sample", None),
+            (".env.template", None),
+            (".env.dist", None),
+            (".env.example.local", None),
+            ("example.env", None),
+            (".env.issei.bak", None),
+            (".env.vault", None),
+            (".envrc", None),
+            (".env.", None),
+            ("environment.ts", None),
+        ] {
+            assert_eq!(env_file_rank(n), want, "{n}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for f in [
+            ".env.example",
+            ".env.prod",
+            "local.env",
+            "env/.env",
+            "svc/.env.local",
+            "svc/.env.sample",
+        ] {
+            let p = r.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "A=1\n").unwrap();
+        }
+        std::fs::create_dir_all(r.join("env.d/.env")).unwrap(); // a folder: never one
+        let apps = vec![App::new("svc", "svc", AppKind::Node)];
+        assert_eq!(
+            env_files(r, &apps),
+            vec![
+                PathBuf::from("env/.env"),
+                PathBuf::from("svc/.env.local"),
+                PathBuf::from(".env.prod"),
+                PathBuf::from("local.env"),
+            ]
+        );
+        // The app's own: its folder first, then up.
+        assert_eq!(
+            own_env_file(r, &apps[0]),
+            Some(PathBuf::from("svc/.env.local"))
+        );
+        let root_app = App::new("web", ".", AppKind::Node);
+        assert_eq!(own_env_file(r, &root_app), Some(PathBuf::from(".env.prod")));
+    }
+
+    #[test]
+    fn an_oddly_named_env_file_gives_the_keys_when_there_is_no_sample() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::write(
+            r.join("package.json"),
+            r#"{"name":"svc-a","scripts":{"dev":"node index.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            r.join(".env.development"),
+            "SVC_A_PORT=4123\nSVC_A_TOKEN=fake-x\n",
+        )
+        .unwrap();
+        let d = scan(r, &Config::default()).unwrap();
+        let a = &d.apps[0];
+        assert_eq!(a.port_key.as_deref(), Some("SVC_A_PORT"));
+        assert_eq!(a.default_port, Some(4123));
+        assert!(
+            d.notes
+                .iter()
+                .any(|n| n.contains("its env file .env.development is used")),
+            "{:?}",
+            d.notes
+        );
     }
 
     #[test]

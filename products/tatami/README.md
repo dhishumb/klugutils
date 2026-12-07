@@ -13,9 +13,12 @@ What it does differently from AeroSpace:
   workspace per monitor, not ten numbered ones. `alt+shift+n` makes
   another on the monitor under the pointer and asks its name (`web`,
   `code`, `mail`); names are unique across the desk, and you switch by
-  name on the `alt+o` overview or in Pluck (there are no `alt+1`…`9`). A
-  rule can tie an app to a workspace: every Chrome window into `web`,
-  quietly. AeroSpace's shared pool is one config line away.
+  name on the `alt+o` overview or in Pluck (there are no `alt+1`…`9`);
+  `alt+shift+m` sends a window to one by name, making it when the name is
+  new. A rule can tie an app to a workspace: every Chrome window into
+  `web` (made by the first), quietly. On the laptop's screen alone every
+  new window gets a workspace of its own, named after its app. AeroSpace's
+  shared pool is one config line away.
 - **plyterm-style keys.** The chord you press is the prefix. One-press
   Alt chords for the every-minute actions, four group chords
   (`alt+w` workspaces, `alt+m` move, `alt+r` resize, `alt+s` service) that
@@ -114,6 +117,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+shift+←/→/↑/↓` | move the window, same as `alt+shift+h/j/k/l` |
 | `alt+v` / `alt+b` | split: the next window opens below / beside the focused one |
 | `alt+shift+n` | a new workspace on this monitor, shown at once; the sheet asks its name |
+| `alt+shift+m` | move this window to a workspace by name and go with it; a name no workspace has makes it |
 | `alt+tab` | workspace back and forth |
 | `alt+f` | fullscreen toggle |
 | `alt+t` | floating / tiling toggle |
@@ -124,7 +128,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+/` | the key help: the basics and one line per mode; typing searches every key, `Esc` closes |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
 | `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `ctrl+n` new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete (empty) (`+` `=` `-` too); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name; `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
-| `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `c` new, `r` rename, `d` delete (empty) |
+| `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `c` new, `r` rename, `d` delete (empty), `s` spread: each window its own workspace |
 | `alt+m` | **move** (sticky): `hjkl` move, `HJKL` move to monitor, `n` swap next |
 | `alt+r` | **resize** (sticky): `h`/`l` width, `j`/`k` height, `-`/`+` smart, `=` balance |
 | `alt+s` | **service**: `r` reload config, `f` flatten, `c` save a profile, `e` enable toggle, `b` balance, `u` hot-swap to the installed build, `q` quit |

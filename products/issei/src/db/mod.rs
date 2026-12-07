@@ -39,7 +39,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 12;
+pub const SCHEMA_VERSION: i32 = 13;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -306,6 +306,19 @@ CREATE TABLE run_configs (
     created_at    TEXT NOT NULL,
     UNIQUE(app_row_id, mode, origin)
 );
+"#,
+    // v13: where a project's gitops came from when it was named by the
+    // repo's URL (host, org/repo, the branch the URL named, the folder in
+    // it; with no gitops_path it is read through gh, nothing cloned), and
+    // the env file its secrets are read from (NULL = not chosen: the
+    // first one found; '' = none). A v12 row keeps its gitops_path and
+    // reads as before.
+    r#"
+ALTER TABLE project_onboarding ADD COLUMN gitops_host TEXT;
+ALTER TABLE project_onboarding ADD COLUMN gitops_repo TEXT;
+ALTER TABLE project_onboarding ADD COLUMN gitops_ref TEXT;
+ALTER TABLE project_onboarding ADD COLUMN gitops_sub TEXT;
+ALTER TABLE project_onboarding ADD COLUMN env_file TEXT;
 "#,
 ];
 
@@ -801,6 +814,13 @@ pub(crate) mod tests {
     pub(crate) const UNDO_V12: &str = "DROP TABLE run_configs; DROP TABLE master_env_projects;
         DROP TABLE master_env; DROP TABLE project_env_vars; DROP TABLE project_envs;
         DROP TABLE project_onboarding;";
+
+    /// What v13 added, dropped (winding a store back to v12).
+    pub(crate) const UNDO_V13: &str = "ALTER TABLE project_onboarding DROP COLUMN gitops_host;
+        ALTER TABLE project_onboarding DROP COLUMN gitops_repo;
+        ALTER TABLE project_onboarding DROP COLUMN gitops_ref;
+        ALTER TABLE project_onboarding DROP COLUMN gitops_sub;
+        ALTER TABLE project_onboarding DROP COLUMN env_file;";
 
     #[test]
     fn now_is_rfc3339_utc_to_the_second() {

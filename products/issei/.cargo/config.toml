@@ -10,6 +10,10 @@ ISSEI_TEST_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
 # not there, and a test that wants the stand-in sets this itself to
 # `<issei> fake kludge`.
 ISSEI_KLUDGE_COMMAND = "issei-no-kludge-under-cargo"
+# A gitops repo named by its URL is read through the user's `gh`
+# (gitops::remote). Under cargo no test reaches GitHub: the command is
+# one that is not there; tests that read a repo use a fake `Gh`.
+ISSEI_GH_COMMAND = "issei-no-gh-under-cargo"
 # The recovery recipient the store key is sealed to on a first open:
 # under cargo a fixture recipient nobody holds the private half of, so
 # no test reads the user's ~/.config/dhishumb/recovery.pub or seals a

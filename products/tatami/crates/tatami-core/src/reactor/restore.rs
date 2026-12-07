@@ -126,9 +126,15 @@ impl<P: Platform> Reactor<P> {
     /// `Outcome::DeskChanged`), windows the layout does not know (opened
     /// since the desk was last used) go to free workspaces as an unplug
     /// spreads them, not all into the visible one.
+    /// With one window each in force (the laptop alone), what the desk
+    /// put together outside workspaces made or named by hand is spread
+    /// again, as the unplug itself spread it.
     pub fn restore_desk(&mut self, saved: SavedState, spread: bool, now: Instant) -> Vec<Outcome> {
         self.now = now;
         self.restore_inner(saved, false, true, spread);
+        if spread && self.one_each_on {
+            self.spread_one_each_all("desk restored");
+        }
         self.finish()
     }
 
@@ -157,6 +163,7 @@ impl<P: Platform> Reactor<P> {
             })
             .collect();
         SavedState {
+            one_window_each: self.one_each_on,
             version: STATE_VERSION,
             saved_at: String::new(),
             model: self.model_name().to_string(),

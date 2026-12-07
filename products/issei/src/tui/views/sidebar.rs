@@ -185,13 +185,13 @@ impl ProjectTab {
                 for n in &report.notes {
                     tracing::info!("{}: {n}", p.slug);
                 }
-                let mut line = format!(
+                let line = format!(
                     "rescanned `{}`: {} app(s), {} env value(s) added",
                     p.slug, report.apps, report.env_rows
                 );
                 let gitops =
                     p.id.and_then(|id| ws.db.onboarding(id).ok().flatten())
-                        .is_some_and(|o| !o.library && o.gitops_path.is_some());
+                        .is_some_and(|o| !o.library && o.gitops().is_some());
                 if gitops {
                     let fresh = ws
                         .db
@@ -199,30 +199,9 @@ impl ProjectTab {
                         .ok()
                         .flatten()
                         .unwrap_or(p.clone());
-                    match crate::projenv::refresh(&ws.db, &cfg, &fresh) {
-                        Ok(r) => {
-                            for l in r.lines() {
-                                tracing::info!("{l}");
-                            }
-                            let changed: usize = r
-                                .diffs
-                                .iter()
-                                .map(|d| d.added.len() + d.removed.len() + d.changed.len())
-                                .sum();
-                            line.push_str(&format!(
-                                "; gitops read again: {} environment(s), {changed} key change(s), {} new secret(s)",
-                                r.envs.len(),
-                                r.secrets_added.len()
-                            ));
-                        }
-                        Err(e) => {
-                            ws.error(format!("{line}; gitops not read: {e:#}"));
-                            let _ = ws.reload();
-                            drop(ws);
-                            self.tx.app(Msg::Reload);
-                            return;
-                        }
-                    }
+                    drop(ws);
+                    refresh_gitops(&self.ws, &self.tx, &fresh, Some(line));
+                    return;
                 }
                 ws.notice(line);
                 let _ = ws.reload();
@@ -610,6 +589,14 @@ impl View<Msg> for ProjectTab {
                 }
                 true
             }
+            Msg::GitopsRead {
+                project_id,
+                prefix,
+                result,
+            } => {
+                gitops_read(&self.ws, &self.tx, *project_id, prefix.as_deref(), result);
+                true
+            }
             Msg::AskPath(initial) => {
                 let tx = self.tx.clone();
                 self.pending = Some(Box::new(
@@ -669,4 +656,128 @@ impl View<Msg> for ProjectTab {
         };
         own || inner
     }
+}
+
+/// The notice after a refresh: `prefix` (the rescan's line) or the
+/// project, then what changed.
+fn refreshed_line(prefix: Option<&str>, slug: &str, r: &crate::projenv::Report) -> String {
+    let changed: usize = r
+        .diffs
+        .iter()
+        .map(|d| d.added.len() + d.removed.len() + d.changed.len())
+        .sum();
+    let what = format!(
+        "{} environment(s), {changed} key change(s), {} new secret(s)",
+        r.envs.len(),
+        r.secrets_added.len()
+    );
+    match prefix {
+        Some(p) => format!("{p}; gitops read again: {what}"),
+        None => format!("`{slug}` read from gitops again: {what}"),
+    }
+}
+
+/// `r` on an onboarded project: read its gitops again. A folder is read
+/// here (local disk, as before); a repo is read through `gh` on a
+/// thread (seconds), which posts [`Msg::GitopsRead`] for the primary
+/// projects sidebar to store. `prefix`: the rescan's line, said first.
+pub(crate) fn refresh_gitops(
+    ws: &Shared,
+    tx: &UiSender<Msg>,
+    project: &crate::model::Project,
+    prefix: Option<String>,
+) {
+    let mut w = ws.borrow_mut();
+    let cfg = w.cfg.clone();
+    let source = crate::projenv::refresh_source(&w.db, &cfg, project);
+    let (at, layout) = match source {
+        Ok(s) => s,
+        Err(e) => {
+            match &prefix {
+                Some(p) => w.error(format!("{p}; gitops not read: {e:#}")),
+                None => w.error(format!("{e:#}")),
+            }
+            drop(w);
+            tx.app(Msg::Reload);
+            return;
+        }
+    };
+    if let crate::projenv::GitopsAt::Repo(r) = &at {
+        let Some(project_id) = project.id else {
+            return;
+        };
+        w.notice(format!(
+            "{}reading {} on {} through gh…",
+            prefix
+                .as_deref()
+                .map(|p| format!("{p}; "))
+                .unwrap_or_default(),
+            r.slug(),
+            r.host
+        ));
+        let gh = w.gh.clone();
+        drop(w);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::projenv::read_gitops(&at, &layout, gh.as_ref())
+                .map_err(|e| format!("{e:#}"));
+            tx.app(Msg::GitopsRead {
+                project_id,
+                prefix,
+                result: Box::new(result),
+            });
+        });
+        return;
+    }
+    let result =
+        crate::projenv::read_gitops(&at, &layout, w.gh.as_ref()).map_err(|e| format!("{e:#}"));
+    drop(w);
+    gitops_read(
+        ws,
+        tx,
+        project.id.unwrap_or_default(),
+        prefix.as_deref(),
+        &result,
+    );
+}
+
+/// Store a gitops read for a refresh (or say why it failed: nothing
+/// changes then).
+fn gitops_read(
+    ws: &Shared,
+    tx: &UiSender<Msg>,
+    project_id: i64,
+    prefix: Option<&str>,
+    result: &Result<crate::gitops::Read, String>,
+) {
+    let mut w = ws.borrow_mut();
+    let Some(project) = w
+        .projects
+        .iter()
+        .find(|p| p.id == Some(project_id))
+        .cloned()
+    else {
+        return;
+    };
+    let cfg = w.cfg.clone();
+    let stored = match result {
+        Ok(read) => crate::projenv::refresh_read(&w.db, &cfg, &project, read.clone())
+            .map_err(|e| format!("{e:#}")),
+        Err(e) => Err(e.clone()),
+    };
+    match stored {
+        Ok(r) => {
+            for l in r.lines() {
+                tracing::info!("{l}");
+            }
+            w.notice(refreshed_line(prefix, &project.slug, &r));
+        }
+        Err(e) => match prefix {
+            Some(p) => w.error(format!("{p}; gitops not read: {e}")),
+            None => w.error(e),
+        },
+    }
+    let _ = w.reload();
+    drop(w);
+    tx.app(Msg::Reload);
 }

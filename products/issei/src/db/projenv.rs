@@ -9,10 +9,11 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{Db, now};
 use crate::{
-    gitops::Read,
+    gitops::{Read, input::RepoRef},
     model::{DebugKind, Mode},
     projenv::{
-        ALL_ENVS, EnvDiff, GithubSource, MasterRow, Onboarding, ProjectEnv, RunConfig, StoredVar,
+        ALL_ENVS, EnvDiff, EnvFile, GithubSource, MasterRow, Onboarding, ProjectEnv, RunConfig,
+        StoredVar,
     },
 };
 
@@ -31,17 +32,38 @@ impl Db {
             .conn
             .query_row(
                 "SELECT project_id, library, github, github_source, gitops_path, gitops_layout,
-                        onboarded_at, refreshed_at
+                        onboarded_at, refreshed_at, gitops_host, gitops_repo, gitops_ref,
+                        gitops_sub, env_file
                  FROM project_onboarding WHERE project_id = ?1",
                 [project_id],
                 |r| {
+                    let host: Option<String> = r.get(8)?;
+                    let repo: Option<String> = r.get(9)?;
+                    let gitops_repo = match (host, repo) {
+                        (Some(host), Some(repo)) => {
+                            repo.split_once('/').map(|(owner, name)| RepoRef {
+                                host,
+                                owner: owner.to_string(),
+                                repo: name.to_string(),
+                                r#ref: r.get::<_, Option<String>>(10).ok().flatten(),
+                                sub: r
+                                    .get::<_, Option<String>>(11)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default(),
+                            })
+                        }
+                        _ => None,
+                    };
                     Ok(Onboarding {
                         project_id: r.get(0)?,
                         library: r.get::<_, i64>(1)? != 0,
                         github: r.get(2)?,
                         github_source: GithubSource::parse(&r.get::<_, String>(3)?),
                         gitops_path: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                        gitops_repo,
                         layout: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                        env_file: EnvFile::from_db(r.get(12)?),
                         onboarded_at: r.get(6)?,
                         refreshed_at: r.get(7)?,
                     })
@@ -54,12 +76,15 @@ impl Db {
     pub fn save_onboarding(&self, o: &Onboarding) -> anyhow::Result<()> {
         self.conn.execute(
             "INSERT INTO project_onboarding (project_id, library, github, github_source, gitops_path,
-                 gitops_layout, onboarded_at, refreshed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 gitops_layout, onboarded_at, refreshed_at, gitops_host, gitops_repo, gitops_ref,
+                 gitops_sub, env_file)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(project_id) DO UPDATE SET library = excluded.library,
                  github = excluded.github, github_source = excluded.github_source,
                  gitops_path = excluded.gitops_path, gitops_layout = excluded.gitops_layout,
-                 refreshed_at = excluded.refreshed_at",
+                 refreshed_at = excluded.refreshed_at, gitops_host = excluded.gitops_host,
+                 gitops_repo = excluded.gitops_repo, gitops_ref = excluded.gitops_ref,
+                 gitops_sub = excluded.gitops_sub, env_file = excluded.env_file",
             params![
                 o.project_id,
                 o.library as i64,
@@ -73,6 +98,11 @@ impl Db {
                     o.onboarded_at.clone()
                 },
                 o.refreshed_at,
+                o.gitops_repo.as_ref().map(|g| g.host.clone()),
+                o.gitops_repo.as_ref().map(|g| g.slug()),
+                o.gitops_repo.as_ref().and_then(|g| g.r#ref.clone()),
+                o.gitops_repo.as_ref().map(|g| g.sub.clone()),
+                o.env_file.to_db(),
             ],
         )?;
         Ok(())
@@ -451,7 +481,7 @@ mod tests {
         assert_eq!((c.schema, c.schema_wanted), (11, SCHEMA_VERSION));
 
         let db = Db::open(&root).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let have = table_counts(db.conn()).unwrap();
         for (table, n) in &want {
             let got = have.iter().find(|(t, _)| t == table).map(|(_, n)| *n);
@@ -501,5 +531,58 @@ mod tests {
         assert_eq!(again.id, p.id);
         assert_eq!(r.envs.len(), 2);
         assert_eq!(db.list_projects().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_v12_onboarding_row_keeps_its_gitops_folder_after_v13() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        let db = Db::open(&root).unwrap();
+        let cfg = Config::default();
+        let draft = detect::scan(&fixture("node-single"), &cfg).unwrap();
+        let (p, _) = crate::projenv::onboard(
+            &db,
+            &cfg,
+            crate::projenv::Target::New(draft),
+            crate::projenv::Answers {
+                gitops: Some(fixture("gitops/gadget-web")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pid = p.id.unwrap();
+        // Back to v12: the new columns gone.
+        db.conn()
+            .execute_batch(&format!(
+                "{} PRAGMA user_version = 12;",
+                super::super::tests::UNDO_V13
+            ))
+            .unwrap();
+        drop(db);
+        let db = Db::open(&root).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let o = db.onboarding(pid).unwrap().unwrap();
+        assert_eq!(o.gitops_path, Some(fixture("gitops/gadget-web")));
+        assert_eq!(o.gitops_repo, None);
+        assert_eq!(o.env_file, EnvFile::Auto, "not chosen: the first found");
+        let r = crate::projenv::refresh(&db, &cfg, &p, &crate::gitops::remote::fake::FakeGh::new())
+            .unwrap();
+        assert_eq!(r.envs.len(), 2);
+        // A repo and an env file round-trip.
+        let mut o = o;
+        o.gitops_path = None;
+        o.gitops_repo = Some(RepoRef {
+            host: "github.example.test".into(),
+            owner: "acme".into(),
+            repo: "gitops".into(),
+            r#ref: None,
+            sub: "apps/svc-a".into(),
+        });
+        o.env_file = EnvFile::File(".env.local".into());
+        db.save_onboarding(&o).unwrap();
+        assert_eq!(db.onboarding(pid).unwrap().unwrap(), o);
+        o.env_file = EnvFile::None;
+        db.save_onboarding(&o).unwrap();
+        assert_eq!(db.onboarding(pid).unwrap().unwrap().env_file, EnvFile::None);
     }
 }

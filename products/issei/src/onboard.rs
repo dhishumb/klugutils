@@ -52,9 +52,12 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
     };
     for app in &project.apps {
         report.env_rows += seed_envs(db, &project.root, app)?;
-        // A filled-in .env already there is the developer's local env:
-        // take its values so nothing has to be typed twice.
-        let env_file = project.root.join(&app.env_target);
+        // A filled-in env file already there (its `.env`, else its
+        // `.env.local`, `.env.dev`, … : `detect::own_env_file`) is the
+        // developer's local env: take its values so nothing has to be
+        // typed twice.
+        let own = detect::own_env_file(&project.root, app);
+        let env_file = project.root.join(own.as_ref().unwrap_or(&app.env_target));
         if let Some(id) = app.id
             && env_file.is_file()
         {
@@ -66,7 +69,7 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
                         "{}: {} value(s) from {} imported into local ({} new key(s))",
                         app.app_id,
                         c.added + c.changed,
-                        app.env_target.display(),
+                        own.as_ref().unwrap_or(&app.env_target).display(),
                         c.added
                     );
                     // Without a sample the other envs would stay empty:

@@ -29,7 +29,7 @@ use crate::{
     db::Db,
     detect::Draft,
     envfile::EnvDoc,
-    gitops::{self, Layout, LayoutOverride},
+    gitops::{self, Layout, LayoutOverride, input::RepoRef, remote::Gh},
     model::{App, DebugKind, EnvName, EnvVar, Mode, Project},
 };
 
@@ -76,12 +76,95 @@ pub struct Onboarding {
     pub library: bool,
     pub github: Option<String>,
     pub github_source: GithubSource,
-    /// The project's folder in the gitops repo; `None` = it has none.
+    /// The project's folder in the gitops repo, on disk.
     pub gitops_path: Option<PathBuf>,
+    /// The gitops repo it was named by (its folder in `sub`, the branch
+    /// the URL named in `ref`). Without `gitops_path` the values are
+    /// read through `gh`; with it, this is where that folder came from.
+    /// Neither = no gitops.
+    pub gitops_repo: Option<RepoRef>,
     /// The project's answers over the gitops settings.
     pub layout: LayoutOverride,
+    /// The env file its secrets are read from.
+    pub env_file: EnvFile,
     pub onboarded_at: String,
     pub refreshed_at: Option<String>,
+}
+
+impl Onboarding {
+    /// Where its gitops values are read from; `None` = it has none.
+    pub fn gitops(&self) -> Option<GitopsAt> {
+        match (&self.gitops_path, &self.gitops_repo) {
+            (Some(p), _) => Some(GitopsAt::Folder(p.clone())),
+            (None, Some(r)) => Some(GitopsAt::Repo(r.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// The gitops as text: the folder, or the repo's URL naming its
+    /// folder (what the gitops question is filled with again).
+    pub fn gitops_text(&self) -> Option<String> {
+        self.gitops().map(|g| g.text())
+    }
+}
+
+/// Where a project's gitops values are read from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitopsAt {
+    /// A folder on disk.
+    Folder(PathBuf),
+    /// A folder of a GitHub repo, read through `gh`.
+    Repo(RepoRef),
+}
+
+impl GitopsAt {
+    pub fn text(&self) -> String {
+        match self {
+            GitopsAt::Folder(p) => p.display().to_string(),
+            GitopsAt::Repo(r) => r.typed(),
+        }
+    }
+}
+
+/// Which env file a project's secrets are read from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum EnvFile {
+    /// Not chosen (onboarded before schema v13, or no answer): the first of
+    /// [`crate::detect::env_files`] and each app's own `.env`.
+    #[default]
+    Auto,
+    /// None: no secrets from a file.
+    None,
+    /// This file, relative to the project root (or absolute).
+    File(PathBuf),
+}
+
+impl EnvFile {
+    /// As stored: `NULL` = auto, `""` = none, else the path.
+    pub fn to_db(&self) -> Option<String> {
+        match self {
+            EnvFile::Auto => None,
+            EnvFile::None => Some(String::new()),
+            EnvFile::File(p) => Some(p.display().to_string()),
+        }
+    }
+
+    pub fn from_db(s: Option<String>) -> Self {
+        match s {
+            None => EnvFile::Auto,
+            Some(s) if s.is_empty() => EnvFile::None,
+            Some(s) => EnvFile::File(PathBuf::from(s)),
+        }
+    }
+
+    /// For a report: the file, `none`, or `auto`.
+    pub fn text(&self) -> String {
+        match self {
+            EnvFile::Auto => "auto".into(),
+            EnvFile::None => "none".into(),
+            EnvFile::File(p) => p.display().to_string(),
+        }
+    }
 }
 
 /// One environment read from gitops.
@@ -204,7 +287,7 @@ pub fn detect_github(root: &Path) -> Option<String> {
 }
 
 /// `(name, url)` of every `[remote "name"]` with a `url`.
-fn remotes(config: &str) -> Vec<(String, String)> {
+pub(crate) fn remotes(config: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut current: Option<String> = None;
     for line in config.lines() {
@@ -230,20 +313,82 @@ pub fn layout_for(cfg: &Config, o: &Onboarding) -> Layout {
     Layout::new(&cfg.gitops, &o.layout)
 }
 
-/// The `.env` files secrets are taken from: the project root's, then
-/// each app's own (its env target), those that exist, once each.
-pub fn dotenv_files(root: &Path, apps: &[App]) -> Vec<PathBuf> {
+/// The env files secrets are taken from. Chosen: that file (a missing
+/// one is named in a note by [`deduce_secrets`]); none: nothing; not
+/// chosen: the project's first env file ([`crate::detect::env_files`]:
+/// `.env`, `.env.local`, …), then each app's own (its env target),
+/// those that exist, once each.
+pub fn dotenv_files(root: &Path, apps: &[App], choice: &EnvFile) -> Vec<PathBuf> {
+    match choice {
+        EnvFile::None => return Vec::new(),
+        EnvFile::File(p) => {
+            return vec![if p.is_absolute() {
+                p.clone()
+            } else {
+                root.join(p)
+            }];
+        }
+        EnvFile::Auto => {}
+    }
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if p.is_file() && !out.contains(&p) {
             out.push(p);
         }
     };
-    push(root.join(".env"));
+    if let Some(first) = crate::detect::env_files(root, apps).into_iter().next() {
+        push(root.join(first));
+    }
     for a in apps {
         push(root.join(&a.env_target));
     }
     out
+}
+
+/// The env file for a report: the one chosen, `none`, or when not
+/// chosen the one read (`.env.local (the first found)`).
+pub fn env_file_label(root: &Path, apps: &[App], choice: &EnvFile) -> String {
+    match choice {
+        EnvFile::Auto => match crate::detect::env_files(root, apps).first() {
+            Some(f) => format!("{} (the first found)", f.display()),
+            None => "none found".into(),
+        },
+        c => c.text(),
+    }
+}
+
+/// What a typed env file path means, relative to the project `root`
+/// (cleaned as any typed text: quotes, a trailing newline, escaped
+/// spaces); empty, `none` or `-` = none. The error is the line to show.
+pub fn env_file_answer(root: &Path, typed: &str) -> Result<EnvFile, String> {
+    let t = gitops::input::clean(typed);
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "-" {
+        return Ok(EnvFile::None);
+    }
+    let p = gitops::input::absolute(&t, root);
+    if p.is_dir() {
+        let inside = crate::detect::env_files(&p, &[]);
+        return Err(match inside.first() {
+            Some(f) => format!(
+                "{} is a folder: type the file's path ({} is in it)",
+                p.display(),
+                p.join(f).display()
+            ),
+            None => format!("{} is a folder with no env file in it", p.display()),
+        });
+    }
+    if !p.is_file() {
+        return Err(format!(
+            "{}: no such file (a relative path is taken from the project's folder {})",
+            p.display(),
+            root.display()
+        ));
+    }
+    let p = p.canonicalize().unwrap_or(p);
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    Ok(EnvFile::File(
+        p.strip_prefix(&root).map(Path::to_path_buf).unwrap_or(p),
+    ))
 }
 
 /// The secrets in `files`: keys that no gitops environment has, with a
@@ -598,7 +743,7 @@ pub fn for_launch(
     let Some(o) = db.onboarding(pid)? else {
         return Ok(None);
     };
-    if o.library || o.gitops_path.is_none() || db.project_envs(pid)?.is_empty() {
+    if o.library || o.gitops().is_none() || db.project_envs(pid)?.is_empty() {
         return Ok(None);
     }
     let name = match db_env {
@@ -624,8 +769,17 @@ pub enum GithubAnswer {
 pub struct Answers {
     pub library: bool,
     pub github: GithubAnswer,
-    /// The project's folder in the gitops repo; `None` = none.
+    /// The project's folder in the gitops repo, on disk; `None` = none
+    /// (or read through `gh`: `gitops_read`).
     pub gitops: Option<PathBuf>,
+    /// The repo the gitops was named by (see [`Onboarding::gitops_repo`]).
+    pub gitops_repo: Option<RepoRef>,
+    /// The values already read through `gh` (`gitops_repo` without a
+    /// folder): [`gitops::locate::resolve`] reads them, off the UI
+    /// thread, before anything is stored.
+    pub gitops_read: Option<gitops::Read>,
+    /// The env file chosen; `None` = the one chosen before, else auto.
+    pub env_file: Option<EnvFile>,
     /// Layout answers for this project (over the settings).
     pub layout: LayoutOverride,
 }
@@ -636,8 +790,100 @@ impl Default for Answers {
             library: false,
             github: GithubAnswer::Detect,
             gitops: None,
+            gitops_repo: None,
+            gitops_read: None,
+            env_file: None,
             layout: LayoutOverride::default(),
         }
+    }
+}
+
+impl Answers {
+    /// These answers with the gitops where `resolve` located it (a pick
+    /// list or nothing: none).
+    pub fn with_located(mut self, at: gitops::locate::Located) -> Self {
+        use gitops::locate::Located;
+        self.gitops = None;
+        self.gitops_repo = None;
+        self.gitops_read = None;
+        match at {
+            Located::Empty | Located::Choose { .. } => {}
+            Located::Local { dir, repo, .. } => {
+                self.gitops = Some(dir);
+                self.gitops_repo = repo;
+            }
+            Located::Remote { repo, read, .. } => {
+                self.gitops_repo = Some(repo);
+                self.gitops_read = Some(read);
+            }
+        }
+        self
+    }
+}
+
+/// The layout a project is (to be) read with: its earlier answers, then
+/// `answers` over them, over the settings.
+pub fn layout_with(
+    db: &Db,
+    cfg: &Config,
+    project_id: Option<i64>,
+    answers: &LayoutOverride,
+) -> anyhow::Result<Layout> {
+    let before = match project_id {
+        Some(id) => db.onboarding(id)?,
+        None => None,
+    };
+    let merged = before
+        .map(|b| b.layout.merged(answers))
+        .unwrap_or_else(|| answers.clone());
+    Ok(Layout::new(&cfg.gitops, &merged))
+}
+
+/// What [`gitops::locate::resolve`] needs for a project at `root`:
+/// relative paths from the current folder then the project's parent,
+/// `org/repo` on the host of its GitHub, its names, and the folders a
+/// clone of the gitops repo may sit in (its parent, the stored
+/// projects' parents, the browse and clone folders).
+pub fn locate_ctx(
+    db: &Db,
+    cfg: &Config,
+    root: &Path,
+    names: &[String],
+    github: Option<&str>,
+    layout: Layout,
+) -> gitops::locate::Ctx {
+    let parent = root.parent().map(Path::to_path_buf);
+    let mut bases = Vec::new();
+    if let Ok(d) = std::env::current_dir() {
+        bases.push(d);
+    }
+    bases.extend(parent.clone());
+    let mut search: Vec<PathBuf> = parent.into_iter().collect();
+    for p in db.list_projects().unwrap_or_default() {
+        if let Some(pp) = p.root.parent() {
+            search.push(pp.to_path_buf());
+        }
+    }
+    for d in [&cfg.browse_dir, &cfg.work.clone_dir] {
+        if !d.trim().is_empty() {
+            search.push(expand_home(d));
+        }
+    }
+    let mut names: Vec<String> = names.to_vec();
+    if let Some(n) = root.file_name().and_then(|n| n.to_str()) {
+        names.push(n.to_string());
+    }
+    if let Some(g) = github.filter(|g| !g.trim().is_empty()) {
+        names.push(crate::work::git::repo_name_from_url(g));
+    }
+    gitops::locate::Ctx {
+        bases,
+        default_host: github
+            .and_then(gitops::input::host_of_url)
+            .unwrap_or_else(|| "github.com".into()),
+        names,
+        search_dirs: search,
+        layout,
     }
 }
 
@@ -655,7 +901,10 @@ pub struct Report {
     pub library: bool,
     pub github: Option<String>,
     pub github_source: Option<GithubSource>,
+    /// The gitops folder read: a path, or the repo's URL naming it.
     pub gitops: Option<PathBuf>,
+    /// The env file secrets are read from (`auto`, `none`, a path).
+    pub env_file: String,
     pub layout: Vec<String>,
     pub apps: usize,
     pub envs: Vec<ProjectEnv>,
@@ -705,6 +954,7 @@ impl Report {
                     _ => "none".into(),
                 }
             ));
+            out.push(format!("  env file: {}", self.env_file));
         }
         match &self.gitops {
             Some(g) => out.push(format!("  gitops: {}", g.display())),
@@ -767,7 +1017,7 @@ impl Report {
                     String::new()
                 } else {
                     format!(
-                        ", {} new from .env: {}",
+                        ", {} new from the env file: {}",
                         self.secrets_added.len(),
                         self.secrets_added.join(", ")
                     )
@@ -818,16 +1068,26 @@ pub fn onboard(
         .map(|b| b.layout.merged(&answers.layout))
         .unwrap_or_else(|| answers.layout.clone());
     let layout = Layout::new(&cfg.gitops, &layout_answers);
-    let gitops_dir = if answers.library {
-        None
+    let (gitops_dir, gitops_repo) = if answers.library {
+        (None, None)
     } else {
-        answers.gitops.clone()
+        (answers.gitops.clone(), answers.gitops_repo.clone())
     };
-    // Read first: an unreadable gitops folder stores nothing.
-    let read = match &gitops_dir {
-        Some(d) => Some(gitops::read(d, &layout)?),
-        None => None,
+    // Read first: an unreadable gitops folder stores nothing. A repo
+    // read through gh was read before (off the UI thread).
+    let read = match (&gitops_dir, &gitops_repo) {
+        (Some(d), _) => Some(gitops::read(d, &layout)?),
+        (None, Some(r)) => match &answers.gitops_read {
+            Some(read) => Some(read.clone()),
+            None => anyhow::bail!("{} was not read yet: name the gitops again", r.typed()),
+        },
+        (None, None) => None,
     };
+    let env_file = answers
+        .env_file
+        .clone()
+        .or_else(|| before.as_ref().map(|b| b.env_file.clone()))
+        .unwrap_or_default();
     let mut notes = Vec::new();
     let project = match (stored, target) {
         (Some(p), _) => p,
@@ -877,8 +1137,10 @@ pub fn onboard(
         library: answers.library,
         github: github.clone(),
         github_source: source,
-        gitops_path: gitops_dir.clone(),
+        gitops_path: gitops_dir,
+        gitops_repo,
         layout: layout_answers.clone(),
+        env_file: env_file.clone(),
         onboarded_at: before
             .as_ref()
             .map(|b| b.onboarded_at.clone())
@@ -891,7 +1153,8 @@ pub fn onboard(
         library: answers.library,
         github,
         github_source: Some(source),
-        gitops: gitops_dir,
+        gitops: read.as_ref().map(|r| r.dir.clone()),
+        env_file: env_file_label(&project.root, &project.apps, &env_file),
         layout: layout_answers.lines(),
         apps: project.apps.len(),
         dev_env: layout.dev_env.clone(),
@@ -904,7 +1167,7 @@ pub fn onboard(
         report.configs = configs.len();
     }
     match read {
-        Some(read) => store_read(db, &project, &read, &layout, &mut report)?,
+        Some(read) => store_read(db, &project, &read, &layout, &env_file, &mut report)?,
         // No gitops (or a library): nothing from an earlier answer is
         // used at launch any more; the secrets stay in the store.
         None => db.clear_gitops(pid)?,
@@ -920,13 +1183,14 @@ fn store_read(
     project: &Project,
     read: &gitops::Read,
     layout: &Layout,
+    env_file: &EnvFile,
     report: &mut Report,
 ) -> anyhow::Result<()> {
     let pid = project.id.expect("stored");
     report.diffs = db.store_gitops(pid, read, &layout.dev_env)?;
     report.notes.extend(read.notes.iter().cloned());
     let keys = read.all_keys();
-    let files = dotenv_files(&project.root, &project.apps);
+    let files = dotenv_files(&project.root, &project.apps, env_file);
     let (secrets, notes) = deduce_secrets(&files, &keys);
     report.notes.extend(notes);
     report.secrets_added = db.add_secrets(pid, &secrets)?;
@@ -941,16 +1205,18 @@ fn store_read(
     Ok(())
 }
 
-/// Read an onboarded project's gitops folder again: its environments
-/// and values are replaced, secrets kept (new keys in its `.env` that
-/// gitops does not have are added), the detected configs copied again,
-/// the master list rebuilt. A folder that cannot be read changes
-/// nothing.
-pub fn refresh(db: &Db, cfg: &Config, project: &Project) -> anyhow::Result<Report> {
+/// What a refresh of `project` reads: its gitops (a folder, or a repo
+/// read through `gh`) and the layout to read it with. The error says why
+/// there is nothing to refresh.
+pub fn refresh_source(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+) -> anyhow::Result<(GitopsAt, Layout)> {
     let pid = project
         .id
         .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
-    let Some(mut o) = db.onboarding(pid)? else {
+    let Some(o) = db.onboarding(pid)? else {
         anyhow::bail!(
             "`{}` is not onboarded: issei onboard {} --gitops <folder>",
             project.slug,
@@ -960,25 +1226,64 @@ pub fn refresh(db: &Db, cfg: &Config, project: &Project) -> anyhow::Result<Repor
     if o.library {
         anyhow::bail!("`{}` is a library: it has no env to refresh", project.slug);
     }
-    let Some(dir) = o.gitops_path.clone() else {
+    let Some(at) = o.gitops() else {
         anyhow::bail!(
-            "`{}` has no gitops folder: issei onboard {} --gitops <folder>",
+            "`{}` has no gitops folder: issei onboard {} --gitops <folder or repo URL>",
             project.slug,
             project.root.display()
         );
     };
+    Ok((at, layout_for(cfg, &o)))
+}
+
+/// Read a project's gitops: a folder from disk, a repo through `gh`
+/// (seconds: not on the UI thread).
+pub fn read_gitops(at: &GitopsAt, layout: &Layout, gh: &dyn Gh) -> anyhow::Result<gitops::Read> {
+    match at {
+        GitopsAt::Folder(d) => gitops::read(d, layout),
+        GitopsAt::Repo(r) => gitops::remote::read(gh, r, layout)
+            .map(|(read, _)| read)
+            .map_err(|e| anyhow::anyhow!(e)),
+    }
+}
+
+/// Read an onboarded project's gitops again (a folder, or the repo
+/// through `gh`): its environments and values are replaced, secrets
+/// kept (new keys in its env file that gitops does not have are added),
+/// the detected configs copied again, the master list rebuilt. A folder
+/// or repo that cannot be read changes nothing.
+pub fn refresh(db: &Db, cfg: &Config, project: &Project, gh: &dyn Gh) -> anyhow::Result<Report> {
+    let (at, layout) = refresh_source(db, cfg, project)?;
+    let read = read_gitops(&at, &layout, gh)?;
+    refresh_read(db, cfg, project, read)
+}
+
+/// [`refresh`] with the gitops already read (the TUI reads a repo
+/// through `gh` on a thread, then stores it here).
+pub fn refresh_read(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    read: gitops::Read,
+) -> anyhow::Result<Report> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let Some(mut o) = db.onboarding(pid)? else {
+        anyhow::bail!("`{}` is not onboarded", project.slug);
+    };
     let layout = layout_for(cfg, &o);
-    let read = gitops::read(&dir, &layout)?;
     let mut report = Report {
         slug: project.slug.clone(),
         refreshed: true,
-        gitops: Some(dir),
+        gitops: Some(read.dir.clone()),
+        env_file: env_file_label(&project.root, &project.apps, &o.env_file),
         apps: project.apps.len(),
         dev_env: layout.dev_env.clone(),
         layout: o.layout.lines(),
         ..Default::default()
     };
-    store_read(db, project, &read, &layout, &mut report)?;
+    store_read(db, project, &read, &layout, &o.env_file, &mut report)?;
     let configs = run_configs_for(project);
     db.replace_detected_configs(pid, &configs)?;
     report.configs = configs.len();

@@ -11,10 +11,21 @@
 //! Every name in that sentence is a setting ([`Layout`]); a project can
 //! override each one. When nothing is found the error says what was
 //! looked for, where, and which setting changes it.
+//!
+//! The files are read through [`files::Files`]: a folder on disk, or a
+//! GitHub repo read through the user's `gh` ([`remote`]), so a project's
+//! folder can be named by the repo's URL ([`locate`]) with nothing
+//! cloned.
 
+pub mod files;
+pub mod input;
+pub mod locate;
+pub mod remote;
 pub mod yaml;
 
 use std::path::{Path, PathBuf};
+
+use files::{Files, join};
 
 use serde::{Deserialize, Serialize};
 
@@ -220,28 +231,19 @@ fn fix_hint(what: &str) -> String {
     }
 }
 
-/// The first values file present in `dir`.
-fn values_file(dir: &Path, layout: &Layout) -> Option<PathBuf> {
-    layout
-        .values_files
-        .iter()
-        .map(|f| dir.join(f))
-        .find(|p| p.is_file())
-}
-
 /// `KEY → value` as read; `None` = set to null (unset).
 type Pairs = Vec<(String, Option<String>)>;
 
 /// The env mapping in one file, with where it was found: `Ok(None)`
 /// when it is not there.
 fn mapping_in(
-    file: &Path,
+    files: &dyn Files,
+    file: &str,
     shown: &Path,
     layout: &Layout,
     notes: &mut Vec<String>,
 ) -> anyhow::Result<Option<(String, Pairs)>> {
-    let text = std::fs::read_to_string(file)
-        .map_err(|e| anyhow::anyhow!("read {}: {e}", file.display()))?;
+    let text = files.read(file)?;
     let docs = yaml::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", shown.display()))?;
     let mut hits: Vec<(String, &yaml::Value)> = Vec::new();
     for d in &docs {
@@ -316,38 +318,56 @@ pub fn read(dir: &Path, layout: &Layout) -> anyhow::Result<Read> {
     if !dir.is_dir() {
         anyhow::bail!("gitops path {}: not a folder", dir.display());
     }
+    let mut r = read_files(&files::Local::new(dir), "", layout)?;
+    r.dir = dir.to_path_buf();
+    Ok(r)
+}
+
+/// [`read`] through any [`Files`]: the project's folder is `top` in it.
+/// `Read::dir` is the folder's label (a path, or a URL).
+pub fn read_files(files: &dyn Files, top: &str, layout: &Layout) -> anyhow::Result<Read> {
+    let label = files.label(top);
+    if !files.is_dir(top) {
+        anyhow::bail!("gitops path {label}: not a folder");
+    }
     let mut notes = Vec::new();
-    let base_file = values_file(dir, layout);
+    let base_file = files::values_file(files, top, layout);
+    let rel_of = |f: &str| {
+        PathBuf::from(
+            f.strip_prefix(top)
+                .map(|r| r.trim_start_matches('/'))
+                .unwrap_or(f),
+        )
+    };
     let base = match &base_file {
         Some(f) => {
-            let shown = f.strip_prefix(dir).unwrap_or(f).to_path_buf();
-            mapping_in(f, &shown, layout, &mut notes)?.map(|(path, pairs)| (shown, path, pairs))
+            let shown = rel_of(f);
+            mapping_in(files, f, &shown, layout, &mut notes)?
+                .map(|(path, pairs)| (shown, path, pairs))
         }
         None => None,
     };
-    let envs_dir = dir.join(&layout.envs_dir);
-    if !envs_dir.is_dir() {
+    let envs_rel = join(top, &layout.envs_dir);
+    if !files.is_dir(&envs_rel) {
         anyhow::bail!(
             "no `{}` folder in {} (environments are read from {}/<env>/{}); {}",
             layout.envs_dir,
-            dir.display(),
+            label,
             layout.envs_dir,
             layout.files_text(),
             fix_hint("envs")
         );
     }
-    let mut names: Vec<String> = std::fs::read_dir(&envs_dir)
-        .map_err(|e| anyhow::anyhow!("read {}: {e}", envs_dir.display()))?
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(String::from))
+    let mut names: Vec<String> = files
+        .dirs(&envs_rel)?
+        .into_iter()
         .filter(|n| !n.starts_with('.'))
         .collect();
     names.sort();
     if names.is_empty() {
         anyhow::bail!(
             "no environment folders in {} (expected {}/<env>/{}); {}",
-            envs_dir.display(),
+            files.label(&envs_rel),
             layout.envs_dir,
             layout.files_text(),
             fix_hint("envs")
@@ -357,14 +377,12 @@ pub fn read(dir: &Path, layout: &Layout) -> anyhow::Result<Read> {
     let mut without_file = Vec::new();
     let mut without_mapping = Vec::new();
     for name in &names {
-        let edir = envs_dir.join(name);
-        let rel_dir = PathBuf::from(&layout.envs_dir).join(name);
-        let Some(file) = values_file(&edir, layout) else {
+        let Some(file) = files::values_file(files, &join(&envs_rel, name), layout) else {
             without_file.push(name.clone());
             continue;
         };
-        let shown = rel_dir.join(file.file_name().unwrap_or_default());
-        let own = mapping_in(&file, &shown, layout, &mut notes)?;
+        let shown = rel_of(&file);
+        let own = mapping_in(files, &file, &shown, layout, &mut notes)?;
         if own.is_none() && base.is_none() {
             without_mapping.push(shown.display().to_string());
             continue;
@@ -426,11 +444,11 @@ pub fn read(dir: &Path, layout: &Layout) -> anyhow::Result<Read> {
     if envs.is_empty() {
         let mut looked = vec![format!(
             "{}/{}",
-            dir.display(),
+            label,
             base_file
                 .as_ref()
-                .and_then(|f| f.file_name())
-                .map(|f| f.to_string_lossy().to_string())
+                .and_then(|f| f.rsplit('/').next())
+                .map(String::from)
                 .unwrap_or_else(|| layout.files_text())
         )];
         looked.extend(without_mapping.iter().cloned());
@@ -449,7 +467,7 @@ pub fn read(dir: &Path, layout: &Layout) -> anyhow::Result<Read> {
         };
         anyhow::bail!(
             "{why} in {}: looked for {} in {}; {}",
-            dir.display(),
+            label,
             layout.looked_for(),
             looked.join(", "),
             if without_mapping.is_empty() && !without_file.is_empty() {
@@ -480,7 +498,7 @@ pub fn read(dir: &Path, layout: &Layout) -> anyhow::Result<Read> {
         ));
     }
     Ok(Read {
-        dir: dir.to_path_buf(),
+        dir: PathBuf::from(&label),
         base: base.map(|(file, found_at, pairs)| Source {
             file,
             found_at,

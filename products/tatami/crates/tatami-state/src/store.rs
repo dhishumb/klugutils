@@ -151,6 +151,7 @@ mod tests {
 
     fn sample() -> SavedState {
         SavedState {
+            one_window_each: false,
             version: STATE_VERSION,
             saved_at: String::new(),
             model: "per-monitor".into(),

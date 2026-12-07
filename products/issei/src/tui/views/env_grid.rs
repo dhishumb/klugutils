@@ -98,32 +98,11 @@ impl EnvGridView {
         }
         match key.code {
             KeyCode::Char('r') => {
-                let mut ws = self.ws.borrow_mut();
-                let Some(p) = ws.project().cloned() else {
+                let Some(p) = self.ws.borrow().project().cloned() else {
                     return KeyOutcome::Consumed;
                 };
-                let cfg = ws.cfg.clone();
-                match crate::projenv::refresh(&ws.db, &cfg, &p) {
-                    Ok(r) => {
-                        for l in r.lines() {
-                            tracing::info!("{l}");
-                        }
-                        let changed: usize = r
-                            .diffs
-                            .iter()
-                            .map(|d| d.added.len() + d.removed.len() + d.changed.len())
-                            .sum();
-                        ws.notice(format!(
-                            "`{}` read from gitops again: {} environment(s), {changed} key change(s), {} new secret(s)",
-                            p.slug,
-                            r.envs.len(),
-                            r.secrets_added.len()
-                        ));
-                    }
-                    Err(e) => ws.error(format!("{e:#}")),
-                }
-                drop(ws);
-                self.tx.app(Msg::Reload);
+                // A folder is read here; a repo through gh on a thread.
+                super::sidebar::refresh_gitops(&self.ws, &self.tx, &p, None);
                 KeyOutcome::Consumed
             }
             KeyCode::Enter
@@ -132,7 +111,7 @@ impl EnvGridView {
                 | 's',
             ) => {
                 self.ws.borrow_mut().notice(
-                    "this env comes from gitops (r reads it again) and the project's .env (secrets); it is not edited here",
+                    "this env comes from gitops (r reads it again) and the project's env file (secrets); it is not edited here",
                 );
                 KeyOutcome::Consumed
             }

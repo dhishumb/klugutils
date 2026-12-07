@@ -171,7 +171,7 @@ fn mode_line(km: &Keymap<Action>, mode: &str) -> String {
 /// are looked for ("move", "split", "resize"; the shared section above
 /// already has focus, move, resize and fill the screen). A row's text holds
 /// the words a filter is typed with; `rank` orders a row's keys.
-const BASIC_ROWS: [&str; 10] = [
+const BASIC_ROWS: [&str; 12] = [
     "move window to another monitor",
     "split: next window side by side / stacked",
     "flip a pair: side by side / stacked",
@@ -182,6 +182,8 @@ const BASIC_ROWS: [&str; 10] = [
     "float window, or tile it again",
     "list windows and workspaces: switch, search",
     "new workspace (asks its name)",
+    "move window to a workspace (new name makes one)",
+    "spread: one window per workspace (laptop: auto)",
 ];
 
 /// Which basic row a binding belongs to, and its key's place in that row.
@@ -191,6 +193,11 @@ fn basic(actions: &[Action]) -> Option<(usize, u8)> {
         Dir::Down => 1,
         Dir::Up => 2,
         Dir::Right => 3,
+    };
+    // A one-shot mode key ends in `normal`: what it does is the rest.
+    let actions = match actions {
+        [rest @ .., Action::Normal] if !rest.is_empty() => rest,
+        a => a,
     };
     Some(match actions {
         [
@@ -219,6 +226,8 @@ fn basic(actions: &[Action]) -> Option<(usize, u8)> {
         },
         [Action::Overview(None)] => (8, 0),
         [Action::WorkspaceNew(_)] => (9, 0),
+        [Action::MoveNodeToWorkspaceCreate { .. }] => (10, 0),
+        [Action::SpreadWorkspaces] => (11, 0),
         _ => return None,
     })
 }
@@ -586,15 +595,16 @@ mod tests {
                 ("alt+m", "move: 9 keys"),
                 ("alt+r", "resize: 7 keys"),
                 ("alt+s", "service: 7 keys"),
-                ("alt+w", "workspaces: 8 keys"),
+                ("alt+w", "workspaces: 9 keys"),
             ]
         );
-        // Short enough to read in one column: under 30 lines, from 65.
+        // Short enough to read in one column: about 30 lines, from 65
+        // (31 since 1.13's two workspace basics).
         let c = content(&help(), &s, "");
         let full = help().render(usize::MAX).lines().count();
-        assert!(c.rows.len() < 30, "{} rows", c.rows.len());
+        assert!(c.rows.len() <= 31, "{} rows", c.rows.len());
         assert!(full > 60, "{full}");
-        let (_, layout) = crate::sheet::compose(&c, 200, 30);
+        let (_, layout) = crate::sheet::compose(&c, 200, 32);
         // One column: the title line, then every row under it.
         assert_eq!(layout.lines(), c.rows.len() + 1);
         assert_eq!(c.title, "keys");
@@ -638,6 +648,14 @@ mod tests {
             ("alt+t", "float window, or tile it again"),
             ("alt+o", "list windows and workspaces: switch, search"),
             ("alt+shift+n", "new workspace (asks its name)"),
+            (
+                "alt+shift+m",
+                "move window to a workspace (new name makes one)",
+            ),
+            (
+                "alt+w, then s",
+                "spread: one window per workspace (laptop: auto)",
+            ),
         ];
         let got: Vec<(&str, &str)> = product
             .iter()
@@ -682,6 +700,14 @@ mod tests {
             ("float", "float window, or tile it again"),
             ("workspace", "new workspace (asks its name)"),
             ("monitor", "move window to another monitor"),
+            ("move", "move window to a workspace (new name makes one)"),
+            (
+                "workspace",
+                "move window to a workspace (new name makes one)",
+            ),
+            ("new", "move window to a workspace (new name makes one)"),
+            ("spread", "spread: one window per workspace (laptop: auto)"),
+            ("laptop", "spread: one window per workspace (laptop: auto)"),
         ] {
             assert!(
                 h.filter(word).rows().iter().any(|r| r.what == row),
@@ -880,7 +906,7 @@ mod tests {
         assert!(
             h.rows()
                 .iter()
-                .any(|r| r.keys == "alt+w" && r.what == "workspaces: 8 keys")
+                .any(|r| r.keys == "alt+w" && r.what == "workspaces: 9 keys")
         );
         assert!(
             h.rows()

@@ -195,6 +195,7 @@ mod tests {
         assert_ne!(desk_id_of(&["a"]), desk_id_of(&["a", "b"]));
         assert_eq!(desk_id_of(&["a", "b"]).len(), 16);
         let s = SavedState {
+            one_window_each: false,
             version: 1,
             saved_at: String::new(),
             model: "per-monitor".into(),
@@ -210,6 +211,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tatami-desks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let one = SavedState {
+            one_window_each: false,
             version: 1,
             saved_at: "t".into(),
             model: "per-monitor".into(),
@@ -242,6 +244,7 @@ mod tests {
         let p = dir.path();
         std::fs::write(p.join("aaaaaaaaaaaaaaaa.json"), "{ not json").unwrap();
         let good = SavedState {
+            one_window_each: false,
             version: 1,
             saved_at: "t".into(),
             model: "per-monitor".into(),

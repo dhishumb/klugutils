@@ -471,6 +471,17 @@ impl<M: Send + 'static> App<M> {
                 goto = Some(i);
             }
         }
+        // issei addition: an overlay whose background work finished
+        // (seen in `poll` / `on_msg`) closes itself through `take_goto`.
+        let mut k = 0;
+        while k < self.overlays.len() {
+            if let Some(i) = self.overlays[k].view.take_goto() {
+                self.overlays.remove(k);
+                goto = Some(i);
+            } else {
+                k += 1;
+            }
+        }
         if let Some(i) = goto {
             self.select(i);
             opened = true;

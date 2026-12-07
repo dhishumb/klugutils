@@ -156,6 +156,7 @@ mod tests {
             })
             .collect();
         SavedState {
+            one_window_each: false,
             version: 1,
             saved_at: String::new(),
             model: "per-monitor".into(),

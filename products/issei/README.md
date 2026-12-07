@@ -149,8 +149,8 @@ to project and the tabs follow, `l` on a project opens its apps (and
 into the tab and `h` brings it back. Only the pane with the keyboard
 shows a selection bar. The letters act on the row under the cursor: on
 a project row `a` browses for a repo to add, `o` onboards it (library,
-GitHub, gitops), `e` gives the project an alias, `d` removes it, `r`
-rescans (and reads its gitops folder again) and Space turns every app
+env file, GitHub, gitops), `e` gives the project an alias, `d` removes it, `r`
+rescans (and reads its gitops again) and Space turns every app
 on or off;
 on an app row Space turns that app on or off and `e` goes to its
 fields.
@@ -260,14 +260,49 @@ and pre-flight see that PATH instead of the system's.
 ## Onboarding: GitHub, gitops and the env in the store
 
 `issei onboard <path>` (or, in the TUI, the steps after a scan, and `o`
-on a project row for one already stored) asks three things:
+on a project row for one already stored) asks four things:
 
 1. **A library?** Then it is stored with its GitHub and nothing else is
    asked: a library has nothing to run and no env.
-2. **Its GitHub.** Read from the repo's git config when it has a GitHub
+2. **Its env file**, where its secrets come from. Every env file found
+   is offered, the likeliest first: `.env`, `.env.local`, then other
+   `.env.<name>` (`.env.development`, `.env.dev`, …), `<name>.env` and
+   `env` files, at the root, in `env/` and `config/`, and in each app's
+   folder. Samples (`.env.example`, `.sample`, `.template`, `.dist`),
+   backups and vaults are never offered. Pick one, type a path (from the
+   project's folder; quotes and a pasted newline are fine), or none.
+   `--env-file PATH|none` on the CLI; without it the one chosen before,
+   else the first found.
+3. **Its GitHub.** Read from the repo's git config when it has a GitHub
    remote; otherwise you are asked, and "no" is a fine answer.
-3. **Its folder in the gitops repo** (optional). From it issei reads
-   each environment's env values into the store:
+4. **Its gitops** (optional): a folder, or the gitops repo's URL. Any
+   of these works:
+
+   ```
+   ~/src/gitops/apps/widget-api                       # the project's own folder
+   ~/src/gitops                                       # a checkout: the folder is searched for
+   https://github.com/acme/gitops                     # the repo (also .git, a trailing /)
+   https://github.com/acme/gitops/tree/main/apps/widget-api   # as the browser shows it
+   git@github.com:acme/gitops.git#apps/widget-api     # # names the folder
+   acme/gitops                                        # on your GitHub's host
+   ```
+
+   A repo is read from a clone of it already on disk when there is one
+   (next to the project, or next to any project issei knows), else
+   through your own `gh` (`gh auth login` once): one call lists the
+   repo, then only the values files are fetched. Nothing is cloned and
+   nothing is written to disk. Only GitHub (and GitHub Enterprise)
+   repos are read that way; for GitLab, clone it and give the folder.
+   The project's folder in it is the one the URL names, else the top
+   when it holds the values, else the folder named like the project
+   (any case, `-` = `_`); when several could be it, a short list to
+   pick from (type to filter; the CLI lists them with the exact
+   `--gitops` to pass and exits 1). A wrong answer is never a dead end:
+   the error is under the field with what you typed still in it, and
+   empty skips gitops for now (`o` asks again later).
+
+   From that folder issei reads each environment's env values into the
+   store:
 
    ```
    <gitops repo>/<project>/values.yaml            # the base (when it has environmentVars)
@@ -283,7 +318,7 @@ on a project row for one already stored) asks three things:
    the error names what was looked for, where, and the setting to
    change; nothing is stored.
 
-Keys the project's `.env` has and gitops does not are its **secrets**:
+Keys the project's env file has and gitops does not are its **secrets**:
 their values go into the (encrypted) store, flagged secret, and are
 never printed. `local` is the dev environment (`dit`) with the app's
 own host keys set to `localhost` and its port key to the app's port; it
@@ -297,8 +332,9 @@ launches as before.
 
 ```sh
 issei onboard ~/src/widget-api --gitops ~/src/gitops/widget-api   # asks what the flags leave open
+issei onboard ~/src/widget-api --gitops https://github.com/acme/gitops --env-file .env.local
 issei onboard ~/src/tiny-lib --library
-issei refresh widget-api        # read the gitops folder again (values change); secrets kept
+issei refresh widget-api        # read the gitops again (a folder, or the repo through gh); secrets kept
 issei dbenv widget-api --env local   # what a launch would write, secrets masked
 issei master --env dit          # every key across onboarded projects: common or differing
 issei launch widget-api --db-env pac  # run against pac's values

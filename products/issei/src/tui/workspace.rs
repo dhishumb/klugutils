@@ -45,6 +45,9 @@ pub struct Workspace {
     pub mine: Mine,
     /// The agent session (one at a time), for whichever story started it.
     pub agent: Option<AgentState>,
+    /// How a gitops repo is read (`gh`); tests put a fake here. Handed
+    /// to the threads that read one, never the workspace itself.
+    pub gh: std::sync::Arc<dyn crate::gitops::remote::Gh>,
     /// What [`Workspace::poll_store`] last saw of the store.
     watch: StoreWatch,
 }
@@ -135,6 +138,7 @@ impl Workspace {
             wside: SideState::default(),
             mine: Mine::default(),
             agent: None,
+            gh: std::sync::Arc::new(crate::gitops::remote::GhCli::find()),
             watch: StoreWatch::default(),
         };
         ws.reload()?;

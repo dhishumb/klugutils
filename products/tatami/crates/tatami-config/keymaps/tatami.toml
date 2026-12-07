@@ -32,7 +32,8 @@
 
 # ---- Direct alt chords: one press, one action. The ones you do every
 # minute — moving focus and windows. Workspaces are switched by name on
-# the overview (alt+o), where shift+Enter on a window moves it to one.
+# the overview (alt+o), where shift+Enter on a window moves it to one;
+# alt+shift+m does the same for the focused window.
 
 "alt+/" = "help"
 "alt+o" = "overview"                             # the desk: every monitor, workspace and window
@@ -74,6 +75,9 @@
 # one starts on the monitor under the pointer and the sheet asks for its
 # name (Esc keeps the number it was given).
 "alt+shift+n" = "workspace-new"
+# Move the focused window to a workspace by name and go with it: the sheet
+# lists the workspaces as you type; a name none has makes that workspace.
+"alt+shift+m" = "move-node-to-workspace --create --focus-follows-window"
 
 # ---- The four mode chords. Press one, then a single key; Esc backs out.
 # Pause after the chord and the sheet lists the keys, so the modes are
@@ -101,6 +105,7 @@
 "c" = ["workspace-new", "normal"]                # a new workspace here; the sheet asks its name
 "r" = ["rename-workspace", "normal"]             # the sheet asks a new name for the one shown
 "d" = ["delete-workspace", "normal"]             # the one shown, when it is empty
+"s" = ["spread-workspaces", "normal"]            # each window on this monitor its own workspace (yours stay whole)
 
 # ---- alt+m — move. Sticky: hjkl shove the window around the tree,
 # HJKL throw it to the next monitor (and follow it), until Esc / Enter.

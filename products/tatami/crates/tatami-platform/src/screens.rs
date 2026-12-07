@@ -17,6 +17,18 @@ unsafe extern "C" {
     fn cg_display_create_uuid(display: CGDirectDisplayID) -> Option<NonNull<CFUUID>>;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// Non-zero for the laptop's own panel. (`boolean_t` is a C `int`.)
+    #[link_name = "CGDisplayIsBuiltin"]
+    fn cg_display_is_builtin(display: CGDirectDisplayID) -> u32;
+}
+
+fn is_builtin(id: CGDirectDisplayID) -> bool {
+    // SAFETY: a plain query; any display id is accepted.
+    unsafe { cg_display_is_builtin(id) != 0 }
+}
+
 fn rect(r: CGRect) -> Rect {
     Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
 }
@@ -56,6 +68,7 @@ pub fn screens(mtm: MainThreadMarker) -> Vec<MonitorInfo> {
                 frame: rect(CGDisplayBounds(id)),
                 visible,
                 is_main: id == main,
+                builtin: is_builtin(id),
             })
         })
         .collect()

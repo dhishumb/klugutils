@@ -256,12 +256,34 @@ focus), and never sets the keyboard focus on a window whose
 `WM_HINTS` input is false (read at manage and on every change). A window floated on its own word carries
 `shape_until` and `recheck_shapes` (every rescan, for
 `SHAPE_RECHECK_FOR`) tiles it as soon as `Platform::window_shape` says
-otherwise. A rule's `workspace` targets the workspace of that name when
-one exists, wherever it lives (`rule_workspace`, `model.find`), and is
-otherwise ignored: a rule never makes a workspace. The window is
-attached there with no switch and no focus of ours (a float carried to
-the workspace's monitor, `carry_float`); only the platform's own focus
-event for it shows its workspace, as for any parked window.
+otherwise. A rule's `workspace` targets the workspace of that name,
+wherever it lives (`model.find`); for a window that just appeared
+(`adopt(.., fresh = true)`) with no such workspace, `rule_ws_make` makes
+it on the window's monitor, kept, while a window a scan finds (a start,
+a hot swap) goes where it opened. The window is attached there with no
+switch and no focus of ours (a float carried to the workspace's monitor,
+`carry_float`); only the platform's own focus event for it shows its
+workspace, as for any parked window.
+
+**One window each** (`[workspaces] one_window_each`, `one_each_now`):
+`laptop` is in force while the only monitor reports `builtin`
+(`MonitorInfo::builtin`: macOS `CGDisplayIsBuiltin`, X11 an output named
+`eDP*`, `LVDS*`, `DSI*`), `always` always. `one_each_on` caches it at
+start, on screen changes and reloads. In force, `adopt` gives a fresh
+tiled window with no rule workspace a new workspace named after its app
+(`app_workspace`, `app_ws_base`: `chrome`, `chrome-2`), not kept, and
+shows it; floats and minimized windows are left out. `forget_window`
+then calls `leave_emptied`: a shown, non-kept workspace left with
+nothing switches its monitor to `back_and_forth` (else the first other
+with windows) and is collected. Turning on spreads (`spread_one_each`:
+each non-kept workspace keeps the focused tile, the others go to
+workspaces of their own) at a start whose `SavedState::one_window_each`
+was false (a 1.12 layout has none) and on a screen change that turns it
+on (instead of the numbered `spread_monitor`); already on, a fold's
+tiles spread the same way and `restore_desk(.., spread = true)` spreads
+after the desk's layout. Nothing merges when it turns off. The start
+check keeps windows put together on purpose: only new windows, the
+transition and `spread-workspaces` move anything.
 
 **Tree** (`core/src/tree.rs`). One `SlotMap` arena for all workspace
 roots, so moving a window between workspaces is a re-link. Containers

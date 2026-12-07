@@ -54,6 +54,14 @@ pub enum Msg {
     /// The Run tab's `y` (copy) or `w` (save) of a log finished off the
     /// UI thread: the notice to show, or the error.
     LogExported(Result<String, String>),
+    /// A refresh read an onboarded project's gitops repo through `gh`
+    /// off the UI thread (`views::sidebar::refresh_gitops`): the primary
+    /// projects sidebar stores it. `prefix` = the rescan's line.
+    GitopsRead {
+        project_id: i64,
+        prefix: Option<String>,
+        result: Box<Result<crate::gitops::Read, String>>,
+    },
 }
 
 /// What a picked file is for.

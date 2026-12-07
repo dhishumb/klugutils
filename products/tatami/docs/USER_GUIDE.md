@@ -239,11 +239,12 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+a` | accordion: horizontal ↔ vertical; `alt+shift+e` goes back to tiles |
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: a tall master on the left with the rest stacked beside it / a wide master on top with the rest in a row; `alt+shift+e` goes back to tiles |
 | `alt+shift+n` | a new workspace on the monitor under the pointer, shown at once; the sheet asks its name (see [Workspaces and monitors](#workspaces-and-monitors)) |
+| `alt+shift+m` | move this window to a workspace by name and go with it: the sheet lists the workspaces as you type, `Enter` on a name no workspace has makes it (kept, on the window's monitor), `Esc` cancels |
 | `alt+tab` | the previous workspace |
 | `alt+/` | the key help (type to filter) |
 | `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
 | `alt+o` | the desk on the main monitor as an outline, every workspace by name: `↑`/`↓` move (resting on a workspace or a window shows it), `→`/`←` show or hide a monitor's windows, `Enter` shows the workspace or focuses the window, a letter focuses that window, `/` searches; `ctrl+n` a new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete an empty workspace (`+`, `=`, `-` do the same); `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧Enter` to a workspace picked by name; `Esc` or `alt+o` closes |
-| `alt+w` + | **workspaces**: `h`/`l` previous/next workspace on this monitor, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `c` a new workspace, `r` rename this one, `d` delete this one (when empty) |
+| `alt+w` + | **workspaces**: `h`/`l` previous/next workspace on this monitor, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `c` a new workspace, `r` rename this one, `d` delete this one (when empty), `s` spread: each window on this monitor a workspace of its own (yours stay whole) |
 | `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile |
 | `alt+r` + (sticky) | **resize**: `h`/`l` width, `j`/`k` height, `-`/`+` smart (along the container's axis), `=` balance |
 | `alt+s` + | **service**: `r` reload config, `f` flatten the workspace, `b` balance, `c` save a profile named by the time, `e` tiling on/off, `u` hot-swap to the installed build, `q` quit |
@@ -284,6 +285,32 @@ Tiling is then a deliberate act: move a window into another's workspace
 that screen. A workspace tatami made this way is forgotten when you
 leave it empty, so its number is free again. `alt+o` is the map of it
 all.
+
+**On the laptop alone, one window each.** While the laptop's own screen
+is the only monitor, a row of tiles is too cramped to be useful, so
+every new tiled window opens on a workspace of its own named after its
+app (`chrome`, a second one `chrome-2`, `code`, `mail`) and you are
+taken there, as when an app opens on a phone. Its last window closing
+takes you back to the workspace you were on before. Dialogs, floating
+windows and a window a rule floats stay on the workspace in front, and
+a rule's workspace wins. Two windows side by side are one
+`alt+shift+m` away (type the other's workspace name): new windows and
+closes never pull them apart again.
+
+When it turns on (tatami starting with only the laptop screen, or the
+last other monitor unplugged) the windows already open are spread the
+same way, except in workspaces you made or named, which stay as they
+are; `alt+w` `s` spreads the monitor you are on by hand. A restart with
+it already on spreads nothing (so a pair you put together stays).
+Plugging a monitor in turns it off for new windows and merges nothing
+back: the workspaces stay as they are until you move things.
+
+```toml
+[workspaces]
+one_window_each = "laptop"   # default; "always" on every monitor, "never" for the old way
+```
+
+With `never`, `new_window` decides as before.
 
 In the i3 shape, `alt+v` first makes the next window open below instead
 (`alt+b`: beside, when the container is a column); the split takes
@@ -408,12 +435,30 @@ their numbers (below), so such a key still reaches them; when no
 workspace is called `3`, it makes one on this monitor that goes again
 when you leave it empty.
 
-**Send a window to one.** `⇧Enter` on a window in `alt+o` turns the list
-into the workspaces: type part of a name, `Enter` moves the window there
-(it is not followed; the list stays open, the highlight on the window in
-its new place). A name no workspace has makes one, on the window's
-monitor, named that. From a shell (or a binding):
-`move-node-to-workspace web`.
+**Send a window to one.** `alt+shift+m` asks where the focused window
+goes, on the sheet under the pointer:
+
+```
+move Google Chrome to workspace: web▏          ↑↓ Enter  move  ·  Esc  cancel
+    ▶ new workspace web on Built-in Retina Display
+
+      1  Built-in Retina Display
+        webdev
+```
+
+Type a name. One no workspace has heads the list and `Enter` makes it,
+kept and on the window's monitor, as `alt+shift+n` would, and moves the
+window there; `↓` picks one of the workspaces listed instead (they
+narrow to those whose name has what you typed in it). Either way you go
+along: the workspace is shown and the window keeps the focus. `Esc`
+cancels; a name that cannot be one (`next`, a `;`) is said on the first
+line. `⇧Enter` on a window in `alt+o` is the same list from the
+outline: the window goes without you, the list stays open with the
+highlight on the window in its new place, and `Esc` goes back to the
+outline. From a shell or a binding: `move-node-to-workspace --create
+[--focus-follows-window] [name]` (no name asks on the sheet), or
+AeroSpace's `move-node-to-workspace web`, which makes a `web` that goes
+again when left empty.
 
 **Tie an app to a workspace.** A rule sends every new window of an app
 to a workspace by name, without taking you there:
@@ -425,9 +470,11 @@ workspace = "web"
 ```
 
 The window waits, parked with `web`, until you go there; if `web` is on
-show, it tiles in at once. With no workspace called `web` the window
-stays where it opened, and the rule never makes one; make `web` once and
-it is kept. `app_id` is the bundle id on macOS (`tatami list-apps` lists
+show, it tiles in at once. With no workspace called `web` yet, the
+first such window makes it, on the monitor the window opened on, kept
+as one you made (it stays when the app quits, and no spread splits it),
+just as quietly. A window that was already open when tatami started is
+not "a new window": it stays where it is. `app_id` is the bundle id on macOS (`tatami list-apps` lists
 them) and the `WM_CLASS` class on Linux (`xprop WM_CLASS`, the second
 word); `app_name_regex` and `title_regex` match too (see [Configuration
 recipes](#configuration-recipes)). If the app itself brings its new
@@ -951,6 +998,7 @@ kept anyway):
 names = ["main", "side"]
 persistent = ["scratch"]
 new_window = "own-workspace" # default "tile": a new window joins the visible workspace
+one_window_each = "always"   # default "laptop": a workspace per new window, named after its app, while the laptop screen is alone; "never"
 ```
 
 A `config.toml` from before named workspaces may still say `names = ["1",

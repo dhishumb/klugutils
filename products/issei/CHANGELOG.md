@@ -7,6 +7,23 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.7.0] — 2026-12-07
+
+Onboarding cannot dead-end any more (from the first use at work: the env file was not recognised, and the gitops repo's URL typed at the gitops step was taken for a folder, so nothing could be tested). *Upgrading:* nothing to run: the store migrates itself to schema v13 on the first open (a copy from before is kept as `issei.db.pre-<version>`); projects onboarded with a gitops folder keep working as they are.
+
+### Added
+- **The gitops step takes the repo's URL.** "Gitops for this project: a folder, or the repo's URL (empty: none)". Any of: a folder (absolute, `~`, relative), a checkout of the whole gitops repo (the project's folder is searched for in it), `https://github.com/<org>/<repo>` (with or without `.git` or a trailing `/`), the URL as the browser shows it (`…/tree/<branch>/<folder>`, `…/blob/<branch>/<file>`), `git@<host>:<org>/<repo>.git`, `ssh://…`, `#<folder>` after any of them, and `<org>/<repo>` (on the host of the project's own GitHub, else github.com) when no such folder exists.
+- **A repo is read without cloning it.** First a clone already on disk is looked for (next to the project, or next to any project issei knows, or in the browse and clone folders; its git remote is compared by host, org and name, any case, any URL form) and read as it is. Otherwise the repo is read through your own `gh`: one call lists every path, then only the values files the project needs are fetched (a very large repo is listed folder by folder). Nothing is cloned and nothing is written to disk. `issei refresh` and `r` read it the same way again. GitHub and GitHub Enterprise only; for GitLab or anything else, clone it and give the folder.
+- **Finding the project's folder in the repo.** The folder the URL names; else the top when it holds `values.yaml` (or `envs/`); else the one folder named like the project (its name, slug, folder or GitHub repo; any case, `-` and `_` the same); else a short list of the folders that hold `values.yaml` to pick from (type to filter). `issei onboard` lists them with the exact `--gitops '…'` to pass for each and exits 1 (at a terminal it asks for the number).
+- **The env file step** (new, between *library?* and *GitHub*): every env file of the project, the likeliest first: `.env`, `.env.local`, other `.env.<name>` (`.env.development`, `.env.dev` first), `<name>.env`, `env`, at the root, in `env/` and `config/`, and in each app's folder. Samples (`.env.example`, `.sample`, `.template`, `.dist`), backups (`.bak`, issei's own `.env.issei.bak`) and vaults are never offered. Pick one (↑/↓, type to filter), type a path from the project's folder, or none. The choice is remembered with the project and is the file secrets are read from on every onboard and refresh. `issei onboard --env-file PATH|none`; at a terminal it is asked. A project onboarded before this (or with no answer) uses the first file found, then each app's own `.env`, as before.
+- `docs/security.md`: `gh` is a new destination (what it is asked, when, and that no token passes through issei).
+
+### Changed
+- **No step strands you.** A wrong answer at the gitops step leaves you on the step with what you typed still in the field and one line under it saying what to do instead (`gh` not installed or not logged in to that host, not found or no access, not GitHub, no such folder, a folder with no `values.yaml` in it), and "leave it empty and press Enter to skip for now" (`o` on the project row asks again). Finding the gitops runs in the background with a "reading acme/gitops on github.com…" line; Esc stops waiting and keeps the field.
+- Pasted or typed answers are tidied at every step: the first line only, surrounding quotes, a trailing `/`, shell-escaped spaces (`my\ folder`). A path to a file where a folder is asked (say `values.yaml`) uses its folder; a folder where the env file is asked names the file in it to type.
+- Detection: an app with no env sample takes its keys (port key, default port) from its own env file whatever its name (`.env.local`, `.env.development`, …), not only from `.env`, and imports it as its local env; the note says which file. "no env sample found" now says that onboarding asks for the env file.
+- Schema v13: `project_onboarding` gains `gitops_host`, `gitops_repo`, `gitops_ref`, `gitops_sub` (where the gitops came from when it was named by a URL) and `env_file`. Nothing else changes; a v12 row reads as before.
+
 ## [3.6.0] — 2026-12-06
 
 Project onboarding with the env in the store (part 1). *Upgrading:* nothing to run: the store migrates itself to schema v12 on the first open (a copy from before is kept as `issei.db.pre-<version>`). A project that is never onboarded launches exactly as before.

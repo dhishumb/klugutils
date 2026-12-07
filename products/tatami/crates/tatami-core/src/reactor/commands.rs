@@ -131,6 +131,34 @@ impl<P: Platform> Reactor<P> {
                 let to = self.resolve_ws(target, *wrap)?;
                 self.move_node(id, to, *focus_follows)
             }
+            Action::MoveNodeToWorkspaceCreate {
+                name,
+                focus_follows,
+            } => {
+                let id = self.focused_win()?;
+                let Some(name) = name else {
+                    self.move_ask(id, *focus_follows);
+                    return ok();
+                };
+                let made = self.move_node_named(id, name, *focus_follows)?;
+                Ok(Reply::text(if made {
+                    let m = self.ws_monitor(self.wins[id].ws);
+                    format!("workspace {name} made on {}", self.mon_label(m))
+                } else {
+                    String::new()
+                }))
+            }
+            Action::SpreadWorkspaces => {
+                let m = self.focused_monitor;
+                let n = self.spread_one_each(m);
+                self.gc();
+                Ok(Reply::text(match n {
+                    0 => "nothing to spread: no workspace here holds more than one tile (yours stay whole)"
+                        .to_string(),
+                    1 => "1 window to a workspace of its own".to_string(),
+                    n => format!("{n} windows to workspaces of their own"),
+                }))
+            }
             Action::MoveNodeToMonitor {
                 target,
                 focus_follows,

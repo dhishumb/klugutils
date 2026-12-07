@@ -13,6 +13,7 @@ use issei::{
     config::Config,
     db::Db,
     detect,
+    gitops::remote::{GhCli, fake::FakeGh},
     projenv::{self, Answers, Target},
     tui::{
         EventBus, KeyOutcome, Theme, View,
@@ -45,6 +46,52 @@ fn type_str(v: &mut dyn View<Msg>, s: &str) {
     for c in s.chars() {
         v.on_key(key(c));
     }
+}
+
+/// Wait for the overlay's background lookup (a thread) to answer.
+fn settle(v: &mut DraftReview) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        if v.poll() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the lookup never answered");
+}
+
+/// Every file under fixture `dir`, as `(prefix/rel, text)`.
+fn repo_files(dir: &Path, prefix: &str) -> Vec<(String, String)> {
+    fn walk(base: &Path, d: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, prefix, out);
+            } else {
+                let rel = p.strip_prefix(base).unwrap().display().to_string();
+                out.push((
+                    format!("{prefix}/{rel}"),
+                    std::fs::read_to_string(&p).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, prefix, &mut out);
+    out.sort();
+    out
+}
+
+/// A fake `gh` serving `acme/gitops` with two projects named unlike
+/// widget-api (`svc-a`, `svc-b`), so a pick list comes up.
+fn fake_gh() -> FakeGh {
+    let mut files = repo_files(&fixture("gitops/widget-api"), "apps/svc-a");
+    files.extend(repo_files(&fixture("gitops/gadget-web"), "apps/svc-b"));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    FakeGh::new().repo("acme", "gitops", &refs)
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -174,12 +221,20 @@ fn the_onboarding_overlay_asks_library_github_gitops_and_stores() {
     assert!(text.contains("Is widget-api a library?"), "{text}");
 
     v.on_key(key('n'));
-    let text = picture("onboard-3-github-none-found", &mut v, 120, 24);
+    // The env file: the one found, Enter takes it.
+    let text = picture("onboard-3-env-file", &mut v, 120, 24);
+    assert!(text.contains("3 env file"), "{text}");
+    assert!(text.contains("Its env file"), "{text}");
+    assert!(text.contains("  .env"), "{text}");
+    assert!(text.contains("none — no env file"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("onboard-4-github-none-found", &mut v, 120, 24);
     assert!(text.contains("No GitHub remote found"), "{text}");
     v.on_key(code(KeyCode::Enter));
 
     // A folder that is not a gitops project: nothing stored, the error
-    // says what was looked for and which setting changes it.
+    // says what was looked for and which setting changes it, and the
+    // typed text stays.
     let bad = w.tmp.join("not-gitops");
     std::fs::create_dir_all(&bad).unwrap();
     type_str(&mut v, &bad.display().to_string());
@@ -187,20 +242,31 @@ fn the_onboarding_overlay_asks_library_github_gitops_and_stores() {
         v.on_key(code(KeyCode::Enter)),
         KeyOutcome::Consumed
     ));
-    let text = picture("onboard-4-gitops-error", &mut v, 120, 24);
+    settle(&mut v);
+    let text = picture("onboard-5-gitops-error", &mut v, 120, 30);
     assert!(text.contains("not stored:"), "{text}");
     assert!(text.contains("gitops-envs-folder"), "{text}");
+    assert!(
+        text.contains("leave it empty and press Enter to skip"),
+        "{text}"
+    );
+    assert!(text.contains("not-gitops"), "the typed text stays: {text}");
     assert!(w.ws.borrow().db.list_projects().unwrap().is_empty());
 
     // The right folder: stored, and the Apps tab is next.
     v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     type_str(&mut v, &fixture("gitops/widget-api").display().to_string());
-    let text = picture("onboard-4-gitops", &mut v, 120, 24);
-    assert!(text.contains("Its folder in the gitops repo"), "{text}");
+    let text = picture("onboard-5-gitops", &mut v, 120, 24);
+    assert!(
+        text.contains("Gitops for this project: a folder, or the repo's URL (empty: none)"),
+        "{text}"
+    );
     assert!(matches!(
         v.on_key(code(KeyCode::Enter)),
-        KeyOutcome::Goto(0)
+        KeyOutcome::Consumed
     ));
+    settle(&mut v);
+    assert_eq!(v.take_goto(), Some(0));
     let ws = w.ws.borrow();
     let p = ws.db.get_project("widget-api").unwrap().unwrap();
     assert_eq!(ws.db.project_envs(p.id.unwrap()).unwrap().len(), 4);
@@ -211,6 +277,234 @@ fn the_onboarding_overlay_asks_library_github_gitops_and_stores() {
         ),
         "{n}"
     );
+}
+
+/// Onboard widget-api with the overlay up to the gitops step (the env
+/// file found taken, no GitHub).
+fn to_gitops(w: &World) -> DraftReview {
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&w.tmp.join("widget-api"), &Config::default()).unwrap();
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Enter)); // apps
+    v.on_key(key('n')); // not a library
+    v.on_key(code(KeyCode::Enter)); // .env
+    v.on_key(code(KeyCode::Enter)); // no GitHub
+    v
+}
+
+#[test]
+fn the_gitops_repo_s_url_is_read_through_gh_with_a_pick_list() {
+    let w = world();
+    w.ws.borrow_mut().gh = std::sync::Arc::new(fake_gh());
+    let mut v = to_gitops(&w);
+    // What the user did at work: the repo's URL, as the browser shows it.
+    v.on_paste("https://github.com/acme/gitops/\n");
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("onboard-gitops-reading", &mut v, 120, 30);
+    assert!(
+        text.contains("reading acme/gitops on github.com…"),
+        "{text}"
+    );
+    assert!(text.contains("Esc stops waiting"), "{text}");
+    settle(&mut v);
+    // Neither folder is named widget-api: pick one.
+    let text = picture("onboard-gitops-pick", &mut v, 120, 30);
+    assert!(
+        text.contains("Several folders in acme/gitops (main) hold values.yaml"),
+        "{text}"
+    );
+    assert!(
+        text.contains("apps/svc-a") && text.contains("apps/svc-b"),
+        "{text}"
+    );
+    // Type to filter, then Enter.
+    type_str(&mut v, "svc-a");
+    let text = picture("onboard-gitops-pick-filtered", &mut v, 120, 30);
+    assert!(!text.contains("apps/svc-b"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+    settle(&mut v);
+    assert_eq!(v.take_goto(), Some(0), "stored");
+    let ws = w.ws.borrow();
+    let p = ws.db.get_project("widget-api").unwrap().unwrap();
+    let o = ws.db.onboarding(p.id.unwrap()).unwrap().unwrap();
+    assert_eq!(o.gitops_path, None);
+    assert_eq!(
+        o.gitops_text().as_deref(),
+        Some("https://github.com/acme/gitops#apps/svc-a")
+    );
+    assert_eq!(ws.db.project_envs(p.id.unwrap()).unwrap().len(), 4);
+    let n = ws.notice.clone().unwrap_or_default();
+    assert!(n.contains("4 environment(s)"), "{n}");
+}
+
+#[test]
+fn a_wrong_gitops_answer_never_strands_the_user() {
+    let w = world();
+    // gh is not installed.
+    w.ws.borrow_mut().gh = std::sync::Arc::new(GhCli { bin: None });
+    let mut v = to_gitops(&w);
+    type_str(&mut v, "acme/gitops");
+    v.on_key(code(KeyCode::Enter));
+    settle(&mut v);
+    let text = picture("onboard-gitops-error-no-gh", &mut v, 120, 30);
+    assert!(
+        text.contains("gh (GitHub's command line) is not installed"),
+        "{text}"
+    );
+    assert!(text.contains("local folder"), "{text}");
+    assert!(
+        text.contains("› acme/gitops"),
+        "the typed text stays: {text}"
+    );
+    // GitLab: said plainly, the text kept.
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_str(
+        &mut v,
+        "https://gitlab.example.test/acme/ops/-/tree/main/svc-a",
+    );
+    v.on_key(code(KeyCode::Enter));
+    settle(&mut v);
+    let text = picture("onboard-gitops-error-gitlab", &mut v, 120, 30);
+    assert!(
+        text.contains("only GitHub repos are read remotely"),
+        "{text}"
+    );
+    // A file instead of a folder: its folder is used.
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    v.on_paste(&format!(
+        "'{}'\n",
+        fixture("gitops/widget-api/values.yaml").display()
+    ));
+    // Esc while it looks stops waiting, the field as it was.
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(code(KeyCode::Esc));
+    let text = picture("onboard-gitops-after-esc", &mut v, 120, 30);
+    assert!(text.contains("gitops/widget-api/values.yaml"), "{text}");
+    assert!(text.contains("Enter onboard"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+    settle(&mut v);
+    assert_eq!(v.take_goto(), Some(0), "stored from the file's folder");
+    let p = w.ws.borrow().db.get_project("widget-api").unwrap().unwrap();
+    assert_eq!(
+        w.ws.borrow()
+            .db
+            .onboarding(p.id.unwrap())
+            .unwrap()
+            .unwrap()
+            .gitops_path,
+        Some(fixture("gitops/widget-api").canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn a_pasted_github_url_is_tidied_and_odd_keys_do_not_move_a_step() {
+    let w = world();
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&w.tmp.join("widget-api"), &Config::default()).unwrap();
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Enter));
+    // Keys that mean nothing on the library step leave it there.
+    for c in ['x', '?', ' ', '1'] {
+        v.on_key(key(c));
+    }
+    let text = picture("onboard-library-odd-keys", &mut v, 120, 24);
+    assert!(text.contains("Is widget-api a library?"), "{text}");
+    v.on_key(key('n'));
+    v.on_key(code(KeyCode::Enter)); // .env
+    v.on_paste("  \"https://github.com/acme/widget-api/\"\n");
+    v.on_key(code(KeyCode::Enter));
+    // Empty gitops: stored with none.
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Goto(0)
+    ));
+    let ws = w.ws.borrow();
+    let p = ws.db.get_project("widget-api").unwrap().unwrap();
+    let o = ws.db.onboarding(p.id.unwrap()).unwrap().unwrap();
+    assert_eq!(
+        o.github.as_deref(),
+        Some("https://github.com/acme/widget-api")
+    );
+}
+
+#[test]
+fn an_empty_gitops_answer_skips_it_for_now() {
+    let w = world();
+    let mut v = to_gitops(&w);
+    type_str(&mut v, "/no/such/folder");
+    v.on_key(code(KeyCode::Enter));
+    settle(&mut v);
+    let text = picture("onboard-gitops-error-missing", &mut v, 120, 30);
+    assert!(text.contains("no such folder"), "{text}");
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Goto(0)
+    ));
+    let ws = w.ws.borrow();
+    let p = ws.db.get_project("widget-api").unwrap().unwrap();
+    let o = ws.db.onboarding(p.id.unwrap()).unwrap().unwrap();
+    assert!(o.gitops().is_none());
+    assert_eq!(o.env_file, projenv::EnvFile::File(".env".into()));
+}
+
+#[test]
+fn the_env_step_offers_every_env_file_a_typed_path_or_none() {
+    let w = world();
+    let repo = w.tmp.join("widget-api");
+    std::fs::remove_file(repo.join(".env")).unwrap();
+    std::fs::write(repo.join(".env.local"), "WIDGET_API_TOKEN=fake-local\n").unwrap();
+    std::fs::create_dir_all(repo.join("config")).unwrap();
+    std::fs::write(repo.join("config/dev.env"), "WIDGET_DEV_KEY=fake-dev\n").unwrap();
+    std::fs::write(repo.join("my secrets.txt"), "WIDGET_ODD=fake-odd\n").unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&repo, &Config::default()).unwrap();
+    // The apps step says the env file was found (no sample is needed).
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(key('n'));
+    let text = picture("onboard-env-files", &mut v, 120, 30);
+    assert!(text.contains("2 found"), "{text}");
+    assert!(
+        text.contains(".env.local") && text.contains("config/dev.env"),
+        "{text}"
+    );
+    // A path that is not there: said, nothing lost.
+    type_str(&mut v, "nope.env");
+    v.on_key(code(KeyCode::Down));
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("onboard-env-file-error", &mut v, 120, 30);
+    assert!(text.contains("no such file"), "{text}");
+    assert!(text.contains("› nope.env"), "{text}");
+    // A pasted path with a space, quoted: taken.
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    v.on_paste("\"my secrets.txt\"\n");
+    v.on_key(code(KeyCode::Down));
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("onboard-env-file-taken", &mut v, 120, 24);
+    assert!(text.contains("No GitHub remote found"), "{text}");
+    v.on_key(code(KeyCode::Esc));
+    // Back on the env step: filter to the config one, Enter.
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_str(&mut v, "dev");
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(code(KeyCode::Enter)); // no GitHub
+    type_str(&mut v, &fixture("gitops/widget-api").display().to_string());
+    v.on_key(code(KeyCode::Enter));
+    settle(&mut v);
+    assert_eq!(v.take_goto(), Some(0));
+    let ws = w.ws.borrow();
+    let p = ws.db.get_project("widget-api").unwrap().unwrap();
+    let o = ws.db.onboarding(p.id.unwrap()).unwrap().unwrap();
+    assert_eq!(o.env_file, projenv::EnvFile::File("config/dev.env".into()));
+    let secrets: Vec<String> = ws
+        .db
+        .project_env_vars(p.id.unwrap(), projenv::ALL_ENVS)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.key)
+        .collect();
+    assert_eq!(secrets, vec!["WIDGET_DEV_KEY"]);
 }
 
 #[test]

@@ -302,6 +302,18 @@ pub enum Action {
         target: MonitorTarget,
         wrap: bool,
     },
+    /// `move-node-to-workspace --create [name]`: the focused window to
+    /// the workspace called `name`, made (kept, on the window's monitor,
+    /// as `workspace-new` makes one) when no workspace has that name.
+    /// Without a name the sheet asks, listing the workspaces.
+    MoveNodeToWorkspaceCreate {
+        name: Option<String>,
+        focus_follows: bool,
+    },
+    /// `spread-workspaces`: each tiled window on the focused monitor gets
+    /// a workspace of its own, named after its app; workspaces made or
+    /// named by hand are left as they are.
+    SpreadWorkspaces,
     SummonWorkspace(String),
     /// `workspace-new [name]`: a workspace of its own on the focused
     /// monitor, shown at once. Without a name it gets the lowest free
@@ -416,6 +428,9 @@ fn usage(cmd: &str, msg: impl Into<String>) -> ActionError {
 struct Flags {
     wrap: bool,
     focus_follows: bool,
+    /// `--create` (`move-node-to-workspace` only): a new name makes the
+    /// workspace.
+    create: bool,
     json: bool,
     all: bool,
     mode: Option<String>,
@@ -426,6 +441,7 @@ fn take_flags(cmd: &str, rest: &[&str]) -> Result<(Flags, Vec<String>), ActionEr
     let mut f = Flags {
         wrap: false,
         focus_follows: false,
+        create: false,
         json: false,
         all: false,
         mode: None,
@@ -437,6 +453,7 @@ fn take_flags(cmd: &str, rest: &[&str]) -> Result<(Flags, Vec<String>), ActionEr
         match rest[i] {
             "--wrap-around" => f.wrap = true,
             "--focus-follows-window" => f.focus_follows = true,
+            "--create" => f.create = true,
             "--json" => f.json = true,
             "--all" => f.all = true,
             "--mode" => {
@@ -555,6 +572,9 @@ impl Action {
             return Ok(Action::Exec(rest.join(" ")));
         }
         let (f, pos) = take_flags(cmd, rest)?;
+        if f.create && cmd != "move-node-to-workspace" {
+            return Err(usage(cmd, "--create is a flag of move-node-to-workspace"));
+        }
         Ok(match cmd {
             "focus" if f.window_id.is_some() => Action::FocusWindow(f.window_id.unwrap_or(0)),
             "focus" => match one(cmd, &pos, "direction")? {
@@ -627,6 +647,16 @@ impl Action {
                 wrap: f.wrap,
             },
             "workspace-back-and-forth" => Action::WorkspaceBackAndForth,
+            "move-node-to-workspace" if f.create => Action::MoveNodeToWorkspaceCreate {
+                name: match pos.as_slice() {
+                    [] => None,
+                    [n] => Some(n.clone()),
+                    _ => {
+                        return Err(usage(cmd, "usage: move-node-to-workspace --create [name]"));
+                    }
+                },
+                focus_follows: f.focus_follows,
+            },
             "move-node-to-workspace" => Action::MoveNodeToWorkspace {
                 target: ws_target(one(cmd, &pos, "workspace")?),
                 focus_follows: f.focus_follows,
@@ -641,6 +671,8 @@ impl Action {
                 target: MonitorTarget::parse(one(cmd, &pos, "monitor")?),
                 wrap: f.wrap,
             },
+            "spread-workspaces" if pos.is_empty() => Action::SpreadWorkspaces,
+            "spread-workspaces" => return Err(usage(cmd, "usage: spread-workspaces")),
             "summon-workspace" => Action::SummonWorkspace(one(cmd, &pos, "workspace")?.to_string()),
             "workspace-new" => Action::WorkspaceNew(match pos.as_slice() {
                 [] => None,
@@ -1045,6 +1077,25 @@ mod tests {
         );
         assert!(Action::parse(&["desk".to_string(), "frob".to_string()]).is_err());
         assert_eq!(p("desk spread"), Action::Desk(DeskCmd::Spread));
+        assert_eq!(p("spread-workspaces"), Action::SpreadWorkspaces);
+        assert!(Action::parse(&["spread-workspaces", "x"]).is_err());
+        assert_eq!(
+            p("move-node-to-workspace --create --focus-follows-window"),
+            Action::MoveNodeToWorkspaceCreate {
+                name: None,
+                focus_follows: true
+            }
+        );
+        assert_eq!(
+            p("move-node-to-workspace --create web"),
+            Action::MoveNodeToWorkspaceCreate {
+                name: Some("web".into()),
+                focus_follows: false
+            }
+        );
+        // Without --create the name is still required, as in AeroSpace.
+        assert!(Action::parse(&["move-node-to-workspace"]).is_err());
+        assert!(Action::parse(&["focus", "left", "--create"]).is_err());
         assert_eq!(p("workspace-new"), Action::WorkspaceNew(None));
         assert_eq!(
             p("workspace-new web"),

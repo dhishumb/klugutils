@@ -196,6 +196,7 @@ mod tests {
             enabled: false,
             written_at: 1_000_000,
             state: SavedState {
+                one_window_each: false,
                 version: STATE_VERSION,
                 saved_at: String::new(),
                 model: "per-monitor".into(),

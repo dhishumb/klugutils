@@ -1,15 +1,24 @@
-//! Onboarding a project, in four steps on one overlay: the detected
+//! Onboarding a project, in five steps on one overlay: the detected
 //! apps (toggle, service / task), whether it is a library (then nothing
-//! else is asked), its GitHub (read from the repo's remote, else typed,
-//! empty = none), and its folder in the gitops repo (empty = none). The
-//! last Enter stores it (`projenv::onboard`): the gitops values per
-//! environment, the secrets from its `.env`, its run / debug configs,
-//! the master list. A gitops folder that cannot be read stores nothing;
-//! the error (what was looked for, and the setting that changes it)
-//! stays on the step until the path is fixed or Esc.
+//! else is asked), its env file (the files found to pick from, a typed
+//! path, or none), its GitHub (read from the repo's remote, else typed,
+//! empty = none), and its gitops: a folder on disk, or the gitops repo's
+//! URL (read from a clone found on disk, else through `gh`, nothing
+//! cloned), empty = none. The last Enter stores it (`projenv::onboard`):
+//! the gitops values per environment, the secrets from its env file,
+//! its run / debug configs, the master list.
+//!
+//! No answer is a dead end: finding the gitops runs on a thread (the
+//! step says what it is doing; Esc stops waiting), several folders that
+//! could be the project's give a short list to pick from (type to
+//! filter), and any failure leaves the step as it was, the typed text
+//! intact and the error under it, with "leave it empty to skip for now"
+//! (`o` on the project row asks again later).
 //!
 //! A project already stored (the sidebar's `o`) starts at the library
 //! step with its answers filled in.
+
+use std::{path::PathBuf, sync::mpsc};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -22,15 +31,20 @@ use ratatui::{
 
 use crate::{
     detect::Draft,
+    gitops::{
+        LayoutOverride,
+        input::clean,
+        locate::{self, Choice, Located},
+    },
     model::Project,
-    projenv::{self, Answers, GithubAnswer, Target},
+    projenv::{self, Answers, EnvFile, GithubAnswer, Target},
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
         msg::Msg,
         overlay,
         theme::Theme,
-        widgets::LineEdit,
+        widgets::{LineEdit, Spinner},
         workspace::Shared,
     },
 };
@@ -39,16 +53,36 @@ use crate::{
 enum Step {
     Apps,
     Library,
+    EnvFile,
     Github,
     Gitops,
 }
 
-const STEPS: [(Step, &str); 4] = [
+const STEPS: [(Step, &str); 5] = [
     (Step::Apps, "apps"),
     (Step::Library, "library?"),
+    (Step::EnvFile, "env file"),
     (Step::Github, "GitHub"),
     (Step::Gitops, "gitops"),
 ];
+
+/// Where the gitops step is.
+enum Gitops {
+    /// The field, typed into.
+    Asking,
+    /// Finding it on a thread: what it is doing, and the answer to come.
+    Working {
+        what: String,
+        rx: mpsc::Receiver<Result<Located, String>>,
+    },
+    /// Several folders could be the project's: pick one (type to filter).
+    Pick {
+        where_: String,
+        options: Vec<Choice>,
+        filter: LineEdit,
+        cursor: usize,
+    },
+}
 
 pub struct DraftReview {
     draft: Draft,
@@ -56,12 +90,25 @@ pub struct DraftReview {
     stored: Option<Project>,
     cursor: usize,
     step: Step,
+    /// The env files found (relative to the root), likeliest first.
+    env_found: Vec<PathBuf>,
+    /// The cursor over the env rows (the filtered files, then "none").
+    env_cursor: usize,
+    /// Typed: filters the files, or is a path.
+    env_edit: LineEdit,
+    /// What the env step answered.
+    env_choice: Option<EnvFile>,
     /// The GitHub remote the repo's git config names.
     detected: Option<String>,
     github: LineEdit,
     gitops: LineEdit,
-    /// Why the last Enter stored nothing.
+    gstate: Gitops,
+    spinner: Spinner,
+    /// Why the last Enter stored nothing (or the step's own error).
     error: Option<String>,
+    /// A finished background step asks to close the overlay on the Apps
+    /// tab ([`View::take_goto`]).
+    goto: Option<usize>,
     ws: Shared,
     tx: UiSender<Msg>,
 }
@@ -70,15 +117,23 @@ impl DraftReview {
     /// After a scan: the apps first.
     pub fn new(draft: Draft, ws: Shared, tx: UiSender<Msg>) -> Self {
         let detected = projenv::detect_github(&draft.root);
+        let env_found = crate::detect::env_files(&draft.root, &draft.apps);
         Self {
             github: LineEdit::new(detected.clone().unwrap_or_default()),
             gitops: LineEdit::new(""),
             detected,
+            env_found,
+            env_cursor: 0,
+            env_edit: LineEdit::new(""),
+            env_choice: None,
             draft,
             stored: None,
             cursor: 0,
             step: Step::Apps,
+            gstate: Gitops::Asking,
+            spinner: Spinner::new(),
             error: None,
+            goto: None,
             ws,
             tx,
         }
@@ -97,9 +152,19 @@ impl DraftReview {
             .unwrap_or_default();
         let gitops = before
             .as_ref()
-            .and_then(|b| b.gitops_path.as_ref())
-            .map(|p| p.display().to_string())
+            .and_then(|b| b.gitops_text())
             .unwrap_or_default();
+        let env_found = crate::detect::env_files(&project.root, &project.apps);
+        let mut env_cursor = 0;
+        let mut env_edit = LineEdit::new("");
+        match before.as_ref().map(|b| &b.env_file) {
+            Some(EnvFile::File(p)) => match env_found.iter().position(|f| f == p) {
+                Some(i) => env_cursor = i,
+                None => env_edit.set_text(p.display().to_string()),
+            },
+            Some(EnvFile::None) => env_cursor = env_found.len(),
+            _ => {}
+        }
         let draft = Draft {
             root: project.root.clone(),
             name: project.slug.clone(),
@@ -111,10 +176,17 @@ impl DraftReview {
             stored: Some(project),
             cursor: 0,
             step: Step::Library,
+            env_found,
+            env_cursor,
+            env_edit,
+            env_choice: None,
             detected,
             github: LineEdit::new(github),
             gitops: LineEdit::new(gitops),
+            gstate: Gitops::Asking,
+            spinner: Spinner::new(),
             error: None,
+            goto: None,
             ws,
             tx,
         }
@@ -130,19 +202,136 @@ impl DraftReview {
             Step::Apps => return KeyOutcome::Close,
             Step::Library if self.stored.is_some() => return KeyOutcome::Close,
             Step::Library => Step::Apps,
-            Step::Github => Step::Library,
+            Step::EnvFile => Step::Library,
+            Step::Github => Step::EnvFile,
             Step::Gitops => Step::Github,
         };
         KeyOutcome::Consumed
     }
 
-    /// Store it with the answers given.
-    fn finish(&mut self, library: bool) -> KeyOutcome<Msg> {
+    // ───────────────────────── env file ─────────────────────────
+
+    /// The files the typed text filters to (any part, any case); a text
+    /// that is a path (holds `/`) filters nothing out only when it is
+    /// one of them.
+    fn env_rows(&self) -> Vec<&PathBuf> {
+        let t = clean(self.env_edit.text()).to_ascii_lowercase();
+        self.env_found
+            .iter()
+            .filter(|f| t.is_empty() || f.display().to_string().to_ascii_lowercase().contains(&t))
+            .collect()
+    }
+
+    /// Enter on the env step: the row under the cursor, or the typed path.
+    fn env_enter(&mut self) {
+        let rows: Vec<PathBuf> = self.env_rows().into_iter().cloned().collect();
+        let typed = clean(self.env_edit.text());
+        // The last row is "none", or with text typed "the typed path".
+        let choice = if self.env_cursor < rows.len() {
+            Ok(EnvFile::File(rows[self.env_cursor].clone()))
+        } else if typed.is_empty() {
+            Ok(EnvFile::None)
+        } else {
+            projenv::env_file_answer(&self.draft.root, &typed)
+        };
+        match choice {
+            Ok(c) => {
+                self.env_choice = Some(c);
+                self.error = None;
+                self.step = Step::Github;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    // ───────────────────────── gitops ─────────────────────────
+
+    /// What finding the gitops needs, from the store and the answers.
+    fn locate_ctx(&self) -> anyhow::Result<locate::Ctx> {
+        let ws = self.ws.borrow();
+        let stored_id = self.stored.as_ref().and_then(|p| p.id);
+        let layout = projenv::layout_with(&ws.db, &ws.cfg, stored_id, &LayoutOverride::default())?;
+        let mut names = vec![self.draft.name.clone()];
+        if let Some(p) = &self.stored {
+            names.push(p.name.clone());
+        }
+        let gh_url = clean(self.github.text());
+        let github = if gh_url.is_empty() {
+            self.detected.clone()
+        } else {
+            Some(gh_url)
+        };
+        Ok(projenv::locate_ctx(
+            &ws.db,
+            &ws.cfg,
+            &self.draft.root,
+            &names,
+            github.as_deref(),
+            layout,
+        ))
+    }
+
+    /// Find the gitops `input` names, on a thread.
+    fn start_locate(&mut self, input: String) {
+        let ctx = match self.locate_ctx() {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        let what = locate::working_on(&input, &ctx);
+        let gh = self.ws.borrow().gh.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(locate::resolve(&input, &ctx, gh.as_ref()));
+        });
+        self.error = None;
+        self.gstate = Gitops::Working { what, rx };
+    }
+
+    /// What the thread found: stored, a list to pick from, or the error
+    /// under the field (the typed text kept).
+    fn located(&mut self, result: Result<Located, String>) {
+        self.gstate = Gitops::Asking;
+        match result {
+            Ok(Located::Choose { where_, options }) => {
+                self.gstate = Gitops::Pick {
+                    where_,
+                    options,
+                    filter: LineEdit::new(""),
+                    cursor: 0,
+                };
+            }
+            Ok(at) => {
+                if self.store(false, at).is_ok() {
+                    self.goto = Some(super::APPS);
+                }
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn pick_rows(options: &[Choice], filter: &LineEdit) -> Vec<usize> {
+        let t = clean(filter.text()).to_ascii_lowercase();
+        options
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| t.is_empty() || o.label.to_ascii_lowercase().contains(&t))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    // ───────────────────────── storing ─────────────────────────
+
+    /// Store it with the answers given and the gitops `at`. On an error
+    /// the step stays, the error under it.
+    fn store(&mut self, library: bool, at: Located) -> Result<(), ()> {
         let target = match &self.stored {
             Some(p) => Target::Stored(p.clone()),
             None => Target::New(self.draft.clone()),
         };
-        let typed = self.github.text().trim().to_string();
+        let typed = clean(self.github.text()).trim_end_matches('/').to_string();
         let github = if typed.is_empty() {
             if library {
                 GithubAnswer::Detect
@@ -152,18 +341,21 @@ impl DraftReview {
         } else {
             GithubAnswer::Url(typed)
         };
-        let gitops = if library {
-            None
-        } else {
-            let t = self.gitops.text().trim();
-            (!t.is_empty()).then(|| projenv::absolute(t))
+        let notes = match &at {
+            Located::Local { notes, .. } => notes.clone(),
+            _ => Vec::new(),
         };
         let answers = Answers {
             library,
             github,
-            gitops,
+            env_file: if library {
+                None
+            } else {
+                self.env_choice.clone()
+            },
             ..Answers::default()
-        };
+        }
+        .with_located(if library { Located::Empty } else { at });
         let mut ws = self.ws.borrow_mut();
         let cfg = ws.cfg.clone();
         match projenv::onboard(&ws.db, &cfg, target, answers) {
@@ -172,7 +364,14 @@ impl DraftReview {
                 for l in report.lines() {
                     tracing::info!("{l}");
                 }
-                ws.notice(summary(&report));
+                for n in &notes {
+                    tracing::info!("{n}");
+                }
+                let mut line = summary(&report);
+                if let Some(n) = notes.first() {
+                    line.push_str(&format!(" · {n}"));
+                }
+                ws.notice(line);
                 if ws.reload().is_ok()
                     && let Some(i) = ws.projects.iter().position(|p| p.slug == project.slug)
                 {
@@ -180,14 +379,30 @@ impl DraftReview {
                 }
                 drop(ws);
                 self.tx.app(Msg::Reload);
-                KeyOutcome::Goto(super::APPS)
+                Ok(())
             }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
-                KeyOutcome::Consumed
+                Err(())
             }
         }
     }
+
+    /// Enter on the gitops field: empty stores with none; anything else
+    /// is looked for on a thread.
+    fn gitops_enter(&mut self) -> KeyOutcome<Msg> {
+        let typed = clean(self.gitops.text());
+        if typed.is_empty() {
+            return match self.store(false, Located::Empty) {
+                Ok(()) => KeyOutcome::Goto(super::APPS),
+                Err(()) => KeyOutcome::Consumed,
+            };
+        }
+        self.start_locate(typed);
+        KeyOutcome::Consumed
+    }
+
+    // ───────────────────────── drawing ─────────────────────────
 
     fn step_line(&self, theme: &Theme) -> Line<'static> {
         let mut spans = Vec::new();
@@ -291,35 +506,10 @@ impl DraftReview {
         }
     }
 
-    /// Text lines, then (optionally) one line edit, then the error.
-    fn render_question(
-        &self,
-        f: &mut Frame,
-        area: Rect,
-        theme: &Theme,
-        text: Vec<Line<'static>>,
-        edit: Option<&LineEdit>,
-        after: Vec<Line<'static>>,
-    ) {
-        let n = text.len() as u16;
-        let [top, field, rest] = Layout::vertical([
-            Constraint::Length(n + 1),
-            Constraint::Length(if edit.is_some() { 1 } else { 0 }),
-            Constraint::Min(0),
-        ])
-        .areas(area);
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), top);
-        if let Some(e) = edit {
-            let [mark, input] =
-                Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(field);
-            f.render_widget(
-                Paragraph::new(Span::styled("› ", Style::default().fg(theme.accent))),
-                mark,
-            );
-            e.render(f, input, Style::default().bg(theme.selection));
-        }
-        let mut lines = vec![Line::from("")];
-        lines.extend(after);
+    /// The error block under a step: what went wrong, and that empty
+    /// skips (`skip`: the step has that way out).
+    fn error_lines(&self, theme: &Theme, skip: Option<&'static str>) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
         if let Some(err) = &self.error {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -332,8 +522,230 @@ impl DraftReview {
                 err.clone(),
                 Style::default().fg(theme.error),
             )));
+            if let Some(s) = skip {
+                lines.push(Line::from(Span::styled(
+                    s,
+                    Style::default().fg(theme.muted),
+                )));
+            }
         }
+        lines
+    }
+
+    /// Text lines, then (optionally) one line edit, then `after`, then
+    /// the error.
+    #[allow(clippy::too_many_arguments)]
+    fn render_question(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        text: Vec<Line<'static>>,
+        edit: Option<&LineEdit>,
+        after: Vec<Line<'static>>,
+        skip: Option<&'static str>,
+    ) {
+        let n = text.len() as u16;
+        let [top, field, rest] = Layout::vertical([
+            Constraint::Length(n + 1),
+            Constraint::Length(if edit.is_some() { 1 } else { 0 }),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), top);
+        if let Some(e) = edit {
+            Self::render_field(f, field, theme, e);
+        }
+        let mut lines = vec![Line::from("")];
+        lines.extend(after);
+        lines.extend(self.error_lines(theme, skip));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
+    }
+
+    fn render_field(f: &mut Frame, area: Rect, theme: &Theme, e: &LineEdit) {
+        let [mark, input] =
+            Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
+        f.render_widget(
+            Paragraph::new(Span::styled("› ", Style::default().fg(theme.accent))),
+            mark,
+        );
+        e.render(f, input, Style::default().bg(theme.selection));
+    }
+
+    fn render_env(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let muted = Style::default().fg(theme.muted);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let text = if self.env_found.is_empty() {
+            vec![
+                Line::from(Span::styled(
+                    "No env file found (.env, .env.local, .env.<name>, <name>.env). Its env file?",
+                    bold,
+                )),
+                Line::from(Span::styled(
+                    "Type its path (from the project's folder), or Enter for none.",
+                    muted,
+                )),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled(
+                    "Its env file (secrets are the keys in it that gitops does not have):",
+                    bold,
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "{} found: ↑/↓ pick, type to filter or a path (from the project's folder); none is fine",
+                        self.env_found.len()
+                    ),
+                    muted,
+                )),
+            ]
+        };
+        let rows = self.env_rows();
+        let n = rows.len() + 1;
+        let [top, field, list, rest] = Layout::vertical([
+            Constraint::Length(text.len() as u16 + 1),
+            Constraint::Length(1),
+            Constraint::Length(n as u16 + 1),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), top);
+        Self::render_field(f, field, theme, &self.env_edit);
+        let mut items: Vec<ListItem> = rows
+            .iter()
+            .map(|p| ListItem::new(Line::from(format!("  {}", p.display()))))
+            .collect();
+        items.push(ListItem::new(Line::from(Span::styled(
+            if !clean(self.env_edit.text()).is_empty() {
+                "  the typed path (none: clear it)".to_string()
+            } else {
+                "  none — no env file, no secrets".to_string()
+            },
+            muted,
+        ))));
+        let [_, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(list);
+        let mut state = ListState::default().with_selected(Some(self.env_cursor.min(n - 1)));
+        f.render_stateful_widget(
+            List::new(items).highlight_style(Style::default().bg(theme.selection)),
+            list,
+            &mut state,
+        );
+        f.render_widget(
+            Paragraph::new(self.error_lines(theme, None)).wrap(Wrap { trim: false }),
+            rest,
+        );
+    }
+
+    fn render_gitops(&self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let cfg = self.ws.borrow().cfg.gitops.clone();
+        let muted = Style::default().fg(theme.muted);
+        let values = cfg.values_files.first().cloned().unwrap_or_default();
+        let text = vec![
+            Line::from(Span::styled(
+                "Gitops for this project: a folder, or the repo's URL (empty: none)",
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "a folder: the one with {values} and {}/<env>/{values}, or a gitops checkout (searched)",
+                    cfg.envs_dir
+                ),
+                muted,
+            )),
+            Line::from(Span::styled(
+                "a repo: https://github.com/<org>/<repo>, git@…:<org>/<repo>, <org>/<repo> (#<folder> names one)",
+                muted,
+            )),
+            Line::from(Span::styled(
+                "a repo is read from your clone when there is one, else through gh: nothing is cloned",
+                muted,
+            )),
+        ];
+        match &self.gstate {
+            Gitops::Asking => {
+                let after = vec![
+                    Line::from(Span::styled(
+                        format!(
+                            "Reads `{}` (any depth) per environment; {} is dev and local is derived from it. Keys the project's env file has and gitops does not are kept as secrets.",
+                            cfg.values_key, cfg.dev_env
+                        ),
+                        muted,
+                    )),
+                    Line::from(Span::styled(
+                        "Names differ? Settings tab, group gitops.",
+                        muted,
+                    )),
+                ];
+                self.render_question(
+                    f,
+                    area,
+                    theme,
+                    text,
+                    Some(&self.gitops),
+                    after,
+                    Some("Fix it, or leave it empty and press Enter to skip for now (o on the project row asks again)."),
+                )
+            }
+            Gitops::Working { what, .. } => {
+                let after = vec![Line::from(vec![
+                    Span::styled(
+                        format!("{} ", self.spinner.symbol()),
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::raw(what.clone()),
+                    Span::styled("   Esc stops waiting", muted),
+                ])];
+                self.render_question(f, area, theme, text, Some(&self.gitops), after, None)
+            }
+            Gitops::Pick {
+                where_,
+                options,
+                filter,
+                cursor,
+            } => {
+                let rows = Self::pick_rows(options, filter);
+                let head = vec![
+                    Line::from(Span::styled(
+                        format!(
+                            "Several folders in {where_} hold {values}: which is this project's?"
+                        ),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "↑/↓ pick · type to filter · Enter use it · Esc back to the field",
+                        muted,
+                    )),
+                ];
+                let [top, field, list] = Layout::vertical([
+                    Constraint::Length(3),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                ])
+                .areas(area);
+                f.render_widget(Paragraph::new(head).wrap(Wrap { trim: false }), top);
+                Self::render_field(f, field, theme, filter);
+                let items: Vec<ListItem> = if rows.is_empty() {
+                    vec![ListItem::new(Line::from(Span::styled(
+                        "  nothing matches the filter",
+                        muted,
+                    )))]
+                } else {
+                    rows.iter()
+                        .map(|i| ListItem::new(Line::from(format!("  {}", options[*i].label))))
+                        .collect()
+                };
+                let [_, list] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(list);
+                let mut state = ListState::default()
+                    .with_selected((!rows.is_empty()).then_some((*cursor).min(rows.len() - 1)));
+                f.render_stateful_widget(
+                    List::new(items).highlight_style(Style::default().bg(theme.selection)),
+                    list,
+                    &mut state,
+                );
+            }
+        }
     }
 }
 
@@ -390,9 +802,52 @@ impl View<Msg> for DraftReview {
                 ("n / Enter", "it runs: next"),
                 ("Esc", "back"),
             ],
+            Step::EnvFile => vec![
+                ("↑/↓", "pick a file"),
+                ("type", "filter, or a path"),
+                ("Enter", "next"),
+                ("Esc", "back"),
+            ],
             Step::Github => vec![("Enter", "next"), ("Esc", "back")],
-            Step::Gitops => vec![("Enter", "onboard"), ("Esc", "back")],
+            Step::Gitops => match self.gstate {
+                Gitops::Asking => vec![("Enter", "onboard"), ("Esc", "back")],
+                Gitops::Working { .. } => vec![("Esc", "stop waiting")],
+                Gitops::Pick { .. } => vec![
+                    ("↑/↓", "pick"),
+                    ("type", "filter"),
+                    ("Enter", "use it"),
+                    ("Esc", "back to the field"),
+                ],
+            },
         }
+    }
+
+    fn on_tick(&mut self) {
+        if matches!(self.gstate, Gitops::Working { .. }) {
+            self.spinner.tick();
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Gitops::Working { rx, .. } = &self.gstate else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.located(r);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.gstate = Gitops::Asking;
+                self.error = Some("the lookup stopped without an answer; try again".into());
+                true
+            }
+        }
+    }
+
+    fn take_goto(&mut self) -> Option<usize> {
+        self.goto.take()
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -401,8 +856,12 @@ impl View<Msg> for DraftReview {
             Step::Apps => {
                 self.draft.apps.len().max(2) as u16 + self.draft.notes.len().min(6) as u16 + 1
             }
+            Step::EnvFile => self.env_found.len() as u16 + 12,
             // Room for the error, which names what was looked for.
-            Step::Gitops => 18,
+            Step::Gitops => match &self.gstate {
+                Gitops::Pick { options, .. } => (options.len() as u16 + 7).max(20),
+                _ => 20,
+            },
             _ => 10,
         };
         let h = (body + 6).min(area.height);
@@ -423,21 +882,25 @@ impl View<Msg> for DraftReview {
             .padding(Padding::horizontal(1));
         let inner = block.inner(rect);
         f.render_widget(block, rect);
-        let [steps, gap, body, foot] = Layout::vertical([
+        let [steps, _gap, body, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .areas(inner);
-        let _ = gap;
         f.render_widget(Paragraph::new(self.step_line(theme)), steps);
         let muted = Style::default().fg(theme.muted);
         let foot_text = match self.step {
             Step::Apps => "Enter next  Space on/off  v service/task  Esc discard",
             Step::Library => "y library (stored now)  n / Enter it runs  Esc back",
+            Step::EnvFile => "Enter next  ↑/↓ pick  type filter or a path  Esc back",
             Step::Github => "Enter next  Esc back",
-            Step::Gitops => "Enter onboard  Esc back",
+            Step::Gitops => match self.gstate {
+                Gitops::Asking => "Enter onboard (empty: no gitops for now)  Esc back",
+                Gitops::Working { .. } => "Esc stop waiting (the field stays)",
+                Gitops::Pick { .. } => "Enter use it  ↑/↓ pick  type filter  Esc back to the field",
+            },
         };
         f.render_widget(Paragraph::new(Span::styled(foot_text, muted)), foot);
         match self.step {
@@ -466,8 +929,10 @@ impl View<Msg> for DraftReview {
                     ],
                     None,
                     Vec::new(),
+                    None,
                 )
             }
+            Step::EnvFile => self.render_env(f, body, theme),
             Step::Github => {
                 let text = match &self.detected {
                     Some(_) => vec![
@@ -491,45 +956,24 @@ impl View<Msg> for DraftReview {
                         )),
                     ],
                 };
-                self.render_question(f, body, theme, text, Some(&self.github), Vec::new())
+                self.render_question(f, body, theme, text, Some(&self.github), Vec::new(), None)
             }
-            Step::Gitops => {
-                let cfg = self.ws.borrow().cfg.gitops.clone();
-                let text = vec![
-                    Line::from(Span::styled(
-                        "Its folder in the gitops repo (empty: none):",
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(Span::styled(
-                        format!(
-                            "the folder holding {} and {}/<env>/{}",
-                            cfg.values_files.first().cloned().unwrap_or_default(),
-                            cfg.envs_dir,
-                            cfg.values_files.first().cloned().unwrap_or_default()
-                        ),
-                        muted,
-                    )),
-                ];
-                let after = vec![
-                    Line::from(Span::styled(
-                        format!(
-                            "Reads `{}` (any depth) per environment; {} is dev and local is derived from it. Keys the project's .env has and gitops does not are kept as secrets.",
-                            cfg.values_key, cfg.dev_env
-                        ),
-                        muted,
-                    )),
-                    Line::from(Span::styled(
-                        "Names differ? Settings tab, group gitops.",
-                        muted,
-                    )),
-                ];
-                self.render_question(f, body, theme, text, Some(&self.gitops), after)
-            }
+            Step::Gitops => self.render_gitops(f, body, theme),
         }
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
         if key.code == KeyCode::Esc {
+            if self.step == Step::Gitops {
+                match self.gstate {
+                    Gitops::Asking => {}
+                    // Stop waiting / leave the list: the field as it was.
+                    _ => {
+                        self.gstate = Gitops::Asking;
+                        return KeyOutcome::Consumed;
+                    }
+                }
+            }
             return self.back();
         }
         match self.step {
@@ -559,14 +1003,31 @@ impl View<Msg> for DraftReview {
                 KeyOutcome::Consumed
             }
             Step::Library => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.finish(true),
-                KeyCode::Enter if self.no_apps() => self.finish(true),
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.library_now(),
+                KeyCode::Enter if self.no_apps() => self.library_now(),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter => {
-                    self.step = Step::Github;
+                    self.step = Step::EnvFile;
                     KeyOutcome::Consumed
                 }
                 _ => KeyOutcome::Consumed,
             },
+            Step::EnvFile => {
+                let n = self.env_rows().len() + 1;
+                match key.code {
+                    KeyCode::Enter => self.env_enter(),
+                    KeyCode::Down => self.env_cursor = (self.env_cursor + 1).min(n - 1),
+                    KeyCode::Up => self.env_cursor = self.env_cursor.saturating_sub(1),
+                    KeyCode::Home if self.env_edit.text().is_empty() => self.env_cursor = 0,
+                    KeyCode::End if self.env_edit.text().is_empty() => self.env_cursor = n - 1,
+                    _ => {
+                        if self.env_edit.on_key(key) {
+                            self.error = None;
+                            self.env_cursor = 0;
+                        }
+                    }
+                }
+                KeyOutcome::Consumed
+            }
             Step::Github => {
                 if key.code == KeyCode::Enter {
                     self.step = Step::Gitops;
@@ -575,24 +1036,76 @@ impl View<Msg> for DraftReview {
                 }
                 KeyOutcome::Consumed
             }
-            Step::Gitops => {
-                if key.code == KeyCode::Enter {
-                    return self.finish(false);
+            Step::Gitops => match &mut self.gstate {
+                Gitops::Asking => {
+                    if key.code == KeyCode::Enter {
+                        return self.gitops_enter();
+                    }
+                    if self.gitops.on_key(key) {
+                        self.error = None;
+                    }
+                    KeyOutcome::Consumed
                 }
-                if self.gitops.on_key(key) {
-                    self.error = None;
+                Gitops::Working { .. } => KeyOutcome::Consumed,
+                Gitops::Pick {
+                    options,
+                    filter,
+                    cursor,
+                    ..
+                } => {
+                    let rows = Self::pick_rows(options, filter);
+                    match key.code {
+                        KeyCode::Enter => {
+                            if let Some(i) = rows.get(*cursor) {
+                                let input = options[*i].input.clone();
+                                self.start_locate(input);
+                            }
+                        }
+                        KeyCode::Down if !rows.is_empty() => {
+                            *cursor = (*cursor + 1).min(rows.len() - 1);
+                        }
+                        KeyCode::Up => *cursor = cursor.saturating_sub(1),
+                        _ => {
+                            if filter.on_key(key) {
+                                *cursor = 0;
+                            }
+                        }
+                    }
+                    KeyOutcome::Consumed
                 }
-                KeyOutcome::Consumed
-            }
+            },
         }
     }
 
     fn on_paste(&mut self, s: &str) -> bool {
+        let s = clean(s);
         match self.step {
-            Step::Github => self.github.insert(s.trim()),
-            Step::Gitops => self.gitops.insert(s.trim()),
+            Step::EnvFile => {
+                self.env_edit.insert(&s);
+                self.env_cursor = 0;
+            }
+            Step::Github => self.github.insert(&s),
+            Step::Gitops => match &mut self.gstate {
+                Gitops::Asking => self.gitops.insert(&s),
+                Gitops::Pick { filter, cursor, .. } => {
+                    filter.insert(&s);
+                    *cursor = 0;
+                }
+                Gitops::Working { .. } => return false,
+            },
             _ => return false,
         }
+        self.error = None;
         true
+    }
+}
+
+impl DraftReview {
+    /// `y` (or Enter with no apps) on the library step: stored now.
+    fn library_now(&mut self) -> KeyOutcome<Msg> {
+        match self.store(true, Located::Empty) {
+            Ok(()) => KeyOutcome::Goto(super::APPS),
+            Err(()) => KeyOutcome::Consumed,
+        }
     }
 }

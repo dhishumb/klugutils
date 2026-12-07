@@ -1115,6 +1115,7 @@ mod tests {
             frame: r,
             visible: r,
             is_main: main,
+            builtin: false,
         };
         let infos = [
             info("DELL U2720Q", false, rects[0].1),

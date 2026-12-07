@@ -230,6 +230,22 @@ pub enum NewWindow {
     Tile,
 }
 
+/// When every new tiled window gets a workspace of its own, named after
+/// its app (`chrome`, `chrome-2`), and focus goes there. A laptop screen
+/// on its own is too small to tile a row of windows on; a big monitor
+/// is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OneWindowEach {
+    /// While the only monitor is the laptop's own panel.
+    #[default]
+    Laptop,
+    /// On every monitor, whatever is connected.
+    Always,
+    /// Never: `new_window` decides.
+    Never,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceModel {
@@ -252,8 +268,11 @@ pub struct Workspaces {
     pub names: Vec<String>,
     /// Kept when empty, as a workspace you made or named is.
     pub persistent: Vec<String>,
-    /// `tile` (default) or `own-workspace`.
+    /// `tile` (default) or `own-workspace`, when `one_window_each` is
+    /// not in force.
     pub new_window: NewWindow,
+    /// `laptop` (default), `always` or `never`: see [`OneWindowEach`].
+    pub one_window_each: OneWindowEach,
     /// Shared model only, AeroSpace's syntax: `name = pattern` or
     /// `name = [patterns]`, a pattern being `main`, `secondary`, a 1-based
     /// index or a monitor-name regex. The first monitor present wins.
@@ -611,6 +630,7 @@ mod tests {
         assert_eq!(cfg.layout.default, Layout::HMaster);
         assert_eq!(cfg.layout.attach, Attach::Stack);
         assert_eq!(cfg.workspaces.new_window, NewWindow::Tile);
+        assert_eq!(cfg.workspaces.one_window_each, OneWindowEach::Laptop);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
         assert!(
             cfg.workspaces.names.is_empty(),
@@ -839,6 +859,19 @@ preset = "tatami"
         assert_eq!(
             km.lookup_direct(&c("alt+shift+n")),
             Some(&[Action::WorkspaceNew(None)][..])
+        );
+        assert_eq!(
+            km.lookup_direct(&c("alt+shift+m")),
+            Some(
+                &[Action::MoveNodeToWorkspaceCreate {
+                    name: None,
+                    focus_follows: true
+                }][..]
+            )
+        );
+        assert_eq!(
+            km.lookup_mode("workspaces", &c("s")),
+            Some(&[Action::SpreadWorkspaces, Action::Normal][..])
         );
         assert_eq!(
             km.lookup_mode("workspaces", &c("c")),

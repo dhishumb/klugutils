@@ -39,6 +39,13 @@ fn edid_id(edid: &[u8]) -> Option<String> {
     }))
 }
 
+/// A laptop's own panel, by the kernel's connector name: embedded
+/// DisplayPort, LVDS, or MIPI DSI (`eDP-1`, `LVDS1`, `DSI-1`). RandR names
+/// a monitor after its output.
+fn is_builtin_name(name: &str) -> bool {
+    ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p))
+}
+
 pub(crate) fn query(conn: &RustConnection, root: Window) -> XResult<Vec<MonitorInfo>> {
     let mut out = Vec::new();
     if let Ok(reply) = conn.randr_get_monitors(root, true)?.reply() {
@@ -69,6 +76,7 @@ pub(crate) fn query(conn: &RustConnection, root: Window) -> XResult<Vec<MonitorI
                 .unwrap_or_else(|| name.clone());
             out.push(MonitorInfo {
                 uuid,
+                builtin: is_builtin_name(&name),
                 name,
                 frame,
                 visible: frame,
@@ -85,6 +93,7 @@ pub(crate) fn query(conn: &RustConnection, root: Window) -> XResult<Vec<MonitorI
             frame,
             visible: frame,
             is_main: true,
+            builtin: false,
         });
     }
     if !out.iter().any(|m| m.is_main) {
@@ -119,5 +128,15 @@ mod tests {
         );
         assert_eq!(edid_id(&[0u8; 128]), None, "no identity in it");
         assert_eq!(edid_id(&[1, 2, 3]), None, "too short");
+    }
+
+    #[test]
+    fn a_laptop_panel_is_known_by_its_connector() {
+        for n in ["eDP-1", "eDP1", "LVDS-1", "LVDS1", "DSI-1"] {
+            assert!(is_builtin_name(n), "{n}");
+        }
+        for n in ["HDMI-1", "DP-2", "DVI-D-0", "screen", "VIRTUAL1", ""] {
+            assert!(!is_builtin_name(n), "{n}");
+        }
     }
 }

@@ -18,6 +18,10 @@ pub struct MonitorInfo {
     /// Frame minus menu bar and dock.
     pub visible: Rect,
     pub is_main: bool,
+    /// The laptop's own panel (macOS `CGDisplayIsBuiltin`; X11 an output
+    /// called `eDP…`, `LVDS…` or `DSI…`): `[workspaces] one_window_each =
+    /// "laptop"` is in force while it is the only monitor.
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

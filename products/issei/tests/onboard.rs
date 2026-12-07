@@ -290,7 +290,13 @@ fn local_is_dev_with_the_app_s_host_and_port_and_a_refresh_flows_through() {
     .unwrap();
     std::fs::remove_file(widget.join(".env")).unwrap();
     let stored = w.db.get_project("widget-api").unwrap().unwrap();
-    let r = projenv::refresh(&w.db, &w.cfg, &stored).unwrap();
+    let r = projenv::refresh(
+        &w.db,
+        &w.cfg,
+        &stored,
+        &issei::gitops::remote::GhCli { bin: None },
+    )
+    .unwrap();
     let d = r.diffs.iter().find(|d| d.env == "dit").unwrap();
     assert_eq!(d.added, ["WIDGET_NEW"]);
     assert_eq!(d.removed, ["WIDGET_FEATURE_X"]);
@@ -322,7 +328,13 @@ fn local_is_dev_with_the_app_s_host_and_port_and_a_refresh_flows_through() {
     let mut f = std::fs::read_to_string(&dit).unwrap();
     f.push_str("      WIDGET_API_TOKEN: not-secret-after-all\n");
     std::fs::write(&dit, f).unwrap();
-    let r = projenv::refresh(&w.db, &w.cfg, &stored).unwrap();
+    let r = projenv::refresh(
+        &w.db,
+        &w.cfg,
+        &stored,
+        &issei::gitops::remote::GhCli { bin: None },
+    )
+    .unwrap();
     assert_eq!(r.shadowed, ["WIDGET_API_TOKEN"]);
     let local = projenv::resolve(&w.db, &w.cfg, &stored, Some(&app), "local").unwrap();
     let tok = local
@@ -334,9 +346,14 @@ fn local_is_dev_with_the_app_s_host_and_port_and_a_refresh_flows_through() {
 
     // A folder that cannot be read changes nothing.
     std::fs::remove_dir_all(gitops.join("envs")).unwrap();
-    let e = projenv::refresh(&w.db, &w.cfg, &stored)
-        .unwrap_err()
-        .to_string();
+    let e = projenv::refresh(
+        &w.db,
+        &w.cfg,
+        &stored,
+        &issei::gitops::remote::GhCli { bin: None },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("gitops-envs-folder"), "{e}");
     assert_eq!(w.db.project_envs(p.id.unwrap()).unwrap().len(), 5);
 }
@@ -723,4 +740,242 @@ fn a_launch_takes_the_store_env_and_never_reads_the_project_env() {
     let plan = build(EnvName::Local, None, &[(&p, none)]).unwrap();
     assert!(plan.apps[0].env_source.is_none());
     assert!(plan.apps[0].env_text.contains("NODE_ENV=development\n"));
+}
+
+/// Every file under fixture `dir`, as `(prefix/rel, text)` for a fake
+/// GitHub repo.
+fn repo_files(dir: &Path, prefix: &str) -> Vec<(String, String)> {
+    fn walk(base: &Path, d: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, prefix, out);
+            } else {
+                let rel = p.strip_prefix(base).unwrap().display().to_string();
+                out.push((
+                    format!("{prefix}/{rel}"),
+                    std::fs::read_to_string(&p).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, prefix, &mut out);
+    out.sort();
+    out
+}
+
+/// A fake `gh` serving `acme/gitops` on github.com with the widget-api
+/// and gadget-web fixtures under `apps/`.
+fn fake_gitops_repo() -> issei::gitops::remote::fake::FakeGh {
+    let mut files = repo_files(&fixture("gitops/widget-api"), "apps/widget-api");
+    files.extend(repo_files(&fixture("gitops/gadget-web"), "apps/gadget-web"));
+    files.push(("README.md".into(), "# ops\n".into()));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    issei::gitops::remote::fake::FakeGh::new().repo("acme", "gitops", &refs)
+}
+
+#[test]
+fn an_oddly_named_env_file_is_found_chosen_and_read_for_secrets() {
+    let w = world();
+    let root = w.tmp.join("widget-api");
+    copy_dir(&fixture("node-single"), &root);
+    // No `.env`: the developer's file is `.env.development`, and another
+    // sits in config/.
+    std::fs::write(
+        root.join(".env.development"),
+        "WIDGET_API_TOKEN=fake-token-dev\nWIDGET_ONLY_DEV=fake-dev-only\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/local.env"),
+        "WIDGET_FROM_CONFIG=fake-cfg\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env.sample"), "NOT_A_SECRET=x\n").unwrap();
+    let root = root.canonicalize().unwrap();
+    let draft = detect::scan(&root, &w.cfg).unwrap();
+    assert_eq!(
+        detect::env_files(&root, &draft.apps),
+        vec![
+            PathBuf::from(".env.development"),
+            PathBuf::from("config/local.env")
+        ],
+        "samples are not env files"
+    );
+    // Not chosen: the first found.
+    let (p, r) = onboard(&w, &root, with_gitops(fixture("gitops/widget-api")));
+    let pid = p.id.unwrap();
+    assert_eq!(r.env_file, ".env.development (the first found)");
+    assert!(
+        r.secrets_added.contains(&"WIDGET_ONLY_DEV".to_string()),
+        "{:?}",
+        r.secrets_added
+    );
+    assert!(!r.secrets_added.contains(&"WIDGET_FROM_CONFIG".to_string()));
+    for l in r.lines() {
+        no_secret_in(&l);
+    }
+    // Chosen: that file, remembered for the refresh.
+    let (_, r) = projenv::onboard(
+        &w.db,
+        &w.cfg,
+        Target::Stored(p.clone()),
+        Answers {
+            env_file: Some(projenv::env_file_answer(&root, "'config/local.env'\n").unwrap()),
+            ..with_gitops(fixture("gitops/widget-api"))
+        },
+    )
+    .unwrap();
+    assert_eq!(r.env_file, "config/local.env");
+    assert_eq!(r.secrets_added, vec!["WIDGET_FROM_CONFIG".to_string()]);
+    let o = w.db.onboarding(pid).unwrap().unwrap();
+    assert_eq!(
+        o.env_file,
+        projenv::EnvFile::File(PathBuf::from("config/local.env"))
+    );
+    // Onboarding again without an answer keeps the choice.
+    let (_, r) = projenv::onboard(
+        &w.db,
+        &w.cfg,
+        Target::Stored(p.clone()),
+        with_gitops(fixture("gitops/widget-api")),
+    )
+    .unwrap();
+    assert_eq!(r.env_file, "config/local.env");
+    // A typed path that is wrong says why; none is always fine.
+    let e = projenv::env_file_answer(&root, "nope.env").unwrap_err();
+    assert!(e.contains("no such file"), "{e}");
+    let e = projenv::env_file_answer(&root, "config").unwrap_err();
+    assert!(e.contains("is a folder: type the file's path"), "{e}");
+    assert_eq!(
+        projenv::env_file_answer(&root, "none"),
+        Ok(projenv::EnvFile::None)
+    );
+    assert_eq!(
+        projenv::env_file_answer(&root, &root.join(".env.development").display().to_string()),
+        Ok(projenv::EnvFile::File(PathBuf::from(".env.development")))
+    );
+}
+
+#[test]
+fn a_gitops_repo_url_is_read_through_gh_stored_and_refreshed_the_same_way() {
+    let w = world();
+    let widget = repo(&w.tmp, "widget-api", WIDGET_ENV, None);
+    let gh = fake_gitops_repo();
+    let draft = detect::scan(&widget, &w.cfg).unwrap();
+    let layout = projenv::layout_with(&w.db, &w.cfg, None, &Default::default()).unwrap();
+    let ctx = projenv::locate_ctx(
+        &w.db,
+        &w.cfg,
+        &widget,
+        std::slice::from_ref(&draft.name),
+        None,
+        layout,
+    );
+    // The URL as a browser shows it, pasted with quotes and a newline.
+    let at =
+        issei::gitops::locate::resolve("\"https://github.com/acme/gitops/\"\n", &ctx, &gh).unwrap();
+    let (p, r) = projenv::onboard(
+        &w.db,
+        &w.cfg,
+        Target::New(draft),
+        Answers::default().with_located(at),
+    )
+    .unwrap();
+    let pid = p.id.unwrap();
+    assert_eq!(r.envs.len(), 4, "{:?}", r.envs);
+    assert_eq!(
+        r.gitops,
+        Some(PathBuf::from(
+            "https://github.com/acme/gitops/tree/main/apps/widget-api"
+        ))
+    );
+    let o = w.db.onboarding(pid).unwrap().unwrap();
+    assert_eq!(o.gitops_path, None, "nothing on disk");
+    let g = o.gitops_repo.clone().unwrap();
+    assert_eq!(
+        (g.host.as_str(), g.slug(), g.sub.as_str(), g.r#ref.clone()),
+        (
+            "github.com",
+            "acme/gitops".to_string(),
+            "apps/widget-api",
+            None
+        )
+    );
+    assert_eq!(
+        o.gitops_text().as_deref(),
+        Some("https://github.com/acme/gitops#apps/widget-api")
+    );
+    // gh was asked for the repo, its tree and widget-api's values only.
+    let calls = gh.calls();
+    assert!(calls.iter().all(|c| !c.contains("gadget-web")), "{calls:?}");
+    // The store env works as for a folder.
+    let res = projenv::resolve(&w.db, &w.cfg, &p, Some(&p.apps[0]), "local").unwrap();
+    assert!(res.label.starts_with("local = dit"), "{}", res.label);
+    // Refresh reads it through gh again.
+    let r = projenv::refresh(&w.db, &w.cfg, &p, &gh).unwrap();
+    assert!(r.refreshed && r.envs.len() == 4);
+    // gh missing: refused, with what to do, and nothing changes.
+    let e = projenv::refresh(
+        &w.db,
+        &w.cfg,
+        &p,
+        &issei::gitops::remote::GhCli { bin: None },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("gh (GitHub's command line) is not installed"),
+        "{e}"
+    );
+    assert!(e.contains("local folder"), "{e}");
+    assert_eq!(w.db.project_envs(pid).unwrap().len(), 4);
+}
+
+#[test]
+fn several_candidate_folders_on_the_cli_name_the_exact_flag() {
+    let w = world();
+    let home = tempfile::tempdir().unwrap();
+    // A local gitops checkout with two projects, neither named like this
+    // one: the CLI lists them and exits non-zero with the flag to pass.
+    let ops = w.tmp.join("ops repo");
+    copy_dir(&fixture("gitops/widget-api"), &ops.join("apps/svc-a"));
+    copy_dir(&fixture("gitops/gadget-web"), &ops.join("apps/svc-b"));
+    let thing = repo(&w.tmp, "thing", "THING_TOKEN=fake-t\n", None);
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["onboard"])
+        .arg(&thing)
+        .arg("--gitops")
+        .arg(format!("'{}/'", ops.display()))
+        .write_stdin("")
+        .assert()
+        .failure();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(err.contains("several folders in"), "{err}");
+    let flag = format!("--gitops '{}'", ops.join("apps/svc-a").display());
+    assert!(err.contains(&flag), "{err}");
+    no_secret_in(&err);
+    // That flag onboards it; the env file flag picks the file.
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["onboard"])
+        .arg(&thing)
+        .arg("--gitops")
+        .arg(ops.join("apps/svc-a"))
+        .args(["--env-file", ".env"])
+        .write_stdin("")
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("  env file: .env\n"), "{text}");
+    assert!(text.contains("environments: dit (dev)"), "{text}");
+    no_secret_in(&text);
 }
