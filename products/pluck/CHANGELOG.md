@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Tatami: make, rename and delete workspaces from the Windows list.** "does pluck have means to create new workspace etc": it did not; with Tatami's workspaces named and made by hand, that took `alt+w` or a shell. In the Tatami list `Ctrl+n` asks a name in the search field (`New workspace, on the monitor Tatami calls current (the pointer's)`) and runs `tatami workspace-new <name>`, which shows it there; `Ctrl+r` on a workspace asks its new name, the field starting with the old one, and runs `tatami rename-workspace <old> <new>`; `Ctrl+Backspace` on a workspace asks once (`Ctrl+Backspace again within 3 s to delete workspace notes`) and the second press runs `tatami delete-workspace <name>`. A name is checked first by Tatami's own rules (one word of at most 32 characters, no `;`, not starting with `-`, not `next` or `prev`) and refused in Tatami's words before anything runs. The command runs off the drawing thread with the panel up; the footer shows Tatami's answer (`workspace chat on DELL U2720Q`) or its refusal as it words it (`tatami: web has 2 windows; move or close them first`, a monitor's only workspace), and the list is read again. `Ctrl+m`'s list takes a new name too: when what is typed leaves no workspace, it says `Enter: a new workspace chat, Code moved there`, and `Enter` runs `move-node-to-workspace chat` (Tatami makes the workspace and moves the window in one command, so a refusal leaves nothing made) and then `rename-workspace chat chat`, which keeps it as Tatami's overview keeps a name typed there; if only that last step fails the log says the workspace holds the window but is not kept. The footer on a workspace's row now names its own keys (`Enter show  Ctrl+n new workspace  Ctrl+r rename  Ctrl+Backspace delete`), and the help (`Ctrl+/`) lists them, `Ctrl+m` in place of the `Ctrl+1`–`Ctrl+9` row that 3.45.0 retired from the keys but left in the help.
+
 ## v3.45.0 — 2026-12-06
 
 ### Changed
