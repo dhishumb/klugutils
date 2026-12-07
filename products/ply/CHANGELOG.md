@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.22.0] — 2026-12-06
+
 ### Fixed
 
 - **Copy mode has vim's motions, with or without a selection.** Before, copy mode (`⌘g [`) knew eight moves (`h j k l`, `0 $`, `g G`, the page keys) and the same eight after `v`: no word motions, so extending a selection meant crawling a cell at a time with `l`, and keys a vim hand reaches for did something else or nothing. Every key was lowercased, so `V` toggled the `v` selection off again instead of selecting lines, `L` and `H` moved one cell instead of to the view's bottom and top, and `W B E ^ { } o q` and counts did nothing. Now the same table serves before and after `v`, and with a selection up the cursor is the end that moves: `w b e` and `W B E` (across soft-wrapped lines and line breaks; `中文` is one word), `0 ^ $` on the logical line (`$` stops at the last character, not the edge), `gg G`, `H M L`, `{ }`, half and full pages, and counts (`3j`, `2w`); `v` characters, `V` whole lines, `Ctrl+v` a block, the same key again drops it and another reshapes it keeping its ends; `o` swaps the ends; `y` or Enter copies and leaves; Esc drops the selection, then leaves; `q` leaves. The view follows the cursor through the scrollback whichever end moves. A yank no longer puts a space inside every wide character (`中文` came out `中 文`, from the mouse too) and a line the terminal soft-wrapped comes out as the one line it was. `⌘?` and the which-key sheet list every copy-mode key, grouped, from the one table the keys are read against, and the help finds them by `copy`, `select`, `visual`, `line`, `word`, `yank`, `page`, `top`, `bottom`; `search` finds the note that copy mode has no `/` of its own (`q`, then `⌘g /`).

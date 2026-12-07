@@ -142,6 +142,21 @@ struct WireMonitor {
     index: u32,
     name: String,
     uuid: String,
+    /// The name the user gave it (`tatami rename-monitor`, Tatami 1.12),
+    /// absent or null when it has none.
+    #[serde(default)]
+    given_name: Option<String>,
+}
+
+impl WireMonitor {
+    /// What to call it: the given name when it has one, else its own.
+    fn label(&self) -> String {
+        self.given_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&self.name)
+            .to_string()
+    }
 }
 
 #[derive(Deserialize)]
@@ -186,7 +201,7 @@ pub fn parse(windows: &str, monitors: Option<&str>) -> Result<Vec<Win>, String> 
                 app: w.app,
                 title: w.title,
                 workspace: w.workspace,
-                monitor: mon.map_or(w.monitor.clone(), |m| m.name.clone()),
+                monitor: mon.map_or(w.monitor.clone(), WireMonitor::label),
                 monitor_index: mon.map_or(u32::MAX, |m| m.index),
                 focused: w.focused,
                 minimized: w.minimized,
@@ -216,7 +231,7 @@ pub fn parse_spaces(spaces: &str, monitors: Option<&str>) -> Result<Vec<Space>, 
             let mon = mons.iter().find(|m| m.uuid == s.monitor);
             Space {
                 name: s.name,
-                monitor: mon.map_or(s.monitor.clone(), |m| m.name.clone()),
+                monitor: mon.map_or(s.monitor.clone(), WireMonitor::label),
                 monitor_index: mon.map(|m| m.index).or(s.monitor_index).unwrap_or(u32::MAX),
                 windows: s.windows,
                 visible: s.visible,
@@ -993,6 +1008,23 @@ mod tests {
                 row(1685, "Code", "lib.rs — cfaas   1 · ZOWIE RL LCD (2)"),
             ]
         );
+    }
+
+    #[test]
+    fn a_monitor_shows_under_the_name_the_user_gave_it() {
+        let mons = r#"[
+  {"index": 1, "name": "DELL U2720Q", "uuid": "DELL", "given_name": "Desk left"},
+  {"index": 2, "name": "Built-in Retina Display", "uuid": "LAP", "given_name": null},
+  {"index": 3, "name": "LG", "uuid": "LG"}
+]"#;
+        let spaces = r#"[
+  {"name": "web", "monitor": "DELL"},
+  {"name": "mail", "monitor": "LAP"},
+  {"name": "tv", "monitor": "LG"}
+]"#;
+        let s = parse_spaces(spaces, Some(mons)).unwrap();
+        let names: Vec<&str> = s.iter().map(|s| s.monitor.as_str()).collect();
+        assert_eq!(names, ["Desk left", "Built-in Retina Display", "LG"]);
     }
 
     #[test]

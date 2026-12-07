@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.12.0] — 2026-12-06
+
 ### Performance
 
 Typing, measured and cut (`crates/kludge-core/src/typing_perf_tests.rs`,
