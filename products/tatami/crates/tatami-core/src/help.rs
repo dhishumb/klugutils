@@ -96,7 +96,7 @@ fn typed(h: &mut Help, km: &Keymap<Action>) {
     }
     h.typed(
         "tatami <command>",
-        "in a terminal: any command (focus left, workspace 3, ...)",
+        "in a terminal: any command (focus left, workspace web, ...)",
     );
 }
 
@@ -362,7 +362,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert!(n > 80, "the default keymap has {n} bindings");
+        assert!(n > 60, "the default keymap has {n} bindings");
     }
 
     #[test]
@@ -376,12 +376,17 @@ mod tests {
             .collect();
         assert!(shared.contains(&("alt+/", "this help (type to filter)")));
         assert!(shared.contains(&("alt+h/j/k/l", "focus window left / down / up / right")));
-        assert!(shared.contains(&("alt+1-9", "go to workspace 1-9")));
-        // The workspace keys come from the table: a keymap with fewer
-        // digits shows fewer.
+        // Workspaces are named (1.11.0): the default keymap has no
+        // numbered workspace keys, so the help lists none. The rows come
+        // from the table: a keymap that binds some shows them, folded.
+        assert!(!h.covers("alt+1"));
         let mut km = keymap();
-        for d in 4..=9 {
-            km.unbind(None, &KeyChord::parse(&format!("alt+{d}")).unwrap());
+        for d in 1..=3 {
+            km.bind(
+                None,
+                KeyChord::parse(&format!("alt+{d}")).unwrap(),
+                Action::parse_chain(&format!("workspace {d}")).unwrap(),
+            );
         }
         let h = build(&km, "alt");
         assert!(h.rows().iter().any(|r| r.keys == "alt+1-3"));
@@ -414,7 +419,7 @@ mod tests {
         assert!(
             h.rows()
                 .iter()
-                .any(|r| r.group == "alt+w  workspaces" && r.keys == "1-9")
+                .any(|r| r.group == "alt+w  workspaces" && r.keys == "c")
         );
     }
 
