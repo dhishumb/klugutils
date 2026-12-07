@@ -6,6 +6,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 
+use crate::keys::{self, Scope};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordStep {
     Current,
@@ -107,6 +109,20 @@ impl SettingsState {
             status: None,
         }
     }
+
+    /// Which rows of the key table apply now.
+    pub fn scope(&self) -> Scope {
+        match &self.view {
+            SettingsView::Menu { .. } => Scope::Settings,
+            SettingsView::ChangePassword(_) => Scope::SettingsPassword,
+            SettingsView::EditTimeout(_) => Scope::SettingsTimeout,
+            SettingsView::ManageCategories(m) => match &m.overlay {
+                Some(CategoryOverlay::Add { .. }) => Scope::CategoryAdd,
+                Some(CategoryOverlay::Delete { .. }) => Scope::CategoryDelete,
+                None => Scope::Categories,
+            },
+        }
+    }
 }
 
 impl Default for SettingsState {
@@ -163,14 +179,8 @@ pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext
         SettingsView::Menu { .. } => state
             .status
             .clone()
-            .unwrap_or_else(|| "↑/↓ select  Enter open  Esc back to list".into()),
-        SettingsView::ChangePassword(_) => "Enter next  Esc cancel".into(),
-        SettingsView::EditTimeout(_) => "Enter save  Esc cancel".into(),
-        SettingsView::ManageCategories(s) => match &s.overlay {
-            Some(CategoryOverlay::Add { .. }) => "Enter add  Esc cancel".into(),
-            Some(CategoryOverlay::Delete { .. }) => "y delete  n cancel".into(),
-            None => "↑/↓ select  a add  d delete  Esc back".into(),
-        },
+            .unwrap_or_else(|| keys::footer(state.scope())),
+        _ => keys::footer(state.scope()),
     };
     let footer = Paragraph::new(help).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);

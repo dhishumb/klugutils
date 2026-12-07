@@ -8,6 +8,8 @@ use ratatui::{
 use uuid::Uuid;
 use yoink_core::model::{Category, Entry, Vault};
 
+use crate::keys::{self, Scope};
+
 #[derive(Debug, Clone)]
 pub enum ListOverlay {
     /// Choose a category before opening the new-entry form.
@@ -100,6 +102,17 @@ impl ListScreenState {
 
     pub fn close_overlay(&mut self) {
         self.overlay = None;
+    }
+
+    /// Which rows of the key table apply now.
+    pub fn scope(&self) -> Scope {
+        match (&self.overlay, self.mode) {
+            (Some(ListOverlay::Picker { .. }), _) => Scope::Picker,
+            (Some(ListOverlay::Delete { .. }), _) => Scope::Delete,
+            (Some(ListOverlay::Detail { .. }), _) => Scope::Popup,
+            (None, ListMode::Normal) => Scope::List,
+            (None, ListMode::Search) => Scope::ListSearch,
+        }
     }
 }
 
@@ -223,9 +236,12 @@ pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenSt
     }
     f.render_stateful_widget(list, chunks[1], &mut ls);
 
-    let footer_text = state.status.clone().unwrap_or_else(|| match state.mode {
-        ListMode::Normal => "/ search  Enter view  y copy  a add  e edit  d delete  g generator  s settings  l lock  q quit".into(),
-        ListMode::Search => "type to filter  ↑/↓ navigate  Enter/Esc exit search  Ctrl+U clear".into(),
+    // The list's own keys, also under a popup (it has its own bar).
+    let footer_text = state.status.clone().unwrap_or_else(|| {
+        keys::footer(match state.mode {
+            ListMode::Normal => Scope::List,
+            ListMode::Search => Scope::ListSearch,
+        })
     });
     let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);
@@ -310,7 +326,7 @@ fn render_overlay(f: &mut Frame, area: Rect, overlay: &ListOverlay, vault: &Vaul
                 width: popup.width.saturating_sub(2),
                 height: 1,
             };
-            let help = Paragraph::new("y yank password  e edit  Esc/q close")
+            let help = Paragraph::new(keys::footer(Scope::Popup))
                 .style(Style::default().fg(Color::DarkGray))
                 .alignment(Alignment::Center);
             f.render_widget(help, help_rect);

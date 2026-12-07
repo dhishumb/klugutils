@@ -3278,6 +3278,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "klug-help"
+version = "0.1.0"
+
+[[package]]
 name = "klug-paths"
 version = "0.1.0"
 dependencies = [
@@ -7176,6 +7180,7 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "klug-help",
  "klug-paths",
  "libc",
  "ratatui",

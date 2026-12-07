@@ -20,6 +20,9 @@ tatami-x11 = { path = "crates/tatami-x11" }
 # Where every klugutils product keeps its files: ~/.klugutils/data/tatami
 # (docs/plans/klug-migrate.md).
 klug-paths = { path = "../../shared/klug-paths" }
+# The key help's one layout across klugutils products
+# (docs/plans/help-across-products.md).
+klug-help = { path = "../../shared/klug-help" }
 
 # Errors
 thiserror = "2"

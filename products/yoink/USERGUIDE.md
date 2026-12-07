@@ -175,7 +175,7 @@ categories are sorted alphabetically). Within each group entries are
 alphabetical by title. The cursor moves entry-to-entry; headers are
 not selectable.
 
-**Normal-mode keys** (see footer for the live cheat sheet):
+**Normal-mode keys** (see the footer, or press `?` for every key):
 
 | Key             | Action                                            |
 | --------------- | ------------------------------------------------- |
@@ -825,6 +825,11 @@ something else, you may be on an older binary; rebuild with
 ---
 
 ## Keymap cheat sheet
+
+Press `?` on the list, an entry's popup or the edit screen (in NORMAL)
+for the full, current key list: what you can type first, then the keys
+every screen shares, then each screen's own. Type to filter it; Esc
+clears the filter, then closes. The footers come from the same table.
 
 ### First-run screen
 

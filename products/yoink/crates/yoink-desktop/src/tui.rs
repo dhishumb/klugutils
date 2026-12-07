@@ -1,5 +1,7 @@
 use crate::{
-    clipboard, ops,
+    clipboard,
+    keys::{self, Scope},
+    ops,
     session::{self, NoKey, Session, Via},
     storage::{Layout, State},
     ui::{
@@ -9,6 +11,7 @@ use crate::{
             MENU_ITEMS as FIRST_RUN_MENU_ITEMS,
         },
         generator::GeneratorState,
+        help::HelpView,
         list::{ListMode, ListOverlay, ListScreenState},
         settings::{
             CategoryOverlay, MENU_ITEMS, ManageCategoriesState, PasswordChangeState, PasswordStep,
@@ -50,6 +53,8 @@ struct App {
     /// The open vault's entries and settings, as shown.
     vault: Vault,
     screen: Screen,
+    /// The `?` help, open over `screen`.
+    help: Option<HelpView>,
     last_activity: Instant,
 }
 
@@ -60,6 +65,7 @@ impl App {
             session: None,
             vault: Vault::new(),
             screen: Screen::Unlock(UnlockState::new(UnlockMode::Keystore)),
+            help: None,
             last_activity: Instant::now(),
         };
         app.start();
@@ -118,6 +124,7 @@ impl App {
         let via = self.session.as_ref().map(|s| s.via);
         self.session = None;
         self.vault = Vault::new();
+        self.help = None;
         self.screen = Screen::Unlock(UnlockState::new(match via {
             Some(Via::Keystore) => UnlockMode::Keystore,
             _ => UnlockMode::Password {
@@ -187,27 +194,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -
     let mut app = App::new(layout);
 
     loop {
-        terminal.draw(|f| {
-            let area = f.area();
-            match &mut app.screen {
-                Screen::FirstRun(s) => crate::ui::first_run::render(f, area, s),
-                Screen::Unlock(s) => crate::ui::unlock::render(f, area, s),
-                Screen::List(s) => crate::ui::list::render(f, area, &app.vault, s),
-                Screen::Detail(s) => crate::ui::detail::render(f, area, s),
-                Screen::Generator(s) => crate::ui::generator::render(f, area, s),
-                Screen::Settings(s) => {
-                    let vault_path = app.layout.db.display().to_string();
-                    let ctx = crate::ui::settings::MenuContext {
-                        idle_secs: app.vault.settings.idle_lock_secs,
-                        clip_secs: app.vault.settings.clipboard_clear_secs,
-                        vault_path: &vault_path,
-                        custom_category_count: app.vault.settings.custom_categories.len(),
-                        custom_categories: &app.vault.settings.custom_categories,
-                    };
-                    crate::ui::settings::render(f, area, s, ctx);
-                }
-            }
-        })?;
+        terminal.draw(|f| draw(f, &mut app))?;
 
         if app.idle_too_long() {
             app.lock();
@@ -232,7 +219,60 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -
     }
 }
 
+/// The screen, and the help over it when open.
+fn draw(f: &mut ratatui::Frame, app: &mut App) {
+    let area = f.area();
+    match &mut app.screen {
+        Screen::FirstRun(s) => crate::ui::first_run::render(f, area, s),
+        Screen::Unlock(s) => crate::ui::unlock::render(f, area, s),
+        Screen::List(s) => crate::ui::list::render(f, area, &app.vault, s),
+        Screen::Detail(s) => crate::ui::detail::render(f, area, s),
+        Screen::Generator(s) => crate::ui::generator::render(f, area, s),
+        Screen::Settings(s) => {
+            let vault_path = app.layout.db.display().to_string();
+            let ctx = crate::ui::settings::MenuContext {
+                idle_secs: app.vault.settings.idle_lock_secs,
+                clip_secs: app.vault.settings.clipboard_clear_secs,
+                vault_path: &vault_path,
+                custom_category_count: app.vault.settings.custom_categories.len(),
+                custom_categories: &app.vault.settings.custom_categories,
+            };
+            crate::ui::settings::render(f, area, s, ctx);
+        }
+    }
+    if let Some(view) = &mut app.help {
+        crate::ui::help::render(f, area, &keys::help(), view);
+    }
+}
+
+/// Which rows of the key table apply on `screen`; none on the first-run
+/// and unlock screens, which are not in it.
+fn key_scope(screen: &Screen) -> Option<Scope> {
+    match screen {
+        Screen::FirstRun(_) | Screen::Unlock(_) => None,
+        Screen::List(s) => Some(s.scope()),
+        Screen::Detail(s) => Some(s.scope()),
+        Screen::Generator(_) => Some(Scope::Generator),
+        Screen::Settings(s) => Some(s.scope()),
+    }
+}
+
 fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+    if let Some(view) = &mut app.help {
+        if handle_help(view, code, mods) {
+            app.help = None;
+        }
+        return Ok(false);
+    }
+    // `?` opens the help where the table binds it: never where it is text
+    // (a search, a field).
+    if code == KeyCode::Char('?')
+        && !mods.contains(KeyModifiers::CONTROL)
+        && key_scope(&app.screen).is_some_and(|s| keys::binds(s, "?"))
+    {
+        app.help = Some(HelpView::default());
+        return Ok(false);
+    }
     match &mut app.screen {
         Screen::FirstRun(_) => handle_first_run(app, code, mods),
         Screen::Unlock(_) => handle_unlock(app, code),
@@ -241,6 +281,23 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> 
         Screen::Generator(_) => handle_generator(app, code),
         Screen::Settings(_) => handle_settings(app, code, mods),
     }
+}
+
+/// A key while the help is open: printable keys filter it, Backspace
+/// takes one back, the arrows scroll, Esc clears the filter and then
+/// closes. True to close.
+fn handle_help(view: &mut HelpView, code: KeyCode, mods: KeyModifiers) -> bool {
+    match code {
+        KeyCode::Esc => return view.escape(),
+        KeyCode::Backspace => view.pop(),
+        KeyCode::Down => view.down(1),
+        KeyCode::Up => view.up(1),
+        KeyCode::PageDown => view.down(10),
+        KeyCode::PageUp => view.up(10),
+        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => view.push(c),
+        _ => {}
+    }
+    false
 }
 
 fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
@@ -1149,6 +1206,143 @@ mod tests {
             .unwrap();
         let buf = t.backend().buffer();
         buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    /// An empty vault's list (no entries, so nothing secret on screen), on
+    /// a scratch test keystore that is never asked.
+    fn list_app(root: &Path) -> App {
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join("keystore")).unwrap();
+        let mut l = Layout::at_in(&klug_paths::System, dir).unwrap();
+        l.keyring.store = Keystore::TestDir(root.join("keystore"));
+        let mut app = App::new(l);
+        app.screen = Screen::List(ListScreenState::new());
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        assert!(!handle_key(app, code, KeyModifiers::NONE).unwrap(), "quit");
+    }
+
+    fn type_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    /// The whole screen as text, one line per row, trailing blanks cut.
+    fn picture(app: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let buf = t.backend().buffer();
+        buf.content()
+            .chunks(w as usize)
+            .map(|row| {
+                let line: String = row.iter().map(|c| c.symbol()).collect();
+                line.trim_end().to_string() + "\n"
+            })
+            .collect()
+    }
+
+    fn list_mode(app: &App) -> ListMode {
+        match &app.screen {
+            Screen::List(s) => s.mode,
+            _ => panic!("not the list"),
+        }
+    }
+
+    /// `?` on the list opens the help; printable keys then filter it
+    /// (and do nothing else: `g` does not open the generator), Backspace
+    /// takes one back, Esc clears the filter and then closes.
+    #[test]
+    fn question_mark_opens_the_help_and_typing_filters_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut app = list_app(root.path());
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.help, Some(HelpView::default()));
+        type_keys(&mut app, "gen?q");
+        assert_eq!(app.help.as_ref().unwrap().query, "gen?q");
+        assert!(
+            matches!(app.screen, Screen::List(_)),
+            "keys went to the help"
+        );
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.help.as_ref().unwrap().query, "gen");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.help, Some(HelpView::default()), "Esc clears first");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.help, None, "then closes");
+        assert!(matches!(app.screen, Screen::List(_)));
+        assert_eq!(list_mode(&app), ListMode::Normal);
+    }
+
+    /// Where `?` is text (the search, a field in INSERT) it stays text;
+    /// in NORMAL it opens the help.
+    #[test]
+    fn question_mark_is_text_where_you_type() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut app = list_app(root.path());
+        type_keys(&mut app, "/?");
+        assert_eq!(app.help, None);
+        match &app.screen {
+            Screen::List(s) => assert_eq!((s.mode, s.query.as_str()), (ListMode::Search, "?")),
+            _ => panic!("not the list"),
+        }
+
+        app.screen = Screen::Detail(DetailState::for_new(Category::Login));
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.help, None);
+        match &app.screen {
+            Screen::Detail(s) => assert_eq!(s.fields[0].value, "?", "typed into the title"),
+            _ => panic!("not the entry"),
+        }
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.help.is_some(), "NORMAL: the help");
+    }
+
+    /// The help drawn over the list, narrowed through the overlay's own
+    /// filter: one word keeps its rows, a second narrows further, nonsense
+    /// leaves nothing. With KLUG_HELP_PICTURES set, the pictures are
+    /// written there for review.
+    #[test]
+    fn the_help_picture_and_its_filter() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut app = list_app(root.path());
+        press(&mut app, KeyCode::Char('?'));
+        let full = picture(&mut app, 100, 72);
+        let at = |s: &str| full.find(s).unwrap_or_else(|| panic!("{s} not in\n{full}"));
+        assert!(at("Type") < at("Shared keys") && at("Shared keys") < at("Yoink keys"));
+        for s in [
+            "search entries",
+            "this help (type to filter)",
+            "Edit: NORMAL",
+            "Generator",
+        ] {
+            at(s);
+        }
+        assert!(full.contains("? help"), "the list's footer names it");
+
+        type_keys(&mut app, "generator");
+        let one = picture(&mut app, 100, 72);
+        assert!(one.contains("the password generator") && one.contains("a new one"));
+        assert!(!one.contains("lock the vault"));
+        type_keys(&mut app, " copy");
+        let two = picture(&mut app, 100, 72);
+        assert!(two.contains("copy it"));
+        assert!(!two.contains("a new one") && !two.contains("the password generator"));
+        press(&mut app, KeyCode::Esc);
+        type_keys(&mut app, "zzqx");
+        assert!(picture(&mut app, 100, 72).contains("nothing matches"));
+
+        if let Some(dir) = std::env::var_os("KLUG_HELP_PICTURES") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("yoink.txt"), &full).unwrap();
+            std::fs::write(dir.join("yoink-filtered.txt"), &one).unwrap();
+        }
     }
 
     /// The 1.x unlock screen takes the master password twice; two

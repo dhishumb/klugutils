@@ -241,7 +241,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+1` … `alt+9` | workspace N on the monitor under the pointer |
 | `alt+shift+1` … `9` | move the tile to workspace N and follow it |
 | `alt+tab` | the previous workspace |
-| `alt+/` | pin the key sheet |
+| `alt+/` | the key help (type to filter) |
 | `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
 | `alt+o` | the desk on the main monitor as an outline: `↑`/`↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses it, `Enter` or a letter focuses a window, `/` searches; `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧1`…`⇧9` to that workspace of its monitor; `Esc` or `alt+o` closes |
 | `alt+w` + | **workspaces**: `h`/`l` previous/next, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `1-9` |
@@ -397,7 +397,19 @@ monitor under the pointer listing every direct chord: keys in columns,
 prefixes spelled `+workspaces`. Press a group chord and pause, and it
 lists that group. A chord typed at speed never sees it; once open it
 follows you deeper and closes when the chord resolves, Alt is released,
-or `Esc`. `alt+/` pins the current level until a key resolves it.
+or `Esc`. Inside a mode, `alt+/` pins that mode's sheet until a key
+resolves it.
+
+`alt+/` from normal mode (or `tatami keys`) opens the **key help**, the
+layout every klugutils product shares: first what you can type (this
+list's filter, the overview's `/` search, `tatami <command>`), then the
+keys every product has in the same words (help, focus and move
+h/j/k/l, resize, workspace 1-9, fullscreen; only the leader differs, Alt
+here), then tatami's own chords and each mode's keys under its chord.
+It is built from the keymap when it opens, so it lists what is bound.
+Type to filter (every word must match: `move mon` finds the move mode's
+`H J K L`); Backspace edits; `Esc` clears the text, a second `Esc`
+closes; any Alt chord closes it and runs as usual.
 `which_key_delay_ms` under `[general]` changes the delay (0 opens at
 once).
 
@@ -538,7 +550,7 @@ them.
   inside a mode is shown as you would press it (`alt+s u`). `Enter` on a
   key row runs the binding as if you had pressed it (a mode opener enters
   the mode). It is the command palette for the chord you forgot; `alt+/`
-  is the sheet for browsing them.
+  is the key help for browsing them.
 - `Esc` or `alt+o` closes; any other chord closes it and runs as usual.
 
 Lines and headers can also be clicked, but nothing needs the mouse. This is

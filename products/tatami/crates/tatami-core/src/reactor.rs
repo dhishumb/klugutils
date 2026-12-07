@@ -12,6 +12,7 @@
 //! `self.now`; nothing here reads the clock, so tests are deterministic.
 
 mod commands;
+mod help;
 mod restore;
 #[cfg(test)]
 mod tests;
@@ -360,6 +361,8 @@ pub struct Reactor<P: Platform> {
     overview_keep: Option<MonitorId>,
     /// The key list is shown under the outline (`?`).
     overview_help: bool,
+    /// The key help (`alt+/`) and what is typed to filter it.
+    help_view: Option<crate::help::HelpView>,
     /// A line of text being asked for on the sheet (a profile's name).
     prompt: Option<Prompt>,
     info: Option<InfoSheet>,
@@ -653,6 +656,7 @@ impl<P: Platform> Reactor<P> {
             gone: Vec::new(),
             overview_keep: None,
             overview_help: false,
+            help_view: None,
             prompt: None,
             info: None,
             info_run: None,
@@ -890,6 +894,14 @@ impl<P: Platform> Reactor<P> {
         {
             return self.overview_key(keycode, mods, now);
         }
+        if self.help_view.is_some()
+            && let RawKeyEvent::Down { keycode, mods, .. } = raw
+            && !mods.ctrl
+            && !mods.cmd
+            && let Some(d) = self.help_key(keycode, mods, now)
+        {
+            return d;
+        }
         let input = match raw {
             RawKeyEvent::Down {
                 keycode,
@@ -915,6 +927,9 @@ impl<P: Platform> Reactor<P> {
         // and a trace log is no place for their passwords.
         if d.swallow {
             tracing::trace!(?raw, actions = ?d.actions, mode = ?self.keys.mode(), "key");
+        }
+        if d.actions.iter().any(|a| matches!(a, Action::Help)) {
+            self.help_sync();
         }
         self.key_queue
             .extend(d.actions.into_iter().filter(|a| !a.is_mode_change()));
@@ -2341,6 +2356,7 @@ impl<P: Platform> Reactor<P> {
                 self.overview_keep = None;
                 self.prompt = None;
                 self.info = None;
+                self.help_view = None;
                 None
             }
             OverlayChange::Show(_) if self.info.is_some() => {
@@ -2350,6 +2366,9 @@ impl<P: Platform> Reactor<P> {
                 self.prompt.as_ref().map(|p| self.prompt_content(p))
             }
             OverlayChange::Show(_) if self.overview => Some(self.overview_content()),
+            OverlayChange::Show(_) if self.help_view.is_some() => {
+                self.help_view.as_ref().map(crate::help::HelpView::content)
+            }
             OverlayChange::Show(level) => Some(self.overlay_content(&level)),
         };
         // The sheet goes where the user is looking: the monitor under the

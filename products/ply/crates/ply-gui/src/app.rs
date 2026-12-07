@@ -30,8 +30,8 @@ use winit::window::{Window, WindowId};
 
 use crate::input_map::translate_key;
 use crate::render::{
-    FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, HelpSection, HintChip,
-    PaletteOverlay, PaneRender, Renderer, WhichKeyItem, WhichKeyOverlay, WindowRender,
+    FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, PaletteOverlay, PaneRender,
+    Renderer, WhichKeyItem, WhichKeyOverlay, WindowRender,
 };
 use crate::selection::{CellPos, Selection, SelectionMode};
 
@@ -3248,11 +3248,8 @@ impl State {
             .as_ref()
             .filter(|(_, until)| until.is_none_or(|u| Instant::now() < u))
             .map(|(m, _)| m.as_str());
-        let help_owned: Vec<(String, Vec<(String, String)>)>;
-        let help_chips: Vec<Vec<HintChip>>;
-        let mut help_sections: Vec<HelpSection>;
+        let help_view: crate::help::HelpView;
         let help_categories: Vec<HelpCategory>;
-        let help_hl: Vec<(usize, Vec<usize>, Vec<usize>)>;
         let help_rows: Vec<HelpRow>;
         let help_overlay = if let Mode::Help {
             query,
@@ -3261,105 +3258,22 @@ impl State {
             cursor,
         } = &self.mode
         {
-            // Live bindings first (they reflect the preset + overrides),
-            // then the static recipes.
-            help_owned = self.keymap.help_sections();
-            help_chips = help_owned
+            // Built from the live keymap (preset + overrides) each frame
+            // it shows, so it says what the keys do now.
+            let help = crate::help::build(&self.keymap);
+            help_view = crate::help::view(&help, query, *category, &mut self.finder_matcher);
+            help_categories = help_view.categories.iter().map(HelpCategory::of).collect();
+            help_rows = help_view
+                .rows
                 .iter()
-                .map(|(_, cs)| {
-                    cs.iter()
-                        .map(|(k, d)| HintChip { key: k, desc: d })
-                        .collect::<Vec<_>>()
-                })
+                .map(|r| HelpRow::of(r, &help_view, !query.is_empty()))
                 .collect();
-            help_sections = help_owned
-                .iter()
-                .zip(help_chips.iter())
-                .map(|((t, _), cs)| HelpSection {
-                    title: t.as_str(),
-                    chips: cs.as_slice(),
-                })
-                .collect();
-            help_sections.extend(help_overlay_sections());
-            let total: usize = help_sections.iter().map(|s| s.chips.len()).sum();
-            let category = (*category).min(help_sections.len().saturating_sub(1));
-            if query.is_empty() {
-                // Browse: the sidebar category's chips, in definition order.
-                help_categories = help_sections
-                    .iter()
-                    .map(|s| HelpCategory {
-                        title: s.title,
-                        count: s.chips.len(),
-                    })
-                    .collect();
-                help_rows = help_sections
-                    .get(category)
-                    .map(|s| s.chips.iter())
-                    .into_iter()
-                    .flatten()
-                    .map(|c| HelpRow {
-                        key: c.key,
-                        desc: c.desc,
-                        category: None,
-                        key_hl: &[],
-                        desc_hl: &[],
-                    })
-                    .collect();
-            } else {
-                // Search: fuzzy-rank every chip across every category
-                // (nucleo, fzf-style), keeping the matched char positions
-                // so the renderer can highlight them.
-                let flat: Vec<(usize, &HintChip)> = help_sections
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(si, s)| s.chips.iter().map(move |c| (si, c)))
-                    .collect();
-                let hay: Vec<String> = flat
-                    .iter()
-                    .map(|(_, c)| format!("{}  {}", c.key, c.desc))
-                    .collect();
-                let ranked = self.finder_matcher.rank_with_indices(&hay, query);
-                let mut counts = vec![0usize; help_sections.len()];
-                help_hl = ranked
-                    .iter()
-                    .map(|(m, hl)| {
-                        let (si, c) = flat[m.index];
-                        counts[si] += 1;
-                        let klen = c.key.chars().count();
-                        let key_hl: Vec<usize> = hl.iter().copied().filter(|&i| i < klen).collect();
-                        let desc_hl: Vec<usize> =
-                            hl.iter().filter_map(|&i| i.checked_sub(klen + 2)).collect();
-                        (m.index, key_hl, desc_hl)
-                    })
-                    .collect();
-                help_categories = help_sections
-                    .iter()
-                    .zip(counts.iter())
-                    .map(|(s, &n)| HelpCategory {
-                        title: s.title,
-                        count: n,
-                    })
-                    .collect();
-                help_rows = help_hl
-                    .iter()
-                    .map(|(idx, key_hl, desc_hl)| {
-                        let (si, c) = flat[*idx];
-                        HelpRow {
-                            key: c.key,
-                            desc: c.desc,
-                            category: Some(help_sections[si].title),
-                            key_hl,
-                            desc_hl,
-                        }
-                    })
-                    .collect();
-            }
             Some(HelpOverlay {
                 query: query.as_str(),
                 categories: &help_categories,
-                selected: category,
+                selected: help_view.selected,
                 rows: &help_rows,
-                total,
+                total: help_view.total,
                 scroll: *scroll,
                 cursor: *cursor,
             })
@@ -4485,15 +4399,10 @@ impl State {
     /// a migrate).
     fn write_keymap_file(&self) -> Option<std::path::PathBuf> {
         let path = ply_config::paths::home()?.join("run").join("keymap.txt");
-        let mut out = format!("Keymap preset: {}\n", self.keymap_preset);
-        for (title, binds) in self.keymap.help_sections() {
-            out.push_str(&format!("\n## {title}\n"));
-            for (chord, label) in binds {
-                out.push_str(&format!("{chord:<16} {label}\n"));
-            }
-        }
-        out.push_str("\n## Palette commands (⌘: / `palette`)\n");
-        out.push_str(ply_palette::COMMAND_REFERENCE);
+        // The ⌘? help as text: what you can type (the palette and every
+        // command it takes), the shared keys, then Ply's keys per group.
+        let mut out = format!("Keymap preset: {}\n\n", self.keymap_preset);
+        out.push_str(&crate::help::build(&self.keymap).render(usize::MAX));
         ply_config::private::write(&path, out).ok()?;
         Some(path)
     }
@@ -5579,7 +5488,9 @@ impl State {
                 mut category,
                 mut cursor,
             } => {
-                // Type to fuzzy-search, Esc closes. Browsing: ↑↓/←→/Tab walk
+                // Type to fuzzy-search; Esc clears the query, then closes
+                // (klugutils' one help: every product's Esc does that).
+                // Browsing: ↑↓/←→/Tab walk
                 // the sidebar, PgUp/PgDn scroll the category. Searching:
                 // ↑↓ move the result cursor, PgUp/PgDn jump a page of hits.
                 // Ctrl/⌘ + j k d u mirror the arrows/pages. Bounds come from
@@ -5620,6 +5531,11 @@ impl State {
                     }
                 };
                 match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) if searching => {
+                        query.clear();
+                        scroll = 0;
+                        cursor = 0;
+                    }
                     WKey::Named(NamedKey::Escape) => close = true,
                     WKey::Named(NamedKey::Backspace) => {
                         query.pop();
@@ -6756,10 +6672,10 @@ impl State {
 
     /// Either scroll local history or forward to the PTY, depending on the
     /// focused pane's mouse mode.
-    /// Number of sidebar categories in the help modal: one per keymap
-    /// section (direct chords + each key mode) plus the static recipes.
+    /// Number of sidebar categories in the help modal: its sections and
+    /// their groups (`help::categories`).
     fn help_category_count(&self) -> usize {
-        self.keymap.help_sections().len() + help_overlay_sections().len()
+        crate::help::categories(&crate::help::build(&self.keymap)).len()
     }
 
     fn handle_wheel(&mut self, up: bool, count: u32) {
@@ -7604,39 +7520,15 @@ fn normalize_session_tabs(
     list
 }
 
-/// Build the hint-bar chips for the current mode. The full keymap with
-/// instructions lives in the help overlay (⌘?). Chips are lowercase to match
-/// the keys you actually press (⌘ prefixes everything; no need to hold shift for
-/// most commands).
 /// The which-key rows for a built-in mode. These are not in the keymap,
-/// so they carry their own list; Esc lives on the sheet's header instead.
+/// so they carry their own table (`help::BUILTIN_MODES`, which the ⌘?
+/// help lists too); Esc lives on the sheet's header instead.
 fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
     let rows: &[(&str, &str)] = match mode {
-        Mode::Copy(_) => &[
-            ("hjkl ←↓↑→", "move"),
-            ("0 $", "line start / end"),
-            ("g G", "oldest line / bottom"),
-            ("PgUp PgDn ^b ^f", "page up / down"),
-            ("^u ^d", "half page up / down"),
-            ("v", "linear visual"),
-            ("Ctrl+v", "block visual"),
-            ("y", "yank to clipboard"),
-            ("d", "stage file for delta diff (twice = run)"),
-            ("c", "cancel diff staging"),
-            ("t", "gtrash put file at cursor"),
-        ],
-        Mode::Search(_) => &[
-            ("type", "search scrollback"),
-            ("Enter ↓", "older match"),
-            ("⇧Enter ↑", "newer match"),
-        ],
-        Mode::Confirm(ConfirmAction::ClearAllSessions) => {
-            &[("y Enter", "confirm — destructive"), ("n", "cancel")]
-        }
-        Mode::Confirm(ConfirmAction::ClipboardRead { .. }) => &[
-            ("y", "allow clipboard reads for this session"),
-            ("n Esc", "refuse them for this session"),
-        ],
+        Mode::Copy(_) => crate::help::COPY_MODE.keys,
+        Mode::Search(_) => crate::help::SEARCH_MODE.keys,
+        Mode::Confirm(ConfirmAction::ClearAllSessions) => crate::help::CONFIRM_CLEAR.keys,
+        Mode::Confirm(ConfirmAction::ClipboardRead { .. }) => crate::help::CONFIRM_CLIPBOARD.keys,
         _ => &[],
     };
     rows.iter()
@@ -7648,10 +7540,6 @@ fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
         .collect()
 }
 
-/// Static help overlay content. Reads top-to-bottom as a guided "how to do
-/// X" — first the answer in plain English, then the chord. Cmd is the
-/// The ⌘ chord you already press is the group prefix, so nothing is ever
-/// more than two keys; Ctrl+Shift works everywhere as a fallback.
 /// How much of a failed command's output `fix last` sends: the tail is
 /// where the error is, and the seed travels in an environment variable.
 const FIX_LAST_MAX_LINES: usize = 200;
@@ -7806,347 +7694,6 @@ fn fix_last_seed(t: &Term) -> Result<String, String> {
         out.push('\n');
     }
     Ok(out)
-}
-
-fn help_overlay_sections() -> Vec<HelpSection<'static>> {
-    static LEADER: &[HintChip] = &[
-        HintChip {
-            key: "Two keys, never three",
-            desc: "⌘p panes · ⌘t tabs · ⌘s sessions · ⌘g go — then one letter; pause and the which-key sheet lists them (hold ⌘ alone for the direct chords), Esc backs out",
-        },
-        HintChip {
-            key: "Fast paths",
-            desc: "one press, no second key: ⌘d split · ⌘⇧p split ↓ · ⌘w close · ⌘z zoom · ⌘n cycle · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘[ ⌘] ⌘1-9 tabs · ⌘o sessions · ⌘e ⌘f finders",
-        },
-        HintChip {
-            key: "Sticky modes",
-            desc: "⌘p r resize · ⌘p w move — hjkl repeats until Esc / Enter",
-        },
-        HintChip {
-            key: "Change any of it",
-            desc: "`ply keymap ply > ~/.ply/keymaps/mine.toml`, edit, then [keys] preset = \"mine\" — or override single chords under [keys]",
-        },
-        HintChip {
-            key: "zellij muscle memory",
-            desc: "[keys] preset = \"zellij\" adds Ctrl+p/t/n/h/s/o/b modes on top (uses Alt for focus)",
-        },
-    ];
-    static SPLITS: &[HintChip] = &[
-        HintChip {
-            key: "Make a new pane",
-            desc: "⌘p  — splits the focused pane to the right (⌘d does the same)",
-        },
-        HintChip {
-            key: "Make a new split below",
-            desc: "⌘⇧p  · ⌘p s",
-        },
-        HintChip {
-            key: "Close the focused pane",
-            desc: "⌘w  · ⌘p x  (or Ctrl+Shift+W)",
-        },
-        HintChip {
-            key: "Move focus left / down / up / right",
-            desc: "⌘⇧← ⌘⇧↓ ⌘⇧↑ ⌘⇧→  · ⌘h ⌘j ⌘k ⌘l",
-        },
-        HintChip {
-            key: "Resize the active split",
-            desc: "⌘← ⌘↓ ⌘↑ ⌘→  — or ⌘p r for a sticky resize mode (hjkl, Esc when done)",
-        },
-        HintChip {
-            key: "Swap the pane with a neighbour",
-            desc: "⌘p w then hjkl; Esc when done",
-        },
-        HintChip {
-            key: "Zoom the pane to the full window",
-            desc: "⌘z  · ⌘p z  (again to unzoom)",
-        },
-        HintChip {
-            key: "Cycle through the tab's panes",
-            desc: "⌘n  — while zoomed the zoom follows, so each one fills the window",
-        },
-        HintChip {
-            key: "Float / embed · stack / unstack",
-            desc: "⌘p f  ·  ⌘p v",
-        },
-        HintChip {
-            key: "Rename the focused pane",
-            desc: "⌘r  · ⌘p c  → popup; Enter saves; empty value clears",
-        },
-        HintChip {
-            key: "Cycle the tiling layout",
-            desc: "⌘p Space  — or `layout tiled|main-vertical|…` in the palette",
-        },
-        HintChip {
-            key: "dwm tiling: a master pane, the rest stacked beside it",
-            desc: "on by default; ⌘p t  turns it off / on for the tab (MASTER chip) — new panes take the master spot, closing one closes the gap; ⌘← ⌘→ set the master's share; float (⌘p f) takes a pane out; `[layout] tiling = \"manual\"` for free splits",
-        },
-        HintChip {
-            key: "More / fewer master panes (dwm's nmaster)",
-            desc: "⌘p =  ⌘p -  — the first n panes share the master column; `[layout] masters = 2` starts tabs that way, `new_pane = \"stack\"` sends new panes below instead of to master",
-        },
-        HintChip {
-            key: "Promote the pane to master (dwm zoom)",
-            desc: "⌘⏎  · ⌘p p  — from the master itself, the next pane takes over; outside dwm tiling it swaps with the first pane",
-        },
-    ];
-    static TABS: &[HintChip] = &[
-        HintChip {
-            key: "New tab",
-            desc: "⌘t n  — each tab has its own pane tree; click a tab in the top strip to switch",
-        },
-        HintChip {
-            key: "Next / previous tab",
-            desc: "⌘]  ⌘[  · ⌘t l  ⌘t h",
-        },
-        HintChip {
-            key: "Find a tab or session",
-            desc: "⌘t or ⌘s, pause  — a panel lists every session and its tabs, each tab with what runs in it; j k or Up and Down then Enter to go, / to search. While it is up, the tab keys act on the highlighted row (tab_bar = \"sidebar\")",
-        },
-        HintChip {
-            key: "Jump to tab 1-9",
-            desc: "⌘1 … ⌘9  · ⌘t 1-9",
-        },
-        HintChip {
-            key: "Close the tab",
-            desc: "⌘x  · ⌘t x  — with the sidebar up, x or Backspace closes the highlighted tab, any session's; one with a program running asks first, and only y closes it",
-        },
-        HintChip {
-            key: "Rename the tab",
-            desc: "⌘t r  — renames the highlighted tab in its row, any session's: type, Enter saves, Esc cancels. Or `rename tab <name>` in the palette",
-        },
-        HintChip {
-            key: "Break the pane out into its own tab",
-            desc: "⌘p b",
-        },
-        HintChip {
-            key: "Move the pane to another tab or session",
-            desc: "⌘p m  (or ⌘s m)  — the picker opens; Enter on a session or tab sends the pane there, still running, and leaves you where you are",
-        },
-        HintChip {
-            key: "Type into every pane of the tab at once",
-            desc: "⌘t y  toggles sync — a SYNC chip shows on the tab bar (bottom-right when it is hidden)",
-        },
-        HintChip {
-            key: "Move the tab left / right",
-            desc: "⌘t H  ⌘t L  — moves the highlighted tab of this window's session; or `move tab left|right` in the palette",
-        },
-    ];
-    static SESSIONS: &[HintChip] = &[
-        HintChip {
-            key: "Find a session or tab",
-            desc: "Cmd+o  — the sidebar opens searching: type, ↑↓, Enter goes there; Esc closes. Cmd+s opens it without the search (j k, / to search)",
-        },
-        HintChip {
-            key: "Make a brand-new session",
-            desc: "Cmd+: then `new <name>`",
-        },
-        HintChip {
-            key: "Rename the session",
-            desc: "Command+s, highlight its row, r: the name edits in place, Enter saves, Esc cancels. Or Command+: then `rename session <name>`",
-        },
-        HintChip {
-            key: "Delete a session",
-            desc: "Command+s, highlight the session's row, x or Backspace, then y (any other key keeps it) — kills its shells and its saved state. Not this window's session, nor one another window is on. From a shell: `ply delete <name>`",
-        },
-        HintChip {
-            key: "Make a session from the shell",
-            desc: "`ply attach <name>` in any pane — opens a second window",
-        },
-        HintChip {
-            key: "List / rename sessions on the CLI",
-            desc: "`ply ls`  ·  `ply rename <old> <new>`",
-        },
-        HintChip {
-            key: "Detach the current session",
-            desc: "close the window — the daemon keeps it running",
-        },
-        HintChip {
-            key: "Sessions vs tabs",
-            desc: "a session is a workspace that survives the window; tabs live inside it, panes inside tabs",
-        },
-    ];
-    static FIND: &[HintChip] = &[
-        HintChip {
-            key: "Open a file in cwd (fzf-style picker)",
-            desc: "⌘e  · ⌘g f  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
-        },
-        HintChip {
-            key: "Grep across cwd",
-            desc: "⌘f  · ⌘g g  → type `pat` for ripgrep, add ` filter` to fuzzy-refine like `rg pat | fzf filter`",
-        },
-        HintChip {
-            key: "See what the picker is searching",
-            desc: "the popup header shows `in <cwd>` for files/rg",
-        },
-        HintChip {
-            key: "Open the command palette",
-            desc: "⌘:  — try: sp · vsp · close · focus h|j|k|l · rename <name> · new <name>",
-        },
-        HintChip {
-            key: "Search the scrollback",
-            desc: "⌘g /  — Enter/↓ older match, ⇧Enter/↑ newer, Esc leaves the viewport there",
-        },
-        HintChip {
-            key: "Jump between shell prompts",
-            desc: "⌘g k  ⌘g j",
-        },
-        HintChip {
-            key: "Find a command you ran (any pane, any session)",
-            desc: "⌘g r  — newest first, a failure's status in red; Enter types it at the prompt, ⇧Enter runs it",
-        },
-        HintChip {
-            key: "Jump to a directory you've worked in",
-            desc: "⌘g d  — ranked by frecency (zoxide's); Enter types `cd -- '<dir>'` and runs it",
-        },
-    ];
-    static CLIPBOARD: &[HintChip] = &[
-        HintChip {
-            key: "Copy selection",
-            desc: "⌘c  (or Ctrl+Shift+C)",
-        },
-        HintChip {
-            key: "Paste",
-            desc: "⌘v  (or Ctrl+Shift+V)",
-        },
-        HintChip {
-            key: "Select text (mouse)",
-            desc: "drag in the pane",
-        },
-        HintChip {
-            key: "Scroll back through history",
-            desc: "Shift+scroll wheel",
-        },
-        HintChip {
-            key: "Vim-style copy mode",
-            desc: "⌘g [ → hjkl or arrows · v linear · Ctrl+v block · y yank · Esc exit",
-        },
-    ];
-    static MISC: &[HintChip] = &[
-        HintChip {
-            key: "Toggle window decorations",
-            desc: "⌘b",
-        },
-        HintChip {
-            key: "Toggle maximize",
-            desc: "⌘u  — ⌘m stays as macOS minimize-to-Dock",
-        },
-        HintChip {
-            key: "Full screen",
-            desc: "Control+Command+f  — `[window] fullscreen = \"overlay\"` keeps it in this Space with the desktop showing through; \"native\" (the default) is a Space of its own",
-        },
-        HintChip {
-            key: "Open the which-key sheet and hold it",
-            desc: "⌘.  — the sheet also opens by itself when you pause after ⌘p / ⌘t / ⌘s / ⌘g, or hold ⌘ alone",
-        },
-        HintChip {
-            key: "Show / hide this help",
-            desc: "⌘?  · ⌘/",
-        },
-        HintChip {
-            key: "Close any overlay (help, palette, finder)",
-            desc: "Esc",
-        },
-        HintChip {
-            key: "Quit ply completely",
-            desc: "⌘q  — sessions live on; reattach next launch",
-        },
-        HintChip {
-            key: "Switch to a newly installed daemon",
-            desc: "⌘: then `upgrade` — in place; every shell keeps running",
-        },
-        HintChip {
-            key: "Restart plyterm and its daemon",
-            desc: "⌘: then `restart now` — first checks the new plyd can read the saved sessions' key; every shell ends; layout and scrollback come back",
-        },
-        HintChip {
-            key: "Open locked saved sessions",
-            desc: "⌘: then `unlock` — what `ply store unlock` does (macOS may ask: Always Allow); the band at the top says when they are locked",
-        },
-        HintChip {
-            key: "Wipe every session on the server",
-            desc: "⌘s !  — kills all shells across all sessions; confirmation required",
-        },
-    ];
-    static AI: &[HintChip] = &[
-        HintChip {
-            key: "Toggle AI sidecar (right split)",
-            desc: "⌘i  · ⌘g a  — opens if none; closes the focused (or most-recent) AI pane otherwise",
-        },
-        HintChip {
-            key: "Toggle AI sidecar (split below)",
-            desc: "⌘g i",
-        },
-        HintChip {
-            key: "Fix the last failed command",
-            desc: "⌘g x  — the AI pane opens below with the command, its exit status and output; `/paste` types the fix in, `/run` runs it",
-        },
-        HintChip {
-            key: "Read a diff in a pane",
-            desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the palette",
-        },
-        HintChip {
-            key: "Try a theme (live preview, Esc reverts, Enter saves)",
-            desc: "`themes` in the palette — Tokyo Night, Catppuccin, Gruvbox, Nord, Monokai… built in, plus every Ghostty theme",
-        },
-        HintChip {
-            key: "Pick a font and size",
-            desc: "`fonts` previews every monospace face · `font size 15` · ⌘= ⌘- ⌘0 zoom this run",
-        },
-        HintChip {
-            key: "Seed prompt with the current selection",
-            desc: "select text in copy-mode (⌘g [ then v) then ⌘i — text rides in via PLY_AI_SEED",
-        },
-        HintChip {
-            key: "List available models",
-            desc: "`ply-ai --list-models`",
-        },
-        HintChip {
-            key: "Switch model on the fly",
-            desc: "`ply-ai --model <name>` or edit [ai.providers.<name>].model",
-        },
-        HintChip {
-            key: "Configure providers",
-            desc: "~/.ply/config.toml under [ai] — see `ply-ai --help`",
-        },
-        HintChip {
-            key: "Default backend",
-            desc: "Ollama at http://localhost:11434; model auto-picked from your installed list",
-        },
-    ];
-    vec![
-        HelpSection {
-            title: "How the keys work",
-            chips: LEADER,
-        },
-        HelpSection {
-            title: "Splits & panes",
-            chips: SPLITS,
-        },
-        HelpSection {
-            title: "Tabs",
-            chips: TABS,
-        },
-        HelpSection {
-            title: "Sessions",
-            chips: SESSIONS,
-        },
-        HelpSection {
-            title: "Finding files & commands",
-            chips: FIND,
-        },
-        HelpSection {
-            title: "Selection & clipboard",
-            chips: CLIPBOARD,
-        },
-        HelpSection {
-            title: "AI sidecar  (Ollama by default)",
-            chips: AI,
-        },
-        HelpSection {
-            title: "Window & overlays",
-            chips: MISC,
-        },
-    ]
 }
 
 /// A key's answer to a `Mode::Confirm` question: `Some(true)` yes,
@@ -8521,25 +8068,19 @@ mod tests {
         assert!(!fs.pending);
     }
 
+    /// The history pickers are things you type into: the help's Type
+    /// section names them with the chords the keymap really binds.
     #[test]
-    fn help_overlay_has_the_history_chips() {
-        let find = help_overlay_sections()
+    fn help_types_into_the_history_pickers() {
+        let help = crate::help::build(&Keymap::preset("ply"));
+        let typed: Vec<&str> = help
+            .rows()
             .into_iter()
-            .flat_map(|s| s.chips.iter())
-            .map(|c| c.desc)
-            .collect::<Vec<_>>();
-        assert!(find.iter().any(|d| d.starts_with("⌘g r")), "{find:?}");
-        assert!(find.iter().any(|d| d.starts_with("⌘g d")), "{find:?}");
-    }
-
-    /// The hand-written AI chips name the chord the keymap test resolves.
-    #[test]
-    fn help_overlay_has_the_fix_last_chip() {
-        assert!(help_overlay_sections().iter().any(|s| {
-            s.chips
-                .iter()
-                .any(|c| c.key.contains("Fix the last") && c.desc.starts_with("⌘g x"))
-        }));
+            .filter(|r| r.section == klug_help::Section::Type)
+            .map(|r| r.keys.as_str())
+            .collect();
+        assert!(typed.contains(&"cmd+g r"), "{typed:?}");
+        assert!(typed.contains(&"cmd+g d"), "{typed:?}");
     }
 
     #[test]

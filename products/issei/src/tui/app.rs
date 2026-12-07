@@ -57,6 +57,7 @@ use ratatui::{
 
 use crate::tui::{
     event::{EventBus, LogLine, UiEvent, UiSender},
+    keys,
     theme::Theme,
     widgets::{Confirm, Help, StatusBar, plain},
 };
@@ -69,17 +70,9 @@ pub const LOG_RING: usize = 500;
 /// iteration, which then does not sleep.
 pub const BUS_BUDGET: usize = 1024;
 
-/// Shell keys shown in the `?` overlay after the view's own.
-const GLOBAL_HINTS: &[(&str, &str)] = &[
-    ("hjkl / arrows", "move; h goes back, l goes in"),
-    ("g G J K", "top, bottom, page"),
-    ("?", "help"),
-    ("q", "quit"),
-    ("[ ]", "prev/next view"),
-    ("1-9", "select view"),
-    ("Esc", "back; closes a popup"),
-    ("Ctrl-C", "quit"),
-];
+// issei addition: the shell's keys (upstream's `GLOBAL_HINTS`) are
+// `crate::tui::keys::SHELL_KEYS`, the table the `?` overlay and the
+// status bar read.
 
 /// Work to run while the terminal is handed back to the shell (an
 /// external editor, a pager). Its result is posted on the bus as an
@@ -669,30 +662,42 @@ impl<M: Send + 'static> App<M> {
             self.overlays.pop();
             return;
         }
-        let mut hints = self
-            .views
-            .get(self.active)
-            .map(|v| v.hints())
-            .unwrap_or_default();
-        hints.extend_from_slice(GLOBAL_HINTS);
         let title = match self.views.get(self.active) {
             Some(v) => format!("keys: {}", v.title()),
             None => "keys".to_string(),
         };
         self.overlays.push(Overlay {
             kind: OverlayKind::Help,
-            view: Box::new(Help::new(title, hints)),
+            view: Box::new(Help::with(title, self.help())),
         });
+    }
+
+    /// What `?` shows for the active tab: the shared layout, from the
+    /// shell's keys and the tab's `hints()` (issei addition).
+    pub fn help(&self) -> klug_help::Help {
+        match self.views.get(self.active) {
+            Some(v) => keys::help(v.title(), &v.hints(), true),
+            None => keys::help("", &[], true),
+        }
+    }
+
+    /// View `i`, for a test to read (issei addition).
+    pub fn view(&self, i: usize) -> Option<&dyn View<M>> {
+        self.views.get(i).map(|v| v.as_ref())
+    }
+
+    /// How many views there are (issei addition).
+    pub fn view_count(&self) -> usize {
+        self.views.len()
     }
 
     fn status_hints(&self) -> Vec<(&'static str, &'static str)> {
         let Some(v) = self.focused() else {
-            return vec![("?", "help"), ("q", "quit")];
+            return keys::status().collect();
         };
         let mut hints = v.hints();
         if !v.captures_input() && self.overlays.is_empty() {
-            hints.push(("?", "help"));
-            hints.push(("q", "quit"));
+            hints.extend(keys::status());
         }
         hints
     }
@@ -1278,11 +1283,18 @@ mod tests {
             vec![KeyCode::Char('['), KeyCode::Char('7')]
         );
 
-        // `?` toggles help; while it is up it has the keys.
+        // `?` toggles help; while it is up it has the keys: typed ones
+        // filter it, Esc clears the filter, then `?` closes it.
         app.handle(key('?'));
         assert_eq!(app.top_kind(), Some(OverlayKind::Help));
         app.handle(key(']'));
         assert_eq!(app.active(), 1, "help swallowed the key");
+        app.handle(key('q'));
+        assert!(!app.should_quit(), "q is filter text in the help");
+        app.handle(key('?'));
+        assert_eq!(app.top_kind(), Some(OverlayKind::Help), "filtering");
+        app.handle(code(KeyCode::Esc));
+        assert_eq!(app.top_kind(), Some(OverlayKind::Help), "Esc cleared");
         app.handle(key('?'));
         assert!(app.overlays.is_empty());
 
@@ -1295,6 +1307,35 @@ mod tests {
         assert_eq!(app.top_kind(), Some(OverlayKind::Host));
         app.handle(code(KeyCode::Esc));
         assert!(app.overlays.is_empty());
+    }
+
+    /// issei: every key the help lists as the shell's is one the shell
+    /// answers (the help reads `keys::SHELL_KEYS`, the dispatch is
+    /// `global_key` and Ctrl-C), and the status bar reads the same table.
+    #[test]
+    fn every_shell_key_in_the_help_is_answered() {
+        for k in keys::SHELL_KEYS.iter().filter(|k| k.by == keys::By::Shell) {
+            for name in klug_help::expand_keys(k.keys) {
+                let mut app = app_with((0..9).map(|_| Probe::new("t").0).collect());
+                app.select(if name == "1" { 8 } else { 0 });
+                // Esc closes a popup: give it one.
+                app.handle(key('o'));
+                let before = (app.active(), app.overlays.len());
+                app.handle(UiEvent::Key(keys::event(&name)));
+                let after = (app.active(), app.overlays.len());
+                assert!(
+                    app.should_quit() || before != after,
+                    "{name} ({}) did nothing",
+                    k.what
+                );
+            }
+        }
+        let (p, _) = Probe::new("a");
+        let app = app_with(vec![p]);
+        let status = app.status_hints();
+        for (k, w) in keys::status() {
+            assert!(status.contains(&(k, w)), "{status:?}");
+        }
     }
 
     #[test]

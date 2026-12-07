@@ -271,8 +271,10 @@ directly so the Dock icon behaves.
 ## Key bindings and presets
 
 Bindings come from a preset plus your overrides in
-`~/.ply/config.toml`. `⌘?` (or `help` in the palette) opens the help
-overlay listing the live bindings, per mode, with fuzzy search.
+`~/.ply/config.toml`. `⌘?` (or `help` in the palette) opens the help:
+what you can type first (the palette and every command it takes, the
+finders), then the shared keys, then the live bindings per group; type
+to fuzzy-search it, Esc clears the search, then closes.
 
 The default `ply` preset has two layers, and nothing in it is longer
 than two keys. ⌘ fast paths for the daily set (`⌘d` split right, `⌘w`

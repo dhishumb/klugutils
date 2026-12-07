@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use tracing_subscriber::prelude::*;
 
 use crate::tui::{
-    App, EventBus, RunOpts, Theme, TuiLogLayer,
+    App, EventBus, RunOpts, Theme, TuiLogLayer, UiSender,
     msg::Msg,
     views::{
         LINT, PROJECT_TABS, agent::AgentView, env_grid::EnvGridView, lint::LintView,
@@ -14,7 +14,7 @@ use crate::tui::{
         store::StoreView, stories::StoryTab, story::StoryView,
     },
     widgets::LogView,
-    workspace::Workspace,
+    workspace::{Shared, Workspace},
 };
 
 pub fn run_tui() -> anyhow::Result<()> {
@@ -48,41 +48,7 @@ pub fn run_tui() -> anyhow::Result<()> {
         }
     }
     let mut app = App::new(bus, Theme::default());
-    // Project tabs carry the projects sidebar; the Apps tab is the one
-    // that handles project bookkeeping messages (see `views::sidebar`).
-    let project_tab = |inner: Box<dyn crate::tui::View<Msg>>, primary: bool| {
-        Box::new(ProjectTab::new(ws.clone(), tx.clone(), inner, primary))
-    };
-    app.push_view(project_tab(
-        Box::new(ProjectView::new(ws.clone(), tx.clone())),
-        true,
-    ));
-    app.push_view(project_tab(
-        Box::new(EnvGridView::new(ws.clone(), tx.clone())),
-        false,
-    ));
-    app.push_view(project_tab(
-        Box::new(RunTab::new(ws.clone(), tx.clone())),
-        false,
-    ));
-    // The stories sidebar around the story and the agent.
-    app.push_view(Box::new(StoryTab::new(
-        ws.clone(),
-        tx.clone(),
-        Box::new(StoryView::new(ws.clone(), tx.clone())),
-        true,
-    )));
-    app.push_view(Box::new(StoryTab::new(
-        ws.clone(),
-        tx.clone(),
-        Box::new(AgentView::new(ws.clone(), tx.clone())),
-        false,
-    )));
-    app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(LogView::new("logs")));
-    app.set_tab_dividers(&[PROJECT_TABS, LINT]);
+    push_tabs(&mut app, &ws, &tx);
     tracing::info!(
         "issei {} — store {}",
         env!("CARGO_PKG_VERSION"),
@@ -132,6 +98,45 @@ pub fn run_tui() -> anyhow::Result<()> {
     }
     drop(ws);
     result
+}
+
+/// The nine tabs, in their order (a test builds the same app from it).
+pub fn push_tabs(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>) {
+    // Project tabs carry the projects sidebar; the Apps tab is the one
+    // that handles project bookkeeping messages (see `views::sidebar`).
+    let project_tab = |inner: Box<dyn crate::tui::View<Msg>>, primary: bool| {
+        Box::new(ProjectTab::new(ws.clone(), tx.clone(), inner, primary))
+    };
+    app.push_view(project_tab(
+        Box::new(ProjectView::new(ws.clone(), tx.clone())),
+        true,
+    ));
+    app.push_view(project_tab(
+        Box::new(EnvGridView::new(ws.clone(), tx.clone())),
+        false,
+    ));
+    app.push_view(project_tab(
+        Box::new(RunTab::new(ws.clone(), tx.clone())),
+        false,
+    ));
+    // The stories sidebar around the story and the agent.
+    app.push_view(Box::new(StoryTab::new(
+        ws.clone(),
+        tx.clone(),
+        Box::new(StoryView::new(ws.clone(), tx.clone())),
+        true,
+    )));
+    app.push_view(Box::new(StoryTab::new(
+        ws.clone(),
+        tx.clone(),
+        Box::new(AgentView::new(ws.clone(), tx.clone())),
+        false,
+    )));
+    app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(LogView::new("logs")));
+    app.set_tab_dividers(&[PROJECT_TABS, LINT]);
 }
 
 /// An optional file log under the store (`logs/issei.log`), WARN and

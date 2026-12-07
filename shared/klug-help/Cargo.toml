@@ -1,0 +1,13 @@
+[package]
+name = "klug-help"
+version = "0.1.0"
+description = "One layout for every klugutils product's key help: what you can type, the shared keys, the product's own keys, filtered as you type"
+license = "MIT"
+publish = false
+edition = "2024"
+
+# No dependencies: a product that uses it adds one line to its Cargo.lock.
+
+# Its own workspace: klugutils has no root Cargo workspace (each product keeps
+# its own), and this crate builds and tests standalone.
+[workspace]

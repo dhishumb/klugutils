@@ -6,6 +6,10 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **`alt+/` is the key help, in the layout every klugutils product now shares.** It pinned the which-key sheet's top level: the Alt chords and nothing else, no mode's keys, nothing about what can be typed, and no way to look one up. It now opens a list built from the keymap when it opens (so it shows what is bound, the numbered workspaces included): first what you can type (this list's filter, the overview's `/` search, `tatami <command>`), then the keys every klugutils product has, worded the same in each and folded (`alt+h/j/k/l  focus window left / down / up / right`, `alt+1-9  go to workspace 1-9`; only the leader differs), then tatami's other chords and each mode's keys under its chord (`alt+w  workspaces`). Typed text filters it as you go (every word must match); Backspace edits; `Esc` clears the text, then closes; any Alt chord closes it and runs as usual. `tatami keys` opens it too. Holding Alt still shows the which-key sheet, and `alt+/` inside a mode still pins that mode's sheet.
+
 ## [1.10.0] - 2026-12-06
 
 ### Added

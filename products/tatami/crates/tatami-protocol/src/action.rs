@@ -346,7 +346,8 @@ pub enum Action {
     },
     Profile(ProfileCmd),
     Desk(DeskCmd),
-    /// Pin the which-key sheet for the current level.
+    /// The key help (`alt+/`): from normal mode the filterable list of
+    /// every key; inside a mode, that mode's sheet pinned.
     Help,
     /// Show the desk: every monitor's workspaces and their windows, on the
     /// sheet, until a key resolves it.

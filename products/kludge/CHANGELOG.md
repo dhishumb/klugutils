@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The `?` help lists what you can type first.** A **Type** category follows Here, ahead of every key table: the `F4` palette, the chat input (`i` / `<leader> i`) and `!help`, the workspace search (`<leader> f` / `F3`, `<leader> /`) and `/` in the help itself. Its rows are the shell's own table rows (`global_help::TYPE_ROWS`), so they cannot drift from the keys; `/` finds them (`palette`, `command`). The help still opens on Here. `docs/guides/keys.md` is unchanged: Type repeats rows it already has.
+
 ## [8.11.1] — 2026-12-06
 
 Upgrading: nothing to run. No protocol or data change: `./scripts/install.sh --upgrade && kludge server restart`, or `./klug update`, which asks the restart question itself.

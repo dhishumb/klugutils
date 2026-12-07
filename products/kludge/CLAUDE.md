@@ -678,7 +678,9 @@ used" category) from them - a converted tab overrides none of the four.
 The recipe for converting a tab is in `crates/kludge-tab-api/CLAUDE.md`;
 the Files tab is the worked example. A tab not converted yet keeps its
 `HereKey` slices and its own overrides (a state with no table falls
-back to the first eight of `Tab::hints()`). Then the
+back to the first eight of `Tab::hints()`). Then **Type** (what you
+can type into - the `F4` palette, the chat and `!help`, the search, `/`
+here - from the shell's tables, `global_help::TYPE_ROWS`), then the
 global and tab categories; `j`/`k` and `h`/`l` browse, `/` fuzzy-searches
 every binding (Here included) with matched characters highlighted, and
 an embedding pass appends `~related` bindings the fuzzy match missed,

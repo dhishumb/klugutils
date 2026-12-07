@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 yoink-core = { workspace = true, features = ["store"] }
 klug-paths.workspace = true
+klug-help.workspace = true
 
 # TUI
 ratatui = "0.29"

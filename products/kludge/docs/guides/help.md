@@ -20,9 +20,11 @@ a tab bar across the top instead (and drops the status row).
 
 Press `?` (or `F1`, which works from anywhere, an editor buffer
 included; or `<leader> ?`). The modal opens on **Here** - the keys of
-the pane, popup or mode you are in, titled `Here: <state>` - with the
-tab's most-used keys after it, then the global keys and every section
-of the tab. `j` / `k` move, `h` / `l` (or `Tab` / `S-Tab`) switch
+the pane, popup or mode you are in, titled `Here: <state>` - then
+**Type**: what you can type into (the `F4` palette, the chat input and
+its `!` commands - `!help` lists them -, the workspace search, `/` in
+this help). After it come the tab's most-used keys, the global keys and
+every section of the tab. `j` / `k` move, `h` / `l` (or `Tab` / `S-Tab`) switch
 category, `g` / `G` go to the first / last key, `PgUp` / `PgDn` move ten
 rows, `/` fuzzy-searches every binding with the matches highlighted
 (`Enter` keeps the hits, `Esc` clears). `Esc` with no search, `q` or `?`

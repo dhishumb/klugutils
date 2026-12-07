@@ -180,10 +180,13 @@ struct Row {
 
 impl HelpState {
     /// Build the modal's contents from the focused pane's keys (`here`,
-    /// first and selected), the global bindings, the active tab's
-    /// reference, and the tab's own short list.
+    /// first and selected), what you can type into (`typing`, the Type
+    /// category: [`crate::global_help::type_section`]), the active tab's
+    /// short list, the global bindings and the tab's reference.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         here: HelpSection,
+        typing: HelpSection,
         global: Vec<HelpSection>,
         tab: Vec<HelpSection>,
         tab_name: &str,
@@ -196,14 +199,20 @@ impl HelpState {
         let mut entries: Vec<Entry> = Vec::new();
 
         // The focused pane's keys lead (category 0, selected on open):
-        // the answer to "which key, from here?".
-        if !here.bindings.is_empty() {
-            categories.push(here.title.to_string());
-            for (k, d) in here.bindings {
+        // the answer to "which key, from here?". Then the things you can
+        // type into - the palette, the chat, the search - before any key
+        // table. An empty one adds no category.
+        for s in [here, typing] {
+            if s.bindings.is_empty() {
+                continue;
+            }
+            categories.push(s.title.to_string());
+            let ci = categories.len() - 1;
+            for (k, d) in s.bindings {
                 entries.push(Entry {
                     key: k.to_string(),
                     desc: d.to_string(),
-                    category: 0,
+                    category: ci,
                 });
             }
         }
@@ -420,6 +429,23 @@ impl HelpState {
             }
         }
         rows
+    }
+
+    /// The rows shown now as `(category title, key, description)`, in
+    /// display order - what the shell's tests read.
+    #[cfg(test)]
+    pub(crate) fn shown(&mut self) -> Vec<(String, String, String)> {
+        let rows = self.rows();
+        rows.iter()
+            .map(|r| {
+                let e = &self.entries[r.entry];
+                (
+                    self.categories[e.category].clone(),
+                    e.key.clone(),
+                    e.desc.clone(),
+                )
+            })
+            .collect()
     }
 
     /// Per-category hit counts for the sidebar, derived from an
@@ -1020,6 +1046,7 @@ mod tests {
     fn state_from(sections: Vec<HelpSection>) -> HelpState {
         HelpState::new(
             section("Here", &[]),
+            section("Type", &[]),
             sections,
             Vec::new(),
             "Editor",
@@ -1051,6 +1078,7 @@ mod tests {
     fn state() -> HelpState {
         HelpState::new(
             section("Here", &[]),
+            section("Type", &[]),
             vec![section(
                 "Global",
                 &[("q", "Quit"), ("?", "Toggle help overlay"), ("i", "Focus chat input")],
@@ -1073,6 +1101,7 @@ mod tests {
                 "Here: status pane",
                 &[("s", "Stage the file"), ("c", "Commit")],
             ),
+            section("Type", &[]),
             vec![section("Global", &[("q", "Quit")])],
             vec![section("Editor", &[(":w", "Save")])],
             "Git",
@@ -1097,6 +1126,40 @@ mod tests {
         }
         assert!(s.rows().iter().any(|r| s.entries[r.entry].key == "c"));
         assert_eq!(state().categories[0], "Editor - most used");
+    }
+
+    /// Type comes right after Here and before the tab's most used keys
+    /// and every key table; Here stays selected on open, and an empty
+    /// Here leaves Type first.
+    #[test]
+    fn type_follows_here_and_leads_the_key_tables() {
+        let build = |here: HelpSection| {
+            HelpState::new(
+                here,
+                section("Type", &[("F4", "Open the command palette")]),
+                vec![section("Global", &[("q", "Quit")])],
+                vec![section("Editor", &[(":w", "Save")])],
+                "Git",
+                vec![("j/k", "move")],
+                None,
+                None,
+                Arc::new(Mutex::new(SemanticState::default())),
+            )
+        };
+        let s = build(section("Here: status pane", &[("s", "Stage the file")]));
+        assert_eq!(
+            s.categories,
+            [
+                "Here: status pane",
+                "Type",
+                "Git - most used",
+                "Global",
+                "Editor"
+            ]
+        );
+        assert_eq!(s.category, 0, "Here is selected on open");
+        let s = build(section("Here", &[]));
+        assert_eq!(s.categories[0], "Type");
     }
 
     #[test]

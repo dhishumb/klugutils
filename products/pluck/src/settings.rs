@@ -1,6 +1,6 @@
 //! The Settings sections (decision 12): General, Capture, Hotkeys, Browser
-//! (3.22.0), Appearance and Help (3.22.0: where the main menu's entries
-//! went), drawn by the Settings window (`settings_app.rs`). The
+//! (3.22.0), Appearance and Help (the panel's keys, `keys::help`, then
+//! where the main menu's entries went, 3.22.0), drawn by the Settings window (`settings_app.rs`). The
 //! Daemon and About sections need the socket and the LaunchAgent, so the
 //! window draws those itself.
 //!
@@ -71,6 +71,8 @@ pub struct Form {
     /// A new engine: its name and template, and why it was refused.
     new_engine: (String, String),
     engine_said: Option<String>,
+    /// Settings › Help's filter over the panel's keys.
+    help_filter: String,
 }
 
 /// Width of the label column.
@@ -740,9 +742,58 @@ impl Form {
     }
 }
 
+impl Form {
+    /// Help: the panel's keys (`keys::help`, as its Help view, `Ctrl+/`,
+    /// shows them), filtered by what is typed above them; then (3.22.0)
+    /// where the main menu's entries went.
+    pub fn help(&mut self, ui: &mut Ui, cfg: &Config) {
+        heading(ui, "Help");
+        note(
+            ui,
+            format!(
+                "The panel's keys; {} in the panel shows them too. Type to filter.",
+                crate::keys::HELP.keys[0]
+            ),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.help_filter)
+                .hint_text("filter: copy, note editor, Ctrl+e…")
+                .desired_width(f32::INFINITY),
+        );
+        let shown = crate::keys::help(cfg).filter(&self.help_filter);
+        if shown.is_empty() {
+            note(ui, "No keys match.");
+        }
+        let weak = ui.visuals().weak_text_color();
+        egui::Grid::new("pluck-help-keys")
+            .num_columns(2)
+            .spacing([16.0, 2.0])
+            .show(ui, |ui| {
+                for l in shown.lines() {
+                    match l {
+                        klug_help::Line::Heading(t) => {
+                            ui.label(RichText::new(t).size(11.5).strong());
+                            ui.end_row();
+                        }
+                        klug_help::Line::Group(g) => {
+                            ui.label(RichText::new(format!("  {g}")).size(11.0).color(weak));
+                            ui.end_row();
+                        }
+                        klug_help::Line::Key { keys, what, nested } => {
+                            let pad = if nested { "      " } else { "  " };
+                            ui.label(RichText::new(format!("{pad}{keys}")).size(11.0).monospace());
+                            ui.label(RichText::new(what).size(11.0));
+                            ui.end_row();
+                        }
+                    }
+                }
+            });
+        where_things_went(ui);
+    }
+}
+
 /// Help (3.22.0): where the main menu's entries went.
-pub fn help(ui: &mut Ui) {
-    heading(ui, "Help");
+fn where_things_went(ui: &mut Ui) {
     note(
         ui,
         "Where things went (3.22.0): type a product's name at the main menu to find it.",

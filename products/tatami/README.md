@@ -121,7 +121,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+shift+e` | the whole container: horizontal ↔ vertical |
 | `alt+a` | accordion: horizontal ↔ vertical |
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: tall master on the left / wide master on top |
-| `alt+/` | pin the which-key sheet |
+| `alt+/` | the key help: every key, typed text filters it, `Esc` closes |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
 | `alt+o` | overview on the main monitor, an outline of monitors: `↑↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses; `Enter` or a letter focuses a window; `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧1-9` to that workspace; `/` searches windows and keys (`Enter` on a key runs it), `?` lists the keys |
 | `alt+w` | **workspaces**: `h`/`l` prev/next, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `1-9` |

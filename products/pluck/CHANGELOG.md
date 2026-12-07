@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Help: every panel key in one searchable list, `Ctrl+/`.** Pluck had no way to see its keys: only the footer's few hints, and each source's Help for its own. `Ctrl+/` in the panel (any view but the note editor, where `Ctrl+/` stays the editing keys sheet) now shows them all as rows, in the layout every klugutils product now shares: **Type** first (the search field, `Space` for jump keys, `/` in Repos, the help's own filter), then **Shared keys (leader: Ctrl)** (`Ctrl+/`, Up/Down, Enter, Left, Right, Esc, Tab, `Ctrl+,`, `Ctrl+Shift+h`, `Ctrl+Shift+m`), then **Pluck keys** by view (Clipboard, Notes, the note editor, Processes, Windows, Containers, a source's levels, Kludge and HTTP, Issei, Artifactory, Passwords, Browser, Repos, a detail, JSON and code, the two HTTP forms) and the global hotkeys Settings sets. Typing in the search field filters it (every word must match: `copy json`); `Esc` clears what was typed, then closes it, as `Ctrl+/` does; the view under it is kept as it was, its search included. **Settings › Help** shows the same list, with a filter, above where things went. The main menu's footer says `Ctrl+/ help`. The list and the footers' panel-wide hints (`Enter open`, `Ctrl+, settings`, `Left back`, `Esc`, `Ctrl+Shift+h tuck away`) come from one table (`src/keys.rs`, through the shared `klug-help` crate), so they say the same thing.
+
 ## v3.44.2 — 2026-12-06
 
 ### Changed

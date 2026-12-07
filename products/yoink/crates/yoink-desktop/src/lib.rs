@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod clipboard;
 pub mod config;
+pub mod keys;
 pub mod ops;
 pub mod session;
 pub mod storage;

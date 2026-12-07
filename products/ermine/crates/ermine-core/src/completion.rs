@@ -2,7 +2,7 @@
 //! how `completion-item-focus` moves through it. The shell feeds it the live data
 //! (registry, config, open tabs) and renders `Completion`; this module has no I/O.
 
-use crate::command::{ArgKind, ArgSpec, CommandRegistry};
+use crate::command::CommandRegistry;
 use crate::config::{Config, Value};
 use crate::modeman::KeyMode;
 use crate::settings::SETTINGS;
@@ -218,13 +218,14 @@ impl Completion {
 
 /// Split the command line into (prefix, partial word, categories to offer).
 fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
-    // `:keys` filters by everything typed after it, spaces included ("new tab").
+    // `:keys` filters by every word typed after it ("new tab"), in the help's own order
+    // (`help.rs`), so nothing is left for `filter`.
     if let Some(rest) = text.strip_prefix("keys")
         && rest.starts_with(char::is_whitespace)
     {
         let partial = rest.trim_start();
         let prefix = text[..text.len() - partial.len()].to_string();
-        return (prefix, partial.to_string(), vec![bindings(s)]);
+        return (prefix, String::new(), bindings(s, partial));
     }
     let words: Vec<&str> = text.split_whitespace().collect();
     let ends_with_space = text.ends_with(char::is_whitespace);
@@ -657,74 +658,10 @@ fn sessions(s: &Sources) -> Category {
     }
 }
 
-/// What a binding's command line does, from its command's description, so `:keys` finds
-/// `H` by "back" and `/` by "find". A `cmd-set-text` binding is described by the command
-/// it presets (`o` -> `open`, `/` and `?` -> `search`); a `;;` chain by its first command.
-/// The flags it passes add theirs (`O`: "Open in a new tab.").
-fn binding_desc(registry: &CommandRegistry, command: &str) -> String {
-    let first = command.split(";;").next().unwrap_or("");
-    let mut words = first.split_whitespace();
-    let name = words.next().unwrap_or("");
-    let preset = (name == "cmd-set-text")
-        .then(|| words.find(|w| !w.starts_with('-')))
-        .flatten()
-        .map(|w| match w.chars().next() {
-            Some('/' | '?') => "search",
-            _ => w.trim_start_matches(':'),
-        });
-    let Some(spec) = preset
-        .and_then(|p| registry.get(p))
-        .or_else(|| registry.get(name))
-    else {
-        return String::new();
-    };
-    // `words` now holds what follows the described command's name.
-    let mut desc = spec.desc.clone();
-    for w in words {
-        let flags: Vec<&ArgSpec> = if let Some(long) = w.strip_prefix("--") {
-            spec.args
-                .iter()
-                .filter(|a| a.is_flag() && a.name == long)
-                .collect()
-        } else if let Some(shorts) = w.strip_prefix('-') {
-            shorts
-                .chars()
-                .filter_map(|c| {
-                    spec.args
-                        .iter()
-                        .find(|a| matches!(a.kind, ArgKind::Flag { short: Some(s), .. } if s == c))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for f in flags {
-            if !desc.contains(&f.desc) {
-                desc.push(' ');
-                desc.push_str(&f.desc);
-            }
-        }
-    }
-    desc
-}
-
-fn bindings(s: &Sources) -> Category {
-    let items = s
-        .bindings
-        .iter()
-        .map(|(mode, key, command)| Item {
-            text: key.clone(),
-            desc: match binding_desc(s.registry, command) {
-                d if d.is_empty() => command.clone(),
-                d => format!("{command} — {d}"),
-            },
-            extra: mode.clone(),
-        })
-        .collect();
-    Category {
-        name: "Bindings".into(),
-        items,
-    }
+/// The `:keys` list: the bindings as the shared help lays them out (`help.rs`), a category
+/// per section and mode, filtered by `query`.
+fn bindings(s: &Sources, query: &str) -> Vec<Category> {
+    crate::help::KeyHelp::build(s.bindings, s.registry, cfg!(target_os = "macos")).categories(query)
 }
 
 fn modes() -> Category {
@@ -1047,18 +984,19 @@ mod tests {
                 "{word:?} should find {key}: {found:?}"
             );
         }
-        // A preset command line is described by the command it presets.
+        // A preset command line is described by the command it presets, by its flag when
+        // the flag says more; a chain by its first command's first sentence.
+        use crate::help::short_desc;
         assert_eq!(
-            binding_desc(&reg, "cmd-set-text -s :open -t"),
-            "Open a URL in the current/[count]th tab. Open in a new tab."
+            short_desc(&reg, "cmd-set-text -s :open -t"),
+            ":open -t: open in a new tab"
         );
         assert_eq!(
-            binding_desc(&reg, "cmd-set-text /"),
-            reg.get("search").unwrap().desc
+            short_desc(&reg, "cmd-set-text /"),
+            "/: search for (find) a text on the current page"
         );
-        assert_eq!(
-            binding_desc(&reg, "clear-keychain ;; search"),
-            reg.get("clear-keychain").unwrap().desc
+        assert!(
+            short_desc(&reg, "clear-keychain ;; search").starts_with("clear-keychain ;; search: ")
         );
     }
 

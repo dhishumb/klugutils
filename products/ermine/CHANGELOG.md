@@ -9,6 +9,10 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- **`:keys` (`<Space>?`, `F1`) is laid out as every klugutils product's help.** It listed the bindings as one flat "Bindings" list, mode by mode in key order, so the command line (`:`), `o` and `/` were somewhere among 300 keys and the pane and tab keys Ermine shares with Ply and Tatami had no wording in common with theirs. The list now comes in three parts, each a category of the menu: **Type** (one row each for `:` and its chords, `o`/`O`, `/` and `?` find, and the list's own filter), **Shared keys (leader: Space)** (this help, focus a pane left/down/up/right, resize, go to tab 1-9, next/previous tab, fullscreen, close, quit, worded as in the other products, one row per action or two when its keys are many), then **Ermine keys** by mode, with the keys bound in several modes (the ⌘ pane chords in normal, insert and passthrough) as a group of their own. Descriptions are short: the command line and what its flag does (`open -t: open in a new tab`), else its command's first sentence, where the old list gave the whole description and then the flag's. Every word typed after `:keys` must occur in a row (section, mode, keys or description; any case); a key as bound (`<Meta`) still finds itself. Each key is still its own row, and Enter still runs it; the third column now shows it as the help writes it (`cmd+shift+p`, `Space h`, arrows as `←/↓/↑/→`; `super` for Meta off macOS). The list is built from the bindings in effect each time it opens (`ermine_core::help`, on the shared `klug-help` crate), and `ermine://help` shows the same list as text under "Every key in effect".
+
 ## [3.11.2] — 2026-12-06
 
 ### Fixed
