@@ -1,6 +1,7 @@
 //! The key help on the sheet (`alt+/`, `tatami keys`): opened over a pinned
-//! top level, it holds the keyboard like the overview does. Typed text
-//! filters it, Backspace edits, Esc clears the text and then closes, Enter
+//! top level, it holds the keyboard like the overview does. It opens short
+//! (modes one line each); typed text filters the whole help, Backspace
+//! edits, Esc clears the text (back to short) and then closes, Enter
 //! closes; a leader chord closes it and goes on as that chord (`alt+/`
 //! only closes).
 

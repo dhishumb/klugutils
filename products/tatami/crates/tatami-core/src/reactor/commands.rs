@@ -177,11 +177,7 @@ impl<P: Platform> Reactor<P> {
             Action::WorkspaceNew(name) => {
                 let m = self.focused_monitor;
                 let ws = self.workspace_new(m, name.as_deref())?;
-                let mon = self
-                    .monitors
-                    .get(m)
-                    .map(|m| m.info.name.clone())
-                    .unwrap_or_default();
+                let mon = self.mon_label(m);
                 Ok(Reply::text(format!(
                     "workspace {} on {mon}",
                     self.ws_name(ws)
@@ -201,6 +197,19 @@ impl<P: Platform> Reactor<P> {
                     Some(to) => Ok(Reply::text(self.workspace_rename(ws, to)?)),
                     None => {
                         self.rename_prompt(ws);
+                        ok()
+                    }
+                }
+            }
+            Action::RenameMonitor { from, to } => {
+                let m = match from {
+                    Some(n) => self.monitor_called(n)?,
+                    None => self.focused_monitor,
+                };
+                match to {
+                    Some(to) => Ok(Reply::text(self.monitor_rename(m, to)?)),
+                    None => {
+                        self.monitor_rename_prompt(m);
                         ok()
                     }
                 }
@@ -561,6 +570,42 @@ impl<P: Platform> Reactor<P> {
             .map(|&m| (m, self.monitors[m].info.frame))
             .collect();
         monitor_in_dir(&here, &others, dir)
+    }
+
+    /// The monitor `rename-monitor` names: its number (as `list-monitors`
+    /// counts), its uuid, the name it was given or its own (any case). An
+    /// own name two monitors share is refused: the number tells them apart.
+    fn monitor_called(&self, n: &str) -> Result<MonitorId, String> {
+        if let Ok(i) = n.parse::<usize>()
+            && let Some(&m) = i.checked_sub(1).and_then(|i| self.order.get(i))
+        {
+            return Ok(m);
+        }
+        let low = n.to_lowercase();
+        let by = |f: &dyn Fn(MonitorId) -> bool| -> Vec<MonitorId> {
+            self.order.iter().copied().filter(|&m| f(m)).collect()
+        };
+        for found in [
+            by(&|m| self.mon_uuid(m) == n),
+            by(&|m| {
+                self.monitor_names
+                    .get(&self.mon_uuid(m))
+                    .is_some_and(|g| g.to_lowercase() == low)
+            }),
+            by(&|m| self.monitors[m].info.name.to_lowercase() == low),
+        ] {
+            match found.as_slice() {
+                [] => continue,
+                [m] => return Ok(*m),
+                _ => {
+                    return Err(format!(
+                        "{} monitors are called {n}; give its number (tatami list-monitors)",
+                        found.len()
+                    ));
+                }
+            }
+        }
+        Err(format!("no monitor called {n}"))
     }
 
     pub(super) fn resolve_monitor(
@@ -999,19 +1044,26 @@ impl<P: Platform> Reactor<P> {
             let info = &self.monitors[m].info;
             let focused = m == self.focused_monitor;
             let ws = self.visible_ws(m).map(|w| self.ws_name(w)).unwrap_or("");
+            // `name` stays the monitor's own; the one it was given
+            // (`rename-monitor`) is beside it, null when none.
+            let given = self.monitor_names.get(&info.uuid);
             if as_json {
                 rows.push(json!({
                     "index": i + 1, "uuid": info.uuid, "name": info.name,
+                    "given_name": given,
                     "frame": info.frame, "visible": info.visible, "main": info.is_main,
                     "focused": focused, "workspace": ws,
                 }));
             } else {
                 text.push_str(&format!(
-                    "{} {} {} {}{}\n",
+                    "{} {} {} {}{}{}\n",
                     i + 1,
                     info.uuid,
                     info.name,
                     frame_str(&info.frame),
+                    given
+                        .map(|g| format!(" called \"{g}\""))
+                        .unwrap_or_default(),
                     if focused { " focused" } else { "" }
                 ));
             }
@@ -1036,6 +1088,7 @@ impl<P: Platform> Reactor<P> {
                     rows.push(json!({
                         "name": name, "monitor": self.monitors[m].info.uuid,
                         "monitor_name": self.monitors[m].info.name,
+                        "monitor_given_name": self.monitor_names.get(&self.monitors[m].info.uuid),
                         "monitor_index": i + 1, "visible": visible, "focused": focused,
                         "windows": n, "kept": kept,
                     }));

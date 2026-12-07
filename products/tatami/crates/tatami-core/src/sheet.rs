@@ -116,7 +116,12 @@ pub fn compose(
     let sep = if c.list { LIST_SEP } else { ARROW };
     let cell = key_w + width(sep) + desc_w;
     let fit = (cols_chars + GAP) / (cell + GAP);
-    let fit = c.columns.map_or(fit, |n| n.min(fit).max(1));
+    let fit = match c.columns {
+        Some(n) => n.min(fit).max(1),
+        // A list (the key help) is read down: as few columns as hold it.
+        None if c.list => fit.min(c.rows.len().div_ceil(max_rows.max(1)).max(1)),
+        None => fit,
+    };
     let cols = pack(c.rows.len(), fit, max_rows);
     let body_w = (cols.len() * (cell + GAP)).saturating_sub(GAP);
 
@@ -247,6 +252,29 @@ mod tests {
         assert_eq!(lines[2], "      workspace 1 *");
         assert_eq!(lines[3], "a    ▶ Code — lib.rs");
         assert!(!text.contains('→'));
+    }
+
+    #[test]
+    fn a_list_without_a_column_count_takes_as_few_as_hold_it() {
+        let rows: Vec<OverlayRow> = (0..25).map(|i| row("", &format!("r{i}"), false)).collect();
+        let c = OverlayContent {
+            title: "keys".into(),
+            exit_hint: String::new(),
+            rows,
+            columns: None,
+            max_desc: Some(80),
+            list: true,
+            info: None,
+        };
+        // Room for many columns; 25 rows fit in one of 30.
+        assert_eq!(compose(&c, 200, 30).1.cols.len(), 1);
+        // 25 rows of at most 20: two columns, nothing dropped.
+        let (_, layout) = compose(&c, 200, 20);
+        assert_eq!(layout.cols.len(), 2);
+        assert_eq!(layout.cols.iter().map(Vec::len).sum::<usize>(), 25);
+        // A sheet (not a list) still spreads out.
+        let sheet = OverlayContent { list: false, ..c };
+        assert!(compose(&sheet, 200, 30).1.cols.len() > 1);
     }
 
     #[test]

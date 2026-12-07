@@ -1767,7 +1767,7 @@ fn alt_slash_opens_the_key_help_typing_filters_and_esc_closes() {
     );
     let view = t.r.help_view.as_ref().unwrap();
     assert_eq!(view.query, "work");
-    let all = crate::help::content(&view.help, "").rows.len();
+    let all = view.help.render(usize::MAX).lines().count();
     assert!(view.content().rows.len() < all);
     // Esc clears the text, a second Esc closes.
     t.key(down(K_ESC, none));
@@ -4646,7 +4646,10 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     t.ok("overview");
     let c = t.r.overview_content();
     assert_eq!(c.title, "desk");
-    assert_eq!(c.exit_hint, "?  keys  ·  Esc  close");
+    assert_eq!(
+        c.exit_hint,
+        "ctrl+n new  ctrl+r rename  ctrl+d delete  ·  ?  keys  ·  Esc  close"
+    );
     let descs =
         |c: &crate::OverlayContent| c.rows.iter().map(|r| r.desc.clone()).collect::<Vec<_>>();
     let d = descs(&c);
@@ -6411,4 +6414,280 @@ fn the_overview_makes_renames_and_deletes_workspaces() {
     assert!(t.r.model.find("lial").is_none(), "deleted");
     assert!(t.r.overview, "the list stays");
     assert_eq!(t.visible_name("m2"), "2", "m2 back on what it showed");
+}
+
+fn ctrl() -> Mods {
+    Mods {
+        ctrl: true,
+        ..Mods::default()
+    }
+}
+
+/// Type `text` on the sheet (macOS keycodes; capitals with shift).
+fn type_text(t: &mut T, text: &str) {
+    for c in text.chars() {
+        let code = match c.to_ascii_lowercase() {
+            ' ' => 49,
+            'a' => 0,
+            'd' => 2,
+            'e' => 14,
+            'f' => 3,
+            'k' => 40,
+            'l' => 37,
+            'p' => 35,
+            's' => 1,
+            't' => 17,
+            'x' => 7,
+            'y' => 16,
+            _ => panic!("no keycode for {c} in this test"),
+        };
+        let mods = Mods {
+            shift: c.is_ascii_uppercase(),
+            ..Mods::default()
+        };
+        t.key(down(code, mods));
+    }
+}
+
+fn select(t: &mut T, item: OverviewItem) {
+    t.r.overview_sel =
+        t.r.overview_items
+            .iter()
+            .position(|&i| i == item)
+            .unwrap_or_else(|| panic!("{item:?} not listed"));
+}
+
+#[test]
+fn the_overview_names_workspaces_with_ctrl_n_r_d_and_letters_still_pick_windows() {
+    // Every plain letter but `q` picks a window wherever the highlight
+    // is, so the workspace keys are ctrl+n / ctrl+r / ctrl+d.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 100.0),
+            win("com.c", "c", 200.0),
+            win("com.d", "d", 300.0),
+        ],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    const K_ENTER: u16 = 36;
+    // ctrl+n on m2's header: a workspace there, its name asked.
+    t.ok("overview");
+    let m2 = t.mon_id("m2");
+    select(&mut t, OverviewItem::Monitor(m2));
+    assert_eq!(t.key(down(K_N, ctrl())), KeyDisposition::Swallow);
+    t.drain();
+    assert!(!t.r.overview, "the sheet asks instead");
+    assert!(t.r.prompt.is_some());
+    type_text(&mut t, "x");
+    t.key(down(K_ENTER, Mods::default()));
+    t.drain();
+    assert_eq!(t.visible_name("m2"), "x");
+    // ctrl+r on x's line renames it.
+    t.ok("overview");
+    let x = t.r.model.find("x").unwrap();
+    select(&mut t, OverviewItem::Workspace(x));
+    assert_eq!(t.key(down(K_R, ctrl())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(
+        t.r.prompt.as_ref().map(|p| p.command.clone()),
+        Some(vec!["rename-workspace".to_string(), "x".to_string()])
+    );
+    type_text(&mut t, "y");
+    t.key(down(K_ENTER, Mods::default()));
+    t.drain();
+    let y = t.r.model.find("y").expect("renamed");
+    // A plain `d` on y's line is still the fourth window's letter (m1's
+    // windows listed: it is the focused monitor again).
+    t.focus(h[0]);
+    t.ok("overview");
+    if !t.r.overview_open.contains(&t.mon_id("m1")) {
+        t.r.overview_open.push(t.mon_id("m1"));
+        t.r.overview_rebuild(None);
+    }
+    select(&mut t, OverviewItem::Workspace(y));
+    let fourth =
+        t.r.overview_items
+            .iter()
+            .filter_map(|i| match i {
+                OverviewItem::Window(w) => Some(*w),
+                _ => None,
+            })
+            .nth(3)
+            .unwrap();
+    assert_eq!(t.key(down(2, Mods::default())), KeyDisposition::Swallow);
+    assert_eq!(t.r.overview_pick, Some(fourth));
+    assert!(t.r.model.find("y").is_some(), "a letter deletes nothing");
+    t.drain();
+    // ctrl+d: y is m2's only workspace now (its empty `2` went), so it
+    // stays; an empty z beside m1's `1` goes, and the list stays.
+    t.ok("overview");
+    select(&mut t, OverviewItem::Workspace(y));
+    assert_eq!(t.key(down(2, ctrl())), KeyDisposition::Swallow);
+    assert!(t.r.model.find("y").is_some());
+    assert!(
+        t.r.flash
+            .as_ref()
+            .is_some_and(|f| f.0.contains("only workspace"))
+    );
+    t.key(down(53, Mods::default()));
+    t.focus(h[0]);
+    t.ok("workspace-new z");
+    t.ok("overview");
+    let z = t.r.model.find("z").unwrap();
+    select(&mut t, OverviewItem::Workspace(z));
+    assert_eq!(t.key(down(2, ctrl())), KeyDisposition::Swallow);
+    assert!(t.r.model.find("z").is_none(), "deleted: {:?}", t.r.flash);
+    assert!(t.r.overview, "the list stays");
+    // m1's `1` (windows, and m1's only one) is refused, in the menu bar.
+    t.r.flash = None;
+    let one = t.r.model.find("1").unwrap();
+    select(&mut t, OverviewItem::Workspace(one));
+    t.key(down(2, ctrl()));
+    assert!(t.r.model.find("1").is_some());
+    assert!(t.r.flash.is_some());
+    // Searching, a plain letter is text and ctrl+r still renames the
+    // workspace the search found.
+    t.key(down(44, Mods::default())); // /
+    t.key(down(16, Mods::default())); // y
+    assert_eq!(t.r.overview_query.as_deref(), Some("y"));
+    select(&mut t, OverviewItem::Workspace(y));
+    t.key(down(K_R, ctrl()));
+    t.drain();
+    assert_eq!(
+        t.r.prompt.as_ref().map(|p| p.command.clone()),
+        Some(vec!["rename-workspace".to_string(), "y".to_string()]),
+        "ctrl+r renames while searching too"
+    );
+}
+
+#[test]
+fn a_monitor_takes_a_name_from_the_list_or_the_cli_and_keeps_it() {
+    let (mut t, _) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0)],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    let req = |t: &mut T, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (resp, o) = t.r.handle_request(&args, t.now);
+        t.out.extend(o);
+        t.settle();
+        resp
+    };
+    // From the list: ctrl+r on m2's header asks, spaces allowed.
+    t.ok("overview");
+    let m2 = t.mon_id("m2");
+    select(&mut t, OverviewItem::Monitor(m2));
+    assert_eq!(t.key(down(K_R, ctrl())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(
+        t.r.prompt.as_ref().map(|p| p.command.clone()),
+        Some(vec!["rename-monitor".to_string(), "m2".to_string()])
+    );
+    type_text(&mut t, "Desk left");
+    t.key(down(36, Mods::default()));
+    t.drain();
+    assert_eq!(t.r.mon_label(m2), "Desk left");
+    let names = t
+        .out
+        .iter()
+        .rev()
+        .find_map(|o| match o {
+            Outcome::MonitorNames(n) => Some(n.clone()),
+            _ => None,
+        })
+        .expect("the daemon is told to save them");
+    assert_eq!(names.get("m2").map(String::as_str), Some("Desk left"));
+    t.ok("overview");
+    let d: Vec<String> =
+        t.r.overview_content()
+            .rows
+            .iter()
+            .map(|r| r.desc.clone())
+            .collect();
+    assert!(d.iter().any(|x| x.contains("2  Desk left")), "{d:?}");
+    // `=` on a monitor's line asks too (the 1.11.0 key).
+    let m1 = t.mon_id("m1");
+    select(&mut t, OverviewItem::Monitor(m1));
+    t.key(down(24, Mods::default()));
+    t.drain();
+    assert!(
+        t.r.prompt
+            .as_ref()
+            .is_some_and(|p| p.command[0] == "rename-monitor")
+    );
+    // A name another monitor has is said on the sheet, which stays.
+    type_text(&mut t, "desk left");
+    t.key(down(36, Mods::default()));
+    assert!(
+        t.r.prompt
+            .as_ref()
+            .is_some_and(|p| p.hint.contains("another monitor is called"))
+    );
+    t.key(down(53, Mods::default())); // Esc
+    t.drain();
+    // From the CLI: by number, by given name (any case), and back.
+    assert!(!req(&mut t, &["rename-monitor", "1", "Display m2"]).ok);
+    assert!(req(&mut t, &["rename-monitor", "1", "Laptop"]).ok);
+    assert_eq!(t.r.mon_label(m1), "Laptop");
+    let rows = t.run("list-workspaces --json").data.expect("json");
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["monitor"] == "m1")
+        .unwrap()
+        .clone();
+    assert_eq!(row["monitor_name"], "Display m1", "the own name stays");
+    assert_eq!(row["monitor_given_name"], "Laptop");
+    let mons = t.run("list-monitors --json").data.expect("json");
+    assert_eq!(mons[0]["name"], "Display m1");
+    assert_eq!(mons[0]["given_name"], "Laptop");
+    assert!(req(&mut t, &["rename-monitor", "laptop", "Lap"]).ok);
+    assert_eq!(t.r.mon_label(m1), "Lap");
+    // An empty name gives the monitor its own back.
+    assert!(req(&mut t, &["rename-monitor", "Lap", ""]).ok);
+    assert_eq!(t.r.mon_label(m1), "Display m1");
+    let mons = t.run("list-monitors --json").data.expect("json");
+    assert!(mons[0]["given_name"].is_null());
+    // Too long, or not letters: refused.
+    assert!(!req(&mut t, &["rename-monitor", "1", &"x".repeat(33)]).ok);
+    assert!(!req(&mut t, &["rename-monitor", "1", "a/b"]).ok);
+    // Unplugged and plugged back: the name waits for it.
+    t.replug(vec![mon("m1", 0.0)]);
+    assert!(t.r.monitor_names.contains_key("m2"));
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    let m2 = t.mon_id("m2");
+    assert_eq!(t.r.mon_label(m2), "Desk left");
+    // A restart: the daemon hands the saved names to the new reactor.
+    let (mut t2, _) = setup(vec![mon("m1", 0.0), mon("m2", W)], &[]);
+    t2.r.set_monitor_names(names);
+    let m2 = t2.mon_id("m2");
+    assert_eq!(t2.r.mon_label(m2), "Desk left");
+}
+
+#[test]
+fn two_monitors_of_one_model_are_named_apart() {
+    // Same uuid from the system: `distinct_screens` makes the second
+    // `dup#2`, left to right, so each keeps its own name.
+    let (mut t, _) = setup(vec![mon("dup", 0.0), mon("dup", W)], &[]);
+    let req = |t: &mut T, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        t.r.handle_request(&args, t.now).0
+    };
+    let both = req(&mut t, &["rename-monitor", "Display dup", "X"]);
+    assert!(
+        !both.ok && both.error.contains("2 monitors"),
+        "{}",
+        both.error
+    );
+    assert!(req(&mut t, &["rename-monitor", "1", "Left"]).ok);
+    assert!(req(&mut t, &["rename-monitor", "2", "Right"]).ok);
+    let (a, b) = (t.mon_id("dup"), t.mon_id("dup#2"));
+    assert_eq!((t.r.mon_label(a), t.r.mon_label(b)), ("Left", "Right"));
 }

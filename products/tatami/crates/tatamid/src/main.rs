@@ -266,6 +266,9 @@ fn main() {
     // running, and nothing is brought back.
     let settled = manifest_adopted || os::quit_was_clean();
     let mut reactor = Reactor::new_with(platform, config, saved, now, !settled);
+    reactor.set_monitor_names(tatami_state::load_monitor_names(
+        &tatami_state::monitor_names_path(),
+    ));
     if settled {
         reactor.forget_pending();
     }
@@ -1045,6 +1048,12 @@ impl Daemon {
                 }
                 Outcome::Info(cmd) => {
                     self.run_info(tatami_config::legacy::fallback("info", &cmd).unwrap_or(cmd))
+                }
+                Outcome::MonitorNames(names) => {
+                    let path = tatami_state::monitor_names_path();
+                    if let Err(e) = tatami_state::save_monitor_names(&path, &names) {
+                        tracing::warn!("monitor names not saved to {}: {e}", path.display());
+                    }
                 }
                 // These need the Rc, so `step` acts on them after the borrow ends.
                 Outcome::ReloadConfig => self.want_reload = true,
