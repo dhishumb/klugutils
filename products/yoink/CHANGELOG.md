@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v2.3.0 (2026-12-06)
+
 - **`?` shows every key.** On the list, an entry's popup and the edit
   screen (in NORMAL), `?` opens a help over the screen in the layout all
   klugutils products share: what you can type (`/` search, an entry's

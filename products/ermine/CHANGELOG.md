@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.12.0] — 2026-12-06
+
 ### Fixed
 
 - **Finished downloads leave the bar by themselves.** Every download left a row at the top of the window, green when done and red when canceled or failed, and the rows piled up above the page until `download-clear` (qutebrowser's `downloads.remove_finished` default of -1 keeps finished downloads in the list, and the bar showed the whole list). A done row now leaves the bar after 4 seconds, a canceled or failed one after 12, each on its own time from when it finished; `download-open` (and `prompt-open-download`'s automatic open) takes a done row out at once. Only the row goes: the download stays in the list, so `download-retry`, `download-open` and the other `download-*` commands still find it by its number (the bar keeps those numbers, so it may skip some), and `downloads.remove_finished` still decides when entries leave the list. When the last row goes the bar takes no space. Running downloads always show. A prompt dismissed at "Save file to:" now also counts as finished for `downloads.remove_finished`, which never removed it before.

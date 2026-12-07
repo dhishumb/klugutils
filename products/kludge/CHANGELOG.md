@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.11.2] — 2026-12-06
+
 ### Changed
 
 - **The `?` help lists what you can type first.** A **Type** category follows Here, ahead of every key table: the `F4` palette, the chat input (`i` / `<leader> i`) and `!help`, the workspace search (`<leader> f` / `F3`, `<leader> /`) and `/` in the help itself. Its rows are the shell's own table rows (`global_help::TYPE_ROWS`), so they cannot drift from the keys; `/` finds them (`palette`, `command`). The help still opens on Here. `docs/guides/keys.md` is unchanged: Type repeats rows it already has.

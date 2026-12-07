@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v3.45.0 — 2026-12-06
+
 ### Changed
 
 - **Tatami: workspaces by name, and a move picks one by name.** Tatami's workspaces are named now, one per monitor to start with and more made by hand, and its numbered keys are gone: "alt 1 to 9 would not work only way to switch would be using pluck or alt o". The Tatami source listed windows only, with `Ctrl+1`–`Ctrl+9` sending one to workspace N, which no longer means anything. It now lists every workspace by name (from `tatami list-workspaces --all --json`, empty ones too), each followed by its windows, in the overview's order: a workspace's row says `workspace · <monitor>`, its window count and `shown`. `Enter` on a workspace shows it (`tatami workspace <name>`); on a window it focuses it as before. `Ctrl+m` on a window replaces `Ctrl+1`–`Ctrl+9`: the list becomes the workspaces (`move Code here`, `the window is here`), typing narrows them by name, `Enter` moves the window there (`focus --window-id`, then `move-node-to-workspace <name>`), `Esc` goes back to the list. A failed workspace listing leaves the windows listed as before; with a Tatami from before named workspaces the list works the same, its workspaces called by number.

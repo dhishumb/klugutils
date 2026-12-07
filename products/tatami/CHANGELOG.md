@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-06
+
 ### Changed
 
 - **Named workspaces, one per monitor to start with.** Tatami started the way AeroSpace does, with `1`…`9` on every monitor behind `alt+1`…`alt+9`, which was ten workspaces to keep track of by number whether you used them or not: "i would like for default start point to be one workspace per monitor. i should have the ability to name it." A fresh start now has one workspace per monitor, called `1`, `2`… left to right, and a name is unique across the desk (a monitor no longer has its own `1`). `alt+shift+n` (or `alt+w c`, the menu's **New workspace…**, `tatami workspace-new [name]`) makes a workspace on the monitor under the pointer, shows it, and asks its name on the sheet (one word: letters, digits, `-`, `_`; a space types `-`; a name that is taken or not a name is said there and the sheet stays; `Esc` keeps the number it was given). `alt+w r` (**Rename workspace…**, `tatami rename-workspace [[old] new]`) renames one, `alt+w d` (`tatami delete-workspace [name]`) deletes one, which must be empty: one with windows is refused ("move or close them first"), and so is a monitor's only workspace. A workspace you made or named stays, empty or not, until you delete it; one Tatami made on its own (a monitor's first, a `workspace <new name>` from a script, a spread) goes when you leave it empty, as before. `tatami list-workspaces` says `kept` for the first kind.

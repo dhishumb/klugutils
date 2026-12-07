@@ -7,6 +7,8 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.6.0] — 2026-12-06
+
 Project onboarding with the env in the store (part 1). *Upgrading:* nothing to run: the store migrates itself to schema v12 on the first open (a copy from before is kept as `issei.db.pre-<version>`). A project that is never onboarded launches exactly as before.
 
 ### Added
