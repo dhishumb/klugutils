@@ -979,9 +979,12 @@ keys). It appears when Pluck finds the `tatami` command in your `PATH`,
 │ ▸ Code            main.rs   code · DELL U2720Q   focused     │
 │   web             workspace · DELL U2720Q   2 windows        │
 │   Google Chrome   Pull requests   web · DELL U2720Q          │
-│ Enter show or focus  Ctrl+m move to a workspace  Ctrl+Backspace close
+│ Enter show or focus  Ctrl+m move to a workspace  Ctrl+n new workspace  Ctrl+Backspace close
 └──────────────────────────────────────────────────────────────┘
 ```
+
+On a workspace's row the footer is `Enter show  Ctrl+n new workspace
+Ctrl+r rename  Ctrl+Backspace delete`.
 
 A workspace's row is its name, then in grey `workspace · <monitor>`, its
 window count (`empty` for none) and `shown` when its monitor shows it.
@@ -994,11 +997,37 @@ monitor. The list refreshes every 2 s while it is open.
 | Key | Action |
 | --- | --- |
 | `Enter` | On a workspace: show it (on its own monitor). On a window: focus it (switching its monitor to its workspace) |
-| `Ctrl+m` | On a window: move it to a workspace picked by name. The list becomes the workspaces (`move Code here`, `the window is here`); type to narrow, `Enter` moves it there without following it, `Esc` goes back |
-| `Ctrl+Backspace` | Close the window |
+| `Ctrl+m` | On a window: move it to a workspace picked by name. The list becomes the workspaces (`move Code here`, `the window is here`); type to narrow, `Enter` moves it there without following it, `Esc` goes back. When what you typed leaves no workspace in the list, the list says `Enter: a new workspace chat, Code moved there` and `Enter` makes `chat` and moves the window into it |
+| `Ctrl+n` | A new workspace: type its name in the search field (the hint says `New workspace, on the monitor Tatami calls current (the pointer's)`), `Enter` makes it and Tatami shows it there; `Esc` cancels |
+| `Ctrl+r` | On a workspace: rename it. The field starts with its name; `Enter` renames, `Esc` cancels |
+| `Ctrl+Backspace` | On a window: close it. On a workspace: delete it, after a second press within 3 s (`Ctrl+Backspace again within 3 s to delete workspace notes`) |
 | `Left` `Esc` | Back to the root |
 
-Each action closes the panel first. A workspace is shown with `tatami
+**Making, renaming and deleting workspaces.** A name is one word, as in
+Tatami: at most 32 characters, no spaces, no `;`, not starting with `-`,
+and not `next` or `prev`. Pluck checks it before it runs anything and
+says what is wrong in Tatami's words (`` `my web`: a workspace name has no
+spaces``); the field stays for another try. These run `tatami
+workspace-new <name>`, `tatami rename-workspace <old> <new>` and `tatami
+delete-workspace <name>` with the panel left open, off the drawing
+thread; the footer then shows Tatami's answer (`workspace chat on
+DELL U2720Q`, `workspace web is now www`, `deleted workspace notes`) or
+its refusal as Tatami words it (`tatami: web has 2 windows; move or close
+them first`, `tatami: notes is the only workspace on DELL U2720Q`, a name
+another workspace has), and the list is read again. A new workspace goes
+on the monitor Tatami calls current, which is the one under the pointer,
+as for `tatami workspace-new` from a shell; Tatami shows it there at once.
+
+A window moved to a new name runs `tatami focus --window-id <id>`, then
+`tatami move-node-to-workspace <name>`, which makes the workspace and
+moves the window in one command (a refusal leaves nothing made), then
+`tatami rename-workspace <name> <name>`, which keeps it, as Tatami's own
+overview does with a name typed there (a workspace made by a move alone
+goes once it is empty). If that last step fails, the window is in the
+new workspace, which is not kept; Pluck's log says so.
+
+Showing a workspace and the window actions (focus, move, close) close
+the panel first. A workspace is shown with `tatami
 workspace <name>`; a window action runs `tatami focus --window-id <id>`
 and then, for a move or a close, `tatami move-node-to-workspace <name>`
 or `tatami close`. If Tatami is not running, the list is empty and the
@@ -2237,7 +2266,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
 | `Ctrl+o` (Notes) | View the note read-only, JSON formatted; the note is not changed (3.21.0) |
 | `Enter` (Tatami) | Show the workspace · focus the window                                 |
-| `Ctrl+m` · `Ctrl+Backspace` (Tatami) | Move the window to a workspace picked by name · close it |
+| `Ctrl+m` · `Ctrl+Backspace` (Tatami) | Move the window to a workspace picked by name (a new name makes it) · close it |
+| `Ctrl+n` · `Ctrl+r` · `Ctrl+Backspace` (Tatami) | New workspace · rename the workspace · delete it (twice; only an empty one) |
 | `Enter` (Containers) | Shell inside the container in a terminal; on a stopped one: start it; on `podman machine`: `podman machine ssh` |
 | `Ctrl+l` · `Ctrl+s` (Containers) | Follow the logs in a terminal · stop (a stopped one: start) |
 | `Ctrl+a` (Containers) | Show stopped containers too, or running ones only again (saved)  |

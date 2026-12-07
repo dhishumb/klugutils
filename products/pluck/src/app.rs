@@ -81,6 +81,10 @@ enum Mode {
     /// Right go through its choices, Enter saves, Ctrl+Enter overwrites,
     /// Esc stops a save or closes the form. The list is the form's rows.
     RepoSave,
+    /// The search field is a Tatami workspace's name (Unreleased): a new
+    /// one's (Ctrl+n) or the highlighted one's new name (Ctrl+r); what it
+    /// is for is the source's (`TatamiSource::naming_hint`).
+    WorkspaceName,
 }
 
 /// Where the panel is: the main menu, a group of it (3.22.0), or inside
@@ -647,6 +651,11 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
             _ => String::new(),
         },
         Mode::RepoSave => "Destination: a folder (Left and Right: the choices below)".into(),
+        Mode::WorkspaceName => reg
+            .tatami
+            .as_ref()
+            .and_then(|t| t.naming_hint())
+            .unwrap_or_default(),
         Mode::Search => match view {
             View::Root => "Search".into(),
             // The Browser's top (3.23.0): what typing does.
@@ -902,6 +911,9 @@ pub struct PluckApp {
     ps_run: frames::OneRun<Result<Vec<Proc>, String>>,
     /// Tatami's listing on its worker thread, one at a time.
     tatami_run: frames::OneRun<Result<Listing, String>>,
+    /// A Tatami workspace command (new, rename, delete) on its worker
+    /// thread, one at a time; its footer line when it lands.
+    tatami_cmd: frames::OneRun<String>,
     /// The next `ps` result to land keeps the highlight on its process
     /// (off for the first after Processes opens: it starts at the top).
     ps_keep: bool,
@@ -1111,6 +1123,7 @@ impl PluckApp {
             tatami_at: None,
             ps_run: frames::OneRun::new(),
             tatami_run: frames::OneRun::new(),
+            tatami_cmd: frames::OneRun::new(),
             ps_keep: true,
             tatami_keep: true,
             slow: frames::SlowFrames::default(),
@@ -1197,6 +1210,7 @@ impl PluckApp {
             tatami_at: None,
             ps_run: frames::OneRun::new(),
             tatami_run: frames::OneRun::new(),
+            tatami_cmd: frames::OneRun::new(),
             ps_keep: true,
             tatami_keep: true,
             slow: frames::SlowFrames::default(),
@@ -1579,7 +1593,11 @@ impl PluckApp {
                     .map(|r| r.save_rows(&self.query))
                     .unwrap_or_default();
             }
-            Mode::SaveSecret { .. } | Mode::Rename { .. } | Mode::KeyName | Mode::KeyValue => "",
+            Mode::SaveSecret { .. }
+            | Mode::Rename { .. }
+            | Mode::KeyName
+            | Mode::KeyValue
+            | Mode::WorkspaceName => "",
         };
         match &self.view {
             View::Root | View::Group { .. } if self.jump => self.jump_rows(),
@@ -2703,6 +2721,12 @@ impl PluckApp {
                 self.selected = i;
             }
         }
+        // A workspace command ended: Tatami's line, and the list again
+        // (the highlight kept on its window, if it was on one).
+        if let Some(msg) = self.tatami_cmd.take() {
+            self.status = Some((msg, Instant::now()));
+            self.refresh_tatami(true);
+        }
         if self.processes_due() {
             let list = self.registry.processes.lister();
             let wake = self.waker(ctx);
@@ -2764,7 +2788,7 @@ impl PluckApp {
     /// Hide (no focus hand-back: Tatami moves the focus), then focus the
     /// window and do the follow-up on a worker thread.
     fn tatami_action(&mut self, ctx: &egui::Context, handle: u64, then: TatamiThen) {
-        let Some(bin) = self.registry.tatami.as_ref().map(|t| t.bin().to_path_buf()) else {
+        let Some(cli) = self.registry.tatami.as_ref().map(|t| t.cli()) else {
             return;
         };
         if let Some(t) = self.registry.tatami.as_mut() {
@@ -2774,8 +2798,30 @@ impl PluckApp {
         std::thread::spawn(move || {
             // Let the hide land before the focus moves.
             std::thread::sleep(Duration::from_millis(40));
-            sources::tatami::act(&bin, handle, then);
+            sources::tatami::act(&cli, handle, then);
         });
+    }
+
+    /// Run a Tatami workspace command (`workspace-new`, `rename-workspace`,
+    /// `delete-workspace`) on its worker thread, the panel staying up:
+    /// `drive_lists` shows Tatami's answer and lists again when it lands.
+    fn tatami_command(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        let Some(cli) = self.registry.tatami.as_ref().map(|t| t.cli()) else {
+            return;
+        };
+        let wake = self.waker(ctx);
+        let line = args.join(" ");
+        let started = self.tatami_cmd.start(
+            "tatami-cmd",
+            move || sources::tatami::run_command(&cli, &args),
+            move || wake(),
+        );
+        let msg = if started {
+            format!("tatami {line}…")
+        } else {
+            "Tatami is still on the last command; try again in a moment".to_string()
+        };
+        self.status = Some((msg, Instant::now()));
     }
 
     // ───────────────────────── containers ─────────────────────────
@@ -6240,6 +6286,11 @@ impl PluckApp {
                     e.cancel_edit();
                     back = e.take_query_back();
                 }
+                if self.mode == Mode::WorkspaceName
+                    && let Some(t) = self.registry.tatami.as_mut()
+                {
+                    t.cancel_naming();
+                }
                 self.mode = Mode::Search;
                 // What was typed before the field took it (a link, 3.24.0).
                 self.query = back.unwrap_or_default();
@@ -6463,6 +6514,56 @@ impl PluckApp {
                     } else if let Some(handle) = selected.and_then(Row::tatami_handle) {
                         self.tatami_action(ctx, handle, TatamiThen::Close);
                         return;
+                    } else if let Some(press) = selected.and_then(|r| {
+                        self.registry
+                            .tatami
+                            .as_mut()
+                            .filter(|t| t.moving_app().is_none())?
+                            .delete_press(r)
+                    }) {
+                        // On a workspace: twice deletes it.
+                        match press {
+                            sources::tatami::Press::Ask(msg) => {
+                                self.status = Some((msg, Instant::now()));
+                            }
+                            sources::tatami::Press::Run(args) => self.tatami_command(ctx, args),
+                        }
+                        return;
+                    }
+                }
+                // Ctrl+n in Tatami's list: a new workspace, named here;
+                // Ctrl+r on a workspace: its new name, the old one to edit.
+                if self.open_source() == Some(SourceId::Tatami)
+                    && self
+                        .registry
+                        .tatami
+                        .as_ref()
+                        .is_some_and(|t| t.moving_app().is_none())
+                {
+                    if chord(Key::N) {
+                        if let Some(t) = self.registry.tatami.as_mut() {
+                            t.begin_new();
+                        }
+                        self.mode = Mode::WorkspaceName;
+                        self.query.clear();
+                        self.focus_search = true;
+                        return;
+                    }
+                    let on_space = selected.is_some_and(|r| {
+                        self.registry
+                            .tatami
+                            .as_ref()
+                            .is_some_and(|t| t.workspace_of(r).is_some())
+                    });
+                    if on_space
+                        && chord(Key::R)
+                        && let Some(name) =
+                            selected.and_then(|r| self.registry.tatami.as_mut()?.begin_rename(r))
+                    {
+                        self.mode = Mode::WorkspaceName;
+                        self.query = name;
+                        self.focus_search = true;
+                        return;
                     }
                 }
                 // Ctrl+m on a window: pick the workspace to move it to, by
@@ -6624,6 +6725,26 @@ impl PluckApp {
             self.repos_end_typing(items.get(self.selected));
             return;
         }
+        // Enter while a Tatami window is moved and no workspace is left in
+        // the list: a new one by the name typed, the window moved there;
+        // a name Tatami would refuse is said, and nothing runs.
+        if self.mode == Mode::Search
+            && items.is_empty()
+            && self.open_source() == Some(SourceId::Tatami)
+            && let Some(made) = self
+                .registry
+                .tatami
+                .as_ref()
+                .and_then(|t| t.move_to_new(&self.query))
+            && consume(Modifiers::NONE, Key::Enter)
+        {
+            match made {
+                Ok(Action::Tatami { handle, then }) => self.tatami_action(ctx, handle, then),
+                Ok(_) => {}
+                Err(e) => self.status = Some((e, Instant::now())),
+            }
+            return;
+        }
         if consume(Modifiers::NONE, Key::Enter) {
             match self.mode {
                 Mode::Search => {
@@ -6669,6 +6790,25 @@ impl PluckApp {
                     }
                 }
                 Mode::RepoSave => {}
+                Mode::WorkspaceName => {
+                    let typed = self.query.clone();
+                    match self
+                        .registry
+                        .tatami
+                        .as_mut()
+                        .and_then(|t| t.finish_naming(&typed))
+                    {
+                        Some(Ok(args)) => {
+                            self.mode = Mode::Search;
+                            self.query.clear();
+                            self.focus_search = true;
+                            self.tatami_command(ctx, args);
+                        }
+                        // A name Tatami would refuse: said, the field kept.
+                        Some(Err(e)) => self.status = Some((e, Instant::now())),
+                        None => self.mode = Mode::Search,
+                    }
+                }
                 Mode::Rename { id, is_secret } => {
                     let label = self.query.trim().to_string();
                     let ok = if is_secret {
@@ -6976,6 +7116,14 @@ impl PluckApp {
         match self.mode {
             Mode::Search => {}
             Mode::KeyName => return "Enter next: its value   Esc cancel".to_string(),
+            Mode::WorkspaceName => {
+                return self
+                    .registry
+                    .tatami
+                    .as_ref()
+                    .and_then(|t| t.naming_keys())
+                    .unwrap_or_default();
+            }
             Mode::RepoSave => {
                 return self
                     .registry
@@ -7210,14 +7358,28 @@ impl PluckApp {
                 }
                 if let Some(app) = t.and_then(|t| t.moving_app()) {
                     return format!(
-                        "move {app}: type a workspace's name  ·  Enter move  ·  Esc back"
+                        "move {app}: type a workspace's name (a new one makes it)  ·  Enter move  \
+                         ·  Esc back"
                     );
                 }
-                vec![
-                    "Enter show or focus".into(),
-                    format!("{m}m move to a workspace"),
-                    format!("{m}Backspace close"),
-                ]
+                let on_space = t
+                    .zip(self.rows().get(self.selected))
+                    .is_some_and(|(t, r)| t.workspace_of(r).is_some());
+                if on_space {
+                    vec![
+                        "Enter show".into(),
+                        format!("{m}n new workspace"),
+                        format!("{m}r rename"),
+                        format!("{m}Backspace delete"),
+                    ]
+                } else {
+                    vec![
+                        "Enter show or focus".into(),
+                        format!("{m}m move to a workspace"),
+                        format!("{m}n new workspace"),
+                        format!("{m}Backspace close"),
+                    ]
+                }
             }
         };
         if self.opened_from_root() || self.depth() > 0 {
@@ -7284,6 +7446,23 @@ impl PluckApp {
                 }
                 _ => "No matches.".to_string(),
             },
+            // A window being moved, a name no workspace has: what Enter
+            // makes of it, or why Tatami would refuse it.
+            View::In {
+                source: SourceId::Tatami,
+                ..
+            } if self
+                .registry
+                .tatami
+                .as_ref()
+                .is_some_and(|t| t.moving_app().is_some()) =>
+            {
+                self.registry
+                    .tatami
+                    .as_ref()
+                    .and_then(|t| t.move_to_new_line(&self.query))
+                    .unwrap_or_default()
+            }
             View::In { source, .. } => {
                 let total = self.registry.get(source).map_or(0, |s| s.rows(0, "").len());
                 match (source, total) {
@@ -15545,7 +15724,269 @@ mod tests {
         key(&mut app, &ctx, Key::Escape);
         assert!(app.visible, "Esc leaves the move, not the panel");
         assert_eq!(texts(&app), ["1", "Code", "web"]);
+        app.selected = 1;
         assert!(app.footer_text().contains("m move to a workspace"));
+    }
+
+    // ───────── Unreleased: Tatami's workspaces made, renamed, deleted ─────────
+
+    /// The commands a fake `tatami` was given, one line each.
+    type Calls = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// The panel in Tatami's list over a fake `tatami` that keeps its own
+    /// desk: `web` (shown, Code in it) and an empty `notes`. Every command
+    /// is recorded and answered as Tatami answers (`workspace-new` makes,
+    /// `rename-workspace` renames, `delete-workspace` refuses one with a
+    /// window, in Tatami's words), and the next listing shows the change.
+    /// Nothing real runs: no `tatami`, no window.
+    fn tatami_desk() -> (PluckApp, Calls, Arc<AtomicUsize>) {
+        let code = Win {
+            workspace: "web".into(),
+            ..win(1, "Code")
+        };
+        let desk = Arc::new(std::sync::Mutex::new(Listing {
+            spaces: vec![space("web", 1, true), space("notes", 0, false)],
+            wins: vec![code],
+        }));
+        let mut t = crate::sources::TatamiSource::with_listing(desk.lock().unwrap().clone());
+        let lists = Arc::new(AtomicUsize::new(0));
+        let (d, n) = (desk.clone(), lists.clone());
+        t.set_lister(Arc::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(d.lock().unwrap().clone())
+        }));
+        let calls: Calls = Arc::default();
+        let c = calls.clone();
+        t.set_cli(Arc::new(move |args: &[String]| {
+            c.lock().unwrap().push(args.join(" "));
+            let mut desk = desk.lock().unwrap();
+            let refuse = |stderr: &str| Err(crate::sources::tatami::failure_text(stderr));
+            match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["workspace-new", name] => {
+                    desk.spaces.push(space(name, 0, false));
+                    Ok(format!("workspace {name} on Built-in\n"))
+                }
+                ["rename-workspace", from, to] => {
+                    let s = desk.spaces.iter_mut().find(|s| s.name == from).unwrap();
+                    s.name = to.into();
+                    for w in desk.wins.iter_mut().filter(|w| w.workspace == from) {
+                        w.workspace = to.into();
+                    }
+                    Ok(format!("workspace {from} is now {to}\n"))
+                }
+                ["delete-workspace", name] => {
+                    let i = desk.spaces.iter().position(|s| s.name == name).unwrap();
+                    match desk.spaces[i].windows {
+                        0 => {
+                            desk.spaces.remove(i);
+                            Ok(format!("deleted workspace {name}\n"))
+                        }
+                        1 => refuse(&format!(
+                            "tatami: {name} has a window; move or close it first\n"
+                        )),
+                        n => refuse(&format!(
+                            "tatami: {name} has {n} windows; move or close them first\n"
+                        )),
+                    }
+                }
+                _ => Ok(String::new()),
+            }
+        }));
+        let mut reg = registry();
+        reg.tatami = Some(t);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Tatami, 0, false));
+        (app, calls, lists)
+    }
+
+    fn status(app: &PluckApp) -> &str {
+        app.status.as_ref().map_or("", |s| s.0.as_str())
+    }
+
+    #[test]
+    fn ctrl_n_in_tatami_makes_a_workspace_by_name() {
+        let ctx = egui::Context::default();
+        let (mut app, calls, lists) = tatami_desk();
+        frame(&mut app, &ctx, vec![]);
+        frames_until(&mut app, &ctx, |a| !a.tatami_run.busy());
+        assert_eq!(texts(&app), ["web", "Code", "notes"]);
+        assert_eq!(
+            app.footer_text(),
+            "Enter show   Ctrl+n new workspace   Ctrl+r rename   Ctrl+Backspace delete   Esc",
+            "on a workspace"
+        );
+        press(&mut app, &ctx, Key::N, Modifiers::CTRL);
+        assert_eq!(app.mode, Mode::WorkspaceName);
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "New workspace, on the monitor Tatami calls current (the pointer's): its name, \
+             then Enter"
+        );
+        assert_eq!(
+            app.footer_text(),
+            "Enter make it (and show it)   Esc cancel"
+        );
+        // A name Tatami would refuse: said, nothing run, the field kept.
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("my web".into())]);
+        assert_eq!(app.query, "my web");
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(status(&app), "`my web`: a workspace name has no spaces");
+        assert_eq!(app.mode, Mode::WorkspaceName);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "refused before any command"
+        );
+        // A good one: the command, off the frame; Tatami's answer; the
+        // list again, with it.
+        app.query = "chat".into();
+        let before = lists.load(Ordering::SeqCst);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.query, "");
+        assert_eq!(status(&app), "tatami workspace-new chat…");
+        frames_until(&mut app, &ctx, |a| texts(a).contains(&"chat".to_string()));
+        assert_eq!(*calls.lock().unwrap(), ["workspace-new chat"]);
+        assert_eq!(status(&app), "workspace chat on Built-in");
+        assert_eq!(texts(&app), ["web", "Code", "notes", "chat"]);
+        assert!(lists.load(Ordering::SeqCst) > before, "listed again");
+        assert!(app.visible, "the panel stays up");
+        // Esc while naming: nothing runs, back to the list.
+        press(&mut app, &ctx, Key::N, Modifiers::CTRL);
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.visible);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ctrl_r_in_tatami_renames_the_highlighted_workspace() {
+        let ctx = egui::Context::default();
+        let (mut app, calls, _) = tatami_desk();
+        frame(&mut app, &ctx, vec![]);
+        frames_until(&mut app, &ctx, |a| !a.tatami_run.busy());
+        // On a window, Ctrl+r renames nothing.
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(texts(&app)[app.selected], "Code");
+        assert_eq!(
+            app.footer_text(),
+            "Enter show or focus   Ctrl+m move to a workspace   Ctrl+n new workspace   \
+             Ctrl+Backspace close   Esc",
+            "on a window"
+        );
+        press(&mut app, &ctx, Key::R, Modifiers::CTRL);
+        assert_eq!(app.mode, Mode::Search);
+        key(&mut app, &ctx, Key::ArrowUp);
+        press(&mut app, &ctx, Key::R, Modifiers::CTRL);
+        assert_eq!(app.mode, Mode::WorkspaceName);
+        assert_eq!(app.query, "web", "its name to edit");
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Rename workspace web: its new name, then Enter"
+        );
+        assert_eq!(app.footer_text(), "Enter rename   Esc cancel");
+        app.query = "next".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(
+            status(&app),
+            "`next` is a word of `workspace` (next, prev); pick another name"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        app.query = "www".into();
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, |a| texts(a).contains(&"www".to_string()));
+        assert_eq!(*calls.lock().unwrap(), ["rename-workspace web www"]);
+        assert_eq!(status(&app), "workspace web is now www");
+        assert_eq!(texts(&app), ["www", "Code", "notes"], "Code's with it");
+    }
+
+    #[test]
+    fn ctrl_backspace_twice_deletes_a_workspace_or_says_tatamis_refusal() {
+        let ctx = egui::Context::default();
+        let (mut app, calls, lists) = tatami_desk();
+        frame(&mut app, &ctx, vec![]);
+        frames_until(&mut app, &ctx, |a| !a.tatami_run.busy());
+        // `web` holds Code: asked, then refused in Tatami's words.
+        press(&mut app, &ctx, Key::Backspace, Modifiers::CTRL);
+        assert_eq!(
+            status(&app),
+            "Ctrl+Backspace again within 3 s to delete workspace web"
+        );
+        assert!(calls.lock().unwrap().is_empty(), "one press runs nothing");
+        let before = lists.load(Ordering::SeqCst);
+        press(&mut app, &ctx, Key::Backspace, Modifiers::CTRL);
+        frames_until(&mut app, &ctx, |a| {
+            !a.tatami_cmd.busy() && lists.load(Ordering::SeqCst) > before
+        });
+        assert_eq!(*calls.lock().unwrap(), ["delete-workspace web"]);
+        assert_eq!(
+            status(&app),
+            "tatami: web has a window; move or close it first"
+        );
+        assert!(lists.load(Ordering::SeqCst) > before, "listed again");
+        assert_eq!(texts(&app), ["web", "Code", "notes"]);
+        // `notes` is empty: gone.
+        app.selected = 2;
+        press(&mut app, &ctx, Key::Delete, Modifiers::CTRL);
+        press(&mut app, &ctx, Key::Delete, Modifiers::CTRL);
+        frames_until(&mut app, &ctx, |a| texts(a).len() == 2);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["delete-workspace web", "delete-workspace notes"]
+        );
+        assert_eq!(status(&app), "deleted workspace notes");
+        assert_eq!(texts(&app), ["web", "Code"]);
+    }
+
+    #[test]
+    fn ctrl_m_in_tatami_to_a_new_name_makes_it_and_moves_the_window() {
+        let ctx = egui::Context::default();
+        let (mut app, calls, _) = tatami_desk();
+        frame(&mut app, &ctx, vec![]);
+        frames_until(&mut app, &ctx, |a| !a.tatami_run.busy());
+        key(&mut app, &ctx, Key::ArrowDown);
+        press(&mut app, &ctx, Key::M, Modifiers::CTRL);
+        assert_eq!(texts(&app), ["web", "notes"]);
+        assert_eq!(
+            app.footer_text(),
+            "move Code: type a workspace's name (a new one makes it)  ·  Enter move  ·  Esc back"
+        );
+        // While moving, the workspace keys are off.
+        press(&mut app, &ctx, Key::N, Modifiers::CTRL);
+        assert_eq!(app.mode, Mode::Search);
+        // A name Tatami would refuse: said; nothing runs; still moving.
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("-x".into())]);
+        assert!(texts(&app).is_empty());
+        assert_eq!(
+            app.empty_message(),
+            "`-x`: a workspace name cannot start with -"
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(status(&app), "`-x`: a workspace name cannot start with -");
+        assert!(app.visible);
+        assert!(calls.lock().unwrap().is_empty());
+        // A good one: the panel hides and Tatami makes it on the move.
+        app.query = "chat".into();
+        assert!(texts(&app).is_empty(), "no workspace has it");
+        assert_eq!(
+            app.empty_message(),
+            "Enter: a new workspace chat, Code moved there"
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert!(!app.visible, "hidden: Tatami moves the focus");
+        let t = Instant::now();
+        while calls.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "focus --window-id 1",
+                "move-node-to-workspace chat",
+                "rename-workspace chat chat"
+            ]
+        );
     }
 
     #[test]

@@ -111,8 +111,10 @@ short-lived clients that talk to it over a private Unix socket
   tiler installed, the **Tatami** source lists every workspace by name on
   every monitor with its windows under it, like its `Alt+o` overview:
   `Enter` shows a workspace or focuses a window, `Ctrl+m` moves a window
-  to a workspace picked by name, `Ctrl+Backspace` closes. An optional
-  hotkey (off by default) opens it directly.
+  to a workspace picked by name (a name no workspace has makes it),
+  `Ctrl+Backspace` closes. `Ctrl+n` makes a workspace, `Ctrl+r` renames
+  the highlighted one and `Ctrl+Backspace` twice deletes an empty one.
+  An optional hotkey (off by default) opens it directly.
 - **Containers** — with Podman or Docker installed, the **Containers**
   source lists the running containers (newest first) and a running
   Podman machine. `Enter` opens a shell inside the container in a
@@ -493,7 +495,8 @@ command line.
 | `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |
 | `Ctrl+Enter` · `Esc` | note editor | Save and close (`Esc` from the Notes list: save and back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+n` · `Ctrl+Backspace` | Notes | Open · paste the body · new · delete |
-| `Enter` · `Ctrl+m` · `Ctrl+Backspace` | Tatami | Show the workspace or focus the window · move the window to a workspace by name · close the window |
+| `Enter` · `Ctrl+m` · `Ctrl+Backspace` | Tatami | Show the workspace or focus the window · move the window to a workspace by name (a new name makes it) · close the window |
+| `Ctrl+n` · `Ctrl+r` · `Ctrl+Backspace` | Tatami | New workspace (named in the search field) · rename the workspace · delete it (twice; Tatami refuses one with windows) |
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |

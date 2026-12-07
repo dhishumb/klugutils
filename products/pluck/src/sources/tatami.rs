@@ -16,6 +16,18 @@
 //! `move-node-to-workspace <name>`), run off the UI thread after the panel
 //! has hidden. Moving a window is a pick by name: Ctrl+m on it lists the
 //! workspaces (`start_move`), typing narrows them, Enter moves it there.
+//! A name no workspace has (nothing left in the list) makes it: Tatami's
+//! `move-node-to-workspace <name>` creates and moves in one command, so
+//! the move cannot leave an empty workspace behind; `rename-workspace
+//! <name> <name>` then keeps it, as Tatami's own overview does.
+//!
+//! The workspaces themselves (Unreleased): Ctrl+n makes one
+//! (`workspace-new <name>`), Ctrl+r renames the highlighted one
+//! (`rename-workspace <old> <new>`), Ctrl+Backspace twice deletes it
+//! (`delete-workspace <name>`). A name is checked here by Tatami's own
+//! rules first (`check_workspace_name`); the command runs on a worker
+//! thread with the panel up, and Tatami's answer, or its refusal in its
+//! own words, is the footer's line.
 //!
 //! macOS only: elsewhere `detect` finds nothing and the source is absent.
 
@@ -28,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::cli::Armed;
 use super::{Action, Source, SourceId};
 use crate::app::Row;
 
@@ -41,6 +54,10 @@ pub enum TatamiThen {
     /// `move-node-to-workspace <name>`: Enter on a workspace while the
     /// window is being moved (Ctrl+m).
     ToWorkspace(String),
+    /// `move-node-to-workspace <name>` to a name no workspace has (Tatami
+    /// makes it on the way), then `rename-workspace <name> <name>` to
+    /// keep it: Enter on a new name while the window is being moved.
+    ToNewWorkspace(String),
     /// `workspace <name>` alone, no window focused first: Enter on a
     /// workspace.
     ShowWorkspace(String),
@@ -339,40 +356,142 @@ pub fn failure_text(stderr: &str) -> String {
     }
 }
 
+/// Runs `tatami args…` (`ACT_TIMEOUT`): the CLI, or a test's fake. Its
+/// stdout, or the failure's line (`failure_text`: Tatami's own words).
+pub type Cli = Arc<dyn Fn(&[String]) -> Result<String, String> + Send + Sync>;
+
+/// `bin` as a `Cli`.
+fn cli_of(bin: PathBuf) -> Cli {
+    Arc::new(move |args: &[String]| {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&bin, &a, ACT_TIMEOUT)
+    })
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
 /// Focus window `handle`, then the follow-up; or, for a workspace, show
 /// it. Blocking; run it on a thread once the panel has hidden. Returns
 /// the log line.
-pub fn act(bin: &Path, handle: u64, then: TatamiThen) -> String {
+pub fn act(cli: &Cli, handle: u64, then: TatamiThen) -> String {
     let msg = match then {
-        TatamiThen::ShowWorkspace(name) => match run(bin, &["workspace", &name], ACT_TIMEOUT) {
+        TatamiThen::ShowWorkspace(name) => match cli(&strings(&["workspace", &name])) {
             Ok(_) => format!("tatami: workspace {name}"),
             Err(e) => format!("tatami: workspace {name} failed: {e}"),
         },
-        then => focus_then(bin, handle, then),
+        then => focus_then(cli, handle, then),
     };
     say!("{msg}");
     msg
 }
 
-fn focus_then(bin: &Path, handle: u64, then: TatamiThen) -> String {
+fn focus_then(cli: &Cli, handle: u64, then: TatamiThen) -> String {
     let id = handle.to_string();
-    match run(bin, &["focus", "--window-id", &id], ACT_TIMEOUT) {
-        Err(e) => format!("tatami: focus {handle} failed: {e}"),
-        Ok(_) => {
-            let follow: Option<Vec<&str>> = match &then {
-                TatamiThen::Focus | TatamiThen::ShowWorkspace(_) => None,
-                TatamiThen::Close => Some(vec!["close"]),
-                TatamiThen::ToWorkspace(name) => Some(vec!["move-node-to-workspace", name]),
-            };
-            match follow {
-                None => format!("tatami: focus {handle}"),
-                Some(args) => match run(bin, &args, ACT_TIMEOUT) {
-                    Ok(_) => format!("tatami: focus {handle}, {}", args.join(" ")),
-                    Err(e) => format!("tatami: focus {handle}, {} failed: {e}", args.join(" ")),
-                },
-            }
-        }
+    if let Err(e) = cli(&strings(&["focus", "--window-id", &id])) {
+        return format!("tatami: focus {handle} failed: {e}");
     }
+    // Each runs only when the one before it did.
+    let follow: Vec<Vec<String>> = match &then {
+        TatamiThen::Focus | TatamiThen::ShowWorkspace(_) => Vec::new(),
+        TatamiThen::Close => vec![strings(&["close"])],
+        TatamiThen::ToWorkspace(name) => vec![strings(&["move-node-to-workspace", name])],
+        // One command makes the workspace and moves the window, so a
+        // failure leaves nothing made; the keep after it is what Tatami's
+        // overview gives a workspace named there (a workspace made by
+        // the move alone goes once it is empty).
+        TatamiThen::ToNewWorkspace(name) => vec![
+            strings(&["move-node-to-workspace", name]),
+            strings(&["rename-workspace", name, name]),
+        ],
+    };
+    let mut done = vec![format!("focus {handle}")];
+    for args in follow {
+        let line = args.join(" ");
+        if let Err(e) = cli(&args) {
+            let mut msg = format!("tatami: {}, {line} failed: {e}", done.join(", "));
+            if let TatamiThen::ToNewWorkspace(name) = &then
+                && done.len() > 1
+            {
+                msg.push_str(&format!(
+                    " ({name} holds the window but is not kept: it goes once empty)"
+                ));
+            }
+            return msg;
+        }
+        done.push(line);
+    }
+    format!("tatami: {}", done.join(", "))
+}
+
+/// The longest workspace name, in characters (Tatami's
+/// `WORKSPACE_NAME_MAX`).
+pub const WORKSPACE_NAME_MAX: usize = 32;
+
+/// Why `name` cannot name a workspace, if it cannot: Tatami's own rules
+/// and words (`tatami_protocol::check_workspace_name`, copied: Pluck
+/// does not build against Tatami). One word a key binding and the CLI
+/// can pass as it is: no spaces, no `;`, not starting with `-`, not
+/// `next` or `prev`, at most 32 characters.
+pub fn check_workspace_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a workspace needs a name".into());
+    }
+    if name.chars().count() > WORKSPACE_NAME_MAX {
+        return Err(format!(
+            "`{name}` is longer than {WORKSPACE_NAME_MAX} characters"
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("`{name}`: a workspace name has no spaces"));
+    }
+    if name.contains(';') {
+        return Err(format!("`{name}`: a workspace name has no `;`"));
+    }
+    if name.starts_with('-') {
+        return Err(format!("`{name}`: a workspace name cannot start with -"));
+    }
+    if name == "next" || name == "prev" {
+        return Err(format!(
+            "`{name}` is a word of `workspace` (next, prev); pick another name"
+        ));
+    }
+    Ok(())
+}
+
+/// A workspace command (`workspace-new`, `rename-workspace`,
+/// `delete-workspace`) run to its end: the footer's line, Tatami's
+/// answer or its refusal as it words it. Blocking; run it on a thread.
+pub fn run_command(cli: &Cli, args: &[String]) -> String {
+    let line = args.join(" ");
+    let msg = match cli(args) {
+        Ok(out) => match out.lines().map(str::trim).find(|l| !l.is_empty()) {
+            Some(said) => said.to_string(),
+            None => format!("tatami {line}: done"),
+        },
+        Err(e) => e,
+    };
+    say!("tatami: {line}: {msg}");
+    msg
+}
+
+/// What the name typed in the search field is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Naming {
+    /// Ctrl+n: a new workspace.
+    New,
+    /// Ctrl+r: workspace `.0`'s new name.
+    Rename(String),
+}
+
+/// Ctrl+Backspace on a workspace: the first press asks, the second runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// The footer's line asking for the second press.
+    Ask(String),
+    /// The command to run.
+    Run(Vec<String>),
 }
 
 /// The workspaces and windows from `list-workspaces`, `list-windows` and
@@ -404,24 +523,31 @@ struct Moving {
 }
 
 pub struct TatamiSource {
-    bin: PathBuf,
     listing: Listing,
     /// Why the last listing failed (`tatami is not running`), for the footer.
     error: Option<String>,
     lister: Lister,
+    /// What every action and workspace command runs through.
+    cli: Cli,
     /// The window Ctrl+m is moving: the rows are the workspaces to pick.
     moving: Option<Moving>,
+    /// What a name being typed is for (Ctrl+n, Ctrl+r).
+    naming: Option<Naming>,
+    /// Ctrl+Backspace on a workspace, waiting for its second press.
+    armed: Armed,
 }
 
 impl TatamiSource {
     pub fn new(bin: PathBuf) -> TatamiSource {
         let b = bin.clone();
         TatamiSource {
-            bin,
+            cli: cli_of(bin),
             listing: Listing::default(),
             error: None,
             lister: Arc::new(move || list(&b)),
             moving: None,
+            naming: None,
+            armed: Armed::default(),
         }
     }
 
@@ -436,11 +562,13 @@ impl TatamiSource {
     pub fn with_listing(listing: Listing) -> TatamiSource {
         let again = listing.clone();
         TatamiSource {
-            bin: PathBuf::from("/nonexistent/tatami"),
+            cli: cli_of(PathBuf::from("/nonexistent/tatami")),
             listing,
             error: None,
             lister: Arc::new(move || Ok(again.clone())),
             moving: None,
+            naming: None,
+            armed: Armed::default(),
         }
     }
 
@@ -450,13 +578,20 @@ impl TatamiSource {
         self.lister = lister;
     }
 
+    /// The commands' runner in place of the CLI (a test's fake).
+    #[cfg(test)]
+    pub fn set_cli(&mut self, cli: Cli) {
+        self.cli = cli;
+    }
+
     /// The command half of a refresh, for a worker thread.
     pub fn lister(&self) -> Lister {
         self.lister.clone()
     }
 
-    pub fn bin(&self) -> &Path {
-        &self.bin
+    /// What actions and workspace commands run through, for a thread.
+    pub fn cli(&self) -> Cli {
+        self.cli.clone()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -504,6 +639,120 @@ impl TatamiSource {
     /// The app of the window being moved, for the footer.
     pub fn moving_app(&self) -> Option<&str> {
         self.moving.as_ref().map(|m| m.app.as_str())
+    }
+
+    /// Enter with `typed` while a window is moved and no workspace is
+    /// left in the list: a new workspace by that name, the window moved
+    /// there; or why the name cannot be one (Tatami's words). None when
+    /// no window is being moved.
+    pub fn move_to_new(&self, typed: &str) -> Option<Result<Action, String>> {
+        let m = self.moving.as_ref()?;
+        let name = typed.trim();
+        Some(check_workspace_name(name).map(|()| Action::Tatami {
+            handle: m.handle,
+            then: TatamiThen::ToNewWorkspace(name.to_string()),
+        }))
+    }
+
+    /// The empty move list's line: what Enter does with what is typed.
+    pub fn move_to_new_line(&self, typed: &str) -> Option<String> {
+        let app = self.moving_app()?;
+        let name = typed.trim();
+        if name.is_empty() {
+            return Some("No workspaces.".into());
+        }
+        Some(match check_workspace_name(name) {
+            Ok(()) => format!("Enter: a new workspace {name}, {app} moved there"),
+            Err(e) => e,
+        })
+    }
+
+    /// The workspace a row stands for (a workspace's row, not a window's).
+    pub fn workspace_of(&self, row: &Row) -> Option<&str> {
+        let Row::Line {
+            source: SourceId::Tatami,
+            id,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        if !is_workspace_row(*id) {
+            return None;
+        }
+        self.listing
+            .spaces
+            .get((*id & !WORKSPACE_ROW) as usize)
+            .map(|s| s.name.as_str())
+    }
+
+    /// Ctrl+n: a name is typed for a new workspace from now on.
+    pub fn begin_new(&mut self) {
+        self.armed.clear();
+        self.naming = Some(Naming::New);
+    }
+
+    /// Ctrl+r on a workspace's row: a new name is typed for it from now
+    /// on; its name now, to start the field with. None on another row.
+    pub fn begin_rename(&mut self, row: &Row) -> Option<String> {
+        let name = self.workspace_of(row)?.to_string();
+        self.armed.clear();
+        self.naming = Some(Naming::Rename(name.clone()));
+        Some(name)
+    }
+
+    /// The search field's hint while a name is typed.
+    pub fn naming_hint(&self) -> Option<String> {
+        Some(match self.naming.as_ref()? {
+            Naming::New => "New workspace, on the monitor Tatami calls current (the pointer's): \
+                            its name, then Enter"
+                .into(),
+            Naming::Rename(old) => format!("Rename workspace {old}: its new name, then Enter"),
+        })
+    }
+
+    /// The footer while a name is typed.
+    pub fn naming_keys(&self) -> Option<String> {
+        Some(match self.naming.as_ref()? {
+            Naming::New => "Enter make it (and show it)   Esc cancel".into(),
+            Naming::Rename(_) => "Enter rename   Esc cancel".into(),
+        })
+    }
+
+    /// Enter on the name typed: the command to run, or why the name
+    /// cannot be one (Tatami's words; the field stays for another try).
+    /// None when no name was being typed.
+    pub fn finish_naming(&mut self, typed: &str) -> Option<Result<Vec<String>, String>> {
+        let name = typed.trim();
+        let args = match self.naming.as_ref()? {
+            Naming::New => strings(&["workspace-new", name]),
+            Naming::Rename(old) => strings(&["rename-workspace", old, name]),
+        };
+        if let Err(e) = check_workspace_name(name) {
+            return Some(Err(e));
+        }
+        self.naming = None;
+        Some(Ok(args))
+    }
+
+    /// Esc while a name is typed. Whether one was.
+    pub fn cancel_naming(&mut self) -> bool {
+        self.naming.take().is_some()
+    }
+
+    /// Ctrl+Backspace on a workspace's row: the first press asks, a
+    /// second within `cli::CONFIRM` runs `delete-workspace <name>`
+    /// (Tatami refuses one with windows, or a monitor's only one, and
+    /// says so). None on another row.
+    pub fn delete_press(&mut self, row: &Row) -> Option<Press> {
+        let name = self.workspace_of(row)?.to_string();
+        Some(if self.armed.confirm(format!("delete {name}")) {
+            Press::Run(strings(&["delete-workspace", &name]))
+        } else {
+            Press::Ask(format!(
+                "Ctrl+Backspace again within 3 s to delete workspace {name}"
+            ))
+        })
     }
 
     fn space_row(&self, i: usize, s: &Space) -> Row {
@@ -923,6 +1172,213 @@ mod tests {
         let s = parse_spaces(SPACES, None).unwrap();
         assert_eq!(s[0].monitor, "LAP", "no monitor list: the uuid");
         assert_eq!(s[2].monitor_index, 2, "the index Tatami gave");
+    }
+
+    /// A fake `tatami`: every command recorded; `fail` names the verb
+    /// that fails, with that stderr (worded as `run` words it).
+    fn recorder(fail: Option<(&'static str, &'static str)>) -> (Cli, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        let cli: Cli = Arc::new(move |args: &[String]| {
+            c.lock().unwrap().push(args.join(" "));
+            match fail {
+                Some((verb, stderr)) if args[0] == verb => Err(failure_text(stderr)),
+                _ => Ok(String::new()),
+            }
+        });
+        (cli, calls)
+    }
+
+    use std::sync::Mutex;
+
+    #[test]
+    fn workspace_names_follow_tatamis_rules_and_words() {
+        // Tatami's own cases (`workspace_names_are_one_plain_word`).
+        for ok in ["web", "1", "Mail", "chat-2", "été", "a.b_c"] {
+            assert_eq!(check_workspace_name(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "my web",
+            "a;b",
+            "-x",
+            "next",
+            "prev",
+            "tab\there",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ] {
+            assert!(check_workspace_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            check_workspace_name("abcdefghijklmnopqrstuvwxyz012345"),
+            Ok(()),
+            "32 characters is the most"
+        );
+        assert_eq!(
+            check_workspace_name("my web").unwrap_err(),
+            "`my web`: a workspace name has no spaces"
+        );
+        assert_eq!(
+            check_workspace_name("next").unwrap_err(),
+            "`next` is a word of `workspace` (next, prev); pick another name"
+        );
+    }
+
+    #[test]
+    fn a_name_typed_becomes_the_exact_command_or_is_refused_first() {
+        let mut src = named();
+        assert_eq!(src.finish_naming("web"), None, "no name was asked for");
+        src.begin_new();
+        assert!(
+            src.naming_hint()
+                .unwrap()
+                .contains("monitor Tatami calls current")
+        );
+        assert_eq!(
+            src.finish_naming("my web"),
+            Some(Err("`my web`: a workspace name has no spaces".into()))
+        );
+        assert!(
+            src.naming_hint().is_some(),
+            "the field stays for another try"
+        );
+        assert_eq!(
+            src.finish_naming(" chat "),
+            Some(Ok(strings(&["workspace-new", "chat"])))
+        );
+        assert_eq!(src.naming_hint(), None, "used up");
+        // Rename: on a workspace's row only, its name to start from.
+        let rows = src.rows(0, "");
+        assert_eq!(src.begin_rename(&rows[1]), None, "a window's row");
+        assert_eq!(src.begin_rename(&rows[5]).as_deref(), Some("web"));
+        assert_eq!(
+            src.naming_hint().as_deref(),
+            Some("Rename workspace web: its new name, then Enter")
+        );
+        assert_eq!(
+            src.finish_naming("prev"),
+            Some(Err(
+                "`prev` is a word of `workspace` (next, prev); pick another name".into()
+            ))
+        );
+        assert_eq!(
+            src.finish_naming("www"),
+            Some(Ok(strings(&["rename-workspace", "web", "www"])))
+        );
+        src.begin_new();
+        assert!(src.cancel_naming());
+        assert!(!src.cancel_naming());
+    }
+
+    #[test]
+    fn deleting_a_workspace_asks_once_then_runs() {
+        let mut src = named();
+        let rows = src.rows(0, "");
+        assert_eq!(src.delete_press(&rows[1]), None, "a window's row");
+        assert_eq!(
+            src.delete_press(&rows[2]),
+            Some(Press::Ask(
+                "Ctrl+Backspace again within 3 s to delete workspace notes".into()
+            ))
+        );
+        assert_eq!(
+            src.delete_press(&rows[2]),
+            Some(Press::Run(strings(&["delete-workspace", "notes"])))
+        );
+        // Another workspace's press arms anew.
+        assert!(matches!(src.delete_press(&rows[2]), Some(Press::Ask(_))));
+        assert!(matches!(src.delete_press(&rows[5]), Some(Press::Ask(_))));
+        assert!(matches!(src.delete_press(&rows[5]), Some(Press::Run(_))));
+    }
+
+    #[test]
+    fn a_commands_answer_or_refusal_is_the_footer_line() {
+        let cli: Cli = Arc::new(|args: &[String]| match args[0].as_str() {
+            "workspace-new" => Ok("workspace chat on DELL U2720Q\n".into()),
+            "delete-workspace" => Err(failure_text(
+                "tatami: web has 2 windows; move or close them first\n",
+            )),
+            _ => Ok(String::new()),
+        });
+        assert_eq!(
+            run_command(&cli, &strings(&["workspace-new", "chat"])),
+            "workspace chat on DELL U2720Q"
+        );
+        assert_eq!(
+            run_command(&cli, &strings(&["delete-workspace", "web"])),
+            "tatami: web has 2 windows; move or close them first",
+            "Tatami's words"
+        );
+        assert_eq!(
+            run_command(&cli, &strings(&["rename-workspace", "a", "b"])),
+            "tatami rename-workspace a b: done",
+            "nothing said"
+        );
+    }
+
+    #[test]
+    fn a_window_moved_to_a_new_name_makes_and_keeps_it() {
+        let mut src = named();
+        assert_eq!(src.move_to_new("chat"), None, "no window moved");
+        assert!(src.start_move(21));
+        assert_eq!(src.rows(0, "chat").len(), 0, "no workspace has the name");
+        assert_eq!(
+            src.move_to_new_line("chat").as_deref(),
+            Some("Enter: a new workspace chat, Code moved there")
+        );
+        assert_eq!(
+            src.move_to_new_line("-x").as_deref(),
+            Some("`-x`: a workspace name cannot start with -")
+        );
+        assert_eq!(
+            src.move_to_new("-x"),
+            Some(Err("`-x`: a workspace name cannot start with -".into()))
+        );
+        let Some(Ok(Action::Tatami { handle, then })) = src.move_to_new(" chat ") else {
+            panic!("a move");
+        };
+        assert_eq!(
+            (handle, &then),
+            (21, &TatamiThen::ToNewWorkspace("chat".into()))
+        );
+        let (cli, calls) = recorder(None);
+        assert_eq!(
+            act(&cli, handle, then.clone()),
+            "tatami: focus 21, move-node-to-workspace chat, rename-workspace chat chat"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "focus --window-id 21",
+                "move-node-to-workspace chat",
+                "rename-workspace chat chat"
+            ]
+        );
+        // The move refused: nothing was made, nothing more runs.
+        let (cli, calls) = recorder(Some(("move-node-to-workspace", "tatami: no window\n")));
+        assert_eq!(
+            act(&cli, 21, then.clone()),
+            "tatami: focus 21, move-node-to-workspace chat failed: tatami: no window"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "no keep after a failed move"
+        );
+        // The keep refused: said, with what it leaves.
+        let (cli, _) = recorder(Some(("rename-workspace", "tatami: recv: timed out\n")));
+        assert_eq!(
+            act(&cli, 21, then),
+            "tatami: focus 21, move-node-to-workspace chat, rename-workspace chat chat failed: \
+             tatami: recv: timed out (chat holds the window but is not kept: it goes once empty)"
+        );
+        // A focus that fails stops it all (as before).
+        let (cli, calls) = recorder(Some(("focus", "")));
+        assert_eq!(
+            act(&cli, 21, TatamiThen::ToWorkspace("web".into())),
+            "tatami: focus 21 failed: tatami is not running"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[test]

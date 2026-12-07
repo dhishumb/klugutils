@@ -287,20 +287,27 @@ pub const KEYS: &[Binding] = &[
     ),
     row(
         &["Enter"],
-        "focus the window",
+        "show the workspace, or focus the window",
         Place::In("Windows (Tatami)"),
     ),
     row(
-        &[
-            "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8",
-            "Ctrl+9",
-        ],
-        "send the window to workspace 1-9",
+        &["Ctrl+m"],
+        "a window: move it to a workspace picked by name (a new name makes one)",
+        Place::In("Windows (Tatami)"),
+    ),
+    row(
+        &["Ctrl+n"],
+        "a new workspace, named here (on the monitor Tatami calls current)",
+        Place::In("Windows (Tatami)"),
+    ),
+    row(
+        &["Ctrl+r"],
+        "a workspace: rename it",
         Place::In("Windows (Tatami)"),
     ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
-        "close the window",
+        "a window: close it; a workspace: delete it (press twice; only an empty one)",
         Place::In("Windows (Tatami)"),
     ),
     row(
@@ -720,6 +727,38 @@ mod tests {
         }
         // Pluck's leader as the footers spell it.
         assert_eq!(crate::platform::MOD_LABEL, "Ctrl+");
+    }
+
+    /// Tatami's workspace keys (Unreleased) are in the help, under the
+    /// Windows view; the numbered `Ctrl+1-9` that went with numbered
+    /// workspaces is not.
+    #[test]
+    fn the_tatami_workspace_keys_are_in_the_help() {
+        let h = sample().filter("workspace");
+        let text = h.render(200);
+        for (key, what) in [
+            (
+                "Ctrl+n",
+                "a new workspace, named here (on the monitor Tatami calls current)",
+            ),
+            ("Ctrl+r", "a workspace: rename it"),
+            (
+                "Ctrl+Backspace/Delete",
+                "a window: close it; a workspace: delete it (press twice; only an empty one)",
+            ),
+            (
+                "Ctrl+m",
+                "a window: move it to a workspace picked by name (a new name makes one)",
+            ),
+        ] {
+            assert!(h.covers(key.split('/').next().unwrap()), "{key}");
+            assert!(
+                text.lines().any(|l| l.contains(key) && l.contains(what)),
+                "{key} {what}\n{text}"
+            );
+        }
+        assert!(text.contains("Windows (Tatami)"));
+        assert!(!text.contains("send the window to workspace 1-9"));
     }
 
     /// A hotkey left empty in Settings is off: no row.
