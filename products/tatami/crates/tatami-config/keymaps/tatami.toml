@@ -16,7 +16,7 @@
 # "esc", "left", "f5", "?"); AeroSpace's "alt-shift-h" spelling works
 # too. Keys are where they sit on a US keyboard, whatever the input
 # source, so "?" means shift+/ and "+" means shift+=. Commands are
-# AeroSpace's words (`focus left`, `move-node-to-workspace 3`) plus
+# AeroSpace's words (`focus left`, `move-node-to-workspace web`) plus
 # `normal`, `help`, `profile` and `quit`; a line may chain several
 # with `;`.
 #
@@ -31,7 +31,8 @@
 #   passthrough = ["<mode>"]    modes whose unbound keys go to the app
 
 # ---- Direct alt chords: one press, one action. The ones you do every
-# minute — moving focus, moving windows, switching workspaces.
+# minute — moving focus and windows. Workspaces are switched by name on
+# the overview (alt+o), where shift+Enter on a window moves it to one.
 
 "alt+/" = "help"
 "alt+o" = "overview"                             # the desk: every monitor, workspace and window
@@ -69,25 +70,10 @@
 # next window (or a move into it) lands below (`v`) or beside (`b`) it.
 "alt+v" = "split vertical"
 "alt+b" = "split horizontal"
-"alt+1" = "workspace 1"
-"alt+2" = "workspace 2"
-"alt+3" = "workspace 3"
-"alt+4" = "workspace 4"
-"alt+5" = "workspace 5"
-"alt+6" = "workspace 6"
-"alt+7" = "workspace 7"
-"alt+8" = "workspace 8"
-"alt+9" = "workspace 9"
-# The window goes, and you go with it.
-"alt+shift+1" = ["move-node-to-workspace 1", "workspace 1"]
-"alt+shift+2" = ["move-node-to-workspace 2", "workspace 2"]
-"alt+shift+3" = ["move-node-to-workspace 3", "workspace 3"]
-"alt+shift+4" = ["move-node-to-workspace 4", "workspace 4"]
-"alt+shift+5" = ["move-node-to-workspace 5", "workspace 5"]
-"alt+shift+6" = ["move-node-to-workspace 6", "workspace 6"]
-"alt+shift+7" = ["move-node-to-workspace 7", "workspace 7"]
-"alt+shift+8" = ["move-node-to-workspace 8", "workspace 8"]
-"alt+shift+9" = ["move-node-to-workspace 9", "workspace 9"]
+# Workspaces have names: alt+o (or Pluck) lists them and switches. A new
+# one starts on the monitor under the pointer and the sheet asks for its
+# name (Esc keeps the number it was given).
+"alt+shift+n" = "workspace-new"
 
 # ---- The four mode chords. Press one, then a single key; Esc backs out.
 # Pause after the chord and the sheet lists the keys, so the modes are
@@ -104,7 +90,7 @@
 "enter" = "normal"
 
 # ---- alt+w — workspaces and monitors. One-shot: a key does its thing
-# and you are back in normal mode.
+# and you are back in normal mode. h/l walk this monitor's workspaces.
 
 [modes.workspaces]
 "h" = ["workspace prev", "normal"]
@@ -112,15 +98,9 @@
 "n" = ["focus-monitor next", "normal"]
 "p" = ["focus-monitor prev", "normal"]
 "m" = ["move-workspace-to-monitor next", "normal"]
-"1" = ["workspace 1", "normal"]
-"2" = ["workspace 2", "normal"]
-"3" = ["workspace 3", "normal"]
-"4" = ["workspace 4", "normal"]
-"5" = ["workspace 5", "normal"]
-"6" = ["workspace 6", "normal"]
-"7" = ["workspace 7", "normal"]
-"8" = ["workspace 8", "normal"]
-"9" = ["workspace 9", "normal"]
+"c" = ["workspace-new", "normal"]                # a new workspace here; the sheet asks its name
+"r" = ["rename-workspace", "normal"]             # the sheet asks a new name for the one shown
+"d" = ["delete-workspace", "normal"]             # the one shown, when it is empty
 
 # ---- alt+m — move. Sticky: hjkl shove the window around the tree,
 # HJKL throw it to the next monitor (and follow it), until Esc / Enter.
@@ -135,15 +115,6 @@
 "K" = "move-node-to-monitor up --focus-follows-window"
 "L" = "move-node-to-monitor right --focus-follows-window"
 "n" = "swap dfs-next"
-"1" = "move-node-to-workspace 1"
-"2" = "move-node-to-workspace 2"
-"3" = "move-node-to-workspace 3"
-"4" = "move-node-to-workspace 4"
-"5" = "move-node-to-workspace 5"
-"6" = "move-node-to-workspace 6"
-"7" = "move-node-to-workspace 7"
-"8" = "move-node-to-workspace 8"
-"9" = "move-node-to-workspace 9"
 
 # ---- alt+r — resize. Sticky: hold a key and it repeats. `=` evens
 # everything out again.

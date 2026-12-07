@@ -25,10 +25,15 @@ attach = "stack"             # a new window goes to the top of the stack, the ma
 master_ratio = 0.55          # the master window's share of a master layout, until you resize it
 accordion_padding = 30       # how much of each hidden accordion window peeks out, in points
 
+# One workspace per monitor to start with; alt+shift+n makes another on
+# the monitor under the pointer and asks for its name. Names are unique
+# across the desk. A workspace you made or named stays until you delete
+# it (alt+w d, when empty); one tatami made on its own goes when you leave
+# it empty.
 [workspaces]
-model = "per-monitor"        # each monitor has its own 1..9; "shared" = AeroSpace's one pool
-names = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
-persistent = []              # workspaces kept when empty (others are forgotten when you leave them)
+model = "per-monitor"        # each monitor its own workspaces; "shared" = AeroSpace's one pool
+names = []                   # names for workspaces tatami makes itself, in order; then the lowest free number
+persistent = []              # names kept when empty even if tatami made them
 new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own
 # Shared model only, AeroSpace's syntax: pin a workspace to a monitor.
 # [workspaces.monitor-force-assignment]
@@ -42,7 +47,7 @@ timeout_s = 60               # stop waiting for a relaunched app's windows after
 ignore = []                  # bundle ids (X11: window classes) never relaunched
 
 [desks]
-fewer_monitors = "spread"    # a monitor unplugged: tiles it piled onto another go one per workspace; "keep" only folds
+fewer_monitors = "spread"    # a monitor unplugged: its workspaces move over whole; tiles of the ones tatami made go one per workspace; "keep" only moves
 
 [profiles]
 auto_every_min = 15          # save the layout as an automatic profile this often when it changed (0: never)
@@ -54,12 +59,16 @@ refresh_ms = 1000            # and runs it again this often while the sheet is o
 
 # Rules are checked in order, yours before the built-in ones (System
 # Settings, Calculator, Archive Utility, Installer, Digital Color Meter and
-# any browser's "Picture in Picture" window float). Match on app_id,
-# app_name_regex or title_regex; then float = true,
-# workspace = "3" or ignore = true (leave the window entirely alone).
+# any browser's "Picture in Picture" window float). Match on app_id (the
+# bundle id on macOS, `tatami list-apps`; the WM_CLASS class on Linux,
+# `xprop WM_CLASS`), app_name_regex or title_regex; then float = true,
+# workspace = "<name>" or ignore = true (leave the window entirely alone).
+# A workspace rule sends every new window of the app to the workspace of
+# that name, quietly (you stay where you are); with no such workspace the
+# window stays where it opened.
 # [[rules]]
-# app_id = "com.google.Chrome"
-# workspace = "2"
+# app_id = "com.google.Chrome"     # Linux: "Google-chrome"
+# workspace = "web"
 #
 # [[rules]]
 # title_regex = "^Picture in Picture$"

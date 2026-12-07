@@ -256,7 +256,12 @@ focus), and never sets the keyboard focus on a window whose
 `WM_HINTS` input is false (read at manage and on every change). A window floated on its own word carries
 `shape_until` and `recheck_shapes` (every rescan, for
 `SHAPE_RECHECK_FOR`) tiles it as soon as `Platform::window_shape` says
-otherwise. A rule's `workspace` creates and targets that workspace.
+otherwise. A rule's `workspace` targets the workspace of that name when
+one exists, wherever it lives (`rule_workspace`, `model.find`), and is
+otherwise ignored: a rule never makes a workspace. The window is
+attached there with no switch and no focus of ours (a float carried to
+the workspace's monitor, `carry_float`); only the platform's own focus
+event for it shows its workspace, as for any parked window.
 
 **Tree** (`core/src/tree.rs`). One `SlotMap` arena for all workspace
 roots, so moving a window between workspaces is a re-link. Containers
@@ -454,23 +459,37 @@ workspace.
 
 ## Workspaces and monitors
 
-`WorkspaceModel` tracks names, placement and visibility; the reactor
-owns the `Workspace` structs and acts on the returned `Switch` (hide,
-show, focus monitor, merge).
+`WorkspaceModel` tracks names, placement, visibility and which
+workspaces are *kept*; the reactor owns the `Workspace` structs and acts
+on the returned `Switch` (hide, show, focus monitor). A name is unique
+across the desk in both models (`find(name)` is global), so nothing
+ever merges: a workspace moves between monitors whole.
 
-- `PerMonitor` (default): each monitor has its own namespace, so `1`
-  on the left and `1` on the right are different and both visible.
-  `workspace 3` means the focused monitor's 3.
-- `Shared` (AeroSpace): one namespace. Switching to a workspace visible
+- `PerMonitor` (default): a workspace lives on one monitor; switching to
+  it shows it there and focuses that monitor (the CLI's `workspace`
+  brings the pointer along). A fresh start makes one workspace per
+  monitor; more are made by hand (`workspace-new`, `create`), named
+  (`rename`), and deleted when empty (`workspace_delete` refuses one
+  with windows, a restore's slot or a monitor's only workspace).
+  `workspace next/prev` walk the monitor's workspaces only.
+- `Shared` (AeroSpace): one pool. Switching to a workspace visible
   on another monitor focuses that monitor instead of stealing it; a
   hidden one comes to the focused monitor unless
   `monitor-force-assignment` pins it. `summon-workspace` is shared-only.
 
-Every connected monitor shows a workspace; one that gives its own away
-gets a hidden one living there, else the first free configured name,
-else the lowest free number. Empty, hidden, non-`persistent` workspaces
-are garbage-collected. A model change needs a restart, and a state file
-from the other model is not restored.
+A workspace made or named by hand is kept (`Entry::kept`, saved as
+`keep`): never garbage-collected, never split by a spread, never the
+target of one, never filled by `own-workspace`, and its windows stay in
+it through a restore that has no slot for them. Every connected monitor
+shows a workspace; one that gives its own away gets a hidden one living
+there, else the first free configured name, else the lowest free number
+(`free_number`; `workspace-new` without a name takes it too and asks a
+name on the sheet, a `Prompt` with `one_word`). Empty, hidden, unkept,
+non-`persistent` workspaces are garbage-collected. `[workspaces] names`
+is only what tatami calls the workspaces it makes on its own
+(`auto_names`: the names, else `1`…`9`) and the order lists use (then
+`cmp_names`: numbers by value, words alphabetically). A model change
+needs a restart, and a state file from the other model is not restored.
 
 **Parking** (`core/src/parking.rs`). macOS refuses fully off-screen
 moves, so a hidden workspace's windows keep their size and overlap
@@ -496,10 +515,11 @@ reports its monitors one at a time. `on_screens_changed` reads one
 snapshot and does nothing for an empty list (display sleep, a lock) or
 one identical to the monitors it has (an unlock), then refreshes
 matched monitors, gives new ones a workspace, moves a removed monitor's
-workspaces to the monitor that arrived in the same change at the same
-rank from the left (a dock swap), else hidden to the leftmost remaining
-one (per-monitor name clashes merge their windows), recomputes parking
-corners and forced
+workspaces, whole and hidden, to the monitor that arrived in the same
+change at the same rank from the left (a dock swap, which then shows
+what the removed one showed), else to the leftmost remaining one; the
+focused window's workspace is shown if it arrived hidden. It recomputes
+parking corners and forced
 assignments, relays out everything, broadcasts `monitors` and marks
 the state dirty. Re-attaching a display does not bring its old
 workspaces back; a profile restore does.
@@ -541,7 +561,8 @@ exists, klug-paths' `tatami_state_dir`), version 1: `version`, `saved_at`, `mode
 `focused_monitor` (uuid), and `monitors[]` each with `uuid`, `name`,
 `frame`, `active` and `workspaces[]`; a workspace has `name`, `root`
 (an untagged tree of `{layout, weight, children}` and `{weight,
-window}`), `floating[] {window, frame}` and `focused` (DFS index). A
+window}`), `floating[] {window, frame}`, `focused` (DFS index) and
+`keep` (made or named by hand; written only when true). A
 `SavedWindow` is `bundle_id`, `app`, `title`, `subrole`, `pid`,
 `cg_id`, `size`. Writes are atomic (temp file + rename); a newer version
 is refused. `store::load`, the read of a file about to be used, moves an
@@ -579,15 +600,16 @@ spread)`, a restore session that launches nothing and drops unmatched
 slots at once.
 
 Fewer monitors (`[desks] fewer_monitors = "spread"`, the default):
-`sync_screens` reports each monitor where a merge put tiles from two
-workspaces into one (`has_tiles` on both sides), and `spread_monitor`
-runs on each, saved desk or not, before the relayout. On that monitor
-every workspace keeps one tile (its focused one, else the first) and
-the extras are detached and attached one per free configured workspace
-(`free_workspace`: no tile, no placeholder, no float, no other window);
-when the extras outnumber the free names, every tile there is detached
-and regrouped one app per workspace (`place_spread`), the rest sharing
-the visible workspace. The focused window's workspace is switched to.
+`sync_screens` reports each monitor that took in a workspace with tiles
+(`has_tiles`), and `spread_monitor` runs on each, saved desk or not,
+before the relayout. On that monitor every unkept workspace keeps one
+tile (its focused one, else the first) and the extras are detached and
+attached one per free workspace of `auto_names` (`free_workspace`:
+unkept, no tile, no placeholder, no float, no other window, and on this
+monitor, names being global); when the extras outnumber the free names,
+every such tile there is detached and regrouped one app per workspace
+(`place_spread`), the rest sharing the visible workspace unless it is
+kept (then back where they were). Kept workspaces are left whole. The focused window's workspace is switched to.
 `spread` is set on the `DeskChanged` of a change with fewer monitors,
 and `restore_inner(.., spread)` then gives windows that matched no spec
 the same `place_spread` on their monitor instead of its visible
@@ -614,12 +636,23 @@ A restore (start-up, or `profile restore`) is a session:
 2. Detach every tiled window; rebuild each saved tree with `Pending`
    leaves, one spec per saved window, so the layout has its final shape
    before the windows exist.
+   Before that, `tatami_state::named::migrate` puts a layout from
+   before named workspaces right (each monitor had its own `1`…`9`): a
+   name an earlier monitor used is renamed to the lowest number no saved
+   workspace has (a word gets `-2`), an empty workspace neither kept,
+   `persistent` nor shown is dropped, a name that cannot be one is
+   spelled with `-`. Nothing on disk is rewritten. A saved workspace is
+   found by name (`create_ws`) and, when it lives on another monitor now
+   (a monitor that left took it along), relocated to the saved one
+   (`model.relocate`); its `keep` is set.
 3. Match live windows to specs globally best-first with
    `tatami_state::score`: bundle id (or app name) must match; +8 same
    pid and window id, +3 exact title or +2 normalised title, +1
    subrole, +1 size. Ties go to the earlier spec in tree order.
-   Unmatched windows return to their monitor's visible workspace (a
-   desk restore after an unplug: to free workspaces, `place_spread`).
+   Unmatched windows stay in their workspace when it is kept, else go to
+   their rule's workspace if one names an existing workspace, else to
+   their monitor's visible workspace (a desk restore after an unplug: to
+   free workspaces, `place_spread`).
 4. Launch each missing app once per bundle id, unless running,
    `restore.launch_apps = false` or listed in `restore.ignore`.
 5. Each new window tries the remaining specs first. An app's specs

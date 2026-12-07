@@ -303,6 +303,19 @@ pub enum Action {
         wrap: bool,
     },
     SummonWorkspace(String),
+    /// `workspace-new [name]`: a workspace of its own on the focused
+    /// monitor, shown at once. Without a name it gets the lowest free
+    /// number and the sheet asks for a name.
+    WorkspaceNew(Option<String>),
+    /// `rename-workspace [[old] new]`: no words asks on the sheet for the
+    /// focused monitor's workspace; one word renames that one.
+    RenameWorkspace {
+        from: Option<String>,
+        to: Option<String>,
+    },
+    /// `delete-workspace [name]`: an empty workspace only (the focused
+    /// monitor's shown one without a name).
+    DeleteWorkspace(Option<String>),
     FocusMonitor {
         target: MonitorTarget,
         wrap: bool,
@@ -471,6 +484,41 @@ fn ws_target(s: &str) -> WorkspaceTarget {
     }
 }
 
+/// The longest workspace name, in characters: a name is a label in a
+/// list and the menu bar, not a sentence.
+pub const WORKSPACE_NAME_MAX: usize = 32;
+
+/// Why `name` cannot name a workspace, if it cannot. A name is one word a
+/// key binding, the CLI and Pluck can all pass as it is: no spaces (a
+/// binding's command is split on them), no `;` (it chains commands), not
+/// starting with `-` (a flag), and not `next` or `prev` (`workspace next`
+/// walks the list).
+pub fn check_workspace_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a workspace needs a name".into());
+    }
+    if name.chars().count() > WORKSPACE_NAME_MAX {
+        return Err(format!(
+            "`{name}` is longer than {WORKSPACE_NAME_MAX} characters"
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("`{name}`: a workspace name has no spaces"));
+    }
+    if name.contains(';') {
+        return Err(format!("`{name}`: a workspace name has no `;`"));
+    }
+    if name.starts_with('-') {
+        return Err(format!("`{name}`: a workspace name cannot start with -"));
+    }
+    if name == "next" || name == "prev" {
+        return Err(format!(
+            "`{name}` is a word of `workspace` (next, prev); pick another name"
+        ));
+    }
+    Ok(())
+}
+
 fn toggle(cmd: &str, pos: &[String]) -> Result<Toggle, ActionError> {
     Ok(match pos {
         [] => Toggle::Toggle,
@@ -585,6 +633,31 @@ impl Action {
                 wrap: f.wrap,
             },
             "summon-workspace" => Action::SummonWorkspace(one(cmd, &pos, "workspace")?.to_string()),
+            "workspace-new" => Action::WorkspaceNew(match pos.as_slice() {
+                [] => None,
+                [n] => Some(n.clone()),
+                _ => return Err(usage(cmd, "usage: workspace-new [name]")),
+            }),
+            "rename-workspace" => match pos.as_slice() {
+                [] => Action::RenameWorkspace {
+                    from: None,
+                    to: None,
+                },
+                [to] => Action::RenameWorkspace {
+                    from: None,
+                    to: Some(to.clone()),
+                },
+                [from, to] => Action::RenameWorkspace {
+                    from: Some(from.clone()),
+                    to: Some(to.clone()),
+                },
+                _ => return Err(usage(cmd, "usage: rename-workspace [[old-name] new-name]")),
+            },
+            "delete-workspace" => Action::DeleteWorkspace(match pos.as_slice() {
+                [] => None,
+                [n] => Some(n.clone()),
+                _ => return Err(usage(cmd, "usage: delete-workspace [name]")),
+            }),
             "focus-monitor" => Action::FocusMonitor {
                 target: MonitorTarget::parse(one(cmd, &pos, "monitor")?),
                 wrap: f.wrap,
@@ -943,6 +1016,39 @@ mod tests {
         );
         assert!(Action::parse(&["desk".to_string(), "frob".to_string()]).is_err());
         assert_eq!(p("desk spread"), Action::Desk(DeskCmd::Spread));
+        assert_eq!(p("workspace-new"), Action::WorkspaceNew(None));
+        assert_eq!(
+            p("workspace-new web"),
+            Action::WorkspaceNew(Some("web".into()))
+        );
+        assert_eq!(
+            p("rename-workspace"),
+            Action::RenameWorkspace {
+                from: None,
+                to: None
+            }
+        );
+        assert_eq!(
+            p("rename-workspace web"),
+            Action::RenameWorkspace {
+                from: None,
+                to: Some("web".into())
+            }
+        );
+        assert_eq!(
+            p("rename-workspace 3 web"),
+            Action::RenameWorkspace {
+                from: Some("3".into()),
+                to: Some("web".into())
+            }
+        );
+        assert_eq!(p("delete-workspace"), Action::DeleteWorkspace(None));
+        assert_eq!(
+            p("delete-workspace web"),
+            Action::DeleteWorkspace(Some("web".into()))
+        );
+        assert!(Action::parse(&["rename-workspace", "a", "b", "c"]).is_err());
+        assert!(Action::parse(&["workspace-new", "a", "b"]).is_err());
         assert_eq!(
             p("list-windows --json --all"),
             Action::ListWindows {
@@ -1038,6 +1144,25 @@ mod tests {
         ));
         // AeroSpace-only flags are tolerated so configs port.
         assert_eq!(p("workspace 1 --auto-back-and-forth"), p("workspace 1"));
+    }
+
+    #[test]
+    fn workspace_names_are_one_plain_word() {
+        for ok in ["web", "1", "Mail", "chat-2", "été", "a.b_c"] {
+            assert_eq!(check_workspace_name(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "my web",
+            "a;b",
+            "-x",
+            "next",
+            "prev",
+            "tab\there",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ] {
+            assert!(check_workspace_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

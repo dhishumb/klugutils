@@ -465,6 +465,18 @@ pub fn command_words(a: &Action) -> String {
             format!("move-workspace-to-monitor {}", mon(target))
         }
         Action::SummonWorkspace(n) => format!("summon-workspace {n}"),
+        Action::WorkspaceNew(None) => "workspace-new".into(),
+        Action::WorkspaceNew(Some(n)) => format!("workspace-new {n}"),
+        Action::RenameWorkspace { from, to } => {
+            let mut s = String::from("rename-workspace");
+            for w in [from, to].into_iter().flatten() {
+                s.push(' ');
+                s.push_str(w);
+            }
+            s
+        }
+        Action::DeleteWorkspace(None) => "delete-workspace".into(),
+        Action::DeleteWorkspace(Some(n)) => format!("delete-workspace {n}"),
         Action::FocusMonitor { target, .. } => format!("focus-monitor {}", mon(target)),
         Action::FlattenWorkspaceTree => "flatten-workspace-tree".into(),
         Action::JoinWith(d) => format!("join-with {d}"),

@@ -8,6 +8,7 @@
 pub mod auto;
 pub mod desk;
 pub mod matcher;
+pub mod named;
 pub mod paths;
 pub mod schema;
 pub mod store;

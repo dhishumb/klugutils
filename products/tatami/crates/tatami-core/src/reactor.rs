@@ -334,6 +334,11 @@ pub struct Reactor<P: Platform> {
     overview_items: Vec<OverviewItem>,
     /// A window picked on the overview, focused on the next `drain`.
     overview_pick: Option<WindowId>,
+    /// A workspace picked on the overview, shown on the next `drain`.
+    overview_pick_ws: Option<WorkspaceId>,
+    /// The window `⇧Enter` is moving: the overview lists workspaces only,
+    /// typing narrows them by name, Enter moves it there.
+    overview_moving: Option<WindowId>,
     /// Search text on the overview (`/` starts it); `None` = letters pick.
     overview_query: Option<String>,
     /// The highlighted item (index into `overview_items`).
@@ -504,12 +509,16 @@ pub(crate) struct Prompt {
     hint: String,
     text: String,
     command: Vec<String>,
+    /// The answer is one word (a workspace's name): space types `-`.
+    one_word: bool,
 }
 
 /// A line on the overview the highlight can rest on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OverviewItem {
     Monitor(MonitorId),
+    /// A workspace's line: Enter shows it, resting on it peeks.
+    Workspace(WorkspaceId),
     Window(WindowId),
     /// A binding listed by a search: the chord in the mode (an index into
     /// `Keymap::modes`, `None` for a direct chord); Enter runs it.
@@ -520,15 +529,18 @@ pub(crate) enum OverviewItem {
 }
 
 /// The overview's keys, listed on `?`.
-const OVERVIEW_KEYS: [(&str, &str); 9] = [
+const OVERVIEW_KEYS: [(&str, &str); 12] = [
     ("↑ ↓", "move the highlight"),
-    ("→ ←", "open or close a monitor"),
-    ("Enter, a–z", "focus the window"),
+    ("→ ←", "show or hide a monitor's windows"),
+    ("Enter", "show the workspace, focus the window"),
+    ("a–z", "focus that window"),
     ("1–9", "open monitor N"),
-    ("/", "search windows and keys"),
+    ("/", "search windows, workspaces and keys"),
     ("q", "close the window"),
     ("⇧← ⇧→", "send it to the monitor beside"),
-    ("⇧1–9", "send it to that workspace"),
+    ("⇧Enter", "move it to a workspace, by name"),
+    ("+  =", "new workspace here, rename this one"),
+    ("-", "delete this workspace (when empty)"),
     ("Esc", "close"),
 ];
 
@@ -642,6 +654,8 @@ impl<P: Platform> Reactor<P> {
             overview: false,
             overview_items: Vec::new(),
             overview_pick: None,
+            overview_pick_ws: None,
+            overview_moving: None,
             overview_query: None,
             overview_sel: 0,
             overview_open: Vec::new(),
@@ -937,6 +951,11 @@ impl<P: Platform> Reactor<P> {
         {
             self.focus_by_key(id);
         }
+        if let Some(ws) = self.overview_pick_ws.take()
+            && self.workspaces.contains_key(ws)
+        {
+            self.show_ws_by_key(ws);
+        }
         let mut q = std::mem::take(&mut self.key_queue);
         for a in &q {
             if let Err(e) = self.run_one(a) {
@@ -1191,6 +1210,7 @@ impl<P: Platform> Reactor<P> {
         if model_kind(&config) != self.model.kind() {
             tracing::warn!("workspaces.model changes take effect on restart");
         }
+        self.model.set_names(config.workspaces.names.clone());
         self.gaps = gaps_of(&config);
         self.pad = f64::from(config.layout.accordion_padding);
         self.master_ratio = f64::from(config.layout.master_ratio);
@@ -1389,6 +1409,10 @@ impl<P: Platform> Reactor<P> {
                 rows.push(item);
             }
         }
+        // On the monitor under the pointer, which is the one the menu
+        // opened on; the name is asked on the sheet.
+        rows.push(MenuItem::action("New workspace…", &["workspace-new"]));
+        rows.push(MenuItem::action("Rename workspace…", &["rename-workspace"]));
         rows.push(MenuItem::separator());
         // Profiles: the named layouts the user saved. Desks (one layout
         // per set of monitors) switch by themselves and are not listed; a
@@ -1487,14 +1511,22 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// A key while the overview is up: an outline, walked with the arrows.
-    /// `↑`/`↓` move the highlight over monitor headers and windows, `→`
-    /// expands the highlighted monitor and `←` collapses it (from a window
-    /// too), Enter focuses the window (or toggles the monitor); a letter
-    /// picks its window directly, `1`-`9` expand monitor N. `/` (or space)
-    /// starts a search over every monitor and over the keymap; typing
-    /// filters, Backspace edits, Enter on a key row runs that binding. Esc
-    /// closes; any other key closes it and goes on as a normal key.
+    /// `↑`/`↓` move the highlight over monitor headers, workspaces and
+    /// windows, `→` shows the highlighted monitor's windows and `←` hides
+    /// them (from a workspace or window too), Enter shows the workspace or
+    /// focuses the window (or toggles the monitor); a letter picks its
+    /// window directly, `1`-`9` expand monitor N. `+` makes a workspace on
+    /// the highlighted monitor, `=` renames the highlighted workspace (or
+    /// the window's) and `-` deletes it when empty; `⇧Enter` on a window
+    /// moves it to a workspace picked by name (`overview_move_key`). `/`
+    /// (or space) starts a search over every monitor and over the keymap;
+    /// typing filters, Backspace edits, Enter on a key row runs that
+    /// binding. Esc closes; any other key closes it and goes on as a
+    /// normal key.
     fn overview_key(&mut self, keycode: u16, mods: Mods, now: Instant) -> KeyDisposition {
+        if self.overview_moving.is_some() {
+            return self.overview_move_key(keycode, mods);
+        }
         let key = self.p.keyname(keycode);
         let close = |r: &mut Self| {
             let ch = r.keys.enter_mode(None, now);
@@ -1507,6 +1539,13 @@ impl<P: Platform> Reactor<P> {
             Some(OverviewItem::Window(w)) if mods.shift => Some(w),
             _ => None,
         };
+        // The workspace `=` and `-` act on: the highlighted one, or the
+        // highlighted window's.
+        let on_ws = match current {
+            Some(OverviewItem::Workspace(ws)) => Some(ws),
+            Some(OverviewItem::Window(w)) => self.wins.get(w).map(|m| m.ws),
+            _ => None,
+        };
         match (self.overview_query.is_some(), key) {
             (_, Some(KeyName::Escape)) => {
                 close(self);
@@ -1515,8 +1554,8 @@ impl<P: Platform> Reactor<P> {
             // `q` closes the highlighted window (no window gets that
             // letter); shift acts on it as the chords do on the focused
             // one: ⌫ closes too (while searching, `q` is text), ←/→ send
-            // it to the monitor beside, 1–9 to that workspace of its
-            // monitor.
+            // it to the monitor beside, Enter moves it to a workspace
+            // picked by name.
             (false, Some(KeyName::Char('q')))
                 if !mods.shift && matches!(current, Some(OverviewItem::Window(_))) =>
             {
@@ -1538,16 +1577,53 @@ impl<P: Platform> Reactor<P> {
                 }
                 KeyDisposition::Swallow
             }
-            (_, Some(KeyName::Char(d)))
-                if on_window.is_some() && d.is_ascii_digit() && d != '0' =>
-            {
-                if let Some(w) = on_window {
-                    self.overview_send_workspace(w, d);
+            (_, Some(KeyName::Enter)) if on_window.is_some() => {
+                self.overview_moving = on_window;
+                self.overview_query = Some(String::new());
+                let here = on_window
+                    .and_then(|w| self.wins.get(w))
+                    .map(|m| OverviewItem::Workspace(m.ws));
+                rebuild(self, here);
+                KeyDisposition::Swallow
+            }
+            // `+` (shift and `=`): a new workspace on the highlighted
+            // monitor, named on the sheet.
+            (false, Some(KeyName::Char('='))) if mods.shift => {
+                let m = self.overview_item_monitor(current);
+                self.overview_leave();
+                if let Err(e) = self.workspace_new(m, None) {
+                    self.flash = Some((e, self.now + FLASH_FOR));
+                    self.status_dirty = true;
+                }
+                KeyDisposition::Swallow
+            }
+            (false, Some(KeyName::Char('='))) => {
+                if let Some(ws) = on_ws {
+                    self.overview_leave();
+                    self.rename_prompt(ws);
+                }
+                KeyDisposition::Swallow
+            }
+            (false, Some(KeyName::Char('-'))) => {
+                if let Some(ws) = on_ws {
+                    let m = self.ws_monitor(ws);
+                    match self.workspace_delete(ws) {
+                        Ok(_) => rebuild(self, Some(OverviewItem::Monitor(m))),
+                        Err(e) => {
+                            self.flash = Some((e, self.now + FLASH_FOR));
+                            self.status_dirty = true;
+                        }
+                    }
                 }
                 KeyDisposition::Swallow
             }
             (false, Some(KeyName::Right)) => {
-                if let Some(OverviewItem::Monitor(m)) = current
+                let m = match current {
+                    Some(OverviewItem::Monitor(m)) => Some(m),
+                    Some(OverviewItem::Workspace(ws)) => Some(self.ws_monitor(ws)),
+                    _ => None,
+                };
+                if let Some(m) = m
                     && !self.overview_open.contains(&m)
                 {
                     self.overview_open.push(m);
@@ -1558,6 +1634,7 @@ impl<P: Platform> Reactor<P> {
             (false, Some(KeyName::Left)) => {
                 let m = match current {
                     Some(OverviewItem::Monitor(m)) => Some(m),
+                    Some(OverviewItem::Workspace(ws)) => Some(self.ws_monitor(ws)),
                     Some(OverviewItem::Window(w)) => Some(self.ws_monitor(self.wins[w].ws)),
                     Some(OverviewItem::Key { .. }) | None => None,
                 };
@@ -1619,6 +1696,11 @@ impl<P: Platform> Reactor<P> {
                         close(self);
                         self.overview_pick = Some(w);
                     }
+                    Some(OverviewItem::Workspace(ws)) => {
+                        self.overview_keep = Some(self.ws_monitor(ws));
+                        close(self);
+                        self.overview_pick_ws = Some(ws);
+                    }
                     Some(OverviewItem::Monitor(m)) => {
                         if self.overview_open.contains(&m) {
                             self.overview_open.retain(|&o| o != m);
@@ -1651,18 +1733,11 @@ impl<P: Platform> Reactor<P> {
                 KeyDisposition::Swallow
             }
             (_, Some(KeyName::Down)) | (_, Some(KeyName::Tab)) if !mods.shift => {
-                if !self.overview_items.is_empty() {
-                    self.overview_sel = (self.overview_sel + 1) % self.overview_items.len();
-                }
-                redraw(self);
+                self.overview_step(1);
                 KeyDisposition::Swallow
             }
             (_, Some(KeyName::Up)) | (_, Some(KeyName::Tab)) => {
-                let n = self.overview_items.len();
-                if n > 0 {
-                    self.overview_sel = (self.overview_sel + n - 1) % n;
-                }
-                redraw(self);
+                self.overview_step(-1);
                 KeyDisposition::Swallow
             }
             (true, Some(KeyName::Char(c))) => {
@@ -1690,6 +1765,126 @@ impl<P: Platform> Reactor<P> {
                 KeyDisposition::Pass
             }
         }
+    }
+
+    /// Move the highlight `by` lines, wrapping.
+    fn overview_step(&mut self, by: isize) {
+        let n = self.overview_items.len() as isize;
+        if n > 0 {
+            self.overview_sel = (self.overview_sel as isize + by).rem_euclid(n) as usize;
+        }
+        self.overview_redraw();
+    }
+
+    /// The monitor an overview line belongs to (the focused one for a key
+    /// row or nothing).
+    fn overview_item_monitor(&self, item: Option<OverviewItem>) -> MonitorId {
+        match item {
+            Some(OverviewItem::Monitor(m)) => m,
+            Some(OverviewItem::Workspace(ws)) => self.ws_monitor(ws),
+            Some(OverviewItem::Window(w)) => self
+                .wins
+                .get(w)
+                .map_or(self.focused_monitor, |m| self.ws_monitor(m.ws)),
+            Some(OverviewItem::Key { .. }) | None => self.focused_monitor,
+        }
+    }
+
+    /// Put the overview away for the sheet to ask something (a name):
+    /// peeks undone, nothing picked.
+    fn overview_leave(&mut self) {
+        self.overview_unpeek(None);
+        self.overview = false;
+        self.overview_peek_at = None;
+        self.overview_keep = None;
+        self.overview_moving = None;
+        self.overview_query = None;
+    }
+
+    /// A key while `⇧Enter` moves a window: the list is the workspaces,
+    /// typing narrows them by name, ↑/↓ pick, Enter moves the window to
+    /// the highlighted one (or, when no workspace is called what was
+    /// typed, to a new one of that name on the window's monitor), without
+    /// following it. Esc goes back to the outline.
+    fn overview_move_key(&mut self, keycode: u16, mods: Mods) -> KeyDisposition {
+        let Some(w) = self.overview_moving else {
+            return KeyDisposition::Swallow;
+        };
+        if !self.wins.contains_key(w) {
+            self.overview_moving = None;
+            self.overview_query = None;
+            self.overview_rebuild(None);
+            return KeyDisposition::Swallow;
+        }
+        let typed = |r: &Self| r.overview_query.as_deref().unwrap_or("").trim().to_string();
+        match self.p.keyname(keycode) {
+            Some(KeyName::Escape) => {
+                self.overview_moving = None;
+                self.overview_query = None;
+                self.overview_rebuild(Some(OverviewItem::Window(w)));
+            }
+            Some(KeyName::Enter) => {
+                let text = typed(self);
+                let current = self.overview_items.get(self.overview_sel).copied();
+                let to = match current {
+                    Some(OverviewItem::Workspace(ws)) => Ok(ws),
+                    _ if !text.is_empty() => {
+                        let m = self.ws_monitor(self.wins[w].ws);
+                        self.new_ws(m, &text, true)
+                    }
+                    _ => Err("no workspace to move it to".to_string()),
+                };
+                match to {
+                    Ok(ws) => {
+                        self.overview_moving = None;
+                        self.overview_query = None;
+                        self.overview_send(w, ws);
+                    }
+                    Err(e) => {
+                        self.flash = Some((e, self.now + FLASH_FOR));
+                        self.status_dirty = true;
+                    }
+                }
+            }
+            Some(KeyName::Down) | Some(KeyName::Tab) if !mods.shift => self.overview_step(1),
+            Some(KeyName::Up) | Some(KeyName::Tab) => self.overview_step(-1),
+            Some(KeyName::Backspace) => {
+                if let Some(q) = self.overview_query.as_mut() {
+                    q.pop();
+                }
+                self.overview_move_rebuild();
+            }
+            Some(KeyName::Space) => {
+                if let Some(q) = self.overview_query.as_mut() {
+                    q.push('-');
+                }
+                self.overview_move_rebuild();
+            }
+            Some(KeyName::Char(c)) => {
+                let c = if mods.shift {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                };
+                if let Some(q) = self.overview_query.as_mut() {
+                    q.push(c);
+                }
+                self.overview_move_rebuild();
+            }
+            _ => {}
+        }
+        KeyDisposition::Swallow
+    }
+
+    /// The moving list after its text changed: the highlight on the
+    /// workspace called exactly that, else the first that matches.
+    fn overview_move_rebuild(&mut self) {
+        let exact = self
+            .overview_query
+            .as_deref()
+            .and_then(|q| self.model.find(q.trim()))
+            .map(OverviewItem::Workspace);
+        self.overview_rebuild(exact);
     }
 
     fn overview_redraw(&mut self) {
@@ -1761,36 +1956,27 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
-    /// To workspace `d` of the window's own monitor, created if need be.
-    fn overview_send_workspace(&mut self, w: WindowId, d: char) {
-        let Some(ws) = self.wins.get(w).map(|m| m.ws) else {
-            return;
-        };
-        let m = self.ws_monitor(ws);
-        if let Some(to) = self.create_ws(m, &d.to_string()) {
-            self.overview_send(w, to);
-        }
-    }
-
     /// The highlight has rested on a window: show its workspace on its
     /// monitor, remembering what that monitor showed before, and bring
     /// the window to the front (a float behind a tile is otherwise only
     /// an outline). Focus in the model stays where it was; the raise's
     /// echo is swallowed.
     fn overview_peek(&mut self) {
-        if !self.overview || self.prompt.is_some() {
+        if !self.overview || self.prompt.is_some() || self.overview_moving.is_some() {
             return;
         }
-        let Some(OverviewItem::Window(w)) = self.overview_items.get(self.overview_sel).copied()
-        else {
-            return;
-        };
-        let Some((ws, h, pid, minimized)) = self
-            .wins
-            .get(w)
-            .map(|m| (m.ws, m.w.handle, m.w.pid, m.w.minimized))
-        else {
-            return;
+        // A workspace's line peeks at the workspace, with no window raised.
+        let (ws, win) = match self.overview_items.get(self.overview_sel).copied() {
+            Some(OverviewItem::Workspace(ws)) if self.workspaces.contains_key(ws) => (ws, None),
+            Some(OverviewItem::Window(w)) => match self
+                .wins
+                .get(w)
+                .map(|m| (m.ws, m.w.handle, m.w.pid, m.w.minimized))
+            {
+                Some((ws, h, pid, minimized)) => (ws, Some((w, h, pid, minimized))),
+                None => return,
+            },
+            _ => return,
         };
         if !self.model.is_visible(ws) {
             let m = self.ws_monitor(ws);
@@ -1805,7 +1991,11 @@ impl<P: Platform> Reactor<P> {
             let sw = self.model.switch(m, ws);
             self.apply_switch(sw, false);
         }
-        if self.focused != Some(w) && !minimized && self.raise_h(h) {
+        if let Some((w, h, pid, minimized)) = win
+            && self.focused != Some(w)
+            && !minimized
+            && self.raise_h(h)
+        {
             self.expect_echo(h);
             self.last_raise = Some((pid, w, self.now));
             self.overview_peek_raised = true;
@@ -1906,13 +2096,20 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Open a prompt on the sheet; Enter runs `command` plus the text.
-    pub(super) fn prompt_show(&mut self, title: &str, hint: &str, command: &[&str]) {
+    pub(super) fn prompt_show(
+        &mut self,
+        title: &str,
+        hint: &str,
+        command: &[&str],
+        one_word: bool,
+    ) {
         self.overview = false;
         self.prompt = Some(Prompt {
             title: title.into(),
             hint: hint.into(),
             text: String::new(),
             command: command.iter().map(|s| s.to_string()).collect(),
+            one_word,
         });
         let ch = self.keys.pin();
         self.set_overlay(ch);
@@ -1939,6 +2136,30 @@ impl<P: Platform> Reactor<P> {
                 if text.is_empty() {
                     return KeyDisposition::Swallow;
                 }
+                // A workspace's name: a clash or a bad name is said on the
+                // sheet, which stays for another try.
+                if p.one_word {
+                    let renaming = p.command.get(1).cloned();
+                    let problem =
+                        tatami_protocol::check_workspace_name(&text)
+                            .err()
+                            .or_else(|| {
+                                self.model
+                                    .find(&text)
+                                    .filter(|&ws| renaming.as_deref() != Some(self.ws_name(ws)))
+                                    .map(|_| format!("there is already a workspace called {text}"))
+                            });
+                    if let Some(e) = problem {
+                        if let Some(p) = self.prompt.as_mut() {
+                            p.hint = e;
+                        }
+                        self.set_overlay(OverlayChange::Show(Level::Top));
+                        return KeyDisposition::Swallow;
+                    }
+                }
+                let Some(p) = self.prompt.as_ref() else {
+                    return KeyDisposition::Swallow;
+                };
                 let mut argv = p.command.clone();
                 argv.push(text);
                 match Action::parse(&argv) {
@@ -1957,7 +2178,7 @@ impl<P: Platform> Reactor<P> {
                 if let Some(p) = self.prompt.as_mut()
                     && !p.text.is_empty()
                 {
-                    p.text.push(' ');
+                    p.text.push(if p.one_word { '-' } else { ' ' });
                 }
                 self.set_overlay(OverlayChange::Show(Level::Top));
             }
@@ -1980,7 +2201,12 @@ impl<P: Platform> Reactor<P> {
     fn prompt_content(&self, p: &Prompt) -> OverlayContent {
         OverlayContent {
             title: format!("{}: {}▏", p.title, p.text),
-            exit_hint: "Enter  save  ·  Esc  cancel".into(),
+            exit_hint: if p.one_word {
+                "Enter  name it  ·  Esc  leave it"
+            } else {
+                "Enter  save  ·  Esc  cancel"
+            }
+            .into(),
             rows: vec![OverlayRow {
                 key: String::new(),
                 desc: p.hint.clone(),
@@ -1994,20 +2220,96 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
+    /// The list while `w` is being moved: each monitor's workspaces whose
+    /// name contains the typed text, the window's own marked; when no
+    /// workspace is called exactly that, a line saying Enter makes it.
+    fn overview_move_rows(&self, w: WindowId) -> (Vec<OverlayRow>, Vec<OverviewItem>) {
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        let typed = self.overview_query.as_deref().unwrap_or("").trim();
+        let q = typed.to_lowercase();
+        let from = self.wins.get(w).map(|m| m.ws);
+        let line = |desc: String, prefix: bool| OverlayRow {
+            key: String::new(),
+            desc,
+            prefix,
+            command: Vec::new(),
+        };
+        for (i, &m) in self.monitors_left_to_right().iter().enumerate() {
+            let Some(mon) = self.monitors.get(m) else {
+                continue;
+            };
+            let names: Vec<(WorkspaceId, &str)> = self
+                .model
+                .workspaces_on(m)
+                .into_iter()
+                .filter_map(|ws| self.model.name_of(ws).map(|n| (ws, n)))
+                .filter(|(_, n)| q.is_empty() || n.to_lowercase().contains(&q))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            if !rows.is_empty() {
+                rows.push(line(String::new(), true));
+            }
+            rows.push(line(format!("  {}  {}", i + 1, mon.info.name), true));
+            for (ws, name) in names {
+                let sel = if items.len() == self.overview_sel {
+                    "▶ "
+                } else {
+                    "  "
+                };
+                let here = if Some(ws) == from { "  (here)" } else { "" };
+                rows.push(line(format!("  {sel}{name}{here}"), false));
+                items.push(OverviewItem::Workspace(ws));
+            }
+        }
+        // Nothing matches: Enter makes the workspace, on the window's
+        // monitor, and moves the window there.
+        if !typed.is_empty() && items.is_empty() {
+            let m = from.map_or(self.focused_monitor, |ws| self.ws_monitor(ws));
+            let mon = self
+                .monitors
+                .get(m)
+                .map(|m| m.info.name.as_str())
+                .unwrap_or("");
+            rows.push(line(
+                match tatami_protocol::check_workspace_name(typed) {
+                    Ok(()) => format!("  Enter  new workspace {typed} on {mon}"),
+                    Err(e) => format!("  {e}"),
+                },
+                true,
+            ));
+        }
+        (rows, items)
+    }
+
     /// The desk as an outline: every monitor (left to right) as a header,
-    /// and under each expanded one its workspaces (visible one starred)
-    /// with one lettered row per window. While searching every monitor is
-    /// searched, only matching windows are listed and the highlighted one
-    /// is marked, and a `keys` section below lists the bindings the text
-    /// matches. Returns the rows and the items the highlight can rest on,
-    /// in order.
+    /// under it its workspaces by name (the shown one starred), and under
+    /// each workspace of an expanded monitor one lettered row per window;
+    /// a collapsed monitor lists its workspaces with their window counts.
+    /// While searching every monitor is searched: matching windows are
+    /// listed under their workspace, a workspace whose name matches is a
+    /// line of its own, and a `keys` section below lists the bindings the
+    /// text matches. Returns the rows and the items the highlight can rest
+    /// on, in order. While a window is being moved (`⇧Enter`) the list is
+    /// the workspaces alone (`overview_move_rows`).
     fn overview_rows(&self) -> (Vec<OverlayRow>, Vec<OverviewItem>) {
+        if let Some(w) = self.overview_moving {
+            return self.overview_move_rows(w);
+        }
         let mons = self.monitors_left_to_right();
         let query = self.overview_query.as_deref().map(str::to_lowercase);
         let searching = query.is_some();
         let mut rows = Vec::new();
         let mut items: Vec<OverviewItem> = Vec::new();
         let mut letters = 0usize;
+        let line = |key: &str, desc: String, command: Vec<String>, prefix: bool| OverlayRow {
+            key: key.into(),
+            desc,
+            prefix,
+            command,
+        };
         for (i, &id) in mons.iter().enumerate() {
             let Some(mon) = self.monitors.get(id) else {
                 continue;
@@ -2034,15 +2336,11 @@ impl<P: Platform> Reactor<P> {
                 items.push(OverviewItem::Monitor(id));
             }
             let header_at = rows.len();
-            // A blank line between monitors; the marker column is fixed so
-            // nothing shifts as the highlight moves.
-            if i > 0 {
-                rows.push(OverlayRow {
-                    key: String::new(),
-                    desc: String::new(),
-                    prefix: true,
-                    command: Vec::new(),
-                });
+            // A blank line between monitors (not above the first one a
+            // search lists); the marker column is fixed so nothing shifts
+            // as the highlight moves.
+            if !rows.is_empty() {
+                rows.push(line("", String::new(), Vec::new(), true));
             }
             // The count stands in for the windows a collapsed monitor
             // does not list; an open one lists them.
@@ -2051,39 +2349,53 @@ impl<P: Platform> Reactor<P> {
             } else {
                 format!("  ({count})")
             };
-            rows.push(OverlayRow {
-                key: if open { "▾" } else { "▸" }.into(),
-                desc: format!("{sel}{}  {}{count}{here}", i + 1, mon.info.name),
-                prefix: true,
-                command: vec!["overview".into(), (i + 1).to_string()],
-            });
-            if !open {
-                continue;
-            }
+            rows.push(line(
+                if open { "▾" } else { "▸" },
+                format!("{sel}{}  {}{count}{here}", i + 1, mon.info.name),
+                vec!["overview".into(), (i + 1).to_string()],
+                true,
+            ));
             let visible = self.model.visible_on(id);
             let mut any_on_monitor = false;
-            let wss = self.model.workspaces_on(id);
-            // One workspace needs no line of its own.
-            let several = wss.len() > 1;
-            for ws in wss {
+            for ws in self.model.workspaces_on(id) {
                 let Some(name) = self.model.name_of(ws) else {
                     continue;
                 };
+                let n = self.ws_windows(ws).len();
+                // Searching, a workspace is a line to pick only when its
+                // name matches; else it heads its matching windows.
+                let named = query
+                    .as_deref()
+                    .is_some_and(|q| !q.is_empty() && name.to_lowercase().contains(q));
+                let pickable = !searching || named;
                 let mark = if visible == Some(ws) { " *" } else { "" };
-                let mut ws_rows = Vec::new();
-                if several {
-                    ws_rows.push(OverlayRow {
-                        key: String::new(),
-                        desc: format!("   workspace {name}{mark}"),
-                        prefix: true,
-                        command: Vec::new(),
-                    });
+                let windows = if open || n == 0 {
+                    String::new()
+                } else if n == 1 {
+                    "  (1 window)".to_string()
+                } else {
+                    format!("  ({n} windows)")
+                };
+                let sel = if pickable && items.len() == self.overview_sel {
+                    "▶ "
+                } else {
+                    "  "
+                };
+                let mut ws_rows = vec![line(
+                    "",
+                    format!("  {sel}{name}{mark}{windows}"),
+                    vec!["workspace".into(), name.to_string()],
+                    true,
+                )];
+                if pickable {
+                    items.push(OverviewItem::Workspace(ws));
                 }
                 let mut any = false;
-                for w in self.ws_windows(ws) {
+                for w in self.ws_windows(ws).into_iter().filter(|_| open) {
                     let m = &self.wins[w];
                     if let Some(q) = &query
                         && !q.is_empty()
+                        && !named
                         && !format!("{} {} {} {}", m.w.app_name, m.w.title, name, mon.info.name)
                             .to_lowercase()
                             .contains(q.as_str())
@@ -2099,7 +2411,7 @@ impl<P: Platform> Reactor<P> {
                             .unwrap_or_default()
                     };
                     letters += 1;
-                    let sel = if selected { "  ▶ " } else { "    " };
+                    let sel = if selected { "    ▶ " } else { "      " };
                     let float = if m.w.kind == WindowKind::Floating {
                         "~ "
                     } else {
@@ -2110,24 +2422,24 @@ impl<P: Platform> Reactor<P> {
                     } else {
                         format!("{sel}{float}{} — {}", m.w.app_name, m.w.title)
                     };
-                    ws_rows.push(OverlayRow {
-                        key,
+                    ws_rows.push(line(
+                        &key,
                         desc,
-                        prefix: false,
-                        command: vec![
+                        vec![
                             "focus".into(),
                             "--window-id".into(),
                             m.w.handle.0.to_string(),
                         ],
-                    });
+                        false,
+                    ));
                     items.push(OverviewItem::Window(w));
                     any = true;
                 }
-                // While searching, a workspace with no match has no header.
-                if any || !searching {
+                // While searching, a workspace with no match has no line.
+                if any || named || !searching {
                     rows.extend(ws_rows);
+                    any_on_monitor = true;
                 }
-                any_on_monitor |= any;
             }
             // Nor does a monitor with none.
             if searching && !any_on_monitor {
@@ -2236,14 +2548,20 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Where the highlight starts: the focused window's row, else the
-    /// focused monitor's header, else the first line.
+    /// focused monitor's shown workspace, else its header, else the first
+    /// line.
     pub(super) fn overview_focused_index(&self) -> usize {
         let win = self.focused.map(OverviewItem::Window);
+        let ws = self
+            .visible_ws(self.focused_monitor)
+            .map(OverviewItem::Workspace);
         let mon = OverviewItem::Monitor(self.focused_monitor);
-        self.overview_items
-            .iter()
-            .position(|&i| Some(i) == win)
-            .or_else(|| self.overview_items.iter().position(|&i| i == mon))
+        let at = |want: Option<OverviewItem>| {
+            want.and_then(|w| self.overview_items.iter().position(|&i| i == w))
+        };
+        at(win)
+            .or_else(|| at(ws))
+            .or_else(|| at(Some(mon)))
             .unwrap_or(0)
     }
 
@@ -2261,15 +2579,22 @@ impl<P: Platform> Reactor<P> {
 
     fn overview_content(&self) -> OverlayContent {
         let (rows, items) = self.overview_rows();
-        let title = match &self.overview_query {
-            None => "desk".to_string(),
-            Some(q) => format!(
+        let moving = self
+            .overview_moving
+            .and_then(|w| self.wins.get(w))
+            .map(|m| m.w.app_name.as_str());
+        let title = match (&self.overview_query, moving) {
+            (q, Some(app)) => format!("move {app} to: {}▏", q.as_deref().unwrap_or("")),
+            (None, None) => "desk".to_string(),
+            (Some(q), None) => format!(
                 "search: {q}  ({} match{})",
                 items.len(),
                 if items.len() == 1 { "" } else { "es" }
             ),
         };
-        let exit_hint = if self.overview_query.is_some() {
+        let exit_hint = if moving.is_some() {
+            "type a name  ·  ↑↓ Enter  move  ·  Esc  back"
+        } else if self.overview_query.is_some() {
             "↑↓ Enter  ·  Esc  close"
         } else if self.overview_help {
             "?  hide keys  ·  Esc  close"
@@ -2391,6 +2716,7 @@ impl<P: Platform> Reactor<P> {
         let mon = |m: MonitorId| self.monitors.get(m).map(|m| m.info.frame);
         match items.get(self.overview_sel)? {
             OverviewItem::Monitor(m) => mon(*m),
+            OverviewItem::Workspace(ws) => mon(self.ws_monitor(*ws)),
             OverviewItem::Window(w) => {
                 let m = self.wins.get(*w)?;
                 if self.model.is_visible(m.ws) && !m.w.minimized {
@@ -2435,20 +2761,40 @@ impl<P: Platform> Reactor<P> {
         self.model.visible_on(m)
     }
 
-    /// The lowest configured workspace name on `m` that has no windows,
-    /// creating it when it does not exist yet; `None` when all are taken.
+    /// The names tatami gives the workspaces it makes on its own (a
+    /// spread, `own-workspace`): `[workspaces] names`, else `1`…`9`. Names
+    /// are unique across the desk, so a name in use on another monitor is
+    /// not free for this one.
+    fn auto_names(&self) -> Vec<String> {
+        if self.cfg.workspaces.names.is_empty() {
+            (1..=9).map(|n| n.to_string()).collect()
+        } else {
+            self.cfg.workspaces.names.clone()
+        }
+    }
+
+    /// The first of `auto_names` that is free on `m` (no window, not made
+    /// or named by hand, not on another monitor), made when no workspace
+    /// has the name yet; `None` when all are taken.
     fn own_workspace(&mut self, m: MonitorId) -> Option<WorkspaceId> {
-        let names = self.cfg.workspaces.names.clone();
-        for name in &names {
-            match self.model.find(m, name) {
-                Some(ws) if self.ws_windows(ws).is_empty() => return Some(ws),
+        for name in self.auto_names() {
+            match self.model.find(&name) {
+                Some(ws)
+                    if self.ws_monitor(ws) == m
+                        && !self.model.is_kept(ws)
+                        && self.ws_windows(ws).is_empty() =>
+                {
+                    return Some(ws);
+                }
                 Some(_) => continue,
-                None => return self.create_ws(m, name),
+                None => return self.create_ws(m, &name),
             }
         }
         None
     }
 
+    /// The workspace called `name`, wherever it is, or a new one on `m`
+    /// (not kept: it goes when left empty).
     fn create_ws(&mut self, m: MonitorId, name: &str) -> Option<WorkspaceId> {
         let layout = self.cfg.layout.default;
         self.model.resolve(
@@ -2457,6 +2803,173 @@ impl<P: Platform> Reactor<P> {
             false,
             &mut creator(&mut self.tree, &mut self.workspaces, layout),
         )
+    }
+
+    /// A new workspace called `name` on `m`, hidden; refused when the name
+    /// is taken or is not a name.
+    fn new_ws(&mut self, m: MonitorId, name: &str, kept: bool) -> Result<WorkspaceId, String> {
+        let layout = self.cfg.layout.default;
+        let ws = self.model.create(
+            m,
+            name,
+            kept,
+            &mut creator(&mut self.tree, &mut self.workspaces, layout),
+        )?;
+        self.dirty = true;
+        self.status_dirty = true;
+        Ok(ws)
+    }
+
+    /// `workspace-new`: a workspace of its own on `m`, kept, and shown
+    /// there at once. Without a name it is called by the lowest free
+    /// number and the sheet asks for a name (Esc keeps the number).
+    pub(super) fn workspace_new(
+        &mut self,
+        m: MonitorId,
+        name: Option<&str>,
+    ) -> Result<WorkspaceId, String> {
+        let (name, ask) = match name {
+            Some(n) => (n.to_string(), false),
+            None => (self.model.free_number(), true),
+        };
+        let ws = self.new_ws(m, &name, true)?;
+        tracing::info!(workspace = %name, monitor = %self.mon_uuid(m), "workspace made");
+        let sw = self.model.switch(m, ws);
+        self.apply_switch(sw, true);
+        self.pointer_to(m, None);
+        if ask {
+            self.rename_prompt(ws);
+        }
+        Ok(ws)
+    }
+
+    /// Ask on the sheet for `ws`'s name; Enter runs `rename-workspace`.
+    pub(super) fn rename_prompt(&mut self, ws: WorkspaceId) {
+        let name = self.ws_name(ws).to_string();
+        let mon = self
+            .monitors
+            .get(self.ws_monitor(ws))
+            .map(|m| m.info.name.clone())
+            .unwrap_or_default();
+        self.prompt_show(
+            &format!("Name workspace {name}"),
+            &format!(
+                "on {mon}: one word, no two workspaces alike (space types -); Esc keeps {name}"
+            ),
+            &["rename-workspace", &name],
+            true,
+        );
+    }
+
+    /// Call `ws` `to` from now on; a workspace you name is kept.
+    pub(super) fn workspace_rename(&mut self, ws: WorkspaceId, to: &str) -> Result<String, String> {
+        let from = self.ws_name(ws).to_string();
+        self.model.rename(ws, to)?;
+        self.model.set_kept(ws, true);
+        if let Some(w) = self.workspaces.get_mut(ws) {
+            w.name = to.to_string();
+        }
+        self.status_dirty = true;
+        self.dirty = true;
+        if from == to {
+            return Ok(format!("workspace {to} is kept"));
+        }
+        tracing::info!(from = %from, to = %to, "workspace renamed");
+        if self.model.is_visible(ws) {
+            // The name a status bar shows for that monitor changed.
+            let monitor = self.mon_uuid(self.ws_monitor(ws));
+            self.emit(IpcEvent::WorkspaceChanged {
+                monitor,
+                workspace: to.to_string(),
+                prev: Some(from.clone()),
+            });
+        }
+        Ok(format!("workspace {from} is now {to}"))
+    }
+
+    /// Delete `ws`, which must hold no window: one with windows is
+    /// refused (move or close them first), and so is a monitor's only
+    /// workspace. A shown one gives its monitor back to the workspace
+    /// shown before it there, else the first other one.
+    pub(super) fn workspace_delete(&mut self, ws: WorkspaceId) -> Result<String, String> {
+        let name = self.ws_name(ws).to_string();
+        let n = self.wins.values().filter(|m| m.ws == ws).count();
+        match n {
+            0 => {}
+            1 => return Err(format!("{name} has a window; move or close it first")),
+            n => return Err(format!("{name} has {n} windows; move or close them first")),
+        }
+        if self.restore.as_ref().is_some_and(|s| s.holds(ws)) {
+            return Err(format!(
+                "{name} is waiting for windows a restore is bringing back"
+            ));
+        }
+        let m = self.ws_monitor(ws);
+        if self.model.is_visible(ws) {
+            let other = self
+                .model
+                .back_and_forth(m)
+                .or_else(|| self.model.workspaces_on(m).into_iter().find(|&o| o != ws));
+            let Some(other) = other else {
+                let mon = self
+                    .monitors
+                    .get(m)
+                    .map(|m| m.info.name.clone())
+                    .unwrap_or_default();
+                return Err(format!("{name} is the only workspace on {mon}"));
+            };
+            let sw = self.model.switch(m, other);
+            let focus = m == self.focused_monitor;
+            self.apply_switch(sw, focus);
+        }
+        self.model.remove(ws);
+        if let Some(w) = self.workspaces.remove(ws) {
+            self.tree.remove_root(w.root);
+        }
+        tracing::info!(workspace = %name, "workspace deleted");
+        self.status_dirty = true;
+        self.dirty = true;
+        Ok(format!("deleted workspace {name}"))
+    }
+
+    /// Show `ws` on its monitor, focus what it had focused, and bring the
+    /// pointer along: a pick on the overview, as a letter brings a window.
+    fn show_ws_by_key(&mut self, ws: WorkspaceId) {
+        let sw = self.model.switch(self.focused_monitor, ws);
+        if sw.noop {
+            self.focus_ws(ws);
+        } else {
+            self.apply_switch(sw, true);
+        }
+        let m = self.ws_monitor(ws);
+        self.pointer_to(m, None);
+    }
+
+    /// The first rule (the user's, then the built-ins) that matches.
+    fn rule_for(
+        &self,
+        bundle: Option<&str>,
+        app: &str,
+        title: &str,
+    ) -> Option<&tatami_config::Rule> {
+        self.cfg.rules_in_effect().find(|r| {
+            r.app_id
+                .as_ref()
+                .is_none_or(|id| bundle == Some(id.as_str()))
+                && r.app_name_regex.as_ref().is_none_or(|p| text_match(p, app))
+                && r.title_regex.as_ref().is_none_or(|p| text_match(p, title))
+        })
+    }
+
+    /// Where a rule sends window `id`: the workspace its rule names, when
+    /// one of that name exists. A rule never makes a workspace.
+    fn rule_workspace(&self, id: WindowId) -> Option<WorkspaceId> {
+        let w = &self.wins.get(id)?.w;
+        let name = self
+            .rule_for(w.bundle_id.as_deref(), &w.app_name, &w.title)?
+            .workspace
+            .as_deref()?;
+        self.model.find(name)
     }
 
     // ---- monitors ----------------------------------------------------------
@@ -2509,14 +3022,14 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Read `screens()`, match by uuid, add new monitors, drop vanished ones
-    /// (their workspaces move to a remaining monitor, merging on clashes).
-    /// Returns the monitors where a merge put tiles from two workspaces
-    /// into one (`spread_monitor`).
+    /// (their workspaces move, whole and hidden, to a remaining monitor;
+    /// names are unique, so nothing merges). Returns the monitors that
+    /// took in a workspace with tiles (`spread_monitor`).
     fn sync_screens(&mut self, screens: Vec<MonitorInfo>) -> Vec<MonitorId> {
-        let mut piled = Vec::new();
+        let mut received = Vec::new();
         if screens.is_empty() {
             // Display sleep or a reconfiguration in flight; keep what we have.
-            return piled;
+            return received;
         }
         let mut added = Vec::new();
         let mut seen = Vec::with_capacity(screens.len());
@@ -2572,24 +3085,22 @@ impl<P: Platform> Reactor<P> {
         // which at home is the laptop's own. Any left over fold there.
         let fallback = self.order[0];
         for (i, (_, id)) in gone.into_iter().enumerate() {
-            let into = arrived.get(i).copied().unwrap_or(fallback);
-            for rh in self.model.remove_monitor(id, into) {
-                match rh.merge_into {
-                    Some(into) => {
-                        if self.has_tiles(rh.ws) && self.has_tiles(into) {
-                            let m = self.ws_monitor(into);
-                            if !piled.contains(&m) {
-                                piled.push(m);
-                            }
-                        }
-                        self.merge_ws(rh.ws, into);
-                    }
-                    None => {
-                        if let Some(w) = self.workspaces.get_mut(rh.ws) {
-                            w.monitor = fallback;
-                        }
-                    }
+            let paired = arrived.get(i).copied();
+            let into = paired.unwrap_or(fallback);
+            let shown = self.model.visible_on(id);
+            for ws in self.model.remove_monitor(id, into) {
+                if let Some(w) = self.workspaces.get_mut(ws) {
+                    w.monitor = into;
                 }
+                if self.has_tiles(ws) && !received.contains(&into) {
+                    received.push(into);
+                }
+            }
+            // A monitor that took another's place shows what that one
+            // showed, in place of the empty workspace it arrived with
+            // (gone with the next gc); the relayout below parks and shows.
+            if let (Some(to), Some(ws)) = (paired, shown) {
+                let _ = self.model.switch(to, ws);
             }
         }
         if !self.monitors.contains_key(self.focused_monitor) {
@@ -2600,7 +3111,7 @@ impl<P: Platform> Reactor<P> {
                 .find(|&m| self.monitors[m].info.is_main)
                 .unwrap_or(fallback);
         }
-        piled
+        received
     }
 
     /// `ws` holds at least one tiled window.
@@ -2661,25 +3172,36 @@ impl<P: Platform> Reactor<P> {
                 self.leave_fullscreen(id);
             }
         }
-        // Fewer monitors: what the ones that left showed folds into the
-        // rest, same-named workspaces merging, and a laptop on its own
-        // then showed three monitors' tiles in one workspace, too small
-        // to use. Where a merge piled tiles together they go one per
-        // workspace instead, saved desk or not: a saved one's restore
-        // then puts back the windows it knows and spreads the rest the
-        // same way (`spread`), and if the daemon has no file after all
-        // nothing is left piled.
+        // Fewer monitors: the workspaces of the ones that left move to the
+        // rest whole (names are unique; nothing merges), and a laptop on
+        // its own would show a big monitor's row of tiles squeezed onto
+        // its screen. Where tiles arrived, the tiles of every workspace
+        // tatami made on its own go one per workspace instead, saved desk
+        // or not; a workspace made or named by hand stays whole (its
+        // windows are together on purpose: a rule's, the user's). A
+        // saved desk's restore then puts back the windows it knows and
+        // spreads the rest the same way (`spread`).
         let spread = changing
             && screens.len() < self.monitors.len()
             && self.cfg.desks.fewer_monitors == tatami_config::FewerMonitors::Spread;
-        let piled = self.sync_screens(screens);
+        let received = self.sync_screens(screens);
         let mut spread_on = Vec::new();
         if spread {
-            for m in piled {
+            for m in received {
                 let n = self.spread_monitor(m);
                 tracing::info!(monitor = %self.mon_uuid(m), windows = n, "screens: spread the folded tiles");
                 spread_on.push(m);
             }
+        }
+        // The window you were in came along hidden: its workspace is the
+        // one shown, so the keys and your eyes are on the same window.
+        if let Some(ws) = self.focused.and_then(|f| self.wins.get(f)).map(|m| m.ws)
+            && !self.model.is_visible(ws)
+            && self.enabled
+        {
+            let m = self.ws_monitor(ws);
+            let sw = self.model.switch(m, ws);
+            self.apply_switch(sw, false);
         }
         // A desk never saved has nothing for the daemon to hand back; it
         // starts the way the config says a window should.
@@ -2733,16 +3255,21 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
-    /// No workspace on `m` keeps more than one tile: each extra goes to a
-    /// free workspace of its own, the one focused there (else the first)
-    /// staying. When the extras outnumber the free workspaces, every tile
-    /// on `m` is grouped by app instead, one app per workspace. Floating
-    /// windows stay. The focused window's workspace is shown. Returns how
-    /// many tiles moved. Does not lay out the workspaces that kept theirs.
+    /// No workspace tatami made on `m` keeps more than one tile: each
+    /// extra goes to a free workspace of its own, the one focused there
+    /// (else the first) staying. When the extras outnumber the free
+    /// workspaces, every such tile on `m` is grouped by app instead, one
+    /// app per workspace. Floating windows stay, and so does every window
+    /// of a workspace made or named by hand. The focused window's
+    /// workspace is shown. Returns how many tiles moved. Does not lay out
+    /// the workspaces that kept theirs.
     fn spread_monitor(&mut self, m: MonitorId) -> usize {
         let mut extras = Vec::new();
         let mut all = Vec::new();
         for ws in self.model.workspaces_on(m) {
+            if self.model.is_kept(ws) {
+                continue;
+            }
             let tiles: Vec<WindowId> = self
                 .ws_windows(ws)
                 .into_iter()
@@ -2814,7 +3341,11 @@ impl<P: Platform> Reactor<P> {
             by_app.into_iter().map(|g| g.1).collect()
         };
         for group in groups {
-            let to = self.free_workspace(m, &ids).or_else(|| self.visible_ws(m));
+            // Past the free ones, the visible one; never into a workspace
+            // made or named by hand, which holds what it holds on purpose.
+            let to = self
+                .free_workspace(m, &ids)
+                .or_else(|| self.visible_ws(m).filter(|&v| !self.model.is_kept(v)));
             for id in group {
                 // Never left out of every tree: with no workspace to go
                 // to, back to the one it came from.
@@ -2832,7 +3363,8 @@ impl<P: Platform> Reactor<P> {
         let Some(w) = self.workspaces.get(ws) else {
             return false;
         };
-        self.tree.children(w.root).is_empty()
+        !self.model.is_kept(ws)
+            && self.tree.children(w.root).is_empty()
             && w.floating.is_empty()
             && !self.restore.as_ref().is_some_and(|s| s.holds(ws))
             && !self
@@ -2841,26 +3373,23 @@ impl<P: Platform> Reactor<P> {
                 .any(|(id, m)| m.ws == ws && !moving.contains(&id))
     }
 
-    /// How many configured workspace names on `m` are free (`ws_free`) or
-    /// not created yet.
+    /// How many of `auto_names` are free on `m` (`ws_free`) or not taken
+    /// by any workspace yet.
     fn free_names(&self, m: MonitorId, moving: &[WindowId]) -> usize {
-        self.cfg
-            .workspaces
-            .names
+        self.auto_names()
             .iter()
-            .filter(|name| match self.model.find(m, name) {
+            .filter(|name| match self.model.find(name) {
                 Some(ws) => self.ws_monitor(ws) == m && self.ws_free(ws, moving),
                 None => true,
             })
             .count()
     }
 
-    /// The lowest configured name on `m` that is free (`ws_free`),
-    /// created when it does not exist yet.
+    /// The first of `auto_names` that is free on `m` (`ws_free`), made
+    /// when no workspace has the name yet.
     fn free_workspace(&mut self, m: MonitorId, moving: &[WindowId]) -> Option<WorkspaceId> {
-        let names = self.cfg.workspaces.names.clone();
-        for name in &names {
-            match self.model.find(m, name) {
+        for name in &self.auto_names() {
+            match self.model.find(name) {
                 Some(ws) if self.ws_monitor(ws) == m && self.ws_free(ws, moving) => {
                     return Some(ws);
                 }
@@ -2892,9 +3421,13 @@ impl<P: Platform> Reactor<P> {
                 continue;
             }
             // Apps in order of first appearance, each with its windows.
+            // A workspace made or named by hand keeps what it holds.
             let mut groups: Vec<(String, Vec<WindowId>)> = Vec::new();
             let mut tidy = true;
             for ws in self.model.workspaces_on(m) {
+                if self.model.is_kept(ws) {
+                    continue;
+                }
                 let mut apps_here: Vec<String> = Vec::new();
                 for id in self.ws_windows(ws) {
                     if self.wins[id].leaf.is_none() {
@@ -2925,7 +3458,15 @@ impl<P: Platform> Reactor<P> {
             }
             let mut show = None;
             for (_, ids) in groups {
-                let Some(ws) = self.own_workspace(m).or_else(|| self.visible_ws(m)) else {
+                let Some(ws) = self
+                    .own_workspace(m)
+                    .or_else(|| self.visible_ws(m).filter(|&v| !self.model.is_kept(v)))
+                else {
+                    // Nowhere free: back where each came from.
+                    for id in ids {
+                        let ws = self.wins[id].ws;
+                        self.attach(id, ws, false);
+                    }
                     continue;
                 };
                 for id in ids {
@@ -2941,30 +3482,6 @@ impl<P: Platform> Reactor<P> {
                 let sw = self.model.switch(m, ws);
                 self.apply_switch(sw, false);
             }
-        }
-    }
-
-    /// Move every window of `from` into `into` and drop `from`.
-    fn merge_ws(&mut self, from: WorkspaceId, into: WorkspaceId) {
-        let (Some(f), Some(i)) = (self.workspaces.get(from), self.workspaces.get(into)) else {
-            return;
-        };
-        let (froot, iroot) = (f.root, i.root);
-        for m in self.wins.values_mut() {
-            if m.ws == from {
-                m.ws = into;
-            }
-        }
-        if let Some(fs) = f.fullscreen {
-            self.wins[fs].w.kind = WindowKind::Tiled;
-        }
-        self.tree.move_children(froot, iroot);
-        let floating = std::mem::take(&mut self.workspaces[from].floating);
-        self.workspaces[into].floating.extend(floating);
-        self.tree.remove_root(froot);
-        self.workspaces.remove(from);
-        if let Some(s) = self.restore.as_mut() {
-            s.retarget(from, into);
         }
     }
 
@@ -3614,17 +4131,7 @@ impl<P: Platform> Reactor<P> {
         if info.role != "AXWindow" {
             return None;
         }
-        let rule = self.cfg.rules_in_effect().find(|r| {
-            r.app_id
-                .as_ref()
-                .is_none_or(|id| app.bundle_id.as_deref() == Some(id.as_str()))
-                && r.app_name_regex
-                    .as_ref()
-                    .is_none_or(|p| text_match(p, &app.name))
-                && r.title_regex
-                    .as_ref()
-                    .is_none_or(|p| text_match(p, &info.title))
-        });
+        let rule = self.rule_for(app.bundle_id.as_deref(), &app.name, &info.title);
         if rule.is_some_and(|r| r.ignore) {
             return None;
         }
@@ -3659,10 +4166,15 @@ impl<P: Platform> Reactor<P> {
             return;
         };
         let m = self.monitor_for_rect(&info.frame);
+        // A rule's workspace takes the window when one of that name
+        // exists, wherever it is, quietly: nothing is switched to it. With
+        // no such workspace the window stays where it opened, as if no
+        // rule had named one.
+        let rule_ws = rule_ws.and_then(|n| self.model.find(&n));
         let own = kind == WindowKind::Tiled
             && rule_ws.is_none()
             && self.cfg.workspaces.new_window == tatami_config::NewWindow::OwnWorkspace;
-        let ws = match rule_ws.and_then(|n| self.create_ws(m, &n)) {
+        let ws = match rule_ws {
             Some(ws) => ws,
             None => match (own.then(|| self.own_workspace(m)).flatten())
                 .or_else(|| self.visible_ws(m))
@@ -3700,6 +4212,14 @@ impl<P: Platform> Reactor<P> {
         // in its slot, not on the next empty workspace.
         if self.try_restore_slot(id) {
             return;
+        }
+        // A floating window a rule sent to another monitor's workspace
+        // goes with it, at the same place on that monitor.
+        if kind == WindowKind::Floating
+            && self.ws_monitor(ws) != m
+            && let Err(e) = self.carry_float(id, m, ws)
+        {
+            tracing::debug!("rule placement: {e}");
         }
         self.attach(id, ws, fresh);
         // A fresh window on its own workspace: show it, like the app
@@ -4140,21 +4660,13 @@ impl<P: Platform> Reactor<P> {
 
     // ---- workspaces ------------------------------------------------------------
 
-    /// Act on a `Switch`: merge, park the hidden, lay out the shown, focus
-    /// the target (when `focus`), broadcast, gc.
+    /// Act on a `Switch`: park the hidden, lay out the shown, focus the
+    /// target (when `focus`), broadcast, gc.
     fn apply_switch(&mut self, sw: Switch, focus: bool) {
         if sw.noop {
             return;
         }
         let prev = sw.hide.first().map(|&w| self.ws_name(w).to_string());
-        if let Some(into) = sw.merge_into {
-            self.merge_ws(sw.target, into);
-            // `into` may already be visible, so not in `show`; it still
-            // gained windows.
-            if !sw.show.contains(&into) {
-                self.relayout(into);
-            }
-        }
         for &h in &sw.hide {
             self.relayout(h);
         }
@@ -4165,9 +4677,8 @@ impl<P: Platform> Reactor<P> {
             self.relayout(s);
         }
         self.focused_monitor = sw.focus_monitor;
-        let target = sw.merge_into.unwrap_or(sw.target);
         if focus {
-            self.focus_ws(target);
+            self.focus_ws(sw.target);
         }
         let workspace = self
             .visible_ws(sw.focus_monitor)

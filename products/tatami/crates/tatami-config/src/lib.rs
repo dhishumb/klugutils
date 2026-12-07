@@ -233,19 +233,24 @@ pub enum NewWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceModel {
-    /// Each monitor has its own set of workspaces (`1` on every screen).
+    /// Each monitor has workspaces of its own, one to start with, each
+    /// with a name no other workspace has.
     #[default]
     PerMonitor,
     /// One global set shown on whichever monitor, AeroSpace's model.
     Shared,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Workspaces {
     pub model: WorkspaceModel,
+    /// Names for the workspaces tatami makes on its own (a monitor's
+    /// first, an unplug's spread, `own-workspace`), in this order, and
+    /// the order lists show them in; past them, the lowest free number.
+    /// Empty by default: workspaces are made and named by hand.
     pub names: Vec<String>,
-    /// Never garbage-collected when empty.
+    /// Kept when empty, as a workspace you made or named is.
     pub persistent: Vec<String>,
     /// `tile` (default) or `own-workspace`.
     pub new_window: NewWindow,
@@ -257,18 +262,6 @@ pub struct Workspaces {
         deserialize_with = "de_assignments"
     )]
     pub monitor_force_assignment: BTreeMap<String, Vec<String>>,
-}
-
-impl Default for Workspaces {
-    fn default() -> Self {
-        Workspaces {
-            model: WorkspaceModel::default(),
-            names: (1..=9).map(|n| n.to_string()).collect(),
-            persistent: Vec::new(),
-            new_window: NewWindow::default(),
-            monitor_force_assignment: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -345,14 +338,14 @@ pub struct Desks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FewerMonitors {
-    /// Its workspaces fold into the remaining monitor's, and where that
-    /// piled tiles together they go one per workspace (by app when there
-    /// are more windows than workspaces); windows a saved desk does not
-    /// know go to free workspaces too.
+    /// Its workspaces move, whole and hidden, to a remaining monitor, and
+    /// the tiles of every workspace there that tatami made on its own go
+    /// one per workspace (by app when there are more windows than
+    /// workspaces); windows a saved desk does not know go to free
+    /// workspaces too. A workspace you made or named stays whole.
     #[default]
     Spread,
-    /// Fold only: same-named workspaces merge and their tiles share the
-    /// screen, as before this option existed.
+    /// Move only: each workspace keeps its tiles together.
     Keep,
 }
 
@@ -408,7 +401,10 @@ impl Default for Info {
 
 /// `[[rules]]`: AeroSpace's on-window-detected, flattened. Every matcher
 /// given must match; the first matching rule wins. Regexes are kept as
-/// text here and compiled by whoever matches windows.
+/// text here and compiled by whoever matches windows. `app_id` is the
+/// bundle id on macOS and the `WM_CLASS` class on X11. `workspace` names
+/// a workspace a new window of the app goes to, quietly, when one of that
+/// name exists; it never makes one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Rule {
@@ -462,6 +458,16 @@ impl Config {
             ));
             false
         });
+        for r in &cfg.rules {
+            if let Some(n) = &r.workspace
+                && let Err(e) = tatami_protocol::check_workspace_name(n)
+            {
+                warnings.push(format!(
+                    "{}: [[rules]] workspace {e}, so no workspace can have it",
+                    path.display()
+                ));
+            }
+        }
         for w in &warnings {
             tracing::warn!("{w}");
         }
@@ -606,7 +612,10 @@ mod tests {
         assert_eq!(cfg.layout.attach, Attach::Stack);
         assert_eq!(cfg.workspaces.new_window, NewWindow::Tile);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
-        assert_eq!(cfg.workspaces.names.len(), 9);
+        assert!(
+            cfg.workspaces.names.is_empty(),
+            "no numbered set: one workspace per monitor, more by hand"
+        );
         assert!(cfg.restore.enabled && cfg.restore.launch_apps);
         assert_eq!(cfg.desks.fewer_monitors, FewerMonitors::Spread);
         assert_eq!(
@@ -755,6 +764,22 @@ preset = "tatami"
     }
 
     #[test]
+    fn a_rule_ties_an_app_to_a_workspace_by_name() {
+        let cfg = parse(
+            "[[rules]]\napp_id = \"com.google.Chrome\"\nworkspace = \"web\"\n\
+             [[rules]]\napp_id = \"google-chrome\"\nworkspace = \"my web\"\n",
+        );
+        assert_eq!(
+            cfg.rules.len(),
+            2,
+            "a rule with a bad name is kept, and said"
+        );
+        assert_eq!(cfg.rules[0].workspace.as_deref(), Some("web"));
+        assert_eq!(cfg.warnings.len(), 1, "{:#?}", cfg.warnings);
+        assert!(cfg.warnings[0].contains("no spaces"), "{:#?}", cfg.warnings);
+    }
+
+    #[test]
     fn the_preset_loads_clean_and_every_mode_it_names_exists() {
         let (km, warnings) = preset();
         assert!(warnings.is_empty(), "{warnings:#?}");
@@ -801,19 +826,39 @@ preset = "tatami"
             km.lookup_direct(&c("alt+shift+l")),
             Some(&[Action::Move { dir: Dir::Right }][..])
         );
-        assert_eq!(km.lookup_direct(&c("alt+3")), Some(&[ws("3")][..]));
+        // Named workspaces: no numbered chords; the overview and Pluck
+        // switch, alt+shift+n makes one.
+        for n in 1..=9 {
+            for chord in [format!("alt+{n}"), format!("alt+shift+{n}")] {
+                assert!(km.lookup_direct(&c(&chord)).is_none(), "{chord}");
+            }
+            let key = n.to_string();
+            assert!(km.lookup_mode("workspaces", &c(&key)).is_none(), "w {n}");
+            assert!(km.lookup_mode("move", &c(&key)).is_none(), "m {n}");
+        }
         assert_eq!(
-            km.lookup_direct(&c("alt+shift+3")),
+            km.lookup_direct(&c("alt+shift+n")),
+            Some(&[Action::WorkspaceNew(None)][..])
+        );
+        assert_eq!(
+            km.lookup_mode("workspaces", &c("c")),
+            Some(&[Action::WorkspaceNew(None), Action::Normal][..])
+        );
+        assert_eq!(
+            km.lookup_mode("workspaces", &c("r")),
             Some(
                 &[
-                    Action::MoveNodeToWorkspace {
-                        target: WorkspaceTarget::Name("3".into()),
-                        focus_follows: false,
-                        wrap: false
+                    Action::RenameWorkspace {
+                        from: None,
+                        to: None
                     },
-                    ws("3")
+                    Action::Normal
                 ][..]
             )
+        );
+        assert_eq!(
+            km.lookup_mode("workspaces", &c("d")),
+            Some(&[Action::DeleteWorkspace(None), Action::Normal][..])
         );
         assert_eq!(km.lookup_direct(&c("alt+/")), Some(&[Action::Help][..]));
         assert!(
@@ -821,8 +866,16 @@ preset = "tatami"
             "apps keep alt+enter"
         );
         assert_eq!(
-            km.lookup_mode("workspaces", &c("3")),
-            Some(&[ws("3"), Action::Normal][..])
+            km.lookup_mode("workspaces", &c("l")),
+            Some(
+                &[
+                    Action::Workspace {
+                        target: WorkspaceTarget::Next,
+                        wrap: false
+                    },
+                    Action::Normal
+                ][..]
+            )
         );
         assert_eq!(
             km.lookup_mode("move", &c("shift+h")),
@@ -891,8 +944,8 @@ preset = "tatami"
                 .unwrap_or_else(|| panic!("{k} in {top:#?}"))
         };
         assert_eq!(row("h").desc, "focus left");
-        assert_eq!(row("1-9").desc, "workspace 1-9");
-        assert_eq!(row("shift+1-9").desc, "move-node-to-workspace 1-9");
+        assert!(top.iter().all(|e| !e.key.contains("1-9")), "{top:#?}");
+        assert_eq!(row("N").desc, "workspace-new");
         assert_eq!(
             (row("w").desc.as_str(), row("w").prefix),
             ("+workspaces", true)

@@ -108,10 +108,11 @@ short-lived clients that talk to it over a private Unix socket
   the footer, and `Ctrl+Shift+e` to open it in Kludge (or `$EDITOR`)
   with every save coming back.
 - **Tatami windows** — with the [Tatami](https://github.com/dhishumb/tatami)
-  tiler installed, the **Tatami** source lists every window on every
-  monitor and workspace, like its `Alt+o` overview: `Enter` focuses,
-  `Ctrl+1`–`Ctrl+9` sends to a workspace, `Ctrl+Backspace` closes. An
-  optional hotkey (off by default) opens it directly.
+  tiler installed, the **Tatami** source lists every workspace by name on
+  every monitor with its windows under it, like its `Alt+o` overview:
+  `Enter` shows a workspace or focuses a window, `Ctrl+m` moves a window
+  to a workspace picked by name, `Ctrl+Backspace` closes. An optional
+  hotkey (off by default) opens it directly.
 - **Containers** — with Podman or Docker installed, the **Containers**
   source lists the running containers (newest first) and a running
   Podman machine. `Enter` opens a shell inside the container in a
@@ -491,7 +492,7 @@ command line.
 | `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |
 | `Ctrl+Enter` · `Esc` | note editor | Save and close (`Esc` from the Notes list: save and back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+n` · `Ctrl+Backspace` | Notes | Open · paste the body · new · delete |
-| `Enter` · `Ctrl+1`–`Ctrl+9` · `Ctrl+Backspace` | Tatami | Focus · send to workspace N · close the window |
+| `Enter` · `Ctrl+m` · `Ctrl+Backspace` | Tatami | Show the workspace or focus the window · move the window to a workspace by name · close the window |
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |

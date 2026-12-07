@@ -1385,8 +1385,9 @@ Next steps:
                      the session. docs/USER_GUIDE.md ("Linux") has a loop
                      that falls back to dwm.
   - Try it first:    scripts/nested-x11.sh runs it in a window (Xephyr).
-  - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+1..9
-                     workspaces, alt+f fullscreen, alt+t float, alt+i info.
+  - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+o the
+                     workspaces by name (Enter switches), alt+shift+n a new
+                     one, alt+f fullscreen, alt+t float, alt+i info.
                      Hold Alt for the key sheet. Alt and the left button
                      drag a window, Alt and the right button resize it.
   - All keys:        tatami keymap
@@ -1448,10 +1449,11 @@ Next steps:
   - Accessibility:   if macOS asked, switch $GRANTEE on in System Settings →
                      Privacy & Security → Accessibility; the daemon notices
                      by itself. \`tatami ping\` reports it.
-  - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+1..9
-                     workspaces, alt+f fullscreen, alt+t float. Hold Alt
-                     for the key sheet. Everything acts on the monitor
-                     under the mouse.
+  - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+o the
+                     workspaces by name (Enter switches), alt+shift+n a new
+                     one, alt+f fullscreen, alt+t float. Hold Alt for the
+                     key sheet. Everything acts on the monitor under the
+                     mouse.
   - All keys:        tatami keymap
   - Config:          $CONFIG_FILE    (hot-reloaded; every option is in
                      it, commented; \`tatami edit-config\` or the menu opens it)

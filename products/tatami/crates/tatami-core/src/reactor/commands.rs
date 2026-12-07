@@ -96,6 +96,7 @@ impl<P: Platform> Reactor<P> {
             Action::Fullscreen(t) => self.cmd_fullscreen(*t),
             Action::Workspace { target, wrap } => {
                 let ws = self.resolve_ws(target, *wrap)?;
+                let before = self.focused_monitor;
                 let sw = self.model.switch(self.focused_monitor, ws);
                 // The workspace is already shown, but behind the native
                 // fullscreen window in front: raising its window brings
@@ -105,6 +106,11 @@ impl<P: Platform> Reactor<P> {
                     self.focus_ws(ws);
                 }
                 self.apply_switch(sw, true);
+                // A name can live on another monitor (Pluck, the menu):
+                // the pointer goes along, so the next chord acts there.
+                if self.focused_monitor != before {
+                    self.pointer_to(self.focused_monitor, None);
+                }
                 ok()
             }
             Action::WorkspaceBackAndForth => {
@@ -167,6 +173,49 @@ impl<P: Platform> Reactor<P> {
                 };
                 self.apply_switch(sw, true);
                 ok()
+            }
+            Action::WorkspaceNew(name) => {
+                let m = self.focused_monitor;
+                let ws = self.workspace_new(m, name.as_deref())?;
+                let mon = self
+                    .monitors
+                    .get(m)
+                    .map(|m| m.info.name.clone())
+                    .unwrap_or_default();
+                Ok(Reply::text(format!(
+                    "workspace {} on {mon}",
+                    self.ws_name(ws)
+                )))
+            }
+            Action::RenameWorkspace { from, to } => {
+                let ws = match from {
+                    Some(n) => self
+                        .model
+                        .find(n)
+                        .ok_or_else(|| format!("no workspace called {n}"))?,
+                    None => self
+                        .visible_ws(self.focused_monitor)
+                        .ok_or("no workspace on the focused monitor")?,
+                };
+                match to {
+                    Some(to) => Ok(Reply::text(self.workspace_rename(ws, to)?)),
+                    None => {
+                        self.rename_prompt(ws);
+                        ok()
+                    }
+                }
+            }
+            Action::DeleteWorkspace(name) => {
+                let ws = match name {
+                    Some(n) => self
+                        .model
+                        .find(n)
+                        .ok_or_else(|| format!("no workspace called {n}"))?,
+                    None => self
+                        .visible_ws(self.focused_monitor)
+                        .ok_or("no workspace on the focused monitor")?,
+                };
+                Ok(Reply::text(self.workspace_delete(ws)?))
             }
             Action::FocusMonitor { target, wrap } => {
                 let m = self.resolve_monitor(target, *wrap)?;
@@ -351,6 +400,7 @@ impl<P: Platform> Reactor<P> {
                     "Save profile as",
                     "type a name, letters, digits, - and _; a profile of that name is replaced",
                     &["profile", "save"],
+                    false,
                 );
                 ok()
             }
@@ -535,7 +585,16 @@ impl<P: Platform> Reactor<P> {
         found.ok_or_else(|| "no such monitor".to_string())
     }
 
+    /// The workspace a target names, made (not kept) on the focused
+    /// monitor when no workspace has the name: `workspace 3` in a config
+    /// from before named workspaces still reaches the `3` its layout was
+    /// migrated into.
     fn resolve_ws(&mut self, t: &WorkspaceTarget, wrap: bool) -> Result<WorkspaceId, String> {
+        if let WorkspaceTarget::Name(n) = t
+            && self.model.find(n).is_none()
+        {
+            tatami_protocol::check_workspace_name(n)?;
+        }
         let layout = self.cfg.layout.default;
         self.model
             .resolve(
@@ -646,24 +705,7 @@ impl<P: Platform> Reactor<P> {
         let next = self.detach(id);
         let (fm, tm) = (self.ws_monitor(from), self.ws_monitor(to));
         if self.wins[id].w.kind == WindowKind::Floating && fm != tm {
-            // Keep the offset from the monitor's corner.
-            let (Some(a), Some(b)) = (self.monitors.get(fm), self.monitors.get(tm)) else {
-                return Err("monitor vanished".to_string());
-            };
-            let (a, b) = (a.info.frame, b.info.visible);
-            let m = &mut self.wins[id];
-            let base = m.float_frame.unwrap_or(m.w.expected.unwrap_or(m.w.frame));
-            let moved = fit_into(
-                Rect::new(base.x - a.x + b.x, base.y - a.y + b.y, base.w, base.h),
-                &b,
-            );
-            if m.float_frame.is_some() {
-                m.float_frame = Some(moved);
-            } else if self.model.is_visible(to) {
-                self.request_frame(id, moved);
-            } else {
-                self.wins[id].float_frame = Some(moved);
-            }
+            self.carry_float(id, fm, to)?;
         }
         self.attach(id, to, true);
         self.relayout(from);
@@ -679,6 +721,36 @@ impl<P: Platform> Reactor<P> {
         self.dirty = true;
         self.gc();
         ok()
+    }
+
+    /// A floating window going from monitor `fm` to workspace `to` on
+    /// another: the same offset from the monitor's corner, fitted to the
+    /// new one; written now when `to` shows, else kept for its showing.
+    pub(super) fn carry_float(
+        &mut self,
+        id: WindowId,
+        fm: MonitorId,
+        to: WorkspaceId,
+    ) -> Result<(), String> {
+        let tm = self.ws_monitor(to);
+        let (Some(a), Some(b)) = (self.monitors.get(fm), self.monitors.get(tm)) else {
+            return Err("monitor vanished".to_string());
+        };
+        let (a, b) = (a.info.frame, b.info.visible);
+        let m = &mut self.wins[id];
+        let base = m.float_frame.unwrap_or(m.w.expected.unwrap_or(m.w.frame));
+        let moved = fit_into(
+            Rect::new(base.x - a.x + b.x, base.y - a.y + b.y, base.w, base.h),
+            &b,
+        );
+        if m.float_frame.is_some() {
+            m.float_frame = Some(moved);
+        } else if self.model.is_visible(to) {
+            self.request_frame(id, moved);
+        } else {
+            self.wins[id].float_frame = Some(moved);
+        }
+        Ok(())
     }
 
     /// A window on a fullscreen Space of its own cannot be on a workspace,
@@ -958,18 +1030,21 @@ impl<P: Platform> Reactor<P> {
                     continue;
                 }
                 let name = self.ws_name(ws);
+                let kept = self.model.is_kept(ws);
                 if as_json {
                     rows.push(json!({
                         "name": name, "monitor": self.monitors[m].info.uuid,
+                        "monitor_name": self.monitors[m].info.name,
                         "monitor_index": i + 1, "visible": visible, "focused": focused,
-                        "windows": n,
+                        "windows": n, "kept": kept,
                     }));
                 } else {
                     text.push_str(&format!(
-                        "{name} monitor={} windows={n}{}{}\n",
+                        "{name} monitor={} windows={n}{}{}{}\n",
                         i + 1,
                         if visible { " visible" } else { "" },
-                        if focused { " focused" } else { "" }
+                        if focused { " focused" } else { "" },
+                        if kept { " kept" } else { "" }
                     ));
                 }
             }
