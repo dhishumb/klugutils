@@ -6,6 +6,10 @@
 //! - `envfile`: the `.env` text format (import/export only).
 //! - `db`: the SQLite store (settings, projects, apps, env values, runs).
 //! - `detect`: onboarding heuristics that turn a repo path into apps.
+//! - `gitops`: a project's gitops folder → env values per environment.
+//! - `projenv`: onboarding (library, GitHub, gitops), secrets, `local`
+//!   derived from dev, the master list, the env a launch takes from the
+//!   store.
 //! - `launch`: plan, pre-flight, orchestrator (all-or-nothing).
 //! - `debug`: `.vscode/launch.json` attach configs and the editor hook.
 //! - `tui`: the ratatui shell (vendored from sono-tui) and the views.
@@ -20,10 +24,12 @@ pub mod detect;
 pub mod envfile;
 pub mod envops;
 pub mod fake;
+pub mod gitops;
 pub mod launch;
 pub mod lint;
 pub mod logs;
 pub mod model;
 pub mod onboard;
+pub mod projenv;
 pub mod tui;
 pub mod work;

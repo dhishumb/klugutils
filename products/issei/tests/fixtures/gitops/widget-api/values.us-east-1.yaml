@@ -1,0 +1,5 @@
+# Region files are not read: their values must not appear anywhere.
+widget:
+  config:
+    environmentVars:
+      WIDGET_REGION_ONLY: east-1

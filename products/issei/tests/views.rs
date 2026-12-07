@@ -847,7 +847,9 @@ mod browse {
         let (_d, ws) = workspace();
         let bus: EventBus<Msg> = EventBus::new();
         let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
-        // Down to mixed-mono (entries are sorted: locust, mixed-mono, …).
+        // Down to mixed-mono (entries are sorted: gitops, locust,
+        // mixed-mono, …).
+        v.on_key(key('j'));
         v.on_key(key('j'));
         v.on_key(key('l'));
         let text = frame(&mut v, 200, 24);
@@ -1475,7 +1477,7 @@ fn settings_mask_the_jira_token() {
     let bus: EventBus<Msg> = EventBus::new();
     ws.borrow_mut().cfg.work.jira_token = "sekrit-token".into();
     let mut v = SettingsView::new(ws.clone(), bus.sender());
-    let text = frame(&mut v, 140, 40);
+    let text = frame(&mut v, 140, 50);
     assert!(text.contains("work: jira token"), "{text}");
     assert!(!text.contains("sekrit"), "{text}");
     assert!(text.contains("••••"), "{text}");
@@ -1488,7 +1490,7 @@ fn settings_are_grouped_and_scroll_to_the_cursor() {
     let (_d, ws) = workspace();
     let bus: EventBus<Msg> = EventBus::new();
     let mut v = SettingsView::new(ws.clone(), bus.sender());
-    let text = frame(&mut v, 160, 72);
+    let text = frame(&mut v, 160, 84);
     for h in [
         "  editor",
         "  debug ports",
@@ -1510,7 +1512,7 @@ fn settings_are_grouped_and_scroll_to_the_cursor() {
         "{text}"
     );
     // Far down the list on a short screen: the row under the cursor is shown.
-    for _ in 0..40 {
+    for _ in 0..47 {
         v.on_key(code(KeyCode::Down));
     }
     let text = frame(&mut v, 160, 12);
@@ -1539,7 +1541,7 @@ fn settings_show_pair_keys_and_hide_pair_secrets() {
         w.cfg.work.token_extra = "aud=x,client_secret=sh".into();
     }
     let mut v = SettingsView::new(ws.clone(), bus.sender());
-    let text = frame(&mut v, 200, 60);
+    let text = frame(&mut v, 200, 70);
     assert!(!text.contains("ghp-real"), "{text}");
     assert!(!text.contains("=sh"), "{text}");
     assert!(text.contains("GH_TOKEN=***"), "{text}");

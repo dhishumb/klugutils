@@ -342,7 +342,10 @@ impl View<Msg> for DashboardView {
                 .block(
                     Block::bordered()
                         .title(Line::from(vec![
-                            Span::raw(format!(" {} {} {} · ", run.project_slug, run.env, run.mode)),
+                            Span::raw(format!(
+                                " {} {} {} · ",
+                                run.project_slug, run.env_label, run.mode
+                            )),
                             Span::styled(
                                 phase.0,
                                 Style::default().fg(phase.1).add_modifier(Modifier::BOLD),
@@ -510,12 +513,13 @@ impl View<Msg> for DashboardView {
                     return KeyOutcome::Consumed;
                 };
                 let cfg = ws.cfg.clone();
-                let state = crate::launch::RunState::new(
+                let mut state = crate::launch::RunState::new(
                     plan.project_slug.clone(),
                     plan.env,
                     plan.mode,
                     cfg.log_lines_per_app,
                 );
+                state.env_label = plan.env_label();
                 engine.launch(plan, cfg);
                 ws.run = Some(state);
                 ws.notice("relaunching");

@@ -1,0 +1,7 @@
+# Invented fixture: a project-level values file with no env values
+# (only the environments carry them here).
+gadget:
+  image:
+    repository: registry.example.test/gadget-web
+  service:
+    port: 8080

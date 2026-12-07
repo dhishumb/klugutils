@@ -114,6 +114,10 @@ pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("ready timeout (s)", "timeouts"),
     ("sample file names", "env store"),
     ("launch PATH", "launch  (apps issei starts)"),
+    (
+        "gitops: values key",
+        "gitops  (onboarding: where a project's env values sit in its gitops folder)",
+    ),
     ("work: jira url", "jira"),
     (
         "work: story api url",
@@ -330,6 +334,101 @@ pub const FIELDS: &[Field] = &[
                 v.parse::<crate::model::EnvPolicy>()?
             };
             c.env_policy = p.to_string();
+            Ok(())
+        },
+    },
+    // ---- gitops (onboarding) ----
+    Field {
+        label: "gitops: values key",
+        kind: Kind::Text,
+        help: "the mapping holding the env values, found at any depth, any case (environmentVars)",
+        get: |c| c.gitops.values_key.clone(),
+        set: |c, v| {
+            let v = v.trim();
+            c.gitops.values_key = if v.is_empty() {
+                crate::config::GitopsConfig::default().values_key
+            } else {
+                v.to_string()
+            };
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: values path",
+        kind: Kind::Text,
+        help: "a dotted path to it (svc.config.environmentVars) when the name finds none or several; empty = by name",
+        get: |c| c.gitops.values_path.clone(),
+        set: |c, v| {
+            c.gitops.values_path = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: envs folder",
+        kind: Kind::Text,
+        help: "the folder with one folder per environment (envs)",
+        get: |c| c.gitops.envs_dir.clone(),
+        set: |c, v| {
+            let v = v.trim();
+            c.gitops.envs_dir = if v.is_empty() {
+                crate::config::GitopsConfig::default().envs_dir
+            } else {
+                v.to_string()
+            };
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: values files",
+        kind: Kind::List,
+        help: "values file names tried in each folder, comma-separated (values.yaml, values.yml)",
+        get: |c| c.gitops.values_files.join(", "),
+        set: |c, v| {
+            let files: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            c.gitops.values_files = if files.is_empty() {
+                crate::config::GitopsConfig::default().values_files
+            } else {
+                files
+            };
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: dev env",
+        kind: Kind::Text,
+        help: "the dev environment; local is derived from it with the app's host and port local (dit)",
+        get: |c| c.gitops.dev_env.clone(),
+        set: |c, v| {
+            let v = v.trim();
+            c.gitops.dev_env = if v.is_empty() {
+                crate::config::GitopsConfig::default().dev_env
+            } else {
+                v.to_string()
+            };
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: qa env",
+        kind: Kind::Text,
+        help: "the environment a launch in qa uses; empty = none",
+        get: |c| c.gitops.qa_env.clone(),
+        set: |c, v| {
+            c.gitops.qa_env = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: prod env",
+        kind: Kind::Text,
+        help: "the environment a launch in prod uses (prod)",
+        get: |c| c.gitops.prod_env.clone(),
+        set: |c, v| {
+            c.gitops.prod_env = v.trim().to_string();
             Ok(())
         },
     },

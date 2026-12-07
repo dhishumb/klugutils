@@ -1,0 +1,16 @@
+# Invented fixture in the shape of a gitops project folder: the base
+# values every environment starts from. Names and hosts are made up.
+widget:
+  image:
+    repository: registry.example.test/widget-api
+    tag: latest
+  config:
+    environmentVars:
+      WIDGET_PORT: '3017'
+      WIDGET_LOG_LEVEL: info
+      WIDGET_RETRY_ON: '502,503,504'
+  resources:
+    limits: {cpu: 500m, memory: 256Mi}
+  probes:
+    - path: /health
+      port: 3017

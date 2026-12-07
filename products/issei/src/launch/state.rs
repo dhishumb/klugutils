@@ -59,6 +59,10 @@ pub struct AppRun {
 pub struct RunState {
     pub project_slug: String,
     pub env: EnvName,
+    /// The env as shown: `env`, or the store environment(s) of a
+    /// project that takes its env from the store
+    /// (`LaunchPlan::env_label`).
+    pub env_label: String,
     pub mode: Mode,
     pub phase: Phase,
     pub apps: Vec<AppRun>,
@@ -74,6 +78,7 @@ impl RunState {
     pub fn new(project_slug: String, env: EnvName, mode: Mode, log_cap: usize) -> Self {
         Self {
             project_slug,
+            env_label: env.to_string(),
             env,
             mode,
             phase: Phase::Starting,

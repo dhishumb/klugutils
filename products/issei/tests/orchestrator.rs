@@ -57,6 +57,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         env_unset: Vec::new(),
         venv: None,
         env_target: dir.join(format!("{id}.env")),
+        env_source: None,
         env_text: format!("APP={id}\n"),
         env_policy: issei::model::EnvPolicy::Replace,
         env_kept: 0,

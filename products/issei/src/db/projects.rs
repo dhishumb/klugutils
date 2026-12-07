@@ -273,6 +273,8 @@ impl Db {
         }
         Db::rename_in_profiles(&tx, slug, &new)?;
         tx.commit()?;
+        // The master list names projects by slug.
+        self.rebuild_master()?;
         Ok(new)
     }
 
@@ -285,6 +287,10 @@ impl Db {
             Db::prune_profiles(&tx, |s, _| s != slug)?;
         }
         tx.commit()?;
+        if n > 0 {
+            // Its env leaves the master list (its rows went with it).
+            self.rebuild_master()?;
+        }
         Ok(n > 0)
     }
 

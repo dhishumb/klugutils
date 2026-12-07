@@ -1,0 +1,348 @@
+//! The onboarding screens driven headlessly: the four-step overlay, the
+//! Env tab's store grid, the Apps tab's summary, the master list in the
+//! store tab, the launch view's env. Each frame is checked, and written
+//! as a text picture to `$ISSEI_PICTURES_DIR/<name>.txt` when that is
+//! set (for a person to look at before a merge).
+//!
+//! Secret values start with `fake-`; no frame may show one.
+
+use std::path::{Path, PathBuf};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use issei::{
+    config::Config,
+    db::Db,
+    detect,
+    projenv::{self, Answers, Target},
+    tui::{
+        EventBus, KeyOutcome, Theme, View,
+        msg::Msg,
+        views::{
+            draft_review::DraftReview, env_grid::EnvGridView, launch::LaunchView,
+            project_detail::ProjectView, settings::SettingsView, sidebar::ProjectTab,
+            store::StoreView,
+        },
+        workspace::{Shared, Workspace},
+    },
+};
+use ratatui::{Terminal, backend::TestBackend};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+fn code(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+
+fn type_str(v: &mut dyn View<Msg>, s: &str) {
+    for c in s.chars() {
+        v.on_key(key(c));
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let p = e.path();
+        let dest = to.join(e.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &dest);
+        } else {
+            std::fs::copy(&p, &dest).unwrap();
+        }
+    }
+}
+
+/// A frame as text, trailing spaces cut; saved as a picture when
+/// `$ISSEI_PICTURES_DIR` is set.
+fn picture(name: &str, view: &mut dyn View<Msg>, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| view.render(f, f.area(), &Theme::default()))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let text = (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !text.contains("fake-"),
+        "{name}: a secret value is on screen"
+    );
+    if let Some(dir) = std::env::var_os("ISSEI_PICTURES_DIR") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.txt")), format!("{text}\n")).unwrap();
+    }
+    text
+}
+
+struct World {
+    _tmp: tempfile::TempDir,
+    tmp: PathBuf,
+    ws: Shared,
+}
+
+/// A store, and a repo `widget-api` (node-single's apps) with a .env.
+fn world() -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap();
+    let repo = path.join("widget-api");
+    copy_dir(&fixture("node-single"), &repo);
+    std::fs::write(
+        repo.join(".env"),
+        "WIDGET_API_TOKEN=fake-token-1\nSHARED_DB_PASSWORD=fake-pw-1\n",
+    )
+    .unwrap();
+    let db = Db::open(&path.join("store")).unwrap();
+    let ws = Workspace::with_db(db).unwrap().shared();
+    World {
+        _tmp: tmp,
+        tmp: path,
+        ws,
+    }
+}
+
+/// Onboard `widget-api` from its gitops fixture (and `gadget-web` too
+/// when `both`), then reload the workspace.
+fn onboarded(w: &World, both: bool) {
+    let cfg = Config::default();
+    let mut ws = w.ws.borrow_mut();
+    let draft = detect::scan(&w.tmp.join("widget-api"), &cfg).unwrap();
+    projenv::onboard(
+        &ws.db,
+        &cfg,
+        Target::New(draft),
+        Answers {
+            gitops: Some(fixture("gitops/widget-api")),
+            ..Answers::default()
+        },
+    )
+    .unwrap();
+    if both {
+        let repo = w.tmp.join("gadget-web");
+        copy_dir(&fixture("node-single"), &repo);
+        std::fs::write(repo.join(".env"), "SHARED_DB_PASSWORD=fake-pw-2\n").unwrap();
+        let draft = detect::scan(&repo, &cfg).unwrap();
+        projenv::onboard(
+            &ws.db,
+            &cfg,
+            Target::New(draft),
+            Answers {
+                gitops: Some(fixture("gitops/gadget-web")),
+                ..Answers::default()
+            },
+        )
+        .unwrap();
+    }
+    ws.reload().unwrap();
+    let i = ws
+        .projects
+        .iter()
+        .position(|p| p.slug == "widget-api")
+        .unwrap();
+    ws.select_project(i);
+}
+
+#[test]
+fn the_onboarding_overlay_asks_library_github_gitops_and_stores() {
+    let w = world();
+    let bus: EventBus<Msg> = EventBus::new();
+    let draft = detect::scan(&w.tmp.join("widget-api"), &Config::default()).unwrap();
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    let text = picture("onboard-1-apps", &mut v, 120, 24);
+    assert!(
+        text.contains("1 apps") && text.contains("2 library?"),
+        "{text}"
+    );
+    assert!(text.contains("web"), "{text}");
+
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("onboard-2-library", &mut v, 120, 24);
+    assert!(text.contains("Is widget-api a library?"), "{text}");
+
+    v.on_key(key('n'));
+    let text = picture("onboard-3-github-none-found", &mut v, 120, 24);
+    assert!(text.contains("No GitHub remote found"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+
+    // A folder that is not a gitops project: nothing stored, the error
+    // says what was looked for and which setting changes it.
+    let bad = w.tmp.join("not-gitops");
+    std::fs::create_dir_all(&bad).unwrap();
+    type_str(&mut v, &bad.display().to_string());
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Consumed
+    ));
+    let text = picture("onboard-4-gitops-error", &mut v, 120, 24);
+    assert!(text.contains("not stored:"), "{text}");
+    assert!(text.contains("gitops-envs-folder"), "{text}");
+    assert!(w.ws.borrow().db.list_projects().unwrap().is_empty());
+
+    // The right folder: stored, and the Apps tab is next.
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_str(&mut v, &fixture("gitops/widget-api").display().to_string());
+    let text = picture("onboard-4-gitops", &mut v, 120, 24);
+    assert!(text.contains("Its folder in the gitops repo"), "{text}");
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Goto(0)
+    ));
+    let ws = w.ws.borrow();
+    let p = ws.db.get_project("widget-api").unwrap().unwrap();
+    assert_eq!(ws.db.project_envs(p.id.unwrap()).unwrap().len(), 4);
+    let n = ws.notice.clone().unwrap_or_default();
+    assert!(
+        n.starts_with(
+            "onboarded `widget-api` · no GitHub · 4 environment(s): dit pac prod xq1 · 2 secret(s)"
+        ),
+        "{n}"
+    );
+}
+
+#[test]
+fn a_folder_with_no_apps_is_a_library_on_enter() {
+    let w = world();
+    let bus: EventBus<Msg> = EventBus::new();
+    let lib = w.tmp.join("tiny-lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let draft = detect::scan(&lib, &Config::default()).unwrap();
+    let mut v = DraftReview::new(draft, w.ws.clone(), bus.sender());
+    let text = picture("onboard-library-no-apps", &mut v, 120, 16);
+    assert!(text.contains("no apps found"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("onboard-library-question", &mut v, 120, 20);
+    assert!(text.contains("Enter = yes."), "{text}");
+    assert!(matches!(
+        v.on_key(code(KeyCode::Enter)),
+        KeyOutcome::Goto(0)
+    ));
+    let ws = w.ws.borrow();
+    let p = ws.db.get_project("tiny-lib").unwrap().unwrap();
+    assert!(ws.db.onboarding(p.id.unwrap()).unwrap().unwrap().library);
+}
+
+#[test]
+fn the_env_tab_shows_the_store_env_read_only_with_secrets_masked() {
+    let w = world();
+    onboarded(&w, false);
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = ProjectTab::new(
+        w.ws.clone(),
+        bus.sender(),
+        Box::new(EnvGridView::new(w.ws.clone(), bus.sender())),
+        false,
+    );
+    w.ws.borrow_mut().side.focus = false;
+    let text = picture("env-tab-store-env", &mut v, 160, 26);
+    assert!(
+        text.contains("env from the store (launches use it)"),
+        "{text}"
+    );
+    assert!(text.contains("local (← dit)"), "{text}");
+    assert!(text.contains("WIDGET_HOST"), "{text}");
+    assert!(text.contains("localhost"), "{text}");
+    assert!(text.contains("••••••••"), "{text}");
+    assert!(
+        text.contains("local = dit with WIDGET_PORT, WIDGET_HOST local + 2 secrets"),
+        "{text}"
+    );
+    // Editing keys say where the values come from.
+    v.on_key(key('i'));
+    let n = w.ws.borrow().notice.clone().unwrap_or_default();
+    assert!(n.contains("comes from gitops"), "{n}");
+    // `r` reads gitops again.
+    v.on_key(key('r'));
+    let n = w.ws.borrow().notice.clone().unwrap_or_default();
+    assert!(
+        n.contains("read from gitops again: 4 environment(s), 0 key change(s)"),
+        "{n}"
+    );
+}
+
+#[test]
+fn the_apps_tab_says_how_the_project_was_onboarded() {
+    let w = world();
+    onboarded(&w, false);
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = ProjectView::new(w.ws.clone(), bus.sender());
+    let text = picture("apps-tab-onboarding-summary", &mut v, 140, 16);
+    assert!(text.contains("GitHub none · gitops "), "{text}");
+    assert!(
+        text.contains("env from the store: local ← dit, dit, pac, prod, xq1 · 2 secret(s)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_store_tab_lists_the_master_env_with_secrets_masked() {
+    let w = world();
+    onboarded(&w, true);
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = StoreView::new(w.ws.clone(), bus.sender());
+    // Down the tables list to master_env.
+    let mut found = false;
+    for _ in 0..30 {
+        let text = picture("store-tab", &mut v, 160, 30);
+        if text.contains("┌ master_env — ") {
+            found = true;
+            break;
+        }
+        v.on_key(key('j'));
+    }
+    assert!(found, "master_env is one of the store's tables");
+    let text = picture("store-tab-master-env", &mut v, 160, 30);
+    assert!(text.contains("SHARED_AUTH_URL"), "{text}");
+    assert!(text.contains("common"), "{text}");
+    assert!(text.contains("differs"), "{text}");
+    assert!(text.contains("gadget-web,widget-api"), "{text}");
+}
+
+#[test]
+fn the_launch_view_shows_the_store_env_in_use() {
+    let w = world();
+    onboarded(&w, false);
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(w.ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Enter));
+    let text = picture("launch-view-store-env", &mut v, 180, 16);
+    assert!(text.contains("plan: 1 app(s), local (store) run"), "{text}");
+    assert!(
+        text.contains("env: local = dit with WIDGET_PORT, WIDGET_HOST local + 2 secrets"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_settings_tab_has_the_gitops_group() {
+    let w = world();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = SettingsView::new(w.ws.clone(), bus.sender());
+    // To the last gitops field; the view scrolls to the cursor.
+    for _ in 0..27 {
+        v.on_key(code(KeyCode::Down));
+    }
+    let text = picture("settings-gitops-group", &mut v, 160, 34);
+    assert!(text.contains("gitops  (onboarding"), "{text}");
+    assert!(
+        text.contains("gitops: values key") && text.contains("environmentVars"),
+        "{text}"
+    );
+    assert!(
+        text.contains("gitops: dev env") && text.contains("dit"),
+        "{text}"
+    );
+}

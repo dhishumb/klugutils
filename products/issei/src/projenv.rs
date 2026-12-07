@@ -1,0 +1,1079 @@
+//! A project's env in the store, from its gitops folder and its `.env`:
+//! onboarding (library, GitHub, gitops), refresh, secrets, the `local`
+//! environment derived from the dev one, and the env a launch uses.
+//!
+//! - gitops gives the non-secret values of each environment (`dit`,
+//!   `pac`, `prod`, … whatever folders there are; see [`crate::gitops`]).
+//! - Secrets are the keys the project's `.env` has and no environment
+//!   in gitops has; their values come from that `.env`, are stored once
+//!   for every environment (env `*`) flagged secret, and are never
+//!   written over by a refresh (the store is where they live now).
+//! - `local` is not stored: it is the dev environment (`dit`, the
+//!   *gitops: dev env* setting) with the app's own host keys set to
+//!   `localhost` and its port key to the app's local port, worked out
+//!   when asked, so a refreshed dev flows through ([`derive_local`]).
+//! - A launch of an onboarded project with gitops envs uses these
+//!   ([`for_launch`]); every other project launches as before.
+//!
+//! Nothing here prints or logs a value; reports name keys only.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+
+use crate::{
+    config::Config,
+    db::Db,
+    detect::Draft,
+    envfile::EnvDoc,
+    gitops::{self, Layout, LayoutOverride},
+    model::{App, DebugKind, EnvName, EnvVar, Mode, Project},
+};
+
+/// The env name secrets are stored under: every environment.
+pub const ALL_ENVS: &str = "*";
+/// The environment derived from the dev one.
+pub const LOCAL: &str = "local";
+
+/// Where a project's GitHub came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubSource {
+    /// Read from the repo's git config (a GitHub remote).
+    Detected,
+    /// Typed at onboarding.
+    Entered,
+    /// None: asked, and the answer was no (never forced).
+    None,
+}
+
+impl GithubSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GithubSource::Detected => "detected",
+            GithubSource::Entered => "entered",
+            GithubSource::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "detected" => GithubSource::Detected,
+            "entered" => GithubSource::Entered,
+            _ => GithubSource::None,
+        }
+    }
+}
+
+/// What onboarding recorded for a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Onboarding {
+    pub project_id: i64,
+    /// A library: nothing to run, no env.
+    pub library: bool,
+    pub github: Option<String>,
+    pub github_source: GithubSource,
+    /// The project's folder in the gitops repo; `None` = it has none.
+    pub gitops_path: Option<PathBuf>,
+    /// The project's answers over the gitops settings.
+    pub layout: LayoutOverride,
+    pub onboarded_at: String,
+    pub refreshed_at: Option<String>,
+}
+
+/// One environment read from gitops.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProjectEnv {
+    pub name: String,
+    /// The dev one when it was stored (the one `local` comes from).
+    pub dev: bool,
+    /// Its own values file, relative to the gitops folder (none: the
+    /// base values only).
+    pub file: Option<String>,
+    pub found_at: Option<String>,
+    pub keys: usize,
+}
+
+/// One stored value of a project's env.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredVar {
+    pub env: String,
+    pub key: String,
+    pub value: String,
+    pub secret: bool,
+    /// `gitops` or `dotenv`.
+    pub origin: String,
+    pub position: i64,
+}
+
+/// One row of the master list: a key in one environment across every
+/// onboarded project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MasterRow {
+    /// A gitops environment, or `*` for the secrets.
+    pub env: String,
+    pub key: String,
+    /// The value when every project has the same one.
+    pub value: Option<String>,
+    pub common: bool,
+    pub secret: bool,
+    pub projects: usize,
+    /// Their slugs.
+    pub used_by: Vec<String>,
+}
+
+/// A run / debug / test config of one app, as detection made it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunConfig {
+    pub app_id: String,
+    pub mode: Mode,
+    pub argv: Vec<String>,
+    pub pre: Vec<String>,
+    /// The app's dir, relative to the project root.
+    pub cwd: String,
+    pub debug_kind: DebugKind,
+    pub debug_program: Option<String>,
+    pub port_key: Option<String>,
+    pub default_port: Option<u16>,
+    /// `detected` (part 2 adds the user's own).
+    pub origin: String,
+}
+
+/// What a refresh changed in one environment (keys only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct EnvDiff {
+    pub env: String,
+    /// Not there before.
+    pub new_env: bool,
+    /// There before, not now.
+    pub gone: bool,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl EnvDiff {
+    pub fn is_empty(&self) -> bool {
+        !self.new_env
+            && !self.gone
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.changed.is_empty()
+    }
+}
+
+/// `~` and `~/…` → home.
+pub fn expand_home(p: &str) -> PathBuf {
+    let p = p.trim();
+    if let Some(rest) = p.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(format!("{}{rest}", home.to_string_lossy()));
+    }
+    PathBuf::from(p)
+}
+
+/// A typed folder made absolute (`~`, relative to the current dir) and
+/// canonical when it exists.
+pub fn absolute(p: &str) -> PathBuf {
+    let p = expand_home(p);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+    };
+    p.canonicalize().unwrap_or(p)
+}
+
+/// The repo's GitHub remote, read from its git config (no `git` run):
+/// `origin` when it is on GitHub, else the first remote that is.
+pub fn detect_github(root: &Path) -> Option<String> {
+    let dirs = crate::work::git::dirs(root)?;
+    let text = std::fs::read_to_string(dirs.common_dir.join("config")).ok()?;
+    let remotes = remotes(&text);
+    let github = |u: &str| u.to_ascii_lowercase().contains("github");
+    remotes
+        .iter()
+        .find(|(n, u)| n == "origin" && github(u))
+        .or_else(|| remotes.iter().find(|(_, u)| github(u)))
+        .map(|(_, u)| u.clone())
+}
+
+/// `(name, url)` of every `[remote "name"]` with a `url`.
+fn remotes(config: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in config.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            current = t
+                .strip_prefix("[remote \"")
+                .and_then(|r| r.strip_suffix("\"]"))
+                .map(String::from);
+            continue;
+        }
+        if let (Some(name), Some((k, v))) = (&current, t.split_once('='))
+            && k.trim() == "url"
+        {
+            out.push((name.clone(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// The layout a project is read with.
+pub fn layout_for(cfg: &Config, o: &Onboarding) -> Layout {
+    Layout::new(&cfg.gitops, &o.layout)
+}
+
+/// The `.env` files secrets are taken from: the project root's, then
+/// each app's own (its env target), those that exist, once each.
+pub fn dotenv_files(root: &Path, apps: &[App]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_file() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    push(root.join(".env"));
+    for a in apps {
+        push(root.join(&a.env_target));
+    }
+    out
+}
+
+/// The secrets in `files`: keys that no gitops environment has, with a
+/// value (blank = unset, nothing to keep). The first file to have a key
+/// wins. Notes name files and counts, never values.
+pub fn deduce_secrets(
+    files: &[PathBuf],
+    gitops_keys: &BTreeSet<String>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut notes = Vec::new();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(f) else {
+            notes.push(format!("{}: not readable; no secrets from it", f.display()));
+            continue;
+        };
+        let doc = EnvDoc::parse(&text);
+        let mut n = 0;
+        for (k, v) in doc.pairs() {
+            if gitops_keys.contains(&k) || v.is_empty() || out.iter().any(|(x, _)| *x == k) {
+                continue;
+            }
+            out.push((k, v));
+            n += 1;
+        }
+        if n > 0 {
+            notes.push(format!("{}: {n} secret(s) not in gitops", f.display()));
+        }
+    }
+    (out, notes)
+}
+
+/// The run / test / debug configs of every stored app, as the launch
+/// would make them today: the app's commands; an empty debug command is
+/// the one a Python run command gives (debugpy), as at launch.
+pub fn run_configs_for(project: &Project) -> Vec<(i64, RunConfig)> {
+    let mut out = Vec::new();
+    for a in &project.apps {
+        let Some(id) = a.id else { continue };
+        let mk = |mode: Mode, argv: Vec<String>, pre: Vec<String>, kind: DebugKind| RunConfig {
+            app_id: a.app_id.clone(),
+            mode,
+            argv,
+            pre,
+            cwd: a.dir.display().to_string(),
+            debug_kind: kind,
+            debug_program: if mode == Mode::Debug {
+                a.debug_program.clone()
+            } else {
+                None
+            },
+            port_key: a.port_key.clone(),
+            default_port: a.default_port,
+            origin: "detected".into(),
+        };
+        if !a.run.is_empty() {
+            out.push((
+                id,
+                mk(Mode::Run, a.run.clone(), Vec::new(), DebugKind::None),
+            ));
+        }
+        let debug = if a.debug.is_empty() {
+            crate::launch::debugcmd::derive_debugpy(&a.run).map(|d| (d, DebugKind::Debugpy))
+        } else {
+            let kind = if a.debug_kind == DebugKind::None {
+                crate::launch::debugcmd::infer_kind(&a.debug)
+            } else {
+                a.debug_kind
+            };
+            Some((a.debug.clone(), kind))
+        };
+        if let Some((argv, kind)) = debug {
+            out.push((id, mk(Mode::Debug, argv, a.debug_pre.clone(), kind)));
+        }
+        if !a.test.is_empty() {
+            out.push((
+                id,
+                mk(Mode::Test, a.test.clone(), Vec::new(), DebugKind::None),
+            ));
+        }
+    }
+    out
+}
+
+/// The keys that hold an app's own host, given its port key: the usual
+/// bind names, and `<P>_HOST` / `<P>_HOSTNAME` for a port key `<P>_PORT`
+/// (and one segment shorter: `SVC_HTTP_PORT` → `SVC_HOST` too). A key
+/// naming another service's host (`DB_HOST`) is never one of them.
+pub fn own_host_keys(port_key: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "HOST",
+        "APP_HOST",
+        "SERVER_HOST",
+        "HTTP_HOST",
+        "BIND_HOST",
+        "LISTEN_HOST",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(prefix) = port_key.and_then(|k| k.strip_suffix("_PORT")) {
+        let mut prefixes = vec![prefix.to_string()];
+        if let Some((short, _)) = prefix.rsplit_once('_') {
+            prefixes.push(short.to_string());
+        }
+        for p in prefixes {
+            for k in [format!("{p}_HOST"), format!("{p}_HOSTNAME")] {
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The keys that hold an app's own port in `vars`: the app's port key
+/// when it is there, and the one issei's detection
+/// (`detect::ports::port_key_from_keys`, which skips dependencies such
+/// as `DB_PORT`) picks from the non-secret (gitops) keys.
+pub fn own_port_keys(vars: &[EnvVar], app: Option<&App>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(k) = app.and_then(|a| a.port_key.clone())
+        && vars.iter().any(|v| v.key == k)
+    {
+        out.push(k);
+    }
+    let plain: Vec<&str> = vars
+        .iter()
+        .filter(|v| !v.secret)
+        .map(|v| v.key.as_str())
+        .collect();
+    if let Some(k) = crate::detect::ports::port_key_from_keys(&plain)
+        && !out.contains(&k)
+    {
+        out.push(k);
+    }
+    out
+}
+
+/// `local` from the dev environment's values: the same, except the
+/// app's own host keys ([`own_host_keys`] of each port key) are
+/// `localhost` and its port keys ([`own_port_keys`]) are the app's port
+/// (its *default port*: the one its sample or `.env` gave; without one
+/// the dev value stays). Without an app only the generic host keys
+/// change. Returns the values and the keys that were changed.
+pub fn derive_local(dev: &[EnvVar], app: Option<&App>) -> (Vec<EnvVar>, Vec<String>) {
+    let ports = if app.is_some() {
+        own_port_keys(dev, app)
+    } else {
+        Vec::new()
+    };
+    let mut hosts = own_host_keys(None);
+    for p in &ports {
+        for h in own_host_keys(Some(p)) {
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+    }
+    let port = app.and_then(|a| a.default_port);
+    let mut changed = Vec::new();
+    let vars = dev
+        .iter()
+        .cloned()
+        .map(|mut v| {
+            if hosts.contains(&v.key) {
+                v.value = "localhost".into();
+                changed.push(v.key.clone());
+            } else if ports.contains(&v.key)
+                && let Some(p) = port
+            {
+                v.value = p.to_string();
+                changed.push(v.key.clone());
+            }
+            v
+        })
+        .collect();
+    (vars, changed)
+}
+
+/// A project's env for one environment, as a launch writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    /// The environment asked for (`local`, `dit`, …).
+    pub env: String,
+    /// Where the values came from, in words, for the launch view.
+    pub label: String,
+    pub vars: Vec<EnvVar>,
+}
+
+fn to_vars(stored: Vec<StoredVar>) -> Vec<EnvVar> {
+    stored
+        .into_iter()
+        .map(|s| EnvVar {
+            key: s.key,
+            value: s.value,
+            position: s.position,
+            comment: None,
+            secret: s.secret,
+            required: false,
+        })
+        .collect()
+}
+
+/// The environments a project has in the store: `local` first when its
+/// dev environment is there, then the gitops ones.
+pub fn env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<String>> {
+    let Some(o) = db.onboarding(project_id)? else {
+        return Ok(Vec::new());
+    };
+    let layout = layout_for(cfg, &o);
+    let envs = db.project_envs(project_id)?;
+    let mut out = Vec::new();
+    if envs.iter().any(|e| e.name == layout.dev_env) {
+        out.push(LOCAL.to_string());
+    }
+    out.extend(envs.into_iter().map(|e| e.name));
+    Ok(out)
+}
+
+/// The env of `project` (for `app`, which decides `local`'s port and
+/// host) in environment `env`: its gitops values, the secrets for the
+/// keys gitops does not have, and for `local` the dev one's with the
+/// app's host and port made local.
+pub fn resolve(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    app: Option<&App>,
+    env: &str,
+) -> anyhow::Result<Resolved> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let o = db.onboarding(pid)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "`{}` is not onboarded: issei onboard {}",
+            project.slug,
+            project.root.display()
+        )
+    })?;
+    let layout = layout_for(cfg, &o);
+    let envs = db.project_envs(pid)?;
+    let names = || {
+        let mut n: Vec<String> = Vec::new();
+        if envs.iter().any(|e| e.name == layout.dev_env) {
+            n.push(LOCAL.into());
+        }
+        n.extend(envs.iter().map(|e| e.name.clone()));
+        if n.is_empty() {
+            "none: onboard it with a gitops folder".to_string()
+        } else {
+            n.join(", ")
+        }
+    };
+    let local = env == LOCAL;
+    let source = if local { layout.dev_env.as_str() } else { env };
+    if !envs.iter().any(|e| e.name == source) {
+        if local {
+            anyhow::bail!(
+                "`{}` has no `{}` environment to derive local from (its environments: {}); name the dev one: issei settings set gitops-dev-env <name>, or for this project: issei onboard {} --dev-env <name>",
+                project.slug,
+                layout.dev_env,
+                names(),
+                project.root.display()
+            );
+        }
+        anyhow::bail!(
+            "`{}` has no `{env}` environment in the store (it has: {})",
+            project.slug,
+            names()
+        );
+    }
+    let mut vars = to_vars(db.project_env_vars(pid, source)?);
+    let mut next = vars.iter().map(|v| v.position).max().unwrap_or(-1) + 1;
+    let mut secrets = 0;
+    for s in to_vars(db.project_env_vars(pid, ALL_ENVS)?) {
+        if vars.iter().any(|v| v.key == s.key) {
+            continue;
+        }
+        secrets += 1;
+        vars.push(EnvVar {
+            position: next,
+            ..s
+        });
+        next += 1;
+    }
+    let with_secrets = match secrets {
+        0 => String::new(),
+        1 => " + 1 secret".into(),
+        n => format!(" + {n} secrets"),
+    };
+    if local {
+        let (vars, changed) = derive_local(&vars, app);
+        let label = if changed.is_empty() {
+            format!("local = {source}{with_secrets}")
+        } else {
+            format!(
+                "local = {source} with {} local{with_secrets}",
+                changed.join(", ")
+            )
+        };
+        return Ok(Resolved {
+            env: LOCAL.into(),
+            label,
+            vars,
+        });
+    }
+    Ok(Resolved {
+        env: env.to_string(),
+        label: format!("{env} from gitops{with_secrets}"),
+        vars,
+    })
+}
+
+/// The store environment a launch in `env` uses: local → `local`, dev
+/// → the dev environment, qa / prod → the *gitops: qa env* / *prod env*
+/// settings.
+pub fn launch_env_name(layout: &Layout, env: EnvName, slug: &str) -> anyhow::Result<String> {
+    Ok(match env {
+        EnvName::Local => LOCAL.into(),
+        EnvName::Dev => layout.dev_env.clone(),
+        EnvName::Qa => layout.qa_env.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`{slug}` takes its env from the store and no environment is qa: set one with issei settings set gitops-qa-env <name>, or launch with --db-env <name>"
+            )
+        })?,
+        EnvName::Prod => layout.prod_env.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`{slug}` takes its env from the store and no environment is prod: issei settings set gitops-prod-env <name>, or --db-env <name>"
+            )
+        })?,
+    })
+}
+
+/// The env a launch of `app` uses when its project takes its env from
+/// the store (onboarded, not a library, gitops environments stored):
+/// `db_env` when given, else the one `env` maps to. `None` = the
+/// project launches as before (its apps' own env values).
+pub fn for_launch(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    app: &App,
+    env: EnvName,
+    db_env: Option<&str>,
+) -> anyhow::Result<Option<Resolved>> {
+    let Some(pid) = project.id else {
+        return Ok(None);
+    };
+    let Some(o) = db.onboarding(pid)? else {
+        return Ok(None);
+    };
+    if o.library || o.gitops_path.is_none() || db.project_envs(pid)?.is_empty() {
+        return Ok(None);
+    }
+    let name = match db_env {
+        Some(n) => n.trim().to_string(),
+        None => launch_env_name(&layout_for(cfg, &o), env, &project.slug)?,
+    };
+    resolve(db, cfg, project, Some(app), &name).map(Some)
+}
+
+/// How the GitHub question was answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GithubAnswer {
+    /// Use the remote found in the repo (none found = none).
+    Detect,
+    /// This URL.
+    Url(String),
+    /// It has none.
+    No,
+}
+
+/// The onboarding questions' answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answers {
+    pub library: bool,
+    pub github: GithubAnswer,
+    /// The project's folder in the gitops repo; `None` = none.
+    pub gitops: Option<PathBuf>,
+    /// Layout answers for this project (over the settings).
+    pub layout: LayoutOverride,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self {
+            library: false,
+            github: GithubAnswer::Detect,
+            gitops: None,
+            layout: LayoutOverride::default(),
+        }
+    }
+}
+
+/// What is onboarded: a fresh scan, or a project already stored.
+pub enum Target {
+    New(Draft),
+    Stored(Project),
+}
+
+/// What onboarding or a refresh did. Keys and counts, never values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub slug: String,
+    pub refreshed: bool,
+    pub library: bool,
+    pub github: Option<String>,
+    pub github_source: Option<GithubSource>,
+    pub gitops: Option<PathBuf>,
+    pub layout: Vec<String>,
+    pub apps: usize,
+    pub envs: Vec<ProjectEnv>,
+    pub dev_env: String,
+    pub diffs: Vec<EnvDiff>,
+    /// Secret keys added this time.
+    pub secrets_added: Vec<String>,
+    pub secrets_total: usize,
+    /// Stored secrets whose key gitops now has (gitops wins at launch;
+    /// the secret is kept).
+    pub shadowed: Vec<String>,
+    pub configs: usize,
+    pub master_keys: usize,
+    pub notes: Vec<String>,
+}
+
+impl Report {
+    /// The report as lines for a terminal or a notice.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.library {
+            out.push(format!(
+                "`{}`: a library — nothing to run, no env{}",
+                self.slug,
+                self.github
+                    .as_ref()
+                    .map(|g| format!(" (GitHub {g})"))
+                    .unwrap_or_default()
+            ));
+            return out;
+        }
+        out.push(format!(
+            "`{}` {}",
+            self.slug,
+            if self.refreshed {
+                "refreshed from gitops"
+            } else {
+                "onboarded"
+            }
+        ));
+        if !self.refreshed {
+            out.push(format!(
+                "  GitHub: {}",
+                match (&self.github, self.github_source) {
+                    (Some(g), Some(s)) => format!("{g} ({})", s.as_str()),
+                    (Some(g), None) => g.clone(),
+                    _ => "none".into(),
+                }
+            ));
+        }
+        match &self.gitops {
+            Some(g) => out.push(format!("  gitops: {}", g.display())),
+            None => out.push(
+                "  gitops: none — launches use issei's own env values for it, as before".into(),
+            ),
+        }
+        if !self.layout.is_empty() {
+            out.push(format!("  layout: {}", self.layout.join("; ")));
+        }
+        if !self.envs.is_empty() {
+            out.push(format!(
+                "  environments: {}",
+                self.envs
+                    .iter()
+                    .map(|e| format!(
+                        "{}{} {} key(s)",
+                        e.name,
+                        if e.name == self.dev_env { " (dev)" } else { "" },
+                        e.keys
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if self.envs.iter().any(|e| e.name == self.dev_env) {
+                out.push(format!(
+                    "  local: derived from {} (the app's host and port local)",
+                    self.dev_env
+                ));
+            }
+        }
+        for d in self
+            .diffs
+            .iter()
+            .filter(|d| self.refreshed && !d.is_empty())
+        {
+            let mut parts = Vec::new();
+            if d.new_env {
+                parts.push("new".to_string());
+            }
+            if d.gone {
+                parts.push("gone from gitops".to_string());
+            }
+            if !d.added.is_empty() {
+                parts.push(format!("+{}", d.added.join(" +")));
+            }
+            if !d.removed.is_empty() && !d.gone {
+                parts.push(format!("-{}", d.removed.join(" -")));
+            }
+            if !d.changed.is_empty() {
+                parts.push(format!("~{}", d.changed.join(" ~")));
+            }
+            out.push(format!("  {}: {}", d.env, parts.join(" ")));
+        }
+        if self.gitops.is_some() {
+            out.push(format!(
+                "  secrets: {} stored{}",
+                self.secrets_total,
+                if self.secrets_added.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", {} new from .env: {}",
+                        self.secrets_added.len(),
+                        self.secrets_added.join(", ")
+                    )
+                }
+            ));
+        }
+        if !self.shadowed.is_empty() {
+            out.push(format!(
+                "  gitops now has {} (kept as secrets; gitops wins at launch)",
+                self.shadowed.join(", ")
+            ));
+        }
+        out.push(format!("  run/debug configs: {} copied", self.configs));
+        out.push(format!("  master env: {} key(s)", self.master_keys));
+        for n in &self.notes {
+            out.push(format!("  note: {n}"));
+        }
+        out
+    }
+}
+
+/// Onboard a project: store it (a new scan) or take the stored one, ask
+/// nothing more of a library, record its GitHub, read its gitops folder
+/// (first: a folder that cannot be read stores nothing), its secrets
+/// from `.env`, copy its run / debug configs, and rebuild the master
+/// list. A project onboarded before is onboarded again with the new
+/// answers (its secrets kept).
+pub fn onboard(
+    db: &Db,
+    cfg: &Config,
+    target: Target,
+    answers: Answers,
+) -> anyhow::Result<(Project, Report)> {
+    let root = match &target {
+        Target::New(d) => d.root.clone(),
+        Target::Stored(p) => p.root.clone(),
+    };
+    let stored = match &target {
+        Target::Stored(p) => Some(p.clone()),
+        Target::New(d) => db.project_by_root(&d.root)?,
+    };
+    let before = match stored.as_ref().and_then(|p| p.id) {
+        Some(id) => db.onboarding(id)?,
+        None => None,
+    };
+    let layout_answers = before
+        .as_ref()
+        .map(|b| b.layout.merged(&answers.layout))
+        .unwrap_or_else(|| answers.layout.clone());
+    let layout = Layout::new(&cfg.gitops, &layout_answers);
+    let gitops_dir = if answers.library {
+        None
+    } else {
+        answers.gitops.clone()
+    };
+    // Read first: an unreadable gitops folder stores nothing.
+    let read = match &gitops_dir {
+        Some(d) => Some(gitops::read(d, &layout)?),
+        None => None,
+    };
+    let mut notes = Vec::new();
+    let project = match (stored, target) {
+        (Some(p), _) => p,
+        (None, Target::New(draft)) => {
+            if answers.library {
+                let slug = db.free_slug(&draft.root)?;
+                let mut p = Project {
+                    id: None,
+                    slug,
+                    name: draft.name,
+                    root: draft.root,
+                    apps: Vec::new(),
+                    added_at: String::new(),
+                };
+                db.insert_project(&mut p)?;
+                p
+            } else {
+                let (p, r) = crate::onboard::onboard(db, draft)?;
+                notes.extend(r.notes);
+                p
+            }
+        }
+        (None, Target::Stored(p)) => p,
+    };
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let detected = detect_github(&root);
+    let (github, source) = match &answers.github {
+        GithubAnswer::Detect => match detected {
+            Some(u) => (Some(u), GithubSource::Detected),
+            None => (None, GithubSource::None),
+        },
+        GithubAnswer::Url(u) if !u.trim().is_empty() => {
+            let u = u.trim().to_string();
+            let s = if detected.as_deref() == Some(u.as_str()) {
+                GithubSource::Detected
+            } else {
+                GithubSource::Entered
+            };
+            (Some(u), s)
+        }
+        _ => (None, GithubSource::None),
+    };
+    let o = Onboarding {
+        project_id: pid,
+        library: answers.library,
+        github: github.clone(),
+        github_source: source,
+        gitops_path: gitops_dir.clone(),
+        layout: layout_answers.clone(),
+        onboarded_at: before
+            .as_ref()
+            .map(|b| b.onboarded_at.clone())
+            .unwrap_or_default(),
+        refreshed_at: None,
+    };
+    db.save_onboarding(&o)?;
+    let mut report = Report {
+        slug: project.slug.clone(),
+        library: answers.library,
+        github,
+        github_source: Some(source),
+        gitops: gitops_dir,
+        layout: layout_answers.lines(),
+        apps: project.apps.len(),
+        dev_env: layout.dev_env.clone(),
+        notes,
+        ..Default::default()
+    };
+    if !answers.library {
+        let configs = run_configs_for(&project);
+        db.replace_detected_configs(pid, &configs)?;
+        report.configs = configs.len();
+    }
+    match read {
+        Some(read) => store_read(db, &project, &read, &layout, &mut report)?,
+        // No gitops (or a library): nothing from an earlier answer is
+        // used at launch any more; the secrets stay in the store.
+        None => db.clear_gitops(pid)?,
+    }
+    report.master_keys = db.rebuild_master()?;
+    Ok((project, report))
+}
+
+/// What a read gives the store: the environments, the secrets the
+/// project's `.env` adds, and what changed.
+fn store_read(
+    db: &Db,
+    project: &Project,
+    read: &gitops::Read,
+    layout: &Layout,
+    report: &mut Report,
+) -> anyhow::Result<()> {
+    let pid = project.id.expect("stored");
+    report.diffs = db.store_gitops(pid, read, &layout.dev_env)?;
+    report.notes.extend(read.notes.iter().cloned());
+    let keys = read.all_keys();
+    let files = dotenv_files(&project.root, &project.apps);
+    let (secrets, notes) = deduce_secrets(&files, &keys);
+    report.notes.extend(notes);
+    report.secrets_added = db.add_secrets(pid, &secrets)?;
+    let stored = db.project_env_vars(pid, ALL_ENVS)?;
+    report.secrets_total = stored.len();
+    report.shadowed = stored
+        .iter()
+        .filter(|s| keys.contains(&s.key))
+        .map(|s| s.key.clone())
+        .collect();
+    report.envs = db.project_envs(pid)?;
+    Ok(())
+}
+
+/// Read an onboarded project's gitops folder again: its environments
+/// and values are replaced, secrets kept (new keys in its `.env` that
+/// gitops does not have are added), the detected configs copied again,
+/// the master list rebuilt. A folder that cannot be read changes
+/// nothing.
+pub fn refresh(db: &Db, cfg: &Config, project: &Project) -> anyhow::Result<Report> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let Some(mut o) = db.onboarding(pid)? else {
+        anyhow::bail!(
+            "`{}` is not onboarded: issei onboard {} --gitops <folder>",
+            project.slug,
+            project.root.display()
+        );
+    };
+    if o.library {
+        anyhow::bail!("`{}` is a library: it has no env to refresh", project.slug);
+    }
+    let Some(dir) = o.gitops_path.clone() else {
+        anyhow::bail!(
+            "`{}` has no gitops folder: issei onboard {} --gitops <folder>",
+            project.slug,
+            project.root.display()
+        );
+    };
+    let layout = layout_for(cfg, &o);
+    let read = gitops::read(&dir, &layout)?;
+    let mut report = Report {
+        slug: project.slug.clone(),
+        refreshed: true,
+        gitops: Some(dir),
+        apps: project.apps.len(),
+        dev_env: layout.dev_env.clone(),
+        layout: o.layout.lines(),
+        ..Default::default()
+    };
+    store_read(db, project, &read, &layout, &mut report)?;
+    let configs = run_configs_for(project);
+    db.replace_detected_configs(pid, &configs)?;
+    report.configs = configs.len();
+    o.refreshed_at = Some(crate::db::now());
+    db.save_onboarding(&o)?;
+    report.master_keys = db.rebuild_master()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn var(k: &str, v: &str) -> EnvVar {
+        EnvVar::new(k, v)
+    }
+
+    #[test]
+    fn remotes_prefer_origin_on_github() {
+        let cfg = "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = git@github.com:up/x.git\n[remote \"origin\"]\n\turl = https://github.com/me/x.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n";
+        let r = remotes(cfg);
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            r[1],
+            ("origin".into(), "https://github.com/me/x.git".into())
+        );
+    }
+
+    #[test]
+    fn host_keys_follow_the_port_key_and_skip_other_services() {
+        let k = own_host_keys(Some("SVC_HTTP_PORT"));
+        assert!(k.contains(&"SVC_HTTP_HOST".to_string()));
+        assert!(k.contains(&"SVC_HOST".to_string()));
+        assert!(k.contains(&"HOST".to_string()));
+        assert!(!k.contains(&"DB_HOST".to_string()));
+        assert!(!own_host_keys(None).contains(&"SVC_HOST".to_string()));
+    }
+
+    #[test]
+    fn local_is_dev_with_the_app_s_host_and_port_local() {
+        let dev = vec![
+            var("SVC_PORT", "3017"),
+            var("SVC_HOST", "svc.dit.example.test"),
+            var("DB_HOST", "db.dit.example.test"),
+            var("SVC_BASE_URL", "https://svc.dit.example.test"),
+        ];
+        let mut app = App::new("svc", ".", crate::model::AppKind::Node);
+        app.port_key = Some("PORT".into()); // not in dev: detection picks SVC_PORT
+        app.default_port = Some(4100);
+        let (local, changed) = derive_local(&dev, Some(&app));
+        let get = |k: &str| local.iter().find(|v| v.key == k).unwrap().value.clone();
+        assert_eq!(get("SVC_PORT"), "4100");
+        assert_eq!(get("SVC_HOST"), "localhost");
+        assert_eq!(
+            get("DB_HOST"),
+            "db.dit.example.test",
+            "another service's host stays"
+        );
+        assert_eq!(get("SVC_BASE_URL"), "https://svc.dit.example.test");
+        assert_eq!(changed, vec!["SVC_PORT", "SVC_HOST"]);
+        // No app: only the generic host keys.
+        let mut with_host = dev.clone();
+        with_host.push(var("HOST", "0.0.0.0"));
+        let (local, changed) = derive_local(&with_host, None);
+        assert_eq!(local[0].value, "3017");
+        assert_eq!(local[1].value, "svc.dit.example.test");
+        assert_eq!(changed, vec!["HOST"]);
+        // A PORT only the .env had (a secret) does not hide the gitops
+        // port key: both are the app's.
+        let mut with_secret_port = dev.clone();
+        let mut p = var("PORT", "9999");
+        p.secret = true;
+        with_secret_port.push(p);
+        app.port_key = Some("PORT".into());
+        let (local, changed) = derive_local(&with_secret_port, Some(&app));
+        assert_eq!(local[0].value, "4100");
+        assert_eq!(local[4].value, "4100");
+        assert_eq!(changed, vec!["SVC_PORT", "SVC_HOST", "PORT"]);
+    }
+
+    #[test]
+    fn secrets_are_dotenv_keys_gitops_lacks_with_a_value() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a.env");
+        let b = t.path().join("b.env");
+        std::fs::write(&a, "SVC_PORT=1\nSVC_TOKEN=tok-a\nBLANK=\n").unwrap();
+        std::fs::write(&b, "SVC_TOKEN=tok-b\nOTHER_KEY=k\n").unwrap();
+        let gitops: BTreeSet<String> = ["SVC_PORT".to_string()].into();
+        let (s, notes) = deduce_secrets(&[a, b], &gitops);
+        let keys: Vec<&str> = s.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["SVC_TOKEN", "OTHER_KEY"]);
+        assert!(s[0].1 == "tok-a", "the first file wins");
+        assert!(
+            notes.iter().all(|n| !n.contains("tok-")),
+            "no value in notes"
+        );
+    }
+}

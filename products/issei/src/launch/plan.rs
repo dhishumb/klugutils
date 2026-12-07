@@ -47,6 +47,10 @@ pub struct AppLaunch {
     pub venv: Option<super::venv::Venv>,
     /// Absolute path of the `.env` written for this app.
     pub env_target: PathBuf,
+    /// Where the values came from when the project takes its env from
+    /// the store (onboarded with gitops): `local = dit with SVC_HOST,
+    /// SVC_PORT local + 2 secrets`. `None` = the app's own env values.
+    pub env_source: Option<String>,
     pub env_text: String,
     /// What was done with the app's own file to get `env_text`.
     pub env_policy: EnvPolicy,
@@ -116,6 +120,27 @@ impl LaunchPlan {
     /// Apps that must open a port.
     pub fn services(&self) -> impl Iterator<Item = &AppLaunch> {
         self.apps.iter().filter(|a| a.role == AppRole::Service)
+    }
+
+    /// The env as a launch shows it: the launch's env, or for an app
+    /// whose project takes its env from the store, that environment
+    /// marked so (`local (store)`); several joined with ` + `.
+    pub fn env_label(&self) -> String {
+        let mut names: Vec<String> = Vec::new();
+        for a in &self.apps {
+            let n = match &a.env_source {
+                Some(s) => format!("{} (store)", s.split_whitespace().next().unwrap_or("")),
+                None => self.env.to_string(),
+            };
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        if names.is_empty() {
+            self.env.to_string()
+        } else {
+            names.join(" + ")
+        }
     }
 
     /// Whether any app runs in debug mode.
@@ -197,6 +222,10 @@ pub struct Opts {
     /// the plan keeps it (projects interleaved as given) and starts
     /// them one after another ([`LaunchPlan::ordered`]).
     pub order: Option<Vec<(String, String)>>,
+    /// `--db-env`: the store environment (`dit`, `pac`, `local`, …) an
+    /// onboarded project's apps take their env from, over the one the
+    /// launch's env maps to.
+    pub db_env: Option<String>,
 }
 
 /// [`build_many`] with every launch option.
@@ -249,6 +278,13 @@ pub fn build_many_opts(
             l.app_id = id;
             launches.push(l);
         }
+    }
+    if let Some(name) = &opts.db_env
+        && !launches.iter().any(|l| l.env_source.is_some())
+    {
+        anyhow::bail!(
+            "--db-env {name}: no project in this launch takes its env from the store (issei onboard <path> --gitops <folder>)"
+        );
     }
     if let Some(order) = &opts.order {
         let pos = |l: &AppLaunch| {
@@ -330,7 +366,14 @@ fn build_app(
     let id = app
         .id
         .ok_or_else(|| anyhow::anyhow!("app {} is not stored", app.app_id))?;
-    let vars = db.env_list(id, env)?;
+    // An onboarded project with gitops envs: the store's environment
+    // (gitops values, secrets, `local` derived from dev); else the app's
+    // own env values, as always.
+    let (vars, env_source) =
+        match crate::projenv::for_launch(db, cfg, project, app, env, opts.db_env.as_deref())? {
+            Some(r) => (r.vars, Some(r.label)),
+            None => (db.env_list(id, env)?, None),
+        };
     let app_dir = project.root.join(&app.dir);
     let cwd = if app.dir.as_os_str() == "." {
         project.root.clone()
@@ -423,9 +466,16 @@ fn build_app(
     }
     // The app's own file, under the policy: the flag, else the app's,
     // else the setting.
-    let env_policy = policy
+    let mut env_policy = policy
         .or(app.env_policy)
         .unwrap_or_else(|| cfg.env_policy_value());
+    // The store's env stands in for the project's .env: never merged.
+    if env_source.is_some() && env_policy != EnvPolicy::Replace {
+        notes.push(format!(
+            "env policy {env_policy} not applied: the env comes from the store, the app's own .env is not read"
+        ));
+        env_policy = EnvPolicy::Replace;
+    }
     let own = match env_policy {
         EnvPolicy::Replace => None,
         _ => std::fs::read_to_string(&env_target).ok(),
@@ -616,6 +666,7 @@ fn build_app(
         env_unset,
         venv,
         env_target,
+        env_source,
         env_text,
         env_policy,
         env_kept: merged.kept,

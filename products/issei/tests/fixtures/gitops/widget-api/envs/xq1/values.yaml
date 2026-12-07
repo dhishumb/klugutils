@@ -1,0 +1,9 @@
+widget:
+  config:
+    environmentVars:
+      WIDGET_HOST: widget.xq1.example.test
+      WIDGET_BASE_URL: https://widget.xq1.example.test
+      WIDGET_LOG_LEVEL: debug
+      SHARED_AUTH_URL: https://auth.xq1.example.test
+      SHARED_TIMEOUT_MS: '5000'
+      DB_HOST: db.xq1.example.test
