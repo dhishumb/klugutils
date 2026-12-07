@@ -449,12 +449,13 @@ impl LaunchView {
             return KeyOutcome::Consumed;
         }
         let cfg = ws.cfg.clone();
-        let state = RunState::new(
+        let mut state = RunState::new(
             plan.project_slug.clone(),
             plan.env,
             plan.mode,
             cfg.log_lines_per_app,
         );
+        state.env_label = plan.env_label();
         ws.last_plan = Some(plan.clone());
         let n = plan.apps.len();
         if let Some(engine) = &ws.engine {
@@ -667,7 +668,7 @@ impl View<Msg> for LaunchView {
                     format!(
                         "plan: {} app(s), {} {}{}",
                         plan.apps.len(),
-                        plan.env,
+                        plan.env_label(),
                         plan.mode,
                         if projects.len() > 1 {
                             format!(" across {} projects", projects.len())

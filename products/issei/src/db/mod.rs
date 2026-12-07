@@ -13,6 +13,7 @@ mod journal;
 pub mod key;
 mod profiles;
 mod projects;
+mod projenv;
 pub mod recovery;
 pub mod secret_gate;
 mod settings;
@@ -38,7 +39,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -230,6 +231,81 @@ FROM (SELECT p.slug AS slug, a.app_id AS app_id,
              row_number() OVER (PARTITION BY lower(a.app_id)
                                 ORDER BY p.id, a.position, a.id) AS rn
       FROM apps a JOIN projects p ON p.id = a.project_id);
+"#,
+    // v12: project onboarding with its env in the store. What onboarding
+    // asked (library, GitHub, the gitops folder and its layout answers);
+    // the environments read from gitops and their values; secrets (keys
+    // the project's .env has and gitops does not, env '*' = every
+    // environment); the master list of every key across projects; and
+    // the run / debug configs detection made, copied at onboarding. A
+    // project with no onboarding row launches as before.
+    r#"
+CREATE TABLE project_onboarding (
+    project_id    INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    library       INTEGER NOT NULL DEFAULT 0,
+    github        TEXT,
+    github_source TEXT NOT NULL DEFAULT 'none',
+    gitops_path   TEXT,
+    gitops_layout TEXT NOT NULL DEFAULT '{}',
+    onboarded_at  TEXT NOT NULL,
+    refreshed_at  TEXT
+);
+CREATE TABLE project_envs (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    env        TEXT NOT NULL,
+    is_dev     INTEGER NOT NULL DEFAULT 0,
+    file       TEXT,
+    found_at   TEXT,
+    position   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project_id, env)
+);
+CREATE TABLE project_env_vars (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    env        TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL DEFAULT '',
+    secret     INTEGER NOT NULL DEFAULT 0,
+    origin     TEXT NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, env, key)
+);
+CREATE TABLE master_env (
+    env        TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT,
+    status     TEXT NOT NULL,
+    secret     INTEGER NOT NULL DEFAULT 0,
+    projects   INTEGER NOT NULL,
+    used_by    TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(env, key)
+);
+CREATE TABLE master_env_projects (
+    env        TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    value      TEXT NOT NULL,
+    secret     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(env, key, project_id)
+);
+CREATE TABLE run_configs (
+    id            INTEGER PRIMARY KEY,
+    project_id    INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    app_row_id    INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    app_id        TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    argv_json     TEXT NOT NULL,
+    pre_json      TEXT NOT NULL DEFAULT '[]',
+    cwd           TEXT NOT NULL,
+    debug_kind    TEXT NOT NULL DEFAULT 'none',
+    debug_program TEXT,
+    port_key      TEXT,
+    default_port  INTEGER,
+    origin        TEXT NOT NULL DEFAULT 'detected',
+    created_at    TEXT NOT NULL,
+    UNIQUE(app_row_id, mode, origin)
+);
 "#,
 ];
 
@@ -717,8 +793,14 @@ pub fn pid_alive(pid: i64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What v12 added, dropped: a test that winds a store back to an
+    /// older schema runs this first.
+    pub(crate) const UNDO_V12: &str = "DROP TABLE run_configs; DROP TABLE master_env_projects;
+        DROP TABLE master_env; DROP TABLE project_env_vars; DROP TABLE project_envs;
+        DROP TABLE project_onboarding;";
 
     #[test]
     fn now_is_rfc3339_utc_to_the_second() {
@@ -774,9 +856,15 @@ mod tests {
                 "apps",
                 "env_vars",
                 "lock",
+                "master_env",
+                "master_env_projects",
                 "profiles",
+                "project_env_vars",
+                "project_envs",
+                "project_onboarding",
                 "projects",
                 "run_backups",
+                "run_configs",
                 "run_pids",
                 "runs",
                 "settings",
@@ -935,11 +1023,11 @@ mod tests {
             .unwrap();
         // Back to v8: the v9 column gone, the version lowered.
         db.conn()
-            .execute_batch(
+            .execute_batch(&format!(
                 "ALTER TABLE apps DROP COLUMN env_policy; ALTER TABLE apps DROP COLUMN venv;
                  ALTER TABLE apps DROP COLUMN venv_activate;
-                 ALTER TABLE profiles DROP COLUMN is_default; PRAGMA user_version = 8;",
-            )
+                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V12} PRAGMA user_version = 8;"
+            ))
             .unwrap();
         let want = table_counts(db.conn()).unwrap();
         drop(db);

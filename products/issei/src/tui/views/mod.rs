@@ -14,6 +14,7 @@ pub mod run;
 pub mod settings;
 pub mod sidebar;
 pub mod store;
+pub mod store_env;
 pub mod stories;
 pub mod story;
 

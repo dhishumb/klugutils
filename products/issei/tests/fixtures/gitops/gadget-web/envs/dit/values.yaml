@@ -1,0 +1,6 @@
+gadget:
+  environmentVars:
+    GADGET_PORT: "8080"
+    GADGET_API_URL: https://widget.dit.example.test
+    SHARED_AUTH_URL: https://auth.dit.example.test
+    SHARED_TIMEOUT_MS: '3000'

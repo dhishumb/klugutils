@@ -148,15 +148,17 @@ to project and the tabs follow, `l` on a project opens its apps (and
 `j` / `k` walk them, `h` folds them again), Enter moves the keyboard
 into the tab and `h` brings it back. Only the pane with the keyboard
 shows a selection bar. The letters act on the row under the cursor: on
-a project row `a` browses for a repo to add, `e` gives the project an
-alias, `d` removes it, `r` rescans and Space turns every app on or off;
+a project row `a` browses for a repo to add, `o` onboards it (library,
+GitHub, gitops), `e` gives the project an alias, `d` removes it, `r`
+rescans (and reads its gitops folder again) and Space turns every app
+on or off;
 on an app row Space turns that app on or off and `e` goes to its
 fields.
 
 | Tab | What |
 |---|---|
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
-| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
+| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, read-only, every key × `local` and each environment, secrets masked; `r` reads gitops again |
 | **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the run profiles (one per app made for you, and yours: `Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project; the number beside a check is its place in the start order); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
 | **4 story** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
 | **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
@@ -248,6 +250,60 @@ file says what was done to it, `outcome`, and why it failed,
 `last_error`, which the next dry run still shows). A program that runs issei
 outside a login shell sets the *launch PATH* setting once, and apps
 and pre-flight see that PATH instead of the system's.
+
+## Onboarding: GitHub, gitops and the env in the store
+
+`issei onboard <path>` (or, in the TUI, the steps after a scan, and `o`
+on a project row for one already stored) asks three things:
+
+1. **A library?** Then it is stored with its GitHub and nothing else is
+   asked: a library has nothing to run and no env.
+2. **Its GitHub.** Read from the repo's git config when it has a GitHub
+   remote; otherwise you are asked, and "no" is a fine answer.
+3. **Its folder in the gitops repo** (optional). From it issei reads
+   each environment's env values into the store:
+
+   ```
+   <gitops repo>/<project>/values.yaml            # the base (when it has environmentVars)
+   <gitops repo>/<project>/envs/dit/values.yaml   # each environment over the base
+   <gitops repo>/<project>/envs/pac/values.yaml
+   ```
+
+   The values are the plain `KEY: value` pairs of a mapping named
+   `environmentVars`, wherever it is nested. Every name here is a
+   setting (Settings tab, group *gitops*), and a project can override
+   each one: `--values-key`, `--values-path svc.config.environmentVars`,
+   `--envs-dir`, `--values-file`, `--dev-env`. When nothing is found,
+   the error names what was looked for, where, and the setting to
+   change; nothing is stored.
+
+Keys the project's `.env` has and gitops does not are its **secrets**:
+their values go into the (encrypted) store, flagged secret, and are
+never printed. `local` is the dev environment (`dit`) with the app's
+own host keys set to `localhost` and its port key to the app's port; it
+is worked out at launch, so a refreshed dev flows through.
+
+Once a project is onboarded with gitops, **launches take its env from
+the store** instead of its `.env`: `--env local` (the default) uses
+`local`, `--env dev` the dev environment, and `--db-env pac` any other.
+Pre-flight says which env each app gets. A project never onboarded
+launches as before.
+
+```sh
+issei onboard ~/src/widget-api --gitops ~/src/gitops/widget-api   # asks what the flags leave open
+issei onboard ~/src/tiny-lib --library
+issei refresh widget-api        # read the gitops folder again (values change); secrets kept
+issei dbenv widget-api --env local   # what a launch would write, secrets masked
+issei master --env dit          # every key across onboarded projects: common or differing
+issei launch widget-api --db-env pac  # run against pac's values
+```
+
+The **master list** (`issei master`, the store tab's `master_env`) is
+every key of every onboarded project per environment (`*` for secrets),
+which projects have it and whether their values agree; it is kept up to
+date on every onboard and refresh, for filling env on the fly later.
+The run / debug configs issei detects are copied into the store with
+the env (`run_configs`), for the run / debug profiles that come next.
 
 ## The store is encrypted
 

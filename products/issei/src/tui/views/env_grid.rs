@@ -46,6 +46,9 @@ pub struct EnvGridView {
     /// `/` is being typed (keys go to the filter field).
     filter_typing: bool,
     pending: Option<Box<dyn View<Msg>>>,
+    /// The cursor row of the store env grid (a project onboarded with
+    /// gitops shows that instead of this one).
+    store_row: usize,
 }
 
 impl EnvGridView {
@@ -53,6 +56,7 @@ impl EnvGridView {
         Self {
             ws,
             tx,
+            store_row: 0,
             loaded_for: None,
             keys: Vec::new(),
             cells: Default::default(),
@@ -69,6 +73,71 @@ impl EnvGridView {
 
     fn app_row_id(&self) -> Option<i64> {
         self.ws.borrow().app().and_then(|a| a.id)
+    }
+
+    /// The store env of the selected project, when it takes its env
+    /// from the store.
+    fn store_grid(&self) -> Option<super::store_env::Grid> {
+        super::store_env::load(&self.ws.borrow())
+    }
+
+    /// Keys on the store env grid: rows, `r` reads gitops again; the
+    /// edit keys say where the values come from.
+    fn store_key(&mut self, key: KeyEvent, rows: usize) -> KeyOutcome<Msg> {
+        if let Some(nv) = nav(&key) {
+            return match nv {
+                Nav::Left => KeyOutcome::Pass,
+                Nav::Right => KeyOutcome::Consumed,
+                nv => {
+                    if let Some(i) = step(self.store_row, rows, nv) {
+                        self.store_row = i;
+                    }
+                    KeyOutcome::Consumed
+                }
+            };
+        }
+        match key.code {
+            KeyCode::Char('r') => {
+                let mut ws = self.ws.borrow_mut();
+                let Some(p) = ws.project().cloned() else {
+                    return KeyOutcome::Consumed;
+                };
+                let cfg = ws.cfg.clone();
+                match crate::projenv::refresh(&ws.db, &cfg, &p) {
+                    Ok(r) => {
+                        for l in r.lines() {
+                            tracing::info!("{l}");
+                        }
+                        let changed: usize = r
+                            .diffs
+                            .iter()
+                            .map(|d| d.added.len() + d.removed.len() + d.changed.len())
+                            .sum();
+                        ws.notice(format!(
+                            "`{}` read from gitops again: {} environment(s), {changed} key change(s), {} new secret(s)",
+                            p.slug,
+                            r.envs.len(),
+                            r.secrets_added.len()
+                        ));
+                    }
+                    Err(e) => ws.error(format!("{e:#}")),
+                }
+                drop(ws);
+                self.tx.app(Msg::Reload);
+                KeyOutcome::Consumed
+            }
+            KeyCode::Enter
+            | KeyCode::Char(
+                'i' | 'e' | 'a' | 'n' | 'd' | 'c' | 'y' | 'p' | '#' | '*' | 'I' | 'E' | 'A' | 'S'
+                | 's',
+            ) => {
+                self.ws.borrow_mut().notice(
+                    "this env comes from gitops (r reads it again) and the project's .env (secrets); it is not edited here",
+                );
+                KeyOutcome::Consumed
+            }
+            _ => KeyOutcome::Pass,
+        }
     }
 
     /// (Re)load the cache for the selected app if it changed or was
@@ -400,6 +469,9 @@ impl View<Msg> for EnvGridView {
         if self.filter_typing {
             return vec![("Enter", "keep filter"), ("Esc", "clear")];
         }
+        if self.store_grid().is_some() {
+            return vec![("j/k", "key"), ("r", "read gitops again")];
+        }
         vec![
             ("hjkl", "cell"),
             ("Enter", "edit"),
@@ -419,6 +491,14 @@ impl View<Msg> for EnvGridView {
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
+        if let Some(g) = self.store_grid() {
+            self.store_row = self.store_row.min(g.keys.len().saturating_sub(1));
+            let ws = self.ws.borrow();
+            let area = with_notice(f, area, &ws, theme);
+            drop(ws);
+            super::store_env::render(f, area, &g, self.store_row, true, theme);
+            return;
+        }
         self.ensure_loaded();
         if let Some((env, key)) = self.ws.borrow_mut().jump.take() {
             self.col = EnvName::ALL.iter().position(|e| *e == env).unwrap_or(0);
@@ -565,6 +645,15 @@ impl View<Msg> for EnvGridView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        if self.editing.is_none()
+            && !self.filter_typing
+            && let Some(g) = self.store_grid()
+        {
+            if !plain(&key) {
+                return KeyOutcome::Pass;
+            }
+            return self.store_key(key, g.keys.len());
+        }
         self.ensure_loaded();
         if let Some(edit) = &mut self.editing {
             match key.code {

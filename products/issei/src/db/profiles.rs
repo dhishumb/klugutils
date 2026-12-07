@@ -338,7 +338,10 @@ mod tests {
         })
         .unwrap();
         db.conn()
-            .execute_batch("ALTER TABLE profiles DROP COLUMN is_default; PRAGMA user_version = 10;")
+            .execute_batch(&format!(
+                "ALTER TABLE profiles DROP COLUMN is_default; {} PRAGMA user_version = 10;",
+                super::super::tests::UNDO_V12
+            ))
             .unwrap();
         drop(db);
         // `store check` is a dry run: nothing seeded.

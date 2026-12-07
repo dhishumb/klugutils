@@ -1,0 +1,4 @@
+widget:
+  config:
+    environmentVars:
+      WIDGET_REGION_ONLY: east-2

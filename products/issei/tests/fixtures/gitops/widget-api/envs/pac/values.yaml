@@ -1,0 +1,10 @@
+widget:
+  config:
+    environmentVars:
+      WIDGET_HOST: widget.pac.example.test
+      WIDGET_BASE_URL: https://widget.pac.example.test
+      WIDGET_ALLOWED_HOSTS: a.example.test
+      WIDGET_FEATURE_X: "false"
+      SHARED_AUTH_URL: https://auth.pac.example.test
+      SHARED_TIMEOUT_MS: '5000'
+      DB_HOST: db.pac.example.test

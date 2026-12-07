@@ -209,6 +209,77 @@ impl Field {
     }
 }
 
+/// What onboarding recorded for the project, in two lines (and a blank
+/// one): its GitHub and gitops folder, then where its env comes from.
+fn onboarding_lines(
+    ws: &crate::tui::workspace::Workspace,
+    p: &crate::model::Project,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let muted = Style::default().fg(theme.muted);
+    let o = p.id.and_then(|id| ws.db.onboarding(id).ok().flatten());
+    let Some(o) = o else {
+        return vec![
+            Line::from(Span::styled(
+                "  not onboarded: o on its row in the projects list asks for its GitHub and gitops folder",
+                muted,
+            )),
+            Line::from(""),
+        ];
+    };
+    let github = match &o.github {
+        Some(g) => format!("{g} ({})", o.github_source.as_str()),
+        None => "none".into(),
+    };
+    if o.library {
+        return vec![
+            Line::from(vec![
+                Span::styled("  library", Style::default().fg(theme.accent)),
+                Span::styled(
+                    format!(" — nothing to run, no env · GitHub {github}"),
+                    muted,
+                ),
+            ]),
+            Line::from(""),
+        ];
+    }
+    let pid = o.project_id;
+    let envs = ws.db.project_envs(pid).unwrap_or_default();
+    let secrets = ws
+        .db
+        .project_env_vars(pid, crate::projenv::ALL_ENVS)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let configs = ws.db.run_configs(pid).map(|c| c.len()).unwrap_or(0);
+    let gitops = o
+        .gitops_path
+        .as_ref()
+        .map(|g| g.display().to_string())
+        .unwrap_or_else(|| "none".into());
+    let env_line = if envs.is_empty() {
+        "  env: its own values (Env tab), as before — no gitops environments".to_string()
+    } else {
+        let dev = crate::projenv::layout_for(&ws.cfg, &o).dev_env;
+        let mut names: Vec<String> = Vec::new();
+        if envs.iter().any(|e| e.name == dev) {
+            names.push(format!("local ← {dev}"));
+        }
+        names.extend(envs.iter().map(|e| e.name.clone()));
+        format!(
+            "  env from the store: {} · {secrets} secret(s) · {configs} run/debug config(s)",
+            names.join(", ")
+        )
+    };
+    vec![
+        Line::from(Span::styled(
+            format!("  GitHub {github} · gitops {gitops}"),
+            muted,
+        )),
+        Line::from(Span::styled(env_line, muted)),
+        Line::from(""),
+    ]
+}
+
 pub struct ProjectView {
     ws: Shared,
     tx: UiSender<Msg>,
@@ -306,11 +377,20 @@ impl View<Msg> for ProjectView {
             .border_style(Style::default().fg(theme.muted));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        let summary = onboarding_lines(&ws, p, theme);
         let Some(a) = ws.app() else {
-            empty_hint(f, inner, "no apps in this project — r rescans it", theme);
+            let mut lines = summary;
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  no apps in this project — r rescans it",
+                Style::default().fg(theme.muted),
+            )));
+            f.render_widget(Paragraph::new(lines), inner);
             return;
         };
-        let mut lines = vec![
+        let head = summary.len();
+        let mut lines = summary;
+        lines.extend([
             Line::from(vec![
                 Span::styled(
                     format!("  {}", a.app_id),
@@ -329,7 +409,7 @@ impl View<Msg> for ProjectView {
                 ),
             ]),
             Line::from(""),
-        ];
+        ]);
         for (i, fld) in FIELDS.iter().enumerate() {
             if i == APP_FIELDS {
                 lines.push(Line::from(""));
@@ -350,7 +430,7 @@ impl View<Msg> for ProjectView {
             ]));
         }
         // The cursor's line: the two header lines, plus two for the group.
-        let cursor_line = self.field + 2 + if self.field >= APP_FIELDS { 2 } else { 0 };
+        let cursor_line = head + self.field + 2 + if self.field >= APP_FIELDS { 2 } else { 0 };
         let scroll = cursor_line.saturating_sub(inner.height.saturating_sub(1) as usize) as u16;
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     }

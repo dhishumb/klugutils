@@ -60,6 +60,10 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut by_port: HashMap<u16, Vec<&str>> = HashMap::new();
     for a in &plan.apps {
+        // Which env the app gets, when the store's stands in for its .env.
+        if let Some(src) = &a.env_source {
+            out.push(Finding::info(&a.app_id, format!("env: {src}")));
+        }
         if a.argv.is_empty() {
             out.push(Finding::error(
                 &a.app_id,
@@ -225,6 +229,7 @@ mod tests {
             env_unset: Vec::new(),
             venv: None,
             env_target: std::env::temp_dir().join(".env"),
+            env_source: None,
             env_text: String::new(),
             env_policy: crate::model::EnvPolicy::Replace,
             env_kept: 0,

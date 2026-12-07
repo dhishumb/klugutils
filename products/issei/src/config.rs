@@ -31,8 +31,53 @@ pub struct Config {
     /// no policy of its own: `replace`, `issei-wins` or `project-wins`
     /// (see `model::EnvPolicy`).
     pub env_policy: String,
+    /// Where a project's env values sit in its gitops folder (`gitops`);
+    /// a project can override any of it (`gitops::LayoutOverride`).
+    pub gitops: GitopsConfig,
     /// The work half: Jira, git rules, the coding agent.
     pub work: WorkConfig,
+}
+
+/// The gitops repo's layout, as onboarding reads it: in a project's
+/// folder, `<values file>` (the base) and `<envs dir>/<env>/<values
+/// file>` (one per environment), the env values in a mapping named
+/// `values_key` found at any depth (or at `values_path`). Nothing about
+/// the layout is fixed in code: every name here has a setting, and a
+/// project can override each one (stored with it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitopsConfig {
+    /// The mapping that holds the env values, matched case-insensitively
+    /// wherever it is nested.
+    pub values_key: String,
+    /// A dotted path to that mapping (`pike.config.environmentVars`),
+    /// for a file where the name alone finds none or more than one.
+    /// Empty = search by `values_key`.
+    pub values_path: String,
+    /// The folder holding one folder per environment.
+    pub envs_dir: String,
+    /// The values file names tried in each folder, in order.
+    pub values_files: Vec<String>,
+    /// The environment `local` is derived from (the dev one).
+    pub dev_env: String,
+    /// The environment a launch with `--env qa` uses; empty = none.
+    pub qa_env: String,
+    /// The environment a launch with `--env prod` uses.
+    pub prod_env: String,
+}
+
+impl Default for GitopsConfig {
+    fn default() -> Self {
+        Self {
+            values_key: "environmentVars".into(),
+            values_path: String::new(),
+            envs_dir: "envs".into(),
+            values_files: vec!["values.yaml".into(), "values.yml".into()],
+            dev_env: "dit".into(),
+            qa_env: String::new(),
+            prod_env: "prod".into(),
+        }
+    }
 }
 
 /// Settings of the work half (stories → branches → agent).
@@ -201,6 +246,7 @@ impl Default for Config {
             browse_dir: String::new(),
             launch_path: String::new(),
             env_policy: "replace".into(),
+            gitops: GitopsConfig::default(),
             work: WorkConfig::default(),
         }
     }

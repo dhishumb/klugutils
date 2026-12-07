@@ -1,0 +1,11 @@
+widget:
+  replicas: 1
+  config:
+    environmentVars:
+      WIDGET_HOST: widget.dit.example.test
+      WIDGET_BASE_URL: https://widget.dit.example.test
+      WIDGET_ALLOWED_HOSTS: localhost,a.example.test,b.example.test
+      WIDGET_FEATURE_X: "true"   # quoted boolean
+      SHARED_AUTH_URL: https://auth.dit.example.test
+      SHARED_TIMEOUT_MS: '5000'
+      DB_HOST: db.dit.example.test

@@ -337,6 +337,7 @@ mod tests {
             env_unset: Vec::new(),
             venv: None,
             env_target: PathBuf::from("/repo/.env"),
+            env_source: None,
             env_text: String::new(),
             env_policy: crate::model::EnvPolicy::Replace,
             env_kept: 0,

@@ -78,7 +78,9 @@ impl MaskRule {
         let at = |name: &str| cols.iter().position(|c| c == name);
         match table {
             "settings" => at("key").map(Self::KeyNamesSecret),
-            "env_vars" => at("secret").map(Self::Flagged),
+            "env_vars" | "project_env_vars" | "master_env" | "master_env_projects" => {
+                at("secret").map(Self::Flagged)
+            }
             "tokens" => Some(Self::Always),
             _ => None,
         }
@@ -224,7 +226,13 @@ mod tests {
                 "story_turns",
                 "profiles",
                 "tokens",
-                "run_pids"
+                "run_pids",
+                "project_onboarding",
+                "project_envs",
+                "project_env_vars",
+                "master_env",
+                "master_env_projects",
+                "run_configs"
             ]
         );
         assert_eq!(t[0], ("settings".into(), 2));

@@ -12,8 +12,10 @@
 //! selection bar (`dim_cursor`), so there is one cursor on screen.
 //!
 //! The letters act on the row under the cursor: on a project row `e`
-//! aliases, `d` removes and Space turns every app on or off; on an app
-//! row Space turns that app on or off and `e` goes to its fields.
+//! aliases, `d` removes, `o` onboards (library, GitHub, gitops), `r`
+//! rescans (and reads an onboarded project's gitops folder again) and
+//! Space turns every app on or off; on an app row Space turns that app
+//! on or off and `e` goes to its fields.
 //!
 //! One wrapper (the `primary`, the Apps tab) also owns the project
 //! bookkeeping messages: a finished scan opens the review, a confirmed
@@ -170,6 +172,8 @@ impl ProjectTab {
         });
     }
 
+    /// `r`: rescan the repo, and for a project onboarded with a gitops
+    /// folder read that again too (secrets kept).
     fn rescan(&mut self) {
         let mut ws = self.ws.borrow_mut();
         let Some(p) = ws.project().cloned() else {
@@ -181,10 +185,46 @@ impl ProjectTab {
                 for n in &report.notes {
                     tracing::info!("{}: {n}", p.slug);
                 }
-                ws.notice(format!(
+                let mut line = format!(
                     "rescanned `{}`: {} app(s), {} env value(s) added",
                     p.slug, report.apps, report.env_rows
-                ));
+                );
+                let gitops =
+                    p.id.and_then(|id| ws.db.onboarding(id).ok().flatten())
+                        .is_some_and(|o| !o.library && o.gitops_path.is_some());
+                if gitops {
+                    let fresh = ws
+                        .db
+                        .get_project(&p.slug)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(p.clone());
+                    match crate::projenv::refresh(&ws.db, &cfg, &fresh) {
+                        Ok(r) => {
+                            for l in r.lines() {
+                                tracing::info!("{l}");
+                            }
+                            let changed: usize = r
+                                .diffs
+                                .iter()
+                                .map(|d| d.added.len() + d.removed.len() + d.changed.len())
+                                .sum();
+                            line.push_str(&format!(
+                                "; gitops read again: {} environment(s), {changed} key change(s), {} new secret(s)",
+                                r.envs.len(),
+                                r.secrets_added.len()
+                            ));
+                        }
+                        Err(e) => {
+                            ws.error(format!("{line}; gitops not read: {e:#}"));
+                            let _ = ws.reload();
+                            drop(ws);
+                            self.tx.app(Msg::Reload);
+                            return;
+                        }
+                    }
+                }
+                ws.notice(line);
                 let _ = ws.reload();
                 drop(ws);
                 self.tx.app(Msg::Reload);
@@ -253,6 +293,19 @@ impl ProjectTab {
                     self.tx.clone(),
                 )));
             }
+            // Onboard the project under the cursor (library, GitHub,
+            // gitops): a project added before onboarding existed, or
+            // new answers for one that was.
+            KeyCode::Char('o') if !on_app => {
+                let Some(p) = self.ws.borrow().project().cloned() else {
+                    return KeyOutcome::Consumed;
+                };
+                return KeyOutcome::Overlay(Box::new(DraftReview::stored(
+                    p,
+                    self.ws.clone(),
+                    self.tx.clone(),
+                )));
+            }
             KeyCode::Char('d') => {
                 let Some(slug) = self.ws.borrow().project().map(|p| p.slug.clone()) else {
                     return KeyOutcome::Consumed;
@@ -314,7 +367,7 @@ impl ProjectTab {
             return;
         }
         let [list_area, foot] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+            Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(inner);
         let width = list_area.width as usize;
         let items: Vec<ListItem> = self
             .rows()
@@ -385,6 +438,7 @@ impl ProjectTab {
             vec![
                 Line::from(Span::styled("l apps  Enter into tab", muted)),
                 Line::from(Span::styled("a add  e alias  d del", muted)),
+                Line::from(Span::styled("o onboard  r refresh", muted)),
             ]
         };
         f.render_widget(Paragraph::new(lines), foot);
@@ -432,9 +486,10 @@ impl View<Msg> for ProjectTab {
                     ("l", "its apps"),
                     ("Enter", into),
                     ("a", "add"),
+                    ("o", "onboard: library, GitHub, gitops"),
                     ("e", "alias"),
                     ("d", "remove"),
-                    ("r", "rescan"),
+                    ("r", "rescan (and gitops)"),
                     ("Space", "all on / off"),
                 ]
             };
@@ -568,13 +623,7 @@ impl View<Msg> for ProjectTab {
             Msg::Scanned(result) => {
                 self.scanning = false;
                 match result {
-                    Ok(draft) if draft.apps.is_empty() => {
-                        self.ws.borrow_mut().error(format!(
-                            "no apps found under {} ({})",
-                            draft.root.display(),
-                            draft.notes.join("; ")
-                        ));
-                    }
+                    // No apps is still onboarded (a library, likely).
                     Ok(draft) => {
                         self.pending = Some(Box::new(DraftReview::new(
                             draft.clone(),

@@ -33,6 +33,47 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Onboard a project (a repo path, or a stored project's slug): its
+    /// GitHub, whether it is a library, and its folder in the gitops
+    /// repo, whose env values (per environment) go into the store with
+    /// the secrets from its .env. At a terminal, what the flags leave
+    /// open is asked. Run again to change the answers.
+    Onboard(OnboardArgs),
+    /// Read an onboarded project's gitops folder again (values change):
+    /// environments and values replaced, secrets kept.
+    Refresh {
+        slug: String,
+        /// The report as one JSON object (keys and counts, no values).
+        #[arg(long)]
+        json: bool,
+    },
+    /// The master env list: every key of every onboarded project per
+    /// environment (`*` = secrets), the projects that have it, and
+    /// whether their values agree. Secret values are never shown.
+    Master {
+        /// One environment only (`dit`, `pac`, `*`, …).
+        #[arg(long)]
+        env: Option<String>,
+        /// `[{"env","key","value","common","secret","projects","used_by"}]`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The env a launch of an onboarded project writes, from the store:
+    /// one environment (`local` = dev with the app's host and port
+    /// local), secrets masked.
+    Dbenv {
+        slug: String,
+        /// The environment (`local`, `dit`, `pac`, …).
+        #[arg(long, default_value = "local")]
+        env: String,
+        /// The app whose host and port `local` makes local (default: the
+        /// first).
+        #[arg(long)]
+        app: Option<String>,
+        /// `{"project","env","label","vars":[{"key","value","secret"}]}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// List stored projects and their apps.
     List {
         /// One JSON array: projects with their apps and ports per env.
@@ -122,6 +163,11 @@ pub enum Command {
         /// port may open after the ready timeout without failing it.
         #[arg(long)]
         debug_wait: bool,
+        /// For onboarded projects: the store environment their env comes
+        /// from (`local`, `dit`, `pac`, …), over the one `--env` maps to
+        /// (local → local, dev → the dev env, qa / prod → the settings).
+        #[arg(long, value_name = "NAME")]
+        db_env: Option<String>,
         /// One JSON event per line instead of text (`type`: preflight,
         /// planned, env, pre, spawned, output, up, done, exited, fail,
         /// debug_ready, debug_fail, all_up, launch_json, teardown, down).
@@ -194,6 +240,54 @@ pub enum Command {
     },
     #[command(hide = true, subcommand)]
     Fake(crate::fake::Fake),
+}
+
+/// `issei onboard`'s answers; what is not given is asked at a terminal.
+#[derive(clap::Args, Debug)]
+pub struct OnboardArgs {
+    /// The repo folder, or the slug of a project already stored.
+    pub path: String,
+    /// A library: nothing to run, no env; nothing else is asked.
+    #[arg(long)]
+    pub library: bool,
+    /// Its GitHub URL (when the repo has no GitHub remote to read).
+    #[arg(long, conflicts_with = "no_github")]
+    pub github: Option<String>,
+    /// It has no GitHub.
+    #[arg(long)]
+    pub no_github: bool,
+    /// Its folder in the gitops repo (holding values.yaml and envs/).
+    #[arg(long, conflicts_with = "no_gitops")]
+    pub gitops: Option<String>,
+    /// It has no gitops folder (launches keep issei's own env values).
+    #[arg(long)]
+    pub no_gitops: bool,
+    /// This project's name for the mapping holding the env values
+    /// (default: the gitops-values-key setting, `environmentVars`).
+    #[arg(long, value_name = "NAME")]
+    pub values_key: Option<String>,
+    /// The dotted path to that mapping (`svc.config.environmentVars`).
+    #[arg(long, value_name = "PATH")]
+    pub values_path: Option<String>,
+    /// The folder holding one folder per environment (default `envs`).
+    #[arg(long, value_name = "NAME")]
+    pub envs_dir: Option<String>,
+    /// A values file name (repeatable; default values.yaml, values.yml).
+    #[arg(long = "values-file", value_name = "NAME")]
+    pub values_files: Vec<String>,
+    /// The dev environment, which `local` is derived from (default `dit`).
+    #[arg(long, value_name = "NAME")]
+    pub dev_env: Option<String>,
+    /// The environment `launch --env qa` uses.
+    #[arg(long, value_name = "NAME")]
+    pub qa_env: Option<String>,
+    /// The environment `launch --env prod` uses (default `prod`).
+    #[arg(long, value_name = "NAME")]
+    pub prod_env: Option<String>,
+    /// The report as one JSON object (keys and counts, no values); asks
+    /// nothing.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -434,6 +528,15 @@ pub fn main() -> anyhow::Result<()> {
         }) => token_cmd(cmd, refresh, print, json),
         Some(Command::Settings { cmd }) => settings_cmd(cmd),
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
+        Some(Command::Onboard(args)) => onboard_cmd(args),
+        Some(Command::Refresh { slug, json }) => refresh_cmd(&slug, json),
+        Some(Command::Master { env, json }) => master_cmd(env.as_deref(), json),
+        Some(Command::Dbenv {
+            slug,
+            env,
+            app,
+            json,
+        }) => dbenv_cmd(&slug, &env, app.as_deref(), json),
         Some(Command::List { json }) => list(json),
         Some(Command::Env { cmd }) => env_cmd(cmd),
         Some(Command::Lint { json }) => lint(json),
@@ -449,6 +552,7 @@ pub fn main() -> anyhow::Result<()> {
             env_policy,
             debug_apps,
             debug_wait,
+            db_env,
             json,
             events,
         }) => launch(LaunchArgs {
@@ -461,6 +565,7 @@ pub fn main() -> anyhow::Result<()> {
             env_policy,
             debug_apps,
             debug_wait,
+            db_env,
             json,
             events,
         }),
@@ -531,6 +636,257 @@ fn add(path: &std::path::Path, dry_run: bool) -> anyhow::Result<()> {
         "stored as `{}`: {} app(s), {} env value(s) seeded",
         report.slug, report.apps, report.env_rows
     );
+    Ok(())
+}
+
+/// One answer typed at a terminal (the question on stderr).
+fn ask(question: &str) -> anyhow::Result<String> {
+    use std::io::Write;
+    eprint!("{question} ");
+    std::io::stderr().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_string())
+}
+
+fn yes(answer: &str) -> bool {
+    matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use crate::projenv::{self, Answers, GithubAnswer, Target};
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let asking = !a.json && std::io::stdin().is_terminal();
+    let p = projenv::expand_home(&a.path);
+    let target = if p.is_dir() {
+        let root = p
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+        match db.project_by_root(&root)? {
+            Some(stored) => Target::Stored(stored),
+            None => Target::New(crate::detect::scan(&root, &cfg)?),
+        }
+    } else if let Some(stored) = db.get_project(&a.path)? {
+        Target::Stored(stored)
+    } else {
+        anyhow::bail!("{}: not a folder or a stored project", a.path);
+    };
+    let (root, apps) = match &target {
+        Target::New(d) => (d.root.clone(), d.apps.len()),
+        Target::Stored(p) => (p.root.clone(), p.apps.len()),
+    };
+    let before = match &target {
+        Target::Stored(p) => p.id.map(|id| db.onboarding(id)).transpose()?.flatten(),
+        Target::New(_) => None,
+    };
+    if asking {
+        eprintln!("onboarding {} ({apps} app(s) detected)", root.display());
+    }
+    // A library is asked first (then nothing else is); no apps found
+    // makes yes the default.
+    let library = a.library
+        || (asking && !a.no_gitops && a.gitops.is_none() && {
+            let ans = ask(&format!(
+                "a library (nothing to run, no env)? [{}]",
+                if apps == 0 { "Y/n" } else { "y/N" }
+            ))?;
+            if ans.is_empty() { apps == 0 } else { yes(&ans) }
+        });
+    let detected = projenv::detect_github(&root);
+    let github = if a.no_github {
+        GithubAnswer::No
+    } else if let Some(u) = &a.github {
+        GithubAnswer::Url(u.clone())
+    } else if let Some(u) = &detected {
+        if asking {
+            eprintln!("GitHub: {u} (from the repo's remote)");
+        }
+        GithubAnswer::Detect
+    } else if asking {
+        let u = ask("no GitHub remote found. Does it have a GitHub? Its URL, or Enter for no:")?;
+        if u.is_empty() {
+            GithubAnswer::No
+        } else {
+            GithubAnswer::Url(u)
+        }
+    } else {
+        // Kept from before when there is nothing to read now.
+        match before.as_ref().and_then(|b| b.github.clone()) {
+            Some(u) => GithubAnswer::Url(u),
+            None => GithubAnswer::Detect,
+        }
+    };
+    let gitops = if library || a.no_gitops {
+        None
+    } else if let Some(g) = &a.gitops {
+        Some(projenv::absolute(g))
+    } else if asking {
+        let had = before.as_ref().and_then(|b| b.gitops_path.clone());
+        let q = match &had {
+            Some(h) => format!("its gitops folder [{}] (- for none):", h.display()),
+            None => "its folder in the gitops repo (values.yaml, envs/<env>/…), or Enter for none:"
+                .into(),
+        };
+        let g = ask(&q)?;
+        match (g.as_str(), had) {
+            ("-", _) => None,
+            ("", had) => had,
+            (g, _) => Some(projenv::absolute(g)),
+        }
+    } else {
+        before.as_ref().and_then(|b| b.gitops_path.clone())
+    };
+    let layout = crate::gitops::LayoutOverride {
+        values_key: a.values_key,
+        values_path: a.values_path,
+        envs_dir: a.envs_dir,
+        values_files: (!a.values_files.is_empty()).then_some(a.values_files),
+        dev_env: a.dev_env,
+        qa_env: a.qa_env,
+        prod_env: a.prod_env,
+    };
+    let answers = Answers {
+        library,
+        github,
+        gitops,
+        layout,
+    };
+    let (_, report) = projenv::onboard(&db, &cfg, target, answers)?;
+    if a.json {
+        print_json(&serde_json::to_value(&report)?);
+    } else {
+        for l in report.lines() {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
+fn refresh_cmd(slug: &str, json: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let report = crate::projenv::refresh(&db, &cfg, &project)?;
+    if json {
+        print_json(&serde_json::to_value(&report)?);
+    } else {
+        for l in report.lines() {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
+fn master_cmd(env: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let rows = db.master_env(env)?;
+    // A secret's value is never shown; a value the projects disagree on
+    // has none.
+    let shown = |r: &crate::projenv::MasterRow| match (&r.value, r.secret) {
+        (Some(_), true) => Some(crate::db::browse::MASK.to_string()),
+        (v, _) => v.clone(),
+    };
+    if json {
+        let v: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "env": r.env,
+                    "key": r.key,
+                    "value": shown(r),
+                    "common": r.common,
+                    "secret": r.secret,
+                    "projects": r.projects,
+                    "used_by": r.used_by,
+                })
+            })
+            .collect();
+        print_json(&serde_json::Value::Array(v));
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!(
+            "the master env list is empty — onboard a project with a gitops folder: issei onboard <path> --gitops <folder>"
+        );
+        return Ok(());
+    }
+    let kw = rows.iter().map(|r| r.key.len()).max().unwrap_or(3).max(3);
+    let ew = rows.iter().map(|r| r.env.len()).max().unwrap_or(3).max(3);
+    println!(
+        "{:<ew$}  {:<kw$}  {:<8} {:<9} VALUE",
+        "ENV", "KEY", "STATUS", "PROJECTS"
+    );
+    for r in &rows {
+        println!(
+            "{:<ew$}  {:<kw$}  {:<8} {:<9} {}",
+            r.env,
+            r.key,
+            if r.common { "common" } else { "differs" },
+            format!("{} ", r.projects),
+            match shown(r) {
+                Some(v) => format!("{v}  ({})", r.used_by.join(", ")),
+                None => format!("({})", r.used_by.join(", ")),
+            }
+        );
+    }
+    Ok(())
+}
+
+fn dbenv_cmd(slug: &str, env: &str, app: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let app = match app {
+        Some(id) => Some(
+            project
+                .apps
+                .iter()
+                .find(|a| a.app_id == id)
+                .ok_or_else(|| anyhow::anyhow!("no app `{id}` in `{slug}`"))?,
+        ),
+        None => project.apps.first(),
+    };
+    let r = crate::projenv::resolve(&db, &cfg, &project, app, env)?;
+    let shown = |v: &crate::model::EnvVar| {
+        if v.secret {
+            crate::db::browse::MASK.to_string()
+        } else {
+            v.value.clone()
+        }
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "project": project.slug,
+            "app": app.map(|a| a.app_id.clone()),
+            "env": r.env,
+            "label": r.label,
+            "vars": r.vars.iter().map(|v| serde_json::json!({
+                "key": v.key, "value": shown(v), "secret": v.secret,
+            })).collect::<Vec<_>>(),
+        }));
+        return Ok(());
+    }
+    println!(
+        "{}{}  {}",
+        project.slug,
+        app.map(|a| format!("/{}", a.app_id)).unwrap_or_default(),
+        r.label
+    );
+    for v in &r.vars {
+        println!(
+            "  {}={}{}",
+            v.key,
+            shown(v),
+            if v.secret { "  (secret)" } else { "" }
+        );
+    }
     Ok(())
 }
 
@@ -1388,6 +1744,7 @@ struct LaunchArgs {
     env_policy: Option<crate::model::EnvPolicy>,
     debug_apps: Vec<String>,
     debug_wait: bool,
+    db_env: Option<String>,
     json: bool,
     events: Option<PathBuf>,
 }
@@ -1472,6 +1829,7 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
         env_policy,
         debug_apps,
         debug_wait,
+        db_env,
         json,
         events,
     } = args;
@@ -1516,6 +1874,7 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
         // A run profile starts in its order, each app once the one
         // before it is up.
         order: profile.as_ref().map(|p| p.apps.clone()),
+        db_env: db_env.filter(|s| !s.trim().is_empty()),
     };
     let plan = plan::build_many_opts(&db, &cfg, &selection, env, mode, &opts, &ports::is_free)?;
     let unknown: Vec<&String> = debug_apps
