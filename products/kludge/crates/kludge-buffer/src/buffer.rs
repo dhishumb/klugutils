@@ -21,6 +21,7 @@ use ratatui::{
 
 use crate::decorations::{self, IndentWidth, RenderOpts, ScreenMap};
 use crate::folds::{FoldSource, FoldView};
+use crate::rowedit::{Change, ChangeLog, RowEdit};
 use crate::shared::SharedDocs;
 use crate::vim::{Command, KeyState, Outcome, normalize, plain_char};
 
@@ -106,10 +107,16 @@ pub struct Buffer {
     /// stat against it and reads the file only when it moved.
     disk_stamp: Option<(std::time::SystemTime, u64)>,
     /// Set wherever the text changes, so the decorations' bracket-depth
-    /// prefix table rescans. Cheap to over-set — a missed set costs a
-    /// stale bracket colour, never a crash, because the visible-window
-    /// scan clamps its indices.
-    pub decor_dirty: bool,
+    /// prefix table and the syntax cache catch up at the next render.
+    /// Cheap to over-set — a missed set costs a stale bracket colour,
+    /// never a crash, because the visible-window scan clamps its indices.
+    /// A key's change carries its rows (`ChangeLog::rows`), so the caches
+    /// redo only those; any other change is `unknown()` and they fall
+    /// back to finding the first changed row themselves.
+    pub(crate) decor_dirty: ChangeLog,
+    /// The text changes the fold hashes have not taken yet (keyed on
+    /// `text_rev` like the folds themselves).
+    fold_log: ChangeLog,
     /// Bracket nesting depth per line, rebuilt only when `decor_dirty`.
     bracket_cache: crate::decorations::BracketCache,
     /// Auto-detected indent width, as `(tab_width, width)`. Invalidated
@@ -141,7 +148,7 @@ pub struct Buffer {
     /// string compares (1.2 ms per `j` on an 11,800-line file). Valid
     /// only while `text_rev` is unchanged (every writer of
     /// `last_sent_text` bumps it); a cache, dropped by `shed_caches`.
-    seen_lines: Option<(u64, Lines)>,
+    seen_lines: Option<(u64, Vec<Vec<char>>)>,
     /// Text rows the last render drew into, and which document row (and
     /// whether its first wrapped segment) each screen row shows. Filled
     /// only when folding is on; the Editor's gutter reads it.
@@ -309,7 +316,8 @@ impl Buffer {
             docs,
             doc_version,
             disk_stamp: None,
-            decor_dirty: true,
+            decor_dirty: ChangeLog::default(),
+            fold_log: ChangeLog::default(),
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
             indent_width_computes: 0,
@@ -368,7 +376,8 @@ impl Buffer {
             docs: None,
             doc_version: 0,
             disk_stamp: None,
-            decor_dirty: true,
+            decor_dirty: ChangeLog::default(),
+            fold_log: ChangeLog::default(),
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
             indent_width_computes: 0,
@@ -402,7 +411,7 @@ impl Buffer {
         b.host_persistence = true;
         b.editor = EditorState::new(Lines::from(initial_text.as_str()));
         b.reinstall_registers();
-        b.decor_dirty = true;
+        b.decor_dirty.unknown();
         // What the text is now — otherwise the first key of any kind
         // reads as a text change.
         b.last_sent_text = initial_text.clone();
@@ -417,7 +426,7 @@ impl Buffer {
         let mut b = Self::scratch(label);
         b.editor = EditorState::new(Lines::from(text));
         b.reinstall_registers();
-        b.decor_dirty = true;
+        b.decor_dirty.unknown();
         b.last_sent_text = text.to_string();
         b.original_text = text.to_string();
         b.syntax_ext = ext;
@@ -439,11 +448,20 @@ impl Buffer {
         self.text_rev
     }
 
-    /// Extract the current text. Cheap (clones the rope-style Lines
-    /// and serialises). Used by host-persisted buffers to read the
-    /// buffer's content out of band of the save flow.
+    /// Extract the current text: the rows joined by `\n`. While the rows
+    /// still equal the snapshot of `last_sent_text` (nothing changed since
+    /// the last key - one compare of the rows) it is a copy of that;
+    /// otherwise it is built straight from the rows, with no copy of every
+    /// row first. Used by host-persisted buffers and the Editor's git diff
+    /// to read the buffer's content out of band of the save flow.
     pub fn text(&self) -> String {
-        String::from(self.editor.lines.clone())
+        if let Some((rev, rows)) = &self.seen_lines
+            && *rev == self.text_rev
+            && crate::rowedit::row_diff(rows, &self.editor.lines).is_none()
+        {
+            return self.last_sent_text.clone();
+        }
+        lines_text(&self.editor.lines)
     }
 
     /// Push this view's text into the shared document.
@@ -516,7 +534,7 @@ impl Buffer {
         }
         self.editor.lines = Lines::from(text);
         self.text_rev += 1;
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.lsp_changed(text);
         self.last_sent_text = text.to_string();
         clamp_cursor_to(&mut self.editor, text);
@@ -539,7 +557,7 @@ impl Buffer {
     pub fn set_text_edited(&mut self, text: &str) {
         self.editor.lines = Lines::from(text);
         self.text_rev += 1;
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.lsp_changed(text);
         self.last_sent_text = text.to_string();
         self.dirty = text != self.original_text;
@@ -623,7 +641,8 @@ impl Buffer {
             docs: None,
             doc_version: 0,
             disk_stamp: None,
-            decor_dirty: true,
+            decor_dirty: ChangeLog::default(),
+            fold_log: ChangeLog::default(),
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
             indent_width_computes: 0,
@@ -660,7 +679,7 @@ impl Buffer {
         self.editor = EditorState::new(Lines::from(text.as_str()));
         self.reinstall_registers();
         self.x.reset_view();
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.text_rev += 1;
         let enabled = self.fold.enabled;
         self.fold = FoldView::default();
@@ -869,7 +888,7 @@ impl Buffer {
         SwitchMode(mode).execute(&mut self.editor);
         self.dirty = true;
         self.text_rev += 1;
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
     }
 
     fn line_len(&self, row: usize) -> usize {
@@ -1108,36 +1127,7 @@ impl Buffer {
 
         let mode_before = self.editor.mode;
         self.dispatch_key(key);
-        // The rows are what `last_sent_text` says: nothing changed (a
-        // motion), and nothing to copy or compare as text.
-        let unchanged = matches!(
-            &self.seen_lines,
-            Some((rev, rows)) if *rev == self.text_rev && *rows == self.editor.lines
-        );
-        let text_changed = !unchanged && {
-            let new_text = lines_text(&self.editor.lines);
-            let text_changed = new_text != self.last_sent_text;
-            if text_changed {
-                self.track_change(&new_text);
-                self.text_rev += 1;
-                // Only a text change: consuming `decor_dirty` rescans the
-                // bracket table and re-hashes the syntax prefix, both
-                // `O(file)` — on a 10k-line file that was most of a `j`.
-                self.decor_dirty = true;
-            }
-            if !self.readonly {
-                self.dirty = new_text != self.original_text;
-                if text_changed {
-                    self.publish_shared(&new_text);
-                    self.lsp_changed(&new_text);
-                    self.last_sent_text = new_text;
-                }
-            }
-            if !text_changed || !self.readonly {
-                self.seen_lines = Some((self.text_rev, self.editor.lines.clone()));
-            }
-            text_changed
-        };
+        let text_changed = self.note_key_change();
         self.after_dispatch();
 
         // Auto-trigger completion: in INSERT mode, after a keystroke that
@@ -1187,6 +1177,115 @@ impl Buffer {
         }
 
         EditOutcome::Continue
+    }
+
+    /// After a key: did it change the text? The rows are compared with
+    /// `seen_lines` (the rows of `last_sent_text`); a change is then
+    /// carried as the rows it touched - spliced into `last_sent_text` and
+    /// the snapshot, sent to the language server as one range, noted for
+    /// the syntax / bracket / fold caches - so a key costs the rows it
+    /// changed plus a few memory-speed passes (compare, copy), never a
+    /// rebuild of the document. Without a valid snapshot it takes the
+    /// whole-text path. Either way: `track_change`, `text_rev`, `dirty`,
+    /// the shared store and the LSP move exactly as before.
+    fn note_key_change(&mut self) -> bool {
+        let Some((rev, rows)) = self.seen_lines.as_ref() else {
+            return self.note_key_change_whole();
+        };
+        if *rev != self.text_rev {
+            return self.note_key_change_whole();
+        }
+        let old_rows = rows.len();
+        let Some(e) = crate::rowedit::row_diff(rows, &self.editor.lines) else {
+            return false;
+        };
+        let Some(sp) =
+            crate::rowedit::text_splice(&self.last_sent_text, old_rows, &self.editor.lines, e)
+        else {
+            return self.note_key_change_whole();
+        };
+        let old_part = &self.last_sent_text[sp.lo..sp.old_hi];
+        if old_part == sp.rep {
+            // The rows moved but not the text (no row vs one empty row).
+            if let Some((_, rows)) = self.seen_lines.as_mut() {
+                crate::rowedit::splice_rows(rows, &self.editor.lines, e);
+            }
+            // The row count changed without a text change: the per-row
+            // caches must not keep a row the document no longer has.
+            self.decor_dirty.unknown();
+            return false;
+        }
+        let delta = sp.rep.matches('\n').count() as isize - old_part.matches('\n').count() as isize;
+        self.track_rows(
+            Some((e.first, e.old_end.saturating_sub(1).max(e.first))),
+            delta,
+        );
+        self.text_rev += 1;
+        self.decor_dirty.rows(e, self.text_rev);
+        self.fold_log.rows(e, self.text_rev);
+        if self.readonly {
+            // As before: a read-only buffer's text is not taken in (the
+            // snapshot goes stale with the revision).
+            return true;
+        }
+        let edit = self
+            .lsp
+            .as_ref()
+            .filter(|d| d.wants_changes())
+            .and_then(|_| {
+                kludge_lsp::text_edit_spliced(
+                    &self.last_sent_text,
+                    sp.lo,
+                    sp.old_hi,
+                    &sp.rep,
+                    lsp_types::Position {
+                        line: sp.lo_row as u32,
+                        character: sp.lo_utf16 as u32,
+                    },
+                )
+            });
+        let mut text = std::mem::take(&mut self.last_sent_text);
+        text.replace_range(sp.lo..sp.old_hi, &sp.rep);
+        self.dirty = text != self.original_text;
+        self.publish_shared(&text);
+        if let Some(doc) = self.lsp.as_mut()
+            && edit.is_some()
+        {
+            doc.did_change_known(edit, || text.clone());
+        }
+        self.last_sent_text = text;
+        if let Some((rev, rows)) = self.seen_lines.as_mut() {
+            crate::rowedit::splice_rows(rows, &self.editor.lines, e);
+            *rev = self.text_rev;
+        }
+        true
+    }
+
+    /// [`Buffer::note_key_change`] by the whole text: build it, compare,
+    /// and take a fresh snapshot of the rows.
+    fn note_key_change_whole(&mut self) -> bool {
+        #[cfg(test)]
+        WHOLE_TEXT_PASSES.with(|n| n.set(n.get() + 1));
+        let new_text = lines_text(&self.editor.lines);
+        let text_changed = new_text != self.last_sent_text;
+        if text_changed {
+            self.track_change(&new_text);
+            self.text_rev += 1;
+            self.decor_dirty.unknown();
+        }
+        if !self.readonly {
+            self.dirty = new_text != self.original_text;
+            if text_changed {
+                self.publish_shared(&new_text);
+                self.lsp_changed(&new_text);
+                self.last_sent_text = new_text;
+            }
+        }
+        if !text_changed || !self.readonly {
+            let rows = self.editor.lines.iter_row().cloned().collect();
+            self.seen_lines = Some((self.text_rev, rows));
+        }
+        text_changed
     }
 
     // -----------------------------------------------------------------
@@ -1600,12 +1699,47 @@ impl Buffer {
         if !self.fold.enabled || self.fold.computed_rev == Some(self.text_rev) {
             return;
         }
-        let hashes = crate::folds::line_hashes(&self.editor.lines);
+        // A key's edit re-hashes its rows only; anything else all of them.
+        // The hashes are the last compute's even when something since
+        // asked for a recompute (an LSP answer, a tab width): the log
+        // holds every change after them.
+        let edit = match self.fold_log.take_strict(self.text_rev) {
+            Change::Rows(e)
+                if e.old_end <= self.fold.hashes.len()
+                    && self.fold.hashes.len() as isize + e.delta()
+                        == self.editor.lines.len() as isize =>
+            {
+                Some(e)
+            }
+            _ => None,
+        };
+        // The state is the last compute's, and the edit moved no row: a
+        // source whose answer cannot have moved leaves it as it is.
+        let state_ok = self.fold.computed_rev.is_some();
+        let same_rows = edit.is_some_and(|e| e.delta() == 0);
+        let hashes = match edit {
+            Some(e) => {
+                let mut h = Vec::with_capacity(self.editor.lines.len());
+                h.extend_from_slice(&self.fold.hashes[..e.first]);
+                h.extend((e.first..e.new_end).map(|r| {
+                    crate::syntax::hash_chars(
+                        self.editor
+                            .lines
+                            .get(edtui::RowIndex::new(r))
+                            .map_or(&[][..], Vec::as_slice),
+                    )
+                }));
+                h.extend_from_slice(&self.fold.hashes[e.old_end..]);
+                h
+            }
+            _ => crate::folds::line_hashes(&self.editor.lines),
+        };
         if self.fold.computed_rev.is_some() && hashes != self.fold.hashes {
             let (first, delta) = crate::folds::first_change(&self.fold.hashes, &hashes);
             self.fold.state.shift_for_edit(first, delta);
-            if self.fold.lsp_ranges.is_some() {
-                // Stale until the next answer; keep them aligned.
+            if self.fold.lsp_ranges.is_some() && !same_rows {
+                // Stale until the next answer; keep them aligned (with no
+                // row moved, nothing to align).
                 self.fold.lsp_ranges = Some(self.fold.state.ranges.clone());
             }
             if self.lsp.is_some() {
@@ -1619,21 +1753,76 @@ impl Buffer {
         } else {
             self.fold.tab_width
         };
-        let (ranges, source) = match &self.fold.lsp_ranges {
-            Some(r) => (r.clone(), FoldSource::Lsp),
-            None if matches!(self.syntax_ext.as_deref(), Some("md" | "markdown")) => (
-                crate::folds::markdown_folds(&self.editor.lines),
-                FoldSource::Markdown,
-            ),
-            None => (
-                crate::folds::indent_folds(&self.editor.lines, tab_width),
-                FoldSource::Indent,
-            ),
+        // `None`: a fallback whose ranges did not move - the state (and
+        // the hidden rows) are already what setting them would give.
+        let next = match &self.fold.lsp_ranges {
+            // The server's ranges, already set and not shifted.
+            Some(_) if state_ok && same_rows && self.fold.state.source == FoldSource::Lsp => {
+                self.fold.fallback_cache = None;
+                None
+            }
+            Some(r) => {
+                self.fold.fallback_cache = None;
+                Some((r.clone(), FoldSource::Lsp))
+            }
+            None if matches!(self.syntax_ext.as_deref(), Some("md" | "markdown")) => self
+                .fallback_fold_ranges(crate::folds::FallbackKind::Markdown, edit, state_ok)
+                .map(|r| (r, FoldSource::Markdown)),
+            None => self
+                .fallback_fold_ranges(
+                    crate::folds::FallbackKind::Indent(tab_width.max(1)),
+                    edit,
+                    state_ok,
+                )
+                .map(|r| (r, FoldSource::Indent)),
         };
-        self.fold.state.set_ranges(ranges, source);
         self.fold.computes += 1;
         self.fold.computed_rev = Some(self.text_rev);
-        self.sync_hidden();
+        if let Some((ranges, source)) = next {
+            self.fold.state.set_ranges(ranges, source);
+            self.sync_hidden();
+        }
+    }
+
+    /// The fallback fold ranges (`indent_folds` / `markdown_folds`) for
+    /// the text now. When `edit` (since the last compute) is known, from
+    /// the last compute's row signatures: only the edit's rows are measured
+    /// again, and a change that moved no row and no signature (typing
+    /// inside a line) leaves the ranges as they are: `None` when the state
+    /// set from them last time stands (`state_ok`), else the same ranges.
+    fn fallback_fold_ranges(
+        &mut self,
+        kind: crate::folds::FallbackKind,
+        edit: Option<RowEdit>,
+        state_ok: bool,
+    ) -> Option<Vec<crate::folds::FoldRange>> {
+        let lines = &self.editor.lines;
+        let row = |r: usize| {
+            lines
+                .get(edtui::RowIndex::new(r))
+                .map_or(&[][..], Vec::as_slice)
+        };
+        if let (Some(e), Some(c)) = (edit, self.fold.fallback_cache.as_mut())
+            && c.kind == kind
+            && e.old_end <= c.sigs.len()
+            && c.sigs.len() as isize + e.delta() == lines.len() as isize
+        {
+            let fresh: Vec<u32> = (e.first..e.new_end).map(|r| kind.sig(row(r))).collect();
+            if e.delta() == 0 && c.sigs[e.first..e.old_end] == fresh[..] {
+                return (!state_ok).then(|| c.ranges.clone());
+            }
+            c.sigs.splice(e.first..e.old_end, fresh);
+            c.ranges = kind.ranges(&c.sigs);
+            return Some(c.ranges.clone());
+        }
+        let sigs: Vec<u32> = (0..lines.len()).map(|r| kind.sig(row(r))).collect();
+        let ranges = kind.ranges(&sigs);
+        self.fold.fallback_cache = Some(crate::folds::FoldCache {
+            kind,
+            sigs,
+            ranges: ranges.clone(),
+        });
+        Some(ranges)
     }
 
     /// Drain LSP folding-range answers and fire the debounced request.
@@ -1925,7 +2114,7 @@ impl Buffer {
             for te in sorted {
                 let char_range = lsp_range_to_char_range(&self.editor.lines, te.range);
                 let new_cursor = replace_range_in_lines(&mut self.editor.lines, char_range, &te.new_text);
-                self.decor_dirty = true;
+                self.decor_dirty.unknown();
                 self.editor.cursor = new_cursor;
                 applied += 1;
             }
@@ -2004,7 +2193,7 @@ impl Buffer {
         } else {
             replace_range_in_lines(&mut self.editor.lines, range, &new_text)
         };
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.text_rev += 1;
         self.editor.cursor = new_cursor;
         self.refresh_folds();
@@ -2225,7 +2414,7 @@ impl Buffer {
             }
         }
         self.editor.lines = edtui::Lines::from(out.as_str());
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.editor.cursor.row = row;
         self.editor.cursor.col = new_col.min(new_text.chars().count());
         self.dirty = true;
@@ -2258,7 +2447,7 @@ impl Buffer {
         *line = new_line;
         let joined = lines.join("\n");
         self.editor.lines = edtui::Lines::from(joined.as_str());
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.editor.cursor.row = row;
         // Land the cursor on the `t` of `text` — one past `[`.
         self.editor.cursor.col = col + 1;
@@ -2353,12 +2542,9 @@ impl Buffer {
     }
 
     /// Re-resolve the grammar when the path / extension hint changed, or
-    /// the text did (a shebang can appear on line 1), and drop cached
-    /// syntax from the first row that no longer matches.
-    ///
-    /// Returns, after a text change, how many leading rows are known
-    /// unchanged (`0` when that can't be told).
-    fn refresh_syntax(&mut self, text_dirty: bool) -> Option<usize> {
+    /// the text did (a shebang can appear on line 1). The caller then
+    /// drops (or redoes) the cached rows the change touched.
+    fn refresh_syntax(&mut self, text_dirty: bool) {
         let same_key = matches!(
             &self.syntax_resolved_for,
             Some((ext, path)) if *ext == self.syntax_ext && *path == self.path
@@ -2384,7 +2570,6 @@ impl Buffer {
                 self.syntax_resolved_for = Some((self.syntax_ext.clone(), self.path.clone()));
             }
         }
-        text_dirty.then(|| self.syntax_cache.invalidate_changed(&self.editor.lines))
     }
 
     /// Lines parsed by the syntax cache so far. Test hook — it is what
@@ -2415,6 +2600,7 @@ impl Buffer {
         if self.fold.enabled && self.fold.state.closed.is_empty() {
             self.fold.state.ranges = Vec::new();
             self.fold.hashes = Vec::new();
+            self.fold.fallback_cache = None;
             self.fold.computed_rev = None;
         }
     }
@@ -2462,15 +2648,28 @@ impl Buffer {
         // Consume the dirty flag once, before either pass: which passes
         // run depends on `opts`, so clearing it inside one of them left
         // the other's cache stale whenever that pass was switched off.
-        let text_dirty = self.decor_dirty;
-        if self.decor_dirty {
+        let change = self.decor_dirty.take(self.text_rev);
+        let text_dirty = change != Change::Clean;
+        if text_dirty {
             self.indent_width_cache = None;
-            self.decor_dirty = false;
         }
-        // Rows the syntax prefix proves unchanged keep their bracket
-        // states; everything below rescans lazily.
-        if let Some(unchanged) = self.refresh_syntax(text_dirty) {
-            self.bracket_cache.mark_dirty_from(unchanged);
+        self.refresh_syntax(text_dirty);
+        match change {
+            Change::Clean => {}
+            // A key's edit: both caches redo its rows and stop where the
+            // state after them matches what was there.
+            Change::Rows(e) => {
+                self.syntax_cache.edit_rows(&self.editor.lines, e);
+                let ext = self.syntax_ext.clone();
+                self.bracket_cache
+                    .edit_rows(&self.editor.lines, ext.as_deref(), e);
+            }
+            // Rows the syntax prefix proves unchanged keep their bracket
+            // states; everything below rescans lazily.
+            Change::Unknown => {
+                let unchanged = self.syntax_cache.invalidate_changed(&self.editor.lines);
+                self.bracket_cache.mark_dirty_from(unchanged);
+            }
         }
         if self.fold.enabled {
             // The indent fallback measures tabs at the pane's tab width.
@@ -2961,6 +3160,13 @@ fn changed_rows(old: &str, new: &str) -> Option<(usize, usize)> {
     Some((first, last_old))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Keys that took the whole-text path (`note_key_change_whole`), per
+    /// test thread.
+    static WHOLE_TEXT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The rows joined by `\n` - `String::from(lines.clone())` without the
 /// copy of every row first.
 fn lines_text(lines: &Lines) -> String {
@@ -3396,9 +3602,26 @@ fn render_completion_popup(
         height: popup_h,
     };
 
+    // Only the rows the popup shows: the rows a `List` scrolled to the
+    // selection draws (one-row items: the selection last when past the
+    // first screenful). A server's answer can hold thousands of items,
+    // and building a row for each was most of a frame while the list
+    // was up.
+    let rows = popup_h.saturating_sub(2) as usize;
+    let first = ui.selected.saturating_sub(rows.saturating_sub(1));
+    let (list, mut state) = completion_list(ui, first, rows.max(1));
+    kludge_tab_api::overlay::clear(frame, popup);
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+/// The completion popup's list over items `first..first + take`, the
+/// selection among them.
+fn completion_list(ui: &CompletionUi, first: usize, take: usize) -> (List<'_>, ListState) {
     let items: Vec<ListItem> = ui
         .items
         .iter()
+        .skip(first)
+        .take(take)
         .map(|item| {
             let kind = kind_short(item.kind);
             let detail = item.detail.as_deref().unwrap_or("");
@@ -3422,9 +3645,8 @@ fn render_completion_popup(
             .add_modifier(Modifier::BOLD),
     );
     let mut state = ListState::default();
-    state.select(Some(ui.selected));
-    kludge_tab_api::overlay::clear(frame, popup);
-    frame.render_stateful_widget(list, popup, &mut state);
+    state.select(Some(ui.selected - first));
+    (list, state)
 }
 
 /// Render the LSP hover popup. Anchored just above the cursor (where
@@ -3956,7 +4178,7 @@ d Gray Reset NONE
         assert_eq!(b.indent_width_computes(), 1, "no text change, no rescan");
 
         // A text change invalidates it.
-        b.decor_dirty = true;
+        b.decor_dirty.unknown();
         render(&mut b, &opts);
         assert_eq!(b.indent_width_computes(), 2);
 
@@ -4039,7 +4261,7 @@ d Gray Reset NONE
         assert_ne!(cell(&buf, 4, 0).fg, doc_fg);
         // Drop the closing quotes: everything below is now inside it.
         b.editor.lines = Lines::from("x = 1\n\"\"\"doc\nmiddle\nend\ny = 2\n");
-        b.decor_dirty = true;
+        b.decor_dirty.unknown();
         let buf = render_cells(&mut b, 40, 10);
         assert_eq!(
             cell(&buf, 4, 0).fg,
@@ -4064,7 +4286,7 @@ d Gray Reset NONE
         b.editor.cursor.row = 3;
         // The key handler over-sets this on every event, cursor moves
         // included — same text must still hit the cache.
-        b.decor_dirty = true;
+        b.decor_dirty.unknown();
         render_cells(&mut b, 40, 10);
         render_cells(&mut b, 40, 10);
         assert_eq!(b.syntax_parses(), parsed, "no text change, no re-parse");
@@ -5225,6 +5447,207 @@ mod window_tests {
         assert!(win.syntax_span_rows() <= 3 * VIEW);
     }
 
+    /// Typing carries its rows to the caches (`ChangeLog::rows`): the
+    /// syntax cache, the bracket table and the fold hashes redo only those
+    /// rows, and every frame is cell-for-cell what a twin draws whose
+    /// caches take each change the old way (`unknown()`: first changed
+    /// row found by hashing, rolled back to a checkpoint, folds re-hashed
+    /// whole) - through letters, Enter, Backspace joining rows, an opened
+    /// and closed block comment and string, `dd` / `p` / `J` / `u`, with
+    /// several keys between frames too.
+    #[test]
+    fn typing_redoes_only_its_rows_and_draws_what_a_rescan_draws() {
+        let text = rust_file(120);
+        let mut fast = buffer(&text);
+        let mut slow = buffer(&text);
+        let code = |c: KeyCode| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        let ch = |c: char| {
+            let m = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            Event::Key(KeyEvent::new(KeyCode::Char(c), m))
+        };
+        let mut script: Vec<(Event, bool)> = Vec::new();
+        let mut keys = |s: &str, draw: bool| {
+            for c in s.chars() {
+                let ev = match c {
+                    '\n' => code(KeyCode::Enter),
+                    '\u{8}' => code(KeyCode::Backspace),
+                    '\u{1b}' => code(KeyCode::Esc),
+                    c => ch(c),
+                };
+                script.push((ev, draw));
+            }
+        };
+        // Every fold closed first: the hidden rows must follow too.
+        keys("zM", true);
+        keys("500G", true);
+        keys("A let y = 1;\nfoo(\"bar\")", true);
+        keys("\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}", true);
+        keys("\n/* opened", true);
+        keys("\n still open", false);
+        keys(" */ closed", true);
+        keys("\u{1b}0i\u{8}\u{8}", true);
+        keys("\u{1b}ddjp", true);
+        keys("kJx", false);
+        keys("u", true);
+        keys("Gox \"half", true);
+        keys("\u{8}\u{8}\u{8}\u{8}\u{8}\u{1b}", true);
+        keys("ggOfn top() {}\u{1b}", true);
+        keys("300Gi{{\u{1b}", true);
+        for (i, (ev, draw)) in script.iter().enumerate() {
+            fast.handle_event(ev);
+            slow.decor_dirty.unknown();
+            slow.fold_log.unknown();
+            slow.handle_event(ev);
+            slow.decor_dirty.unknown();
+            if *draw {
+                assert_eq!(frame(&mut fast), frame(&mut slow), "key {i}: {ev:?}");
+                assert_eq!(fast.fold.state, slow.fold.state, "key {i}");
+                assert_eq!(fast.editor.hidden, slow.editor.hidden, "key {i}");
+                assert_eq!(fast.fold.hashes, slow.fold.hashes, "key {i}");
+            }
+        }
+        assert_eq!(fast.text(), slow.text());
+        assert_eq!(fast.last_sent_text, lines_text(&fast.editor.lines));
+
+        // A letter typed inside a line re-parses that one row, and no key
+        // of an insert - letters, Backspace, Enter - builds the whole text.
+        feed(&mut fast, "400GA");
+        frame(&mut fast);
+        let whole = WHOLE_TEXT_PASSES.with(std::cell::Cell::get);
+        for c in "abc".chars() {
+            let before = fast.syntax_parses();
+            feed(&mut fast, &c.to_string());
+            frame(&mut fast);
+            assert_eq!(fast.syntax_parses() - before, 1, "typing `{c}`");
+        }
+        for ev in [code(KeyCode::Backspace), code(KeyCode::Enter), ch('x')] {
+            fast.handle_event(&ev);
+            frame(&mut fast);
+        }
+        assert_eq!(WHOLE_TEXT_PASSES.with(std::cell::Cell::get), whole);
+        assert_eq!(fast.last_sent_text, lines_text(&fast.editor.lines));
+    }
+
+    /// The fallback folds (indent, Markdown) after every key of an insert
+    /// session - letters, a new heading, a fence opened and closed,
+    /// indenting, Backspace and Enter - equal a fresh `indent_folds` /
+    /// `markdown_folds` of the text, though most keys reuse the cached
+    /// ranges.
+    #[test]
+    fn fallback_folds_follow_typing_like_a_rescan() {
+        let md =
+            "# Top\n\nintro\n\n## One\n\ntext\n\n```\n# not a heading\n```\n\n## Two\n\nmore\n"
+                .repeat(20);
+        let py = "def a():\n    x = 1\n    if x:\n        y = 2\n\n    return y\n\n".repeat(20);
+        for (name, ext, text, keys) in [
+            (
+                "notes.md",
+                "md",
+                md,
+                "40GA words\n# New\n\n```\n# in code\n```\u{8}\u{8}\u{8}\u{8}\u{8}\nmore #x",
+            ),
+            (
+                "a.py",
+                "py",
+                py,
+                "30GA more\n    deeper\nback\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}z",
+            ),
+        ] {
+            let mut b = Buffer::scratch("[folds]".into());
+            b.replace(name, text, Some(ext.into()));
+            b.set_folding(true);
+            frame(&mut b);
+            for c in keys.chars() {
+                let ev = match c {
+                    '\n' => Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    '\u{8}' => Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+                    c => Event::Key(KeyEvent::new(
+                        KeyCode::Char(c),
+                        if c.is_uppercase() {
+                            KeyModifiers::SHIFT
+                        } else {
+                            KeyModifiers::NONE
+                        },
+                    )),
+                };
+                b.handle_event(&ev);
+                let want = if ext == "md" {
+                    crate::folds::markdown_folds(&b.editor.lines)
+                } else {
+                    crate::folds::indent_folds(&b.editor.lines, 4)
+                };
+                let mut fresh = crate::folds::FoldState::default();
+                fresh.set_ranges(want, b.fold.state.source);
+                assert_eq!(b.fold.state.ranges, fresh.ranges, "{name}: after {c:?}");
+            }
+        }
+    }
+
+    /// Server fold ranges (and folding off and on, a fresh answer, a
+    /// fallback answer) under typing: the fold state and hidden rows after
+    /// every key equal a twin's that re-hashes and re-sets everything.
+    #[test]
+    fn lsp_folds_follow_typing_like_a_recompute() {
+        let text = rust_file(60);
+        let mut fast = buffer(&text);
+        let mut slow = buffer(&text);
+        let lsp: Vec<lsp_types::FoldingRange> = (0..60)
+            .map(|i| lsp_types::FoldingRange {
+                start_line: i * 8 + 1,
+                end_line: i * 8 + 5,
+                ..Default::default()
+            })
+            .collect();
+        for b in [&mut fast, &mut slow] {
+            frame(b);
+            b.apply_lsp_folds(Some(lsp.clone()));
+            feed(b, "zM100G");
+        }
+        let code = |c: KeyCode| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        let mut steps: Vec<Event> = "A abc"
+            .chars()
+            .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+            .collect();
+        steps.extend([
+            code(KeyCode::Enter),
+            code(KeyCode::Backspace),
+            code(KeyCode::Backspace),
+        ]);
+        steps.extend(
+            "xyz"
+                .chars()
+                .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))),
+        );
+        for (i, ev) in steps.iter().enumerate() {
+            fast.handle_event(ev);
+            slow.fold_log.unknown();
+            slow.handle_event(ev);
+            if i == 4 {
+                // A new answer mid-typing, then folding off and on.
+                for b in [&mut fast, &mut slow] {
+                    b.apply_lsp_folds(Some(lsp[..30].to_vec()));
+                    b.set_folding(false);
+                    b.set_folding(true);
+                }
+            }
+            if i == 8 {
+                for b in [&mut fast, &mut slow] {
+                    b.apply_lsp_folds(None);
+                }
+            }
+            frame(&mut fast);
+            slow.fold_log.unknown();
+            frame(&mut slow);
+            assert_eq!(fast.fold.state, slow.fold.state, "step {i}");
+            assert_eq!(fast.editor.hidden, slow.editor.hidden, "step {i}");
+            assert_eq!(fast.fold.hashes, slow.fold.hashes, "step {i}");
+        }
+    }
+
     /// Test 2: once the prefix has been parsed, `G` / `gg` re-parse only
     /// the new window plus at most one checkpoint interval before it.
     #[test]
@@ -5543,6 +5966,87 @@ mod unknown_key_tests {
 /// A key that changes no text costs a compare of the rows (`seen_lines`),
 /// and every change - by a key, a paste, an edit off the key path - is
 /// still published, counted and reflected in `dirty`.
+/// The completion popup builds rows for what it shows only, and draws
+/// exactly what the list of every item drew: 3,000 items, the selection
+/// at the top, inside the first screen, at its edge, past it, at the end;
+/// a list shorter than the popup; a popup squeezed by a short pane.
+#[cfg(test)]
+mod completion_popup_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn ui(n: usize, selected: usize) -> CompletionUi {
+        CompletionUi {
+            items: (0..n)
+                .map(|i| CompletionItem {
+                    label: format!("item_{i}"),
+                    kind: Some(CompletionItemKind::FUNCTION),
+                    detail: (i % 3 == 0).then(|| format!("fn() -> T{i}")),
+                    ..CompletionItem::default()
+                })
+                .collect(),
+            selected,
+        }
+    }
+
+    fn draw(h: u16, f: impl Fn(&mut Frame, Rect)) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(60, h)).unwrap();
+        term.draw(|fr| {
+            let a = fr.area();
+            f(fr, a)
+        })
+        .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn the_popup_draws_what_the_whole_list_drew() {
+        let cursor = Some(ScreenPosition { x: 3, y: 2 });
+        for (n, h) in [(3000usize, 30u16), (5, 30), (3000, 6)] {
+            for selected in [0, 3, 7, 8, 9, 1500, n - 1] {
+                if selected >= n {
+                    continue;
+                }
+                let u = ui(n, selected);
+                let windowed = draw(h, |f, a| render_completion_popup(f, a, cursor, &u));
+                // The old way: every item in the list, scrolled by ratatui.
+                let whole = draw(h, |f, a| {
+                    let max_label = u
+                        .items
+                        .iter()
+                        .map(|i| i.label.chars().count())
+                        .max()
+                        .unwrap();
+                    let detail = u
+                        .items
+                        .iter()
+                        .filter_map(|i| i.detail.as_ref().map(|d| d.chars().count()))
+                        .max()
+                        .unwrap_or(0);
+                    let inner = (max_label + 1 + 4 + 1 + detail).max(20);
+                    let pw = (inner as u16 + 2).min(a.width.saturating_sub(2)).min(80);
+                    let ph = (u.items.len() as u16 + 2).min(10).min(a.height);
+                    let y = if 3 + ph <= a.height {
+                        3
+                    } else {
+                        2u16.saturating_sub(ph)
+                    };
+                    let popup = Rect {
+                        x: 3,
+                        y,
+                        width: pw,
+                        height: ph,
+                    };
+                    let (list, mut state) = completion_list(&u, 0, u.items.len());
+                    kludge_tab_api::overlay::clear(f, popup);
+                    f.render_stateful_widget(list, popup, &mut state);
+                });
+                assert_eq!(windowed, whole, "{n} items, pane {h}, selected {selected}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod seen_lines_tests {
     use super::*;
@@ -5553,7 +6057,8 @@ mod seen_lines_tests {
     }
 
     fn in_step(b: &Buffer) {
-        assert_eq!(b.last_sent_text, b.text());
+        assert_eq!(b.last_sent_text, lines_text(&b.editor.lines));
+        assert_eq!(b.text(), lines_text(&b.editor.lines));
         assert_eq!(b.dirty, b.text() != b.original_text);
     }
 

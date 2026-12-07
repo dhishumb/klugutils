@@ -25,6 +25,7 @@ pub mod merge3;
 pub mod number;
 pub mod pairs;
 pub mod registers;
+pub mod rowedit;
 pub mod shared;
 pub mod snippet;
 pub mod substitute;

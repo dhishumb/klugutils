@@ -206,7 +206,7 @@ impl Buffer {
             self.lsp = lsp.open_doc(&self.path, &text);
         }
         self.syntax_resolved_for = None;
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.text_rev += 1;
     }
 
@@ -424,9 +424,19 @@ impl Buffer {
         let old_lines = self.last_sent_text.matches('\n').count();
         let new_lines = new.matches('\n').count();
         let delta = new_lines as isize - old_lines as isize;
-        if (delta != 0 || !self.x.marks.is_empty())
-            && let Some((first, last_old)) = changed_rows(&self.last_sent_text, new)
-        {
+        let rows = if delta != 0 || !self.x.marks.is_empty() {
+            changed_rows(&self.last_sent_text, new)
+        } else {
+            None
+        };
+        self.track_rows(rows, delta);
+    }
+
+    /// [`Buffer::track_change`] with the change already known: rows
+    /// `first..=last_old` of the old text changed and the row count moved
+    /// by `delta`.
+    pub(super) fn track_rows(&mut self, rows: Option<(usize, usize)>, delta: isize) {
+        if let Some((first, last_old)) = rows {
             self.x.marks.shift(first, last_old, delta);
             if delta != 0 {
                 self.p2.changes.shift(first, last_old, delta);
@@ -1309,7 +1319,7 @@ impl Buffer {
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase());
         self.syntax_resolved_for = None;
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         self.lsp = None;
         if self.p2.plain.is_none() {
             self.lsp = lsp.open_doc(&self.path, &text);

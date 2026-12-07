@@ -265,7 +265,7 @@ pub struct SynSpan {
     pub style: Style,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct LineState {
     parse: ParseState,
     highlight: HighlightState,
@@ -275,24 +275,34 @@ struct LineState {
 /// up doesn't re-parse from a checkpoint every step.
 const SPAN_SLACK: usize = CHECKPOINT_EVERY / 2;
 
+/// How far past an edit [`SyntaxCache::edit_rows`] parses looking for the
+/// state to meet the old one before it ends the prefix there instead.
+const CONVERGE_LIMIT: usize = 2 * CHECKPOINT_EVERY;
+
 /// Per-buffer syntax spans with syntect state carried across lines.
 ///
 /// The parse is a *prefix* of the document: `hashes[i]` is the hash of
 /// row `i`'s text as parsed, `frontier` the parser state at the start of
-/// row `hashes.len()`, and `checkpoints[k]` the state at the start of row
-/// `k * CHECKPOINT_EVERY`. Those are all the cache keeps per row — spans
-/// are only *materialised* for the windows the last [`SyntaxCache::ensure`]
-/// asked for (plus [`SPAN_SLACK`] rows each side). A window outside what
-/// is materialised re-parses from the checkpoint at or before it, or from
-/// `tail`, the state where the last materialised run stopped (so scrolling
-/// down one row parses one row). An edit at row `r` rolls the prefix back
-/// to the checkpoint at or before `r`.
+/// row `hashes.len()`, and `checkpoints` `(row, state at its start)`
+/// about every [`CHECKPOINT_EVERY`] rows (exactly, until an edit moved the
+/// rows below it). Those are all the cache keeps per row — spans (and the
+/// state each row started in, `states`) are only *materialised* for the
+/// windows the last [`SyntaxCache::ensure`] asked for (plus [`SPAN_SLACK`]
+/// rows each side). A window outside what is materialised re-parses from
+/// the checkpoint at or before it, or from `tail`, the state where the
+/// last materialised run stopped (so scrolling down one row parses one
+/// row). An edit whose rows are known ([`SyntaxCache::edit_rows`])
+/// re-parses those rows and stops where the state after them meets the
+/// one already there (typing in a line: one row); otherwise
+/// ([`SyntaxCache::invalidate_changed`]) the prefix rolls back to the
+/// checkpoint at or before the first changed row.
 pub struct SyntaxCache {
     syntax: Option<&'static SyntaxReference>,
     hashes: Vec<u64>,
-    checkpoints: Vec<LineState>,
+    checkpoints: Vec<(usize, LineState)>,
     frontier: Option<LineState>,
     spans: BTreeMap<usize, Vec<SynSpan>>,
+    states: BTreeMap<usize, LineState>,
     tail: Option<(usize, LineState)>,
     parses: usize,
     theme: ThemeRef,
@@ -318,6 +328,7 @@ impl SyntaxCache {
             checkpoints: Vec::new(),
             frontier: None,
             spans: BTreeMap::new(),
+            states: BTreeMap::new(),
             tail: None,
             parses: 0,
             theme: ThemeRef::default(),
@@ -365,6 +376,7 @@ impl SyntaxCache {
         self.checkpoints.clear();
         self.frontier = None;
         self.spans.clear();
+        self.states.clear();
         self.tail = None;
     }
 
@@ -373,6 +385,7 @@ impl SyntaxCache {
     /// checkpoint interval before its window.
     pub fn shed(&mut self) {
         self.spans = BTreeMap::new();
+        self.states = BTreeMap::new();
         self.tail = None;
     }
 
@@ -418,21 +431,156 @@ impl SyntaxCache {
     }
 
     fn truncate_to(&mut self, row: usize) {
-        let k = row / CHECKPOINT_EVERY;
-        if k >= self.checkpoints.len() {
+        let k = self.checkpoints.partition_point(|(r, _)| *r <= row);
+        if k == 0 {
             // No checkpoint that early can exist without the rows before
             // it; start over.
             self.clear();
             return;
         }
-        let keep = k * CHECKPOINT_EVERY;
-        self.checkpoints.truncate(k + 1);
+        let keep = self.checkpoints[k - 1].0;
+        self.checkpoints.truncate(k);
         self.hashes.truncate(keep);
-        self.frontier = Some(self.checkpoints[k].clone());
+        self.frontier = Some(self.checkpoints[k - 1].1.clone());
         self.spans.split_off(&keep);
+        self.states.split_off(&keep);
         if self.tail.as_ref().is_some_and(|(t, _)| *t > keep) {
             self.tail = None;
         }
+    }
+
+    /// The parser state at the start of `row` when the cache knows it
+    /// without parsing: a materialised row, a checkpoint, the frontier.
+    fn known_start(&self, row: usize) -> Option<&LineState> {
+        if row == self.hashes.len() {
+            return self.frontier.as_ref();
+        }
+        if let Some(st) = self.states.get(&row) {
+            return Some(st);
+        }
+        let k = self.checkpoints.partition_point(|(r, _)| *r < row);
+        self.checkpoints
+            .get(k)
+            .filter(|(r, _)| *r == row)
+            .map(|(_, st)| st)
+    }
+
+    /// Take a text change whose rows are known: rows `e.first..e.old_end`
+    /// became `e.first..e.new_end`. Re-parses from the first changed row
+    /// and stops as soon as the state at the start of a row equals the
+    /// state that row started in before (from there on every row parses
+    /// as it did; its spans only move by the change in row count): typing
+    /// inside a line costs that one line, where rolling back to a
+    /// checkpoint re-parsed up to the end of the screen. When the state
+    /// does not meet the old one within [`CONVERGE_LIMIT`] rows (an opened
+    /// block comment) or the old one is not known, the parse so far
+    /// becomes the end of the prefix. The spans that come out are the
+    /// same as after [`SyntaxCache::invalidate_changed`]: a row's spans
+    /// are a pure function of its text and the state it starts in.
+    pub fn edit_rows(&mut self, lines: &Lines, e: crate::rowedit::RowEdit) {
+        let len = self.hashes.len();
+        if self.syntax.is_none() || e.first >= len {
+            // Nothing parsed at or after the edit: the prefix stands.
+            return;
+        }
+        if e.old_end > len {
+            self.truncate_to(e.first);
+            return;
+        }
+        let Some(start) = self.known_start(e.first).cloned() else {
+            self.truncate_to(e.first);
+            return;
+        };
+        let ss = syntax_set();
+        let (h, th) = (self.theme.hl, self.theme.theme);
+        let delta = e.delta();
+        let mut text = String::new();
+        let mut st = start;
+        // Per new row from `e.first`: spans, hash, the state it started in.
+        let mut parsed: Vec<(Vec<SynSpan>, u64, LineState)> = Vec::new();
+        let mut row = e.first;
+        let met = loop {
+            if row >= e.new_end {
+                let old_row = (row as isize - delta) as usize;
+                if old_row >= len {
+                    // The old prefix ended here: so does the new one.
+                    break false;
+                }
+                match self.known_start(old_row) {
+                    Some(old) if *old == st => break true,
+                    Some(_) if row < e.new_end + CONVERGE_LIMIT => {}
+                    _ => break false,
+                }
+            }
+            let chars = row_slice(lines, row);
+            let begin = st.clone();
+            let spans = parse_chars(&mut st, chars, &mut text, ss, h, th);
+            self.parses += 1;
+            parsed.push((spans, hash_chars(chars), begin));
+            row += 1;
+        };
+        let first = e.first;
+        let old_end = (row as isize - delta) as usize;
+        // Rows past the edit keep their place shifted by `delta` when the
+        // state met the old one; otherwise they are dropped and the prefix
+        // ends at `row`.
+        let shift = |r: usize| (r as isize + delta) as usize;
+        let mut cps = std::mem::take(&mut self.checkpoints);
+        let after: Vec<(usize, LineState)> = if met {
+            cps.iter()
+                .filter(|(r, _)| *r >= old_end)
+                .map(|(r, st)| (shift(*r), st.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        cps.retain(|(r, _)| *r <= first);
+        let mut last = cps.last().map_or(0, |(r, _)| *r);
+        for (i, (_, _, begin)) in parsed.iter().enumerate() {
+            let r = first + i;
+            if r > first && r >= last + CHECKPOINT_EVERY {
+                cps.push((r, begin.clone()));
+                last = r;
+            }
+        }
+        cps.extend(after);
+        self.checkpoints = cps;
+
+        let moved_spans = self.spans.split_off(&first);
+        let moved_states = self.states.split_off(&first);
+        if met {
+            self.spans.extend(
+                moved_spans
+                    .into_iter()
+                    .filter(|(r, _)| *r >= old_end)
+                    .map(|(r, v)| (shift(r), v)),
+            );
+            self.states.extend(
+                moved_states
+                    .into_iter()
+                    .filter(|(r, _)| *r >= old_end)
+                    .map(|(r, v)| (shift(r), v)),
+            );
+        }
+        let mut hashes = Vec::with_capacity(parsed.len());
+        for (i, (spans, hash, begin)) in parsed.into_iter().enumerate() {
+            self.spans.insert(first + i, spans);
+            self.states.insert(first + i, begin);
+            hashes.push(hash);
+        }
+        if met {
+            self.hashes.splice(first..old_end, hashes);
+        } else {
+            self.hashes.truncate(first);
+            self.hashes.extend(hashes);
+            self.frontier = Some(st);
+        }
+        self.tail = match self.tail.take() {
+            Some((t, s)) if t <= first => Some((t, s)),
+            Some((t, s)) if met && t >= old_end => Some((shift(t), s)),
+            _ => None,
+        };
+        debug_assert!(!met || self.hashes.len() == shift(len));
     }
 
     /// Materialise spans for every row in `windows` (clamped to the
@@ -472,10 +620,15 @@ impl SyntaxCache {
             });
             while self.hashes.len() < hi {
                 let row = self.hashes.len();
-                if row.is_multiple_of(CHECKPOINT_EVERY)
-                    && self.checkpoints.len() == row / CHECKPOINT_EVERY
+                if self
+                    .checkpoints
+                    .last()
+                    .is_none_or(|(r, _)| row >= r + CHECKPOINT_EVERY)
                 {
-                    self.checkpoints.push(st.clone());
+                    self.checkpoints.push((row, st.clone()));
+                }
+                if keep(row) {
+                    self.states.insert(row, st.clone());
                 }
                 let chars = row_slice(lines, row);
                 let spans = parse_chars(&mut st, chars, &mut text, ss, h, th);
@@ -506,6 +659,7 @@ impl SyntaxCache {
 
         // 3. Drop what no window wants.
         self.spans.retain(|row, _| keep(*row));
+        self.states.retain(|row, _| keep(*row));
     }
 
     /// Parse rows `a..b` (all inside the prefix) from the nearest state at
@@ -521,16 +675,19 @@ impl SyntaxCache {
         let ss = syntax_set();
         let h = self.theme.hl;
         let th = self.theme.theme;
-        let k = (a / CHECKPOINT_EVERY).min(self.checkpoints.len().saturating_sub(1));
-        let cp_row = k * CHECKPOINT_EVERY;
+        let k = self.checkpoints.partition_point(|(r, _)| *r <= a);
+        let Some((cp_row, cp_st)) = k.checked_sub(1).map(|k| &self.checkpoints[k]) else {
+            return;
+        };
+        let cp_row = *cp_row;
         let (mut row, mut st) = match self.tail.take() {
             Some((t, st)) if t <= a && t >= cp_row => (t, st),
-            _ => match self.checkpoints.get(k) {
-                Some(st) => (cp_row, st.clone()),
-                None => return,
-            },
+            _ => (cp_row, cp_st.clone()),
         };
         while row < b {
+            if keep(row) {
+                self.states.insert(row, st.clone());
+            }
             let chars = row_slice(lines, row);
             let spans = parse_chars(&mut st, chars, text, ss, h, th);
             self.parses += 1;
@@ -696,6 +853,64 @@ mod tests {
         let mine = theme_named(path.to_str().unwrap()).unwrap();
         assert_eq!(style_with(mine), github, "a .tmTheme path loads");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `edit_rows` under random edits (and pairs of edits composed before
+    /// a render) materialises exactly the spans a fresh cache parses from
+    /// row 0 for the same windows - in Rust and Python, where an opened
+    /// `/*` or `"""` keeps the state from meeting the old one.
+    #[test]
+    fn edit_rows_spans_match_a_fresh_parse_under_random_edits() {
+        use crate::rowedit::tests::{Rng, random_edit, rows_of};
+        use crate::rowedit::{RowEdit, row_diff};
+        let docs = [
+            (
+                "rs",
+                "fn a() {\n    let s = \"x\"; // c\n    /* b */\n}\n".repeat(30),
+            ),
+            (
+                "py",
+                "def a():\n    \"\"\"doc\n    more\"\"\"\n    return 'x'  # c\n\n".repeat(30),
+            ),
+        ];
+        let mut rng = Rng(0x51_7cc1_b727_220a);
+        for (ext, text) in docs {
+            for _ in 0..12 {
+                let mut rows = rows_of(&text);
+                let mut cache = SyntaxCache::new();
+                cache.set_syntax(syntax_for_ext(ext));
+                let mut pending: Option<RowEdit> = None;
+                for step in 0..60 {
+                    let before = rows.clone();
+                    random_edit(&mut rows, &mut rng);
+                    let lines = Lines::new(rows.clone());
+                    if let Some(e) = row_diff(&before, &lines) {
+                        pending = Some(pending.map_or(e, |p| p.then(e)));
+                    }
+                    if step % 3 == 2 {
+                        continue; // two edits before the next render
+                    }
+                    if let Some(e) = pending.take() {
+                        cache.edit_rows(&lines, e);
+                    }
+                    let n = lines.len();
+                    let at = rng.below(n);
+                    let window = at.saturating_sub(20)..(at + 20).min(n);
+                    let windows = std::slice::from_ref(&window);
+                    cache.ensure(&lines, windows);
+                    let mut fresh = SyntaxCache::new();
+                    fresh.set_syntax(syntax_for_ext(ext));
+                    fresh.ensure(&lines, windows);
+                    for r in window.clone() {
+                        assert_eq!(cache.spans(r), fresh.spans(r), "{ext} step {step} row {r}");
+                    }
+                    assert!(cache.hashes.len() <= n);
+                    for (r, h) in cache.hashes.iter().enumerate() {
+                        assert_eq!(*h, hash_chars(&rows[r]), "{ext} step {step} hash {r}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

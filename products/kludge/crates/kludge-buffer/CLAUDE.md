@@ -435,7 +435,17 @@ Wiring in `pass2.rs`:
   code actions, the markdown helpers, `replace`) — *not* on the
   over-set `decor_dirty`. `fold_computes()` is the test hook. A full
   pass (line hashes + ranges + hidden rows) is ~0.6 ms on 10k lines in
-  release; it is not incremental.
+  release. A key's edit (`fold_log`, a `rowedit::ChangeLog` taken with
+  `take_strict`: any revision bump not noted with its rows reads as
+  `Unknown`) re-hashes only its rows, and the indent and Markdown
+  fallbacks keep each row's signature and their ranges
+  (`FoldView::fallback_cache`, `folds::FoldCache` / `FallbackKind`: the
+  indent, or fence / blank / heading level): only the edit's rows are
+  measured again, and an edit that moved no row and no signature (typing
+  inside a line) leaves the fold state and hidden rows as they are -
+  recomputing sorted every range of the file per key, and `set_ranges` /
+  `sync_hidden` walked them all again. Test:
+  `window_tests::fallback_folds_follow_typing_like_a_rescan`.
 - **Closed folds survive edits**: `first_change(old_hashes, new)` gives
   the first changed row and the line delta; `shift_for_edit` moves
   headers at or below it (dropping ones inside a deletion), then
@@ -477,8 +487,8 @@ edtui 0.11.3, copied from crates.io with its LICENSE (MIT), wired in by
 its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 `Cargo.lock` (the `[[example]]` entries are dropped from its
 `Cargo.toml`). Every change carries a `KLUDGE-PATCH: folding`,
-`KLUDGE-PATCH: motions`, `KLUDGE-PATCH: daily-driver` or
-`KLUDGE-PATCH: breakindent` comment.
+`KLUDGE-PATCH: motions`, `KLUDGE-PATCH: daily-driver`,
+`KLUDGE-PATCH: breakindent` or `KLUDGE-PATCH: undo-snapshot` comment.
 
 **Folding** — hidden rows, nothing else:
 
@@ -499,6 +509,13 @@ its tests. Not vendored: `examples/`, `resources/`, `.github/`,
 | `state/undo.rs` | `pub fn capture_undo()`: kludge-side edits (comment, surround, `:s`, block mode, LSP edits) take a snapshot like edtui's own actions, honouring undo groups |
 | `actions/kludge.rs` | `Target::Span(Span)` and its `operator_span` arm: an operator over a span kludge resolved (`dip`, `cit`, `daa`) |
 | `lib.rs` | `pub use state::selection::Selection` (visual `ip` / `it` / `ia`) |
+
+**Undo snapshot** (`KLUDGE-PATCH: undo-snapshot`) — `state/undo.rs`:
+`UndoState` keeps the text flat (`Flat { chars, lens }`, two
+allocations) instead of a `Lines` clone (one allocation per row, freed
+the same way when it falls off the 100-deep stack); vim mode snapshots
+on every insert-mode Backspace / Delete. Same text back on `u` / `U`
+(`flat_snapshots_undo_and_redo_to_the_same_text`).
 
 **Breakindent** (`KLUDGE-PATCH: breakindent`) — wrapped continuation
 rows start at the line's indent (off unless `EditorView::break_indent(true)`):
@@ -544,7 +561,8 @@ objects are the multi-line kludge ones.
    a scratch dir; diff `vendor/edtui/src` against the *old* upstream
    (`edtui-0.11.3`) to get the kludge hunks: `diff -ru <old>/src
    vendor/edtui/src`. Every hunk should contain `KLUDGE-PATCH`
-   (`folding`, `motions` or `daily-driver`).
+   (`folding`, `motions`, `daily-driver`, `breakindent` or
+   `undo-snapshot`).
 
 2. Replace `vendor/edtui` with the new release (keep its LICENSE, drop
    `examples/` / `resources/` and the `[[example]]` tables), then
@@ -860,6 +878,38 @@ rule that keeps it right: every writer of `last_sent_text` bumps
 the rows themselves are compared, so a paste or a host's direct
 `editor.lines` write is seen by the next key. `shed_caches` drops it.
 Test: `seen_lines_tests`.
+
+**A key that changes text costs its rows (unreleased; `src/rowedit.rs`,
+`Buffer::note_key_change`).** `seen_lines` is a `Vec<Vec<char>>`; after
+a key `row_diff` (top and bottom runs of equal rows, a compare per row)
+gives the `RowEdit { first, old_end, new_end }`, and everything that
+used to take a whole pass takes the rows instead: `text_splice` puts the
+new rows into `last_sent_text` (`replace_range`, a newline count to find
+the byte offset - memory speed), `splice_rows` into the snapshot (no
+clone of every row), `track_rows` gets the rows and the newline delta,
+the LSP gets `kludge_lsp::text_edit_spliced` (exactly
+`text_edit_between`'s answer, scanning from the splice) through
+`LspDoc::did_change_known` (the whole text is built only for a server
+that syncs whole documents or is starting; nothing for a failed one),
+and the edit is noted on `decor_dirty` and `fold_log`
+(`ChangeLog::rows`). `dirty` and the shared-store publish still compare
+/ copy the text (memcmp / memcpy). With no valid snapshot it is the
+whole-text path (`note_key_change_whole`, the old code). `text()` is a
+copy of `last_sent_text` while the rows still equal the snapshot.
+`decor_dirty` is a `ChangeLog` (`unknown()` at every other text change -
+the type makes each site say so) consumed by `render_with_opts`: rows ->
+`SyntaxCache::edit_rows` + `BracketCache::edit_rows` (each redoes the
+rows and stops where its state meets the old one; typing inside a line
+re-parses one row - rolling back to a checkpoint re-parsed to the end
+of the screen, ~100 rows, 2-3 ms of syntect a key); `Unknown` ->
+`invalidate_changed` + `mark_dirty_from` as before. Tests:
+`rowedit::tests` (random edits: the splices equal a rebuild, `then`
+covers both edits), `syntax::tests::edit_rows_spans_match_a_fresh_parse_under_random_edits`,
+`decorations::tests::bracket_edit_rows_matches_a_rescan_under_random_edits`,
+`window_tests::typing_redoes_only_its_rows_and_draws_what_a_rescan_draws`
+(every frame cell-for-cell against a twin whose changes are all
+`unknown()`; one parse per typed letter; no whole-text pass in an
+insert), kludge-lsp `the_spliced_edit_is_the_whole_text_edit`.
 
 **The bracket table is a packed, lazy prefix.** `BracketCache` stores
 one `u32` per row (`pack_state`: depth << 4 | quote << 1 | comment),

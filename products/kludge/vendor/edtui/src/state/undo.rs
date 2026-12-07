@@ -46,8 +46,47 @@ impl Stack {
 
 #[derive(Debug, Clone)]
 pub(crate) struct UndoState {
-    lines: Lines,
+    // KLUDGE-PATCH: undo-snapshot — the text is kept flat (all chars in one
+    // allocation, row lengths in another) instead of a `Lines` clone: a
+    // snapshot is taken on every insert-mode Backspace, and cloning a
+    // 50,000-row `Lines` is 50,000 allocations (and as many frees when it
+    // falls off the stack). Same text back on undo / redo.
+    lines: Flat,
     cursor: Index2,
+}
+
+/// KLUDGE-PATCH: undo-snapshot — a `Lines` in two allocations.
+#[derive(Debug, Clone)]
+struct Flat {
+    chars: Vec<char>,
+    lens: Vec<usize>,
+}
+
+impl Flat {
+    fn of(lines: &Lines) -> Self {
+        let rows = lines.iter_row();
+        let mut lens = Vec::with_capacity(lines.len());
+        let mut total = 0;
+        for r in rows {
+            lens.push(r.len());
+            total += r.len();
+        }
+        let mut chars = Vec::with_capacity(total);
+        for r in lines.iter_row() {
+            chars.extend_from_slice(r);
+        }
+        Self { chars, lens }
+    }
+
+    fn into_lines(self) -> Lines {
+        let mut rows = Vec::with_capacity(self.lens.len());
+        let mut at = 0;
+        for n in self.lens {
+            rows.push(self.chars[at..at + n].to_vec());
+            at += n;
+        }
+        Lines::new(rows)
+    }
 }
 
 impl EditorState {
@@ -59,7 +98,7 @@ impl EditorState {
             None => {}
         }
         let editor_state = UndoState {
-            lines: self.lines.clone(),
+            lines: Flat::of(&self.lines),
             cursor: self.cursor,
         };
         self.undo.push(editor_state);
@@ -76,10 +115,10 @@ impl EditorState {
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo.pop() {
             let current = UndoState {
-                lines: self.lines.clone(),
+                lines: Flat::of(&self.lines),
                 cursor: self.cursor,
             };
-            self.lines = prev.lines;
+            self.lines = prev.lines.into_lines();
             self.cursor = prev.cursor;
             self.redo.push(current);
         }
@@ -88,12 +127,33 @@ impl EditorState {
     pub fn redo(&mut self) {
         if let Some(prev) = self.redo.pop() {
             let current = UndoState {
-                lines: self.lines.clone(),
+                lines: Flat::of(&self.lines),
                 cursor: self.cursor,
             };
-            self.lines = prev.lines;
+            self.lines = prev.lines.into_lines();
             self.cursor = prev.cursor;
             self.undo.push(current);
+        }
+    }
+}
+
+// KLUDGE-PATCH: undo-snapshot — the flat snapshot gives the same text back.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_snapshots_undo_and_redo_to_the_same_text() {
+        for text in ["", "one", "a\n\nb\n", "\u{1f980}\u{e9}\n\tx\n\n"] {
+            let mut st = EditorState::new(Lines::from(text));
+            let before = st.lines.clone();
+            st.capture();
+            st.lines.push(vec!['z']);
+            let after = st.lines.clone();
+            st.undo();
+            assert_eq!(st.lines, before, "{text:?}");
+            st.redo();
+            assert_eq!(st.lines, after, "{text:?}");
         }
     }
 }

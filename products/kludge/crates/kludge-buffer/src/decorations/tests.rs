@@ -1129,3 +1129,56 @@ fn bracket_table_resumes_from_the_first_changed_row() {
     }
     assert!(cache.state_before(700).in_block_comment);
 }
+
+/// `BracketCache::edit_rows` under random edits (two composed between
+/// scans too) leaves exactly the table a rescan from row 0 builds, in a
+/// Rust and a Python file (block comments, strings, triple quotes).
+#[test]
+fn bracket_edit_rows_matches_a_rescan_under_random_edits() {
+    use crate::rowedit::tests::{Rng, random_edit, rows_of};
+    use crate::rowedit::{RowEdit, row_diff};
+    let docs = [
+        (
+            "rs",
+            "fn a() {\n    let s = \"(x\"; // [c\n    /* { b */ v[0]\n}\n".repeat(25),
+        ),
+        (
+            "py",
+            "def a(x):\n    \"\"\"(doc\n    more\"\"\"\n    return {'x': [1]}\n\n".repeat(25),
+        ),
+    ];
+    let mut rng = Rng(0xdead_beef_cafe_f00d);
+    for (ext, text) in docs {
+        for _ in 0..15 {
+            let mut rows = rows_of(&text);
+            let mut cache = BracketCache::new();
+            cache.ensure(&Lines::new(rows.clone()), Some(ext));
+            let mut pending: Option<RowEdit> = None;
+            for step in 0..60 {
+                let before = rows.clone();
+                random_edit(&mut rows, &mut rng);
+                let lines = Lines::new(rows.clone());
+                if let Some(e) = row_diff(&before, &lines) {
+                    pending = Some(pending.map_or(e, |p| p.then(e)));
+                }
+                if step % 3 == 2 {
+                    continue;
+                }
+                if let Some(e) = pending.take() {
+                    cache.edit_rows(&lines, Some(ext), e);
+                }
+                let upto = rng.below(lines.len() + 1);
+                cache.ensure_upto(&lines, Some(ext), upto);
+                let mut fresh = BracketCache::new();
+                fresh.ensure(&lines, Some(ext));
+                let n = cache.rows().min(lines.len());
+                assert!(cache.rows() >= upto.min(lines.len()));
+                assert_eq!(
+                    cache.state_after[..n],
+                    fresh.state_after[..n],
+                    "{ext} step {step}"
+                );
+            }
+        }
+    }
+}

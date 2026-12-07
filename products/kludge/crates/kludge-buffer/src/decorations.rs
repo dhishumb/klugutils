@@ -838,6 +838,62 @@ impl BracketCache {
         }
     }
 
+    /// Take a text change whose rows are known (rows `e.first..e.old_end`
+    /// became `e.first..e.new_end`): rescan from the first changed row
+    /// until the state after a row is the one the table held after the
+    /// matching old row - from there the old states hold, moved by the
+    /// change in row count. Typing inside a line rescans that line; the
+    /// table is exactly what a rescan from `e.first` would give. An edit
+    /// past the scanned rows, or a table already stale, falls back to
+    /// [`BracketCache::mark_dirty_from`].
+    pub fn edit_rows(&mut self, lines: &Lines, ext: Option<&str>, e: crate::rowedit::RowEdit) {
+        let len = self.state_after.len();
+        if self.dirty_from.is_some() || e.old_end > len {
+            self.mark_dirty_from(e.first);
+            return;
+        }
+        if e.first >= len {
+            // Nothing scanned at or after the edit.
+            return;
+        }
+        let lang = lang_for(ext);
+        let delta = e.delta();
+        let mut st = self.state_before(e.first);
+        let mut fresh: Vec<u32> = Vec::new();
+        let mut row = e.first;
+        let met = loop {
+            if row >= e.new_end {
+                let old_row = (row as isize - delta) as usize;
+                if old_row >= len || row >= e.new_end + 64 {
+                    break false;
+                }
+                let old = if old_row == 0 {
+                    pack_state(ScanState::start())
+                } else {
+                    self.state_after[old_row - 1]
+                };
+                if old == pack_state(st) {
+                    break true;
+                }
+            }
+            if row >= lines.len() {
+                break false;
+            }
+            let chars = lines.get(RowIndex::new(row)).map_or(&[][..], Vec::as_slice);
+            let (_, after) = scan_line(chars, st, lang);
+            st = after;
+            fresh.push(pack_state(st));
+            row += 1;
+        };
+        if met {
+            let old_end = (row as isize - delta) as usize;
+            self.state_after.splice(e.first..old_end, fresh);
+        } else {
+            self.state_after.truncate(e.first);
+            self.state_after.extend(fresh);
+        }
+    }
+
     /// Scanner state at the *start* of `row`.
     #[must_use]
     pub fn state_before(&self, row: usize) -> ScanState {

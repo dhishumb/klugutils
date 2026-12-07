@@ -918,6 +918,16 @@ them, generalised. Check these before claiming daemon code works.
   tab's `git status` takes `index.lock` opportunistically, so a test
   settles the tab (`in_flight == 0`, no pending preview) before any op
   that writes the index.
+- **A child whose env sets `PATH` is started by its full path.** std
+  starts a bare program name under a changed `PATH` with `fork` +
+  `execvp` instead of `posix_spawn`, and a `fork` of the server holds
+  every allocator lock for its length and leaves every page
+  copy-on-write until the exec: each session's next frame waits. The
+  Editor's git diff (asked 300 ms into every burst of typing, with a
+  profile `PATH`) cost a 3-4 ms hitch per run in the typing probe, more
+  in a big server. Resolve the program on the child's `PATH` first
+  (kludge-tab-editor `gutter_git::git_program`) for anything spawned
+  while the user types or scrolls.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

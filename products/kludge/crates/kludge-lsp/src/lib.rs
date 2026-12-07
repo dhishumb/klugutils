@@ -540,6 +540,76 @@ pub fn text_edit_between(old: &str, new: &str) -> Option<(Range, String)> {
     Some((range, new[p..nb.len() - s].to_string()))
 }
 
+/// [`text_edit_between`]`(old, new)` for `new` = `old[..lo] + rep +
+/// old[old_hi..]`, without building `new` or walking the whole of either:
+/// the scan starts at the splice (everything before `lo` and after
+/// `old_hi` is known equal). `lo_pos` is the LSP position of byte `lo` in
+/// `old` (UTF-16 column), which must be a row start or the newline ending
+/// a row. The answer is exactly `text_edit_between`'s.
+pub fn text_edit_spliced(
+    old: &str,
+    lo: usize,
+    old_hi: usize,
+    rep: &str,
+    lo_pos: Position,
+) -> Option<(Range, String)> {
+    let (ob, rb) = (old.as_bytes(), rep.as_bytes());
+    let olen = ob.len();
+    let nlen = olen - (old_hi - lo) + rb.len();
+    // The new text's byte `i`.
+    let nb = |i: usize| -> u8 {
+        if i < lo {
+            ob[i]
+        } else if i < lo + rb.len() {
+            rb[i - lo]
+        } else {
+            ob[i - lo - rb.len() + old_hi]
+        }
+    };
+    if olen == nlen && &ob[lo..old_hi] == rb {
+        return None;
+    }
+    let new_boundary = |i: usize| i == nlen || i < nlen && (nb(i) & 0xC0) != 0x80;
+    let mut p = lo;
+    while p < olen.min(nlen) && ob[p] == nb(p) {
+        p += 1;
+    }
+    while !old.is_char_boundary(p) || !new_boundary(p) {
+        p -= 1;
+    }
+    let max_s = (olen - p).min(nlen - p);
+    let mut s = (olen - old_hi).min(max_s);
+    while s < max_s && ob[olen - 1 - s] == nb(nlen - 1 - s) {
+        s += 1;
+    }
+    while !old.is_char_boundary(olen - s) || !new_boundary(nlen - s) {
+        s -= 1;
+    }
+    let pos = |upto: usize| -> Position {
+        let seg = &old[lo..upto];
+        match seg.rfind('\n') {
+            Some(k) => Position {
+                line: lo_pos.line + seg.matches('\n').count() as u32,
+                character: seg[k + 1..].chars().map(|c| c.len_utf16() as u32).sum(),
+            },
+            None => Position {
+                line: lo_pos.line,
+                character: lo_pos.character
+                    + seg.chars().map(|c| c.len_utf16() as u32).sum::<u32>(),
+            },
+        }
+    };
+    let range = Range {
+        start: pos(p),
+        end: pos(olen - s),
+    };
+    let bytes: Vec<u8> = (p..nlen - s).map(nb).collect();
+    Some((
+        range,
+        String::from_utf8(bytes).expect("cut at char boundaries"),
+    ))
+}
+
 impl LspDoc {
     /// The server answers `inlayHint` (`None` while it is starting).
     pub fn supports_inlay_hints(&self) -> Option<bool> {
@@ -598,6 +668,32 @@ impl LspDoc {
             return;
         }
         self.send_change(new.to_string(), edit);
+    }
+
+    /// Send an edit already worked out ([`text_edit_spliced`]): an
+    /// incremental server gets only the range, so the whole text is built
+    /// (`full`) only for a server that syncs whole documents or is still
+    /// starting. Nothing at all for a server that failed to start.
+    pub fn did_change_known(
+        &mut self,
+        edit: Option<(Range, String)>,
+        full: impl FnOnce() -> String,
+    ) {
+        if edit.is_none() || self.handle.failure().is_some() {
+            return;
+        }
+        let text = if self.handle.syncs_incrementally() == Some(true) {
+            String::new()
+        } else {
+            full()
+        };
+        self.send_change(text, edit);
+    }
+
+    /// Whether a change sent now would reach a server (it is starting or
+    /// running, not failed).
+    pub fn wants_changes(&self) -> bool {
+        self.handle.failure().is_none()
     }
 
     pub fn did_change(&mut self, text: String) {
@@ -1265,6 +1361,104 @@ while True:
         let (r, _) = text_edit_between("\u{1f980}x", "\u{1f980}y").unwrap();
         assert_eq!(r.start.character, 2);
         assert!(text_edit_between("same", "same").is_none());
+    }
+
+    /// The spliced form answers exactly what `text_edit_between` does on
+    /// the whole texts, for random splices at row starts and row ends
+    /// (repeated rows, multi-byte and astral characters, empty texts).
+    #[test]
+    fn the_spliced_edit_is_the_whole_text_edit() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        let pieces = ["ab", "a", "", "\u{e9}", "\u{1f980}", "x y", "ab"];
+        for _ in 0..20_000 {
+            let rows: Vec<String> = (0..next(5))
+                .map(|_| (0..next(3)).map(|_| pieces[next(pieces.len())]).collect())
+                .collect();
+            let old = rows.join("\n");
+            // Byte offsets where a row starts, and where one ends.
+            let mut cuts = vec![0];
+            for (i, b) in old.bytes().enumerate() {
+                if b == b'\n' {
+                    cuts.push(i);
+                    cuts.push(i + 1);
+                }
+            }
+            cuts.push(old.len());
+            let lo = cuts[next(cuts.len())];
+            let his: Vec<usize> = cuts.iter().copied().filter(|&c| c >= lo).collect();
+            let hi = his[next(his.len())];
+            let rep: String = (0..next(4))
+                .map(|_| {
+                    let p = pieces[next(pieces.len())];
+                    if next(3) == 0 {
+                        format!("{p}\n")
+                    } else {
+                        p.to_string()
+                    }
+                })
+                .collect();
+            let new = format!("{}{}{}", &old[..lo], rep, &old[hi..]);
+            let head = &old[..lo];
+            let lo_pos = Position {
+                line: head.matches('\n').count() as u32,
+                character: head
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .map(|c| c.len_utf16() as u32)
+                    .sum(),
+            };
+            assert_eq!(
+                text_edit_spliced(&old, lo, hi, &rep, lo_pos),
+                text_edit_between(&old, &new),
+                "{old:?} [{lo}..{hi}] <- {rep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_known_edit_builds_the_whole_text_only_for_a_full_sync_server() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (sync, ranged) in [(2u8, true), (1u8, false)] {
+            let dir = scratch(&format!("known{sync}"));
+            let file = dir.join("a.fake");
+            std::fs::write(&file, "fn a() {}\n").unwrap();
+            let m = manager(&rt, sync, false);
+            let mut doc = m.open_doc(&file, "fn a() {}\n").unwrap();
+            wait_started(&doc);
+            assert!(doc.wants_changes());
+            let old = "fn a() {}\n";
+            let edit = text_edit_spliced(old, 0, old.len(), "fn ab() {}\n", Position::default());
+            let mut built = false;
+            doc.did_change_known(edit, || {
+                built = true;
+                "fn ab() {}\n".to_string()
+            });
+            assert_eq!(built, !ranged, "sync {sync}: the whole text built");
+            let got = wait_for(&dir, "textDocument/didChange", 1);
+            assert_eq!(got.len(), 1, "sync {sync}: {got:?}");
+            if ranged {
+                assert!(got[0].contains("\"text\": \"b\""), "{}", got[0]);
+                assert!(got[0].contains("\"character\": 4"), "{}", got[0]);
+            } else {
+                assert!(got[0].contains("\"text\": \"fn ab() {}\\n\""), "{}", got[0]);
+            }
+            // No change, nothing sent.
+            doc.did_change_known(None, || unreachable!());
+            drop(doc);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

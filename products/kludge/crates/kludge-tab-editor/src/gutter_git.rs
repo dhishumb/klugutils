@@ -324,13 +324,46 @@ pub(crate) enum GitResult {
 }
 
 fn git(dir: &Path, env: &[(String, String)]) -> Command {
-    let mut c = Command::new("git");
+    let mut c = Command::new(git_program(env));
     c.arg("-C")
         .arg(dir)
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
     kludge_tab_api::apply_env(&mut c, env);
     c
+}
+
+/// `git`, found on the `PATH` the child gets when `env` sets one - as
+/// `execvp` would find it. std starts a bare program name under a changed
+/// `PATH` with `fork` + `execvp`, and a `fork` of the server takes every
+/// allocator lock for its length and leaves every page copy-on-write until
+/// the child execs: each diff (asked 300 ms into every burst of typing,
+/// two `git` runs) stalled the session's frame. With a full path std uses
+/// `posix_spawn`. Not found, or `env` leaves `PATH` alone: the bare name,
+/// started as before (the same error when there is none).
+fn git_program(env: &[(String, String)]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bare = PathBuf::from("git");
+    let Some((_, path)) = env.iter().rev().find(|(k, _)| k == "PATH") else {
+        return bare;
+    };
+    if path.is_empty() {
+        return bare;
+    }
+    std::env::split_paths(path)
+        // An empty entry is the current directory, as for `execvp`.
+        .map(|d| {
+            if d.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                d
+            }
+        })
+        .map(|d| d.join("git"))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or(bare)
 }
 
 /// `(repo root, path relative to it with /)`, or `None` outside a repo.
@@ -493,6 +526,37 @@ impl GitWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A changed `PATH` gets `git` by its full path (so std can
+    /// `posix_spawn` it instead of forking the server); no `PATH` in the
+    /// env, a removed one, or no `git` on it: the bare name, as before.
+    #[test]
+    fn git_is_found_on_the_childs_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kludge-gitprog-{}", std::process::id()));
+        let (bin, empty) = (dir.join("bin"), dir.join("empty"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = |p: String| vec![("PATH".to_string(), p)];
+        let both = format!("{}:{}", empty.display(), bin.display());
+        assert_eq!(git_program(&path(both)), git);
+        assert_eq!(git_program(&[]), PathBuf::from("git"));
+        assert_eq!(git_program(&path(String::new())), PathBuf::from("git"));
+        assert_eq!(
+            git_program(&path(empty.display().to_string())),
+            PathBuf::from("git")
+        );
+        // The last `PATH` wins, as `apply_env` sets them in order.
+        let env = vec![
+            ("PATH".to_string(), empty.display().to_string()),
+            ("PATH".to_string(), bin.display().to_string()),
+        ];
+        assert_eq!(git_program(&env), git);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn hunks_and_signs() {

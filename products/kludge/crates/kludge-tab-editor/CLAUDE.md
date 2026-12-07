@@ -322,7 +322,10 @@ when the buffer moved since); `<leader> t a` / `t t` post
   revision's is skipped. Stage = `git apply --cached --unidiff-zero -`
   with a one-hunk patch (`gutter_git::patch_for`); blame = `git blame
   --porcelain -L n,n --contents -` (the buffer's text). Every call gets
-  `ctx.child_env()`. No `git` / no repo / untracked: no signs, no error.
+  `ctx.child_env()`, and `git` is started by its full path on that env's
+  `PATH` (`gutter_git::git_program`; a bare name under a changed `PATH`
+  made std fork the whole server for every run - a frame hitch 300 ms
+  into each burst of typing). No `git` / no repo / untracked: no signs, no error.
   `last_git_thread()` is the test's proof the diff never ran on the
   session thread.
 - **The gutter** (`render_gutter(.., git)`): the git column first (when

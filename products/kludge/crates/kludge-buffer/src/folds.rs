@@ -303,6 +303,9 @@ pub struct FoldView {
     pub(crate) lsp_due: Option<std::time::Instant>,
     /// Tab width the indent fallback measured with.
     pub(crate) tab_width: usize,
+    /// The indent / Markdown fallback's row signatures and ranges at the
+    /// last compute (only while a fallback was the source).
+    pub(crate) fallback_cache: Option<FoldCache>,
 }
 
 fn row_chars(lines: &Lines, r: usize) -> &[char] {
@@ -317,20 +320,77 @@ fn row_chars(lines: &Lines, r: usize) -> &[char] {
 #[must_use]
 pub fn indent_folds(lines: &Lines, tab_width: usize) -> Vec<FoldRange> {
     let tw = tab_width.max(1);
-    let indent_of = |chars: &[char]| -> Option<usize> {
-        let mut w = 0;
-        for &c in chars {
-            match c {
-                ' ' => w += 1,
-                '\t' => w += tw,
-                c if c.is_whitespace() => w += 1,
-                _ => return Some(w),
-            }
+    let indents: Vec<Option<usize>> = (0..lines.len())
+        .map(|r| indent_of(row_chars(lines, r), tw))
+        .collect();
+    indent_folds_from(&indents)
+}
+
+/// A row's indent in columns for [`indent_folds`] (tabs `tw` wide);
+/// `None` for a blank row.
+pub(crate) fn indent_of(chars: &[char], tw: usize) -> Option<usize> {
+    let mut w = 0;
+    for &c in chars {
+        match c {
+            ' ' => w += 1,
+            '\t' => w += tw,
+            c if c.is_whitespace() => w += 1,
+            _ => return Some(w),
         }
-        None // blank
-    };
-    let n = lines.len();
-    let indents: Vec<Option<usize>> = (0..n).map(|r| indent_of(row_chars(lines, r))).collect();
+    }
+    None // blank
+}
+
+/// Which fallback fold ranges a [`FoldCache`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackKind {
+    /// [`indent_folds`] at this tab width.
+    Indent(usize),
+    /// [`markdown_folds`].
+    Markdown,
+}
+
+impl FallbackKind {
+    /// What the fallback reads of one row, packed into a `u32`: the
+    /// ranges are a function of these alone.
+    pub(crate) fn sig(self, chars: &[char]) -> u32 {
+        match self {
+            // `u32::MAX`: blank.
+            Self::Indent(tw) => {
+                indent_of(chars, tw).map_or(u32::MAX, |w| w.min(u32::MAX as usize - 1) as u32)
+            }
+            Self::Markdown => md_sig(chars),
+        }
+    }
+
+    /// The ranges over every row's [`FallbackKind::sig`].
+    pub(crate) fn ranges(self, sigs: &[u32]) -> Vec<FoldRange> {
+        match self {
+            Self::Indent(_) => {
+                let indents: Vec<Option<usize>> = sigs
+                    .iter()
+                    .map(|&s| (s != u32::MAX).then_some(s as usize))
+                    .collect();
+                indent_folds_from(&indents)
+            }
+            Self::Markdown => markdown_folds_from(sigs),
+        }
+    }
+}
+
+/// A fallback's row signatures and the ranges they gave, kept so a key
+/// that changes no row's signature and no row count (typing inside a
+/// line) reuses the ranges, and one that does measures only its rows.
+#[derive(Debug, Clone)]
+pub(crate) struct FoldCache {
+    pub(crate) kind: FallbackKind,
+    pub(crate) sigs: Vec<u32>,
+    pub(crate) ranges: Vec<FoldRange>,
+}
+
+/// [`indent_folds`] over each row's [`indent_of`].
+pub(crate) fn indent_folds_from(indents: &[Option<usize>]) -> Vec<FoldRange> {
+    let n = indents.len();
     let mut out: Vec<FoldRange> = Vec::new();
     // (header row, header indent)
     let mut stack: Vec<(usize, usize)> = Vec::new();
@@ -383,27 +443,44 @@ fn heading_level(chars: &[char]) -> Option<usize> {
 }
 
 fn is_fence(chars: &[char]) -> bool {
-    let t: Vec<char> = chars.iter().skip_while(|c| **c == ' ').copied().collect();
+    let lead = chars.iter().take_while(|c| **c == ' ').count();
+    let t = &chars[lead..];
     t.starts_with(&['`', '`', '`']) || t.starts_with(&['~', '~', '~'])
+}
+
+/// What [`markdown_folds`] reads of a row: bit 0 a fence, bit 1 blank
+/// (whitespace only), bits 2.. the heading level (0: not a heading).
+fn md_sig(chars: &[char]) -> u32 {
+    u32::from(is_fence(chars))
+        | (u32::from(chars.iter().all(|c| c.is_whitespace())) << 1)
+        | ((heading_level(chars).unwrap_or(0) as u32) << 2)
 }
 
 /// Markdown: a heading folds everything up to the next heading of the
 /// same or a higher level. `#` lines inside fenced code are not headings.
 #[must_use]
 pub fn markdown_folds(lines: &Lines) -> Vec<FoldRange> {
-    let n = lines.len();
+    let sigs: Vec<u32> = (0..lines.len())
+        .map(|r| md_sig(row_chars(lines, r)))
+        .collect();
+    markdown_folds_from(&sigs)
+}
+
+/// [`markdown_folds`] over every row's [`md_sig`].
+fn markdown_folds_from(sigs: &[u32]) -> Vec<FoldRange> {
+    let n = sigs.len();
     let mut headings: Vec<(usize, usize)> = Vec::new();
     let mut in_fence = false;
-    for r in 0..n {
-        let chars = row_chars(lines, r);
-        if is_fence(chars) {
+    for (r, &sig) in sigs.iter().enumerate() {
+        if sig & 1 == 1 {
             in_fence = !in_fence;
             continue;
         }
         if in_fence {
             continue;
         }
-        if let Some(level) = heading_level(chars) {
+        let level = (sig >> 2) as usize;
+        if level > 0 {
             headings.push((r, level));
         }
     }
@@ -415,7 +492,7 @@ pub fn markdown_folds(lines: &Lines) -> Vec<FoldRange> {
             .map_or(n, |(nr, _)| *nr);
         let mut end = next.saturating_sub(1);
         // Blank lines before the next heading read as separation.
-        while end > r && row_chars(lines, end).iter().all(|c| c.is_whitespace()) {
+        while end > r && sigs[end] & 2 == 2 {
             end -= 1;
         }
         if end > r {

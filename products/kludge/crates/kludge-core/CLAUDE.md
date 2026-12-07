@@ -722,6 +722,25 @@ what holds now:
   (`typing_perf_tests::a_key_in_the_chat_input_wraps_no_transcript`).
   Probes: `typing_perf_tests.rs` (`#[ignore]`d `typing_perf_*`, the
   scroll probe's pipe; numbers in the CHANGELOG's Unreleased).
+- **Typing in the Editor (unreleased): a key costs its rows, not the
+  file.** kludge-buffer carries each key's change as a `RowEdit`
+  (`rowedit.rs`, kludge-buffer CLAUDE.md "A key that changes text costs
+  its rows"): the syntax cache re-parses the edited row and stops where
+  the parser state meets the old one, the bracket table likewise, the
+  fold hashes / indent folds take the rows, `last_sent_text` and the LSP
+  edit are spliced. The probe for it is
+  `typing_perf_tests::typing_perf_editor_matrix` (`#[ignore]`): generated
+  Rust / Python / TypeScript / Markdown files of 300 / 3,000 / 11,000 /
+  50,000 lines in a scratch project, typed into mid-file and at the end,
+  plain, with git changes (a scratch repo, three changed rows) and with
+  every fold closed (`zM`), letters or a `mixed` stream (Backspace
+  corrections, Enter), optionally paced and with a language server
+  (`KLUDGE_TYPING_*` in its doc; a server runs when its binary is on
+  `PATH`, the label says `lsp:on` / `lsp:off`); it prints p50 / p95 / max
+  of the server's work per key, the worst key's stages and the three
+  slowest keys. Run the test binary itself with `PATH=/usr/bin:/bin` for
+  the no-server numbers; its servers run in the scratch projects and are
+  stopped (`stop_servers`) after each case.
 
 ## Chat — `@`-picker for ad-hoc context
 

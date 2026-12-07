@@ -6,6 +6,66 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.13.0] — 2026-12-07
+
+Upgrading: nothing to do; `./klug update` installs it.
+
+### Performance
+
+Typing in the Editor, measured and cut
+(`typing_perf_tests::typing_perf_editor_matrix`, an `#[ignore]`d probe:
+generated Rust, Python, TypeScript and Markdown files of 300 to 50,000
+lines, typed into mid-file and at the end, with and without git changes
+and closed folds, every key timed through the session's whole frame
+path; release with debug assertions, M1 Max, no language server unless
+said).
+
+- **Each key you type in the Editor now costs about the same in a small
+  file and a big one.** A key used to redo work over the whole file: the
+  text rebuilt and compared, copied for the next key, measured again for
+  folds, the syntax colours worked out again for every row from the edit
+  to the bottom of the screen, the brackets rescanned. Now a key's change
+  is worked out once, as the rows it touched, and each of those steps
+  redoes just those rows - typing inside a line colours that one line
+  again and stops as soon as the rest of the file would come out the
+  same. Typing letters mid-file, the server's work per key, p50 / p95 in
+  ms, before -> after: Rust 300 lines 3.16 / 3.52 -> 1.11 / 1.49; Rust
+  11,000 lines 5.42 / 5.73 -> 1.27 / 1.37; Rust 50,000 lines 11.2 /
+  12.9 -> 1.88 / 2.05; Python 11,000 5.17 / 5.52 -> 1.13 / 1.34;
+  TypeScript 11,000 9.93 / 10.7 -> 1.59 / 1.91 (its grammar was the
+  slowest to colour again); Markdown 50,000 9.12 / 9.83 -> 1.30 / 1.55.
+  The key itself (before the frame is drawn) went from 1.6 ms to 0.2 ms
+  at 11,000 lines and from 7.5 ms to 0.8 ms at 50,000; what is left of
+  a key is mostly drawing the frame, the same in a small file. With
+  every fold closed, 50,000 lines: 12.0 / 13.7 -> 1.81 / 1.95.
+- **Backspace in a big file no longer copies the file one line at a
+  time.** Every Backspace in insert mode saves an undo step (as before),
+  which copied each line separately; the undo copy is now one block, and
+  `u` gives back exactly the same text. Backspace in an 11,000-line
+  file, key to frame: 7.3 -> 2.0 ms.
+- **Folds no longer slow typing in a big file.** The folds (by indent,
+  by Markdown heading, or the language server's) were worked out again
+  over the whole file on every key; a key that adds or removes no line
+  and changes no indent, heading or fence now keeps them. Markdown,
+  50,000 lines: 9.1 -> 1.3 ms a key.
+- **Git change marks no longer stall typing every third of a second.**
+  While you type, the Editor asks git for the file's changes 300 ms into
+  every burst; with a `PATH` set by the profile, starting git copied the
+  whole server process first, and every session's next frame waited for
+  it. git is now started directly. Typing with Backspace and Enter in a
+  50,000-line file with git changes, p95 / max: 18.4 / 22.1 -> 2.95 /
+  3.74 ms.
+- **The completion list no longer slows every frame while it is up.**
+  A language server can answer with thousands of completions, and each
+  frame laid all of them out to show eight; it now lays out the eight.
+  With the language server running and typing paced like a person
+  (Backspace and Enter included), 11,000 lines, p50 / p95: Rust 5.89 /
+  9.43 -> 1.64 / 2.03 ms, Python 8.15 / 17.7 -> 4.71 / 6.58,
+  TypeScript 12.7 / 23.1 -> 5.36 / 7.08.
+- Nothing you see changes: the colours, brackets, folds, git marks, what
+  the language server is sent and the undo steps are the same as before
+  (tests compare every frame against the old way of working them out).
+
 ## [8.12.0] — 2026-12-06
 
 ### Performance

@@ -108,7 +108,7 @@ platforms = ["macos", "linux"]                   # linux: works (Secret Service,
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
-tag = "v8.12.0"
+tag = "v8.13.0"
 # scripts/install.sh installs kludge and links kl -> kludge. It restarts a
 # server with no session itself (nothing is lost); under klug (KLUG=1) it
 # never asks about one with sessions: it leaves it running and exits 0,

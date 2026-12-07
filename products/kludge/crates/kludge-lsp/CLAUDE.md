@@ -17,6 +17,15 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   the handle's flag (`None` while starting). Test: `sync_tests::
   incremental_servers_get_ranges_and_full_ones_the_text` (a fake server
   logging what it gets).
+  A typed key (unreleased) goes through `text_edit_spliced(old, lo,
+  old_hi, rep, lo_pos)` - the same answer as `text_edit_between` for
+  `new = old[..lo] + rep + old[old_hi..]`, scanning from the splice
+  instead of both whole texts and counting lines from `lo_pos` - and
+  `did_change_known(edit, full)`: an incremental server gets the range
+  with no whole text built (`full` runs only for a whole-document server
+  or one still starting), a failed server nothing (`wants_changes()`).
+  Tests: `the_spliced_edit_is_the_whole_text_edit` (20,000 random
+  splices), `a_known_edit_builds_the_whole_text_only_for_a_full_sync_server`.
 - **Inlay hints**: `request_inlay_hints(start, end)` sends
   `textDocument/inlayHint` only when the server advertised
   `inlayHintProvider` (`ServerHandle::supports_inlay_hints`, set from
@@ -35,7 +44,11 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   (the host's `Tab::poll` - never a render: the shell draws only
   within a settle window of a change, so an answer drained by a render
   waits for the next keypress) and renders a popup anchored under the
-  cursor (using `EditorState::cursor_screen_position`). Accept honours
+  cursor (using `EditorState::cursor_screen_position`). The popup builds
+  rows only for the (at most 8) items it shows - the window a `List`
+  scrolled to the selection draws (kludge-buffer `completion_list`); an
+  answer of thousands of items used to be laid out whole every frame
+  while the list was up (`completion_popup_tests`). Accept honours
   `CompletionItem::text_edit` when present, otherwise replaces the
   identifier prefix immediately before the cursor.
 - **Hover**: `K` in normal mode requests `textDocument/hover`. Same

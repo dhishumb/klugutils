@@ -250,7 +250,7 @@ impl Buffer {
     /// made outside the key path (ex commands, LSP edits).
     pub(super) fn commit_text_change(&mut self) {
         self.text_rev += 1;
-        self.decor_dirty = true;
+        self.decor_dirty.unknown();
         let new_text = String::from(self.editor.lines.clone());
         self.track_change(&new_text);
         if !self.readonly {
