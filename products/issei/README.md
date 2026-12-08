@@ -113,11 +113,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.5.0             # optional: pin to the latest tagged release
+git checkout v4.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v3.5.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v4.0.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -158,7 +158,7 @@ fields.
 | Tab | What |
 |---|---|
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
-| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, read-only, every key × `local` and each environment, secrets masked; `r` reads gitops again |
+| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, editable in place, every key × `local` and each environment, secrets masked, `- needs value` where a secret has none, where each value came from; `r` reads gitops again (your edits kept), `t` takes gitops's value for one marked `gitops differs` |
 | **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the run profiles (one per app made for you, and yours: `Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project; the number beside a check is its place in the start order); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
 | **4 story** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
 | **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
@@ -337,30 +337,59 @@ Then it asks four things:
    the error names what was looked for, where, and the setting to
    change; nothing is stored.
 
-Keys the project's env file has and gitops does not are its **secrets**:
-their values go into the (encrypted) store, flagged secret, and are
-never printed. `local` is the dev environment (`dit`) with the app's
-own host keys set to `localhost` and its port key to the app's port; it
-is worked out at launch, so a refreshed dev flows through.
+**The store is the source of truth; gitops is only imported.** Gitops
+never holds a secret: it is read at onboarding and on refresh, and what
+it gave lands in the (encrypted) store, where every value can be edited
+in place. Keys the project's env file has and gitops does not are its
+**secrets**: the env file is the template. Its secret keys appear in
+every environment; its values fill the lower ones only (`local` and
+`dit`), and every other environment shows the key as `- needs value`
+until you fill it in. A secret is never copied upward on its own. A
+project with neither `local` nor `dit` keeps its secrets for every
+environment, as before. Secrets are flagged, masked and never printed.
+`local` is the dev environment (`dit`) with the app's own host keys set
+to `localhost` and its port key to the app's port, worked out at
+launch so a refreshed dev flows through; a value set for `local` itself
+is used over it.
+
+The **env tab** of such a project shows every key × `local` and each
+environment, editable: `Enter` (or `i`) edits a cell, `a` adds a key to
+every environment, `d` deletes one, `#` marks a secret, `c` copies a
+column into another's empty cells, `*` reveals (when *mask secrets* is
+on), `/` filters. A line under the header counts what is missing:
+`3 of 9 secrets missing for xq1`. The last column says where the value
+under the cursor came from: `gitops`, `.env`, `edited`, `from dit`, or
+`needs value`.
+
+**`r` reads gitops again** and never writes over your work: new keys
+are added, values you never touched take gitops's new value, and a
+value you edited is kept and marked `gitops differs`; `t` on it takes
+gitops's value. One line says what happened: `2 added, 3 updated,
+1 differs`.
 
 Once a project is onboarded with gitops, **launches take its env from
-the store** instead of its `.env`: `--env local` (the default) uses
-`local`, `--env dev` the dev environment, and `--db-env pac` any other.
-Pre-flight says which env each app gets. A project never onboarded
-launches as before.
+the store** instead of its `.env`, exactly as the env tab shows it:
+`--env local` (the default) uses `local`, `--env dev` the dev
+environment, and `--db-env pac` any other. Pre-flight says which env
+each app gets, and names any secret with no value there (`secrets
+missing for pac: API_KEY, …`) before anything starts; `--force` starts
+without them. A project never onboarded launches as before.
 
 ```sh
 issei onboard ~/src/widget-api --gitops ~/src/gitops/widget-api   # asks what the flags leave open
 issei onboard ~/src/widget-api --gitops https://github.com/acme/gitops --env-file .env.local
 issei onboard ~/src/tiny-lib --library
-issei refresh widget-api        # read the gitops again (a folder, or the repo through gh); secrets kept
+issei refresh widget-api        # read the gitops again (a folder, or the repo through gh); edits and secrets kept
+printf '%s' "$T" | issei env set widget-api web xq1 API_TOKEN   # fill a placeholder (dev / local / any env name)
+issei env show widget-api --env xq1 --json   # the store env as the tab shows it; each row has its origin
 issei dbenv widget-api --env local   # what a launch would write, secrets masked
 issei master --env dit          # every key across onboarded projects: common or differing
 issei launch widget-api --db-env pac  # run against pac's values
 ```
 
 The **master list** (`issei master`, the store tab's `master_env`) is
-every key of every onboarded project per environment (`*` for secrets),
+every key of every onboarded project per environment (`*` for the
+secrets of a project with neither `local` nor `dit`),
 which projects have it and whether their values agree; it is kept up to
 date on every onboard and refresh, for filling env on the fly later.
 The run / debug configs issei detects are copied into the store with
@@ -396,7 +425,7 @@ details and the list of everything that leaves issei.
 
 ## Linux
 
-issei 3.4.0 runs on Linux (checked on Arch with X11 and dwm):
+Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
 
 - **The store key is in the Secret Service** (gnome-keyring, unlocked at
   login through PAM, the login keychain's equivalent), under the same

@@ -3465,3 +3465,435 @@ fn add_lists_launch_configs_and_takes_none() {
         .collect();
     assert_eq!(apps, ["widget-web"]);
 }
+
+// ---------------------------------------------------------------------
+// The contract the Pluck -> Ply -> Kludge debug chain holds Issei to
+// (docs/plans/issei-env-edit-and-project-layout.md, "The contract"):
+// the events file (mode 0600, JSON lines, `planned`, `debug_ready`,
+// `debug_fail`, `fail`, `down` and their fields), and the fields Pluck
+// reads from `list --json` and `profile list --json`. Where Pluck's own
+// sources are in the tree (the monorepo), its hand-written fixtures and
+// its parser's field names are read too, so a rename on either side
+// fails here; a standalone clone checks the names written below.
+// ---------------------------------------------------------------------
+
+/// Pluck's source folder for its sources, when this clone has it.
+fn pluck_sources() -> Option<std::path::PathBuf> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pluck/src/sources");
+    p.join("issei/parse.rs").is_file().then_some(p)
+}
+
+/// The field names of `pub struct <name> { … }` in Rust source (`pub
+/// field:` lines, in order).
+fn struct_fields(src: &str, name: &str) -> Vec<String> {
+    let start = src
+        .find(&format!("pub struct {name} {{"))
+        .unwrap_or_else(|| panic!("no struct {name} in Pluck's parser"));
+    let body = &src[start..];
+    let end = body.find("\n}").unwrap();
+    body[..end]
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("pub ")?;
+            let (field, _) = rest.split_once(':')?;
+            (!field.contains(' ')).then(|| field.to_string())
+        })
+        .collect()
+}
+
+/// The keys of a JSON object.
+fn keys_of(v: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    v.as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .cloned()
+        .collect()
+}
+
+type KeySet = std::collections::BTreeSet<String>;
+
+/// Every key Pluck's hand-written `launch --events` fixtures
+/// (`testdata/issei-*events*.jsonl`) give an event of `kind` (and, for
+/// `planned`, its apps): what Pluck was written against.
+fn pluck_fixture_keys(kind: &str) -> Option<(KeySet, KeySet)> {
+    let dir = pluck_sources()?.join("testdata");
+    let mut top = KeySet::new();
+    let mut apps = KeySet::new();
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.starts_with("issei-") && name.contains("events") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        for l in std::fs::read_to_string(e.path()).unwrap().lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
+                continue;
+            };
+            if v["type"] != kind {
+                continue;
+            }
+            top.extend(keys_of(&v));
+            for a in v["apps"].as_array().into_iter().flatten() {
+                apps.extend(keys_of(a));
+            }
+        }
+    }
+    Some((top, apps))
+}
+
+fn key_set(keys: &[&str]) -> KeySet {
+    keys.iter().map(|s| s.to_string()).collect()
+}
+
+/// Give the store at `home` a debugpy port base of its own (a run of
+/// [`free_port`]s no other test gets), so launches in tests running at
+/// the same time never pick the same debug port.
+fn own_debug_ports(home: &Path) {
+    let base = free_port();
+    for _ in 0..7 {
+        free_port();
+    }
+    for (k, v) in [
+        ("python-debug-port-base", base.to_string()),
+        ("debug-port-span", "8".to_string()),
+    ] {
+        Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home)
+            .args(["settings", "set", k, &v])
+            .assert()
+            .success();
+    }
+}
+
+/// The events of one kind in `seen`.
+fn of<'a>(seen: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+    seen.iter().filter(|e| e["type"] == kind).collect()
+}
+
+#[test]
+fn the_debug_chain_contract_events_and_list_fields_hold() {
+    use issei::model::{AppRole, DebugKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. A debug launch: `planned`, `debug_ready`, then `down`.
+    let (home, repo) = debug_fixture(&[
+        ("svc", free_port(), DebugKind::None, 0),
+        ("dbg", free_port(), DebugKind::Debugpy, 0),
+    ]);
+    own_debug_ports(home.path());
+    let events = home.path().join("events.jsonl");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args(["launch", "p", "--debug-apps", "dbg", "--force", "--events"])
+        .arg(&events);
+    let (mut child, _rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_file_for(&events, "all_up", deadline);
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = wait_exit(&mut child, deadline, "SIGTERM");
+    assert!(status.success(), "{status:?}; {}", errs.lock().unwrap());
+    let seen = wait_file_for(&events, "down", deadline);
+    assert_eq!(
+        std::fs::metadata(&events).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the events file is 0600"
+    );
+    for l in std::fs::read_to_string(&events).unwrap().lines() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        assert!(v["type"].is_string(), "one JSON object with a type: {l}");
+    }
+    let planned = of(&seen, "planned");
+    assert_eq!(planned.len(), 1);
+    assert_eq!(keys_of(planned[0]), key_set(&["type", "apps"]));
+    for a in planned[0]["apps"].as_array().unwrap() {
+        assert_eq!(
+            keys_of(a),
+            key_set(&[
+                "app",
+                "kind",
+                "role",
+                "port",
+                "debug_port",
+                "argv",
+                "venv",
+                "mode",
+                "adapter"
+            ])
+        );
+        assert!(a["app"].is_string() && a["mode"].is_string());
+        assert!(a["adapter"].is_null() || a["adapter"].is_string());
+    }
+    let dbg = planned[0]["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["app"] == "dbg")
+        .unwrap();
+    assert_eq!(
+        (&dbg["mode"], &dbg["adapter"]),
+        (&json!("debug"), &json!("debugpy"))
+    );
+    let ready = of(&seen, "debug_ready");
+    assert_eq!(ready.len(), 1, "{seen:?}");
+    assert_eq!(
+        keys_of(ready[0]),
+        key_set(&[
+            "type",
+            "app",
+            "adapter",
+            "port",
+            "pid",
+            "root",
+            "cwd",
+            "launch_json",
+            "config"
+        ])
+    );
+    assert_eq!(ready[0]["app"], "dbg");
+    assert!(
+        ["debugpy", "node"].contains(&ready[0]["adapter"].as_str().unwrap()),
+        "an adapter name Kludge knows"
+    );
+    assert!(ready[0]["port"].is_u64());
+    assert_eq!(ready[0]["cwd"], json!(repo.path()));
+    let down = of(&seen, "down");
+    assert_eq!(down.len(), 1);
+    assert_eq!(keys_of(down[0]), key_set(&["type", "restored", "errors"]));
+
+    // 2. A failing launch: a debugged task that ends before its
+    // debugger is seen (`debug_fail`), a service that exits (`fail`).
+    let bin = env!("CARGO_BIN_EXE_issei").to_string();
+    let (home2, _repo2) = debug_fixture(&[
+        ("job", free_port(), DebugKind::Debugpy, 0),
+        ("bad", free_port(), DebugKind::None, 0),
+    ]);
+    own_debug_ports(home2.path());
+    {
+        let db = issei::db::Db::open(home2.path()).unwrap();
+        let mut p = db.get_project("p").unwrap().unwrap();
+        for a in &mut p.apps {
+            if a.app_id == "job" {
+                a.role = AppRole::Task;
+                a.debug = vec![bin.clone(), "fake".into(), "exit".into(), "0".into()];
+            } else {
+                a.run = vec![
+                    bin.clone(),
+                    "fake".into(),
+                    "exit".into(),
+                    "3".into(),
+                    "--after".into(),
+                    "1500".into(),
+                ];
+            }
+            db.update_app(a).unwrap();
+        }
+    }
+    let events2 = home2.path().join("events.jsonl");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args(["launch", "p", "--debug-apps", "job", "--force", "--events"])
+        .arg(&events2);
+    let (mut child, _rx, errs, _stop, _reader) = spawn_launch_with(home2.path(), cmd);
+    let seen2 = wait_file_for(&events2, "down", Instant::now() + Duration::from_secs(60));
+    let status = wait_exit(
+        &mut child,
+        Instant::now() + Duration::from_secs(30),
+        "a fail",
+    );
+    assert_eq!(status.code(), Some(1), "{}", errs.lock().unwrap());
+    let dfail = of(&seen2, "debug_fail");
+    assert_eq!(dfail.len(), 1, "{seen2:?}");
+    assert_eq!(
+        keys_of(dfail[0]),
+        key_set(&["type", "app", "adapter", "port", "reason"])
+    );
+    assert_eq!(dfail[0]["app"], "job");
+    assert!(dfail[0]["reason"].is_string());
+    let fail = of(&seen2, "fail");
+    assert!(!fail.is_empty(), "{seen2:?}");
+    for f in &fail {
+        assert_eq!(keys_of(f), key_set(&["type", "app", "reason"]));
+        assert!(f["app"].is_string() && f["reason"].is_string());
+    }
+
+    // 3. What Pluck's own fixtures give each event: never a field Issei
+    // does not write.
+    if pluck_sources().is_some() {
+        let real: Vec<&serde_json::Value> = seen.iter().chain(seen2.iter()).collect();
+        for kind in ["planned", "debug_ready", "debug_fail", "fail", "down"] {
+            let (top, apps) = pluck_fixture_keys(kind).unwrap();
+            let ours: KeySet = real
+                .iter()
+                .filter(|e| e["type"] == kind)
+                .flat_map(|e| keys_of(e))
+                .collect();
+            let missing: Vec<&String> = top.difference(&ours).collect();
+            assert!(
+                missing.is_empty(),
+                "Pluck's fixtures give `{kind}` {missing:?}, Issei does not"
+            );
+            let our_apps: KeySet = real
+                .iter()
+                .filter(|e| e["type"] == kind)
+                .flat_map(|e| e["apps"].as_array().cloned().unwrap_or_default())
+                .flat_map(|a| keys_of(&a))
+                .collect();
+            let missing: Vec<&String> = apps.difference(&our_apps).collect();
+            assert!(
+                missing.is_empty(),
+                "Pluck's fixtures give `{kind}.apps[]` {missing:?}, Issei does not"
+            );
+        }
+    } else {
+        eprintln!("no Pluck sources beside issei: its fixtures not compared");
+    }
+
+    // 4. `list --json` and `profile list --json`: every field Pluck
+    // reads (its parser's struct fields when its sources are here).
+    let issei = |args: &[&str]| {
+        let out = Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .args(args)
+            .assert()
+            .success();
+        json_of(&out)
+    };
+    Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["profile", "save", "both", "p", "--mode", "debug"])
+        .assert()
+        .success();
+    let written = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let (project_f, app_f, profile_f) = match pluck_sources() {
+        Some(dir) => {
+            let src = std::fs::read_to_string(dir.join("issei/parse.rs")).unwrap();
+            (
+                struct_fields(&src, "Project"),
+                struct_fields(&src, "App"),
+                struct_fields(&src, "Profile"),
+            )
+        }
+        None => (
+            written(&["slug", "name", "root", "apps"]),
+            written(&[
+                "id",
+                "dir",
+                "kind",
+                "role",
+                "enabled",
+                "env_target",
+                "sample",
+                "port_key",
+                "ports",
+                "run",
+                "test",
+                "debug",
+                "debug_pre",
+                "debug_kind",
+                "debug_program",
+                "required_keys",
+                "env_policy",
+                "env_policy_effective",
+                "venv",
+                "venv_activate",
+            ]),
+            written(&["name", "env", "mode", "apps", "default"]),
+        ),
+    };
+    assert!(app_f.contains(&"debug_kind".to_string()), "{app_f:?}");
+    let list = issei(&["list", "--json"]);
+    for p in list.as_array().unwrap() {
+        let have = keys_of(p);
+        for f in &project_f {
+            assert!(have.contains(f), "list --json: a project has no `{f}`: {p}");
+        }
+        for a in p["apps"].as_array().unwrap() {
+            let have = keys_of(a);
+            for f in &app_f {
+                assert!(have.contains(f), "list --json: an app has no `{f}`: {a}");
+            }
+        }
+    }
+    let profiles = issei(&["profile", "list", "--json"]);
+    assert!(!profiles.as_array().unwrap().is_empty());
+    for p in profiles.as_array().unwrap() {
+        let have = keys_of(p);
+        for f in &profile_f {
+            assert!(
+                have.contains(f),
+                "profile list --json: a profile has no `{f}`: {p}"
+            );
+        }
+    }
+}
+
+/// A profile across two projects, debugged: each app's `debug_ready`
+/// carries its own project's folder as `cwd` (what Kludge roots that
+/// app's workspace at).
+#[test]
+fn a_profile_across_two_projects_reports_each_app_s_own_cwd() {
+    use issei::model::{App, AppKind, AppRole, DebugKind, Project};
+    let home = tempfile::tempdir().unwrap();
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_issei").to_string();
+    {
+        let db = issei::db::Db::open(home.path()).unwrap();
+        for (slug, id, root) in [("one", "api", one.path()), ("two", "web", two.path())] {
+            let mut app = App::new(id, ".", AppKind::Custom);
+            app.role = AppRole::Service;
+            app.default_port = Some(free_port());
+            app.env_target = format!("{id}.env").into();
+            app.run = vec![bin.clone(), "fake".into(), "listen".into(), "{port}".into()];
+            app.debug_kind = DebugKind::Debugpy;
+            app.debug = app.run.clone();
+            app.debug
+                .extend(["--debug-port".to_string(), "{debug_port}".to_string()]);
+            let mut p = Project {
+                id: None,
+                slug: slug.into(),
+                name: slug.into(),
+                root: root.to_path_buf(),
+                apps: vec![app],
+                added_at: String::new(),
+            };
+            db.insert_project(&mut p).unwrap();
+        }
+    }
+    Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["profile", "save", "both", "one", "two", "--mode", "debug"])
+        .assert()
+        .success();
+    own_debug_ports(home.path());
+    let events = home.path().join("events.jsonl");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args(["launch", "--profile", "both", "--force", "--events"])
+        .arg(&events);
+    let (mut child, _rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let seen = wait_file_for(&events, "all_up", deadline);
+    let ready = of(&seen, "debug_ready");
+    assert_eq!(ready.len(), 2, "{seen:?}; {}", errs.lock().unwrap());
+    let cwd = |app: &str| {
+        ready
+            .iter()
+            .find(|e| e["app"] == app)
+            .unwrap_or_else(|| panic!("no debug_ready for {app}: {seen:?}"))["cwd"]
+            .clone()
+    };
+    assert_eq!(cwd("one/api"), json!(one.path()));
+    assert_eq!(cwd("two/web"), json!(two.path()));
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    wait_exit(&mut child, deadline, "SIGTERM");
+    wait_file_for(&events, "down", deadline);
+}

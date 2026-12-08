@@ -376,28 +376,35 @@ pub enum SettingsCmd {
 #[derive(Subcommand, Debug)]
 pub enum EnvCmd {
     /// The env values of a project's apps, secrets masked unless
-    /// `--reveal`.
+    /// `--reveal`. A project onboarded with gitops shows its env in the
+    /// store: `local` and each environment, every value with its origin.
     Show {
         slug: String,
         /// One app only.
         #[arg(long)]
         app: Option<String>,
-        /// One env only.
+        /// One env only: local / dev / qa / prod, or for a project
+        /// onboarded with gitops one of its environments (`dit`, `xq1`).
         #[arg(long)]
-        env: Option<crate::model::EnvName>,
+        env: Option<String>,
         /// Print secret values instead of the mask.
         #[arg(long)]
         reveal: bool,
-        /// `[{"app","env","key","value","secret","masked"}]`.
+        /// `[{"app","env","key","value","secret","masked"}]`; a project
+        /// onboarded with gitops adds `"origin"` (`gitops`, `.env`,
+        /// `edited`, `derived`, null), `"gitops_differs"`, `"needs_value"`.
         #[arg(long)]
         json: bool,
     },
     /// Set (or create) one value; the value is read from stdin, never
-    /// from the command line (a terminal stdin is an error).
+    /// from the command line (a terminal stdin is an error). For a
+    /// project onboarded with gitops the value is the project's, in the
+    /// store env named (`local`, `dit`, ...; dev / qa / prod as a launch
+    /// maps them), and its origin becomes `edited`.
     Set {
         slug: String,
         app: String,
-        env: crate::model::EnvName,
+        env: String,
         key: String,
         /// Mark the key secret (masked) in every env of the app.
         #[arg(long, conflicts_with = "plain")]
@@ -408,11 +415,12 @@ pub enum EnvCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Remove keys from one env of an app, all or nothing.
+    /// Remove keys from one env of an app (of the project, for one
+    /// onboarded with gitops), all or nothing.
     Unset {
         slug: String,
         app: String,
-        env: crate::model::EnvName,
+        env: String,
         #[arg(required = true)]
         keys: Vec<String>,
         #[arg(long)]
@@ -1227,6 +1235,44 @@ fn strip_one_newline(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+/// `typed` as one of the four classic envs; anything else is a usage
+/// error (exit 2), as clap made it before the env could be a store
+/// environment's name.
+fn classic_env(typed: &str) -> crate::model::EnvName {
+    typed
+        .parse::<crate::model::EnvName>()
+        .unwrap_or_else(|e| cli_out::usage(&format!("invalid env `{typed}`: {e}")))
+}
+
+/// The project `slug`, and whether its env is in the store (onboarded
+/// with gitops). An unknown project is exit 1, after a bad env name
+/// (`env`, when it must be a classic one) is exit 2 as before.
+fn env_project(
+    db: &Db,
+    slug: &str,
+    env: Option<&str>,
+) -> anyhow::Result<(crate::model::Project, bool)> {
+    match db.get_project(slug)? {
+        Some(p) => {
+            let store = crate::storeenv::from_store(db, &p);
+            Ok((p, store))
+        }
+        None => {
+            if let Some(e) = env {
+                classic_env(e);
+            }
+            anyhow::bail!("no project `{slug}`")
+        }
+    }
+}
+
+/// The store env `env` names for `project` (a usage error, exit 2, when
+/// it names none of its envs).
+fn store_env_name(db: &Db, cfg: &Config, project: &crate::model::Project, env: &str) -> String {
+    crate::storeenv::env_name(db, cfg, project, env)
+        .unwrap_or_else(|e| cli_out::usage(&format!("{e:#}")))
+}
+
 fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     match cmd {
@@ -1237,14 +1283,50 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
             reveal,
             json,
         } => {
-            let project = db
-                .get_project(&slug)?
-                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+            let (project, store) = env_project(&db, &slug, env.as_deref())?;
             if let Some(a) = &app
                 && !project.apps.iter().any(|x| &x.app_id == a)
             {
                 anyhow::bail!("no app `{a}` in `{slug}`");
             }
+            if store {
+                let cfg = Config::load(&db)?;
+                let env = env.map(|e| store_env_name(&db, &cfg, &project, &e));
+                let rows = crate::storeenv::rows(
+                    &db,
+                    &cfg,
+                    &project,
+                    app.as_deref(),
+                    env.as_deref(),
+                    reveal,
+                )?;
+                if json {
+                    print_json(&serde_json::to_value(&rows)?);
+                    return Ok(());
+                }
+                for r in &rows {
+                    println!(
+                        "{:<14} {:<5} {:<28} {}{}",
+                        r.app,
+                        r.env,
+                        r.key,
+                        if r.needs_value {
+                            "- needs value"
+                        } else if r.value.is_empty() {
+                            "(blank)"
+                        } else {
+                            &r.value
+                        },
+                        match (r.origin, r.gitops_differs) {
+                            (_, true) => "  [gitops differs]".to_string(),
+                            (Some(o), false) => format!("  [{o}]"),
+                            (None, false) => String::new(),
+                        }
+                    );
+                }
+                return Ok(());
+            }
+            let env = env.as_deref().map(classic_env);
             let rows = cli_out::env_rows(&db, &project, app.as_deref(), env, reveal)?;
             if json {
                 print_json(&serde_json::to_value(&rows)?);
@@ -1279,6 +1361,45 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
                     "`{key}` is not an env key (letters, digits and _, not starting with a digit)"
                 );
             }
+            let (project, store) = env_project(&db, &slug, Some(&env))?;
+            if store {
+                let a = project
+                    .apps
+                    .iter()
+                    .find(|a| a.app_id == app)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+                let cfg = Config::load(&db)?;
+                let env = store_env_name(&db, &cfg, &project, &env);
+                let value = value_from_stdin()?;
+                let flag = (secret || plain).then_some(secret);
+                let created =
+                    crate::storeenv::set(&db, &cfg, &project, Some(&a), &env, &key, &value, flag)?;
+                db.rebuild_master()?;
+                let row = db
+                    .project_var(project.id.unwrap_or_default(), &env, &key)?
+                    .ok_or_else(|| anyhow::anyhow!("{key} was not stored"))?;
+                let origin = crate::projenv::Origin::parse(&row.origin).label();
+                let action = if created { "created" } else { "set" };
+                if json {
+                    print_json(&serde_json::json!({
+                        "project": slug,
+                        "app": app,
+                        "env": env,
+                        "key": key,
+                        "action": action,
+                        "secret": row.secret,
+                        "origin": origin,
+                    }));
+                    return Ok(());
+                }
+                println!(
+                    "{slug}/{app} {env} {key}: {action}{} [{origin}]",
+                    if row.secret { " (secret)" } else { "" }
+                );
+                return Ok(());
+            }
+            let env = classic_env(&env);
             let id = app_row(&db, &slug, &app)?;
             let value = value_from_stdin()?;
             let existed = db.env_get(id, env, &key)?.is_some();
@@ -1315,6 +1436,35 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
             keys,
             json,
         } => {
+            let (project, store) = env_project(&db, &slug, Some(&env))?;
+            if store {
+                if !project.apps.iter().any(|a| a.app_id == app) {
+                    anyhow::bail!("no app `{app}` in `{slug}`");
+                }
+                let cfg = Config::load(&db)?;
+                let env = store_env_name(&db, &cfg, &project, &env);
+                return match crate::storeenv::unset(&db, &cfg, &project, &env, &keys)? {
+                    Ok(env) => {
+                        db.rebuild_master()?;
+                        if json {
+                            print_json(&serde_json::json!({
+                                "project": slug,
+                                "app": app,
+                                "env": env,
+                                "removed": keys,
+                            }));
+                            return Ok(());
+                        }
+                        println!("{slug}/{app} {env}: removed {}", keys.join(" "));
+                        Ok(())
+                    }
+                    Err(missing) => anyhow::bail!(
+                        "{slug} {env} has no {}; nothing removed",
+                        missing.join(", ")
+                    ),
+                };
+            }
+            let env = classic_env(&env);
             let id = app_row(&db, &slug, &app)?;
             match db.env_remove_many(id, env, &keys)? {
                 Ok(()) => {
@@ -2150,6 +2300,24 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
             f.text
         );
         let _ = sink.line(&cli_out::preflight_json(f), &text);
+    }
+    // Secrets an app needs with no value in its env: that app fails
+    // before anything starts, as the existing `fail` event (a program
+    // driving the launch reads it), and the launch exits 1 below
+    // (pre-flight warnings); `--force` starts without them.
+    if !force {
+        for a in &plan.apps {
+            for w in a
+                .warnings
+                .iter()
+                .filter(|w| w.starts_with(crate::projenv::MISSING_SECRETS))
+            {
+                let _ = sink.event(&RunEvent::Failed {
+                    app_id: a.app_id.clone(),
+                    reason: w.clone(),
+                });
+            }
+        }
     }
     if preflight::has_errors(&findings) {
         anyhow::bail!("pre-flight failed");

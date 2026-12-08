@@ -659,15 +659,12 @@ impl View<Msg> for ProjectTab {
 }
 
 /// The notice after a refresh: `prefix` (the rescan's line) or the
-/// project, then what changed.
+/// project, then what the import did (`4 added, 2 updated, 1 differs`:
+/// an edited value is never written over, only marked).
 fn refreshed_line(prefix: Option<&str>, slug: &str, r: &crate::projenv::Report) -> String {
-    let changed: usize = r
-        .diffs
-        .iter()
-        .map(|d| d.added.len() + d.removed.len() + d.changed.len())
-        .sum();
     let what = format!(
-        "{} environment(s), {changed} key change(s), {} new secret(s)",
+        "{} ({} environment(s), {} new secret(s))",
+        r.imported.line(),
         r.envs.len(),
         r.secrets_added.len()
     );

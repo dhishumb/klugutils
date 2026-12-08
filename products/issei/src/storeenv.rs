@@ -1,0 +1,474 @@
+//! The env of a project that takes it from the store (onboarded with
+//! gitops), as the Env tab and `issei env` see and edit it: every key ×
+//! `local` and each environment, each value with where it came from
+//! (`gitops`, `.env`, `edited`, or `derived` for `local` worked out from
+//! the dev env), the secrets an env still needs as placeholders, and the
+//! edits. Issei's store is the source of truth: gitops is only imported
+//! (onboarding, refresh) and every value is edited in place.
+//!
+//! The grid shows exactly what a launch writes: each column is
+//! [`projenv::resolve`] for that env and the selected app. Nothing here
+//! prints or logs a value.
+
+use crate::{
+    config::Config,
+    db::Db,
+    envfile,
+    model::{App, EnvName, Project},
+    projenv::{self, Origin},
+};
+
+/// One cell of the grid: a key in one env.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    /// The value a launch writes; `None` = none (blank counts as none).
+    pub value: Option<String>,
+    pub secret: bool,
+    /// Where the value came from; `None` = no value stored.
+    pub origin: Option<Origin>,
+    /// Gitops's value for this key and env, when it has one.
+    pub gitops_value: Option<String>,
+    /// An edited value gitops now gives differently.
+    pub gitops_differs: bool,
+    /// A secret the app needs with no value here: `- needs value`.
+    pub needs_value: bool,
+}
+
+/// How many of the app's secrets one env has no value for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Missing {
+    pub env: String,
+    pub missing: usize,
+    pub total: usize,
+}
+
+impl Missing {
+    /// `3 of 9 secrets missing for xq1`.
+    pub fn line(&self) -> String {
+        format!(
+            "{} of {} secret{} missing for {}",
+            self.missing,
+            self.total,
+            if self.total == 1 { "" } else { "s" },
+            self.env
+        )
+    }
+}
+
+/// What the Env tab shows for a project that takes its env from the
+/// store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grid {
+    pub slug: String,
+    pub app: Option<String>,
+    /// Where its gitops is read from (a folder or the repo's URL).
+    pub gitops: String,
+    /// The dev env (`local` is worked out from it).
+    pub dev: String,
+    /// Column names: `local` (when the dev env is stored) then each
+    /// environment, in the store's order.
+    pub envs: Vec<String>,
+    pub keys: Vec<String>,
+    /// `cells[key][env]`.
+    pub cells: Vec<Vec<Cell>>,
+    /// How `local` came to be.
+    pub local: Option<String>,
+    /// An env that could not be worked out, said.
+    pub problem: Option<String>,
+    /// Per env, the app's secrets with no value.
+    pub missing: Vec<Missing>,
+}
+
+impl Grid {
+    pub fn col(&self, env: &str) -> Option<usize> {
+        self.envs.iter().position(|e| e == env)
+    }
+
+    pub fn row(&self, key: &str) -> Option<usize> {
+        self.keys.iter().position(|k| k == key)
+    }
+
+    pub fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
+        self.cells.get(row).and_then(|r| r.get(col))
+    }
+
+    /// One line for every env: `all 9 secrets have values`, or the
+    /// envs that miss some (`3 of 9 secrets missing for xq1 · …`).
+    pub fn missing_line(&self) -> String {
+        let total = self.missing.first().map(|m| m.total).unwrap_or(0);
+        let short: Vec<String> = self
+            .missing
+            .iter()
+            .filter(|m| m.missing > 0)
+            .map(Missing::line)
+            .collect();
+        match (total, short.is_empty()) {
+            (0, _) => "no secrets known for this app".into(),
+            (n, true) => format!(
+                "every env has a value for {} secret{}",
+                if n == 1 {
+                    "its".to_string()
+                } else {
+                    format!("all {n}")
+                },
+                if n == 1 { "" } else { "s" }
+            ),
+            (_, false) => short.join(" · "),
+        }
+    }
+}
+
+/// Whether `project` takes its env from the store: onboarded with
+/// gitops, not a library, environments stored (what a launch checks:
+/// [`projenv::for_launch`]).
+pub fn from_store(db: &Db, project: &Project) -> bool {
+    let Some(pid) = project.id else {
+        return false;
+    };
+    match db.onboarding(pid) {
+        Ok(Some(o)) => {
+            !o.library && o.gitops().is_some() && db.project_envs(pid).is_ok_and(|e| !e.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// The grid of `project` for `app` (which decides `local`'s host and
+/// port, and adds its own secret keys).
+pub fn grid(db: &Db, cfg: &Config, project: &Project, app: Option<&App>) -> Grid {
+    let mut g = Grid {
+        slug: project.slug.clone(),
+        app: app.map(|a| a.app_id.clone()),
+        ..Default::default()
+    };
+    let Some(pid) = project.id else {
+        return g;
+    };
+    if let Ok(Some(o)) = db.onboarding(pid) {
+        g.gitops = o.gitops_text().unwrap_or_default();
+        g.dev = projenv::layout_for(cfg, &o).dev_env;
+    }
+    let names = projenv::env_names(db, cfg, pid).unwrap_or_default();
+    let mut cols: Vec<(String, projenv::Resolved)> = Vec::new();
+    for name in &names {
+        match projenv::resolve(db, cfg, project, app, name) {
+            Ok(r) => {
+                if name == projenv::LOCAL {
+                    g.local = Some(r.label.clone());
+                }
+                cols.push((name.clone(), r));
+            }
+            Err(e) => g.problem = Some(format!("{name}: {e:#}")),
+        }
+    }
+    let known = projenv::known_secrets(db, pid, app).unwrap_or_default();
+    for (_, r) in &cols {
+        for v in &r.vars {
+            if !g.keys.contains(&v.key) {
+                g.keys.push(v.key.clone());
+            }
+        }
+    }
+    for k in &known {
+        if !g.keys.contains(k) {
+            g.keys.push(k.clone());
+        }
+    }
+    g.envs = cols.iter().map(|(n, _)| n.clone()).collect();
+    g.cells = g
+        .keys
+        .iter()
+        .map(|k| {
+            cols.iter()
+                .map(|(_, r)| {
+                    let v = r.vars.iter().find(|v| &v.key == k);
+                    let meta = r.meta.get(k);
+                    Cell {
+                        value: v.map(|v| v.value.clone()).filter(|s| !s.is_empty()),
+                        secret: v.is_some_and(|v| v.secret) || known.contains(k),
+                        origin: v.and(meta.map(|m| m.origin)),
+                        gitops_value: meta.and_then(|m| m.gitops_value.clone()),
+                        gitops_differs: meta.is_some_and(|m| m.gitops_differs),
+                        needs_value: r.missing.contains(k),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    g.missing = cols
+        .iter()
+        .map(|(n, r)| Missing {
+            env: n.clone(),
+            missing: r.missing.len(),
+            total: known.len(),
+        })
+        .collect();
+    g
+}
+
+/// The store env `typed` names for `project`: one of its envs (`local`,
+/// `dit`, `xq1`, …), else `local` / `dev` / `qa` / `prod` mapped as a
+/// launch maps them. The error lists its envs.
+pub fn env_name(db: &Db, cfg: &Config, project: &Project, typed: &str) -> anyhow::Result<String> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let names = projenv::env_names(db, cfg, pid)?;
+    let t = typed.trim();
+    if names.iter().any(|n| n == t) {
+        return Ok(t.to_string());
+    }
+    if let (Ok(e), Some(o)) = (t.parse::<EnvName>(), db.onboarding(pid)?)
+        && let Ok(n) = projenv::launch_env_name(&projenv::layout_for(cfg, &o), e, &project.slug)
+        && names.contains(&n)
+    {
+        return Ok(n);
+    }
+    anyhow::bail!(
+        "`{}` has no `{t}` environment (it has: {})",
+        project.slug,
+        names.join(", ")
+    )
+}
+
+/// Set `key` in `env` (a column name) to `value`. A new value is secret
+/// when `secret` says so, else when the app needs it as a secret, the
+/// env shows it as one, or its name says so. Whether it was created.
+#[allow(clippy::too_many_arguments)]
+pub fn set(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    app: Option<&App>,
+    env: &str,
+    key: &str,
+    value: &str,
+    secret: Option<bool>,
+) -> anyhow::Result<bool> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    if !envfile::is_valid_key(key) {
+        anyhow::bail!(
+            "`{key}` is not an env key (letters, digits and _, not starting with a digit)"
+        );
+    }
+    let env = env_name(db, cfg, project, env)?;
+    let flag = secret;
+    let secret = match (secret, db.project_var(pid, &env, key)?) {
+        (Some(s), _) => Some(s),
+        (None, Some(_)) => None,
+        (None, None) => {
+            let shown = projenv::resolve(db, cfg, project, app, &env)
+                .ok()
+                .and_then(|r| r.vars.into_iter().find(|v| v.key == key))
+                .is_some_and(|v| v.secret);
+            Some(
+                shown
+                    || projenv::known_secrets(db, pid, app)?
+                        .iter()
+                        .any(|k| k == key)
+                    || envfile::is_secret_key(key),
+            )
+        }
+    };
+    let created = db.set_project_value(pid, &env, key, value, secret)?;
+    // A flag given is the key's in every env, as for an app's own values.
+    if let Some(s) = flag {
+        db.set_project_secret(pid, key, s)?;
+    }
+    Ok(created)
+}
+
+/// Remove `keys` from one env, all or nothing: the keys it has no
+/// stored value for when any is missing.
+pub fn unset(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    env: &str,
+    keys: &[String],
+) -> anyhow::Result<Result<String, Vec<String>>> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let env = env_name(db, cfg, project, env)?;
+    Ok(db.remove_project_vars(pid, &env, keys)?.map(|()| env))
+}
+
+/// Take gitops's value for `key` in `env`.
+pub fn take_gitops(db: &Db, project: &Project, env: &str, key: &str) -> anyhow::Result<()> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    if !db.take_gitops_value(pid, env, key)? {
+        anyhow::bail!("gitops has no value for {key} in {env}");
+    }
+    Ok(())
+}
+
+/// Add `key` to every env, blank (a secret when its name says so). How
+/// many envs got it.
+pub fn add_key(db: &Db, cfg: &Config, project: &Project, key: &str) -> anyhow::Result<usize> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    if !envfile::is_valid_key(key) {
+        anyhow::bail!("`{key}` is not a valid key");
+    }
+    let secret = envfile::is_secret_key(key);
+    let mut n = 0;
+    for env in projenv::env_names(db, cfg, pid)? {
+        if db.project_var(pid, &env, key)?.is_none() {
+            db.set_project_value(pid, &env, key, "", Some(secret))?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Delete `key` from every env of the project, and from its apps' own
+/// values (the sample's keys), so it is no placeholder either. How many
+/// store values went.
+pub fn delete_key(db: &Db, project: &Project, key: &str) -> anyhow::Result<usize> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let n = db.delete_project_key(pid, key)?;
+    for a in &project.apps {
+        if let Some(id) = a.id {
+            db.env_remove_key(id, key)?;
+        }
+    }
+    Ok(n)
+}
+
+/// Flip whether `key` is secret, in every env of the project and its
+/// apps' own values. The new flag.
+pub fn toggle_secret(
+    db: &Db,
+    project: &Project,
+    app: Option<&App>,
+    key: &str,
+) -> anyhow::Result<bool> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let now = projenv::known_secrets(db, pid, app)?
+        .iter()
+        .any(|k| k == key);
+    let secret = !now;
+    db.set_project_secret(pid, key, secret)?;
+    for a in &project.apps {
+        if let Some(id) = a.id {
+            db.env_set_secret(id, key, secret)?;
+        }
+    }
+    Ok(secret)
+}
+
+/// Copy `from`'s values into `to` where `to` has none (its placeholders
+/// and the keys it lacks); a value `to` has is kept. (filled, kept).
+pub fn copy_column(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    app: Option<&App>,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<(usize, usize)> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let to = env_name(db, cfg, project, to)?;
+    let src = projenv::resolve(db, cfg, project, app, from)?;
+    let dst = projenv::resolve(db, cfg, project, app, &to)?;
+    let (mut filled, mut kept) = (0, 0);
+    for v in src.vars.iter().filter(|v| !v.value.trim().is_empty()) {
+        let has = dst
+            .vars
+            .iter()
+            .any(|d| d.key == v.key && !d.value.trim().is_empty());
+        if has {
+            kept += 1;
+        } else {
+            db.set_project_value(pid, &to, &v.key, &v.value, Some(v.secret))?;
+            filled += 1;
+        }
+    }
+    Ok((filled, kept))
+}
+
+/// One row of `issei env show` for a project that takes its env from
+/// the store: the fields of the classic rows, then where the value came
+/// from (added fields only).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Row {
+    pub app: String,
+    pub env: String,
+    pub key: String,
+    /// The mask when `masked`; empty for a placeholder.
+    pub value: String,
+    pub secret: bool,
+    pub masked: bool,
+    /// `gitops`, `.env`, `edited` or `derived`; `null` = no value.
+    pub origin: Option<&'static str>,
+    /// An edited value gitops now gives differently.
+    pub gitops_differs: bool,
+    /// A secret the app needs with no value in this env.
+    pub needs_value: bool,
+}
+
+/// The rows of `project` (`app` narrows to one app, `env` to one env:
+/// a column name, or local / dev / qa / prod as a launch maps them),
+/// secrets masked unless `reveal`.
+pub fn rows(
+    db: &Db,
+    cfg: &Config,
+    project: &Project,
+    app: Option<&str>,
+    env: Option<&str>,
+    reveal: bool,
+) -> anyhow::Result<Vec<Row>> {
+    let env = match env {
+        Some(e) => Some(env_name(db, cfg, project, e)?),
+        None => None,
+    };
+    let mut out = Vec::new();
+    for a in project
+        .apps
+        .iter()
+        .filter(|a| app.is_none_or(|id| a.app_id == id))
+    {
+        let g = grid(db, cfg, project, Some(a));
+        for (c, name) in g.envs.iter().enumerate() {
+            if env.as_ref().is_some_and(|e| e != name) {
+                continue;
+            }
+            for (r, key) in g.keys.iter().enumerate() {
+                let cell = &g.cells[r][c];
+                if cell.value.is_none() && !cell.needs_value && cell.origin.is_none() {
+                    continue;
+                }
+                let value = cell.value.clone().unwrap_or_default();
+                let masked = cell.secret && !reveal && !value.is_empty();
+                out.push(Row {
+                    app: a.app_id.clone(),
+                    env: name.clone(),
+                    key: key.clone(),
+                    value: if masked {
+                        crate::db::browse::MASK.to_string()
+                    } else {
+                        value
+                    },
+                    secret: cell.secret,
+                    masked,
+                    origin: cell.origin.map(Origin::label),
+                    gitops_differs: cell.gitops_differs,
+                    needs_value: cell.needs_value,
+                });
+            }
+        }
+    }
+    Ok(out)
+}

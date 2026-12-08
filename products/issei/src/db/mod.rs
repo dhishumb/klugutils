@@ -39,7 +39,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 13;
+pub const SCHEMA_VERSION: i32 = 14;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -319,6 +319,46 @@ ALTER TABLE project_onboarding ADD COLUMN gitops_repo TEXT;
 ALTER TABLE project_onboarding ADD COLUMN gitops_ref TEXT;
 ALTER TABLE project_onboarding ADD COLUMN gitops_sub TEXT;
 ALTER TABLE project_onboarding ADD COLUMN env_file TEXT;
+"#,
+    // v14: the store is where a gitops project's env lives; gitops is
+    // only imported. Each value keeps the last value gitops gave for it
+    // (`gitops_value`, NULL = gitops never had it), so an edit (origin
+    // `edited`) can be told from an untouched import (origin `gitops`),
+    // and `gitops_differs` marks an edited value a refresh found gitops
+    // changing. The `.env` secrets stored for every env (`*`) become
+    // values of the lower envs only: `local` (when the dev env is
+    // stored) and `dit` (when stored); every other env shows the key as
+    // a placeholder. A secret gitops also has (gitops won at launch)
+    // stays under `*`, and so does every secret of a project with
+    // neither `local` nor `dit`: those launch exactly as before.
+    r#"
+ALTER TABLE project_env_vars ADD COLUMN gitops_value TEXT;
+ALTER TABLE project_env_vars ADD COLUMN gitops_differs INTEGER NOT NULL DEFAULT 0;
+UPDATE project_env_vars SET gitops_value = value WHERE origin = 'gitops';
+CREATE TEMP TABLE v14_moved AS
+    SELECT s.project_id, s.key FROM project_env_vars s
+    WHERE s.env = '*'
+      AND EXISTS (SELECT 1 FROM project_envs e
+                  WHERE e.project_id = s.project_id AND (e.is_dev = 1 OR e.env = 'dit'))
+      AND NOT EXISTS (SELECT 1 FROM project_env_vars g
+                      WHERE g.project_id = s.project_id AND g.key = s.key AND g.origin = 'gitops');
+INSERT OR IGNORE INTO project_env_vars
+    (project_id, env, key, value, secret, origin, position, updated_at)
+    SELECT s.project_id, 'local', s.key, s.value, s.secret, s.origin, s.position, s.updated_at
+    FROM project_env_vars s JOIN v14_moved m ON m.project_id = s.project_id AND m.key = s.key
+    WHERE s.env = '*'
+      AND EXISTS (SELECT 1 FROM project_envs e WHERE e.project_id = s.project_id AND e.is_dev = 1);
+INSERT OR IGNORE INTO project_env_vars
+    (project_id, env, key, value, secret, origin, position, updated_at)
+    SELECT s.project_id, 'dit', s.key, s.value, s.secret, s.origin, s.position, s.updated_at
+    FROM project_env_vars s JOIN v14_moved m ON m.project_id = s.project_id AND m.key = s.key
+    WHERE s.env = '*'
+      AND EXISTS (SELECT 1 FROM project_envs e WHERE e.project_id = s.project_id AND e.env = 'dit');
+DELETE FROM project_env_vars
+    WHERE env = '*' AND EXISTS (SELECT 1 FROM v14_moved m
+                                WHERE m.project_id = project_env_vars.project_id
+                                  AND m.key = project_env_vars.key);
+DROP TABLE v14_moved;
 "#,
 ];
 
@@ -821,6 +861,17 @@ pub(crate) mod tests {
         ALTER TABLE project_onboarding DROP COLUMN gitops_ref;
         ALTER TABLE project_onboarding DROP COLUMN gitops_sub;
         ALTER TABLE project_onboarding DROP COLUMN env_file;";
+
+    /// What v14 did, undone (winding a store back to v13): the `.env`
+    /// secrets of `local` / `dit` back under `*` as 3.8.0 stored them,
+    /// the new columns gone, and every edit or placeholder row dropped.
+    pub(crate) const UNDO_V14: &str = "INSERT OR IGNORE INTO project_env_vars
+            (project_id, env, key, value, secret, origin, position, updated_at, gitops_value, gitops_differs)
+            SELECT project_id, '*', key, value, secret, origin, position, updated_at, NULL, 0
+            FROM project_env_vars WHERE origin = 'dotenv' AND env IN ('local', 'dit');
+        DELETE FROM project_env_vars WHERE env <> '*' AND origin <> 'gitops';
+        ALTER TABLE project_env_vars DROP COLUMN gitops_value;
+        ALTER TABLE project_env_vars DROP COLUMN gitops_differs;";
 
     #[test]
     fn now_is_rfc3339_utc_to_the_second() {

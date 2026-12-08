@@ -12,10 +12,24 @@ use crate::{
     gitops::{Read, input::RepoRef},
     model::{DebugKind, Mode},
     projenv::{
-        ALL_ENVS, EnvDiff, EnvFile, GithubSource, MasterRow, Onboarding, ProjectEnv, RunConfig,
-        StoredVar,
+        ALL_ENVS, EnvDiff, EnvFile, GithubSource, MasterRow, Onboarding, ProjectEnv, RefreshCounts,
+        RunConfig, StoredVar,
     },
 };
+
+/// A `project_env_vars` row as selected by the queries below.
+fn stored_var(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredVar> {
+    Ok(StoredVar {
+        env: r.get(0)?,
+        key: r.get(1)?,
+        value: r.get(2)?,
+        secret: r.get::<_, i64>(3)? != 0,
+        origin: r.get(4)?,
+        position: r.get(5)?,
+        gitops_value: r.get(6)?,
+        gitops_differs: r.get::<_, i64>(7)? != 0,
+    })
+}
 
 fn json_vec(v: &[String]) -> String {
     serde_json::to_string(v).expect("Vec<String> serializes")
@@ -129,61 +143,83 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// One environment's stored values (`ALL_ENVS` = the secrets), by
-    /// position.
+    /// One environment's stored values (`ALL_ENVS` = the secrets kept
+    /// for every env), by position.
     pub fn project_env_vars(&self, project_id: i64, env: &str) -> anyhow::Result<Vec<StoredVar>> {
         let mut st = self.conn.prepare(
-            "SELECT env, key, value, secret, origin, position FROM project_env_vars
+            "SELECT env, key, value, secret, origin, position, gitops_value, gitops_differs
+             FROM project_env_vars
              WHERE project_id = ?1 AND env = ?2 ORDER BY position, key",
         )?;
-        let rows = st.query_map(params![project_id, env], |r| {
-            Ok(StoredVar {
-                env: r.get(0)?,
-                key: r.get(1)?,
-                value: r.get(2)?,
-                secret: r.get::<_, i64>(3)? != 0,
-                origin: r.get(4)?,
-                position: r.get(5)?,
-            })
-        })?;
+        let rows = st.query_map(params![project_id, env], stored_var)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Replace what gitops gave a project (its environments and their
-    /// values) with `read`, in one transaction; the secrets stay. What
-    /// changed, per environment.
+    /// Every stored value of a project, every env (`*` and `local`
+    /// included), by env then position.
+    pub fn project_env_all(&self, project_id: i64) -> anyhow::Result<Vec<StoredVar>> {
+        let mut st = self.conn.prepare(
+            "SELECT env, key, value, secret, origin, position, gitops_value, gitops_differs
+             FROM project_env_vars WHERE project_id = ?1 ORDER BY env, position, key",
+        )?;
+        let rows = st.query_map([project_id], stored_var)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One stored value.
+    pub fn project_var(
+        &self,
+        project_id: i64,
+        env: &str,
+        key: &str,
+    ) -> anyhow::Result<Option<StoredVar>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT env, key, value, secret, origin, position, gitops_value, gitops_differs
+                 FROM project_env_vars WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                params![project_id, env, key],
+                stored_var,
+            )
+            .optional()?)
+    }
+
+    /// Import what gitops gave a project, in one transaction: issei's
+    /// store is where the env lives, so a key new in gitops is added, a
+    /// value nobody changed since the last import (origin `gitops`)
+    /// follows gitops (and goes when gitops drops it), and a value of
+    /// the user's (edited, or the `.env`'s) is kept: its gitops value is
+    /// noted and, when gitops changed it to something else, the row is
+    /// marked `gitops_differs`. Never written over. What changed, per
+    /// environment, and the counts.
     pub fn store_gitops(
         &self,
         project_id: i64,
         read: &Read,
         dev_env: &str,
-    ) -> anyhow::Result<Vec<EnvDiff>> {
+    ) -> anyhow::Result<(Vec<EnvDiff>, RefreshCounts)> {
         let before: Vec<ProjectEnv> = self.project_envs(project_id)?;
-        let mut old: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut old: BTreeMap<String, BTreeMap<String, StoredVar>> = BTreeMap::new();
         for e in &before {
             old.insert(
                 e.name.clone(),
                 self.project_env_vars(project_id, &e.name)?
                     .into_iter()
-                    .map(|v| (v.key, v.value))
+                    .map(|v| (v.key.clone(), v))
                     .collect(),
             );
         }
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM project_env_vars WHERE project_id = ?1 AND origin = 'gitops'",
-            [project_id],
-        )?;
-        tx.execute(
-            "DELETE FROM project_envs WHERE project_id = ?1",
-            [project_id],
-        )?;
         let stamp = now();
         let mut diffs = Vec::new();
+        let mut counts = RefreshCounts::default();
         for (pos, e) in read.envs.iter().enumerate() {
             tx.execute(
                 "INSERT INTO project_envs (project_id, env, is_dev, file, found_at, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(project_id, env) DO UPDATE SET is_dev = excluded.is_dev,
+                     file = excluded.file, found_at = excluded.found_at,
+                     position = excluded.position",
                 params![
                     project_id,
                     e.name,
@@ -193,13 +229,6 @@ impl Db {
                     pos as i64,
                 ],
             )?;
-            for (i, (k, v)) in e.vars.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO project_env_vars (project_id, env, key, value, secret, origin, position, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 0, 'gitops', ?5, ?6)",
-                    params![project_id, e.name, k, v, i as i64, stamp],
-                )?;
-            }
             let was = old.remove(&e.name);
             let mut d = EnvDiff {
                 env: e.name.clone(),
@@ -207,30 +236,242 @@ impl Db {
                 ..Default::default()
             };
             let was = was.unwrap_or_default();
-            for (k, v) in &e.vars {
+            for (i, (k, v)) in e.vars.iter().enumerate() {
                 match was.get(k) {
-                    None => d.added.push(k.clone()),
-                    Some(o) if o != v => d.changed.push(k.clone()),
-                    _ => {}
+                    None => {
+                        tx.execute(
+                            "INSERT INTO project_env_vars (project_id, env, key, value, secret, origin,
+                                 position, updated_at, gitops_value, gitops_differs)
+                             VALUES (?1, ?2, ?3, ?4, 0, 'gitops', ?5, ?6, ?4, 0)",
+                            params![project_id, e.name, k, v, i as i64, stamp],
+                        )?;
+                        d.added.push(k.clone());
+                        counts.added += 1;
+                    }
+                    Some(row) if row.origin == "gitops" => {
+                        if row.value != *v {
+                            d.changed.push(k.clone());
+                            counts.updated += 1;
+                        }
+                        if row.value != *v
+                            || row.gitops_value.as_deref() != Some(v.as_str())
+                            || row.position != i as i64
+                        {
+                            tx.execute(
+                                "UPDATE project_env_vars SET value = ?4, gitops_value = ?4,
+                                     gitops_differs = 0, position = ?5, updated_at = ?6
+                                 WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                                params![project_id, e.name, k, v, i as i64, stamp],
+                            )?;
+                        }
+                    }
+                    // The user's value: kept, whatever gitops says now.
+                    Some(row) => {
+                        if row.gitops_value.as_deref() != Some(v.as_str()) {
+                            if row.gitops_value.is_some() {
+                                d.changed.push(k.clone());
+                            } else {
+                                d.added.push(k.clone());
+                            }
+                            tx.execute(
+                                "UPDATE project_env_vars SET gitops_value = ?4, gitops_differs = ?5
+                                 WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                                params![project_id, e.name, k, v, (row.value != *v) as i64],
+                            )?;
+                        }
+                    }
                 }
             }
-            for k in was.keys() {
-                if !e.vars.iter().any(|(x, _)| x == k) {
+            for (k, row) in &was {
+                if e.vars.iter().any(|(x, _)| x == k) {
+                    continue;
+                }
+                if row.origin == "gitops" {
+                    tx.execute(
+                        "DELETE FROM project_env_vars WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                        params![project_id, e.name, k],
+                    )?;
+                    counts.removed += 1;
+                    d.removed.push(k.clone());
+                } else if row.gitops_value.is_some() {
+                    tx.execute(
+                        "UPDATE project_env_vars SET gitops_value = NULL, gitops_differs = 0
+                         WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                        params![project_id, e.name, k],
+                    )?;
                     d.removed.push(k.clone());
                 }
             }
             diffs.push(d);
         }
-        for (gone, keys) in old {
+        // An environment gitops no longer has: its untouched values go;
+        // the user's stay, and so does the environment while it holds
+        // any.
+        for (gone, rows) in old {
+            let mut removed = Vec::new();
+            for (k, row) in &rows {
+                if row.origin == "gitops" {
+                    counts.removed += 1;
+                    removed.push(k.clone());
+                } else if row.gitops_value.is_some() {
+                    removed.push(k.clone());
+                }
+            }
+            tx.execute(
+                "DELETE FROM project_env_vars WHERE project_id = ?1 AND env = ?2 AND origin = 'gitops'",
+                params![project_id, gone],
+            )?;
+            tx.execute(
+                "UPDATE project_env_vars SET gitops_value = NULL, gitops_differs = 0
+                 WHERE project_id = ?1 AND env = ?2",
+                params![project_id, gone],
+            )?;
+            let left: i64 = tx.query_row(
+                "SELECT count(*) FROM project_env_vars WHERE project_id = ?1 AND env = ?2",
+                params![project_id, gone],
+                |r| r.get(0),
+            )?;
+            if left == 0 {
+                tx.execute(
+                    "DELETE FROM project_envs WHERE project_id = ?1 AND env = ?2",
+                    params![project_id, gone],
+                )?;
+            }
             diffs.push(EnvDiff {
                 env: gone,
                 gone: true,
-                removed: keys.into_keys().collect(),
+                removed,
                 ..Default::default()
             });
         }
+        counts.differs = tx.query_row(
+            "SELECT count(*) FROM project_env_vars WHERE project_id = ?1 AND gitops_differs = 1",
+            [project_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
         tx.commit()?;
-        Ok(diffs)
+        Ok((diffs, counts))
+    }
+
+    /// Set one value of a project's env (create it when it is not
+    /// there). A value that differs from gitops's is `edited`; the same
+    /// as gitops's is `gitops` again (a refresh follows it once more).
+    /// Setting a value clears its `gitops_differs` mark. `secret`:
+    /// `None` keeps the stored flag (a new row: not secret). Whether the
+    /// row was created.
+    pub fn set_project_value(
+        &self,
+        project_id: i64,
+        env: &str,
+        key: &str,
+        value: &str,
+        secret: Option<bool>,
+    ) -> anyhow::Result<bool> {
+        let stamp = now();
+        match self.project_var(project_id, env, key)? {
+            Some(row) => {
+                let secret = secret.unwrap_or(row.secret);
+                if row.value == value && row.secret == secret && !row.gitops_differs {
+                    return Ok(false);
+                }
+                let origin = if row.value == value {
+                    row.origin.clone()
+                } else if row.gitops_value.as_deref() == Some(value) {
+                    "gitops".to_string()
+                } else {
+                    "edited".to_string()
+                };
+                self.conn.execute(
+                    "UPDATE project_env_vars SET value = ?4, secret = ?5, origin = ?6,
+                         gitops_differs = 0, updated_at = ?7
+                     WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                    params![project_id, env, key, value, secret as i64, origin, stamp],
+                )?;
+                Ok(false)
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO project_env_vars (project_id, env, key, value, secret, origin,
+                         position, updated_at, gitops_value, gitops_differs)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'edited',
+                         (SELECT coalesce(max(position), -1) + 1 FROM project_env_vars
+                          WHERE project_id = ?1 AND env = ?2), ?6, NULL, 0)",
+                    params![
+                        project_id,
+                        env,
+                        key,
+                        value,
+                        secret.unwrap_or(false) as i64,
+                        stamp
+                    ],
+                )?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Take gitops's value for one key: the value becomes the one gitops
+    /// gave, origin `gitops`, the mark cleared. `false` when gitops has
+    /// no value for it.
+    pub fn take_gitops_value(&self, project_id: i64, env: &str, key: &str) -> anyhow::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE project_env_vars SET value = gitops_value, origin = 'gitops',
+                 gitops_differs = 0, updated_at = ?4
+             WHERE project_id = ?1 AND env = ?2 AND key = ?3 AND gitops_value IS NOT NULL",
+            params![project_id, env, key, now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remove `keys` from one env of a project, all or nothing: the keys
+    /// that env has no value for when any is missing.
+    pub fn remove_project_vars(
+        &self,
+        project_id: i64,
+        env: &str,
+        keys: &[String],
+    ) -> anyhow::Result<Result<(), Vec<String>>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut missing = Vec::new();
+        for k in keys {
+            let n = tx.execute(
+                "DELETE FROM project_env_vars WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+                params![project_id, env, k],
+            )?;
+            if n == 0 {
+                missing.push(k.clone());
+            }
+        }
+        if missing.is_empty() {
+            tx.commit()?;
+            Ok(Ok(()))
+        } else {
+            tx.rollback()?;
+            Ok(Err(missing))
+        }
+    }
+
+    /// Delete a key from every env of a project (`*` and `local`
+    /// included). How many values went.
+    pub fn delete_project_key(&self, project_id: i64, key: &str) -> anyhow::Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM project_env_vars WHERE project_id = ?1 AND key = ?2",
+            params![project_id, key],
+        )?)
+    }
+
+    /// Mark a key secret (or not) in every env of a project. How many
+    /// values it touched.
+    pub fn set_project_secret(
+        &self,
+        project_id: i64,
+        key: &str,
+        secret: bool,
+    ) -> anyhow::Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE project_env_vars SET secret = ?3 WHERE project_id = ?1 AND key = ?2",
+            params![project_id, key, secret as i64],
+        )?)
     }
 
     /// Forget what gitops gave a project (it has no gitops folder any
@@ -249,31 +490,38 @@ impl Db {
         Ok(())
     }
 
-    /// Add secrets (env `*`) for keys the project has none for yet; a
-    /// stored one is never written over. The keys added.
+    /// Add the env file's secrets to `envs` (the lower envs: `local`,
+    /// `dit`; none = `*`, every env, as before 4.0) for keys each has
+    /// no value for yet; a stored one is never written over. The keys
+    /// added to any of them.
     pub fn add_secrets(
         &self,
         project_id: i64,
         pairs: &[(String, String)],
+        envs: &[String],
     ) -> anyhow::Result<Vec<String>> {
+        let all = [ALL_ENVS.to_string()];
+        let envs = if envs.is_empty() { &all[..] } else { envs };
         let tx = self.conn.unchecked_transaction()?;
-        let next: i64 = tx.query_row(
-            "SELECT coalesce(max(position), -1) + 1 FROM project_env_vars
-             WHERE project_id = ?1 AND env = ?2",
-            params![project_id, ALL_ENVS],
-            |r| r.get(0),
-        )?;
         let stamp = now();
         let mut added = Vec::new();
-        for (i, (k, v)) in pairs.iter().enumerate() {
-            let n = tx.execute(
-                "INSERT OR IGNORE INTO project_env_vars
-                     (project_id, env, key, value, secret, origin, position, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, 'dotenv', ?5, ?6)",
-                params![project_id, ALL_ENVS, k, v, next + i as i64, stamp],
+        for env in envs {
+            let next: i64 = tx.query_row(
+                "SELECT coalesce(max(position), -1) + 1 FROM project_env_vars
+                 WHERE project_id = ?1 AND env = ?2",
+                params![project_id, env],
+                |r| r.get(0),
             )?;
-            if n > 0 {
-                added.push(k.clone());
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                let n = tx.execute(
+                    "INSERT OR IGNORE INTO project_env_vars
+                         (project_id, env, key, value, secret, origin, position, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'dotenv', ?5, ?6)",
+                    params![project_id, env, k, v, next + i as i64, stamp],
+                )?;
+                if n > 0 && !added.contains(k) {
+                    added.push(k.clone());
+                }
             }
         }
         tx.commit()?;
@@ -554,7 +802,8 @@ mod tests {
         // Back to v12: the new columns gone.
         db.conn()
             .execute_batch(&format!(
-                "{} PRAGMA user_version = 12;",
+                "{} {} PRAGMA user_version = 12;",
+                super::super::tests::UNDO_V14,
                 super::super::tests::UNDO_V13
             ))
             .unwrap();
@@ -584,5 +833,166 @@ mod tests {
         o.env_file = EnvFile::None;
         db.save_onboarding(&o).unwrap();
         assert_eq!(db.onboarding(pid).unwrap().unwrap().env_file, EnvFile::None);
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let (p, dest) = (e.path(), to.join(e.file_name()));
+            if p.is_dir() {
+                copy_dir(&p, &dest);
+            } else {
+                std::fs::copy(&p, &dest).unwrap();
+            }
+        }
+    }
+
+    /// `(env, key, value, secret, origin)` of every stored value of a
+    /// project, sorted.
+    fn rows_of(db: &Db, pid: i64) -> Vec<(String, String, String, bool, String)> {
+        let mut v: Vec<_> = db
+            .conn()
+            .prepare(
+                "SELECT env, key, value, secret, origin FROM project_env_vars
+                 WHERE project_id = ?1",
+            )
+            .unwrap()
+            .query_map([pid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A store as 3.8.0 left it (schema v13: a project's `.env` secrets
+    /// under env `*`, for every env) upgrades keeping every value: the
+    /// secrets become `local` and `dit` values, gitops rows remember
+    /// what gitops gave, a secret gitops also has stays under `*`, and
+    /// a project with neither `local` nor `dit` keeps its `*` secrets
+    /// (launching exactly as before).
+    #[test]
+    fn a_3_8_store_upgrades_keeping_every_value_and_its_env_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        let repo = dir.path().join("widget-api");
+        copy_dir(&fixture("node-single"), &repo);
+        std::fs::write(
+            repo.join(".env"),
+            "WIDGET_API_TOKEN=fake-token-1\nSHARED_DB_PASSWORD=fake-pw-1\n",
+        )
+        .unwrap();
+        let db = Db::open(&root).unwrap();
+        let cfg = Config::default();
+        let draft = detect::scan(&repo, &cfg).unwrap();
+        let (p, _) = crate::projenv::onboard(
+            &db,
+            &cfg,
+            crate::projenv::Target::New(draft),
+            crate::projenv::Answers {
+                gitops: Some(fixture("gitops/widget-api")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = p.id.unwrap();
+        // A second project whose envs are neither the dev env nor dit.
+        let other = detect::scan(&fixture("py-django"), &cfg).unwrap();
+        let (q, _) = crate::onboard::onboard(&db, other).unwrap();
+        let b = q.id.unwrap();
+        // Back to v13, 3.8.0's shape, plus the two cases it could hold.
+        db.conn()
+            .execute_batch(&format!(
+                "{} PRAGMA user_version = 13;
+                 INSERT INTO project_env_vars
+                   (project_id, env, key, value, secret, origin, position, updated_at)
+                   VALUES ({a}, '*', 'DB_HOST', 'fake-shadowed', 1, 'dotenv', 9, 'then');
+                 INSERT INTO project_envs (project_id, env, is_dev, position)
+                   VALUES ({b}, 'qa1', 0, 0), ({b}, 'prd', 0, 1);
+                 INSERT INTO project_env_vars
+                   (project_id, env, key, value, secret, origin, position, updated_at)
+                   VALUES ({b}, 'qa1', 'HOST', 'qa1.example.test', 0, 'gitops', 0, 'then'),
+                          ({b}, '*', 'DJANGO_SECRET', 'fake-django', 1, 'dotenv', 0, 'then');",
+                super::super::tests::UNDO_V14
+            ))
+            .unwrap();
+        let before_a = rows_of(&db, a);
+        let before_b = rows_of(&db, b);
+        let stars: Vec<_> = before_a.iter().filter(|r| r.0 == "*").cloned().collect();
+        assert_eq!(
+            stars
+                .iter()
+                .map(|r| r.1.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["DB_HOST", "SHARED_DB_PASSWORD", "WIDGET_API_TOKEN"].into(),
+            "3.8.0's shape: the .env secrets under *"
+        );
+        assert!(before_a.iter().all(|r| r.0 == "*" || r.4 == "gitops"));
+        drop(db);
+
+        let c = upgrade::check(&root).unwrap();
+        assert!(c.ok && c.would_migrate_schema, "{c:?}");
+        assert_eq!((c.schema, c.schema_wanted), (13, SCHEMA_VERSION));
+        let db = Db::open(&root).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let k = key::load(&root).unwrap().unwrap();
+        let copy = open_encrypted(&upgrade::backup_path(&root), &k).unwrap();
+        let v: i32 = copy
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 13, "the copy kept first is the v13 store");
+        drop(copy);
+
+        let after_a = rows_of(&db, a);
+        // Every gitops value is where it was, and remembers gitops gave it.
+        for r in before_a.iter().filter(|r| r.0 != "*") {
+            assert!(after_a.contains(r), "kept: {r:?}");
+            let s = db.project_var(a, &r.0, &r.1).unwrap().unwrap();
+            assert_eq!(s.gitops_value.as_deref(), Some(r.2.as_str()));
+            assert!(!s.gitops_differs);
+        }
+        // The .env secrets: values of local and dit, no longer *.
+        for r in stars.iter().filter(|r| r.1 != "DB_HOST") {
+            for env in ["local", "dit"] {
+                let moved = (env.to_string(), r.1.clone(), r.2.clone(), true, r.4.clone());
+                assert!(after_a.contains(&moved), "{moved:?} in {after_a:?}");
+            }
+            assert!(!after_a.iter().any(|x| x.0 == "*" && x.1 == r.1));
+            for env in ["pac", "prod", "xq1"] {
+                assert!(
+                    !after_a.iter().any(|x| x.0 == env && x.1 == r.1),
+                    "{} not copied up into {env}",
+                    r.1
+                );
+            }
+        }
+        // The shadowed one stays as it was.
+        assert!(after_a.contains(&stars.iter().find(|r| r.1 == "DB_HOST").unwrap().clone()));
+        assert_eq!(
+            after_a.len(),
+            before_a.len() + 2,
+            "two secrets, two envs each, * gone"
+        );
+        // The other project: untouched.
+        assert_eq!(rows_of(&db, b), before_b);
+
+        // Launches: dit carries the secrets as before; xq1 names them.
+        let dit = crate::projenv::resolve(&db, &cfg, &p, Some(&p.apps[0]), "dit").unwrap();
+        let value = |r: &crate::projenv::Resolved, k: &str| {
+            r.vars.iter().find(|v| v.key == k).map(|v| v.value.clone())
+        };
+        assert_eq!(
+            value(&dit, "WIDGET_API_TOKEN").as_deref(),
+            Some("fake-token-1")
+        );
+        let xq1 = crate::projenv::resolve(&db, &cfg, &p, Some(&p.apps[0]), "xq1").unwrap();
+        assert_eq!(value(&xq1, "WIDGET_API_TOKEN"), None);
+        assert!(
+            xq1.missing.contains(&"WIDGET_API_TOKEN".to_string()),
+            "{:?}",
+            xq1.missing
+        );
     }
 }

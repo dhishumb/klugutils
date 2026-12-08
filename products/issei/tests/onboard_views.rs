@@ -497,11 +497,13 @@ fn the_env_step_offers_every_env_file_a_typed_path_or_none() {
     let p = ws.db.get_project("widget-api").unwrap().unwrap();
     let o = ws.db.onboarding(p.id.unwrap()).unwrap().unwrap();
     assert_eq!(o.env_file, projenv::EnvFile::File("config/dev.env".into()));
+    // The env file's secrets are the lower envs' (local, dit).
     let secrets: Vec<String> = ws
         .db
-        .project_env_vars(p.id.unwrap(), projenv::ALL_ENVS)
+        .project_env_vars(p.id.unwrap(), "local")
         .unwrap()
         .into_iter()
+        .filter(|s| s.origin == "dotenv")
         .map(|s| s.key)
         .collect();
     assert_eq!(secrets, vec!["WIDGET_DEV_KEY"]);
@@ -530,7 +532,7 @@ fn a_folder_with_no_apps_is_a_library_on_enter() {
 }
 
 #[test]
-fn the_env_tab_shows_the_store_env_read_only_with_secrets_masked() {
+fn the_env_tab_shows_the_store_env_editable_with_secrets_masked() {
     let w = world();
     onboarded(&w, false);
     let bus: EventBus<Msg> = EventBus::new();
@@ -541,12 +543,12 @@ fn the_env_tab_shows_the_store_env_read_only_with_secrets_masked() {
         false,
     );
     w.ws.borrow_mut().side.focus = false;
-    let text = picture("env-tab-store-env", &mut v, 160, 26);
+    let text = picture("env-tab-store-env", &mut v, 200, 30);
     assert!(
-        text.contains("env from the store (launches use it)"),
+        text.contains("env in the store (launches use it; gitops is imported)"),
         "{text}"
     );
-    assert!(text.contains("local (← dit)"), "{text}");
+    assert!(text.contains("local (<- dit)"), "{text}");
     assert!(text.contains("WIDGET_HOST"), "{text}");
     assert!(text.contains("localhost"), "{text}");
     assert!(text.contains("••••••••"), "{text}");
@@ -554,15 +556,20 @@ fn the_env_tab_shows_the_store_env_read_only_with_secrets_masked() {
         text.contains("local = dit with WIDGET_PORT, WIDGET_HOST local + 2 secrets"),
         "{text}"
     );
-    // Editing keys say where the values come from.
+    // The keys people could not find are always on screen.
+    assert!(text.contains("* reveal · Enter edit"), "{text}");
+    // `i` edits the cell in place (Esc leaves it).
     v.on_key(key('i'));
-    let n = w.ws.borrow().notice.clone().unwrap_or_default();
-    assert!(n.contains("comes from gitops"), "{n}");
-    // `r` reads gitops again.
+    assert!(v.captures_input(), "editing");
+    v.on_key(code(KeyCode::Esc));
+    assert!(!v.captures_input());
+    // `r` reads gitops again: what it did, in three counts.
     v.on_key(key('r'));
     let n = w.ws.borrow().notice.clone().unwrap_or_default();
     assert!(
-        n.contains("read from gitops again: 4 environment(s), 0 key change(s)"),
+        n.contains(
+            "read from gitops again: 0 added, 0 updated, 0 differs (4 environment(s), 0 new secret(s))"
+        ),
         "{n}"
     );
 }

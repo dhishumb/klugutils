@@ -187,9 +187,61 @@ pub struct StoredVar {
     pub key: String,
     pub value: String,
     pub secret: bool,
-    /// `gitops` or `dotenv`.
+    /// `gitops` (imported, untouched), `dotenv` (from the env file) or
+    /// `edited` (typed or changed in issei).
     pub origin: String,
     pub position: i64,
+    /// The last value gitops gave for this key and env; `None` = gitops
+    /// never had it.
+    pub gitops_value: Option<String>,
+    /// An edited value whose gitops value a refresh found changed (and
+    /// unlike it): `t` in the Env tab takes gitops's.
+    pub gitops_differs: bool,
+}
+
+/// Where a value shown (and launched) came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Imported from gitops and not changed since.
+    Gitops,
+    /// From the project's env file.
+    Dotenv,
+    /// Typed or changed in issei.
+    Edited,
+    /// `local` worked out from the dev env's value (not stored for
+    /// `local` itself).
+    Derived,
+}
+
+impl Origin {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "gitops" => Origin::Gitops,
+            "dotenv" => Origin::Dotenv,
+            _ => Origin::Edited,
+        }
+    }
+
+    /// As the grid and `env show` say it: `gitops`, `.env`, `edited`,
+    /// `derived`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Gitops => "gitops",
+            Origin::Dotenv => ".env",
+            Origin::Edited => "edited",
+            Origin::Derived => "derived",
+        }
+    }
+}
+
+/// What the store says about one resolved value besides the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Meta {
+    pub origin: Origin,
+    /// The value gitops gave, when it has one for this key and env.
+    pub gitops_value: Option<String>,
+    pub gitops_differs: bool,
 }
 
 /// One row of the master list: a key in one environment across every
@@ -236,6 +288,70 @@ pub struct EnvDiff {
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub changed: Vec<String>,
+}
+
+/// What an import from gitops (onboarding or a refresh) did to the
+/// store's values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RefreshCounts {
+    /// Keys new in gitops, added.
+    pub added: usize,
+    /// Values nobody had changed since the last import, moved to
+    /// gitops's new value.
+    pub updated: usize,
+    /// Values of the user's that gitops now gives differently (kept,
+    /// marked `gitops differs`), after this import.
+    pub differs: usize,
+    /// Untouched values gitops no longer has, removed.
+    pub removed: usize,
+}
+
+impl RefreshCounts {
+    /// `4 added, 2 updated, 1 differs` (`, 1 removed` when any).
+    pub fn line(&self) -> String {
+        format!(
+            "{} added, {} updated, {} differs{}",
+            self.added,
+            self.updated,
+            self.differs,
+            if self.removed > 0 {
+                format!(", {} removed", self.removed)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// The env named `dit`: with `local`, the lower envs the project's env
+/// file fills.
+pub const DIT: &str = "dit";
+
+/// The envs a project's env file fills (its values are for the lower
+/// envs only): `local` when the dev env is stored, `dit` when stored.
+/// Empty: neither, and the secrets stay under `*` for every env, as
+/// before (issei does not guess which envs are lower).
+pub fn lower_envs(envs: &[ProjectEnv], dev_env: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if envs.iter().any(|e| e.name == dev_env) {
+        out.push(LOCAL.to_string());
+    }
+    if envs.iter().any(|e| e.name == DIT) {
+        out.push(DIT.to_string());
+    }
+    out
+}
+
+/// The start of the pre-flight line a launch with missing secrets gets
+/// (the CLI sends it as a `fail` event too, unless `--force`).
+pub const MISSING_SECRETS: &str = "secrets missing for";
+
+/// The pre-flight line for `missing` secrets of `env`: keys only.
+pub fn missing_line(env: &str, missing: &[String]) -> String {
+    format!(
+        "{MISSING_SECRETS} {env}: {} (fill them in the Env tab or with issei env set; --force starts without them)",
+        missing.join(", ")
+    )
 }
 
 impl EnvDiff {
@@ -570,7 +686,8 @@ pub fn derive_local(dev: &[EnvVar], app: Option<&App>) -> (Vec<EnvVar>, Vec<Stri
     (vars, changed)
 }
 
-/// A project's env for one environment, as a launch writes it.
+/// A project's env for one environment, as a launch writes it and the
+/// Env tab shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     /// The environment asked for (`local`, `dit`, …).
@@ -578,20 +695,56 @@ pub struct Resolved {
     /// Where the values came from, in words, for the launch view.
     pub label: String,
     pub vars: Vec<EnvVar>,
+    /// Per key of `vars`: where its value came from.
+    pub meta: std::collections::BTreeMap<String, Meta>,
+    /// The secrets the app needs ([`known_secrets`]) that have no value
+    /// here, in order: the Env tab's `- needs value` rows; a launch
+    /// names them before it starts.
+    pub missing: Vec<String>,
 }
 
-fn to_vars(stored: Vec<StoredVar>) -> Vec<EnvVar> {
-    stored
-        .into_iter()
-        .map(|s| EnvVar {
-            key: s.key,
-            value: s.value,
-            position: s.position,
-            comment: None,
-            secret: s.secret,
-            required: false,
-        })
-        .collect()
+fn to_var(s: StoredVar) -> EnvVar {
+    EnvVar {
+        key: s.key,
+        value: s.value,
+        position: s.position,
+        comment: None,
+        secret: s.secret,
+        required: false,
+    }
+}
+
+fn meta_of(s: &StoredVar) -> Meta {
+    Meta {
+        origin: Origin::parse(&s.origin),
+        gitops_value: s.gitops_value.clone(),
+        gitops_differs: s.gitops_differs,
+    }
+}
+
+/// The secret keys known for `app` of a project, in order: every key a
+/// stored value of the project marks secret (any env), then the app's
+/// own secret keys (its sample's, its env file's: the per-app values)
+/// the project's store has no value of at all. An env with no value for
+/// one shows it as a placeholder.
+pub fn known_secrets(db: &Db, project_id: i64, app: Option<&App>) -> anyhow::Result<Vec<String>> {
+    let all = db.project_env_all(project_id)?;
+    let mut out: Vec<String> = Vec::new();
+    for s in all.iter().filter(|s| s.secret) {
+        if !out.contains(&s.key) {
+            out.push(s.key.clone());
+        }
+    }
+    if let Some(id) = app.and_then(|a| a.id) {
+        for env in EnvName::ALL {
+            for v in db.env_list(id, env)? {
+                if v.secret && !out.contains(&v.key) && !all.iter().any(|s| s.key == v.key) {
+                    out.push(v.key);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The environments a project has in the store: `local` first when its
@@ -663,45 +816,87 @@ pub fn resolve(
             names()
         );
     }
-    let mut vars = to_vars(db.project_env_vars(pid, source)?);
+    let mut vars: Vec<EnvVar> = Vec::new();
+    let mut meta = std::collections::BTreeMap::new();
+    for s in db.project_env_vars(pid, source)? {
+        meta.insert(s.key.clone(), meta_of(&s));
+        vars.push(to_var(s));
+    }
     let mut next = vars.iter().map(|v| v.position).max().unwrap_or(-1) + 1;
-    let mut secrets = 0;
-    for s in to_vars(db.project_env_vars(pid, ALL_ENVS)?) {
+    // Secrets kept for every env (a project with neither `local` nor
+    // `dit`, or a secret gitops also has): for the keys this env lacks.
+    for s in db.project_env_vars(pid, ALL_ENVS)? {
         if vars.iter().any(|v| v.key == s.key) {
             continue;
         }
-        secrets += 1;
+        meta.insert(s.key.clone(), meta_of(&s));
         vars.push(EnvVar {
             position: next,
-            ..s
+            ..to_var(s)
         });
         next += 1;
     }
+    let mut changed = Vec::new();
+    if local {
+        let (derived, ch) = derive_local(&vars, app);
+        vars = derived;
+        changed = ch;
+        for m in meta.values_mut() {
+            *m = Meta {
+                origin: Origin::Derived,
+                gitops_value: None,
+                gitops_differs: false,
+            };
+        }
+        // `local`'s own values (the env file's, the user's) over it.
+        for s in db.project_env_vars(pid, LOCAL)? {
+            meta.insert(s.key.clone(), meta_of(&s));
+            match vars.iter_mut().find(|v| v.key == s.key) {
+                Some(v) => {
+                    v.value = s.value;
+                    v.secret = s.secret;
+                }
+                None => {
+                    vars.push(EnvVar {
+                        position: next,
+                        ..to_var(s)
+                    });
+                    next += 1;
+                }
+            }
+        }
+    }
+    let secrets = vars
+        .iter()
+        .filter(|v| v.secret && !v.value.trim().is_empty())
+        .count();
     let with_secrets = match secrets {
         0 => String::new(),
         1 => " + 1 secret".into(),
         n => format!(" + {n} secrets"),
     };
-    if local {
-        let (vars, changed) = derive_local(&vars, app);
-        let label = if changed.is_empty() {
-            format!("local = {source}{with_secrets}")
-        } else {
-            format!(
-                "local = {source} with {} local{with_secrets}",
-                changed.join(", ")
-            )
-        };
-        return Ok(Resolved {
-            env: LOCAL.into(),
-            label,
-            vars,
-        });
-    }
+    let missing: Vec<String> = known_secrets(db, pid, app)?
+        .into_iter()
+        .filter(|k| {
+            !vars
+                .iter()
+                .any(|v| &v.key == k && !v.value.trim().is_empty())
+        })
+        .collect();
+    let label = match (local, changed.is_empty()) {
+        (true, true) => format!("local = {source}{with_secrets}"),
+        (true, false) => format!(
+            "local = {source} with {} local{with_secrets}",
+            changed.join(", ")
+        ),
+        (false, _) => format!("{env} from the store{with_secrets}"),
+    };
     Ok(Resolved {
-        env: env.to_string(),
-        label: format!("{env} from gitops{with_secrets}"),
+        env: if local { LOCAL.into() } else { env.to_string() },
+        label,
         vars,
+        meta,
+        missing,
     })
 }
 
@@ -910,11 +1105,13 @@ pub struct Report {
     pub envs: Vec<ProjectEnv>,
     pub dev_env: String,
     pub diffs: Vec<EnvDiff>,
+    /// What the gitops import did to the store's values (added in 4.0).
+    pub imported: RefreshCounts,
     /// Secret keys added this time.
     pub secrets_added: Vec<String>,
     pub secrets_total: usize,
-    /// Stored secrets whose key gitops now has (gitops wins at launch;
-    /// the secret is kept).
+    /// Keys from the env file that gitops now has too (the store's
+    /// value is kept).
     pub shadowed: Vec<String>,
     pub configs: usize,
     pub master_keys: usize,
@@ -1013,6 +1210,7 @@ impl Report {
             out.push(format!("  {}: {}", d.env, parts.join(" ")));
         }
         if self.gitops.is_some() {
+            out.push(format!("  gitops: {}", self.imported.line()));
             out.push(format!(
                 "  secrets: {} stored{}",
                 self.secrets_total,
@@ -1029,7 +1227,7 @@ impl Report {
         }
         if !self.shadowed.is_empty() {
             out.push(format!(
-                "  gitops now has {} (kept as secrets; gitops wins at launch)",
+                "  gitops now has {} too: the store's values are kept",
                 self.shadowed.join(", ")
             ));
         }
@@ -1234,20 +1432,41 @@ fn store_read(
     report: &mut Report,
 ) -> anyhow::Result<()> {
     let pid = project.id.expect("stored");
-    report.diffs = db.store_gitops(pid, read, &layout.dev_env)?;
+    let (diffs, counts) = db.store_gitops(pid, read, &layout.dev_env)?;
+    report.diffs = diffs;
+    report.imported = counts;
     report.notes.extend(read.notes.iter().cloned());
     let keys = read.all_keys();
     let files = dotenv_files(&project.root, &project.apps, env_file);
     let (secrets, notes) = deduce_secrets(&files, &keys);
     report.notes.extend(notes);
-    report.secrets_added = db.add_secrets(pid, &secrets)?;
-    let stored = db.project_env_vars(pid, ALL_ENVS)?;
-    report.secrets_total = stored.len();
-    report.shadowed = stored
-        .iter()
-        .filter(|s| keys.contains(&s.key))
-        .map(|s| s.key.clone())
-        .collect();
+    // The env file's values are the lower envs' (`local`, `dit`); every
+    // other env shows its keys as placeholders to fill by hand.
+    let lower = lower_envs(&db.project_envs(pid)?, &layout.dev_env);
+    if lower.is_empty() && !secrets.is_empty() {
+        report.notes.push(format!(
+            "no `{LOCAL}` or `{DIT}` environment: the env file's secrets are kept for every environment, as before (name the dev env with --dev-env)"
+        ));
+    }
+    report.secrets_added = db.add_secrets(pid, &secrets, &lower)?;
+    let stored = db.project_env_all(pid)?;
+    let mut total: Vec<&str> = Vec::new();
+    let mut shadowed: Vec<String> = Vec::new();
+    for s in stored.iter().filter(|s| s.origin == "dotenv") {
+        if !total.contains(&s.key.as_str()) {
+            total.push(&s.key);
+        }
+        let gitops_has = if s.env == ALL_ENVS {
+            keys.contains(&s.key)
+        } else {
+            s.gitops_value.is_some()
+        };
+        if gitops_has && !shadowed.contains(&s.key) {
+            shadowed.push(s.key.clone());
+        }
+    }
+    report.secrets_total = total.len();
+    report.shadowed = shadowed;
     report.envs = db.project_envs(pid)?;
     Ok(())
 }

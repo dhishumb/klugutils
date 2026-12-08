@@ -82,6 +82,12 @@ pub enum PromptId {
     AppField(usize),
     NewKey,
     CopyColumnTo,
+    /// A key added to every env of a project whose env is in the store.
+    StoreNewKey,
+    /// Copy that column of the store env into this one's empty values.
+    StoreCopyColumnTo {
+        from: String,
+    },
     SetAcrossKey,
     SetAcrossValue {
         key: String,
@@ -108,6 +114,8 @@ pub enum PromptId {
 pub enum ConfirmId {
     DeleteProject(String),
     DeleteKey(String),
+    /// Delete a key from every env of a project whose env is in the store.
+    StoreDeleteKey(String),
     StopRun,
     RestoreBackups,
     DeleteStory(String),

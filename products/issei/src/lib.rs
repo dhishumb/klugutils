@@ -10,6 +10,8 @@
 //! - `projenv`: onboarding (library, GitHub, gitops), secrets, `local`
 //!   derived from dev, the master list, the env a launch takes from the
 //!   store.
+//! - `storeenv`: that env as the Env tab and `issei env` see and edit it
+//!   (origins, placeholders, the edits).
 //! - `launch`: plan, pre-flight, orchestrator (all-or-nothing).
 //! - `debug`: `.vscode/launch.json` attach configs and the editor hook.
 //! - `tui`: the ratatui shell (vendored from sono-tui) and the views.
@@ -31,5 +33,6 @@ pub mod logs;
 pub mod model;
 pub mod onboard;
 pub mod projenv;
+pub mod storeenv;
 pub mod tui;
 pub mod work;

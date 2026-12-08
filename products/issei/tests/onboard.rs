@@ -174,12 +174,30 @@ fn two_projects_onboard_with_secrets_configs_and_a_master_list() {
         assert!(value(&stored(&w, wid, env), "WIDGET_REGION_ONLY").is_none());
     }
 
-    // Secrets: in the .env, in no gitops env, with a value.
-    let secrets = w.db.project_env_vars(wid, projenv::ALL_ENVS).unwrap();
-    let keys: Vec<&str> = secrets.iter().map(|s| s.key.as_str()).collect();
-    assert_eq!(keys, ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD"]);
-    assert!(secrets.iter().all(|s| s.secret && s.origin == "dotenv"));
+    // Secrets: in the .env, in no gitops env, with a value; stored for
+    // the lower envs only (local, dit), never for every env.
+    for env in ["local", "dit"] {
+        let secrets: Vec<_> =
+            w.db.project_env_vars(wid, env)
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.origin == "dotenv")
+                .collect();
+        let keys: Vec<&str> = secrets.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD"], "{env}");
+        assert!(secrets.iter().all(|s| s.secret && s.gitops_value.is_none()));
+    }
+    for env in [projenv::ALL_ENVS, "pac", "prod", "xq1"] {
+        assert!(
+            w.db.project_env_vars(wid, env)
+                .unwrap()
+                .iter()
+                .all(|s| s.origin == "gitops"),
+            "{env}: no secret copied up"
+        );
+    }
     assert_eq!(wr.secrets_added, ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD"]);
+    assert_eq!(wr.secrets_total, 2);
 
     // Reports name keys and counts only.
     no_secret_in(&wr.lines().join("\n"));
@@ -211,8 +229,12 @@ fn two_projects_onboard_with_secrets_configs_and_a_master_list() {
     let timeout = row("dit", "SHARED_TIMEOUT_MS");
     assert!(!timeout.common && timeout.value.is_none());
     assert!(row("prod", "SHARED_TIMEOUT_MS").common);
-    let pw = row("*", "SHARED_DB_PASSWORD");
+    let pw = row("local", "SHARED_DB_PASSWORD");
     assert!(pw.secret && !pw.common && pw.projects == 2);
+    assert!(
+        !master.iter().any(|r| r.env == "*"),
+        "no secret for every env"
+    );
     let only = row("dit", "GADGET_PORT");
     assert_eq!((only.projects, only.common), (1, true));
     assert_eq!(gr.master_keys, master.len());
@@ -262,11 +284,13 @@ fn local_is_dev_with_the_app_s_host_and_port_and_a_refresh_flows_through() {
         "{}",
         local.label
     );
-    // `local` is not a stored copy.
+    // `local` is not a stored copy of dev: it stores only its own
+    // values (the env file's secrets).
     assert!(
         w.db.project_env_vars(p.id.unwrap(), "local")
             .unwrap()
-            .is_empty()
+            .iter()
+            .all(|v| v.origin == "dotenv" && v.secret)
     );
 
     // The gitops values change; the .env is gone.
@@ -324,7 +348,8 @@ fn local_is_dev_with_the_app_s_host_and_port_and_a_refresh_flows_through() {
             .is_some()
     );
 
-    // A gitops key that a secret had: gitops wins, the secret is kept.
+    // A gitops key that a secret had: the store is the source, so the
+    // env file's value is kept, gitops's noted and the row marked.
     let mut f = std::fs::read_to_string(&dit).unwrap();
     f.push_str("      WIDGET_API_TOKEN: not-secret-after-all\n");
     std::fs::write(&dit, f).unwrap();
@@ -336,13 +361,23 @@ fn local_is_dev_with_the_app_s_host_and_port_and_a_refresh_flows_through() {
     )
     .unwrap();
     assert_eq!(r.shadowed, ["WIDGET_API_TOKEN"]);
+    assert_eq!(r.imported.differs, 1, "{:?}", r.imported);
     let local = projenv::resolve(&w.db, &w.cfg, &stored, Some(&app), "local").unwrap();
     let tok = local
         .vars
         .iter()
         .find(|v| v.key == "WIDGET_API_TOKEN")
         .unwrap();
-    assert!(!tok.secret && tok.value == "not-secret-after-all");
+    assert!(tok.secret && tok.value == "fake-token-1");
+    let row =
+        w.db.project_var(p.id.unwrap(), "dit", "WIDGET_API_TOKEN")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (row.value.as_str(), row.origin.as_str(), row.gitops_differs),
+        ("fake-token-1", "dotenv", true)
+    );
+    assert_eq!(row.gitops_value.as_deref(), Some("not-secret-after-all"));
 
     // A folder that cannot be read changes nothing.
     std::fs::remove_dir_all(gitops.join("envs")).unwrap();
@@ -531,7 +566,11 @@ fn the_cli_onboards_refreshes_and_shows_without_printing_a_secret() {
         "{out}"
     );
     assert!(
-        out.contains("  environments: dit (dev) 4 key(s), prod 4 key(s)\n"),
+        out.contains("  environments: dit (dev) 6 key(s), prod 4 key(s)\n"),
+        "dit holds the env file's two secrets too: {out}"
+    );
+    assert!(
+        out.contains("  gitops: 8 added, 0 updated, 0 differs\n"),
         "{out}"
     );
     let out = run(&["onboard", "gadget-web", "--no-github"]);
@@ -547,7 +586,7 @@ fn the_cli_onboards_refreshes_and_shows_without_printing_a_secret() {
     let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
     let pw = rows
         .iter()
-        .find(|r| r["env"] == "*" && r["key"] == "SHARED_DB_PASSWORD")
+        .find(|r| r["env"] == "local" && r["key"] == "SHARED_DB_PASSWORD")
         .unwrap();
     assert_eq!(pw["secret"], true);
     assert_eq!(pw["projects"], 2);
@@ -700,9 +739,18 @@ fn a_launch_takes_the_store_env_and_never_reads_the_project_env() {
             .env_text
             .contains("WIDGET_HOST=widget.pac.example.test\n")
     );
+    // pac is a higher env: the env file's secrets are not copied up;
+    // the launch names them before it starts.
     assert_eq!(
         pac.apps[0].env_source.as_deref(),
-        Some("pac from gitops + 2 secrets")
+        Some("pac from the store")
+    );
+    assert!(!pac.apps[0].env_text.contains("WIDGET_API_TOKEN"));
+    assert!(
+        pac.apps[0].warnings.iter().any(|w| w
+            .starts_with("secrets missing for pac: WIDGET_API_TOKEN, SHARED_DB_PASSWORD, API_KEY")),
+        "{:?}",
+        pac.apps[0].warnings
     );
     // qa is not mapped by default: the error names the setting.
     let e = build(EnvName::Qa, None, &[(&p, none)])
@@ -733,10 +781,8 @@ fn a_launch_takes_the_store_env_and_never_reads_the_project_env() {
     assert!(r.envs.is_empty());
     let pid = p.id.unwrap();
     assert!(w.db.project_envs(pid).unwrap().is_empty());
-    assert_eq!(
-        w.db.project_env_vars(pid, projenv::ALL_ENVS).unwrap().len(),
-        2
-    );
+    assert_eq!(w.db.project_env_vars(pid, "local").unwrap().len(), 2);
+    assert_eq!(w.db.project_env_vars(pid, "dit").unwrap().len(), 2);
     let plan = build(EnvName::Local, None, &[(&p, none)]).unwrap();
     assert!(plan.apps[0].env_source.is_none());
     assert!(plan.apps[0].env_text.contains("NODE_ENV=development\n"));

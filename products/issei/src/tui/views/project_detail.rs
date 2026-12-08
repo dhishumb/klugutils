@@ -245,11 +245,19 @@ fn onboarding_lines(
     }
     let pid = o.project_id;
     let envs = ws.db.project_envs(pid).unwrap_or_default();
-    let secrets = ws
-        .db
-        .project_env_vars(pid, crate::projenv::ALL_ENVS)
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let secrets = {
+        let mut keys: Vec<String> = ws
+            .db
+            .project_env_all(pid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| v.secret)
+            .map(|v| v.key)
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys.len()
+    };
     let configs = ws.db.run_configs(pid).map(|c| c.len()).unwrap_or(0);
     let gitops = o
         .gitops_path

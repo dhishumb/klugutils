@@ -1,0 +1,857 @@
+//! A project onboarded with gitops keeps its env in issei's store, the
+//! source of truth: gitops is imported (onboarding, refresh), the
+//! project's `.env` fills the lower envs (`local`, `dit`), every other
+//! env shows the same secrets as `- needs value` placeholders, and every
+//! value is edited in place: in the Env tab and with `issei env`.
+//! Launches use exactly what the grid shows, and name missing secrets
+//! before starting. No file in the project folder is created or changed
+//! by any of it.
+//!
+//! Secret values in these fixtures start with `fake-`; nothing printed
+//! or drawn while masked may show one.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use issei::{
+    config::Config,
+    db::Db,
+    detect,
+    launch::plan,
+    model::{EnvName, Mode, Project},
+    projenv::{self, Answers, Origin, Target},
+    storeenv,
+    tui::{
+        EventBus, KeyOutcome, Theme, View,
+        msg::{ConfirmId, Msg, PromptId},
+        views::env_grid::EnvGridView,
+        workspace::{Shared, Workspace},
+    },
+};
+use ratatui::{Terminal, backend::TestBackend};
+
+const DOTENV: &str =
+    "WIDGET_API_TOKEN=fake-token-1\nSHARED_DB_PASSWORD=fake-pw-1\nWIDGET_LOG_LEVEL=trace\n";
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let p = e.path();
+        let dest = to.join(e.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &dest);
+        } else {
+            std::fs::copy(&p, &dest).unwrap();
+        }
+    }
+}
+
+/// Every file under `dir`: its bytes and when it was changed.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    fn walk(d: &Path, out: &mut BTreeMap<PathBuf, (Vec<u8>, SystemTime)>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else {
+                let m = std::fs::metadata(&p).unwrap().modified().unwrap();
+                out.insert(p.clone(), (std::fs::read(&p).unwrap(), m));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, &mut out);
+    out
+}
+
+fn key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+fn code(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+
+/// A frame as text, trailing spaces cut.
+fn frame(view: &mut dyn View<Msg>, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| view.render(f, f.area(), &Theme::default()))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let text = (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(dir) = std::env::var_os("ISSEI_PICTURES_DIR") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::fs::write(dir.join(format!("store-env-{n}.txt")), format!("{text}\n")).unwrap();
+    }
+    text
+}
+
+/// A frame that must not show a secret.
+fn masked_frame(view: &mut dyn View<Msg>, w: u16, h: u16) -> String {
+    let text = frame(view, w, h);
+    assert!(
+        !text.contains("fake-"),
+        "a secret value is on screen:\n{text}"
+    );
+    text
+}
+
+struct World {
+    _tmp: tempfile::TempDir,
+    repo: PathBuf,
+    gitops: PathBuf,
+    ws: Shared,
+    before: BTreeMap<PathBuf, (Vec<u8>, SystemTime)>,
+}
+
+impl World {
+    fn project(&self) -> Project {
+        self.ws
+            .borrow()
+            .db
+            .get_project("widget-api")
+            .unwrap()
+            .unwrap()
+    }
+
+    fn pid(&self) -> i64 {
+        self.project().id.unwrap()
+    }
+
+    fn grid(&self) -> storeenv::Grid {
+        let ws = self.ws.borrow();
+        let p = self.project();
+        storeenv::grid(&ws.db, &ws.cfg, &p, Some(&p.apps[0]))
+    }
+
+    /// The project folder is as it was before the test.
+    fn untouched(&self) {
+        assert_eq!(
+            snapshot(&self.repo),
+            self.before,
+            "a file in the project folder was created or changed"
+        );
+    }
+}
+
+/// `widget-api` (node-single's app `web`, with a `.env`) onboarded from
+/// a copy of the widget-api gitops fixture (dit, pac, prod, xq1).
+fn world() -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap();
+    let repo = path.join("widget-api");
+    copy_dir(&fixture("node-single"), &repo);
+    std::fs::write(repo.join(".env"), DOTENV).unwrap();
+    let gitops = path.join("gitops/widget-api");
+    copy_dir(&fixture("gitops/widget-api"), &gitops);
+    let before = snapshot(&repo);
+    let db = Db::open(&path.join("store")).unwrap();
+    let cfg = Config::default();
+    let draft = detect::scan(&repo, &cfg).unwrap();
+    // `onboard::onboard` seeds the app's own values from its sample and
+    // `.env` in the store; nothing is written to the folder.
+    projenv::onboard(
+        &db,
+        &cfg,
+        Target::New(draft),
+        Answers {
+            gitops: Some(gitops.clone()),
+            ..Answers::default()
+        },
+    )
+    .unwrap();
+    let ws = Workspace::with_db(db).unwrap().shared();
+    {
+        let mut w = ws.borrow_mut();
+        w.reload().unwrap();
+        let i = w
+            .projects
+            .iter()
+            .position(|p| p.slug == "widget-api")
+            .unwrap();
+        w.select_project(i);
+    }
+    World {
+        _tmp: tmp,
+        repo,
+        gitops,
+        ws,
+        before,
+    }
+}
+
+fn env_grid(w: &World) -> (EnvGridView, EventBus<Msg>) {
+    let bus: EventBus<Msg> = EventBus::new();
+    (EnvGridView::new(w.ws.clone(), bus.sender()), bus)
+}
+
+/// Put the grid's cursor on `key` in `env`.
+fn go(v: &mut EnvGridView, g: &storeenv::Grid, key_name: &str, env: &str) {
+    v.on_key(key('g'));
+    for _ in 0..8 {
+        v.on_key(key('h'));
+    }
+    for _ in 0..g.row(key_name).unwrap() {
+        v.on_key(key('j'));
+    }
+    for _ in 0..g.col(env).unwrap() {
+        v.on_key(key('l'));
+    }
+}
+
+/// Type `text` into the cell under the cursor (its old value cleared).
+fn type_cell(v: &mut EnvGridView, text: &str) {
+    v.on_key(code(KeyCode::Enter));
+    assert!(v.captures_input(), "editing");
+    v.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for c in text.chars() {
+        v.on_key(key(c));
+    }
+    v.on_key(code(KeyCode::Enter));
+    assert!(!v.captures_input());
+}
+
+fn launch_env(w: &World, env: EnvName, db_env: Option<&str>) -> plan::LaunchPlan {
+    let ws = w.ws.borrow();
+    let p = w.project();
+    let none: &[String] = &[];
+    plan::build_many_opts(
+        &ws.db,
+        &ws.cfg,
+        &[(&p, none)],
+        env,
+        Mode::Run,
+        &plan::Opts {
+            db_env: db_env.map(String::from),
+            ..Default::default()
+        },
+        &|_| true,
+    )
+    .unwrap()
+}
+
+/// The origin column of a drawn grid row: its last cell, the frame's
+/// border cut.
+fn origin_of(line: &str) -> String {
+    let inner = line.trim_end().trim_end_matches('│').trim_end();
+    inner
+        .rsplit("  ")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn cell<'a>(g: &'a storeenv::Grid, k: &str, env: &str) -> &'a storeenv::Cell {
+    g.cell(g.row(k).unwrap(), g.col(env).unwrap()).unwrap()
+}
+
+#[test]
+fn onboarding_fills_local_and_dit_from_the_env_file_and_shows_placeholders_elsewhere() {
+    let w = world();
+    let g = w.grid();
+    assert_eq!(g.envs, ["local", "dit", "pac", "prod", "xq1"]);
+    // The .env's secrets: values in local and dit, origin .env.
+    for env in ["local", "dit"] {
+        for k in ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD"] {
+            let c = cell(&g, k, env);
+            assert!(c.value.is_some() && c.secret, "{k} {env}");
+            assert_eq!(c.origin, Some(Origin::Dotenv), "{k} {env}");
+            assert!(!c.needs_value);
+        }
+    }
+    // Every higher env: the same keys, no value, a placeholder.
+    for env in ["pac", "prod", "xq1"] {
+        for k in ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD"] {
+            let c = cell(&g, k, env);
+            assert!(c.value.is_none() && c.needs_value, "{k} {env}: {c:?}");
+        }
+    }
+    // The sample's secret (API_KEY) has no value anywhere.
+    for env in &g.envs {
+        assert!(cell(&g, "API_KEY", env).needs_value, "{env}");
+    }
+    // Missing counts per env.
+    let counts: Vec<(&str, usize, usize)> = g
+        .missing
+        .iter()
+        .map(|m| (m.env.as_str(), m.missing, m.total))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("local", 1, 3),
+            ("dit", 1, 3),
+            ("pac", 3, 3),
+            ("prod", 3, 3),
+            ("xq1", 3, 3)
+        ]
+    );
+    assert_eq!(g.missing[4].line(), "3 of 3 secrets missing for xq1");
+    // gitops values show their origin; local's come from dit.
+    assert_eq!(cell(&g, "DB_HOST", "dit").origin, Some(Origin::Gitops));
+    assert_eq!(cell(&g, "DB_HOST", "local").origin, Some(Origin::Derived));
+
+    // On screen: masked, the placeholder, the origin, the counts, and
+    // the keys people could not find.
+    let (mut v, _bus) = env_grid(&w);
+    let text = masked_frame(&mut v, 200, 30);
+    assert!(text.contains("••••••••"), "{text}");
+    assert!(text.contains("- needs value"), "{text}");
+    assert!(text.contains("3 of 3 secrets missing for xq1"), "{text}");
+    assert!(text.contains("* reveal · Enter edit"), "{text}");
+    let row = |text: &str, k: &str| {
+        text.lines()
+            .find(|l| l.contains(&format!("{k} ")))
+            .unwrap_or_else(|| panic!("no {k} row:\n{text}"))
+            .to_string()
+    };
+    assert_eq!(origin_of(&row(&text, "WIDGET_API_TOKEN")), ".env", "{text}");
+    assert!(row(&text, "API_KEY").contains("needs value"), "{text}");
+    // `*` reveals (the mask secrets setting is on).
+    v.on_key(key('*'));
+    let text = frame(&mut v, 200, 30);
+    assert!(
+        row(&text, "WIDGET_API_TOKEN").contains("fake-token-1"),
+        "{text}"
+    );
+    v.on_key(key('*'));
+    masked_frame(&mut v, 200, 30);
+    // With the setting off, nothing is masked to begin with.
+    w.ws.borrow_mut().cfg.mask_secrets = false;
+    let text = frame(&mut v, 200, 30);
+    assert!(
+        row(&text, "SHARED_DB_PASSWORD").contains("fake-pw-1"),
+        "{text}"
+    );
+    w.untouched();
+}
+
+#[test]
+fn filling_a_placeholder_stores_it_edited_and_the_launch_carries_it() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    masked_frame(&mut v, 200, 30);
+    let g = w.grid();
+    go(&mut v, &g, "WIDGET_API_TOKEN", "xq1");
+    type_cell(&mut v, "fake-xq1-token");
+    let row =
+        w.ws.borrow()
+            .db
+            .project_var(w.pid(), "xq1", "WIDGET_API_TOKEN")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (row.value.as_str(), row.origin.as_str(), row.secret),
+        ("fake-xq1-token", "edited", true)
+    );
+    let g = w.grid();
+    let c = cell(&g, "WIDGET_API_TOKEN", "xq1");
+    assert_eq!(c.origin, Some(Origin::Edited));
+    assert!(!c.needs_value);
+    let xq1 = g.missing.iter().find(|m| m.env == "xq1").unwrap();
+    assert_eq!((xq1.missing, xq1.total), (2, 3), "one fewer missing");
+    // The launch writes it; nothing else moved.
+    let plan = launch_env(&w, EnvName::Local, Some("xq1"));
+    assert!(
+        plan.apps[0]
+            .env_text
+            .contains("WIDGET_API_TOKEN=fake-xq1-token\n")
+    );
+    assert!(!plan.apps[0].env_text.contains("SHARED_DB_PASSWORD="));
+    masked_frame(&mut v, 200, 30);
+    w.untouched();
+}
+
+#[test]
+fn editing_a_gitops_cell_changes_it_in_place_and_marks_it_edited() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    masked_frame(&mut v, 200, 30);
+    let g = w.grid();
+    assert_eq!(cell(&g, "DB_HOST", "dit").origin, Some(Origin::Gitops));
+    go(&mut v, &g, "DB_HOST", "dit");
+    type_cell(&mut v, "db.mine.example.test");
+    let row =
+        w.ws.borrow()
+            .db
+            .project_var(w.pid(), "dit", "DB_HOST")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (row.value.as_str(), row.origin.as_str()),
+        ("db.mine.example.test", "edited")
+    );
+    assert_eq!(
+        row.gitops_value.as_deref(),
+        Some("db.dit.example.test"),
+        "what gitops gave is kept beside it"
+    );
+    let text = masked_frame(&mut v, 200, 30);
+    let line = text.lines().find(|l| l.contains("DB_HOST ")).unwrap();
+    assert_eq!(origin_of(line), "edited", "{line}");
+    // dev launches use it, and local (worked out from dit) too.
+    let dev = launch_env(&w, EnvName::Dev, None);
+    assert!(
+        dev.apps[0]
+            .env_text
+            .contains("DB_HOST=db.mine.example.test\n")
+    );
+    let local = launch_env(&w, EnvName::Local, None);
+    assert!(
+        local.apps[0]
+            .env_text
+            .contains("DB_HOST=db.mine.example.test\n")
+    );
+    // Typing gitops's value back makes it gitops's again.
+    go(&mut v, &w.grid(), "DB_HOST", "dit");
+    type_cell(&mut v, "db.dit.example.test");
+    let g = w.grid();
+    assert_eq!(cell(&g, "DB_HOST", "dit").origin, Some(Origin::Gitops));
+    w.untouched();
+}
+
+#[test]
+fn a_refresh_adds_updates_and_never_writes_over_an_edit() {
+    let w = world();
+    {
+        let ws = w.ws.borrow();
+        let p = w.project();
+        storeenv::set(
+            &ws.db,
+            &ws.cfg,
+            &p,
+            Some(&p.apps[0]),
+            "dit",
+            "SHARED_TIMEOUT_MS",
+            "7000",
+            None,
+        )
+        .unwrap();
+    }
+    // gitops changes: a new key, an untouched value, the edited one.
+    let dit = w.gitops.join("envs/dit/values.yaml");
+    let text = std::fs::read_to_string(&dit)
+        .unwrap()
+        .replace(
+            "https://widget.dit.example.test",
+            "https://widget-v2.dit.example.test",
+        )
+        .replace("SHARED_TIMEOUT_MS: '5000'", "SHARED_TIMEOUT_MS: '6000'")
+        .replace(
+            "DB_HOST: db.dit.example.test",
+            "DB_HOST: db.dit.example.test\n      WIDGET_NEW: added",
+        );
+    std::fs::write(&dit, text).unwrap();
+    let (mut v, _bus) = env_grid(&w);
+    v.on_msg(&Msg::Reload);
+    masked_frame(&mut v, 200, 32);
+    v.on_key(key('r'));
+    let n = w.ws.borrow().notice.clone().unwrap_or_default();
+    assert!(
+        n.contains("read from gitops again: 1 added, 1 updated, 1 differs"),
+        "{n}"
+    );
+    let g = w.grid();
+    assert_eq!(
+        cell(&g, "WIDGET_NEW", "dit").value.as_deref(),
+        Some("added")
+    );
+    assert_eq!(
+        cell(&g, "WIDGET_BASE_URL", "dit").value.as_deref(),
+        Some("https://widget-v2.dit.example.test")
+    );
+    let edited = cell(&g, "SHARED_TIMEOUT_MS", "dit");
+    assert_eq!(edited.value.as_deref(), Some("7000"), "the edit is kept");
+    assert!(edited.gitops_differs);
+    assert_eq!(edited.gitops_value.as_deref(), Some("6000"));
+    // The row says so; `t` takes gitops's value and clears the mark.
+    go(&mut v, &g, "SHARED_TIMEOUT_MS", "dit");
+    let text = masked_frame(&mut v, 200, 32);
+    let line = text
+        .lines()
+        .find(|l| l.contains("SHARED_TIMEOUT_MS "))
+        .unwrap();
+    assert!(line.contains("gitops differs"), "{line}");
+    v.on_key(key('t'));
+    let g = w.grid();
+    let c = cell(&g, "SHARED_TIMEOUT_MS", "dit");
+    assert_eq!(c.value.as_deref(), Some("6000"));
+    assert_eq!(c.origin, Some(Origin::Gitops));
+    assert!(!c.gitops_differs);
+    // A second refresh with nothing new changes nothing.
+    let p = w.project();
+    let r = {
+        let ws = w.ws.borrow();
+        projenv::refresh(
+            &ws.db,
+            &ws.cfg,
+            &p,
+            &issei::gitops::remote::GhCli { bin: None },
+        )
+        .unwrap()
+    };
+    assert_eq!(r.imported.line(), "0 added, 0 updated, 0 differs");
+    assert!(
+        r.lines()
+            .iter()
+            .any(|l| l == "  gitops: 0 added, 0 updated, 0 differs")
+    );
+    w.untouched();
+}
+
+#[test]
+fn add_delete_and_mark_secret_work_on_a_gitops_project() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    masked_frame(&mut v, 200, 30);
+    // `a`: a prompt, then the key blank in every env.
+    assert!(matches!(v.on_key(key('a')), KeyOutcome::Overlay(_)));
+    v.on_msg(&Msg::Prompt(PromptId::StoreNewKey, Some("NEW_FLAG".into())));
+    for env in ["local", "dit", "pac", "prod", "xq1"] {
+        let r =
+            w.ws.borrow()
+                .db
+                .project_var(w.pid(), env, "NEW_FLAG")
+                .unwrap()
+                .unwrap_or_else(|| panic!("no NEW_FLAG in {env}"));
+        assert_eq!((r.value.as_str(), r.secret), ("", false));
+    }
+    let g = w.grid();
+    assert!(!cell(&g, "NEW_FLAG", "xq1").needs_value, "not a secret");
+    // `#`: secret now, so a placeholder wherever it is empty.
+    go(&mut v, &g, "NEW_FLAG", "dit");
+    v.on_key(key('#'));
+    let g = w.grid();
+    for env in &g.envs {
+        let c = cell(&g, "NEW_FLAG", env);
+        assert!(c.secret && c.needs_value, "{env}");
+    }
+    assert_eq!(g.missing[0].total, 4);
+    v.on_key(key('#'));
+    let g = w.grid();
+    assert!(!cell(&g, "NEW_FLAG", "dit").secret);
+    // `d`: asks, then the key is gone from every env.
+    assert!(matches!(v.on_key(key('d')), KeyOutcome::Overlay(_)));
+    v.on_msg(&Msg::Confirm(
+        ConfirmId::StoreDeleteKey("NEW_FLAG".into()),
+        true,
+    ));
+    assert!(w.grid().row("NEW_FLAG").is_none());
+    // `d` on the sample's secret: no placeholder left behind either.
+    v.on_msg(&Msg::Confirm(
+        ConfirmId::StoreDeleteKey("API_KEY".into()),
+        true,
+    ));
+    let g = w.grid();
+    assert!(g.row("API_KEY").is_none());
+    assert_eq!(g.missing[0].total, 2);
+    // `c`: dit into xq1's empty values only.
+    v.on_msg(&Msg::Prompt(
+        PromptId::StoreCopyColumnTo { from: "dit".into() },
+        Some("xq1".into()),
+    ));
+    let g = w.grid();
+    assert_eq!(
+        cell(&g, "WIDGET_API_TOKEN", "xq1").value.as_deref(),
+        Some("fake-token-1"),
+        "a placeholder filled when asked"
+    );
+    assert_eq!(
+        cell(&g, "DB_HOST", "xq1").value.as_deref(),
+        Some("db.xq1.example.test"),
+        "a value xq1 has is kept"
+    );
+    masked_frame(&mut v, 200, 30);
+    w.untouched();
+}
+
+#[test]
+fn a_non_gitops_project_s_env_tab_is_the_classic_grid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(tmp.path()).unwrap();
+    let draft = detect::scan(&fixture("node-single"), &Config::default()).unwrap();
+    issei::onboard::onboard(&db, draft).unwrap();
+    let ws = Workspace::with_db(db).unwrap().shared();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = EnvGridView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 160, 20);
+    assert!(!text.contains("env in the store"), "{text}");
+    let header = text
+        .lines()
+        .find(|l| l.contains("key") && l.contains("local"))
+        .unwrap_or_else(|| panic!("{text}"));
+    for e in ["local", "dev", "qa", "prod"] {
+        assert!(header.contains(e), "{header}");
+    }
+    assert!(!text.contains("- needs value"), "{text}");
+    // Its keys are the classic ones: the per-app editor, as before.
+    let hints: Vec<&str> = v.hints().iter().map(|(k, _)| *k).collect();
+    for k in ["E", "A", "I", "S", "r"] {
+        assert!(hints.contains(&k), "{hints:?}");
+    }
+    assert!(!hints.contains(&"t"), "{hints:?}");
+}
+
+/// `issei env set / show / unset` and `launch` against a scratch store.
+#[test]
+fn the_cli_edits_a_gitops_project_and_a_launch_names_missing_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let repo = tmp.join("widget-api");
+    copy_dir(&fixture("node-single"), &repo);
+    std::fs::write(repo.join(".env"), DOTENV).unwrap();
+    let before = snapshot(&repo);
+    let issei = || {
+        let mut c = assert_cmd::Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    let text = |out: &assert_cmd::assert::Assert| {
+        let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+        assert!(!s.contains("fake-"), "a secret was printed: {s}");
+        assert!(
+            !String::from_utf8_lossy(&out.get_output().stderr).contains("fake-"),
+            "a secret was printed on stderr"
+        );
+        s
+    };
+    issei()
+        .args(["onboard"])
+        .arg(&repo)
+        .args(["--gitops"])
+        .arg(fixture("gitops/widget-api"))
+        .args(["--no-github"])
+        .write_stdin("")
+        .assert()
+        .success();
+
+    // set: the value on stdin; origin in --json (an added field).
+    let out = issei()
+        .args([
+            "env",
+            "set",
+            "widget-api",
+            "web",
+            "xq1",
+            "WIDGET_API_TOKEN",
+            "--json",
+        ])
+        .write_stdin("fake-xq1-token\n")
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&text(&out)).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"project": "widget-api", "app": "web", "env": "xq1",
+            "key": "WIDGET_API_TOKEN", "action": "created", "secret": true,
+            "origin": "edited"})
+    );
+    // `dev` names the dev env, as a launch maps it.
+    let out = issei()
+        .args([
+            "env",
+            "set",
+            "widget-api",
+            "web",
+            "dev",
+            "DB_HOST",
+            "--json",
+        ])
+        .write_stdin("db.mine.example.test")
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&text(&out)).unwrap();
+    assert_eq!(
+        (&v["env"], &v["action"]),
+        (&serde_json::json!("dit"), &serde_json::json!("set"))
+    );
+
+    // show: every field of the classic rows, then origin.
+    let out = issei()
+        .args([
+            "env",
+            "show",
+            "widget-api",
+            "--app",
+            "web",
+            "--env",
+            "xq1",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&text(&out)).unwrap();
+    let tok = rows
+        .iter()
+        .find(|r| r["key"] == "WIDGET_API_TOKEN")
+        .unwrap();
+    for f in ["app", "env", "key", "value", "secret", "masked", "origin"] {
+        assert!(tok.get(f).is_some(), "no {f}: {tok}");
+    }
+    assert_eq!(tok["origin"], "edited");
+    assert_eq!(
+        (&tok["secret"], &tok["masked"]),
+        (&serde_json::json!(true), &serde_json::json!(true))
+    );
+    assert_eq!(tok["env"], "xq1");
+    let pw = rows
+        .iter()
+        .find(|r| r["key"] == "SHARED_DB_PASSWORD")
+        .unwrap();
+    assert_eq!(
+        (&pw["value"], &pw["needs_value"]),
+        (&serde_json::json!(""), &serde_json::json!(true))
+    );
+    let host = rows.iter().find(|r| r["key"] == "DB_HOST").unwrap();
+    assert_eq!(host["origin"], "gitops");
+    // --reveal shows it (checked, not printed).
+    let out = issei()
+        .args([
+            "env",
+            "show",
+            "widget-api",
+            "--env",
+            "xq1",
+            "--reveal",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["key"] == "WIDGET_API_TOKEN" && r["value"] == "fake-xq1-token")
+    );
+    // The .env's secrets, local and dit, origin .env.
+    let out = issei()
+        .args(["env", "show", "widget-api", "--env", "local", "--json"])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&text(&out)).unwrap();
+    let local_pw = rows
+        .iter()
+        .find(|r| r["key"] == "SHARED_DB_PASSWORD")
+        .unwrap();
+    assert_eq!(local_pw["origin"], ".env");
+
+    // A launch with missing secrets names them first: the existing
+    // `fail` event, exit 1, nothing started.
+    let events = home.path().join("events.jsonl");
+    let out = issei()
+        .args([
+            "launch",
+            "widget-api",
+            "--db-env",
+            "pac",
+            "--json",
+            "--events",
+        ])
+        .arg(&events)
+        .write_stdin("")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    let stdout = text(&out);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let fail = lines
+        .iter()
+        .find(|e| e["type"] == "fail")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert_eq!(fail["app"], "web");
+    assert!(
+        fail["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("secrets missing for pac: WIDGET_API_TOKEN, SHARED_DB_PASSWORD, API_KEY"),
+        "{fail}"
+    );
+    assert!(!lines.iter().any(|e| e["type"] == "planned"), "{stdout}");
+    let file = std::fs::read_to_string(&events).unwrap();
+    assert!(
+        file.lines().any(|l| l.contains("\"type\":\"fail\"")),
+        "{file}"
+    );
+    assert_eq!(
+        std::fs::metadata(&events).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // unset: gone, a placeholder again.
+    let out = issei()
+        .args([
+            "env",
+            "unset",
+            "widget-api",
+            "web",
+            "xq1",
+            "WIDGET_API_TOKEN",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&text(&out)).unwrap();
+    assert_eq!(v["removed"], serde_json::json!(["WIDGET_API_TOKEN"]));
+    let out = issei()
+        .args(["env", "show", "widget-api", "--env", "xq1", "--json"])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&text(&out)).unwrap();
+    let tok = rows
+        .iter()
+        .find(|r| r["key"] == "WIDGET_API_TOKEN")
+        .unwrap();
+    assert_eq!(tok["needs_value"], true);
+    // An env the project does not have: a usage error, exit 2.
+    let out = issei()
+        .args(["env", "set", "widget-api", "web", "staging", "K"])
+        .write_stdin("x")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+    // Unset is all or nothing.
+    let out = issei()
+        .args([
+            "env",
+            "unset",
+            "widget-api",
+            "web",
+            "dit",
+            "DB_HOST",
+            "NOPE",
+        ])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+
+    assert_eq!(snapshot(&repo), before, "the project folder is untouched");
+}

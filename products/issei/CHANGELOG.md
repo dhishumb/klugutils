@@ -7,6 +7,21 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [4.0.0] — 2026-12-07
+
+A gitops project's env lives in issei's store and is edited there: gitops is only imported, the project's `.env` fills the lower environments, and every other environment shows its secrets as `- needs value` until you fill them. Major, because the store moves: the `.env` secrets stored for every environment become values of `local` and `dit` only, so a launch against a higher environment no longer gets them on its own. *Upgrading:* nothing to run: the store migrates itself to schema v14 on the first open (a copy from before is kept as `issei.db.pre-4.0.0`), keeping every value. Fill the higher environments' secrets in the env tab or with `issei env set`.
+
+### Changed
+- **The store is the source of truth.** Gitops never holds a secret; it is read at onboarding and on refresh. Each stored value remembers where it came from (`gitops`, `.env`, `edited`) and what gitops last gave.
+- **The `.env` is the template.** Its secret keys appear in every environment; its values fill `local` and `dit` only. Every other environment shows the key as `- needs value`; a secret is never copied upward on its own. A project with neither `local` nor `dit` keeps its secrets for every environment, and a secret gitops also has keeps its old place, so those launch exactly as before.
+- **The env tab of a gitops project is editable**, with the env tab's keys: `Enter` / `i` edit a cell, `a` add a key to every environment, `d` delete one (asks), `#` secret, `c` copy a column into another's empty cells, `*` reveal (with *mask secrets* on), `/` filter. A line counts the missing secrets per environment (`3 of 9 secrets missing for xq1`); the last column is where the value under the cursor came from. The footer always shows the reveal and edit keys.
+- **`r` never writes over an edit.** A refresh adds new keys, updates the values you never touched, and keeps a value you edited, marked `gitops differs`; `t` takes gitops's value for it. One line says `N added, N updated, N differs` (and `N removed` when gitops dropped untouched keys). `issei refresh` prints the same line.
+- **Launches use what the grid shows**, and pre-flight names a secret with no value (`secrets missing for pac: API_KEY, …`) before anything starts; `--force` starts without them. `launch --json` / `--events` report it with the existing `fail` event, one per app, and exit 1; no new event type.
+- `issei env set / unset / show` work on a gitops project's store env: the env is any of its environments, or `local` / `dev`; `--json` rows gain `origin` (and `needs_value`, `gitops_differs` on `show`); every existing field is kept.
+
+### Added
+- A contract test pins what Pluck, Ply and Kludge read from issei: the events file (0600, JSON lines; `planned`, `debug_ready`, `debug_fail`, `fail`, `down` and their fields, compared with Pluck's own fixtures when they are in the tree), the fields of `list --json` and `profile list --json` (read from Pluck's parser), and each app's own project folder as `debug_ready.cwd` in a profile spanning two projects.
+
 ## [3.8.0] — 2026-12-07
 
 ### Added

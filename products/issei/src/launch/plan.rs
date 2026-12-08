@@ -369,10 +369,14 @@ fn build_app(
     // An onboarded project with gitops envs: the store's environment
     // (gitops values, secrets, `local` derived from dev); else the app's
     // own env values, as always.
-    let (vars, env_source) =
+    let (vars, env_source, missing) =
         match crate::projenv::for_launch(db, cfg, project, app, env, opts.db_env.as_deref())? {
-            Some(r) => (r.vars, Some(r.label)),
-            None => (db.env_list(id, env)?, None),
+            Some(r) => {
+                let missing = (!r.missing.is_empty())
+                    .then(|| crate::projenv::missing_line(&r.env, &r.missing));
+                (r.vars, Some(r.label), missing)
+            }
+            None => (db.env_list(id, env)?, None, None),
         };
     let app_dir = project.root.join(&app.dir);
     let cwd = if app.dir.as_os_str() == "." {
@@ -407,6 +411,10 @@ fn build_app(
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let mut notes = Vec::new();
+    // Secrets the app needs with no value in this env (the Env tab's
+    // placeholders): said before anything starts; `--force` starts
+    // without them.
+    warnings.extend(missing);
     let role = if mode == Mode::Test {
         AppRole::Task
     } else {
