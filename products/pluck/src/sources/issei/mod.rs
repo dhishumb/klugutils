@@ -719,6 +719,13 @@ enum Payload {
     },
     /// `ply ls --json` for the "Running in Ply" rows.
     PlyPoll(Result<Vec<ply::Session>, String>),
+    /// A debug tab's worker (3.47.0): what it waits for, or why its flow
+    /// failed, for the newest Running in Ply row titled `title` and the
+    /// footer.
+    DebugNote {
+        title: String,
+        note: inply::Note,
+    },
     /// `ply focus-pane` answered for the Running in Ply row of this
     /// session, pane and title.
     Focused {
@@ -852,6 +859,9 @@ pub struct IsseiSource {
     nav: Option<Nav>,
     /// How often a debug launch asks `ply ls` whether its tab is there.
     pub(crate) debug_alive: Duration,
+    /// How long a debug launch waits with nothing new before it stops
+    /// waiting for apps that never reported (`debug::QUIET`).
+    pub(crate) debug_quiet: Duration,
     /// Where events files go (None: `outside::dir`; a test's scratch).
     pub(crate) events_dir: Option<PathBuf>,
     /// What `token --json` (or `--refresh`) said last.
@@ -1624,6 +1634,7 @@ impl IsseiSource {
             chooser: None,
             nav: None,
             debug_alive: debug::ALIVE,
+            debug_quiet: debug::QUIET,
             events_dir: None,
             token_status: None,
             work_edit: None,
@@ -1863,6 +1874,16 @@ impl IsseiSource {
                         self.status
                             .push(format!("{title}: Ply did not go to it: {}", e.said));
                     }
+                }
+                continue;
+            }
+            // What a debug tab's worker says, whatever happened since.
+            if let Payload::DebugNote { title, note } = d.payload {
+                if let Some(line) = note.footer(&title) {
+                    self.status.push(line);
+                }
+                if let Some(r) = self.ply_runs.iter_mut().rev().find(|r| r.title == title) {
+                    r.noted(note);
                 }
                 continue;
             }

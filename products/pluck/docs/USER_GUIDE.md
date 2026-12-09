@@ -2008,9 +2008,25 @@ older one the footer names what needs updating (`Debug needs Kludge
   whose debugger failed is named in the footer with Issei's reason, and
   Kludge opens with the others. An lldb app is said ("no debugger Kludge
   can attach") and runs.
+- **While it waits** (3.47.0). The footer, the tab's Running in Ply row
+  and the log say for which apps: `waiting for acme-worker (2 of 3
+  ready)`. After two minutes with nothing new from Issei (output from an
+  app still waited for counts), Pluck stops waiting: `stopped waiting:
+  acme-worker never reported in 120 s`, and Kludge opens with the apps
+  that are ready, or, none ready, `Kludge not opened: no debugger is
+  listening (...)`.
+- **When it cannot go on** (3.47.0). The footer, the row (`failed`, the
+  reason as its hint) and the log say why: `the launch failed: <Issei's
+  reason>`. With Issei 4.2.0 the app's last output lines come with it,
+  masked by Issei: `Enter` on the row shows them. A launch that ends, or
+  whose tab goes, without saying anything reads `the launch ended without
+  saying why; run it in a terminal: cd <root> && issei launch ...`.
 - **Already running.** A `debug: <name>` tab in the `debug` session is
   gone to (`ply focus-pane`), never started twice (the ports would
   clash). The tab is also a **Running in Ply** row (`Ctrl+g`, `Ctrl+k`).
+  A pane of that name with only a shell in it (Ply keeps the session's
+  last pane when Issei ends) is not running: a new launch starts, and
+  that pane is closed (3.47.0).
 - **Inside Kludge** (Kludge 8.0.0): one workspace per app, attached;
   `<leader> w 1..9` switches workspace; `<leader> d d` turns a debugger
   off or on; a stop switches to that workspace, and `<leader> d g` goes

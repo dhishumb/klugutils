@@ -2789,6 +2789,10 @@ fn print_rows(what: &str, rows: &[Row]) {
 #[ignore]
 fn issei_live_scratch_levels_edits_and_a_launch() {
     let mut k = live();
+    // The launch runs here in Pluck: with a Ply, Enter on a Run row
+    // (3.24.0) asks where first, and this test never talks to the user's
+    // Ply.
+    k.ply = None;
     let t = Instant::now();
     let top = live_level(&mut k, &[0]);
     eprintln!("projects listed in {} ms", t.elapsed().as_millis());
@@ -2854,12 +2858,13 @@ fn issei_live_scratch_levels_edits_and_a_launch() {
     eprintln!("delete 2: {:?}", status_soon(&mut k));
     let keys = live_level(&mut k, &p);
     assert!(!texts(&keys).contains(&"PLUCK_LIVE_KEY".to_string()));
-    // Run: a launch, stopped with SIGTERM.
+    // Run: a launch, stopped with SIGTERM. Since 3.24.0 a project is one
+    // Run row (its env on the row, no launch children): Enter on it
+    // launches, here in Pluck without a Ply.
     let run = live_level(&mut k, &[2]);
     print_rows("run", &run);
     let shop = texts(&run).iter().position(|t| t == "demo-shop").unwrap();
-    let launches = live_level(&mut k, &[2, shop]);
-    let id = start(&mut k, &launches[0]).unwrap();
+    let id = start(&mut k, &run[shop]).expect("a run view");
     let t = Instant::now();
     while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
@@ -2868,7 +2873,7 @@ fn issei_live_scratch_levels_edits_and_a_launch() {
     eprintln!(
         "all up in {} ms; tag {}",
         up_in.as_millis(),
-        tag_of(&live_level(&mut k, &[2, shop])[0])
+        tag_of(&live_level(&mut k, &[2])[shop])
     );
     assert!(
         view_text(&k, id).contains("all up"),
@@ -2889,7 +2894,8 @@ fn issei_live_scratch_levels_edits_and_a_launch() {
         eprintln!("view: {l}");
     }
     assert!(v.contains("torn down · 1 file restored"));
-    assert_eq!(tag_of(&live_level(&mut k, &[2, shop])[0]), "stopped");
+    // The row's tag: its env, then its last launch's state.
+    assert_eq!(tag_of(&live_level(&mut k, &[2])[shop]), "local · stopped");
     let free = std::net::TcpStream::connect("127.0.0.1:4517").is_err();
     eprintln!("port 4517 free after: {free}");
     assert!(free);
@@ -4949,6 +4955,326 @@ fn all_apps_debugged_is_mode_debug_and_a_running_tab_is_gone_to() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "its file went");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(scratch_events("mode"));
+}
+
+// ───────── 3.47.0: the debug flow says why it cannot go on ─────────
+
+/// Append `text` to the events file, as Issei does.
+fn issei_writes(events: &Path, text: &str) {
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(events)
+        .unwrap();
+    std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+}
+
+/// The newest Running in Ply row titled `title` once `ok` holds.
+fn debug_row(k: &mut IsseiSource, title: &str, ok: impl Fn(&PlyRun) -> bool) -> PlyRun {
+    let t = Instant::now();
+    loop {
+        k.receive();
+        if let Some(r) = k.ply_runs.iter().rev().find(|r| r.title == title)
+            && ok(r)
+        {
+            return r.clone();
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", k.ply_runs);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The footer lines said until one holds `want` (3 s at most), all kept.
+fn footer_until(k: &mut IsseiSource, want: &str) -> Vec<String> {
+    let t = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        k.receive();
+        let mut now = std::mem::take(&mut k.status);
+        let hit = now.iter().any(|s| s.contains(want));
+        seen.append(&mut now);
+        if hit {
+            return seen;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "no footer line with {want:?} in {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The detail of the Running in Ply row titled `title`, as Enter shows it.
+fn ply_row_detail(k: &mut IsseiSource, title: &str) -> String {
+    let rows = level(k, &[2]);
+    let row = row_named(&rows, title).clone();
+    let Action::Detail(id) = k.activate(&row) else {
+        panic!("Enter shows its details")
+    };
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Text { text, .. }) => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Wait for the events file to go (the worker has ended).
+fn file_goes(events: &Path) {
+    let t = Instant::now();
+    while events.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "the events file stays"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const PLANNED_WEB: &str =
+    r#"{"type":"planned","apps":[{"app":"demo-web","mode":"debug","adapter":"node"}]}"#;
+
+#[test]
+fn a_fail_ends_the_debug_flow_with_its_reason_and_its_last_lines_in_the_panel() {
+    for (tag, tail) in [("fail-tail", true), ("fail-bare", false)] {
+        let (mut k, _f, p) =
+            debug_source("issei 4.2.0\n", "kludge 8.0.0", "ply 3.5.0\n", PLY_LS, tag);
+        let r = run_row(&mut k, "demo-web");
+        assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Started);
+        let (_, events) = debug_tab(&p);
+        let fail = if tail {
+            r#"{"type":"fail","app":"demo-web","reason":"pre-flight: no node_modules (npm install)","tail":["npm ERR! missing script: dev","API_KEY=********"]}"#
+        } else {
+            // Issei before 4.2.0: no `tail`.
+            r#"{"type":"fail","app":"demo-web","reason":"pre-flight: no node_modules (npm install)"}"#
+        };
+        issei_writes(
+            &events,
+            &format!("{PLANNED_WEB}\n{fail}\n{{\"type\":\"down\"}}\n"),
+        );
+        let seen = footer_until(&mut k, "the launch failed");
+        let want = "debug: demo-web: the launch failed: demo-web: pre-flight: no node_modules (npm install)";
+        let line = seen
+            .iter()
+            .find(|s| s.contains("the launch failed"))
+            .unwrap();
+        if tail {
+            assert_eq!(
+                *line,
+                format!("{want} (its last 2 lines: Enter on its row under Running in Ply)")
+            );
+        } else {
+            assert_eq!(*line, want);
+        }
+        file_goes(&events);
+        // The row: failed, why as its hint, the lines in its detail.
+        let row = debug_row(&mut k, "debug: demo-web", |r| r.failed.is_some());
+        assert_eq!(row.tag(), "failed");
+        assert_eq!(
+            row.hint(),
+            "the launch failed: demo-web: pre-flight: no node_modules (npm install)"
+        );
+        let d = ply_row_detail(&mut k, "debug: demo-web");
+        assert!(
+            d.contains("Debug failed: the launch failed: demo-web: pre-flight"),
+            "{d}"
+        );
+        if tail {
+            assert!(
+                d.contains(
+                    "Its last lines, as Issei sent them (secrets masked):\n  npm ERR! missing script: dev\n  API_KEY=********\n"
+                ),
+                "{d}"
+            );
+        } else {
+            assert!(!d.contains("Its last lines"), "{d}");
+        }
+        assert!(crate::brand::said().contains(&format!("issei: {want}")));
+        assert!(
+            ply_runs(&p).iter().all(|c| !c.contains(&"left".into())),
+            "no Kludge"
+        );
+        let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+    }
+}
+
+#[test]
+fn a_debug_tab_gone_with_nothing_said_says_so_with_the_command() {
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "vanish",
+    );
+    // `ply ls` (PLY_LS) has no debug tab: gone at the first look.
+    k.debug_alive = Duration::from_millis(50);
+    let r = run_row(&mut k, "demo-web");
+    k.debug(node_of_row(&r), &waker());
+    let (_, events) = debug_tab(&p);
+    let seen = footer_until(&mut k, "without saying why");
+    assert!(
+        seen.contains(
+            &"debug: demo-web: the launch ended without saying why; run it in a terminal: cd /Users/me && /x/issei launch demo-web --env local --mode debug".to_string()
+        ),
+        "{seen:?}"
+    );
+    file_goes(&events);
+    let row = debug_row(&mut k, "debug: demo-web", |r| r.failed.is_some());
+    assert_eq!(row.tag(), "failed");
+    assert!(
+        crate::brand::said().contains(
+            "issei: debug: demo-web: the launch ended without saying why; run it in a terminal: cd /Users/me && /x/issei launch"
+        )
+    );
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+const PLANNED_SHOP: &str = r#"{"type":"planned","apps":[{"app":"api","mode":"debug","adapter":"debugpy"},{"app":"web","mode":"debug","adapter":"node"}]}"#;
+const READY_API: &str = r#"{"type":"debug_ready","app":"api","adapter":"debugpy","port":5678,"pid":41,"root":"/r","cwd":"/r/api","launch_json":null,"config":"issei: api"}"#;
+
+/// demo-shop's chooser, Enter: api and web debugged.
+fn debug_shop(k: &mut IsseiSource) {
+    let r = shop(k);
+    k.debug(node_of_row(&r), &waker());
+    let rows = level(k, &[2, CHOOSE]);
+    let Action::Issei(Op::DebugStart { row }) = k.activate(&rows[0]) else {
+        panic!("Enter starts")
+    };
+    assert_eq!(k.debug_start(row, &waker()), DebugGo::Started);
+}
+
+#[test]
+fn waiting_says_what_for_then_kludge_opens_with_the_ready_ones_and_names_the_rest() {
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "partial",
+    );
+    // Long enough for the checks while it waits on a loaded machine.
+    k.debug_quiet = Duration::from_millis(1500);
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    issei_writes(&events, &format!("{PLANNED_SHOP}\n{READY_API}\n"));
+    footer_until(&mut k, "debug: demo-shop: waiting for web (1 of 2 ready)");
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.note.is_some());
+    assert_eq!(row.tag(), "waiting for web (1 of 2 ready)");
+    assert!(
+        crate::brand::said().contains("issei: debug: demo-shop: waiting for web (1 of 2 ready)")
+    );
+    assert!(
+        ply_runs(&p).iter().all(|c| !c.contains(&"left".into())),
+        "no Kludge while it waits"
+    );
+    // Nothing new for `debug_quiet`: Kludge with api, web named.
+    let seen = footer_until(&mut k, "kludge: demo-shop: attached");
+    assert!(
+        seen.contains(&"debug: demo-shop: stopped waiting: web never reported in 1 s".to_string()),
+        "{seen:?}"
+    );
+    let kludge = ply_runs(&p)
+        .into_iter()
+        .find(|c| c.contains(&"left".into()))
+        .unwrap();
+    let dash = kludge.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        kludge[dash + 1..],
+        [
+            "/x/kludge",
+            "debug",
+            "--set",
+            "demo-shop",
+            "--app",
+            "api=/r/api:5678:debugpy"
+        ]
+    );
+    let row = debug_row(&mut k, "debug: demo-shop", |r| {
+        r.note.as_deref() == Some("Kludge without web (never reported)")
+    });
+    assert!(row.failed.is_none());
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+#[test]
+fn waiting_with_none_ready_stops_and_reports_kludge_not_opened() {
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "none",
+    );
+    k.debug_quiet = Duration::from_millis(300);
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    issei_writes(&events, &format!("{PLANNED_SHOP}\n"));
+    let seen = footer_until(&mut k, "Kludge not opened");
+    assert!(seen.contains(&"debug: demo-shop: waiting for api, web (0 of 2 ready)".to_string()));
+    assert!(
+        seen.contains(
+            &"debug: demo-shop: Kludge not opened: no debugger is listening (api: never reported in 300 ms; web: never reported in 300 ms)"
+                .to_string()
+        ),
+        "{seen:?}"
+    );
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.failed.is_some());
+    assert_eq!(row.tag(), "running, Kludge not opened", "Issei runs on");
+    assert!(ply_runs(&p).iter().all(|c| !c.contains(&"left".into())));
+    assert!(crate::brand::said().contains(
+        "issei: debug: demo-shop: Kludge not opened: no debugger is listening (api: never reported in 300 ms"
+    ));
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.over);
+    assert_eq!(row.tag(), "failed");
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// Ply kept the slot of the debug session's only pane with a shell in
+/// it, under the debug tab's name, when Issei ended (`mux.rs`
+/// `remove_pane`).
+const PLY_LS_LEFTOVER: &str = r#"[{"last_used":1762900000,"live":true,"name":"debug","tabs":[{"active":true,"index":0,"name":"debug: demo-shop","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":12,"idle":false,"index":1,"name":"debug: demo-shop","process":"bash","title":""}]}],"windows_open":1}]"#;
+
+#[test]
+fn a_shell_left_under_the_debug_tabs_name_starts_a_new_launch_and_is_closed() {
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS_LEFTOVER,
+        "leftover",
+    );
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    let close = crate::ply::close_args("debug", 12, "debug: demo-shop", true);
+    let t = Instant::now();
+    while !p.calls().contains(&close) {
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", p.calls());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let calls = p.calls();
+    let opened = calls
+        .iter()
+        .position(|c| c[0] == "run" && c.contains(&"--tiling".into()))
+        .unwrap();
+    let closed = calls.iter().position(|c| *c == close).unwrap();
+    assert!(opened < closed, "the new tab first, then the leftover goes");
+    assert!(
+        calls.iter().all(|c| c[0] != "focus-pane"),
+        "a shell is not gone to"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| c[0] == "run").count(),
+        1,
+        "one new tab"
+    );
+    assert!(crate::brand::said().contains(
+        "issei: debug: demo-shop: pane 12 has that name but its launch has ended; starting a new one"
+    ));
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
 }
 
 #[test]

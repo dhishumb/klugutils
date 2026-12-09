@@ -19,8 +19,8 @@
 //! in its pane. The file is Pluck's: a new 0600 file in the private
 //! `outside` directory (0700), one per debug launch, no secrets in it
 //! (Issei's events carry none), removed when the launch ends (`down`, or
-//! its pane gone from `ply ls`) or at the next daemon start
-//! (`outside::sweep`). A worker thread reads what was appended every
+//! its pane gone from `ply ls`), once read to the end, or at the next
+//! daemon start (`outside::sweep`). A worker thread reads what was appended every
 //! `TAIL`, never per frame. From `planned` it learns which apps are
 //! debugged (`mode` `debug`, an adapter Kludge takes: debugpy or node);
 //! on each `debug_ready` it keeps `{app, cwd, port, adapter}`; once every
@@ -35,6 +35,21 @@
 //! contract lists are read; `launch_json` and `config` are not used. The ids Ply gives are
 //! read from `ply ls` when needed, never kept (they restart with a cold
 //! plyd), and a tab is found by its pane's `name`, `debug: <name>`.
+//!
+//! 3.47.0: the owner is told when the flow cannot go on. While Kludge
+//! waits the footer, the tab's Running in Ply row and the log say for
+//! what (`waiting for acme-worker (2 of 3 ready)`). After `QUIET` with
+//! nothing new, the apps that never reported are named and Kludge opens
+//! with the ready ones; none ready is a failure. A failure (Issei's
+//! `fail`, with 4.2.0's optional `tail` of the app's last lines, masked
+//! by Issei; Kludge not opened; the launch ended before its apps were
+//! ready, or its tab went with nothing said) is the footer, the row's
+//! hint and detail (the lines there) and the log; an end with nothing
+//! said gives the command to run it by hand (`Job::by_hand`). A pane of
+//! that name whose process is a shell (Ply keeps a session's last pane
+//! slot with a shell in it when Issei ends) is not the launch
+//! (`is_launch`): the tab is over then, and a new Debug starts a launch
+//! and closes that pane (`Found::Leftover`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -45,6 +60,7 @@ use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 
+use super::inply::Note;
 use super::{Built, DebugGo, Done, Item, Nav, Payload, TOOL, Target, parse};
 use crate::ply;
 use crate::sources::Waker;
@@ -62,8 +78,24 @@ pub const KLUDGE_SIZE: &str = "65%";
 const TAIL: Duration = Duration::from_millis(150);
 /// How often it asks `ply ls` whether the Issei pane is still there.
 pub const ALIVE: Duration = Duration::from_secs(5);
-/// A debug launch nobody ended (a lost `down`) is let go here.
+/// A debug launch nobody ended (a lost `down`) is let go here: the outer
+/// bound for a flow that is making progress (`QUIET` ends one that is
+/// not).
 const LONGEST: Duration = Duration::from_secs(12 * 3600);
+/// How long Pluck waits, with debugged apps not all ready, for anything
+/// new from Issei before it stops waiting (3.47.0): it names the apps
+/// that never reported and opens Kludge with the ready ones, or reports
+/// the launch failed when none is. Two minutes covers a cold `uv run`
+/// (making the venv and installing a project's dependencies takes 30 to
+/// 90 s) plus debugpy's start and Issei's readiness check. Any event but
+/// output counts as news, and so does output from an app still waited
+/// for (a slow `uv sync` printing as it goes is not given up on); output
+/// from apps already ready does not, so a chatty app cannot keep Pluck
+/// waiting for one that never starts.
+pub const QUIET: Duration = Duration::from_secs(120);
+/// At most this many of `fail`'s `tail` lines are kept (Issei 4.2.0
+/// sends up to 20).
+const TAIL_MAX: usize = 20;
 /// Kludge's adapters: an app whose `debug_kind` is one of these can be
 /// debugged in Kludge; any other (`none`, `lldb`) runs.
 pub const ADAPTERS: [&str; 2] = ["debugpy", "node"];
@@ -135,6 +167,23 @@ pub struct Job {
     pub env: Vec<(String, String)>,
     /// The 0600 events file.
     pub events: PathBuf,
+    /// The launch as one runs it in a terminal (`cd <root> && issei
+    /// launch …`, no `--events`, no `env` in front; no secret is in it):
+    /// what the owner is told when the launch ended without saying why.
+    pub by_hand: String,
+    /// A pane named like this tab whose launch has ended (a shell Ply
+    /// left in the slot, `found`): closed once the new tab is open, so
+    /// one tab is left.
+    pub leftover: Option<u64>,
+}
+
+/// `cd <cwd> && <issei argv>`: the launch as typed in a terminal.
+pub fn by_hand(cwd: &Path, issei: &[String]) -> String {
+    format!(
+        "cd {} && {}",
+        crate::terminal::shell_quote(&cwd.to_string_lossy()),
+        crate::terminal::shell_line(issei)
+    )
 }
 
 /// `ply run debug --new --tab --tiling manual …`: the debug tab, Issei in
@@ -249,11 +298,33 @@ pub enum Event {
         app: String,
         adapter: String,
     },
-    /// `fail` (the launch could not go on) with its reason.
-    LaunchFail(String),
+    /// `fail` (the launch could not go on) with its reason, and (Issei
+    /// 4.2.0, optional) `tail`: the app's own last lines, masked by Issei.
+    LaunchFail {
+        why: String,
+        tail: Vec<String>,
+    },
     /// `down`: the launch is over (`.env` files back).
     Down,
+    /// `output`: a line an app printed (only its app is read).
+    Output(Option<String>),
     Other,
+}
+
+/// `fail`'s `tail` as Pluck keeps it: the strings of the array (anything
+/// else in it, or a `tail` that is no array, is left out), ANSI removed,
+/// at most `TAIL_MAX`. Shown as they are: Issei masked them.
+fn tail_lines(v: Option<serde_json::Value>) -> Vec<String> {
+    let Some(serde_json::Value::Array(a)) = v else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = a
+        .iter()
+        .filter_map(|l| l.as_str())
+        .map(|l| crate::sources::cli::strip_ansi(l).trim_end().to_string())
+        .collect();
+    let skip = lines.len().saturating_sub(TAIL_MAX);
+    lines.into_iter().skip(skip).collect()
 }
 
 /// One line of the events file (Issei 3.0.0's contract fields only).
@@ -282,6 +353,10 @@ pub fn event(line: &str) -> Option<Event> {
         cwd: Option<String>,
         #[serde(default)]
         reason: Option<String>,
+        /// Issei 4.2.0's `fail.tail`; read loosely, so a `tail` of
+        /// another shape never loses the `fail` itself.
+        #[serde(default)]
+        tail: Option<serde_json::Value>,
     }
     let r: Raw = serde_json::from_str(line.trim()).ok()?;
     Some(match r.kind.as_str() {
@@ -318,13 +393,17 @@ pub fn event(line: &str) -> Option<Event> {
             app: r.app.unwrap_or_default(),
             reason: r.reason.unwrap_or_default(),
         },
-        "fail" => Event::LaunchFail(match (r.app, r.reason) {
-            (Some(a), Some(why)) => format!("{a}: {why}"),
-            (None, Some(why)) => why,
-            (Some(a), None) => a,
-            (None, None) => "failed".into(),
-        }),
+        "fail" => Event::LaunchFail {
+            why: match (r.app, r.reason) {
+                (Some(a), Some(why)) => format!("{a}: {why}"),
+                (None, Some(why)) => why,
+                (Some(a), None) => a,
+                (None, None) => "failed".into(),
+            },
+            tail: tail_lines(r.tail),
+        },
         "down" => Event::Down,
+        "output" => Event::Output(r.app),
         _ => Event::Other,
     })
 }
@@ -384,8 +463,43 @@ impl Heard {
                 self.failed.insert(app, reason);
                 Some(line)
             }
-            Event::LaunchFail(why) => Some(format!("{}: {why}", tab_title(name))),
-            Event::Down | Event::Other => None,
+            Event::LaunchFail { why, .. } => Some(format!("{}: {why}", tab_title(name))),
+            Event::Down | Event::Output(_) | Event::Other => None,
+        }
+    }
+
+    /// The debugged apps neither ready nor failed, in the order planned
+    /// (empty before `planned`).
+    pub fn pending(&self) -> Vec<String> {
+        self.wanted
+            .iter()
+            .flatten()
+            .filter(|a| !self.ready.contains_key(*a) && !self.failed.contains_key(*a))
+            .cloned()
+            .collect()
+    }
+
+    /// `waiting for acme-worker (2 of 3 ready)`, while Kludge waits for
+    /// an app; None when it waits for none.
+    pub fn waiting(&self) -> Option<String> {
+        let pending = self.pending();
+        if self.kludge || pending.is_empty() {
+            return None;
+        }
+        let all = self.wanted.as_ref().map_or(0, Vec::len);
+        Some(format!(
+            "waiting for {} ({} of {all} ready)",
+            pending.join(", "),
+            self.ready_list().len()
+        ))
+    }
+
+    /// Whether `ev` is news for `QUIET`: anything but output, and output
+    /// from an app still waited for.
+    pub fn news(&self, ev: &Event) -> bool {
+        match ev {
+            Event::Output(app) => app.as_ref().is_some_and(|a| self.pending().contains(a)),
+            _ => true,
         }
     }
 
@@ -419,6 +533,19 @@ pub enum Said {
     Kludge(ply::Started),
     /// A footer line.
     Line(String),
+    /// What the tab's row says while it runs (`waiting for acme-worker (2
+    /// of 3 ready)`), said when it changes; None: nothing any more.
+    Note(Option<String>),
+    /// The launch is over (`down`, or its pane gone or a shell).
+    Over,
+    /// The flow ended, or stopped waiting, without Kludge (or the launch
+    /// failed): why, the app's last lines (`fail`'s `tail`), and whether
+    /// the launch is over too.
+    Failed {
+        why: String,
+        tail: Vec<String>,
+        over: bool,
+    },
 }
 
 /// Lines appended to `path` since `at` (whole lines only; `partial`
@@ -446,12 +573,249 @@ fn read_new(path: &Path, at: &mut u64, partial: &mut String) -> Vec<String> {
     out
 }
 
-/// The worker (module docs): opens the tab, tails the events, opens
-/// Kludge once, and removes the events file when the launch ends.
-/// `alive`: how often `ply ls` is asked whether the Issei pane is there.
+/// How the tailing ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// `down` was read.
+    Down,
+    /// `ply ls` no longer shows the launch in its tab.
+    Gone,
+    /// `LONGEST` passed.
+    Longest,
+}
+
+/// `120 s`, or `300 ms` under a second (a test's).
+fn span(d: Duration) -> String {
+    if d >= Duration::from_secs(1) {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+/// What a pane of `ply ls` runs is the launch: not a shell at its prompt
+/// (a shell Ply put in the slot of a tab's last pane when Issei ended, or
+/// any shell, `ply::is_shell`), not `ply` holding an ended pane, and not
+/// idle. A process Ply could not name counts as the launch: unknown is
+/// never taken for ended.
+pub fn is_launch(p: &ply::Pane) -> bool {
+    !(p.idle || p.process == "ply" || ply::is_shell(&p.process))
+}
+
+/// The panes of live session `debug` named `title`, as `ls` lists them.
+fn debug_panes<'a>(
+    sessions: &'a [ply::Session],
+    title: &'a str,
+) -> impl Iterator<Item = &'a ply::Pane> + 'a {
+    sessions
+        .iter()
+        .filter(|s| s.live && s.name == SESSION)
+        .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes))
+        .filter(move |p| p.name == title)
+}
+
+/// The worker's state while it tails the events.
+struct Tail<'a> {
+    ply: &'a dyn Runner,
+    log: &'a str,
+    job: &'a Job,
+    /// The Issei pane `ply run` answered with (Kludge goes beside it).
+    pane: u64,
+    said: &'a dyn Fn(Said),
+    heard: Heard,
+    /// The last `fail`: its reason and tail.
+    fail: Option<(String, Vec<String>)>,
+    down: bool,
+    /// When Issei last said something new (`Heard::news`).
+    news: Instant,
+    /// The waiting line said last.
+    waiting: Option<String>,
+    /// A failure was said.
+    told: bool,
+    /// Nothing planned after `QUIET` was said.
+    hushed: bool,
+    /// The last read, after the launch ended.
+    ending: bool,
+}
+
+impl Tail<'_> {
+    fn title(&self) -> String {
+        tab_title(&self.job.name)
+    }
+
+    /// Take in the lines read.
+    fn lines(&mut self, lines: Vec<String>) {
+        for line in lines {
+            let Some(ev) = event(&line) else { continue };
+            if self.heard.news(&ev) {
+                self.news = Instant::now();
+            }
+            match &ev {
+                Event::Down => self.down = true,
+                Event::LaunchFail { why, tail } => self.fail = Some((why.clone(), tail.clone())),
+                _ => {}
+            }
+            if let Some(l) = self.heard.take(&self.job.name, ev) {
+                (self.said)(Said::Line(l));
+            }
+            // Not once the launch is gone: Kludge beside no pane.
+            if self.heard.settled() && !self.ending {
+                self.kludge();
+            }
+        }
+        let w = self.heard.waiting();
+        if !self.down && !self.ending && w != self.waiting {
+            if let Some(w) = &w {
+                say!("issei: {}: {w}", self.title());
+            }
+            (self.said)(Said::Note(w.clone()));
+            self.waiting = w;
+        }
+    }
+
+    /// Kludge, once, with the ready apps; none ready is a failure.
+    fn kludge(&mut self) {
+        self.heard.kludge = true;
+        let ready = self.heard.ready_list();
+        if ready.is_empty() {
+            let why: Vec<String> = self
+                .heard
+                .failed
+                .iter()
+                .map(|(a, r)| format!("{a}: {r}"))
+                .collect();
+            let why = if why.is_empty() {
+                "Kludge not opened: no debugger is listening".to_string()
+            } else {
+                format!(
+                    "Kludge not opened: no debugger is listening ({})",
+                    why.join("; ")
+                )
+            };
+            self.failed(why, Vec::new(), false);
+            return;
+        }
+        let args = kludge_args(self.job, self.pane, &ready);
+        match ply::run_given(self.ply, self.log, &args, &self.job.env, "Kludge beside it") {
+            Ok(k) => (self.said)(Said::Kludge(k)),
+            Err(e) => self.failed(
+                format!("Kludge not opened: Ply did not open it: {e}"),
+                Vec::new(),
+                false,
+            ),
+        }
+    }
+
+    /// `QUIET` passed with nothing new: the apps still waited for are
+    /// named and resolved as never reported, and Kludge goes with the
+    /// ready ones (or none ready is said as a failure).
+    fn give_up(&mut self, quiet: Duration) {
+        let after = span(quiet);
+        // Nothing planned yet (Issei's pre-flight, or a question in its
+        // pane): said once, and the tailing goes on.
+        if self.heard.wanted.is_none() && !self.down && !self.hushed {
+            self.hushed = true;
+            let w = format!("nothing from Issei in {after}; look at its tab");
+            say!("issei: {}: {w}", self.title());
+            (self.said)(Said::Note(Some(w.clone())));
+            self.waiting = Some(w);
+            return;
+        }
+        let pending = self.heard.pending();
+        if self.heard.kludge || self.down || pending.is_empty() {
+            return;
+        }
+        for a in &pending {
+            self.heard
+                .failed
+                .insert(a.clone(), format!("never reported in {after}"));
+        }
+        let names = pending.join(", ");
+        let line = format!(
+            "{}: stopped waiting: {names} never reported in {after}",
+            self.title()
+        );
+        say!("issei: {line}");
+        (self.said)(Said::Line(line));
+        self.waiting = None;
+        let some = !self.heard.ready_list().is_empty();
+        self.kludge();
+        if some && !self.told {
+            (self.said)(Said::Note(Some(format!(
+                "Kludge without {names} (never reported)"
+            ))));
+        }
+    }
+
+    /// Say why the flow failed: the footer, the row, the log.
+    fn failed(&mut self, why: String, tail: Vec<String>, over: bool) {
+        self.told = true;
+        let lines = match tail.len() {
+            0 => String::new(),
+            1 => " (its last line is in the row's details)".into(),
+            n => format!(" (its last {n} lines are in the row's details)"),
+        };
+        say!("issei: {}: {why}{lines}", self.title());
+        (self.said)(Said::Failed { why, tail, over });
+    }
+
+    /// The launch is over (or let go): what is left to say. A `fail` is
+    /// always said; an end with Kludge never opened and nothing said
+    /// why tells the owner how to see it (the command, run by hand).
+    fn end(&mut self, how: End) {
+        let how = if self.down { End::Down } else { how };
+        let title = self.title();
+        match how {
+            End::Down => say!("issei: {title}: the launch is over"),
+            End::Gone => say!("issei: {title}: its tab is gone"),
+            End::Longest => say!(
+                "issei: {title}: let go after {} h",
+                LONGEST.as_secs() / 3600
+            ),
+        }
+        if how != End::Longest {
+            (self.said)(Said::Over);
+        }
+        if let Some((why, tail)) = self.fail.take() {
+            self.failed(format!("the launch failed: {why}"), tail, true);
+            return;
+        }
+        if self.heard.kludge || self.told || how == End::Longest {
+            return;
+        }
+        let pending = self.heard.pending();
+        let before = if how == End::Down && !pending.is_empty() {
+            format!(" before {} reported ready,", pending.join(", "))
+        } else {
+            String::new()
+        };
+        self.failed(
+            format!(
+                "the launch ended{before} without saying why; run it in a terminal: {}",
+                self.job.by_hand
+            ),
+            Vec::new(),
+            true,
+        );
+    }
+}
+
+/// The worker (module docs): opens the tab, closes a leftover pane of
+/// an earlier one (`Job::leftover`), tails the events, opens Kludge once,
+/// says what it waits for and stops waiting after `quiet` with nothing
+/// new, says why when the flow ends without Kludge, and removes the
+/// events file when the launch ends, once read to the end. `alive`: how
+/// often `ply ls` is asked whether the launch is still in its tab.
 /// `said` reports each step. Blocking for the launch's life; its own
 /// thread.
-pub fn run(ply: &dyn Runner, log: &str, job: &Job, alive: Duration, said: &dyn Fn(Said)) {
+pub fn run(
+    ply: &dyn Runner,
+    log: &str,
+    job: &Job,
+    alive: Duration,
+    quiet: Duration,
+    said: &dyn Fn(Said),
+) {
     let title = tab_title(&job.name);
     let started = match ply::run_given(ply, log, &tab_args(job), &job.env, "the debug tab") {
         Ok(s) => s,
@@ -462,62 +826,93 @@ pub fn run(ply: &dyn Runner, log: &str, job: &Job, alive: Duration, said: &dyn F
         }
     };
     said(Said::Started(started.clone()));
-    let mut heard = Heard::default();
+    // The new tab is open: the leftover goes, so one tab is left (closed
+    // after, never before: the leftover may be its session's last pane).
+    if let Some(p) = job.leftover.filter(|&p| p != started.pane) {
+        say!("issei: {title}: pane {p} is a shell left where a launch ended; closing it");
+        ply::close(ply, log, SESSION, p, &title, true);
+    }
+    let mut t = Tail {
+        ply,
+        log,
+        job,
+        pane: started.pane,
+        said,
+        heard: Heard::default(),
+        fail: None,
+        down: false,
+        news: Instant::now(),
+        waiting: None,
+        told: false,
+        hushed: false,
+        ending: false,
+    };
     let (mut at, mut partial) = (0u64, String::new());
     let since = Instant::now();
     let mut asked = Instant::now();
-    'tail: loop {
-        for line in read_new(&job.events, &mut at, &mut partial) {
-            let Some(ev) = event(&line) else { continue };
-            let down = ev == Event::Down;
-            if let Some(l) = heard.take(&job.name, ev) {
-                said(Said::Line(l));
-            }
-            if heard.settled() {
-                heard.kludge = true;
-                let ready = heard.ready_list();
-                if ready.is_empty() {
-                    said(Said::Line(format!(
-                        "{title}: no debugger is listening; Kludge not opened"
-                    )));
-                } else {
-                    let args = kludge_args(job, started.pane, &ready);
-                    match ply::run_given(ply, log, &args, &job.env, "Kludge beside it") {
-                        Ok(k) => said(Said::Kludge(k)),
-                        Err(e) => said(Said::Line(format!(
-                            "{}: Ply did not open it: {e}",
-                            kludge_title(&job.name)
-                        ))),
-                    }
-                }
-            }
-            if down {
-                say!("issei: {title}: the launch is over");
-                break 'tail;
-            }
+    let how = loop {
+        t.lines(read_new(&job.events, &mut at, &mut partial));
+        if t.down {
+            break End::Down;
+        }
+        if t.news.elapsed() >= quiet {
+            t.give_up(quiet);
         }
         if since.elapsed() > LONGEST {
-            break;
+            break End::Longest;
         }
         if asked.elapsed() >= alive {
             asked = Instant::now();
-            // The Issei pane, by its name in the debug session (its id is
-            // read again each time, never kept).
+            // The launch, by its pane's name in the debug session (its id
+            // is read again each time, never kept), and only while that
+            // pane runs it: a shell in its slot means it ended.
             if let Ok(all) = ply::list(ply, log)
-                && ply::named_pane(&all, SESSION, &title).is_none()
+                && !debug_panes(&all, &title).any(is_launch)
             {
-                say!("issei: {title}: its tab is gone");
-                break;
+                break End::Gone;
             }
         }
         std::thread::sleep(TAIL);
-    }
+    };
+    // Read to the end before the file goes: a `fail` or `down` written
+    // just before Issei exited.
+    t.ending = true;
+    t.lines(read_new(&job.events, &mut at, &mut partial));
+    t.end(how);
     crate::outside::remove(&job.events);
 }
 
+/// What `ply ls` has of the debug tab for a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// Its launch runs in this pane: go to it.
+    Running(u64),
+    /// A pane of that name whose launch has ended (a shell Ply left in
+    /// the slot): a new launch starts, and this pane is closed.
+    Leftover(u64),
+    None,
+}
+
+/// The debug tab for `name` in `ply ls` (its Issei pane, `is_launch`).
+pub fn found(sessions: &[ply::Session], name: &str) -> Found {
+    let title = tab_title(name);
+    let mut left = None;
+    for p in debug_panes(sessions, &title) {
+        if is_launch(p) {
+            return Found::Running(p.id);
+        }
+        left.get_or_insert(p.id);
+    }
+    left.map_or(Found::None, Found::Leftover)
+}
+
 /// The debug tab already running for `name` in `ply ls` (its Issei pane).
+#[cfg(test)]
 pub fn running(sessions: &[ply::Session], name: &str) -> Option<u64> {
-    ply::named_pane(sessions, SESSION, &tab_title(name))
+    match found(sessions, name) {
+        Found::Running(p) => Some(p),
+        _ => None,
+    }
 }
 
 /// A version as asked: None not yet, Some(None) none (no binary, no
@@ -851,21 +1246,29 @@ impl super::IsseiSource {
             .unwrap_or_else(|| PathBuf::from("/"));
         // Ply passes on PATH only; the rest goes through `env`.
         let env = vec![("PATH".to_string(), self.launch_path())];
+        let by_hand = by_hand(&cwd, &issei);
         let issei = ply::with_pane_env(issei, &ply::pane_vars());
-        let job = Job {
+        let mut job = Job {
             name: name.clone(),
             cwd,
             issei,
             kludge,
             env,
             events,
+            by_hand,
+            leftover: None,
         };
         self.prod_ok = None;
         self.armed.clear();
         let title = tab_title(&name);
         self.status.push(format!("{title}: starting in Ply…"));
-        let (tx, epoch, alive, wake) =
-            (self.tx.clone(), self.epoch, self.debug_alive, wake.clone());
+        let (tx, epoch, alive, quiet, wake) = (
+            self.tx.clone(),
+            self.epoch,
+            self.debug_alive,
+            self.debug_quiet,
+            wake.clone(),
+        );
         std::thread::spawn(move || {
             let send = |payload: Payload| {
                 let _ = tx.send(Done {
@@ -876,22 +1279,33 @@ impl super::IsseiSource {
                 wake();
             };
             // A tab of this launch already there: go to it (two would
-            // fight over the same ports).
-            if let Ok(all) = ply::list(&*ply, TOOL.log)
-                && let Some(pane) = running(&all, &name)
-            {
-                crate::outside::remove(&job.events);
-                say!("issei: {title}: running already (pane {pane}); going to it");
-                let got = ply::focus(&*ply, TOOL.log, SESSION, pane, &title);
-                send(Payload::Focused {
-                    session: SESSION.into(),
-                    pane,
-                    title: title.clone(),
-                    got,
-                });
-                return;
+            // fight over the same ports). One whose launch ended (a shell
+            // in its slot) is not it: a new launch starts, and the
+            // leftover is closed once the new tab is open.
+            if let Ok(all) = ply::list(&*ply, TOOL.log) {
+                match found(&all, &name) {
+                    Found::Running(pane) => {
+                        crate::outside::remove(&job.events);
+                        say!("issei: {title}: running already (pane {pane}); going to it");
+                        let got = ply::focus(&*ply, TOOL.log, SESSION, pane, &title);
+                        send(Payload::Focused {
+                            session: SESSION.into(),
+                            pane,
+                            title: title.clone(),
+                            got,
+                        });
+                        return;
+                    }
+                    Found::Leftover(pane) => {
+                        say!(
+                            "issei: {title}: pane {pane} has that name but its launch has ended; starting a new one"
+                        );
+                        job.leftover = Some(pane);
+                    }
+                    Found::None => {}
+                }
             }
-            run(&*ply, TOOL.log, &job, alive, &|said| {
+            run(&*ply, TOOL.log, &job, alive, quiet, &|said| {
                 send(match said {
                     Said::Started(st) => Payload::PlyStarted {
                         title: title.clone(),
@@ -908,6 +1322,18 @@ impl super::IsseiSource {
                         st.tab + 1
                     )),
                     Said::Line(l) => Payload::Status(l),
+                    Said::Over => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Over,
+                    },
+                    Said::Note(n) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Says(n),
+                    },
+                    Said::Failed { why, tail, over } => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Failed { why, tail, over },
+                    },
                 })
             });
         });
@@ -1033,6 +1459,10 @@ mod tests {
             kludge: PathBuf::from("/x/kludge"),
             env: Vec::new(),
             events: PathBuf::from("/tmp/pluck-edit-501/issei-events-ab12.jsonl"),
+            by_hand:
+                "cd /Users/me/src/demo-shop && /x/issei launch demo-shop --env local --mode debug"
+                    .into(),
+            leftover: None,
         }
     }
 
@@ -1256,6 +1686,246 @@ mod tests {
         assert_eq!(
             h.ready_list().iter().map(Ready::spec).collect::<Vec<_>>(),
             ["api=/r/api:5678:debugpy"]
+        );
+    }
+
+    /// Issei 4.2.0's `fail` with `tail`, one without it (older Issei),
+    /// and a `tail` of another shape, which never loses the `fail`.
+    #[test]
+    fn a_fail_keeps_its_reason_and_reads_tail_as_optional() {
+        let with = r#"{"type":"fail","app":"acme-worker","reason":"no venv at .venv","tail":["Traceback (most recent call last):","\u001b[31mModuleNotFoundError: No module named 'acme'\u001b[0m","DATABASE_URL=********"]}"#;
+        assert_eq!(
+            event(with),
+            Some(Event::LaunchFail {
+                why: "acme-worker: no venv at .venv".into(),
+                tail: vec![
+                    "Traceback (most recent call last):".into(),
+                    "ModuleNotFoundError: No module named 'acme'".into(),
+                    "DATABASE_URL=********".into(),
+                ],
+            })
+        );
+        let without = r#"{"type":"fail","app":"acme-worker","reason":"no venv at .venv"}"#;
+        assert_eq!(
+            event(without),
+            Some(Event::LaunchFail {
+                why: "acme-worker: no venv at .venv".into(),
+                tail: Vec::new(),
+            })
+        );
+        let odd = r#"{"type":"fail","reason":"pre-flight failed","tail":"not a list"}"#;
+        assert_eq!(
+            event(odd),
+            Some(Event::LaunchFail {
+                why: "pre-flight failed".into(),
+                tail: Vec::new(),
+            })
+        );
+        let many: Vec<String> = (0..25).map(|i| format!("line {i}")).collect();
+        let long = serde_json::json!({"type": "fail", "reason": "x", "tail": many}).to_string();
+        let Some(Event::LaunchFail { tail, .. }) = event(&long) else {
+            panic!()
+        };
+        assert_eq!(tail.len(), TAIL_MAX);
+        assert_eq!(tail[0], "line 5", "the last lines are kept");
+    }
+
+    #[test]
+    fn waiting_names_the_apps_not_ready_and_output_of_ready_apps_is_no_news() {
+        let mut h = Heard::default();
+        assert_eq!(h.waiting(), None, "nothing planned yet");
+        h.take(
+            "acme",
+            event(r#"{"type":"planned","apps":[{"app":"api","mode":"debug","adapter":"debugpy"},{"app":"web","mode":"debug","adapter":"node"},{"app":"acme-worker","mode":"debug","adapter":"debugpy"}]}"#).unwrap(),
+        );
+        assert_eq!(
+            h.waiting().as_deref(),
+            Some("waiting for api, web, acme-worker (0 of 3 ready)")
+        );
+        for l in [
+            r#"{"type":"debug_ready","app":"api","adapter":"debugpy","port":5678,"cwd":"/r/api"}"#,
+            r#"{"type":"debug_ready","app":"web","adapter":"node","port":9229,"cwd":"/r/web"}"#,
+        ] {
+            h.take("acme", event(l).unwrap());
+        }
+        assert_eq!(
+            h.waiting().as_deref(),
+            Some("waiting for acme-worker (2 of 3 ready)")
+        );
+        let out = |app: &str| Event::Output(Some(app.into()));
+        assert!(!h.news(&out("api")), "a ready app's output");
+        assert!(h.news(&out("acme-worker")), "the waited-for app's output");
+        assert!(h.news(&Event::Other), "spawned, up, …");
+        h.kludge = true;
+        assert_eq!(h.waiting(), None);
+    }
+
+    /// Ply keeps the slot of a session's last pane with a shell in it
+    /// under the same name once Issei ended (`mux.rs`, `remove_pane`).
+    const LS_LEFTOVER: &str = r#"[{"last_used":1762900000,"live":true,"name":"debug","tabs":[{"active":true,"index":0,"name":"debug: demo-shop","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":12,"idle":false,"index":1,"name":"debug: demo-shop","process":"bash","title":""}]}],"windows_open":1}]"#;
+
+    #[test]
+    fn a_shell_left_under_the_tabs_name_is_a_leftover_not_a_running_launch() {
+        let all = ply::sessions(LS_LEFTOVER).unwrap();
+        assert_eq!(found(&all, "demo-shop"), Found::Leftover(12));
+        assert_eq!(running(&all, "demo-shop"), None);
+        let ls = include_str!("../testdata/ply-3.5-spec-ls-debug.json");
+        let all = ply::sessions(ls).unwrap();
+        assert_eq!(found(&all, "demo-shop"), Found::Running(12));
+        // Held by --keep, a login shell, idle, unknown.
+        let pane = |process: &str, idle: bool| ply::Pane {
+            id: 1,
+            cwd: String::new(),
+            process: process.into(),
+            idle,
+            name: "debug: x".into(),
+            focused: false,
+            floating: false,
+        };
+        assert!(!is_launch(&pane("ply", false)));
+        assert!(!is_launch(&pane("-zsh", false)));
+        assert!(!is_launch(&pane("issei", true)));
+        assert!(is_launch(&pane("issei", false)));
+        assert!(is_launch(&pane("", false)), "unknown is never ended");
+    }
+
+    /// A fake Ply whose `ls` first appends `lines` to the events file,
+    /// once: what Issei wrote just before its pane went.
+    struct WritesOnLs {
+        ply: ply::tests::FakePly,
+        events: PathBuf,
+        lines: std::sync::Mutex<Option<&'static str>>,
+    }
+
+    impl Runner for WritesOnLs {
+        fn run(
+            &self,
+            args: &[String],
+            timeout: Duration,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> (
+            Option<i32>,
+            Result<crate::command::Output, crate::command::Failure>,
+        ) {
+            if args.first().is_some_and(|a| a == "ls")
+                && let Some(l) = self.lines.lock().unwrap().take()
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&self.events)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, l.as_bytes()).unwrap();
+            }
+            self.ply.run(args, timeout, cancel)
+        }
+    }
+
+    /// The worker, run to its end against `lines` written as the pane
+    /// goes (its `ls` lists no debug tab): what it said, and whether the
+    /// events file is gone.
+    fn run_to_end(tag: &str, lines: &'static str) -> (Vec<Said>, bool) {
+        run_with(tag, lines, "[]", Duration::ZERO, QUIET)
+    }
+
+    /// `run_to_end` with `ls` listing `ls`, asked every `alive`, and
+    /// `quiet`.
+    fn run_with(
+        tag: &str,
+        lines: &'static str,
+        ls: &str,
+        alive: Duration,
+        quiet: Duration,
+    ) -> (Vec<Said>, bool) {
+        let dir =
+            std::env::temp_dir().join(format!("pluck-test-debug-run-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::outside::private_dir(&dir).unwrap();
+        let events = crate::outside::write_private(&dir, "issei-events", "jsonl", "").unwrap();
+        let ply = WritesOnLs {
+            ply: ply::tests::FakePly::new("ply 3.5.0\n", ls),
+            events: events.clone(),
+            lines: std::sync::Mutex::new(Some(lines)),
+        };
+        let j = Job {
+            events: events.clone(),
+            ..job()
+        };
+        let said = std::sync::Mutex::new(Vec::new());
+        run(&ply, "test", &j, alive, quiet, &|s| {
+            said.lock().unwrap().push(s)
+        });
+        let gone = !events.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (said.into_inner().unwrap(), gone)
+    }
+
+    /// Issei says nothing (a pre-flight that hangs, a question in its
+    /// pane) while its pane runs: said once after `quiet`, then `down`.
+    #[test]
+    fn nothing_from_issei_is_said_and_the_tailing_goes_on() {
+        let ls = include_str!("../testdata/ply-3.5-spec-ls-debug.json");
+        let (said, gone) = run_with(
+            "hush",
+            "{\"type\":\"down\"}\n",
+            ls,
+            Duration::from_millis(400),
+            Duration::from_millis(50),
+        );
+        assert!(gone);
+        let hush = Said::Note(Some("nothing from Issei in 50 ms; look at its tab".into()));
+        assert_eq!(said.iter().filter(|s| **s == hush).count(), 1, "{said:?}");
+        assert!(
+            matches!(said.last(), Some(Said::Failed { why, .. }) if why.starts_with("the launch ended without saying why"))
+        );
+    }
+
+    #[test]
+    fn a_fail_written_as_the_pane_goes_is_read_before_the_file_goes() {
+        let (said, gone) = run_to_end(
+            "fail",
+            "{\"type\":\"planned\",\"apps\":[{\"app\":\"api\",\"mode\":\"debug\",\"adapter\":\"debugpy\"}]}\n\
+             {\"type\":\"fail\",\"app\":\"api\",\"reason\":\"no venv at api/.venv\",\"tail\":[\"uv: no interpreter\"]}\n",
+        );
+        assert!(gone, "removed once read");
+        assert_eq!(
+            said.last(),
+            Some(&Said::Failed {
+                why: "the launch failed: api: no venv at api/.venv".into(),
+                tail: vec!["uv: no interpreter".into()],
+                over: true,
+            }),
+            "{said:?}"
+        );
+        assert!(said.contains(&Said::Over));
+        assert!(
+            crate::brand::said()
+                .contains("issei: debug: demo-shop: the launch failed: api: no venv at api/.venv (its last line is in the row's details)")
+        );
+    }
+
+    #[test]
+    fn a_tab_gone_with_nothing_said_tells_the_command_to_run_by_hand() {
+        let (said, gone) = run_to_end("silent", "");
+        assert!(gone);
+        assert_eq!(
+            said.last(),
+            Some(&Said::Failed {
+                why: "the launch ended without saying why; run it in a terminal: cd /Users/me/src/demo-shop && /x/issei launch demo-shop --env local --mode debug".into(),
+                tail: Vec::new(),
+                over: true,
+            })
+        );
+        // A `down` before the debugger was ready names what it waited for.
+        let (said, _) = run_to_end(
+            "down",
+            "{\"type\":\"planned\",\"apps\":[{\"app\":\"api\",\"mode\":\"debug\",\"adapter\":\"debugpy\"}]}\n{\"type\":\"down\"}\n",
+        );
+        let Some(Said::Failed { why, .. }) = said.last() else {
+            panic!("{said:?}")
+        };
+        assert!(
+            why.starts_with("the launch ended before api reported ready, without saying why; run it in a terminal: cd "),
+            "{why}"
         );
     }
 

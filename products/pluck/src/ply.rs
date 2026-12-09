@@ -955,15 +955,24 @@ pub fn run_given(
     got
 }
 
-/// The pane of live session `session` that Pluck named `name` (`ls
-/// --json`'s `name`, never the terminal's `title`), as `ls` lists it now.
-pub fn named_pane(sessions: &[Session], session: &str, name: &str) -> Option<u64> {
-    sessions
-        .iter()
-        .filter(|s| s.live && s.name == session)
-        .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes))
-        .find(|p| p.name == name)
-        .map(|p| p.id)
+/// Whether a pane's `process` is an interactive shell, by Ply's own rule
+/// (`ply-daemon`'s `is_shell`): `$SHELL`'s name or one of the usual
+/// ones; a login shell's `-zsh` counts. Empty is not.
+pub fn is_shell(process: &str) -> bool {
+    let name = process.trim_start_matches('-');
+    if name.is_empty() {
+        return false;
+    }
+    let own = std::env::var("SHELL").ok();
+    let own = own
+        .as_deref()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str());
+    own == Some(name)
+        || matches!(
+            name,
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "mksh" | "tcsh" | "csh" | "nu"
+        )
 }
 
 /// `ply focus-pane`'s arguments: the pane, and the session and title it
