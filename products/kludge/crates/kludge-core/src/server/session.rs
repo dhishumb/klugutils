@@ -246,6 +246,8 @@ pub fn spawn_session(
     registry: Arc<Registry>,
     shutdown: Arc<AtomicBool>,
 ) -> Arc<SessionHandle> {
+    // The session's tabs know its id (the Editor's workspace note).
+    ctx.set_session_id(id);
     let (input_tx, input_rx) = channel::<SessionInput>();
     let (frame_tx, frame_rx) = channel::<ServerMsg>();
     let out: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
@@ -291,6 +293,7 @@ pub fn spawn_session(
 
     {
         let handle_for_thread = handle.clone();
+        let open_workspaces = services.open_workspaces.clone();
         std::thread::Builder::new()
             .name(format!("kludge-session-{id}"))
             .spawn(move || {
@@ -320,6 +323,9 @@ pub fn spawn_session(
                         1
                     }
                 };
+                // Every end - a quit, an error, a panic - forgets the
+                // workspace this session had in front.
+                open_workspaces.remove(id);
                 // Tell the client to exit, then drop out of the registry.
                 {
                     let mut guard = handle_for_thread.out.lock().unwrap_or_else(|e| e.into_inner());

@@ -625,7 +625,7 @@ profile's `[http]` part (`_timeout_ms`, `_client_cert`, `_ca_cert`,
 
 ### `[http.providers]`
 
-The sidebar's providers checkbox ([http.md](http.md#providers)): `Enter`
+The sidebar's providers block ([http.md](http.md#providers)): `Enter`
 on a provider fills the body of your one runprovider request (`POST
 {{BASE}}/runprovider`, the request whose URL ends in `/runprovider`) in
 place. Off while `valkey` or `prefix` is empty; the row says which.

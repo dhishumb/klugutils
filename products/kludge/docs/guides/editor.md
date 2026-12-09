@@ -331,6 +331,13 @@ lists them and `:wdel name` deletes one. `<leader> w n` and
 `<leader> w p` go to the next and previous workspace by name;
 `<leader> w 1` to `9` pick the Nth one.
 
+`<leader> w l` lists the saved workspaces with their buffer counts:
+type to narrow the list, `Enter` switches, `Esc` closes. The one you are
+in says `(current)`; one that another terminal has in front says
+`(session 4)` - switching to it is fine, since both terminals share the
+files' text. The list reads the store each time it opens, so a
+workspace saved or deleted in another terminal shows at once.
+
 ## Show the project root
 
 `:where` (or `:pwd`) shows the project root, the marker that chose it
@@ -569,7 +576,11 @@ Python with `python -m debugpy --listen 5678 app.py` and Node with
 
 ## Work in a debug set
 
-`<leader> w 1` to `9` switch to the Nth app. When an app stops, its
+`<leader> w 1` to `9` switch to the Nth app, and `<leader> w n` /
+`<leader> w p` to the next and previous one. `<leader> w l` lists the
+apps first with their state, then your other workspaces dimmed; a set
+only switches between its own apps, so `:wload` of another workspace is
+refused until the session ends. When an app stops, its
 workspace comes to the front at the line; if the front app is stopped
 too, the status line says `also stopped: app at file:line` and
 `<leader> d g` goes there. `<leader> d d` turns this app's debugger off

@@ -511,6 +511,101 @@ fn adapt_is_left_by_esc_or_bracket() {
     assert_eq!(t.active_view(), ViewId::S3);
 }
 
+/// The header's line (the row naming the provider).
+fn adapt_header(t: &mut CloudTab) -> String {
+    line_with(&screen(t), "Adapt: ").trim_end().to_string()
+}
+
+/// K3 (8.14): the header names the Valkey connection the hash came
+/// from; an open whose answer lands after another connect is dropped
+/// (as the Valkey view's results are) and says so; a picked connection
+/// removed elsewhere is named on the status line, with what is used now.
+#[test]
+fn the_header_names_the_connection_and_a_stale_open_is_dropped() {
+    use crate::connections::{ConnAuth, ConnStore, ValkeyConn};
+    let mocks = adapt_mocks(6, 0);
+    let (mut t, _) = tab(&mocks, adapt_env("dev"));
+    let kv = Arc::new(crate::mock::MemStore::default());
+    let store = ConnStore::new(kv.clone());
+    store
+        .save(&ValkeyConn::from_url("other", "redis://127.0.0.1:6390", ConnAuth::Manual).unwrap())
+        .unwrap();
+    t.set_conn_store(ConnStore::new(kv));
+    settle(&mut t);
+    all_keys(&mut t);
+
+    // Over the profile's own connection.
+    open_provider(&mut t, 1);
+    let h = adapt_header(&mut t);
+    assert!(h.contains("Adapt: provider-001 (dev)"), "{h}");
+    assert!(
+        h.contains("Adapt: provider-001 (dev)  valkey profile  provider_id"),
+        "{h}"
+    );
+
+    // Over a stored one.
+    press(&mut t, KeyCode::Esc);
+    t.connect("other".into());
+    settle(&mut t);
+    all_keys(&mut t);
+    open_provider(&mut t, 0);
+    let h = adapt_header(&mut t);
+    assert!(h.contains("Adapt: provider-000 (dev)"), "{h}");
+    assert!(h.contains("(dev)  valkey other  provider_id"), "{h}");
+
+    // `A` on provider 2, then another connect before the answer is
+    // merged (answers merge in `poll` only): dropped, said, nothing left
+    // loading, the open provider unchanged.
+    press(&mut t, KeyCode::Esc);
+    let key = adapt_key(2);
+    let row = t.valkey.listed().iter().position(|k| *k == key).unwrap();
+    t.valkey.base.focus = Focus::Middle;
+    t.valkey.base.mid.home(false);
+    t.valkey.base.mid.move_by(row as isize);
+    press(&mut t, KeyCode::Char('A'));
+    t.connect(crate::connections::PROFILE_CONN.into());
+    settle(&mut t);
+    assert_eq!(t.active_view(), ViewId::Valkey, "{}", t.status_text());
+    assert!(
+        t.status_text().contains(STALE_ADAPT_OPEN),
+        "{}",
+        t.status_text()
+    );
+    assert_eq!(t.adapt.base.loading, 0);
+    assert_eq!(
+        t.adapt.open.as_ref().map(|o| o.conn.as_str()),
+        Some("other")
+    );
+    // `A` again reads it over the connection in use now.
+    all_keys(&mut t);
+    open_provider(&mut t, 2);
+    let h = adapt_header(&mut t);
+    assert!(
+        h.contains("Adapt: provider-002 (dev)  valkey profile  provider_id"),
+        "{h}"
+    );
+
+    // The picked connection removed elsewhere (another session, the
+    // CLI), then the list re-read: said, never a silent swap.
+    press(&mut t, KeyCode::Esc);
+    t.connect("other".into());
+    settle(&mut t);
+    assert!(store.remove("other").unwrap());
+    t.conns_wanted = true;
+    settle(&mut t);
+    assert!(
+        t.status_text()
+            .contains("valkey: connection other is gone (removed elsewhere); using profile now"),
+        "{}",
+        t.status_text()
+    );
+    assert!(
+        t.status_text().contains("valkey:profile"),
+        "{}",
+        t.status_text()
+    );
+}
+
 /// Every Adapt state draws ASCII and no secret (the screen helper
 /// asserts both).
 #[test]

@@ -471,10 +471,14 @@ configuration, aliases or concurrency.
 Adapt joins one gateway provider across its five DynamoDB stores
 (provider, RBAC, installs, runtime registry, users) and its Valkey
 hash. In the Valkey keys put the cursor on the provider's hash and
-press `A`. The view opens titled `Adapt: <ProviderName> (<env>)`; `Esc`
-or `[` on the sections goes back. A key with no `metadata.provider_id`
-says `A: not an Adapt provider hash` and stays. `R` reads everything
-again.
+press `A`. The view opens titled `Adapt: <ProviderName> (<env>)  valkey
+<connection>` - the connection the hash was read over; `Esc` or `[` on
+the sections goes back. A key with no `metadata.provider_id` says `A:
+not an Adapt provider hash` and stays. `R` reads everything again. If
+you connect elsewhere while a hash is being read, its answer is dropped
+and the status line says so: press `A` again. If the connection you
+picked is removed elsewhere, the status line names it and the one used
+now.
 
 ### Triage with the Health section
 

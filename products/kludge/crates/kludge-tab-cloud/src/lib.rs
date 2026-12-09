@@ -324,6 +324,10 @@ enum ConnDone {
 /// What the refused-write message says.
 pub const READ_ONLY: &str = "read-only: set [cloud] allow_writes = true to write";
 
+/// The note when an Adapt open lands after the Valkey connection changed
+/// (its hash came from the old one: dropped).
+pub const STALE_ADAPT_OPEN: &str = "A: dropped - the Valkey connection changed while the hash was read; A again reads it over this one";
+
 /// `G` stops loading pages after this many more rows (`G` again goes on).
 pub const LOAD_ALL_MAX: usize = 100_000;
 
@@ -819,8 +823,18 @@ impl CloudTab {
                     && !self.conns.iter().any(|c| c.name == *n)
                     && self.aws_row(n).is_none()
                 {
+                    let gone = n.clone();
                     self.valkey_conn = None;
                     self.reset_valkey();
+                    // Said, never a silent swap: which one is used now.
+                    let now = match self.valkey_target() {
+                        Some((name, _)) => format!("using {name} now"),
+                        None => "nothing connected - Enter on a connection connects".into(),
+                    };
+                    self.error = None;
+                    self.note = Some(format!(
+                        "valkey: connection {gone} is gone (removed elsewhere); {now}"
+                    ));
                 }
                 self.sync_valkey_rows();
             }
@@ -1455,7 +1469,7 @@ impl CloudTab {
     // ------------------------------------------------------------ jobs
 
     /// Start `job` on the runtime.
-    fn run(&mut self, job: Job) {
+    fn run(&mut self, mut job: Job) {
         let Some(env) = self.env.clone() else {
             self.note = Some("loading the profile...".into());
             return;
@@ -1464,14 +1478,20 @@ impl CloudTab {
             self.error = Some(READ_ONLY.into());
             return;
         }
+        // Adapt reads its hash over the Valkey view's connection; the
+        // open names it (the header), so it is resolved before the tags.
+        let adapt_target = job.adapt_valkey().then(|| self.adapt_valkey_target());
+        if let Some(Ok((name, _))) = &adapt_target {
+            job.set_adapt_conn(name);
+        }
         let tags = Tags::of(&job);
         let adapt_tag = tags.adapt.clone();
         // Valkey runs against the picked connection: its env is the
         // profile with the connection's `VALKEY_*` keys (credentials are
         // still fetched for the profile itself). Adapt reads its hash
         // over the same one.
-        let access_env = if job.adapt_valkey() {
-            match self.adapt_valkey_target() {
+        let access_env = if let Some(target) = adapt_target {
+            match target {
                 Ok((_, e)) => e,
                 Err(e) => {
                     // The store is unreachable: its section / column says so.
@@ -1598,6 +1618,26 @@ impl CloudTab {
         {
             // Started under another profile or Valkey connection (the
             // view was reset).
+            return;
+        }
+        // An Adapt open read its hash over the Valkey connection in use
+        // when it started; another connection since: dropped as the
+        // Valkey view's results are. The Adapt view is not reset by a
+        // connect, so its loading count still goes down.
+        if d.conn_epoch != self.valkey_epoch
+            && matches!(
+                &d.result,
+                Ok(Outcome::Adapt {
+                    tag: AdaptTag::Open { .. },
+                    ..
+                })
+            )
+        {
+            if !d.partial {
+                let base = self.adapt.base_mut();
+                base.loading = base.loading.saturating_sub(1);
+            }
+            self.note = Some(STALE_ADAPT_OPEN.into());
             return;
         }
         let base = self.view_mut(d.view).base_mut();

@@ -89,6 +89,9 @@ pub enum Item {
 #[derive(Clone, Debug)]
 pub struct Open {
     pub key: String,
+    /// The Valkey connection the hash was read over (a stored name,
+    /// `aws:<cache>`, or `profile`).
+    pub conn: String,
     pub name: String,
     pub env: String,
     pub pid: String,
@@ -302,6 +305,7 @@ impl AdaptView {
             AdaptTag::Open {
                 key: key.to_string(),
                 request: self.request,
+                conn: String::new(),
             },
             AdaptWork::Hash {
                 key: key.to_string(),
@@ -309,7 +313,11 @@ impl AdaptView {
         )
     }
 
-    /// The header row above the panes: `Adapt: <name> (<env>)  id ..`.
+    /// The header row above the panes: `Adapt: <name> (<env>)  valkey
+    /// <conn>  provider_id ..  key ..` - the Valkey connection the hash
+    /// came from (an `[aws]` row without its `aws:` prefix, the
+    /// profile's own as `profile`) before the long id and key, so a
+    /// narrow row still shows it.
     pub fn header(&self) -> Option<String> {
         let o = self.open.as_ref()?;
         let env = if o.env.is_empty() {
@@ -317,14 +325,29 @@ impl AdaptView {
         } else {
             format!(" ({})", o.env)
         };
+        let conn = o
+            .conn
+            .strip_prefix(crate::elasticache::AWS_ID)
+            .unwrap_or(&o.conn);
+        let via = if conn.is_empty() {
+            String::new()
+        } else {
+            format!("  valkey {conn}")
+        };
         Some(format!(
-            "Adapt: {}{env}  provider_id {}  key {}",
+            "Adapt: {}{env}{via}  provider_id {}  key {}",
             o.name, o.pid, o.key
         ))
     }
 
     /// Open the provider of hash `hash` (its id known).
-    fn start(&mut self, key: String, fields: Vec<(String, String)>, pid: String) -> Act {
+    fn start(
+        &mut self,
+        key: String,
+        fields: Vec<(String, String)>,
+        pid: String,
+        conn: String,
+    ) -> Act {
         self.generation += 1;
         let (name, env) = adapt::key_parts(&key);
         let hash = Hash {
@@ -350,6 +373,7 @@ impl AdaptView {
         };
         self.open = Some(Open {
             key,
+            conn,
             name,
             env,
             pid,
@@ -1482,7 +1506,7 @@ impl View for AdaptView {
             return Act::None;
         };
         match tag {
-            AdaptTag::Open { key, request } => {
+            AdaptTag::Open { key, request, conn } => {
                 if request != self.request {
                     return Act::None;
                 }
@@ -1501,7 +1525,7 @@ impl View for AdaptView {
                     fields,
                 };
                 match hash.provider_id() {
-                    Some(pid) => self.start(key, hash.fields, pid),
+                    Some(pid) => self.start(key, hash.fields, pid, conn),
                     None => {
                         Act::Note("A: not an Adapt provider hash (no metadata.provider_id)".into())
                     }

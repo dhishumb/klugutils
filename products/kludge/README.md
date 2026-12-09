@@ -154,7 +154,7 @@ Confirm:
 
 ```sh
 kludge --version
-# → kludge 8.11.1
+# → kludge 8.14.0
 ```
 
 For a guided first-run setup (profile name, embedding backend,
@@ -177,7 +177,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/klugutils
 cd klugutils
-git checkout kludge-v8.11.1   # optional — pin to the latest tagged release
+git checkout kludge-v8.14.0   # optional — pin to the latest tagged release
 cd products/kludge
 ./scripts/install.sh          # builds release + installs to ~/.local/bin (kludge, and kl -> kludge)
 ```
@@ -190,7 +190,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 8.11.1
+./target/release/kludge --version   # → kludge 8.14.0
 ```
 
 The script always builds the checkout it runs from (`cargo build

@@ -1128,23 +1128,17 @@ impl EditorTab {
     }
 
     /// `<leader> w N`: in a set, its Nth app; else the Nth saved
-    /// workspace by name (the `<leader> w n / p` order).
+    /// workspace by name (the `<leader> w n / p` order, a set app's row
+    /// `<set>/<app>` left out).
     pub(crate) fn workspace_nth(&mut self, n: usize) {
         if self.debug_set.is_some() {
             self.debug_set_switch(n);
             return;
         }
-        let Some(kv) = self.ws_kv() else {
+        let Some(names) = self.listed_workspace_names() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        let mut names: Vec<String> = kv
-            .iter_keys(WORKSPACES_TREE, 0, usize::MAX)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| String::from_utf8_lossy(&k).into_owned())
-            .collect();
-        names.sort();
         let Some(target) = names.get(n).cloned() else {
             self.set_status(
                 format!("no workspace {} ({} saved)", n + 1, names.len()),
@@ -1152,14 +1146,7 @@ impl EditorTab {
             );
             return;
         };
-        if self.buffers.iter().any(|b| b.dirty) {
-            self.set_status(
-                "buffers are dirty - :w or :bd! before switching workspaces".into(),
-                StatusKind::Error,
-            );
-            return;
-        }
-        self.workspace_load(&target);
+        self.workspace_switch_to(&target);
     }
 
     /// The header row's spans: `1 api [attached]  2 web [stopped]`, the

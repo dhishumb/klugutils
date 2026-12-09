@@ -58,7 +58,7 @@ the_help_is_derived_from_the_tables`, `here_follows_the_state`,
   saved_at}`. See [Entries and the safe export](#entries-and-the-safe-export-81).
   Shown as **Flows** since 8.9 (no format change): see
   [Flows](#flows-flowsrs-flows_blockrs-89).
-- `http/providers` - the providers checkbox's entries, one row per
+- `http/providers` - the providers block's entries, one row per
   provider (key = its name): `{v: 1, name, body, header, saved_at}`. See
   [Providers](#providers-providersrs-httpproviders).
 - `http/tabs` — the request strip, one row per session directory (key =
@@ -1417,7 +1417,7 @@ the red): `open_note` is set by `note_open` and cleared by the next
 
 `here_table` returns `here_now()` (`help.rs`): the state's table, tested
 in the order `handle_key_inner` hands keys out - a prompt (name, run?,
-confirm), the providers filter, a popup (entries, the curl form, the
+confirm), the providers filter, the flows filter, a popup (entries, the curl form, the
 token form, a form, a picker by `PickKind`), the tree's move picker /
 form, the raw `.env`, the body editor, a response form, the runner, a
 field being edited (one-line / key-value cell / multipart part /
@@ -1472,8 +1472,27 @@ glyph guard: `http:docs-subtab`, `http:vars-subtab`,
 ## Providers (`providers.rs`, `[http.providers]`)
 
 A block above the collections tree, its own cursor
-(`ProvidersState::cursor`: `Some(0)` the `[ ] providers` row, `Some(i +
-1)` shown row `i`, `None` = the tree has it). Hooked in four places:
+(`ProvidersState::cursor`: `Some(0)` the head row, `Some(i + 1)` shown
+row `i`, `None` = the tree has it). **Drawn like the Flows block**
+(8.14; presentation only, the keys and the on / off state machine
+unchanged): the head `+ providers` while off (`ProvidersState::on`
+false; no count - nothing is listed yet), `- providers  listing...`,
+`- providers  (3)`, `- providers  (2 of 3)  /add` while filtered,
+`- providers  (none under <prefix>)` for an empty listing, `- providers
+(the listing failed: r lists again)` after a failed one
+(`ProvidersState::failed`, set by `poll_providers`'s error arm, cleared
+by the next `list_providers`; the status line still says why), and
+unavailable `+ providers  (set [http.providers] valkey, prefix)` /
+`(needs the Cloud addon)` in dark gray; rows `  <name>` with `  saved`
+dim beside a provider that has an entry. The drawing and the filter are
+`side_block.rs`, shared with the Flows block: `sel` (the cursor row
+style), `head_label` (`- name` / `+ name`), `count_spans` (`  (N)` or
+`  (k of n)  /q` plus the cursor mark while typing), `row` (`  name` in
+LightGreen, then a dim `  second`), `narrow` (case-insensitive
+substring), `query_key` (the `/` line's keys). Test:
+`flows_block::tests::both_blocks_draw_heads_and_rows_with_the_same_structure`
+(the same columns and styles for heads, counts, names and second
+columns), `providers::tests::every_state_draws_like_the_flows_block`. Hooked in four places:
 `tree_key` hands every key to `providers_key` while the block has the
 cursor (it returns `false` only for the area / global keys `] [ } { x s
 S A E H L C Y '` `Esc` `Tab` - `s` on a provider row and `Esc` with a
@@ -1493,8 +1512,8 @@ again and re-reads the entries, the filter kept; `/` (block open) types
 the filter - `ProvidersState::query`, every key text, `Enter` keeps it
 (`filter`), `Esc` clears both; `refilter` recomputes `shown` (indexes
 into `names`, case-insensitive substring) and clamps the cursor, so `j`
-/ `k` move over the shown rows only; the head row reads `[x] providers
-<shown> of <total>  /<q>` (the cursor mark at its end while typing).
+/ `k` move over the shown rows only; the head row reads `- providers
+(<shown> of <total>)  /<q>` (the cursor mark at its end while typing).
 On a provider row: `Enter` / `l` / `o` fill (`open_provider`), `s` saves
 the entry (`save_provider_entry`), `d` asks `Prompt::ProviderDelete(name)`
 (the footer ` delete  provider entry <name> ? (y deletes, any other key
@@ -1522,7 +1541,7 @@ method, auth, notes and name are never touched.
 **Entries** (`TREE_PROVIDERS` = `http/providers`, key = the name,
 `ProviderEntry { v: 1, name, body, header: Option<String>, saved_at }`,
 serde defaults): `load_entries` at `HttpTab::new` and on every listing;
-`[x]` = an entry. `Enter` with one: its body, `HeaderSet::Set(header)` or
+`saved` beside the name = an entry. `Enter` with one: its body, `HeaderSet::Set(header)` or
 `Remove` when `None`, no Valkey read, status `provider <name>: body from
 the saved entry`. `s`: the target's body and its own enabled `<header>`
 value (the active tab's live fields, another slot's, or the saved
@@ -1985,8 +2004,8 @@ The backup is the binary's (`install_backup(http_cmd::flows_backup)` in
 `a` there says `no store backup here`).
 
 **The block** (`flows_block.rs`, `FlowsState` on the tab): drawn by
-`render_flows` after `render_providers` (rows: `- flows (N)` / `+
-flows`, a row per flow `name  collection` at most a third of the
+`render_flows` after `render_providers` through `side_block` (rows: `-
+flows  (N)` / `+ flows  (N)`, a row per flow `name  collection` at most a third of the
 sidebar, scrolled; with `adoptable` two dim lines `N flows saved as
 requests:` / `a moves them into Flows`). Its cursor (`Some(0)` head,
 `Some(i + 1)` flow): `tree_key` gives keys to the providers block, then
@@ -2007,6 +2026,26 @@ re-read; `PASS_KEYS` and `Esc` / `Tab` go to the tab. `poll_flows`
 re-reads when `entries_generation()` or `collections_generation()`
 moved (`load_flows`; first use `ensure_flows`).
 
+**The filter** (8.14; before it `/` on the block was swallowed by
+`flows_key`'s catch-all and did nothing, and there is no tab-level `/`
+on the tree): the providers' `/`, through `side_block`. `/` on an
+unfolded block sets `FlowsState::query` (folded: the status `flows:
+folded (m unfolds them)`); while it is `Some` (`flows_typing`, in
+`captures_input` / `allows_leader`'s typing set, `here_now` ->
+`help::FLOWS_FILTER` = `Here: flows filter`, a paste goes into it) every
+key goes to `flows_query_key` (`side_block::query_key`: text,
+Backspace, `Enter` keeps it as `filter`, `Esc` clears both) and
+`refilter`. `refilter` narrows `shown` (indexes into `flows`) by `hay` =
+`name collection flowid` - the id from `flows::flowid_var`, left out
+when `is_secret_key` names it, so no secret value is ever matched - and
+clamps the cursor; `rows()` / `at()` go through `shown`, so `j k g G`,
+`Enter`, `d` act on what is drawn. `load_flows` (every re-read: a store
+write, `r`, `poll_flows`) keeps the filter and re-narrows; the providers'
+`r` / `refilter` never touch it. `Esc` on the block with a kept filter
+clears it (the cursor stays); with none it passes to the tab as before.
+`select_flow` (after a curl import) clears a filter that would hide the
+new flow. The head reads `- flows  (2 of 5)  /night`.
+
 **The picker on open** (`entries_picker.rs` `on_open`): the tree's
 `open_selected` on a request calls `open_flow_picker_on_open` after
 `open_request_tab`: with flows that apply, the entries picker opens at
@@ -2024,12 +2063,16 @@ Tests: `flows::tests` (`the_flow_endpoints`,
 `a_request_without_flows_opens_without_the_picker`,
 `enter_on_a_flow_with_two_targets_asks_which`,
 `after_an_import_the_new_flow_is_selected`,
-`the_block_moves_deletes_and_offers_the_move`); kludge-core
+`the_block_moves_deletes_and_offers_the_move`,
+`slash_filters_the_flow_rows_and_survives_a_re_read`,
+`both_blocks_draw_heads_and_rows_with_the_same_structure`),
+`side_block::tests`; kludge-core
 `http_cmd::flows_tests` (the CLI: two collections, targets / show /
 delete, a flow curl never a request, the ambiguous collection, adopt's
 dry run byte-identical, the real run with a real backup and a second
 run, a conflict skipped, `http entries` still answering),
 `completions::tests::http_entry_and_format_complete_the_entries_and_the_formats`
 (`flows`), the glyph guard's `http:flows-list`, `http:flows-delete`,
-`http:flows-adopt`, `http:flows-target`, `http:flows-on-open`;
+`http:flows-adopt`, `http:flows-target`, `http:flows-on-open`,
+`http:flows-filter`;
 `kludge-ipc` `the_protocol_is_26`.

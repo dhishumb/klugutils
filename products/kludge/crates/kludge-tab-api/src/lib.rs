@@ -12,7 +12,7 @@
 //! tiny stable surface instead of pulling in the whole app.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
@@ -78,6 +78,9 @@ struct SessionCtxInner {
     /// Under the profile's part, for keys it doesn't set (tests: a
     /// sandboxed `PATH`, [`SessionCtx::with_base_env`]).
     base_env: Vec<(String, String)>,
+    /// The server's id for this session, once the server set it (none in
+    /// standalone mode and most tests).
+    session_id: OnceLock<u32>,
 }
 
 /// Apply `env` to a command about to spawn: each `(key, value)` overrides
@@ -109,7 +112,20 @@ impl SessionCtx {
             shell,
             child_env: RwLock::new(Vec::new()),
             base_env: base,
+            session_id: OnceLock::new(),
         }))
+    }
+
+    /// Record the server's id for this session (`kludge --list`'s). Set
+    /// once, by the server before the session's `App` is built; a second
+    /// call is ignored.
+    pub fn set_session_id(&self, id: u32) {
+        let _ = self.0.session_id.set(id);
+    }
+
+    /// The server's id for this session, when it runs under one.
+    pub fn session_id(&self) -> Option<u32> {
+        self.0.session_id.get().copied()
     }
 
     /// The environment this session's children get on top of the
@@ -933,6 +949,26 @@ mod help_table_tests {
         assert!(o.help_sections().is_empty());
         assert_eq!(o.help_here().title, "Here");
         assert_eq!(o.hint_row(), [("q", "quit")]);
+    }
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::SessionCtx;
+
+    /// 8.14: the server sets the id once; every clone sees it; a second
+    /// set changes nothing; a ctx no server set has none.
+    #[test]
+    fn session_id_is_set_once_and_shared_by_clones() {
+        let ctx = SessionCtx::new("/tmp".into(), "/bin/sh".into());
+        assert_eq!(ctx.session_id(), None);
+        let clone = ctx.clone();
+        ctx.set_session_id(4);
+        assert_eq!(clone.session_id(), Some(4));
+        clone.set_session_id(7);
+        assert_eq!(ctx.session_id(), Some(4));
+        let other = SessionCtx::new("/tmp".into(), "/bin/sh".into());
+        assert_eq!(other.session_id(), None);
     }
 }
 

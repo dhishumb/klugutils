@@ -532,7 +532,58 @@ document store rather than blocking the switch, and refuses while a
 scratch buffer is dirty. `<leader> w n` / `p` cycle by name (from the
 current workspace, else the first); `<leader> w 1..9` is the Nth by
 name (refused while a buffer is dirty, as `w n`), in a debug set the
-set's Nth app.
+set's Nth app. All three go through `listed_workspace_names` (8.14): a
+debug set app's row (`<set>/<app>`, a set remembered in
+`editor/debug_sets` - `ws_list::is_set_row`) is left out, since it is
+only valid inside its set.
+
+**The list, `<leader> w l`** (8.14, `src/ws_list.rs`; also in
+`EXPLORER_LEADER_TREE`, and drawn with no buffer open). The editor's
+`Picker` titled `workspaces`, footer verb `switch` (`Picker::with_verb`),
+its rows read from `editor/workspaces` at each open, never cached
+(`workspace_list_items`): `name  N buffers  (current)  (session 4)`, the
+current row selected; `ws_list_open` routes the picker's `Jump` to
+`workspace_list_pick`. Outside a set: every listed workspace. Inside a
+set: its apps first, `1 api [attached]` (numbered as `<leader> w N`,
+the state word `debug_set`'s `word`), then the other workspaces dimmed
+(`Picker::with_dimmed`). `Enter` never calls `workspace_load` itself: a
+set's app goes through `debug_set_switch`, any other row through
+`workspace_switch_to` (`<leader> w N`'s path, the dirty refusal
+included), so the list refuses exactly what the keys refuse. Empty:
+`no workspaces saved`.
+
+**`(session N)`** - `ws_list::OpenWorkspaces`, one per server
+(kludge-core `Services::open_workspaces`, handed over by
+`set_open_workspaces` in `tab_slots`): session id -> the workspace that
+session's Editor has in front. `publish_workspace` (from `Tab::poll`;
+one comparison when nothing moved, `ws_published`) sets it under
+`SessionCtx::session_id`; the server removes the row when the session
+ends - a quit, an error or a panic (`server::session`). Information only:
+switching to a workspace open elsewhere is allowed, as `:wload` always
+was (file text is shared). Its lock is held for a map insert / clone,
+never I/O, and survives poisoning. No server (standalone, most tests): no
+registry, no `(session N)`.
+
+**A debug set holds only its apps** (8.14). Every flush saves what is
+shown into the front app's row, so `workspace_load` in a set loads only
+the front app's own row; another app's row goes through
+`debug_set_switch`, and any other name is refused with ``x` is not an
+app of debug set <s> - <leader> w 1..N switches its apps; to leave the
+set end this session (<leader> <leader> q)`` (before, `:wload other`
+inside a set overwrote the front app's row with another workspace's
+buffers). `<leader> w n` / `p` in a set cycle its apps, wrapping
+(`cycle_workspace`). Tests: `ws_list_tests`
+(`the_list_opens_filters_switches_and_closes`,
+`a_dirty_buffer_refuses_the_pick_as_w_n_does`,
+`another_sessions_save_and_delete_show_on_the_next_open`,
+`a_workspace_in_front_elsewhere_is_marked`,
+`in_a_set_the_apps_come_first_and_switch_through_the_set`,
+`outside_a_set_the_list_leaves_set_rows_out`), `ws_list::tests`,
+`debug_set_tests::{a_set_refuses_loading_a_workspace_outside_it,
+outside_a_set_the_keys_skip_set_rows}`; kludge-core
+`server::ws_list_tests::the_workspace_list_marks_another_live_session`
+(two live sessions of one in-process server) and the glyph guard's
+`editor:workspace-list`.
 
 To open a file: press `E` (capital) on it in the Files tab, or
 `:e <path>` from any buffer, or use the explorer sidebar. Files-tab
@@ -1044,7 +1095,10 @@ breakpoints and says `breakpoint kept: <file> is under no app of set
 <name>`; a reattach re-sends them on `Initialized`.
 
 **Keys**: `<leader> w 1`..`9` (`workspace_nth`: the set's Nth app, else
-the Nth saved workspace by name), `<leader> d d`
+the Nth saved workspace by name), `<leader> w n` / `p` (8.14: the set's
+next / previous app, wrapping), `<leader> w l` (8.14: the apps with
+their states, then the rest dimmed - see Workspaces; `:wload` of a
+workspace outside the set is refused there), `<leader> d d`
 (`debug_set_toggle_front`: off = `terminate()` - `disconnect {
 terminateDebuggee: false }`, the app runs on - breakpoints kept,
 `debug set: <app> off - breakpoints kept; <leader> d d attaches again`;

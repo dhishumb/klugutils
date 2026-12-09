@@ -422,6 +422,12 @@ tab crates don't have to learn the whole app shell to compile.
   `as_std_mut()`): a value overrides, an empty value unsets. Apply it
   at every spawn a session makes for the user (terminal, `!sh`, debug,
   git, scripts); not for shared processes (LSP, agents).
+  `session_id()` (8.14) is the server's id for the session (`kludge
+  --list`'s), set once by `server::session::spawn_session` through
+  `set_session_id` before the `App` is built (a `OnceLock`: a second
+  set is ignored); `None` standalone and in most tests. The Editor keys
+  the server's workspace note by it (`<leader> w l`'s `(session N)`).
+  Test: `session_id_is_set_once_and_shared_by_clones`.
 
 ## Never read the process cwd
 
