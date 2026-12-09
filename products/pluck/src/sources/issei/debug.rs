@@ -49,7 +49,10 @@
 //! that name whose process is a shell (Ply keeps a session's last pane
 //! slot with a shell in it when Issei ends) is not the launch
 //! (`is_launch`): the tab is over then, and a new Debug starts a launch
-//! and closes that pane (`Found::Leftover`).
+//! (`Found::Leftover`). Once its tab is open, every other pane of the
+//! name with no launch in it is closed (`leftovers`): that shell, or the
+//! tab 0 Ply revives under the old name when the session was saved (its
+//! last pane closed), which `ply ls` lists as not live before the run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -96,6 +99,10 @@ pub const QUIET: Duration = Duration::from_secs(120);
 /// At most this many of `fail`'s `tail` lines are kept (Issei 4.2.0
 /// sends up to 20).
 const TAIL_MAX: usize = 20;
+/// With several apps failed, each reason in the footer and the row's
+/// hint is cut to this many characters (its app's name never is); the
+/// whole reasons are in the row's detail.
+const REASON_SHORT: usize = 48;
 /// Kludge's adapters: an app whose `debug_kind` is one of these can be
 /// debugged in Kludge; any other (`none`, `lldb`) runs.
 pub const ADAPTERS: [&str; 2] = ["debugpy", "node"];
@@ -171,10 +178,6 @@ pub struct Job {
     /// launch …`, no `--events`, no `env` in front; no secret is in it):
     /// what the owner is told when the launch ended without saying why.
     pub by_hand: String,
-    /// A pane named like this tab whose launch has ended (a shell Ply
-    /// left in the slot, `found`): closed once the new tab is open, so
-    /// one tab is left.
-    pub leftover: Option<u64>,
 }
 
 /// `cd <cwd> && <issei argv>`: the launch as typed in a terminal.
@@ -298,17 +301,74 @@ pub enum Event {
         app: String,
         adapter: String,
     },
-    /// `fail` (the launch could not go on) with its reason, and (Issei
-    /// 4.2.0, optional) `tail`: the app's own last lines, masked by Issei.
-    LaunchFail {
-        why: String,
-        tail: Vec<String>,
-    },
+    /// `fail` (the launch could not go on): one per app that failed.
+    LaunchFail(AppFail),
     /// `down`: the launch is over (`.env` files back).
     Down,
     /// `output`: a line an app printed (only its app is read).
     Output(Option<String>),
     Other,
+}
+
+/// One `fail`: the app (when Issei names one), Issei's reason, and (Issei
+/// 4.2.0, optional) `tail`, the app's own last lines, masked by Issei.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppFail {
+    pub app: Option<String>,
+    pub reason: String,
+    pub tail: Vec<String>,
+}
+
+impl AppFail {
+    /// `acme-api: no venv at .venv`; the reason alone without an app.
+    pub fn why(&self) -> String {
+        match &self.app {
+            Some(a) => format!("{a}: {}", self.reason),
+            None => self.reason.clone(),
+        }
+    }
+
+    /// `why` with the reason's first line cut to `REASON_SHORT` (at a
+    /// word ending in its last 16 bytes when there is one, `...` marking
+    /// the cut; a long path is cut where it reaches the bound).
+    fn short(&self) -> String {
+        let line = self.reason.lines().next().unwrap_or("").trim_end();
+        let r = if line.chars().count() > REASON_SHORT {
+            let keep = REASON_SHORT - 3;
+            let mut cut: String = line.chars().take(keep).collect();
+            if line.chars().nth(keep).is_some_and(|c| !c.is_whitespace())
+                && let Some(i) = cut.rfind(char::is_whitespace)
+                && i + 16 >= cut.len()
+            {
+                cut.truncate(i);
+            }
+            let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || ",;:".contains(c));
+            format!("{cut}...")
+        } else {
+            line.to_string()
+        };
+        match &self.app {
+            Some(a) => format!("{a}: {r}"),
+            None => r,
+        }
+    }
+}
+
+/// Why the launch failed, for the footer, the row's hint and the log:
+/// one `fail` as Issei said it (`the launch failed: api: <reason>`);
+/// several, each with its app, its reason cut (`2 apps failed: acme-api:
+/// <reason>; api-vscode: <reason>`). The whole reasons and each app's
+/// lines are in the row's detail.
+pub fn launch_failed(fails: &[AppFail]) -> String {
+    if let [one] = fails {
+        return format!("the launch failed: {}", one.why());
+    }
+    let each: Vec<String> = fails.iter().map(AppFail::short).collect();
+    if fails.iter().all(|f| f.app.is_some()) {
+        format!("{} apps failed: {}", fails.len(), each.join("; "))
+    } else {
+        format!("the launch failed: {}", each.join("; "))
+    }
 }
 
 /// `fail`'s `tail` as Pluck keeps it: the strings of the array (anything
@@ -393,15 +453,11 @@ pub fn event(line: &str) -> Option<Event> {
             app: r.app.unwrap_or_default(),
             reason: r.reason.unwrap_or_default(),
         },
-        "fail" => Event::LaunchFail {
-            why: match (r.app, r.reason) {
-                (Some(a), Some(why)) => format!("{a}: {why}"),
-                (None, Some(why)) => why,
-                (Some(a), None) => a,
-                (None, None) => "failed".into(),
-            },
+        "fail" => Event::LaunchFail(AppFail {
+            app: r.app,
+            reason: r.reason.unwrap_or_else(|| "failed".into()),
             tail: tail_lines(r.tail),
-        },
+        }),
         "down" => Event::Down,
         "output" => Event::Output(r.app),
         _ => Event::Other,
@@ -463,7 +519,7 @@ impl Heard {
                 self.failed.insert(app, reason);
                 Some(line)
             }
-            Event::LaunchFail { why, .. } => Some(format!("{}: {why}", tab_title(name))),
+            Event::LaunchFail(f) => Some(format!("{}: {}", tab_title(name), f.why())),
             Event::Down | Event::Output(_) | Event::Other => None,
         }
     }
@@ -539,11 +595,11 @@ pub enum Said {
     /// The launch is over (`down`, or its pane gone or a shell).
     Over,
     /// The flow ended, or stopped waiting, without Kludge (or the launch
-    /// failed): why, the app's last lines (`fail`'s `tail`), and whether
-    /// the launch is over too.
+    /// failed): why, each `fail` with its app's last lines (none when
+    /// Issei said none), and whether the launch is over too.
     Failed {
         why: String,
-        tail: Vec<String>,
+        fails: Vec<AppFail>,
         over: bool,
     },
 }
@@ -623,8 +679,9 @@ struct Tail<'a> {
     pane: u64,
     said: &'a dyn Fn(Said),
     heard: Heard,
-    /// The last `fail`: its reason and tail.
-    fail: Option<(String, Vec<String>)>,
+    /// Each `fail`, in the order said (one per app: a second for an app
+    /// replaces its first).
+    fails: Vec<AppFail>,
     down: bool,
     /// When Issei last said something new (`Heard::news`).
     news: Instant,
@@ -652,7 +709,16 @@ impl Tail<'_> {
             }
             match &ev {
                 Event::Down => self.down = true,
-                Event::LaunchFail { why, tail } => self.fail = Some((why.clone(), tail.clone())),
+                Event::LaunchFail(f) => {
+                    match self
+                        .fails
+                        .iter_mut()
+                        .find(|g| g.app.is_some() && g.app == f.app)
+                    {
+                        Some(g) => *g = f.clone(),
+                        None => self.fails.push(f.clone()),
+                    }
+                }
                 _ => {}
             }
             if let Some(l) = self.heard.take(&self.job.name, ev) {
@@ -747,16 +813,19 @@ impl Tail<'_> {
         }
     }
 
-    /// Say why the flow failed: the footer, the row, the log.
-    fn failed(&mut self, why: String, tail: Vec<String>, over: bool) {
+    /// Say why the flow failed: the footer, the row, the log (the
+    /// number of lines, never the lines).
+    fn failed(&mut self, why: String, fails: Vec<AppFail>, over: bool) {
         self.told = true;
-        let lines = match tail.len() {
-            0 => String::new(),
-            1 => " (its last line is in the row's details)".into(),
-            n => format!(" (its last {n} lines are in the row's details)"),
+        let n: usize = fails.iter().map(|f| f.tail.len()).sum();
+        let lines = match (fails.len(), n) {
+            (_, 0) => String::new(),
+            (1, 1) => " (its last line is in the row's details)".into(),
+            (1, n) => format!(" (its last {n} lines are in the row's details)"),
+            _ => format!(" ({n} lines of theirs are in the row's details)"),
         };
         say!("issei: {}: {why}{lines}", self.title());
-        (self.said)(Said::Failed { why, tail, over });
+        (self.said)(Said::Failed { why, fails, over });
     }
 
     /// The launch is over (or let go): what is left to say. A `fail` is
@@ -776,8 +845,9 @@ impl Tail<'_> {
         if how != End::Longest {
             (self.said)(Said::Over);
         }
-        if let Some((why, tail)) = self.fail.take() {
-            self.failed(format!("the launch failed: {why}"), tail, true);
+        if !self.fails.is_empty() {
+            let fails = std::mem::take(&mut self.fails);
+            self.failed(launch_failed(&fails), fails, true);
             return;
         }
         if self.heard.kludge || self.told || how == End::Longest {
@@ -800,9 +870,9 @@ impl Tail<'_> {
     }
 }
 
-/// The worker (module docs): opens the tab, closes a leftover pane of
-/// an earlier one (`Job::leftover`), tails the events, opens Kludge once,
-/// says what it waits for and stops waiting after `quiet` with nothing
+/// The worker (module docs): opens the tab, closes the panes of its
+/// name with no launch in them (`leftovers`), tails the events, opens
+/// Kludge once, says what it waits for and stops waiting after `quiet` with nothing
 /// new, says why when the flow ends without Kludge, and removes the
 /// events file when the launch ends, once read to the end. `alive`: how
 /// often `ply ls` is asked whether the launch is still in its tab.
@@ -826,11 +896,16 @@ pub fn run(
         }
     };
     said(Said::Started(started.clone()));
-    // The new tab is open: the leftover goes, so one tab is left (closed
-    // after, never before: the leftover may be its session's last pane).
-    if let Some(p) = job.leftover.filter(|&p| p != started.pane) {
-        say!("issei: {title}: pane {p} is a shell left where a launch ended; closing it");
-        ply::close(ply, log, SESSION, p, &title, true);
+    // The new tab is open: any other pane of its name with no launch in
+    // it goes, so one tab is left. Read now, not before the run: a saved
+    // session is listed not live until `ply run` revives it, its tab 0 a
+    // shell under this name. Closed after, never before: a leftover may
+    // be its session's last pane.
+    if let Ok(all) = ply::list(ply, log) {
+        for p in leftovers(&all, &title, started.pane) {
+            say!("issei: {title}: pane {p} has this tab's name but no launch in it; closing it");
+            ply::close(ply, log, SESSION, p, &title, true);
+        }
     }
     let mut t = Tail {
         ply,
@@ -839,7 +914,7 @@ pub fn run(
         pane: started.pane,
         said,
         heard: Heard::default(),
-        fail: None,
+        fails: Vec::new(),
         down: false,
         news: Instant::now(),
         waiting: None,
@@ -904,6 +979,20 @@ pub fn found(sessions: &[ply::Session], name: &str) -> Found {
         left.get_or_insert(p.id);
     }
     left.map_or(Found::None, Found::Leftover)
+}
+
+/// The panes to close once the launch's tab is open (`opened`, `ply
+/// run`'s answer): every other pane of live session `debug` named
+/// `title` that is no launch (`is_launch`). Covers a shell left in a
+/// live session's last slot and the tab 0 Ply brings back with a saved
+/// session (`ply run --new` revives it: a fresh shell under the old
+/// name). Never the pane just opened, a pane of another name, or one
+/// whose process Ply could not name.
+pub fn leftovers(sessions: &[ply::Session], title: &str, opened: u64) -> Vec<u64> {
+    debug_panes(sessions, title)
+        .filter(|p| p.id != opened && !is_launch(p))
+        .map(|p| p.id)
+        .collect()
 }
 
 /// The debug tab already running for `name` in `ply ls` (its Issei pane).
@@ -1248,7 +1337,7 @@ impl super::IsseiSource {
         let env = vec![("PATH".to_string(), self.launch_path())];
         let by_hand = by_hand(&cwd, &issei);
         let issei = ply::with_pane_env(issei, &ply::pane_vars());
-        let mut job = Job {
+        let job = Job {
             name: name.clone(),
             cwd,
             issei,
@@ -1256,7 +1345,6 @@ impl super::IsseiSource {
             env,
             events,
             by_hand,
-            leftover: None,
         };
         self.prod_ok = None;
         self.armed.clear();
@@ -1280,8 +1368,8 @@ impl super::IsseiSource {
             };
             // A tab of this launch already there: go to it (two would
             // fight over the same ports). One whose launch ended (a shell
-            // in its slot) is not it: a new launch starts, and the
-            // leftover is closed once the new tab is open.
+            // in its slot) is not it: a new launch starts, and the worker
+            // closes the leftover once the new tab is open (`leftovers`).
             if let Ok(all) = ply::list(&*ply, TOOL.log) {
                 match found(&all, &name) {
                     Found::Running(pane) => {
@@ -1300,7 +1388,6 @@ impl super::IsseiSource {
                         say!(
                             "issei: {title}: pane {pane} has that name but its launch has ended; starting a new one"
                         );
-                        job.leftover = Some(pane);
                     }
                     Found::None => {}
                 }
@@ -1330,9 +1417,9 @@ impl super::IsseiSource {
                         title: title.clone(),
                         note: Note::Says(n),
                     },
-                    Said::Failed { why, tail, over } => Payload::DebugNote {
+                    Said::Failed { why, fails, over } => Payload::DebugNote {
                         title: title.clone(),
-                        note: Note::Failed { why, tail, over },
+                        note: Note::Failed { why, fails, over },
                     },
                 })
             });
@@ -1462,7 +1549,6 @@ mod tests {
             by_hand:
                 "cd /Users/me/src/demo-shop && /x/issei launch demo-shop --env local --mode debug"
                     .into(),
-            leftover: None,
         }
     }
 
@@ -1696,34 +1782,45 @@ mod tests {
         let with = r#"{"type":"fail","app":"acme-worker","reason":"no venv at .venv","tail":["Traceback (most recent call last):","\u001b[31mModuleNotFoundError: No module named 'acme'\u001b[0m","DATABASE_URL=********"]}"#;
         assert_eq!(
             event(with),
-            Some(Event::LaunchFail {
-                why: "acme-worker: no venv at .venv".into(),
+            Some(Event::LaunchFail(AppFail {
+                app: Some("acme-worker".into()),
+                reason: "no venv at .venv".into(),
                 tail: vec![
                     "Traceback (most recent call last):".into(),
                     "ModuleNotFoundError: No module named 'acme'".into(),
                     "DATABASE_URL=********".into(),
                 ],
-            })
+            }))
         );
         let without = r#"{"type":"fail","app":"acme-worker","reason":"no venv at .venv"}"#;
         assert_eq!(
             event(without),
-            Some(Event::LaunchFail {
-                why: "acme-worker: no venv at .venv".into(),
+            Some(Event::LaunchFail(AppFail {
+                app: Some("acme-worker".into()),
+                reason: "no venv at .venv".into(),
                 tail: Vec::new(),
-            })
+            }))
         );
+        let Some(Event::LaunchFail(f)) = event(without) else {
+            panic!()
+        };
+        assert_eq!(f.why(), "acme-worker: no venv at .venv");
         let odd = r#"{"type":"fail","reason":"pre-flight failed","tail":"not a list"}"#;
         assert_eq!(
             event(odd),
-            Some(Event::LaunchFail {
-                why: "pre-flight failed".into(),
+            Some(Event::LaunchFail(AppFail {
+                app: None,
+                reason: "pre-flight failed".into(),
                 tail: Vec::new(),
-            })
+            }))
         );
+        let Some(Event::LaunchFail(f)) = event(odd) else {
+            panic!()
+        };
+        assert_eq!(f.why(), "pre-flight failed", "no app: the reason alone");
         let many: Vec<String> = (0..25).map(|i| format!("line {i}")).collect();
         let long = serde_json::json!({"type": "fail", "reason": "x", "tail": many}).to_string();
-        let Some(Event::LaunchFail { tail, .. }) = event(&long) else {
+        let Some(Event::LaunchFail(AppFail { tail, .. })) = event(&long) else {
             panic!()
         };
         assert_eq!(tail.len(), TAIL_MAX);
@@ -1789,8 +1886,69 @@ mod tests {
         assert!(is_launch(&pane("", false)), "unknown is never ended");
     }
 
-    /// A fake Ply whose `ls` first appends `lines` to the events file,
-    /// once: what Issei wrote just before its pane went.
+    /// After the new tab (pane 1) opened: what is closed is every other
+    /// pane of its name in session `debug` with no launch in it.
+    #[test]
+    fn the_panes_closed_after_the_new_tab_are_its_names_with_no_launch() {
+        let all = ply::sessions(LS_LEFTOVER).unwrap();
+        assert_eq!(
+            leftovers(&all, "debug: demo-shop", 1),
+            [12],
+            "live leftover"
+        );
+        assert_eq!(
+            leftovers(&all, "debug: demo-shop", 12),
+            Vec::<u64>::new(),
+            "never the pane just opened"
+        );
+        let ls = include_str!("../testdata/ply-3.5-spec-ls-debug.json");
+        let all = ply::sessions(ls).unwrap();
+        assert_eq!(
+            leftovers(&all, "debug: demo-shop", 1),
+            Vec::<u64>::new(),
+            "a running launch, Kludge beside it"
+        );
+        assert_eq!(
+            leftovers(&all, "debug: other", 1),
+            Vec::<u64>::new(),
+            "a pane of that name in another session"
+        );
+        let pane = |id: u64, name: &str, process: &str, idle: bool| serde_json::json!({"id": id, "name": name, "process": process, "idle": idle});
+        let t = "debug: demo-shop";
+        let revived = serde_json::json!([{
+            "name": "debug", "live": true,
+            "tabs": [
+                {"index": 0, "panes": [pane(17, t, "zsh", true)]},
+                {"index": 1, "panes": [
+                    pane(1, t, "issei", false),
+                    pane(23, "kludge: demo-shop", "zsh", true),
+                ]},
+                {"index": 2, "panes": [
+                    pane(20, t, "", false),
+                    pane(21, t, "ply", false),
+                    pane(22, t, "-bash", false),
+                ]},
+            ]
+        }]);
+        let all = ply::sessions(&revived.to_string()).unwrap();
+        assert_eq!(
+            leftovers(&all, t, 1),
+            [17, 21, 22],
+            "not the launch, another name or an unknown process"
+        );
+        // Saved (not live): nothing is closed, nothing can be.
+        let saved = revived
+            .to_string()
+            .replace("\"live\":true", "\"live\":false");
+        assert_eq!(
+            leftovers(&ply::sessions(&saved).unwrap(), t, 1),
+            Vec::<u64>::new()
+        );
+    }
+
+    /// A fake Ply whose first `ls` of the tailing (past the one the
+    /// worker makes once the tab is open, `leftovers`) appends `lines` to
+    /// the events file, once: what Issei wrote just before its pane went.
     struct WritesOnLs {
         ply: ply::tests::FakePly,
         events: PathBuf,
@@ -1807,7 +1965,9 @@ mod tests {
             Option<i32>,
             Result<crate::command::Output, crate::command::Failure>,
         ) {
+            let listed = self.ply.calls().iter().filter(|c| c[0] == "ls").count();
             if args.first().is_some_and(|a| a == "ls")
+                && listed >= 1
                 && let Some(l) = self.lines.lock().unwrap().take()
             {
                 let mut f = std::fs::OpenOptions::new()
@@ -1891,7 +2051,11 @@ mod tests {
             said.last(),
             Some(&Said::Failed {
                 why: "the launch failed: api: no venv at api/.venv".into(),
-                tail: vec!["uv: no interpreter".into()],
+                fails: vec![AppFail {
+                    app: Some("api".into()),
+                    reason: "no venv at api/.venv".into(),
+                    tail: vec!["uv: no interpreter".into()],
+                }],
                 over: true,
             }),
             "{said:?}"
@@ -1903,6 +2067,113 @@ mod tests {
         );
     }
 
+    /// Three apps' `fail`s, as Issei words them (two apps with no venv
+    /// was the rehearsal): long, short, a path.
+    const FAILS: [(&str, &str); 3] = [
+        (
+            "acme-api",
+            "exited with code 1 before it was ready; python could not import a package (ModuleNotFoundError: No module named 'fastapi'): no venv; python resolves to /usr/bin/python3",
+        ),
+        ("api-vscode", "no venv"),
+        (
+            "acme-worker",
+            "pre-flight: /Users/me/src/acme/acme-worker/.venv does not exist",
+        ),
+    ];
+
+    /// The first `n` of `FAILS` as events (each with two lines of `tail`
+    /// when `tail`), then `down`.
+    fn fail_events(n: usize, tail: bool) -> &'static str {
+        let mut ev = String::from(
+            "{\"type\":\"planned\",\"apps\":[{\"app\":\"acme-api\",\"mode\":\"debug\",\"adapter\":\"debugpy\"}]}\n",
+        );
+        for (app, reason) in &FAILS[..n] {
+            let mut f = serde_json::json!({"type": "fail", "app": app, "reason": reason});
+            if tail {
+                f["tail"] = serde_json::json!([format!("{app} line 1"), "TOKEN=********"]);
+            }
+            ev.push_str(&format!("{f}\n"));
+        }
+        ev.push_str("{\"type\":\"down\"}\n");
+        Box::leak(ev.into_boxed_str())
+    }
+
+    #[test]
+    fn one_two_or_three_apps_failed_each_is_named_in_the_reason() {
+        let one = "the launch failed: acme-api: exited with code 1 before it was ready; python could not import a package (ModuleNotFoundError: No module named 'fastapi'): no venv; python resolves to /usr/bin/python3";
+        let two = "2 apps failed: acme-api: exited with code 1 before it was ready...; api-vscode: no venv";
+        let three = "3 apps failed: acme-api: exited with code 1 before it was ready...; api-vscode: no venv; acme-worker: pre-flight: /Users/me/src/acme/acme-worker/.v...";
+        for (n, want) in [(1, one), (2, two), (3, three)] {
+            for tail in [true, false] {
+                let (said, gone) = run_to_end(&format!("fails-{n}-{tail}"), fail_events(n, tail));
+                assert!(gone);
+                let Some(Said::Failed { why, fails, over }) = said.last() else {
+                    panic!("{said:?}")
+                };
+                assert_eq!(why, want, "{n} {tail}");
+                assert!(over);
+                assert_eq!(fails.len(), n, "every fail is kept, app by app");
+                for (f, (app, reason)) in fails.iter().zip(FAILS) {
+                    assert_eq!(f.app.as_deref(), Some(app));
+                    assert_eq!(f.reason, reason, "the whole reason, for the detail");
+                    assert_eq!(f.tail.len(), if tail { 2 } else { 0 });
+                }
+                // Each app was said as its `fail` came.
+                for (app, _) in &FAILS[..n] {
+                    let start = format!("debug: demo-shop: {app}: ");
+                    assert!(
+                        said.iter()
+                            .any(|s| matches!(s, Said::Line(l) if l.starts_with(&start))),
+                        "{said:?}"
+                    );
+                }
+                let lines = match (n, tail) {
+                    (_, false) => String::new(),
+                    (1, true) => " (its last 2 lines are in the row's details)".into(),
+                    (n, true) => format!(" ({} lines of theirs are in the row's details)", 2 * n),
+                };
+                assert!(
+                    crate::brand::said()
+                        .contains(&format!("issei: debug: demo-shop: {want}{lines}")),
+                    "{n} {tail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_fail_of_one_app_replaces_its_first_and_one_without_an_app_is_kept() {
+        let fail = |app: Option<&str>, reason: &str| AppFail {
+            app: app.map(str::to_string),
+            reason: reason.into(),
+            tail: Vec::new(),
+        };
+        assert_eq!(
+            launch_failed(&[
+                fail(None, "pre-flight failed"),
+                fail(Some("api"), "no venv")
+            ]),
+            "the launch failed: pre-flight failed; api: no venv",
+            "not all of them apps"
+        );
+        let (said, _) = run_to_end(
+            "fails-again",
+            "{\"type\":\"fail\",\"app\":\"api\",\"reason\":\"first\"}\n\
+             {\"type\":\"fail\",\"app\":\"web\",\"reason\":\"no venv\"}\n\
+             {\"type\":\"fail\",\"app\":\"api\",\"reason\":\"second\"}\n",
+        );
+        let Some(Said::Failed { why, .. }) = said.last() else {
+            panic!("{said:?}")
+        };
+        assert_eq!(why, "2 apps failed: api: second; web: no venv");
+        // A path with no word to cut at is cut where it reaches the bound.
+        let long = fail(Some("a"), &format!("/{}", "x".repeat(80)));
+        assert_eq!(
+            launch_failed(&[long.clone(), long]),
+            format!("2 apps failed: a: /{x}...; a: /{x}...", x = "x".repeat(44))
+        );
+    }
+
     #[test]
     fn a_tab_gone_with_nothing_said_tells_the_command_to_run_by_hand() {
         let (said, gone) = run_to_end("silent", "");
@@ -1911,7 +2182,7 @@ mod tests {
             said.last(),
             Some(&Said::Failed {
                 why: "the launch ended without saying why; run it in a terminal: cd /Users/me/src/demo-shop && /x/issei launch demo-shop --env local --mode debug".into(),
-                tail: Vec::new(),
+                fails: Vec::new(),
                 over: true,
             })
         );

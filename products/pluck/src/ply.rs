@@ -1396,6 +1396,9 @@ pub(crate) mod tests {
         /// first first, each once; then it starts. Below 3.3.0 `--at` is
         /// a usage error (exit 2), as it is to such a Ply.
         pub at_errs: Mutex<Vec<&'static str>>,
+        /// What `ls --json` prints once a `run` has gone (None: `ls`
+        /// throughout): a session Ply brought back from disk for it.
+        pub ls_after_run: Mutex<Option<String>>,
         pub calls: Mutex<Vec<Vec<String>>>,
         pub envs: Mutex<Vec<Vec<(String, String)>>>,
     }
@@ -1413,6 +1416,7 @@ pub(crate) mod tests {
                 close_err: None,
                 focus_err: None,
                 at_errs: Mutex::new(Vec::new()),
+                ls_after_run: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 envs: Mutex::new(Vec::new()),
             }
@@ -1445,15 +1449,17 @@ pub(crate) mod tests {
             match args.first().map(String::as_str) {
                 Some("--version") => ok(self.version),
                 Some("ls") => {
+                    let ran = self.calls.lock().unwrap().iter().any(|c| c[0] == "run");
+                    let after = self.ls_after_run.lock().unwrap().clone().filter(|_| ran);
                     let text = if args.get(1).is_some_and(|a| a == "--json") {
-                        &self.ls
+                        after.unwrap_or_else(|| self.ls.clone())
                     } else {
-                        &self.plain
+                        self.plain.clone()
                     };
                     (
                         Some(0),
                         Ok(Output {
-                            text: text.clone(),
+                            text,
                             truncated: false,
                             stderr: self.ls_stderr.clone(),
                         }),

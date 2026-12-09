@@ -2018,15 +2018,19 @@ older one the footer names what needs updating (`Debug needs Kludge
 - **When it cannot go on** (3.47.0). The footer, the row (`failed`, the
   reason as its hint) and the log say why: `the launch failed: <Issei's
   reason>`. With Issei 4.2.0 the app's last output lines come with it,
-  masked by Issei: `Enter` on the row shows them. A launch that ends, or
+  masked by Issei: `Enter` on the row shows them. When several apps
+  fail, each is named: `2 apps failed: acme-api: <reason>; api-vscode:
+  <reason>` (long reasons cut), and `Enter` on the row shows each app's
+  whole reason and its lines, app by app. A launch that ends, or
   whose tab goes, without saying anything reads `the launch ended without
   saying why; run it in a terminal: cd <root> && issei launch ...`.
 - **Already running.** A `debug: <name>` tab in the `debug` session is
   gone to (`ply focus-pane`), never started twice (the ports would
   clash). The tab is also a **Running in Ply** row (`Ctrl+g`, `Ctrl+k`).
   A pane of that name with only a shell in it (Ply keeps the session's
-  last pane when Issei ends) is not running: a new launch starts, and
-  that pane is closed (3.47.0).
+  last pane when Issei ends, or brings it back with a saved session) is
+  not running: a new launch starts, and that pane is closed once the new
+  tab is open, so one tab is left (3.47.0).
 - **Inside Kludge** (Kludge 8.0.0): one workspace per app, attached;
   `<leader> w 1..9` switches workspace; `<leader> d d` turns a debugger
   off or on; a stop switches to that workspace, and `<leader> d g` goes

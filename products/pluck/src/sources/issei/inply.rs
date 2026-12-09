@@ -23,10 +23,12 @@
 //! A debug tab's row (3.47.0) also carries what its worker says
 //! (`Note`): what it waits for, as the tag while it runs, and why the
 //! flow failed, as the hint, with the app's last lines (Issei's `fail`
-//! `tail`, masked by Issei) in its detail.
+//! `tail`, masked by Issei) in its detail; with several apps failed,
+//! the detail has each app's whole reason and lines, app by app.
 
 use std::time::{Duration, Instant};
 
+use super::debug::AppFail;
 use crate::ply::{self, PaneState};
 use crate::sources::cli::took;
 
@@ -60,8 +62,9 @@ pub struct PlyRun {
     /// Its debug worker saw the launch end (`down`, or its pane gone or
     /// a shell): over, whatever `ls` says of the pane.
     pub over: bool,
-    /// The app's last lines that Issei sent with the failure, as sent.
-    pub tail: Vec<String>,
+    /// Each `fail` Issei sent: its app, whole reason and last lines, as
+    /// sent.
+    pub fails: Vec<AppFail>,
 }
 
 /// What a debug tab's worker says of its row.
@@ -71,11 +74,12 @@ pub enum Note {
     Says(Option<String>),
     /// The launch is over (`down` read, or its pane gone or a shell).
     Over,
-    /// Why the flow failed, and the app's last lines; `over`: the
-    /// launch has ended too (else it runs on, without Kludge).
+    /// Why the flow failed (`debug::launch_failed` for `fail`s), and
+    /// each `fail` with its app's last lines; `over`: the launch has
+    /// ended too (else it runs on, without Kludge).
     Failed {
         why: String,
-        tail: Vec<String>,
+        fails: Vec<AppFail>,
         over: bool,
     },
 }
@@ -86,15 +90,18 @@ impl Note {
         match self {
             Note::Says(n) => n.as_ref().map(|n| format!("{title}: {n}")),
             Note::Over => None,
-            Note::Failed { why, tail, .. } if tail.is_empty() => Some(format!("{title}: {why}")),
-            Note::Failed { why, tail, .. } => Some(format!(
-                "{title}: {why} (its last {}: Enter on its row under Running in Ply)",
-                if tail.len() == 1 {
-                    "line".to_string()
-                } else {
-                    format!("{} lines", tail.len())
-                }
-            )),
+            Note::Failed { why, fails, .. } => {
+                let n: usize = fails.iter().map(|f| f.tail.len()).sum();
+                let whose = match (fails.len(), n) {
+                    (_, 0) => return Some(format!("{title}: {why}")),
+                    (1, 1) => "its last line".to_string(),
+                    (1, n) => format!("its last {n} lines"),
+                    _ => "their last lines".to_string(),
+                };
+                Some(format!(
+                    "{title}: {why} ({whose}: Enter on its row under Running in Ply)"
+                ))
+            }
         }
     }
 }
@@ -113,7 +120,7 @@ impl PlyRun {
             note: None,
             failed: None,
             over: false,
-            tail: Vec::new(),
+            fails: Vec::new(),
         }
     }
 
@@ -125,10 +132,10 @@ impl PlyRun {
                 self.note = None;
                 self.over = true;
             }
-            Note::Failed { why, tail, over } => {
+            Note::Failed { why, fails, over } => {
                 self.note = None;
                 self.failed = Some(why);
-                self.tail = tail;
+                self.fails = fails;
                 self.over |= over;
             }
         }
@@ -245,10 +252,30 @@ impl PlyRun {
         if let Some(why) = &self.failed {
             t.push_str(&format!("\nDebug failed: {why}\n"));
         }
-        if !self.tail.is_empty() {
-            t.push_str("\nIts last lines, as Issei sent them (secrets masked):\n");
-            for l in &self.tail {
-                t.push_str(&format!("  {l}\n"));
+        match self.fails.as_slice() {
+            [] => {}
+            [one] => {
+                if !one.tail.is_empty() {
+                    t.push_str("\nIts last lines, as Issei sent them (secrets masked):\n");
+                    for l in &one.tail {
+                        t.push_str(&format!("  {l}\n"));
+                    }
+                }
+            }
+            many => {
+                t.push_str(&format!(
+                    "\n{} failures, app by app, with the last lines Issei sent (secrets masked):\n",
+                    many.len()
+                ));
+                for f in many {
+                    t.push_str(&format!("\n{}\n", f.why()));
+                    if f.tail.is_empty() {
+                        t.push_str("  (no lines sent)\n");
+                    }
+                    for l in &f.tail {
+                        t.push_str(&format!("  {l}\n"));
+                    }
+                }
             }
         }
         t
@@ -339,7 +366,7 @@ mod tests {
         // Kludge not opened: the launch runs on.
         r.noted(Note::Failed {
             why: "Kludge not opened: no debugger is listening".into(),
-            tail: Vec::new(),
+            fails: Vec::new(),
             over: false,
         });
         assert_eq!(r.tag(), "running, Kludge not opened");
@@ -347,7 +374,11 @@ mod tests {
         // The launch failed, its last lines with it.
         let failed = Note::Failed {
             why: "the launch failed: acme-worker: no venv".into(),
-            tail: vec!["Traceback".into(), "TOKEN=********".into()],
+            fails: vec![fail(
+                "acme-worker",
+                "no venv",
+                &["Traceback", "TOKEN=********"],
+            )],
             over: true,
         };
         assert_eq!(
@@ -369,5 +400,95 @@ mod tests {
         ended.noted(Note::Over);
         assert_eq!(ended.tag(), "ended");
         assert_eq!(Note::Over.footer("debug: b"), None);
+    }
+
+    fn fail(app: &str, reason: &str, tail: &[&str]) -> AppFail {
+        AppFail {
+            app: Some(app.into()),
+            reason: reason.into(),
+            tail: tail.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    /// One, two and three apps failed, with and without their lines: the
+    /// footer and hint say `debug::launch_failed`'s line, the detail has
+    /// each app's whole reason and its lines, app by app.
+    #[test]
+    fn several_apps_failed_are_in_the_detail_app_by_app() {
+        let started = ply::Started {
+            pane: 4,
+            session: "debug".into(),
+            tab: 0,
+        };
+        let long = "exited with code 1 before it was ready; python could not import a package (ModuleNotFoundError: No module named 'fastapi'): no venv";
+        let all = [
+            ("acme-api", long),
+            ("api-vscode", "no venv"),
+            ("acme-worker", "pre-flight: no .venv"),
+        ];
+        for n in 1..=3 {
+            for tail in [true, false] {
+                let fails: Vec<AppFail> = all[..n]
+                    .iter()
+                    .map(|(a, r)| {
+                        let line = format!("{a} line 1");
+                        let lines: &[&str] = if tail {
+                            &[&line, "TOKEN=********"]
+                        } else {
+                            &[]
+                        };
+                        fail(a, r, lines)
+                    })
+                    .collect();
+                let why = super::super::debug::launch_failed(&fails);
+                let note = Note::Failed {
+                    why: why.clone(),
+                    fails,
+                    over: true,
+                };
+                let footer = note.footer("debug: acme").unwrap();
+                let after = match (n, tail) {
+                    (_, false) => String::new(),
+                    (1, true) => {
+                        " (its last 2 lines: Enter on its row under Running in Ply)".into()
+                    }
+                    _ => " (their last lines: Enter on its row under Running in Ply)".into(),
+                };
+                assert_eq!(footer, format!("debug: acme: {why}{after}"), "{n} {tail}");
+                for (a, _) in &all[..n] {
+                    assert!(footer.contains(&format!("{a}: ")), "{a} named: {footer}");
+                }
+                let mut r = PlyRun::new("debug: acme".into(), &started);
+                r.noted(note);
+                assert_eq!(r.hint(), why);
+                assert_eq!(r.tag(), "failed");
+                let t = r.text(true);
+                assert!(t.contains(&format!("\nDebug failed: {why}\n")), "{t}");
+                if n == 1 {
+                    assert_eq!(
+                        t.contains(
+                            "\nIts last lines, as Issei sent them (secrets masked):\n  acme-api line 1\n  TOKEN=********\n"
+                        ),
+                        tail,
+                        "{t}"
+                    );
+                    continue;
+                }
+                assert!(
+                    t.contains(&format!(
+                        "\n{n} failures, app by app, with the last lines Issei sent (secrets masked):\n"
+                    )),
+                    "{t}"
+                );
+                for (a, reason) in &all[..n] {
+                    let group = if tail {
+                        format!("\n{a}: {reason}\n  {a} line 1\n  TOKEN=********\n")
+                    } else {
+                        format!("\n{a}: {reason}\n  (no lines sent)\n")
+                    };
+                    assert!(t.contains(&group), "{a}, the whole reason: {t}");
+                }
+            }
+        }
     }
 }

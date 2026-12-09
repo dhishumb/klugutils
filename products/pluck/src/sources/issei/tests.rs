@@ -5095,6 +5095,56 @@ fn a_fail_ends_the_debug_flow_with_its_reason_and_its_last_lines_in_the_panel() 
     }
 }
 
+/// The rehearsal: two apps with no venv, each a `fail` in one launch.
+#[test]
+fn two_apps_failed_are_both_in_the_footer_the_hint_and_the_detail() {
+    let (mut k, _f, p) = debug_source(
+        "issei 4.2.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "fails-two",
+    );
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    let api = r#"{"type":"fail","app":"api","reason":"no venv at /Users/me/src/demo-shop/api/.venv; run uv sync in api, or name one: issei app set demo-shop api --venv <path>","tail":["error: No virtual environment found","TOKEN=********"]}"#;
+    let web = r#"{"type":"fail","app":"web","reason":"no venv"}"#;
+    issei_writes(
+        &events,
+        &format!("{PLANNED_SHOP}\n{api}\n{web}\n{{\"type\":\"down\"}}\n"),
+    );
+    let seen = footer_until(&mut k, "apps failed");
+    let why = "2 apps failed: api: no venv at /Users/me/src/demo-shop/api/.venv...; web: no venv";
+    assert!(
+        seen.contains(&format!(
+            "debug: demo-shop: {why} (their last lines: Enter on its row under Running in Ply)"
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("debug: demo-shop: api: no venv"))
+    );
+    assert!(seen.iter().any(|s| s == "debug: demo-shop: web: no venv"));
+    file_goes(&events);
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.failed.is_some());
+    assert_eq!(row.tag(), "failed");
+    assert_eq!(row.hint(), why);
+    let d = ply_row_detail(&mut k, "debug: demo-shop");
+    assert!(d.contains(&format!("Debug failed: {why}\n")), "{d}");
+    assert!(
+        d.contains(
+            "\napi: no venv at /Users/me/src/demo-shop/api/.venv; run uv sync in api, or name one: issei app set demo-shop api --venv <path>\n  error: No virtual environment found\n  TOKEN=********\n"
+        ),
+        "{d}"
+    );
+    assert!(d.contains("\nweb: no venv\n  (no lines sent)\n"), "{d}");
+    assert!(crate::brand::said().contains(&format!(
+        "issei: debug: demo-shop: {why} (2 lines of theirs are in the row's details)"
+    )));
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
 #[test]
 fn a_debug_tab_gone_with_nothing_said_says_so_with_the_command() {
     let (mut k, _f, p) = debug_source(
@@ -5260,6 +5310,11 @@ fn a_shell_left_under_the_debug_tabs_name_starts_a_new_launch_and_is_closed() {
         .unwrap();
     let closed = calls.iter().position(|c| *c == close).unwrap();
     assert!(opened < closed, "the new tab first, then the leftover goes");
+    assert_eq!(
+        calls.iter().filter(|c| c[0] == "close-pane").count(),
+        1,
+        "closed once: {calls:?}"
+    );
     assert!(
         calls.iter().all(|c| c[0] != "focus-pane"),
         "a shell is not gone to"
@@ -5271,6 +5326,58 @@ fn a_shell_left_under_the_debug_tabs_name_starts_a_new_launch_and_is_closed() {
     );
     assert!(crate::brand::said().contains(
         "issei: debug: demo-shop: pane 12 has that name but its launch has ended; starting a new one"
+    ));
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// The debug session saved, not live: Ply saves a session when its last
+/// pane closes.
+const PLY_LS_SAVED: &str = r#"[{"last_used":1762900000,"live":false,"name":"debug","tabs":[{"active":true,"index":0,"name":"debug: demo-shop","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":5,"idle":false,"index":1,"name":"debug: demo-shop","process":"","title":""}]}],"windows_open":0}]"#;
+
+/// What `ply run debug --new --tab` left: Ply brought the saved session
+/// back, its tab 0 a fresh shell under the old name (pane 17), and the
+/// launch in tab 1 (pane 1, `ply run`'s answer).
+const PLY_LS_REVIVED: &str = r#"[{"last_used":1762900100,"live":true,"name":"debug","tabs":[{"active":false,"index":0,"name":"debug: demo-shop","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":17,"idle":true,"index":1,"name":"debug: demo-shop","process":"zsh","title":""}]},{"active":true,"index":1,"name":"debug: demo-shop","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":1,"idle":false,"index":1,"name":"debug: demo-shop","process":"issei","title":""}]}],"windows_open":1}]"#;
+
+#[test]
+fn a_shell_ply_revives_under_the_debug_tabs_name_is_closed_after_the_new_tab() {
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS_SAVED,
+        "revived",
+    );
+    *p.ls_after_run.lock().unwrap() = Some(PLY_LS_REVIVED.into());
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    let close = crate::ply::close_args("debug", 17, "debug: demo-shop", true);
+    let t = Instant::now();
+    while !p.calls().contains(&close) {
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", p.calls());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let calls = p.calls();
+    let opened = calls
+        .iter()
+        .position(|c| c[0] == "run" && c.contains(&"--tiling".into()))
+        .unwrap();
+    let closed = calls.iter().position(|c| *c == close).unwrap();
+    assert!(
+        opened < closed,
+        "the new tab first, then the revived shell goes"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| c[0] == "close-pane").count(),
+        1,
+        "only the shell; never the launch just opened: {calls:?}"
+    );
+    assert!(calls.iter().all(|c| c[0] != "focus-pane"));
+    assert_eq!(calls.iter().filter(|c| c[0] == "run").count(), 1);
+    assert!(crate::brand::said().contains(
+        "issei: debug: demo-shop: pane 17 has this tab's name but no launch in it; closing it"
     ));
     issei_writes(&events, "{\"type\":\"down\"}\n");
     file_goes(&events);
