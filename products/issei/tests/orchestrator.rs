@@ -31,7 +31,8 @@ fn bin() -> String {
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 20000 + (std::process::id() % 20000) as u16;
+    // A stride per process so parallel test binaries do not overlap.
+    let base = 20000 + (std::process::id() % 200) as u16 * 50;
     loop {
         let port = base + NEXT.fetch_add(1, Ordering::SeqCst);
         let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
@@ -75,6 +76,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         notes: Vec::new(),
         mode: Mode::Run,
         debug_wait: false,
+        secret_keys: Vec::new(),
     }
 }
 
@@ -940,5 +942,274 @@ async fn an_ordered_run_starts_each_app_once_the_one_before_is_up() {
         ),
         "{evs:?}"
     );
+    sup.shutdown().await.unwrap();
+}
+
+/// `cfg` with the ordered run's task settle time.
+fn settle(secs: u64) -> Config {
+    let mut c = cfg(10, 2);
+    c.timeouts.task_settle_secs = secs;
+    c
+}
+
+/// The one line saying `id` is taken as a service, if any.
+fn taken(evs: &[RunEvent], id: &str) -> Option<String> {
+    evs.iter().find_map(|e| match e {
+        RunEvent::Output { app_id, line, .. }
+            if app_id.is_empty()
+                && line.starts_with(&format!("{id}: "))
+                && line.contains("treating it as a service") =>
+        {
+            Some(line.clone())
+        }
+        _ => None,
+    })
+}
+
+fn hang(id: &str, dir: &Path) -> AppLaunch {
+    app(id, AppRole::Task, None, &["hang".into()], dir)
+}
+
+/// The rehearsal's case: a profile's first app was guessed a task but
+/// never ends (a worker that serves). After the settle time it is taken
+/// as started: one line says so, it is `up`, the next app starts and
+/// the run is all up.
+#[tokio::test]
+async fn an_ordered_run_takes_a_task_that_keeps_running_as_a_service() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let mut p = plan(
+        vec![
+            hang("worker", work.path()),
+            listen("api", free_port(), 0, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    sup.launch(p, settle(1));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    let line = taken(&evs, "worker").unwrap_or_else(|| panic!("{evs:?}"));
+    assert_eq!(
+        line,
+        "worker: still running after 1s; treating it as a service (set its role with issei app set p worker --role service)"
+    );
+    let at =
+        |f: &dyn Fn(&RunEvent) -> bool| evs.iter().position(f).unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        at(&|e| matches!(e, RunEvent::Ready { app_id } if app_id == "worker"))
+            < at(&|e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "api"))
+    );
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Ready { app_id } if app_id == "api")
+    ));
+    assert!(!has(&evs, |e| matches!(e, RunEvent::Failed { .. })));
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    sup.shutdown().await.unwrap();
+}
+
+/// A task with a port of its own that it listens on is taken as
+/// started as soon as the port answers, long before the settle time.
+#[tokio::test]
+async fn an_ordered_run_takes_a_task_listening_on_its_port_as_started() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let port = free_port();
+    let worker = app(
+        "worker",
+        AppRole::Task,
+        Some(port),
+        &["listen".into(), port.to_string()],
+        work.path(),
+    );
+    assert_eq!(worker.ready, ReadyCheck::Exit0);
+    let mut p = plan(
+        vec![worker, listen("api", free_port(), 0, work.path())],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    // The settle time is far past `collect`'s 20 s: only the port can
+    // have done it.
+    sup.launch(p, settle(600));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    let line = taken(&evs, "worker").unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        line.starts_with(&format!("worker: listens on its port {port};")),
+        "{line}"
+    );
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    sup.shutdown().await.unwrap();
+}
+
+/// A real one-shot task (it ends within the settle time) still gates
+/// the next app until it exits; no line says anything about a service.
+/// In test mode a task is never taken as a service, however long.
+#[tokio::test]
+async fn a_one_shot_task_still_gates_the_next_app_and_test_mode_always_waits() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let mut p = plan(
+        vec![
+            exit("migrate", 0, 1200, work.path()),
+            listen("api", free_port(), 0, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    sup.launch(p, settle(5));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    let at =
+        |f: &dyn Fn(&RunEvent) -> bool| evs.iter().position(f).unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        at(&|e| matches!(e, RunEvent::Done { app_id } if app_id == "migrate"))
+            < at(&|e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "api"))
+    );
+    assert!(taken(&evs, "migrate").is_none(), "{evs:?}");
+    assert!(!has(
+        &evs,
+        |e| matches!(e, RunEvent::Ready { app_id } if app_id == "migrate")
+    ));
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+
+    // Test mode: a 2.5 s test task with a 1 s settle time is waited for.
+    let mut p = plan(
+        vec![
+            exit("unit", 0, 2500, work.path()),
+            exit("e2e", 0, 0, work.path()),
+        ],
+        work.path(),
+        Mode::Test,
+    );
+    p.ordered = true;
+    sup.launch(p, settle(1));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    let at =
+        |f: &dyn Fn(&RunEvent) -> bool| evs.iter().position(f).unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        at(&|e| matches!(e, RunEvent::Done { app_id } if app_id == "unit"))
+            < at(&|e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "e2e"))
+    );
+    assert!(taken(&evs, "unit").is_none(), "{evs:?}");
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    sup.shutdown().await.unwrap();
+}
+
+/// A task that exits non-zero fails the run, whether it ended before
+/// the settle time or after it was taken as a service.
+#[tokio::test]
+async fn a_task_exiting_non_zero_still_fails_the_ordered_run() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    // Before the settle time: the next app never starts.
+    let mut p = plan(
+        vec![
+            exit("broken", 3, 300, work.path()),
+            listen("never", free_port(), 0, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    sup.launch(p, settle(5));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(has(&evs, |e| matches!(
+        e,
+        RunEvent::Failed { app_id, reason } if app_id == "broken" && reason == "exited with code 3"
+    )));
+    assert!(!has(
+        &evs,
+        |e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "never")
+    ));
+    // After it was taken as a service: the run fails then.
+    let mut p = plan(
+        vec![
+            exit("late", 4, 2500, work.path()),
+            listen("api", free_port(), 0, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    sup.launch(p, settle(1));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(taken(&evs, "late").is_some(), "{evs:?}");
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "api")
+    ));
+    assert!(has(&evs, |e| matches!(
+        e,
+        RunEvent::Failed { app_id, reason } if app_id == "late" && reason == "exited with code 4"
+    )));
+    assert!(has(&evs, |e| matches!(
+        e,
+        RunEvent::Teardown { reason, .. } if reason == "task failed"
+    )));
+    sup.shutdown().await.unwrap();
+}
+
+/// A task that waits for its debugger (`--debug-wait`) cannot end until
+/// one attaches: once its debugger listens the next app starts, so a
+/// reader waiting for every debugger hears them all.
+#[tokio::test]
+async fn an_ordered_run_does_not_wait_on_a_task_waiting_for_its_debugger() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let mut worker = debugged(
+        "worker",
+        free_port(),
+        Some(free_port()),
+        DebugKind::Node,
+        work.path(),
+    );
+    worker.role = AppRole::Task;
+    worker.ready = ReadyCheck::Exit0;
+    worker.port = None;
+    worker.debug_wait = true;
+    let api = debugged(
+        "api",
+        free_port(),
+        Some(free_port()),
+        DebugKind::Node,
+        work.path(),
+    );
+    let mut p = mixed(vec![worker, api], work.path());
+    p.ordered = true;
+    // The settle time cannot be what does it.
+    sup.launch(p, settle(600));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    let line = taken(&evs, "worker").unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        line.starts_with("worker: it waits for its debugger;"),
+        "{line}"
+    );
+    for id in ["worker", "api"] {
+        assert!(
+            has(
+                &evs,
+                |e| matches!(e, RunEvent::DebugReady { app_id, .. } if app_id == id)
+            ),
+            "{id}: {evs:?}"
+        );
+    }
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
     sup.shutdown().await.unwrap();
 }

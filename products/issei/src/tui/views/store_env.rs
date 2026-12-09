@@ -2,12 +2,23 @@
 //! (onboarded with gitops): every key × `local` and each environment,
 //! as a launch writes them ([`crate::storeenv::grid`]), edited in place
 //! with the Env tab's keys: `Enter` / `i` edit a cell, `a` add a key,
-//! `d` delete one, `#` mark it secret, `c` copy a column into another's
+//! `d` delete one, `#` flip it between secret and plain (the owner's
+//! mark, kept over the name rule and every refresh), `R` make plain, after
+//! a confirm that names them, every key a store made before 5.0.0 made
+//! secret by its old rule (a notice line names them while there are
+//! any; `issei env relax`), `c` copy a column into another's
 //! empty values, `*` reveal (the *mask secrets* setting), `/` filter,
 //! `y` / `p` yank and paste, `r` refresh from gitops, `t` take gitops's
 //! value where it differs from an edit. Each row says where the value in
 //! the cursor's column came from; a secret the app needs with no value
 //! shows as `- needs value`, counted per env.
+//!
+//! Mass edit, one env at a time, with the classic grid's keys: `E` the
+//! env under the cursor in the editor (a 0600 file in issei's `tmp`
+//! folder, removed when the editor returns, whatever happened), `I` a
+//! file merged into it, `S` one key set in one env across apps. The
+//! text is turned into store changes by [`storeenv::text`] alone, so the
+//! editor can be swapped for another front end without touching it.
 //!
 //! A view of its own (a [`View`]): the Env tab hosts it for such a
 //! project; another host can embed it as it is.
@@ -21,16 +32,21 @@ use ratatui::{
     widgets::{Block, Cell, Paragraph, Row, Table},
 };
 
+use std::path::{Path, PathBuf};
+
 use crate::{
     model::{App, Project},
     projenv,
-    storeenv::{self, Grid},
+    storeenv::{
+        self, Grid,
+        text::{self as envtext, Mode},
+    },
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
-        msg::{ConfirmId, Msg, PromptId},
+        msg::{ConfirmId, EditedEnvs, EditedFile, FilePickId, Msg, PickId, PromptId},
         theme::Theme,
-        widgets::{Confirm, LineEdit, Prompt, plain},
+        widgets::{Confirm, LineEdit, Picker, Prompt, plain},
         workspace::{Shared, Workspace},
     },
 };
@@ -41,7 +57,77 @@ const MASK: &str = "••••••••";
 /// What an empty secret the app needs shows (ASCII).
 pub const NEEDS_VALUE: &str = "- needs value";
 /// The footer: the keys people could not find, always shown.
-pub const FOOTER: &str = "* reveal · Enter edit · a add · d delete · # secret · c copy column · t take gitops · r refresh from gitops · / filter";
+pub const FOOTER: &str = "* reveal · Enter edit · E env in editor · I import · S set across apps · a add · d delete · # secret/plain · c copy column · t take gitops · r refresh from gitops · / filter";
+
+/// The key that makes plain every key secret only by the pre-5.0 rule
+/// (`#` flips one): its notice line and `?` name it.
+pub const RELAX_KEY: char = 'R';
+
+/// The notice line while the project has keys secret only by the
+/// pre-5.0 rule: up to five named, and the key that relaxes them all.
+pub fn old_rule_notice(keys: &[String]) -> String {
+    projenv::old_rule_line(keys, false, &RELAX_KEY.to_string(), 5)
+}
+
+/// The one line `E` gives when there is no editor to open.
+pub const NO_EDITOR: &str =
+    "no editor configured: set Settings → editor command (or $VISUAL / $EDITOR); nothing opened";
+
+/// The editor `E` runs: the *editor command* setting, else `$VISUAL`,
+/// else `$EDITOR`; `None` when all three are empty. The classic grid's
+/// `E` / `A` take the same.
+pub(super) fn editor_command(cfg: &crate::config::Config) -> Option<String> {
+    cfg.editor_program()
+}
+
+/// At start: remove the `*.store.env` files a crash left in
+/// `<store>/tmp` while the editor had them (`E` writes them there and
+/// removes them when the editor returns; a crash in between leaves one,
+/// which may hold secrets in plain text). Only that pattern, only that
+/// folder, nothing below it. A file that cannot be removed is logged
+/// and left; nothing here can stop the start. Returns how many went.
+pub fn sweep_stale(store_root: &Path) -> usize {
+    let dir = store_root.join("tmp");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // A plain file (never followed through a link, never a folder).
+        let plain = e.file_type().is_ok_and(|t| t.is_file());
+        if !plain || !name.ends_with(".store.env") {
+            continue;
+        }
+        match std::fs::remove_file(e.path()) {
+            Ok(()) => n += 1,
+            Err(err) => tracing::warn!(
+                "a stale editor file in {} was not removed ({name}): {err}",
+                dir.display()
+            ),
+        }
+    }
+    if n > 0 {
+        tracing::info!(
+            "removed {n} stale editor file(s) from {} (left by an earlier issei)",
+            dir.display()
+        );
+    }
+    n
+}
+
+/// The env handed to the editor by `E`, until it returns.
+struct PendingEdit {
+    path: PathBuf,
+    project_id: Option<i64>,
+    app_id: Option<i64>,
+    env: String,
+    /// The text handed out: what the saved file is compared with.
+    base: String,
+}
 
 /// Whether the selected project takes its env from the store (this view
 /// shows for it instead of an app's own four envs).
@@ -72,6 +158,10 @@ pub struct StoreEnvView {
     /// The grid, and the (project, app) it was read for; `None` = read
     /// it again.
     cache: Option<(CacheKey, Grid)>,
+    /// `E`'s file while the editor has it.
+    edit: Option<PendingEdit>,
+    /// The env `I` imports into, while its file is picked.
+    import_env: Option<String>,
 }
 
 /// The (project id, app id) a cached grid was read for.
@@ -91,7 +181,186 @@ impl StoreEnvView {
             filter_typing: false,
             pending: None,
             cache: None,
+            edit: None,
+            import_env: None,
         }
+    }
+
+    /// The selected project and app as they are now, or the ones with
+    /// these ids (an edit that comes back applies where it was made).
+    fn by_ids(
+        &self,
+        project_id: Option<i64>,
+        app_id: Option<i64>,
+    ) -> Option<(Project, Option<App>)> {
+        let ws = self.ws.borrow();
+        let p = ws.projects.iter().find(|p| p.id == project_id)?.clone();
+        let a = app_id.and_then(|id| p.apps.iter().find(|a| a.id == Some(id)).cloned());
+        Some((p, a))
+    }
+
+    /// `E`: the env under the cursor as text ([`envtext::export`]: a
+    /// secret's value masked while the grid masks it) in a 0600 file in
+    /// issei's `tmp` folder, opened in the editor; read back on
+    /// `Msg::EditorDone` ([`Self::edited`]).
+    fn edit_env(&mut self, g: &Grid) -> KeyOutcome<Msg> {
+        let Some(env) = g.envs.get(self.col).cloned() else {
+            return KeyOutcome::Consumed;
+        };
+        let Some((p, app)) = self.selected() else {
+            return KeyOutcome::Consumed;
+        };
+        let mask = self.mask();
+        let mut ws = self.ws.borrow_mut();
+        let mut cfg = ws.cfg.clone();
+        // Issei's own editor setting (the one a debug launch opens);
+        // `$VISUAL` / `$EDITOR` only when the setting is empty.
+        let Some(command) = editor_command(&cfg) else {
+            ws.error(NO_EDITOR);
+            return KeyOutcome::Consumed;
+        };
+        cfg.editor.command = command;
+        let text = match envtext::export(&ws.db, &cfg, &p, app.as_ref(), &env, mask) {
+            Ok(t) => t,
+            Err(e) => {
+                ws.error(format!("{e:#}"));
+                return KeyOutcome::Consumed;
+            }
+        };
+        let tmp = match ws.tmp_dir() {
+            Ok(t) => t,
+            Err(e) => {
+                ws.error(e.to_string());
+                return KeyOutcome::Consumed;
+            }
+        };
+        let path = tmp.join(format!(
+            "{}.{}.{env}.store.env",
+            p.slug,
+            app.as_ref().map(|a| a.app_id.as_str()).unwrap_or("project")
+        ));
+        // Made fresh, so it is 0600 whatever a file left there had.
+        let _ = std::fs::remove_file(&path);
+        if let Err(e) = super::env_grid::write_private(&path, &text) {
+            let _ = std::fs::remove_file(&path);
+            ws.error(format!("{}: {e}", path.display()));
+            return KeyOutcome::Consumed;
+        }
+        let argv = cfg.editor_argv(&p.root, std::slice::from_ref(&path));
+        drop(ws);
+        let app_id = app.as_ref().and_then(|a| a.id);
+        self.edit = Some(PendingEdit {
+            path: path.clone(),
+            project_id: p.id,
+            app_id,
+            env,
+            base: text,
+        });
+        KeyOutcome::Suspend(super::env_grid::editor_job(
+            argv,
+            vec![EditedFile {
+                app_row_id: app_id.unwrap_or_default(),
+                envs: EditedEnvs::Store,
+                path,
+            }],
+        ))
+    }
+
+    /// The editor returned with `E`'s file: read it, delete it (always,
+    /// before anything else can fail), apply what changed. A failed
+    /// editor or a file that does not parse changes nothing.
+    fn edited(&mut self, pe: PendingEdit, error: &Option<String>) {
+        let text = std::fs::read_to_string(&pe.path);
+        let _ = std::fs::remove_file(&pe.path);
+        let target = self.by_ids(pe.project_id, pe.app_id);
+        let mut ws = self.ws.borrow_mut();
+        if let Some(e) = error {
+            ws.error(format!("editor: {e} (nothing changed)"));
+            return;
+        }
+        let text = match text {
+            Ok(t) => t,
+            Err(e) => {
+                ws.error(format!("{}: {e} (nothing changed)", pe.path.display()));
+                return;
+            }
+        };
+        let Some((p, app)) = target else {
+            ws.error("the project is gone (nothing changed)");
+            return;
+        };
+        let cfg = ws.cfg.clone();
+        match envtext::apply(
+            &ws.db,
+            &cfg,
+            &p,
+            app.as_ref(),
+            &pe.env,
+            &text,
+            Mode::Edit { base: &pe.base },
+        ) {
+            Ok(a) => ws.notice(format!("saved {}", a.line())),
+            Err(e) => ws.error(format!("{e:#}")),
+        }
+        drop(ws);
+        self.invalidate();
+    }
+
+    /// `I`'s file, merged into `env` ([`Mode::Merge`]).
+    fn import_file(&mut self, env: &str, path: &Path) {
+        let Some((p, app)) = self.selected() else {
+            return;
+        };
+        let mut ws = self.ws.borrow_mut();
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                ws.error(format!("read {}: {e} (nothing changed)", path.display()));
+                return;
+            }
+        };
+        let cfg = ws.cfg.clone();
+        match envtext::apply(&ws.db, &cfg, &p, app.as_ref(), env, &text, Mode::Merge) {
+            Ok(a) => ws.notice(format!("imported into {}", a.line())),
+            Err(e) => ws.error(format!("{e:#}")),
+        }
+        drop(ws);
+        self.invalidate();
+    }
+
+    /// `S`'s last step: every app of every project, the current one
+    /// checked.
+    fn open_set_across_picker(&mut self, key: String, value: String, env: String) {
+        let ws = self.ws.borrow();
+        let current = ws.app().and_then(|a| a.id);
+        let mut labels = Vec::new();
+        let mut targets = Vec::new();
+        let mut checked = Vec::new();
+        for p in &ws.projects {
+            for a in &p.apps {
+                if let (Some(pid), Some(id)) = (p.id, a.id) {
+                    labels.push(format!("{} / {}", p.slug, a.app_id));
+                    targets.push((pid, id));
+                    checked.push(Some(id) == current);
+                }
+            }
+        }
+        drop(ws);
+        let title = format!("set {key} ({env}) in which apps?");
+        let pick = PickId::StoreSetAcross {
+            key,
+            value,
+            env,
+            targets,
+        };
+        let tx = self.tx.clone();
+        self.pending = Some(Box::new(Picker::new(
+            title,
+            labels,
+            checked,
+            tx,
+            move |sel| Some(Msg::Picked(pick.clone(), sel)),
+        )));
     }
 
     /// The grid for what is selected (read again after an edit, a
@@ -234,6 +503,12 @@ impl StoreEnvView {
                 muted
             },
         )));
+        if !g.old_rule.is_empty() {
+            head.push(Line::from(Span::styled(
+                old_rule_notice(&g.old_rule),
+                Style::default().fg(theme.warn),
+            )));
+        }
         if let Some(p) = &g.problem {
             head.push(Line::from(Span::styled(
                 p.clone(),
@@ -409,13 +684,19 @@ impl View<Msg> for StoreEnvView {
             ("*", "reveal"),
             ("a", "add key"),
             ("d", "delete key"),
-            ("#", "mark secret"),
+            ("#", "secret <-> plain (yours: kept on refresh)"),
+            // `R`: `#` for every key at once, only those the pre-5.0
+            // rule made secret; asks first, naming them.
+            ("R", "make plain the keys secret only by the pre-5.0 rule"),
             ("c", "copy column into empty values"),
             // `t`: the one key the classic grid has no use for, kept
             // next to the mark it answers ("gitops differs").
             ("t", "take gitops value (gitops differs)"),
             ("r", "refresh from gitops"),
             ("y/p", "yank/paste"),
+            ("E", "this env in editor (empty KEY= = missing secret)"),
+            ("I", "import file into this env"),
+            ("S", "set one key in one env across apps"),
             ("/", "filter"),
         ]
     }
@@ -514,6 +795,34 @@ impl View<Msg> for StoreEnvView {
             }
             KeyCode::Char('*') => self.reveal = !self.reveal,
             KeyCode::Char('#') => self.toggle_secret(),
+            KeyCode::Char(RELAX_KEY) => {
+                if g.old_rule.is_empty() {
+                    self.ws.borrow_mut().notice(format!(
+                        "no key of `{}` is {}: nothing to make plain",
+                        g.slug,
+                        projenv::OLD_RULE
+                    ));
+                    return KeyOutcome::Consumed;
+                }
+                let keys = g.old_rule.clone();
+                let n = keys.len();
+                let tx = self.tx.clone();
+                let id = ConfirmId::StoreRelax(keys.clone());
+                return KeyOutcome::Overlay(Box::new(Confirm::new(
+                    "make plain",
+                    format!(
+                        "Make {} plain in every env of `{}`? {} {} by the pre-5.0 rule only: {}. (# makes one a secret again)",
+                        if n == 1 { "this key" } else { "these keys" },
+                        g.slug,
+                        if n == 1 { "It is" } else { "They are" },
+                        if n == 1 { "a secret" } else { "secrets" },
+                        keys.join(", ")
+                    ),
+                    true,
+                    tx,
+                    move |yes| Some(Msg::Confirm(id.clone(), yes)),
+                )));
+            }
             KeyCode::Char('t') => {
                 let differs = g
                     .cell(self.row, self.col)
@@ -590,9 +899,45 @@ impl View<Msg> for StoreEnvView {
                 super::sidebar::refresh_gitops(&self.ws, &self.tx, &p, None);
                 self.invalidate();
             }
-            KeyCode::Char('I' | 'E' | 'A' | 'S' | 's') => {
+            KeyCode::Char('E') => return self.edit_env(&g),
+            KeyCode::Char('I') => {
+                let Some(env) = g.envs.get(self.col).cloned() else {
+                    return KeyOutcome::Consumed;
+                };
+                let ws = self.ws.borrow();
+                let Some(dir) = ws
+                    .project()
+                    .map(|p| p.root.clone())
+                    .map(|root| match ws.app() {
+                        Some(a) => root.join(&a.dir),
+                        None => root,
+                    })
+                else {
+                    return KeyOutcome::Consumed;
+                };
+                drop(ws);
+                self.import_env = Some(env);
+                return KeyOutcome::Overlay(Box::new(super::browse::BrowseView::pick_file(
+                    self.ws.clone(),
+                    self.tx.clone(),
+                    &dir,
+                    FilePickId::StoreImport,
+                )));
+            }
+            KeyCode::Char('S') => {
+                let tx = self.tx.clone();
+                let initial = g.keys.get(self.row).cloned().unwrap_or_default();
+                return KeyOutcome::Overlay(Box::new(
+                    Prompt::new("set across apps: key", initial, tx, |v| {
+                        Some(Msg::Prompt(PromptId::StoreSetAcrossKey, v))
+                    })
+                    .hint("then the value, the env (one), and which apps"),
+                ));
+            }
+            // One env at a time: there is no all-envs file here.
+            KeyCode::Char('A' | 's') => {
                 self.ws.borrow_mut().notice(
-                    "this project's env is in the store: Enter edits a cell, a adds a key, c copies a column, r reads gitops again",
+                    "this project's env is in the store: E opens the env under the cursor in your editor, I imports a file into it, Enter edits a cell",
                 );
             }
             _ => return KeyOutcome::Pass,
@@ -637,6 +982,29 @@ impl View<Msg> for StoreEnvView {
                 self.after_edit();
                 true
             }
+            Msg::Confirm(ConfirmId::StoreRelax(keys), yes) => {
+                if !*yes {
+                    self.ws
+                        .borrow_mut()
+                        .notice("nothing made plain: the keys stay secret");
+                    return true;
+                }
+                let Some((p, _)) = self.selected() else {
+                    return true;
+                };
+                let mut ws = self.ws.borrow_mut();
+                match storeenv::relax(&ws.db, &p, Some(keys)) {
+                    Ok(done) if done.is_empty() => ws.notice("nothing made plain"),
+                    Ok(done) => ws.notice(format!(
+                        "plain now in every env: {} (# makes one a secret again)",
+                        done.join(", ")
+                    )),
+                    Err(e) => ws.error(format!("{e:#}")),
+                }
+                drop(ws);
+                self.after_edit();
+                true
+            }
             Msg::Prompt(PromptId::StoreCopyColumnTo { from }, Some(to)) => {
                 let Some((p, app)) = self.selected() else {
                     return true;
@@ -652,6 +1020,150 @@ impl View<Msg> for StoreEnvView {
                 }
                 drop(ws);
                 self.after_edit();
+                true
+            }
+            Msg::EditorDone { files, error } => {
+                // Only `E`'s own file; anything else is the classic grid's.
+                let ours = self
+                    .edit
+                    .as_ref()
+                    .is_some_and(|pe| files.iter().any(|f| f.path == pe.path));
+                if !ours {
+                    return false;
+                }
+                if let Some(pe) = self.edit.take() {
+                    self.edited(pe, error);
+                }
+                true
+            }
+            Msg::FilePicked(FilePickId::StoreImport, path) => {
+                if let Some(env) = self.import_env.take() {
+                    self.import_file(&env, path);
+                }
+                true
+            }
+            Msg::AskFile(FilePickId::StoreImport, seed) => {
+                let Some(env) = self.import_env.take() else {
+                    return true;
+                };
+                let tx = self.tx.clone();
+                let e2 = env.clone();
+                self.pending = Some(Box::new(
+                    Prompt::new(
+                        format!("import into {env}: file"),
+                        seed.clone(),
+                        tx,
+                        move |v| {
+                            Some(Msg::Prompt(
+                                PromptId::StoreImportPath { env: e2.clone() },
+                                v,
+                            ))
+                        },
+                    )
+                    .hint(
+                        "a .env-style file; its values are merged into this env, nothing removed",
+                    ),
+                ));
+                true
+            }
+            Msg::Prompt(PromptId::StoreImportPath { env }, Some(p)) => {
+                let p = super::sidebar::shellexpand_home(p.trim());
+                self.import_file(env, Path::new(&p));
+                true
+            }
+            Msg::Prompt(PromptId::StoreSetAcrossKey, Some(k)) => {
+                let key = k.trim().to_string();
+                if !crate::envfile::is_valid_key(&key) {
+                    self.ws
+                        .borrow_mut()
+                        .error(format!("`{key}` is not a valid key"));
+                    return true;
+                }
+                let (initial, secret) = match self.grid() {
+                    Some(g) => {
+                        let c = g.row(&key).and_then(|r| g.cell(r, self.col));
+                        (
+                            c.and_then(|c| c.value.clone()).unwrap_or_default(),
+                            c.is_some_and(|c| c.secret),
+                        )
+                    }
+                    None => (String::new(), false),
+                };
+                let tx = self.tx.clone();
+                let k2 = key.clone();
+                self.pending = Some(Box::new(
+                    Prompt::new(format!("set {key}: value"), initial, tx, move |v| {
+                        Some(Msg::Prompt(
+                            PromptId::StoreSetAcrossValue { key: k2.clone() },
+                            v,
+                        ))
+                    })
+                    .masked(secret || crate::envfile::is_secret_key(&key)),
+                ));
+                true
+            }
+            Msg::Prompt(PromptId::StoreSetAcrossValue { key }, Some(value)) => {
+                let (current, hint) = match self.grid() {
+                    Some(g) => (
+                        g.envs.get(self.col).cloned().unwrap_or_default(),
+                        format!(
+                            "one env: {} here; local | dev | qa | prod for a project without gitops",
+                            g.envs.join(" | ")
+                        ),
+                    ),
+                    None => (String::new(), "one env".to_string()),
+                };
+                let tx = self.tx.clone();
+                let (k2, v2) = (key.clone(), value.clone());
+                self.pending = Some(Box::new(
+                    Prompt::new(format!("set {key}: env"), current, tx, move |v| {
+                        Some(Msg::Prompt(
+                            PromptId::StoreSetAcrossEnv {
+                                key: k2.clone(),
+                                value: v2.clone(),
+                            },
+                            v,
+                        ))
+                    })
+                    .hint(hint),
+                ));
+                true
+            }
+            Msg::Prompt(PromptId::StoreSetAcrossEnv { key, value }, Some(env)) => {
+                let env = env.trim().to_string();
+                if env.is_empty() {
+                    self.ws.borrow_mut().error("no env named (nothing set)");
+                    return true;
+                }
+                self.open_set_across_picker(key.clone(), value.clone(), env);
+                true
+            }
+            Msg::Picked(
+                PickId::StoreSetAcross {
+                    key,
+                    value,
+                    env,
+                    targets,
+                },
+                Some(sel),
+            ) => {
+                let mut ws = self.ws.borrow_mut();
+                let chosen: Vec<(Project, App)> = sel
+                    .iter()
+                    .filter_map(|i| targets.get(*i))
+                    .filter_map(|(pid, aid)| {
+                        let p = ws.projects.iter().find(|p| p.id == Some(*pid))?;
+                        let a = p.apps.iter().find(|a| a.id == Some(*aid))?;
+                        Some((p.clone(), a.clone()))
+                    })
+                    .collect();
+                let cfg = ws.cfg.clone();
+                match storeenv::set_across(&ws.db, &cfg, &chosen, env, key, value) {
+                    Ok(a) => ws.notice(a.line(key)),
+                    Err(e) => ws.error(format!("{e:#}")),
+                }
+                drop(ws);
+                self.invalidate();
                 true
             }
             _ => false,

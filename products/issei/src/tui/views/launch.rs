@@ -440,34 +440,67 @@ impl LaunchView {
             return KeyOutcome::Consumed;
         }
         let mut ws = self.ws.borrow_mut();
-        if ws.run.as_ref().is_some_and(|r| r.is_active()) {
-            ws.error("a run is active — stop it in the Run view first");
-            return KeyOutcome::Consumed;
-        }
-        if ws.engine.is_none() {
-            ws.error("the launch engine is not running");
-            return KeyOutcome::Consumed;
-        }
-        let cfg = ws.cfg.clone();
-        let mut state = RunState::new(
-            plan.project_slug.clone(),
-            plan.env,
-            plan.mode,
-            cfg.log_lines_per_app,
-        );
-        state.env_label = plan.env_label();
-        ws.last_plan = Some(plan.clone());
-        let n = plan.apps.len();
-        if let Some(engine) = &ws.engine {
-            engine.launch(plan, cfg);
-        }
-        ws.run = Some(state);
+        let n = match start_run(&mut ws, plan) {
+            Ok(n) => n,
+            Err(NotStarted::Active) => {
+                ws.error("a run is active — stop it in the Run view first");
+                return KeyOutcome::Consumed;
+            }
+            Err(NotStarted::NoEngine) => {
+                ws.error("the launch engine is not running");
+                return KeyOutcome::Consumed;
+            }
+        };
         ws.notice(format!(
             "launching {n} app(s) ({}, {})",
             self.env, self.mode
         ));
         KeyOutcome::Goto(super::RUN)
     }
+
+    /// The plan the last pre-flight built (what Enter starts next).
+    pub fn checked_plan(&self) -> Option<&LaunchPlan> {
+        self.checked.as_ref().map(|(p, _)| p)
+    }
+}
+
+/// Why [`start_run`] started nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotStarted {
+    /// A run is active (one at a time).
+    Active,
+    /// No launch engine (tests, headless).
+    NoEngine,
+}
+
+/// Hand `plan` to the launch engine and make it the workspace's run
+/// (the Run tab's start, and the project-first layout's): how many apps
+/// it starts.
+pub(crate) fn start_run(
+    ws: &mut crate::tui::workspace::Workspace,
+    plan: LaunchPlan,
+) -> Result<usize, NotStarted> {
+    if ws.run.as_ref().is_some_and(|r| r.is_active()) {
+        return Err(NotStarted::Active);
+    }
+    if ws.engine.is_none() {
+        return Err(NotStarted::NoEngine);
+    }
+    let cfg = ws.cfg.clone();
+    let mut state = RunState::new(
+        plan.project_slug.clone(),
+        plan.env,
+        plan.mode,
+        cfg.log_lines_per_app,
+    );
+    state.env_label = plan.env_label();
+    ws.last_plan = Some(plan.clone());
+    let n = plan.apps.len();
+    if let Some(engine) = &ws.engine {
+        engine.launch(plan, cfg);
+    }
+    ws.run = Some(state);
+    Ok(n)
 }
 
 impl View<Msg> for LaunchView {

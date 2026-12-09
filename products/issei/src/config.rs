@@ -36,6 +36,43 @@ pub struct Config {
     pub gitops: GitopsConfig,
     /// The work half: Jira, git rules, the coding agent.
     pub work: WorkConfig,
+    /// Which layout the TUI opens in: `classic` (the default: the nine
+    /// tabs as they have always been) or `projects` (the project-first
+    /// layout). `issei --projects` / `--classic` override it for one run.
+    pub layout: String,
+}
+
+/// The TUI's layout ([`Config::layout`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Classic,
+    Projects,
+}
+
+impl Layout {
+    /// `classic` / `projects` (any case, surrounding space ignored);
+    /// anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Layout::Classic),
+            "projects" => Some(Layout::Projects),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Layout::Classic => "classic",
+            Layout::Projects => "projects",
+        }
+    }
+}
+
+impl Config {
+    /// The layout setting; anything unreadable is the classic one.
+    pub fn layout_value(&self) -> Layout {
+        Layout::parse(&self.layout).unwrap_or(Layout::Classic)
+    }
 }
 
 /// The gitops repo's layout, as onboarding reads it: in a project's
@@ -64,7 +101,15 @@ pub struct GitopsConfig {
     pub qa_env: String,
     /// The environment a launch with `--env prod` uses.
     pub prod_env: String,
+    /// The order a gitops project's environments are listed in (the Env
+    /// tab's columns, `issei env show`, the Apps tab's line): these
+    /// first, as listed; an env not listed goes before `prod`, by name
+    /// (`projenv::order_envs`).
+    pub env_order: Vec<String>,
 }
+
+/// [`GitopsConfig::env_order`]'s default.
+pub const DEFAULT_ENV_ORDER: [&str; 4] = ["local", "dit", "xq1", "prod"];
 
 impl Default for GitopsConfig {
     fn default() -> Self {
@@ -76,6 +121,7 @@ impl Default for GitopsConfig {
             dev_env: "dit".into(),
             qa_env: String::new(),
             prod_env: "prod".into(),
+            env_order: DEFAULT_ENV_ORDER.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -217,6 +263,10 @@ pub struct TimeoutConfig {
     pub ready_secs: u64,
     /// A task must exit within this; 0 = no limit.
     pub task_secs: u64,
+    /// In an ordered launch (a run profile), a task still running this
+    /// long after its start, with no exit, is taken as started (a
+    /// service) and the next app starts; 0 = always wait for its exit.
+    pub task_settle_secs: u64,
     /// A `debug_pre` step (e.g. `cargo build`) must finish within this.
     pub build_secs: u64,
     /// SIGTERM → SIGKILL grace.
@@ -248,6 +298,7 @@ impl Default for Config {
             env_policy: "replace".into(),
             gitops: GitopsConfig::default(),
             work: WorkConfig::default(),
+            layout: Layout::Classic.as_str().into(),
         }
     }
 }
@@ -292,6 +343,7 @@ impl Default for TimeoutConfig {
         Self {
             ready_secs: 60,
             task_secs: 0,
+            task_settle_secs: 15,
             build_secs: 600,
             term_grace_secs: 5,
             probe_interval_ms: 250,
@@ -357,6 +409,51 @@ impl Config {
             })
             .collect();
         Some(entries.join(":"))
+    }
+
+    /// The editor to run: the *editor command* setting, else `$VISUAL`,
+    /// else `$EDITOR`; `None` when all three are empty.
+    pub fn editor_program(&self) -> Option<String> {
+        let set = self.editor.command.trim();
+        if !set.is_empty() {
+            return Some(set.to_string());
+        }
+        ["VISUAL", "EDITOR"]
+            .iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .map(|v| v.trim().to_string())
+            .find(|v| !v.is_empty())
+    }
+
+    /// The argv that opens the editor on a project folder (`o`, and a
+    /// debug run with *open editor on debug*): the *editor args* with
+    /// `{root}` the folder and `{files}` / `{file}` the folder too unless
+    /// `{root}` is already there, so a plain `{files}` (or `--wait
+    /// {files}`) opens the project instead of an empty window. A GUI
+    /// editor is not waited on here (it runs detached), so its `--wait`
+    /// / `-w` is left out. `None` when there is no editor at all.
+    pub fn editor_open_argv(&self, root: &std::path::Path) -> Option<Vec<String>> {
+        let program = self.editor_program()?;
+        let args = if self.editor.args.is_empty() {
+            vec!["{files}".to_string()]
+        } else {
+            self.editor.args.clone()
+        };
+        let names_root = args.iter().any(|a| a.contains("{root}"));
+        let folder = root.display().to_string();
+        let mut argv = vec![program];
+        for a in args {
+            match a.as_str() {
+                "--wait" | "-w" if !self.editor.terminal => {}
+                "{files}" | "{file}" => {
+                    if !names_root {
+                        argv.push(folder.clone());
+                    }
+                }
+                _ => argv.push(a.replace("{root}", &folder)),
+            }
+        }
+        Some(argv)
     }
 
     /// The editor argv with placeholders expanded. `files` may be empty.

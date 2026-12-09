@@ -338,6 +338,36 @@ pub fn no_venv(slug: &str, app_id: &str) -> String {
     )
 }
 
+/// How the pre-flight *error* for a Python app with no venv begins
+/// (5.0.0: such an app is not started). The same words the old warning
+/// began with, so a reader that knew it still knows it.
+pub const NO_VENV: &str = "python app: no venv found";
+
+/// The pre-flight error for app `app_id` of `slug`, which runs Python
+/// (not through `uv run`) with its venv setting `auto` or a path and no
+/// venv anywhere it looks: what was searched (`cwd` up to `root`), and
+/// the fix, `uv sync` in `fix_in` (the uv project's root when there is
+/// one, else the app's folder). Issei never runs it itself: it writes
+/// into the project folder.
+pub fn no_venv_error(slug: &str, app_id: &str, cwd: &Path, root: &Path, fix_in: &Path) -> String {
+    let looked = if cwd == root || !cwd.starts_with(root) {
+        format!("in {}", cwd.display())
+    } else {
+        format!("in {} and up to {}", cwd.display(), root.display())
+    };
+    format!(
+        "{NO_VENV} for {app_id} (looked {looked}: .venv, venv, or a dir with bin/activate and pyvenv.cfg); it is not started: run `uv sync` in {} first, or name one: issei app set {slug} {app_id} --venv <path> (--venv off to start it without one)",
+        fix_in.display()
+    )
+}
+
+/// Where `uv sync` makes the venv an app in `cwd` would find: the uv
+/// project root above it (up to `$HOME`, else `root`), else `cwd`.
+pub fn sync_dir(cwd: &Path, root: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    uv_root(cwd, root, home.as_deref().map(Path::new)).unwrap_or_else(|| cwd.to_path_buf())
+}
+
 /// Whether the venv at `venv` has the package `name` installed: a
 /// `<venv>/lib/python*/site-packages/<name>/` directory.
 pub fn has_package(venv: &Path, name: &str) -> bool {

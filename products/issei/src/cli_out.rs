@@ -651,15 +651,32 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             pid,
             launch_json,
             config,
-            ..
-        } => format!(
-            "issei: {app_id}: {}{}",
-            crate::launch::state::debug_line(*adapter, *port, *pid),
-            match launch_json {
-                Some(p) => format!(" (attach: \"{config}\" in {})", p.display()),
-                None => String::new(),
+            root,
+            cwd,
+        } => {
+            // Then, for an editor you attach from: the project's own
+            // attach config on that port, and one to paste (5.0.0).
+            let t = crate::debug::attach::Target {
+                app_id: app_id.clone(),
+                adapter: *adapter,
+                port: *port,
+                pid: *pid,
+                cwd: cwd.clone(),
+            };
+            let mut s = format!(
+                "issei: {app_id}: {}{}",
+                crate::launch::state::debug_line(*adapter, *port, *pid),
+                match launch_json {
+                    Some(p) => format!(" (attach: \"{config}\" in {})", p.display()),
+                    None => String::new(),
+                }
+            );
+            for l in crate::debug::attach::lines(root, &t) {
+                s.push('\n');
+                s.push_str(&l);
             }
-        ),
+            s
+        }
         RunEvent::DebugFailed {
             app_id,
             adapter,
@@ -808,7 +825,7 @@ mod tests {
         );
         assert_eq!(
             run_event_text(&evs[10], false),
-            "issei: web: debugger listening on 127.0.0.1:5678 (debugpy) (attach: \"issei: web (local)\" in /r/.vscode/launch.json)"
+            "issei: web: debugger listening on 127.0.0.1:5678 (debugpy) (attach: \"issei: web (local)\" in /r/.vscode/launch.json)\n  attach config (VS Code launch.json): {\"connect\":{\"host\":\"127.0.0.1\",\"port\":5678},\"justMyCode\":false,\"name\":\"Attach web (issei)\",\"pathMappings\":[{\"localRoot\":\"/r/web\",\"remoteRoot\":\"/r/web\"}],\"request\":\"attach\",\"type\":\"debugpy\"}"
         );
         assert_eq!(
             run_event_json(&evs[11]),

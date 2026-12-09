@@ -9,8 +9,11 @@ pub mod env_grid;
 pub mod launch;
 pub mod lint;
 pub mod pickup;
+pub mod profiles;
 pub mod project_detail;
+pub mod projects;
 pub mod run;
+pub mod running;
 pub mod settings;
 pub mod sidebar;
 pub mod store;
@@ -101,6 +104,12 @@ pub const STORE: usize = 7;
 pub const LOGS: usize = 8;
 /// How many leading tabs are project tabs.
 pub const PROJECT_TABS: usize = 3;
+/// The project-first layout's own three tabs (`issei --projects`); the
+/// story, agent, lint, settings, store and logs tabs keep the indices
+/// above in both layouts.
+pub const PROJECTS: usize = 0;
+pub const PROFILES: usize = 1;
+pub const RUNNING: usize = 2;
 
 /// Word-wrap `text` to `width` columns (paragraph breaks kept; a word
 /// longer than the width is cut).
@@ -174,6 +183,20 @@ pub fn with_notice(f: &mut Frame, area: Rect, ws: &Workspace, theme: &Theme) -> 
     body
 }
 
+/// What [`with_notice`] leaves of `area` above the notice row, without
+/// drawing: for a pane beside a view that draws the notice in its own
+/// bottom row (a sidebar, a list), so both panes end on the same row
+/// whether a notice shows or not.
+pub fn above_notice(area: Rect, ws: &Workspace) -> Rect {
+    if ws.notice.is_none() || area.height < 2 {
+        return area;
+    }
+    Rect {
+        height: area.height - 1,
+        ..area
+    }
+}
+
 /// A centred one-line hint for an empty view.
 /// The one-cursor rule for a tab with a list on the left: the pane
 /// without the keyboard shows no selection bar. Call after rendering
@@ -208,10 +231,23 @@ pub fn empty_hint(f: &mut Frame, area: Rect, text: &str, theme: &Theme) {
 /// terminal editor suspends the TUI, a GUI one is spawned detached.
 pub(crate) fn open_editor(ws: &Shared) -> KeyOutcome<Msg> {
     let w = ws.borrow();
-    let Some(root) = w.project().map(|p| p.root.clone()) else {
+    // The run's project when a run is up (the one being debugged), else
+    // the selected one.
+    let root = w
+        .last_plan
+        .as_ref()
+        .filter(|_| w.run.as_ref().is_some_and(|r| r.is_active()))
+        .and_then(|p| p.apps.iter().find(|a| a.mode == crate::model::Mode::Debug))
+        .map(|a| a.root.clone())
+        .or_else(|| w.project().map(|p| p.root.clone()));
+    let Some(root) = root else {
         return KeyOutcome::Consumed;
     };
-    let argv = w.cfg.editor_argv(&root, &[]);
+    let Some(argv) = w.cfg.editor_open_argv(&root) else {
+        drop(w);
+        ws.borrow_mut().notice(store_env::NO_EDITOR);
+        return KeyOutcome::Consumed;
+    };
     let terminal = w.cfg.editor.terminal;
     drop(w);
     if terminal {
@@ -222,9 +258,66 @@ pub(crate) fn open_editor(ws: &Shared) -> KeyOutcome<Msg> {
         return KeyOutcome::Suspend(job);
     }
     let mut w = ws.borrow_mut();
-    match crate::debug::editor::open_detached(&argv) {
+    match crate::debug::editor::open_detached_in(&argv, Some(&root)) {
         Ok(()) => w.notice(format!("opened {}", argv.join(" "))),
         Err(e) => w.error(format!("editor: {e}")),
     }
     KeyOutcome::Consumed
+}
+
+/// *Open editor on debug*, after `app_id`'s debugger listens: once
+/// every debugged app of its project (`root`) listens, open the editor
+/// on that project, once per project per run; a terminal editor is not
+/// started under the TUI on its own (the notice says `o`), and with no
+/// editor at all the one no-editor line is said.
+pub(crate) fn open_on_debug_ready(
+    w: &mut crate::tui::workspace::Workspace,
+    root: &std::path::Path,
+) {
+    if !w.cfg.editor.open_on_debug {
+        return;
+    }
+    let Some(run) = w.run.as_ref() else {
+        return;
+    };
+    if run.editor_opened.iter().any(|r| r == root) {
+        return;
+    }
+    // Every debugged app of this project listens (the plan names them;
+    // without one, the first that listens is enough).
+    let waiting = w.last_plan.as_ref().is_some_and(|p| {
+        p.apps
+            .iter()
+            .filter(|a| a.root == root && a.adapter().is_some())
+            .any(|a| {
+                !run.apps
+                    .iter()
+                    .any(|r| r.app_id == a.app_id && r.debug_at.is_some())
+            })
+    });
+    if waiting {
+        return;
+    }
+    if let Some(run) = w.run.as_mut() {
+        run.editor_opened.push(root.to_path_buf());
+    }
+    let Some(argv) = w.cfg.editor_open_argv(root) else {
+        w.notice(store_env::NO_EDITOR);
+        return;
+    };
+    if w.cfg.editor.terminal {
+        w.notice(format!(
+            "{} is ready to debug — press o to open {}",
+            root.display(),
+            argv[0]
+        ));
+        return;
+    }
+    match crate::debug::editor::open_detached_in(&argv, Some(root)) {
+        Ok(()) => w.notice(format!(
+            "opened {} — attach from it; C copies the attach config",
+            argv.join(" ")
+        )),
+        Err(e) => w.error(format!("editor: {}: {e}", argv[0])),
+    }
 }

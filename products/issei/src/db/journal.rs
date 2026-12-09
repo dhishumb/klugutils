@@ -172,6 +172,18 @@ impl Db {
         Ok(())
     }
 
+    /// When each project was last launched on its own (`runs` of one
+    /// project; a launch spanning projects records none): project id →
+    /// `started_at`. Read only, for the project-first layout's order.
+    pub fn last_launched(&self) -> anyhow::Result<std::collections::HashMap<i64, String>> {
+        let mut st = self.conn.prepare(
+            "SELECT project_id, MAX(started_at) FROM runs
+             WHERE project_id IS NOT NULL GROUP BY project_id",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Runs with no `ended_at` that still own backups or pids.
     pub fn runs_open(&self) -> anyhow::Result<Vec<OpenRun>> {
         let mut st = self.conn.prepare(

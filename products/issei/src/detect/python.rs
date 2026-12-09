@@ -247,6 +247,15 @@ pub fn detect(root: &Path, path: &Path) -> anyhow::Result<Option<(App, Vec<Strin
     if let Some(pk) = tool.and_then(|t| t.get("port_key")).and_then(Value::as_str) {
         app.port_key = Some(pk.to_string());
     }
+    // No entry file is a weak sign of a one-shot task: a run command
+    // that serves (a server launcher, a `{port}` to listen on) or a
+    // port key set says otherwise. `[tool.issei] role` still decides.
+    if app.role == AppRole::Task && (super::serves(&app.run) || app.port_key.is_some()) {
+        app.role = AppRole::Service;
+        if app.default_port.is_none() {
+            app.default_port = super::vscode::port_in_args(&app.run);
+        }
+    }
     if let Some(role) = tool.and_then(|t| t.get("role")).and_then(Value::as_str)
         && let Ok(r) = role.parse()
     {
@@ -310,5 +319,52 @@ dev-dependencies = ["ruff"]
             Some("pkg.web")
         );
         assert_eq!(find_module_with(t.path(), "Flask("), None);
+    }
+
+    /// The guess for a folder with no entry file: a task, unless its
+    /// run command serves or it has a port key; `[tool.issei] role`
+    /// still decides.
+    #[test]
+    fn no_entry_file_is_a_task_unless_the_command_serves() {
+        let guess = |tool: &str| {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join("worker.py"), "print('hi')\n").unwrap();
+            std::fs::write(
+                t.path().join("pyproject.toml"),
+                format!("[project]\nname = \"acme\"\n\n[tool.issei]\n{tool}\n"),
+            )
+            .unwrap();
+            let (app, _) = detect(t.path(), &t.path().join("pyproject.toml"))
+                .unwrap()
+                .unwrap();
+            (app.role, app.default_port)
+        };
+        assert_eq!(guess(""), (AppRole::Task, None), "python -m acme");
+        assert_eq!(
+            guess(r#"run = ["uv", "run", "python", "worker.py"]"#),
+            (AppRole::Task, None),
+            "a plain script may serve, but nothing says so"
+        );
+        assert_eq!(
+            guess(r#"run = ["uv", "run", "uvicorn", "acme:app", "--port", "9100"]"#),
+            (AppRole::Service, Some(9100))
+        );
+        assert_eq!(
+            guess(r#"run = ["uv", "run", "python", "-m", "http.server", "{port}"]"#),
+            (AppRole::Service, None)
+        );
+        assert_eq!(
+            guess(r#"run = ["gunicorn", "acme.wsgi"]"#),
+            (AppRole::Service, None)
+        );
+        assert_eq!(
+            guess(r#"port_key = "WORKER_PORT""#),
+            (AppRole::Service, None)
+        );
+        assert_eq!(
+            guess("run = [\"uv\", \"run\", \"uvicorn\", \"acme:app\"]\nrole = \"task\""),
+            (AppRole::Task, None),
+            "the stated role wins"
+        );
     }
 }

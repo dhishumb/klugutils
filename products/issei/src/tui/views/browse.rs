@@ -298,6 +298,9 @@ impl View<Msg> for BrowseView {
         overlay::clear(f, rect, theme);
         let title = match (self.pick, self.mode) {
             (Some(FilePickId::ImportEnv(env)), _) => format!(" import into {env} — pick a file "),
+            (Some(FilePickId::StoreImport), _) => {
+                " import into the env under the cursor — pick a file ".to_string()
+            }
             (None, ModeKind::Dir) => " add project — pick a repo ".to_string(),
             (None, ModeKind::Repos) => " add project — repos under here ".to_string(),
         };

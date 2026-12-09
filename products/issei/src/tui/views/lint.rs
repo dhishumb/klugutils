@@ -42,6 +42,8 @@ pub struct LintView {
     cursor: usize,
     filter: usize,
     ran: bool,
+    /// The tab Enter goes to (the env cell is shown there).
+    env_tab: usize,
 }
 
 impl LintView {
@@ -53,7 +55,15 @@ impl LintView {
             cursor: 0,
             filter: 0,
             ran: false,
+            env_tab: super::ENV,
         }
+    }
+
+    /// Enter goes to tab `i` instead of the Env tab (the project-first
+    /// layout's projects screen, which opens the env there).
+    pub fn env_tab(mut self, i: usize) -> Self {
+        self.env_tab = i;
+        self
     }
 
     fn run(&mut self) {
@@ -202,7 +212,7 @@ impl View<Msg> for LintView {
                     ws.side.on_app = true;
                 }
                 ws.jump = Some((x.env.unwrap_or(crate::model::EnvName::Local), x.key.clone()));
-                return KeyOutcome::Goto(super::ENV);
+                return KeyOutcome::Goto(self.env_tab);
             }
             _ => return KeyOutcome::Pass,
         }

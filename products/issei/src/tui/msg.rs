@@ -69,6 +69,9 @@ pub enum Msg {
 pub enum FilePickId {
     /// Import the file's values into this env of the selected app.
     ImportEnv(EnvName),
+    /// Import the file's values into the store env the gitops project's
+    /// Env tab asked for (the view keeps which one).
+    StoreImport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +90,21 @@ pub enum PromptId {
     /// Copy that column of the store env into this one's empty values.
     StoreCopyColumnTo {
         from: String,
+    },
+    /// Typed path of a file to import into this store env.
+    StoreImportPath {
+        env: String,
+    },
+    /// Set across apps, from a gitops project's Env tab: the key, then
+    /// its value, then the env (a store env's name or local / dev / qa /
+    /// prod), then the apps.
+    StoreSetAcrossKey,
+    StoreSetAcrossValue {
+        key: String,
+    },
+    StoreSetAcrossEnv {
+        key: String,
+        value: String,
     },
     SetAcrossKey,
     SetAcrossValue {
@@ -116,6 +134,9 @@ pub enum ConfirmId {
     DeleteKey(String),
     /// Delete a key from every env of a project whose env is in the store.
     StoreDeleteKey(String),
+    /// Make these keys of the selected store project plain: the ones a
+    /// store made before 5.0.0 made secret by its old rule (`R`).
+    StoreRelax(Vec<String>),
     StopRun,
     RestoreBackups,
     DeleteStory(String),
@@ -138,6 +159,15 @@ pub enum PickId {
         value: String,
         env: EnvName,
         app_row_ids: Vec<i64>,
+    },
+    /// Which apps (indices into `targets`: (project id, app row id))
+    /// get `key = value` in the env typed as `env`
+    /// (`storeenv::set_across`).
+    StoreSetAcross {
+        key: String,
+        value: String,
+        env: String,
+        targets: Vec<(i64, i64)>,
     },
     /// Which projects (indices into `project_ids`, plus one trailing
     /// "clone a repo" item) story `story_id` is worked on in.
@@ -165,4 +195,7 @@ pub enum EditedEnvs {
     /// All four under `[local]` … `[prod]` headers (the Env tab's `A`;
     /// `envops::split_sections`).
     All,
+    /// One store env of a gitops project (the Env tab's `E` there); the
+    /// store view keeps which env and the text it handed out.
+    Store,
 }

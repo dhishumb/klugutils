@@ -209,6 +209,10 @@ impl Db {
                     .collect(),
             );
         }
+        // A value new to the store takes the key's flag: the owner's
+        // mark, else what its other values say (a key is a secret or it
+        // is not); a key new to the project is plain.
+        let flags = self.key_flags(project_id)?;
         let tx = self.conn.unchecked_transaction()?;
         let stamp = now();
         let mut diffs = Vec::new();
@@ -242,8 +246,16 @@ impl Db {
                         tx.execute(
                             "INSERT INTO project_env_vars (project_id, env, key, value, secret, origin,
                                  position, updated_at, gitops_value, gitops_differs)
-                             VALUES (?1, ?2, ?3, ?4, 0, 'gitops', ?5, ?6, ?4, 0)",
-                            params![project_id, e.name, k, v, i as i64, stamp],
+                             VALUES (?1, ?2, ?3, ?4, ?7, 'gitops', ?5, ?6, ?4, 0)",
+                            params![
+                                project_id,
+                                e.name,
+                                k,
+                                v,
+                                i as i64,
+                                stamp,
+                                flags.get(k).copied().unwrap_or(false) as i64
+                            ],
                         )?;
                         d.added.push(k.clone());
                         counts.added += 1;
@@ -451,9 +463,27 @@ impl Db {
         }
     }
 
+    /// Delete one stored value (no transaction of its own: the caller's
+    /// holds it). Whether there was one.
+    pub fn delete_project_var(
+        &self,
+        project_id: i64,
+        env: &str,
+        key: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM project_env_vars WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+            params![project_id, env, key],
+        )? > 0)
+    }
+
     /// Delete a key from every env of a project (`*` and `local`
-    /// included). How many values went.
+    /// included), and the owner's mark of it. How many values went.
     pub fn delete_project_key(&self, project_id: i64, key: &str) -> anyhow::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM project_key_marks WHERE project_id = ?1 AND key = ?2",
+            params![project_id, key],
+        )?;
         Ok(self.conn.execute(
             "DELETE FROM project_env_vars WHERE project_id = ?1 AND key = ?2",
             params![project_id, key],
@@ -474,6 +504,55 @@ impl Db {
         )?)
     }
 
+    /// The owner's word on a key (schema v15): it is a secret, or it is
+    /// not, in every env of the project, kept over the name rule and
+    /// over every import. Every stored value of the key takes the flag;
+    /// no value changes. How many values it touched.
+    pub fn mark_project_key(
+        &self,
+        project_id: i64,
+        key: &str,
+        secret: bool,
+    ) -> anyhow::Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO project_key_marks (project_id, key, secret, marked_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(project_id, key) DO UPDATE SET secret = excluded.secret,
+                 marked_at = excluded.marked_at",
+            params![project_id, key, secret as i64, now()],
+        )?;
+        let n = tx.execute(
+            "UPDATE project_env_vars SET secret = ?3 WHERE project_id = ?1 AND key = ?2",
+            params![project_id, key, secret as i64],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// The owner's marks of a project's keys: key → secret.
+    pub fn key_marks(&self, project_id: i64) -> anyhow::Result<BTreeMap<String, bool>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT key, secret FROM project_key_marks WHERE project_id = ?1")?;
+        let rows = st.query_map([project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The flag a value stored now for each known key of a project
+    /// takes: the owner's mark, else secret when any of the key's stored
+    /// values is. A key in neither is not in the map.
+    pub fn key_flags(&self, project_id: i64) -> anyhow::Result<BTreeMap<String, bool>> {
+        let mut out: BTreeMap<String, bool> = BTreeMap::new();
+        for s in self.project_env_all(project_id)? {
+            *out.entry(s.key).or_insert(false) |= s.secret;
+        }
+        out.extend(self.key_marks(project_id)?);
+        Ok(out)
+    }
+
     /// Forget what gitops gave a project (it has no gitops folder any
     /// more, or is a library now); its secrets stay.
     pub fn clear_gitops(&self, project_id: i64) -> anyhow::Result<()> {
@@ -490,21 +569,25 @@ impl Db {
         Ok(())
     }
 
-    /// Add the env file's secrets to `envs` (the lower envs: `local`,
-    /// `dit`; none = `*`, every env, as before 4.0) for keys each has
-    /// no value for yet; a stored one is never written over. The keys
-    /// added to any of them.
-    pub fn add_secrets(
+    /// Add the env file's keys gitops lacks to `envs` (the lower envs:
+    /// `local`, `dit`; none = `*`, every env, as before 4.0) for keys
+    /// each has no value for yet; a stored one is never written over.
+    /// Each `(key, value, secret)` is stored with the key's flag when the
+    /// store has one ([`Db::key_flags`]: the owner's mark, else its other
+    /// values'), else with its own (the name rule's). The keys added to
+    /// any of them: `(secret, plain)`.
+    pub fn add_env_file_values(
         &self,
         project_id: i64,
-        pairs: &[(String, String)],
+        pairs: &[(String, String, bool)],
         envs: &[String],
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let all = [ALL_ENVS.to_string()];
         let envs = if envs.is_empty() { &all[..] } else { envs };
+        let flags = self.key_flags(project_id)?;
         let tx = self.conn.unchecked_transaction()?;
         let stamp = now();
-        let mut added = Vec::new();
+        let (mut secret, mut plain) = (Vec::new(), Vec::new());
         for env in envs {
             let next: i64 = tx.query_row(
                 "SELECT coalesce(max(position), -1) + 1 FROM project_env_vars
@@ -512,20 +595,22 @@ impl Db {
                 params![project_id, env],
                 |r| r.get(0),
             )?;
-            for (i, (k, v)) in pairs.iter().enumerate() {
+            for (i, (k, v, by_rule)) in pairs.iter().enumerate() {
+                let flag = flags.get(k).copied().unwrap_or(*by_rule);
                 let n = tx.execute(
                     "INSERT OR IGNORE INTO project_env_vars
                          (project_id, env, key, value, secret, origin, position, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 1, 'dotenv', ?5, ?6)",
-                    params![project_id, env, k, v, next + i as i64, stamp],
+                     VALUES (?1, ?2, ?3, ?4, ?7, 'dotenv', ?5, ?6)",
+                    params![project_id, env, k, v, next + i as i64, stamp, flag as i64],
                 )?;
-                if n > 0 && !added.contains(k) {
-                    added.push(k.clone());
+                let list = if flag { &mut secret } else { &mut plain };
+                if n > 0 && !list.contains(k) {
+                    list.push(k.clone());
                 }
             }
         }
         tx.commit()?;
-        Ok(added)
+        Ok((secret, plain))
     }
 
     /// Rebuild the master list from every onboarded project's stored
@@ -694,7 +779,8 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        SCHEMA_VERSION, key, open_encrypted, table_counts, tests::UNDO_V12, upgrade,
+        SCHEMA_VERSION, key, open_encrypted, table_counts, tests::UNDO_V12, tests::UNDO_V15,
+        upgrade,
     };
     use super::*;
     use crate::{config::Config, detect, model::EnvName};
@@ -719,7 +805,7 @@ mod tests {
         db.settings_set("probe", "\"kept\"").unwrap();
         // Back to v11: what v12 added gone, the version lowered.
         db.conn()
-            .execute_batch(&format!("{UNDO_V12} PRAGMA user_version = 11;"))
+            .execute_batch(&format!("{UNDO_V15} {UNDO_V12} PRAGMA user_version = 11;"))
             .unwrap();
         let want = table_counts(db.conn()).unwrap();
         drop(db);
@@ -802,7 +888,7 @@ mod tests {
         // Back to v12: the new columns gone.
         db.conn()
             .execute_batch(&format!(
-                "{} {} PRAGMA user_version = 12;",
+                "{UNDO_V15} {} {} PRAGMA user_version = 12;",
                 super::super::tests::UNDO_V14,
                 super::super::tests::UNDO_V13
             ))
@@ -833,6 +919,73 @@ mod tests {
         o.env_file = EnvFile::None;
         db.save_onboarding(&o).unwrap();
         assert_eq!(db.onboarding(pid).unwrap().unwrap().env_file, EnvFile::None);
+    }
+
+    /// A store as 4.0 / 4.1 left it (schema v14: every `.env`-only key a
+    /// secret, whatever its name) upgrades to v15 keeping every value and
+    /// every flag: a secret the old rule made cannot be told from one the
+    /// owner meant, so nothing is unmasked on a guess. The owner's mark
+    /// turns it plain, and a refresh keeps that.
+    #[test]
+    fn a_v14_store_keeps_its_old_rule_secrets_until_the_owner_marks_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        let repo = dir.path().join("widget-api");
+        copy_dir(&fixture("node-single"), &repo);
+        std::fs::write(repo.join(".env"), "PORT=3999\nAPI_TOKEN=fake-tok\n").unwrap();
+        let db = Db::open(&root).unwrap();
+        let cfg = Config::default();
+        let draft = detect::scan(&repo, &cfg).unwrap();
+        let (p, _) = crate::projenv::onboard(
+            &db,
+            &cfg,
+            crate::projenv::Target::New(draft),
+            crate::projenv::Answers {
+                gitops: Some(fixture("gitops/widget-api")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pid = p.id.unwrap();
+        // 4.1's shape: PORT stored secret by the old rule; back to v14.
+        db.set_project_secret(pid, "PORT", true).unwrap();
+        db.conn()
+            .execute_batch(&format!("{UNDO_V15} PRAGMA user_version = 14;"))
+            .unwrap();
+        let before = rows_of(&db, pid);
+        drop(db);
+
+        let c = upgrade::check(&root).unwrap();
+        assert!(c.ok && c.would_migrate_schema, "{c:?}");
+        assert_eq!((c.schema, c.schema_wanted), (14, SCHEMA_VERSION));
+        let db = Db::open(&root).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 15);
+        let k = key::load(&root).unwrap().unwrap();
+        let copy = open_encrypted(&upgrade::backup_path(&root), &k).unwrap();
+        let v: i32 = copy
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 14, "the copy kept first is the v14 store");
+        drop(copy);
+        assert_eq!(rows_of(&db, pid), before, "every value and flag kept");
+        assert!(db.key_marks(pid).unwrap().is_empty());
+        let xq1 = |db: &Db| crate::projenv::resolve(db, &cfg, &p, Some(&p.apps[0]), "xq1").unwrap();
+        assert!(
+            xq1(&db).missing.contains(&"PORT".to_string()),
+            "still a secret"
+        );
+
+        // The owner's mark makes it plain; a refresh keeps it.
+        crate::storeenv::mark(&db, &p, "PORT", false).unwrap();
+        assert_eq!(db.key_marks(pid).unwrap().get("PORT"), Some(&false));
+        assert!(!xq1(&db).missing.contains(&"PORT".to_string()));
+        crate::projenv::refresh(&db, &cfg, &p, &crate::gitops::remote::fake::FakeGh::new())
+            .unwrap();
+        assert!(!xq1(&db).missing.contains(&"PORT".to_string()));
+        let dit = db.project_var(pid, "dit", "PORT").unwrap().unwrap();
+        assert_eq!((dit.value.as_str(), dit.secret), ("3999", false));
+        // API_TOKEN, a secret by name, is untouched by all of it.
+        assert!(xq1(&db).missing.contains(&"API_TOKEN".to_string()));
     }
 
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
@@ -905,7 +1058,7 @@ mod tests {
         // Back to v13, 3.8.0's shape, plus the two cases it could hold.
         db.conn()
             .execute_batch(&format!(
-                "{} PRAGMA user_version = 13;
+                "{UNDO_V15} {} PRAGMA user_version = 13;
                  INSERT INTO project_env_vars
                    (project_id, env, key, value, secret, origin, position, updated_at)
                    VALUES ({a}, '*', 'DB_HOST', 'fake-shadowed', 1, 'dotenv', 9, 'then');

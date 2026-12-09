@@ -265,8 +265,21 @@ pub fn is_valid_key(key: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-/// The "looks like a secret" rule for keys:
-/// `(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn|private[_-]?key)`,
+/// The "looks like a secret" rule for keys (the one automatic signal a
+/// key is a secret; an owner's mark always wins over it):
+///
+/// - `(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn|private[_-]?key)`
+///   anywhere, or `credential` anywhere;
+/// - a word (split on `_`, `-`, `.`) holding `PWD` (`DB_PWD`; not the
+///   shell's own `PWD` / `OLDPWD`), or a word `AUTH` (`CLIENT_AUTH`,
+///   `AUTH_HEADER`; not `AUTHOR`, not `OAUTH_…`), unless the name ends in
+///   a switch's word ([`AUTH_SETTING_SUFFIX`]: `AUTH_ENABLED`, `AUTH_MODE`);
+/// - a last word `KEY` (`KEY`, `ENCRYPTION_KEY`, `SIGNING_KEY`) or the
+///   words `ACCESS_KEY` (`AWS_ACCESS_KEY_ID`), unless the word before
+///   `KEY` names a lookup ([`LOOKUP_KEY_WORDS`]: `PORT_KEY`, `SORT_KEY`,
+///   `PARTITION_KEY`, `PRIMARY_KEY`, `PUBLIC_KEY`, …; `CACHE_KEY_PREFIX`
+///   does not end in `KEY` at all);
+///
 /// except keys ending `_PATH` / `_URL` / `_HOST` / `_ENDPOINT` / `_NAME` /
 /// `_ORDER` — a token's location or label is not a secret.
 pub fn is_secret_key(key: &str) -> bool {
@@ -277,13 +290,101 @@ pub fn is_secret_key(key: &str) -> bool {
         return false;
     }
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn|private[_-]?key)",
-        )
-        .expect("secret-key regex")
-    })
-    .is_match(key)
+    if RE
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn|private[_-]?key|credential)",
+            )
+            .expect("secret-key regex")
+        })
+        .is_match(key)
+    {
+        return true;
+    }
+    let words: Vec<&str> = upper
+        .split(['_', '-', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !matches!(upper.as_str(), "PWD" | "OLDPWD") && words.iter().any(|w| w.contains("PWD")) {
+        return true;
+    }
+    if words.contains(&"AUTH") && !AUTH_SETTING_SUFFIX.iter().any(|s| upper.ends_with(s)) {
+        return true;
+    }
+    if words.windows(2).any(|w| w == ["ACCESS", "KEY"]) {
+        return true;
+    }
+    if words.last() == Some(&"KEY") {
+        let before = words.len().checked_sub(2).map(|i| words[i]);
+        return !before.is_some_and(|b| LOOKUP_KEY_WORDS.contains(&b));
+    }
+    false
+}
+
+/// A word before a last `KEY` that makes the name a lookup's, not a
+/// secret's (`PORT_KEY` names the key holding a port).
+pub const LOOKUP_KEY_WORDS: [&str; 18] = [
+    "PORT",
+    "SORT",
+    "PARTITION",
+    "PRIMARY",
+    "FOREIGN",
+    "HASH",
+    "RANGE",
+    "ROUTING",
+    "LOOKUP",
+    "CACHE",
+    "GROUP",
+    "PUBLIC",
+    "MAP",
+    "INDEX",
+    "SHARD",
+    "QUEUE",
+    "TOPIC",
+    "BUCKET",
+];
+
+/// The ends of an `AUTH` name that make it a switch or a label, not a
+/// credential (`AUTH_ENABLED`, `AUTH_MODE`).
+pub const AUTH_SETTING_SUFFIX: [&str; 8] = [
+    "_ENABLED",
+    "_DISABLED",
+    "_MODE",
+    "_TYPE",
+    "_PROVIDER",
+    "_METHOD",
+    "_SCHEME",
+    "_REQUIRED",
+];
+
+/// The one value that marks its key a secret whatever the name: a URL
+/// with a password in it (`scheme://user:password@host…`, the password
+/// not empty), as `DATABASE_URL` / `REDIS_URL` often are. No other value
+/// is looked at.
+pub fn is_secret_value(value: &str) -> bool {
+    let v = value.trim();
+    let Some((scheme, rest)) = v.split_once("://") else {
+        return false;
+    };
+    let mut cs = scheme.chars();
+    if !cs.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((userinfo, _host)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    userinfo
+        .split_once(':')
+        .is_some_and(|(_, password)| !password.is_empty())
+}
+
+/// [`is_secret_key`] or [`is_secret_value`]: whether a key with this
+/// value is taken as a secret when nobody said.
+pub fn is_secret_pair(key: &str, value: &str) -> bool {
+    is_secret_key(key) || is_secret_value(value)
 }
 
 fn clip(s: &str) -> String {
@@ -509,6 +610,80 @@ EMPTY=\n";
         ] {
             assert!(!is_secret_key(k), "{k}");
         }
+    }
+
+    /// The wider name rule (5.0.0): names are the one automatic signal.
+    #[test]
+    fn secret_rule_catches_the_usual_give_aways_and_not_lookups() {
+        for k in [
+            "DB_PWD",
+            "dbpwd",
+            "CREDENTIALS",
+            "GOOGLE_CREDENTIAL",
+            "CLIENT_AUTH",
+            "AUTH_HEADER",
+            "BASIC_AUTH",
+            "KEY",
+            "ENCRYPTION_KEY",
+            "SIGNING_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "STRIPE_KEY",
+            "API_TOKEN",
+        ] {
+            assert!(is_secret_key(k), "{k} is a secret");
+        }
+        for k in [
+            "PORT",
+            "PWD",
+            "OLDPWD",
+            "AUTHOR",
+            "AUTHOR_EMAIL",
+            "OAUTH_REDIRECT_URL",
+            "AUTH_URL",
+            "AUTH_ENABLED",
+            "AUTH_MODE",
+            "PORT_KEY",
+            "CACHE_KEY_PREFIX",
+            "PARTITION_KEY",
+            "SORT_KEY",
+            "PRIMARY_KEY",
+            "PUBLIC_KEY",
+            "KEYCLOAK_REALM",
+            "MONKEY",
+            "KEY_PREFIX",
+            "SIGNING_KEY_PATH",
+            "DATABASE_URL",
+        ] {
+            assert!(!is_secret_key(k), "{k} is plain");
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_password_is_the_one_secret_value() {
+        for v in [
+            "postgres://app:fake-pw@db.example.test:5432/app",
+            "redis://:fake-pw@cache.example.test:6379/0",
+            "amqp://u:p@mq.example.test",
+        ] {
+            assert!(is_secret_value(v), "{v}");
+            assert!(is_secret_pair("DATABASE_URL", v));
+        }
+        for v in [
+            "postgres://db.example.test:5432/app",
+            "postgres://app@db.example.test/app",
+            "postgres://app:@db.example.test/app",
+            "https://example.test/path?next=a:b@c",
+            "user:pw@host",
+            "8080",
+            "",
+        ] {
+            assert!(!is_secret_value(v), "{v}");
+        }
+        assert!(!is_secret_pair(
+            "REDIS_URL",
+            "redis://cache.example.test:6379"
+        ));
     }
 
     #[test]

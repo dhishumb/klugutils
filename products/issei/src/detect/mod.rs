@@ -415,6 +415,28 @@ fn keys_from_sample(app: &mut App, text: &str) {
     app.required_keys = required;
 }
 
+/// Whether a run command plainly serves: it goes through a server
+/// launcher (uvicorn, gunicorn, hypercorn, daphne, granian, `python -m
+/// http.server`, `manage.py runserver`, `flask … run`) or names the
+/// `{port}` it is given. A plain `python worker.py` or `node x.js` may
+/// listen too, but that is not knowable from the command.
+pub(crate) fn serves(argv: &[String]) -> bool {
+    const LAUNCHERS: [&str; 5] = ["uvicorn", "gunicorn", "hypercorn", "daphne", "granian"];
+    let name = |t: &str| {
+        std::path::Path::new(t)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    argv.iter().any(|t| t.contains("{port}"))
+        || argv.iter().any(|t| LAUNCHERS.contains(&name(t).as_str()))
+        || argv.iter().any(|t| t == "http.server" || t == "runserver")
+        || argv
+            .iter()
+            .position(|t| name(t) == "flask")
+            .is_some_and(|i| argv[i + 1..].iter().any(|t| t == "run"))
+}
+
 fn finish_role(app: &mut App) {
     if app.default_port.is_none() && app.port_key.is_some() {
         app.default_port = ports::default_port(app.kind);
@@ -460,6 +482,23 @@ mod tests {
                 d.apps.iter().map(|a| &a.app_id).collect::<Vec<_>>()
             )
         })
+    }
+
+    #[test]
+    fn a_command_serves_through_a_server_launcher_or_a_port() {
+        let s = |argv: &[&str]| serves(&argv.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        assert!(s(&["uv", "run", "uvicorn", "a:app"]));
+        assert!(s(&["python", "-m", "uvicorn", "a:app"]));
+        assert!(s(&[".venv/bin/gunicorn", "a.wsgi"]));
+        assert!(s(&["hypercorn", "a:app"]));
+        assert!(s(&["python", "-m", "http.server", "8000"]));
+        assert!(s(&["python", "manage.py", "runserver"]));
+        assert!(s(&["uv", "run", "flask", "--app", "a", "run"]));
+        assert!(s(&["python", "worker.py", "--port", "{port}"]));
+        assert!(!s(&["uv", "run", "python", "worker.py"]));
+        assert!(!s(&["node", "server.js"]));
+        assert!(!s(&["flask", "db", "upgrade"]), "flask without run");
+        assert!(!s(&["uv", "run", "python", "-m", "acme"]));
     }
 
     #[test]

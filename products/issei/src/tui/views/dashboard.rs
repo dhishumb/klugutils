@@ -175,6 +175,41 @@ impl DashboardView {
         });
     }
 
+    /// `C`: the VS Code attach configuration of every app whose
+    /// debugger listens, to the clipboard (as `y` copies the log), to
+    /// paste into a launch.json's `"configurations"`.
+    fn copy_attach_config(&self) {
+        let targets: Vec<crate::debug::attach::Target> = self
+            .ws
+            .borrow()
+            .run
+            .as_ref()
+            .map(|r| r.apps.iter().filter_map(|a| a.attach_target()).collect())
+            .unwrap_or_default();
+        let text = crate::debug::attach::snippet(&targets);
+        if text.is_empty() {
+            self.ws
+                .borrow_mut()
+                .notice("no debugger listens in this run — nothing to attach to");
+            return;
+        }
+        let n = targets.len();
+        let path = self
+            .search_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::tui::clipboard::copy(&format!("{text}\n"), &path);
+            tx.app(Msg::LogExported(res.map(|()| {
+                format!(
+                    "copied the attach config of {n} app(s): paste it into .vscode/launch.json's \"configurations\" (or your user settings' \"launch\")"
+                )
+            })));
+        });
+    }
+
     fn attach_hint(&self) -> String {
         let ws = self.ws.borrow();
         let Some(run) = &ws.run else {
@@ -203,6 +238,150 @@ impl DashboardView {
             )
         }
     }
+
+    /// The app the cursor is on (the log pane follows it).
+    pub fn selected(&self) -> usize {
+        self.sel
+    }
+
+    /// The log pane alone (the selected app's output, or every app's
+    /// merged), with a failed app's own last lines under its reason at
+    /// the bottom: the dashboard's right half, and the running screen
+    /// of the project-first layout.
+    pub fn render_log(&mut self, f: &mut Frame, right: Rect, theme: &Theme) {
+        let ws = self.ws.borrow();
+        let Some(run) = &ws.run else {
+            return;
+        };
+        // A failed app (not the merged view): its reason and its own
+        // last lines, verbatim with secrets masked, under the log.
+        let failed = (!self.merged && !run.apps.is_empty())
+            .then(|| &run.apps[self.sel.min(run.apps.len() - 1)])
+            .and_then(|a| {
+                let secrets = secrets_of(&ws, &a.app_id);
+                crate::launch::state::failure(a, &secrets).map(|(r, t)| (a.app_id.clone(), r, t))
+            });
+        let right = match &failed {
+            Some((app, reason, tail)) => {
+                let h = failure_height(tail.len(), right.height);
+                let [log, why] =
+                    Layout::vertical([Constraint::Min(3), Constraint::Length(h)]).areas(right);
+                failure_box(f, why, app, reason, tail, theme);
+                log
+            }
+            None => right,
+        };
+
+        let merged: VecDeque<LogLine>;
+        let (lines, title): (&VecDeque<LogLine>, String) = if self.merged || run.apps.is_empty() {
+            let mut all: Vec<LogLine> = run
+                .apps
+                .iter()
+                .flat_map(|a| a.logs.iter().cloned())
+                .collect();
+            all.sort_by_key(|l| l.at);
+            merged = all.into_iter().collect();
+            (&merged, " all apps ".to_string())
+        } else {
+            let a = &run.apps[self.sel.min(run.apps.len() - 1)];
+            (&a.logs, format!(" {} ", a.app_id))
+        };
+        let title = match (&self.filter_edit, self.tail.filter()) {
+            (Some(e), _) => format!("{title}/{e}▏ "),
+            (None, Some(fl)) => format!("{title}/{fl} "),
+            (None, None) if self.tail.following() => title,
+            (None, None) => format!("{title}(G to follow) "),
+        };
+        // The pane's keys, where the eye already is.
+        let title = if self.filter_edit.is_some() {
+            title
+        } else if self.log_pane {
+            format!("{title}— y copy · w save · h back ")
+        } else {
+            format!("{title}— l to scroll · y copy · w save ")
+        };
+        let block = Block::bordered()
+            .title(title)
+            .border_style(Style::default().fg(if self.log_pane {
+                theme.accent
+            } else {
+                theme.muted
+            }));
+        let tail = LogTail::new(lines, *theme)
+            .block(block)
+            .show_target(self.merged);
+        f.render_stateful_widget(tail, right, &mut self.tail);
+        if let Some(r) = &run.last_reason
+            && matches!(run.phase, Phase::Failed(_))
+        {
+            let rect = Rect::new(
+                right.x + 2,
+                right.y + right.height.saturating_sub(1),
+                right.width.saturating_sub(4),
+                1,
+            );
+            f.render_widget(
+                ratatui::widgets::Paragraph::new(Line::from(Span::styled(
+                    format!(
+                        " {} ",
+                        crate::tui::text::truncate(r, rect.width.saturating_sub(2) as usize)
+                    ),
+                    Style::default().fg(theme.error),
+                ))),
+                rect,
+            );
+        }
+    }
+}
+
+/// The secret values of the run's app `app_id`, from the plan the run
+/// started from (what its failure's tail masks).
+pub(crate) fn secrets_of(ws: &crate::tui::workspace::Workspace, app_id: &str) -> Vec<String> {
+    ws.last_plan
+        .as_ref()
+        .and_then(|p| p.apps.iter().find(|a| a.app_id == app_id))
+        .map(|a| a.secret_values())
+        .unwrap_or_default()
+}
+
+/// Rows [`failure_box`] takes for `tail` lines within `height`: the
+/// border, the reason, the lines; at most half the height.
+pub(crate) fn failure_height(tail: usize, height: u16) -> u16 {
+    ((tail + 3) as u16).min((height / 2).max(4))
+}
+
+/// Why `app` failed: issei's one-line reason, then the app's own last
+/// lines exactly as it printed them (a traceback, a compiler error),
+/// the last ones kept when they do not all fit.
+pub(crate) fn failure_box(
+    f: &mut Frame,
+    area: Rect,
+    app: &str,
+    reason: &str,
+    tail: &[String],
+    theme: &Theme,
+) {
+    let block = Block::bordered()
+        .title(format!(" {app} failed — its last output "))
+        .border_style(Style::default().fg(theme.error));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let mut lines = vec![Line::from(Span::styled(
+        reason.to_string(),
+        Style::default()
+            .fg(theme.error)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let room = (inner.height as usize).saturating_sub(1);
+    if tail.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(it printed nothing)",
+            Style::default().fg(theme.muted),
+        )));
+    }
+    let skip = tail.len().saturating_sub(room);
+    lines.extend(tail.iter().skip(skip).map(|l| Line::from(l.clone())));
+    f.render_widget(ratatui::widgets::Paragraph::new(lines), inner);
 }
 
 fn glyph(s: &AppStatus) -> (&'static str, fn(&Theme) -> ratatui::style::Color) {
@@ -270,8 +449,11 @@ impl View<Msg> for DashboardView {
             ("a", "merged"),
             ("x", "stop all"),
             ("r", "relaunch"),
-            ("o", "editor"),
+            ("o", "editor (on the project)"),
             ("c", "attach info"),
+            // `C`: `y`'s copy for the attach configuration, next to
+            // `c` that shows where it attaches.
+            ("C", "copy the VS Code attach config (launch.json entries)"),
         ]
     }
 
@@ -357,66 +539,8 @@ impl View<Msg> for DashboardView {
             left,
             &mut st,
         );
-
-        let merged: VecDeque<LogLine>;
-        let (lines, title): (&VecDeque<LogLine>, String) = if self.merged || run.apps.is_empty() {
-            let mut all: Vec<LogLine> = run
-                .apps
-                .iter()
-                .flat_map(|a| a.logs.iter().cloned())
-                .collect();
-            all.sort_by_key(|l| l.at);
-            merged = all.into_iter().collect();
-            (&merged, " all apps ".to_string())
-        } else {
-            let a = &run.apps[self.sel.min(run.apps.len() - 1)];
-            (&a.logs, format!(" {} ", a.app_id))
-        };
-        let title = match (&self.filter_edit, self.tail.filter()) {
-            (Some(e), _) => format!("{title}/{e}▏ "),
-            (None, Some(fl)) => format!("{title}/{fl} "),
-            (None, None) if self.tail.following() => title,
-            (None, None) => format!("{title}(G to follow) "),
-        };
-        // The pane's keys, where the eye already is.
-        let title = if self.filter_edit.is_some() {
-            title
-        } else if self.log_pane {
-            format!("{title}— y copy · w save · h back ")
-        } else {
-            format!("{title}— l to scroll · y copy · w save ")
-        };
-        let block = Block::bordered()
-            .title(title)
-            .border_style(Style::default().fg(if self.log_pane {
-                theme.accent
-            } else {
-                theme.muted
-            }));
-        let tail = LogTail::new(lines, *theme)
-            .block(block)
-            .show_target(self.merged);
-        f.render_stateful_widget(tail, right, &mut self.tail);
-        if let Some(r) = &run.last_reason
-            && matches!(run.phase, Phase::Failed(_))
-        {
-            let rect = Rect::new(
-                right.x + 2,
-                right.y + right.height.saturating_sub(1),
-                right.width.saturating_sub(4),
-                1,
-            );
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(Line::from(Span::styled(
-                    format!(
-                        " {} ",
-                        crate::tui::text::truncate(r, rect.width.saturating_sub(2) as usize)
-                    ),
-                    Style::default().fg(theme.error),
-                ))),
-                rect,
-            );
-        }
+        drop(ws);
+        self.render_log(f, right, theme);
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
@@ -531,6 +655,7 @@ impl View<Msg> for DashboardView {
                 let hint = self.attach_hint();
                 self.ws.borrow_mut().notice(hint);
             }
+            KeyCode::Char('C') => self.copy_attach_config(),
             _ => return KeyOutcome::Pass,
         }
         KeyOutcome::Consumed
@@ -540,6 +665,30 @@ impl View<Msg> for DashboardView {
         match msg {
             Msg::Run(ev) => {
                 let mut ws = self.ws.borrow_mut();
+                // An app that prints one of its own secret values: the
+                // value is masked in what the TUI keeps and shows (the
+                // log, the failure's tail, `y` / `w`).
+                let masked;
+                let ev = match ev {
+                    RunEvent::Output {
+                        app_id,
+                        stream,
+                        line,
+                    } => {
+                        let secrets = secrets_of(&ws, app_id);
+                        if secrets.iter().any(|s| line.contains(s.as_str())) {
+                            masked = RunEvent::Output {
+                                app_id: app_id.clone(),
+                                stream: *stream,
+                                line: crate::launch::state::mask_secrets(line, &secrets),
+                            };
+                            &masked
+                        } else {
+                            ev
+                        }
+                    }
+                    _ => ev,
+                };
                 let Some(run) = ws.run.as_mut() else {
                     return false;
                 };
@@ -564,18 +713,13 @@ impl View<Msg> for DashboardView {
                     }
                     RunEvent::LaunchJsonWritten(p) => {
                         ws.notice(format!("attach configs written to {}", p.display()));
-                        if ws.cfg.editor.open_on_debug && !ws.cfg.editor.terminal {
-                            let root = ws.project().map(|p| p.root.clone()).unwrap_or_default();
-                            let argv = ws.cfg.editor_argv(&root, &[]);
-                            if let Err(e) = crate::debug::editor::open_detached(&argv) {
-                                ws.error(format!("editor: {e}"));
-                            }
-                        } else if ws.cfg.editor.open_on_debug {
-                            ws.notice(format!(
-                                "attach configs written to {} — press o to open the editor",
-                                p.display()
-                            ));
-                        }
+                    }
+                    // The editor opens on a project once its debugged
+                    // apps listen (not at spawn: nothing to attach to
+                    // yet), once per project.
+                    RunEvent::DebugReady { root, .. } => {
+                        let root = root.clone();
+                        super::open_on_debug_ready(&mut ws, &root);
                     }
                     RunEvent::Failed { app_id, reason } if app_id.is_empty() => {
                         ws.error(reason.clone());

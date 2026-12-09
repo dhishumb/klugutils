@@ -4,10 +4,17 @@
 //!
 //! - gitops gives the non-secret values of each environment (`dit`,
 //!   `pac`, `prod`, … whatever folders there are; see [`crate::gitops`]).
-//! - Secrets are the keys the project's `.env` has and no environment
-//!   in gitops has; their values come from that `.env`, are stored once
-//!   for every environment (env `*`) flagged secret, and are never
-//!   written over by a refresh (the store is where they live now).
+//! - The keys the project's `.env` has and no environment in gitops has
+//!   are stored for the lower envs (`local`, `dit`) from that `.env`,
+//!   and never written over by a refresh (the store is where they live
+//!   now). Since 5.0.0 such a key is a secret only when its name (or a
+//!   URL with a password as its value) says so; any other is a plain
+//!   value (`PORT`). The owner flips a key either way (`#`, `issei env
+//!   mark`), and that mark wins over the rule and every later import.
+//!   A store made before 5.0.0 keeps the flags it had (every such key a
+//!   secret); [`old_rule_secrets`] names the keys that are secret only
+//!   by that old rule, and nothing but the owner (`issei env relax`,
+//!   `R` in the Env tab) makes them plain.
 //! - `local` is not stored: it is the dev environment (`dit`, the
 //!   *gitops: dev env* setting) with the app's own host keys set to
 //!   `localhost` and its port key to the app's local port, worked out
@@ -18,7 +25,7 @@
 //! Nothing here prints or logs a value; reports name keys only.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -430,7 +437,7 @@ pub fn layout_for(cfg: &Config, o: &Onboarding) -> Layout {
 }
 
 /// The env files secrets are taken from. Chosen: that file (a missing
-/// one is named in a note by [`deduce_secrets`]); none: nothing; not
+/// one is named in a note by [`env_file_keys`]); none: nothing; not
 /// chosen: the project's first env file ([`crate::detect::env_files`]:
 /// `.env`, `.env.local`, …), then each app's own (its env target),
 /// those that exist, once each.
@@ -507,31 +514,57 @@ pub fn env_file_answer(root: &Path, typed: &str) -> Result<EnvFile, String> {
     ))
 }
 
-/// The secrets in `files`: keys that no gitops environment has, with a
-/// value (blank = unset, nothing to keep). The first file to have a key
-/// wins. Notes name files and counts, never values.
-pub fn deduce_secrets(
+/// The keys in `files` that no gitops environment has, with a value
+/// (blank = unset, nothing to keep), each with whether it is a secret:
+/// only when its name, or its value (a URL with a password), says so
+/// ([`crate::envfile::is_secret_pair`]); any other is a plain value
+/// (`PORT`). The owner's mark of a key wins over this when stored
+/// ([`Db::add_env_file_values`]). The first file to have a key wins.
+/// Notes name files and counts, never values.
+pub fn env_file_keys(
     files: &[PathBuf],
     gitops_keys: &BTreeSet<String>,
-) -> (Vec<(String, String)>, Vec<String>) {
-    let mut out: Vec<(String, String)> = Vec::new();
+) -> (Vec<(String, String, bool)>, Vec<String>) {
+    env_file_keys_flagged(files, gitops_keys, &BTreeMap::new())
+}
+
+/// [`env_file_keys`], its notes counting each key by the flag the store
+/// gives it (`flags`: [`Db::key_flags`], the owner's mark, else the
+/// key's stored values'), the name rule only for a key the store does
+/// not know: what the store holds after the import, not what the rule
+/// alone would say (a store made before 5.0.0 keeps its flags).
+pub fn env_file_keys_flagged(
+    files: &[PathBuf],
+    gitops_keys: &BTreeSet<String>,
+    flags: &BTreeMap<String, bool>,
+) -> (Vec<(String, String, bool)>, Vec<String>) {
+    let mut out: Vec<(String, String, bool)> = Vec::new();
     let mut notes = Vec::new();
     for f in files {
         let Ok(text) = std::fs::read_to_string(f) else {
-            notes.push(format!("{}: not readable; no secrets from it", f.display()));
+            notes.push(format!("{}: not readable; nothing from it", f.display()));
             continue;
         };
         let doc = EnvDoc::parse(&text);
-        let mut n = 0;
+        let (mut secrets, mut plain) = (0, 0);
         for (k, v) in doc.pairs() {
-            if gitops_keys.contains(&k) || v.is_empty() || out.iter().any(|(x, _)| *x == k) {
+            if gitops_keys.contains(&k) || v.is_empty() || out.iter().any(|(x, _, _)| *x == k) {
                 continue;
             }
-            out.push((k, v));
-            n += 1;
+            let secret = crate::envfile::is_secret_pair(&k, &v);
+            if flags.get(&k).copied().unwrap_or(secret) {
+                secrets += 1;
+            } else {
+                plain += 1;
+            }
+            out.push((k, v, secret));
         }
-        if n > 0 {
-            notes.push(format!("{}: {n} secret(s) not in gitops", f.display()));
+        if secrets + plain > 0 {
+            notes.push(format!(
+                "{}: {} key(s) not in gitops ({secrets} secret, {plain} plain)",
+                f.display(),
+                secrets + plain
+            ));
         }
     }
     (out, notes)
@@ -624,20 +657,27 @@ pub fn own_host_keys(port_key: Option<&str>) -> Vec<String> {
 /// The keys that hold an app's own port in `vars`: the app's port key
 /// when it is there, and the one issei's detection
 /// (`detect::ports::port_key_from_keys`, which skips dependencies such
-/// as `DB_PORT`) picks from the non-secret (gitops) keys.
-pub fn own_port_keys(vars: &[EnvVar], app: Option<&App>) -> Vec<String> {
+/// as `DB_PORT`) picks from the non-secret keys gitops gives the dev env
+/// (`shared`: the deployed config names the port the app listens on);
+/// only when gitops names none, from every non-secret key. So a `PORT`
+/// only the project's env file has (a plain value since 5.0.0) never
+/// hides gitops's own port key (`SVC_PORT`).
+pub fn own_port_keys(vars: &[EnvVar], shared: &BTreeSet<String>, app: Option<&App>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(k) = app.and_then(|a| a.port_key.clone())
         && vars.iter().any(|v| v.key == k)
     {
         out.push(k);
     }
-    let plain: Vec<&str> = vars
-        .iter()
-        .filter(|v| !v.secret)
-        .map(|v| v.key.as_str())
-        .collect();
-    if let Some(k) = crate::detect::ports::port_key_from_keys(&plain)
+    let plain = |only_shared: bool| -> Vec<&str> {
+        vars.iter()
+            .filter(|v| !v.secret && (!only_shared || shared.contains(&v.key)))
+            .map(|v| v.key.as_str())
+            .collect()
+    };
+    let detected = crate::detect::ports::port_key_from_keys(&plain(true))
+        .or_else(|| crate::detect::ports::port_key_from_keys(&plain(false)));
+    if let Some(k) = detected
         && !out.contains(&k)
     {
         out.push(k);
@@ -650,10 +690,15 @@ pub fn own_port_keys(vars: &[EnvVar], app: Option<&App>) -> Vec<String> {
 /// `localhost` and its port keys ([`own_port_keys`]) are the app's port
 /// (its *default port*: the one its sample or `.env` gave; without one
 /// the dev value stays). Without an app only the generic host keys
-/// change. Returns the values and the keys that were changed.
-pub fn derive_local(dev: &[EnvVar], app: Option<&App>) -> (Vec<EnvVar>, Vec<String>) {
+/// change. `shared`: the keys gitops gives the dev env (see
+/// [`own_port_keys`]). Returns the values and the keys that were changed.
+pub fn derive_local(
+    dev: &[EnvVar],
+    shared: &BTreeSet<String>,
+    app: Option<&App>,
+) -> (Vec<EnvVar>, Vec<String>) {
     let ports = if app.is_some() {
-        own_port_keys(dev, app)
+        own_port_keys(dev, shared, app)
     } else {
         Vec::new()
     };
@@ -701,6 +746,9 @@ pub struct Resolved {
     /// here, in order: the Env tab's `- needs value` rows; a launch
     /// names them before it starts.
     pub missing: Vec<String>,
+    /// The keys of `missing` that are [`OLD_RULE`] ([`old_rule_secrets`]):
+    /// a launch's pre-flight says so after the missing line.
+    pub old_rule: Vec<String>,
 }
 
 fn to_var(s: StoredVar) -> EnvVar {
@@ -725,20 +773,33 @@ fn meta_of(s: &StoredVar) -> Meta {
 /// The secret keys known for `app` of a project, in order: every key a
 /// stored value of the project marks secret (any env), then the app's
 /// own secret keys (its sample's, its env file's: the per-app values)
-/// the project's store has no value of at all. An env with no value for
-/// one shows it as a placeholder.
+/// the project's store has no value of at all. The owner's marks
+/// ([`Db::mark_project_key`]) decide over both: a key marked secret is
+/// one even with no value anywhere, a key marked plain never is. An env
+/// with no value for one shows it as a placeholder.
 pub fn known_secrets(db: &Db, project_id: i64, app: Option<&App>) -> anyhow::Result<Vec<String>> {
     let all = db.project_env_all(project_id)?;
+    let marks = db.key_marks(project_id)?;
+    let plain = |k: &str| marks.get(k) == Some(&false);
     let mut out: Vec<String> = Vec::new();
     for s in all.iter().filter(|s| s.secret) {
-        if !out.contains(&s.key) {
+        if !out.contains(&s.key) && !plain(&s.key) {
             out.push(s.key.clone());
+        }
+    }
+    for (k, _) in marks.iter().filter(|(_, s)| **s) {
+        if !out.contains(k) {
+            out.push(k.clone());
         }
     }
     if let Some(id) = app.and_then(|a| a.id) {
         for env in EnvName::ALL {
             for v in db.env_list(id, env)? {
-                if v.secret && !out.contains(&v.key) && !all.iter().any(|s| s.key == v.key) {
+                if v.secret
+                    && !out.contains(&v.key)
+                    && !plain(&v.key)
+                    && !all.iter().any(|s| s.key == v.key)
+                {
                     out.push(v.key);
                 }
             }
@@ -747,9 +808,91 @@ pub fn known_secrets(db: &Db, project_id: i64, app: Option<&App>) -> anyhow::Res
     Ok(out)
 }
 
-/// The environments a project has in the store: `local` first when its
-/// dev environment is there, then the gitops ones.
+/// What a key secret only by the pre-5.0 rule is called, in every
+/// sentence that names such keys.
+pub const OLD_RULE: &str = "secret only by the pre-5.0 rule";
+
+/// The keys of a project that are a secret only because a store made
+/// before 5.0.0 flagged every key of the project's env file that gitops
+/// lacks (5.0.0 keeps stored flags): a key is one when
+/// - a stored value of it is flagged secret,
+/// - the owner has no mark for it ([`Db::key_marks`]: either way, the
+///   owner's word stands),
+/// - no gitops environment of the project has it (none of its stored
+///   values carries a gitops value or came from gitops: what the last
+///   import recorded of the keys gitops gave, the set the env file's
+///   keys are taken against), and
+/// - [`crate::envfile::is_secret_pair`] says plain for its name and for
+///   every stored value of it (one value that is a URL with a password
+///   keeps it a secret).
+///
+/// In the store's order (by env, then position), each key once. Only
+/// names; nothing is changed here: [`crate::storeenv::relax`] makes them
+/// plain, and only when the owner asks.
+pub fn old_rule_secrets(db: &Db, project_id: i64) -> anyhow::Result<Vec<String>> {
+    let all = db.project_env_all(project_id)?;
+    let marks = db.key_marks(project_id)?;
+    let mut keys: Vec<&str> = Vec::new();
+    for s in &all {
+        if !keys.contains(&s.key.as_str()) {
+            keys.push(&s.key);
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .filter(|k| {
+            let rows = || all.iter().filter(|s| s.key == *k);
+            !marks.contains_key(*k)
+                && rows().any(|s| s.secret)
+                && rows().all(|s| s.gitops_value.is_none() && s.origin != "gitops")
+                && !crate::envfile::is_secret_key(k)
+                && rows().all(|s| !crate::envfile::is_secret_pair(k, &s.value))
+        })
+        .map(String::from)
+        .collect())
+}
+
+/// The one sentence that names keys [`OLD_RULE`] and the way to make
+/// them plain (`how`: `issei env relax acme`, `R`): `3 of these are …`
+/// after a list of missing secrets (`of_these`), else `3 keys are …`.
+/// At most `max` names, then `+N more`. Names only, never a value.
+pub fn old_rule_line(keys: &[String], of_these: bool, how: &str, max: usize) -> String {
+    let n = keys.len();
+    let lead = match (of_these, n) {
+        (true, 1) => "1 of these is".to_string(),
+        (true, n) => format!("{n} of these are"),
+        (false, 1) => "1 key is".to_string(),
+        (false, n) => format!("{n} keys are"),
+    };
+    let names = if n > max {
+        format!("{}, +{} more", keys[..max].join(", "), n - max)
+    } else {
+        keys.join(", ")
+    };
+    format!(
+        "{lead} {OLD_RULE} ({names}): {how} makes {} plain",
+        if n == 1 { "it" } else { "them" }
+    )
+}
+
+/// The command that relaxes a project's [`old_rule_secrets`].
+pub fn relax_command(slug: &str) -> String {
+    format!("issei env relax {slug}")
+}
+
+/// The environments a project has in the store, in the order they are
+/// listed ([`order_envs`] by the *gitops: env order* setting): `local`
+/// when its dev environment is there, and the gitops ones.
 pub fn env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<String>> {
+    Ok(order_envs(
+        &cfg.gitops.env_order,
+        stored_env_names(db, cfg, project_id)?,
+    ))
+}
+
+/// [`env_names`] in the store's own order (`local` first, then the
+/// gitops folders as found); every list shows [`env_names`]' order.
+pub fn stored_env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<String>> {
     let Some(o) = db.onboarding(project_id)? else {
         return Ok(Vec::new());
     };
@@ -761,6 +904,49 @@ pub fn env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<S
     }
     out.extend(envs.into_iter().map(|e| e.name));
     Ok(out)
+}
+
+/// The one order a gitops project's environments are listed in, by
+/// `order` (the *gitops: env order* setting, `local, dit, xq1, prod` by
+/// default): the names it lists first, in its order; a name it does not
+/// list goes right before `prod` (at the end when `prod` is not in
+/// it), in name order. Each name once.
+pub fn order_envs(order: &[String], names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let names: Vec<String> = names.into_iter().collect();
+    let prod = order.iter().position(|o| o == "prod");
+    // (place, name): a listed name at its index, one not listed just
+    // before prod's (or after every listed one).
+    let unlisted = prod.unwrap_or(order.len());
+    let mut keyed: Vec<(usize, bool, String)> = names
+        .into_iter()
+        .map(|n| match order.iter().position(|o| *o == n) {
+            Some(i) if Some(i) >= prod && prod.is_some() => (i, true, n),
+            Some(i) => (i, false, n),
+            None => (unlisted, false, n),
+        })
+        .collect();
+    // Listed names before prod keep their places; the unlisted share
+    // prod's place but sort before it (`false` < `true`), by name.
+    keyed.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let mut out: Vec<String> = Vec::new();
+    for (_, _, n) in keyed {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// [`order_envs`] for anything that carries an env name: `items` sorted
+/// (stably) by where its name goes.
+pub fn sort_by_env_order<T>(order: &[String], items: &mut [T], name: impl Fn(&T) -> &str) {
+    let ranked = order_envs(order, items.iter().map(|t| name(t).to_string()));
+    items.sort_by_key(|t| {
+        ranked
+            .iter()
+            .position(|n| n == name(t))
+            .unwrap_or(usize::MAX)
+    });
 }
 
 /// The env of `project` (for `app`, which decides `local`'s port and
@@ -792,6 +978,7 @@ pub fn resolve(
             n.push(LOCAL.into());
         }
         n.extend(envs.iter().map(|e| e.name.clone()));
+        let n = order_envs(&cfg.gitops.env_order, n);
         if n.is_empty() {
             "none: onboard it with a gitops folder".to_string()
         } else {
@@ -818,7 +1005,13 @@ pub fn resolve(
     }
     let mut vars: Vec<EnvVar> = Vec::new();
     let mut meta = std::collections::BTreeMap::new();
+    // The keys gitops gives the source env: where `local`'s port key is
+    // detected ([`own_port_keys`]).
+    let mut shared: BTreeSet<String> = BTreeSet::new();
     for s in db.project_env_vars(pid, source)? {
+        if s.gitops_value.is_some() {
+            shared.insert(s.key.clone());
+        }
         meta.insert(s.key.clone(), meta_of(&s));
         vars.push(to_var(s));
     }
@@ -838,7 +1031,7 @@ pub fn resolve(
     }
     let mut changed = Vec::new();
     if local {
-        let (derived, ch) = derive_local(&vars, app);
+        let (derived, ch) = derive_local(&vars, &shared, app);
         vars = derived;
         changed = ch;
         for m in meta.values_mut() {
@@ -883,6 +1076,16 @@ pub fn resolve(
                 .any(|v| &v.key == k && !v.value.trim().is_empty())
         })
         .collect();
+    let old_rule: Vec<String> = if missing.is_empty() {
+        Vec::new()
+    } else {
+        let old = old_rule_secrets(db, pid)?;
+        missing
+            .iter()
+            .filter(|k| old.contains(k))
+            .cloned()
+            .collect()
+    };
     let label = match (local, changed.is_empty()) {
         (true, true) => format!("local = {source}{with_secrets}"),
         (true, false) => format!(
@@ -897,6 +1100,7 @@ pub fn resolve(
         vars,
         meta,
         missing,
+        old_rule,
     })
 }
 
@@ -1109,10 +1313,18 @@ pub struct Report {
     pub imported: RefreshCounts,
     /// Secret keys added this time.
     pub secrets_added: Vec<String>,
+    /// The env file's secret keys in the store.
     pub secrets_total: usize,
+    /// Keys from the env file added this time as plain values: their
+    /// names do not say secret (added in 5.0.0).
+    pub plain_added: Vec<String>,
     /// Keys from the env file that gitops now has too (the store's
     /// value is kept).
     pub shadowed: Vec<String>,
+    /// Keys [`OLD_RULE`] ([`old_rule_secrets`]) after this import: a
+    /// store made before 5.0.0 keeps them secret until the owner relaxes
+    /// them (added in 5.0.0).
+    pub old_rule: Vec<String>,
     pub configs: usize,
     pub master_keys: usize,
     pub notes: Vec<String>,
@@ -1122,6 +1334,13 @@ pub struct Report {
 }
 
 impl Report {
+    /// Its environments (and what changed in each) in the order they are
+    /// listed ([`order_envs`]).
+    pub fn order_envs(&mut self, order: &[String]) {
+        sort_by_env_order(order, &mut self.envs, |e| &e.name);
+        sort_by_env_order(order, &mut self.diffs, |d| &d.env);
+    }
+
     /// The report as lines for a terminal or a notice.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -1224,6 +1443,23 @@ impl Report {
                     )
                 }
             ));
+            if !self.plain_added.is_empty() {
+                out.push(format!(
+                    "  plain values from the env file: {} (not secret by name; # in the Env tab or issei env mark --secret makes one a secret)",
+                    self.plain_added.join(", ")
+                ));
+            }
+            if !self.old_rule.is_empty() {
+                out.push(format!(
+                    "  {}",
+                    old_rule_line(
+                        &self.old_rule,
+                        false,
+                        &relax_command(&self.slug),
+                        usize::MAX
+                    )
+                ));
+            }
         }
         if !self.shadowed.is_empty() {
             out.push(format!(
@@ -1412,7 +1648,10 @@ pub fn onboard(
         report.configs = configs.len();
     }
     match read {
-        Some(read) => store_read(db, &project, &read, &layout, &env_file, &mut report)?,
+        Some(read) => {
+            store_read(db, &project, &read, &layout, &env_file, &mut report)?;
+            report.order_envs(&cfg.gitops.env_order);
+        }
         // No gitops (or a library): nothing from an earlier answer is
         // used at launch any more; the secrets stay in the store.
         None => db.clear_gitops(pid)?,
@@ -1438,22 +1677,28 @@ fn store_read(
     report.notes.extend(read.notes.iter().cloned());
     let keys = read.all_keys();
     let files = dotenv_files(&project.root, &project.apps, env_file);
-    let (secrets, notes) = deduce_secrets(&files, &keys);
+    // Counted as stored: a key the store knows keeps its flag (the
+    // owner's mark, else its values'), so the note says what the store
+    // holds, not what the name rule alone would make of a new key.
+    let (from_file, notes) = env_file_keys_flagged(&files, &keys, &db.key_flags(pid)?);
     report.notes.extend(notes);
     // The env file's values are the lower envs' (`local`, `dit`); every
-    // other env shows its keys as placeholders to fill by hand.
+    // other env shows its secrets as placeholders to fill by hand, and
+    // has no value of its plain keys (nothing missing).
     let lower = lower_envs(&db.project_envs(pid)?, &layout.dev_env);
-    if lower.is_empty() && !secrets.is_empty() {
+    if lower.is_empty() && !from_file.is_empty() {
         report.notes.push(format!(
-            "no `{LOCAL}` or `{DIT}` environment: the env file's secrets are kept for every environment, as before (name the dev env with --dev-env)"
+            "no `{LOCAL}` or `{DIT}` environment: the env file's values are kept for every environment, as before (name the dev env with --dev-env)"
         ));
     }
-    report.secrets_added = db.add_secrets(pid, &secrets, &lower)?;
+    let (secrets, plain) = db.add_env_file_values(pid, &from_file, &lower)?;
+    report.secrets_added = secrets;
+    report.plain_added = plain;
     let stored = db.project_env_all(pid)?;
     let mut total: Vec<&str> = Vec::new();
     let mut shadowed: Vec<String> = Vec::new();
     for s in stored.iter().filter(|s| s.origin == "dotenv") {
-        if !total.contains(&s.key.as_str()) {
+        if s.secret && !total.contains(&s.key.as_str()) {
             total.push(&s.key);
         }
         let gitops_has = if s.env == ALL_ENVS {
@@ -1467,6 +1712,7 @@ fn store_read(
     }
     report.secrets_total = total.len();
     report.shadowed = shadowed;
+    report.old_rule = old_rule_secrets(db, pid)?;
     report.envs = db.project_envs(pid)?;
     Ok(())
 }
@@ -1550,6 +1796,7 @@ pub fn refresh_read(
         ..Default::default()
     };
     store_read(db, project, &read, &layout, &o.env_file, &mut report)?;
+    report.order_envs(&cfg.gitops.env_order);
     let configs = run_configs_for(project);
     db.replace_detected_configs(pid, &configs)?;
     report.configs = configs.len();
@@ -1562,6 +1809,39 @@ pub fn refresh_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn envs_are_listed_local_dit_xq1_then_the_rest_by_name_then_prod() {
+        let order = names(&crate::config::DEFAULT_ENV_ORDER);
+        assert_eq!(
+            order_envs(&order, names(&["prod", "xq1", "dit", "local", "pac"])),
+            names(&["local", "dit", "xq1", "pac", "prod"])
+        );
+        assert_eq!(
+            order_envs(&order, names(&["zz", "prod", "aa", "dit"])),
+            names(&["dit", "aa", "zz", "prod"])
+        );
+        // Each name once; an empty list keeps nothing back.
+        assert_eq!(order_envs(&order, names(&["dit", "dit"])), names(&["dit"]));
+        assert!(order_envs(&order, Vec::new()).is_empty());
+        // Another order: its names first; one it lists after prod stays
+        // after it; without prod the rest go last.
+        assert_eq!(
+            order_envs(
+                &names(&["pac", "local", "prod", "dit"]),
+                names(&["dit", "local", "xq1", "prod", "pac"])
+            ),
+            names(&["pac", "local", "xq1", "prod", "dit"])
+        );
+        assert_eq!(
+            order_envs(&names(&["xq1"]), names(&["prod", "local", "xq1"])),
+            names(&["xq1", "local", "prod"])
+        );
+    }
 
     fn var(k: &str, v: &str) -> EnvVar {
         EnvVar::new(k, v)
@@ -1599,7 +1879,9 @@ mod tests {
         let mut app = App::new("svc", ".", crate::model::AppKind::Node);
         app.port_key = Some("PORT".into()); // not in dev: detection picks SVC_PORT
         app.default_port = Some(4100);
-        let (local, changed) = derive_local(&dev, Some(&app));
+        // Every dev key here is gitops's.
+        let shared: BTreeSet<String> = dev.iter().map(|v| v.key.clone()).collect();
+        let (local, changed) = derive_local(&dev, &shared, Some(&app));
         let get = |k: &str| local.iter().find(|v| v.key == k).unwrap().value.clone();
         assert_eq!(get("SVC_PORT"), "4100");
         assert_eq!(get("SVC_HOST"), "localhost");
@@ -1613,38 +1895,90 @@ mod tests {
         // No app: only the generic host keys.
         let mut with_host = dev.clone();
         with_host.push(var("HOST", "0.0.0.0"));
-        let (local, changed) = derive_local(&with_host, None);
+        let (local, changed) = derive_local(&with_host, &shared, None);
         assert_eq!(local[0].value, "3017");
         assert_eq!(local[1].value, "svc.dit.example.test");
         assert_eq!(changed, vec!["HOST"]);
-        // A PORT only the .env had (a secret) does not hide the gitops
-        // port key: both are the app's.
-        let mut with_secret_port = dev.clone();
-        let mut p = var("PORT", "9999");
-        p.secret = true;
-        with_secret_port.push(p);
-        app.port_key = Some("PORT".into());
-        let (local, changed) = derive_local(&with_secret_port, Some(&app));
-        assert_eq!(local[0].value, "4100");
-        assert_eq!(local[4].value, "4100");
+        // A PORT only the .env had (a plain value since 5.0.0, not in
+        // gitops) does not hide the gitops port key: detection looks at
+        // gitops's keys first, and the app's own port key is the app's
+        // too, so both are.
+        let mut with_env_file_port = dev.clone();
+        let p = var("PORT", "9999");
+        assert!(!p.secret, "PORT is plain");
+        with_env_file_port.push(p);
+        let (local, changed) = derive_local(&with_env_file_port, &shared, Some(&app));
+        assert_eq!(local[0].value, "4100", "SVC_PORT, gitops's port key");
+        assert_eq!(local[4].value, "4100", "PORT, the app's own port key");
         assert_eq!(changed, vec!["SVC_PORT", "SVC_HOST", "PORT"]);
+        // The app naming no port key: gitops's SVC_PORT is still the
+        // one picked, never the env file's PORT (which detection would
+        // prefer by name).
+        app.port_key = None;
+        let (local, changed) = derive_local(&with_env_file_port, &shared, Some(&app));
+        assert_eq!(local[0].value, "4100");
+        assert_eq!(local[4].value, "9999", "the env file's PORT stays");
+        assert_eq!(changed, vec!["SVC_PORT", "SVC_HOST"]);
+        // Gitops naming no port key at all: every plain key is looked at.
+        let only_hosts: Vec<EnvVar> = vec![var("SVC_HOST", "h"), var("PORT", "9999")];
+        let hosts: BTreeSet<String> = ["SVC_HOST".to_string()].into();
+        let (local, changed) = derive_local(&only_hosts, &hosts, Some(&app));
+        assert_eq!(local[1].value, "4100");
+        assert_eq!(changed, vec!["PORT"]);
     }
 
     #[test]
-    fn secrets_are_dotenv_keys_gitops_lacks_with_a_value() {
+    fn env_file_keys_are_those_gitops_lacks_secret_only_by_name_or_url() {
         let t = tempfile::tempdir().unwrap();
         let a = t.path().join("a.env");
         let b = t.path().join("b.env");
-        std::fs::write(&a, "SVC_PORT=1\nSVC_TOKEN=tok-a\nBLANK=\n").unwrap();
+        std::fs::write(
+            &a,
+            "SVC_PORT=1\nSVC_TOKEN=tok-a\nBLANK=\nPORT=8000\nDATABASE_URL=postgres://u:fake-pw@db/app\nCACHE_URL=redis://cache:6379\n",
+        )
+        .unwrap();
         std::fs::write(&b, "SVC_TOKEN=tok-b\nOTHER_KEY=k\n").unwrap();
         let gitops: BTreeSet<String> = ["SVC_PORT".to_string()].into();
-        let (s, notes) = deduce_secrets(&[a, b], &gitops);
-        let keys: Vec<&str> = s.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, vec!["SVC_TOKEN", "OTHER_KEY"]);
+        let (s, notes) = env_file_keys(&[a, b], &gitops);
+        let keys: Vec<(&str, bool)> = s.iter().map(|(k, _, f)| (k.as_str(), *f)).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("SVC_TOKEN", true),
+                ("PORT", false),
+                ("DATABASE_URL", true),
+                ("CACHE_URL", false),
+                ("OTHER_KEY", true),
+            ]
+        );
         assert!(s[0].1 == "tok-a", "the first file wins");
+        assert!(
+            notes[0].contains("4 key(s) not in gitops (2 secret, 2 plain)"),
+            "{notes:?}"
+        );
         assert!(
             notes.iter().all(|n| !n.contains("tok-")),
             "no value in notes"
+        );
+    }
+
+    #[test]
+    fn the_old_rule_line_names_keys_counts_and_the_way_out() {
+        let keys: Vec<String> = ["A", "B", "C", "D", "E", "F", "G"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            old_rule_line(&keys[..1], true, "issei env relax acme", usize::MAX),
+            "1 of these is secret only by the pre-5.0 rule (A): issei env relax acme makes it plain"
+        );
+        assert_eq!(
+            old_rule_line(&keys, false, "R", 5),
+            "7 keys are secret only by the pre-5.0 rule (A, B, C, D, E, +2 more): R makes them plain"
+        );
+        assert_eq!(
+            old_rule_line(&keys[..5], false, "R", 5),
+            "5 keys are secret only by the pre-5.0 rule (A, B, C, D, E): R makes them plain"
         );
     }
 }

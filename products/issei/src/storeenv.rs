@@ -10,6 +10,8 @@
 //! [`projenv::resolve`] for that env and the selected app. Nothing here
 //! prints or logs a value.
 
+pub mod text;
+
 use crate::{
     config::Config,
     db::Db,
@@ -77,6 +79,9 @@ pub struct Grid {
     pub problem: Option<String>,
     /// Per env, the app's secrets with no value.
     pub missing: Vec<Missing>,
+    /// The project's keys [`projenv::OLD_RULE`]
+    /// ([`projenv::old_rule_secrets`]): a notice names them and `R`.
+    pub old_rule: Vec<String>,
 }
 
 impl Grid {
@@ -203,6 +208,7 @@ pub fn grid(db: &Db, cfg: &Config, project: &Project, app: Option<&App>) -> Grid
             total: known.len(),
         })
         .collect();
+    g.old_rule = projenv::old_rule_secrets(db, pid).unwrap_or_default();
     g
 }
 
@@ -268,14 +274,15 @@ pub fn set(
                     || projenv::known_secrets(db, pid, app)?
                         .iter()
                         .any(|k| k == key)
-                    || envfile::is_secret_key(key),
+                    || envfile::is_secret_pair(key, value),
             )
         }
     };
     let created = db.set_project_value(pid, &env, key, value, secret)?;
-    // A flag given is the key's in every env, as for an app's own values.
+    // A flag given is the key's in every env, as for an app's own
+    // values, and the owner's mark: kept over every later import.
     if let Some(s) = flag {
-        db.set_project_secret(pid, key, s)?;
+        db.mark_project_key(pid, key, s)?;
     }
     Ok(created)
 }
@@ -343,8 +350,8 @@ pub fn delete_key(db: &Db, project: &Project, key: &str) -> anyhow::Result<usize
     Ok(n)
 }
 
-/// Flip whether `key` is secret, in every env of the project and its
-/// apps' own values. The new flag.
+/// Flip whether `key` is secret ([`mark`] with the other flag). The new
+/// flag.
 pub fn toggle_secret(
     db: &Db,
     project: &Project,
@@ -357,14 +364,54 @@ pub fn toggle_secret(
     let now = projenv::known_secrets(db, pid, app)?
         .iter()
         .any(|k| k == key);
-    let secret = !now;
-    db.set_project_secret(pid, key, secret)?;
+    mark(db, project, key, !now)?;
+    Ok(!now)
+}
+
+/// The owner's word on `key`: a secret (masked everywhere; an env with
+/// no value shows `- needs value` and a launch there is refused without
+/// `--force`) or plain (shown; nothing missing), in every env of the
+/// project and in its apps' own values. No value changes. The mark is
+/// kept: onboarding again and a refresh never undo it, and a value
+/// stored later for the key takes it. How many store values took it.
+pub fn mark(db: &Db, project: &Project, key: &str, secret: bool) -> anyhow::Result<usize> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let n = db.mark_project_key(pid, key, secret)?;
     for a in &project.apps {
         if let Some(id) = a.id {
             db.env_set_secret(id, key, secret)?;
         }
     }
-    Ok(secret)
+    db.rebuild_master()?;
+    Ok(n)
+}
+
+/// The keys of `project` that are a secret only by the pre-5.0 rule
+/// ([`projenv::old_rule_secrets`]); none for a project whose env is not
+/// in the store ([`from_store`]).
+pub fn old_rule(db: &Db, project: &Project) -> anyhow::Result<Vec<String>> {
+    match project.id {
+        Some(pid) if from_store(db, project) => projenv::old_rule_secrets(db, pid),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Make the keys [`old_rule`] names plain, each exactly as `issei env
+/// mark <slug> KEY --plain` does ([`mark`]: the owner's mark, kept over
+/// every refresh and onboarding again). `only`: just these of them (the
+/// keys a confirm named; one that is no longer a candidate is left
+/// alone). The keys made plain, by name; no value is read or changed.
+pub fn relax(db: &Db, project: &Project, only: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+    let keys: Vec<String> = old_rule(db, project)?
+        .into_iter()
+        .filter(|k| only.is_none_or(|o| o.contains(k)))
+        .collect();
+    for k in &keys {
+        mark(db, project, k, false)?;
+    }
+    Ok(keys)
 }
 
 /// Copy `from`'s values into `to` where `to` has none (its placeholders
@@ -397,6 +444,93 @@ pub fn copy_column(
         }
     }
     Ok((filled, kept))
+}
+
+/// What [`set_across`] did: where the value went, and where it could
+/// not go, with the reason. Labels and reasons only, never the value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Across {
+    /// `widget-api (xq1)` for a gitops project, `shop/web (qa)` for an
+    /// app's own values.
+    pub set: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+impl Across {
+    /// `set API_KEY in 2 place(s): widget-api (xq1), shop/web (qa)`,
+    /// then what was skipped and why.
+    pub fn line(&self, key: &str) -> String {
+        let mut s = format!(
+            "set {key} in {} place(s){}",
+            self.set.len(),
+            if self.set.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", self.set.join(", "))
+            }
+        );
+        if !self.skipped.is_empty() {
+            s.push_str(&format!("; skipped: {}", self.skipped.join("; ")));
+        }
+        s
+    }
+}
+
+/// Set `key` to `value` in one env, typed as `env`, for every app in
+/// `targets`: an app of a project whose env is in the store sets the
+/// project's value (once per project) in the store env `env` names
+/// ([`env_name`]: one of its envs, or local / dev / qa / prod as a
+/// launch maps them), any other app its own value in local / dev / qa /
+/// prod. A target `env` names nothing for is skipped, with the reason.
+pub fn set_across(
+    db: &Db,
+    cfg: &Config,
+    targets: &[(Project, App)],
+    env: &str,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<Across> {
+    if !envfile::is_valid_key(key) {
+        anyhow::bail!("`{key}` is not a valid key");
+    }
+    let mut out = Across::default();
+    let mut done: Vec<i64> = Vec::new();
+    let mut store = false;
+    for (p, a) in targets {
+        if from_store(db, p) {
+            let Some(pid) = p.id else { continue };
+            if done.contains(&pid) {
+                continue;
+            }
+            done.push(pid);
+            match env_name(db, cfg, p, env) {
+                Ok(name) => {
+                    set(db, cfg, p, Some(a), &name, key, value, None)?;
+                    store = true;
+                    out.set.push(format!("{} ({name})", p.slug));
+                }
+                Err(e) => out.skipped.push(format!("{e:#}")),
+            }
+            continue;
+        }
+        let Some(id) = a.id else { continue };
+        match env.trim().parse::<EnvName>() {
+            Ok(e) => {
+                db.env_set_across(&[id], e, key, value)?;
+                out.set.push(format!("{}/{} ({e})", p.slug, a.app_id));
+            }
+            Err(_) => out.skipped.push(format!(
+                "`{}/{}` has no `{}` env (local, dev, qa, prod)",
+                p.slug,
+                a.app_id,
+                env.trim()
+            )),
+        }
+    }
+    if store {
+        db.rebuild_master()?;
+    }
+    Ok(out)
 }
 
 /// One row of `issei env show` for a project that takes its env from
@@ -434,6 +568,12 @@ pub fn rows(
         Some(e) => Some(env_name(db, cfg, project, e)?),
         None => None,
     };
+    // The listing order (`projenv::order_envs`: local, dit, xq1, prod
+    // by default), the same as the text output and every other list.
+    let stored = match project.id {
+        Some(pid) => projenv::env_names(db, cfg, pid)?,
+        None => Vec::new(),
+    };
     let mut out = Vec::new();
     for a in project
         .apps
@@ -441,7 +581,10 @@ pub fn rows(
         .filter(|a| app.is_none_or(|id| a.app_id == id))
     {
         let g = grid(db, cfg, project, Some(a));
-        for (c, name) in g.envs.iter().enumerate() {
+        for name in &stored {
+            let Some(c) = g.col(name) else {
+                continue;
+            };
             if env.as_ref().is_some_and(|e| e != name) {
                 continue;
             }

@@ -130,6 +130,7 @@ pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("work: agent", "agent"),
     ("work: clone dir", "branches and handover"),
     ("work: kludge db", "kludge"),
+    ("layout", "layout  (which screens the TUI opens with)"),
 ];
 
 /// The heading that starts at field `i`, if any.
@@ -337,6 +338,16 @@ pub const FIELDS: &[Field] = &[
             Ok(())
         },
     },
+    Field {
+        label: "task settle (s)",
+        kind: Kind::Number,
+        help: "in a run profile, a task still running after this starts the next app (treated as a service); 0 = wait for its exit",
+        get: |c| c.timeouts.task_settle_secs.to_string(),
+        set: |c, v| {
+            c.timeouts.task_settle_secs = num(v)?;
+            Ok(())
+        },
+    },
     // ---- gitops (onboarding) ----
     Field {
         label: "gitops: values key",
@@ -429,6 +440,26 @@ pub const FIELDS: &[Field] = &[
         get: |c| c.gitops.prod_env.clone(),
         set: |c, v| {
             c.gitops.prod_env = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "gitops: env order",
+        kind: Kind::List,
+        help: "the order a gitops project's envs are listed in, comma-separated; one not listed goes before prod, by name (local, dit, xq1, prod)",
+        get: |c| c.gitops.env_order.join(", "),
+        set: |c, v| {
+            let mut names: Vec<String> = Vec::new();
+            for n in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !names.iter().any(|x| x == n) {
+                    names.push(n.to_string());
+                }
+            }
+            c.gitops.env_order = if names.is_empty() {
+                crate::config::GitopsConfig::default().env_order
+            } else {
+                names
+            };
             Ok(())
         },
     },
@@ -740,6 +771,19 @@ pub const FIELDS: &[Field] = &[
         set: |c, v| {
             c.work.knowledge_chunks = num(v)?;
             Ok(())
+        },
+    },
+    Field {
+        label: "layout",
+        kind: Kind::Text,
+        help: "classic (the nine tabs) or projects (project-first); read at start; issei --projects / --classic for one run",
+        get: |c| c.layout_value().as_str().to_string(),
+        set: |c, v| match crate::config::Layout::parse(v) {
+            Some(l) => {
+                c.layout = l.as_str().into();
+                Ok(())
+            }
+            None => Err(format!("`{}`: classic or projects", v.trim())),
         },
     },
 ];

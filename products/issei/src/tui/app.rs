@@ -230,6 +230,10 @@ pub struct RunOpts {
     /// Ask before quitting on `q` / Ctrl-C (a second Ctrl-C at the
     /// prompt quits at once).
     pub confirm_quit: bool,
+    /// Asked once per loop turn (at most a tick apart): `true` ends the
+    /// loop as a quit does (issei addition: SIGHUP / SIGTERM, whose
+    /// handlers only set a flag).
+    pub stop: Option<fn() -> bool>,
 }
 
 impl Default for RunOpts {
@@ -238,6 +242,7 @@ impl Default for RunOpts {
             tick: Duration::from_millis(250),
             title: "issei",
             confirm_quit: false,
+            stop: None,
         }
     }
 }
@@ -813,7 +818,11 @@ fn run_loop<M: Send + 'static>(
 ) -> anyhow::Result<()> {
     let mut ticker = Ticker::new(opts.tick, Instant::now());
     let mut draw = true;
+    let stopped = || opts.stop.is_some_and(|f| f());
     loop {
+        if stopped() {
+            return Ok(());
+        }
         if draw {
             terminal.draw(|f| app.render(f))?;
         }
@@ -822,10 +831,12 @@ fn run_loop<M: Send + 'static>(
         } else {
             ticker.timeout(Instant::now())
         };
-        let input = if ct::poll(wait)? {
-            translate(ct::read()?)
-        } else {
-            None
+        let input = match ct::poll(wait) {
+            Ok(true) => translate(ct::read()?),
+            Ok(false) => None,
+            // A stop signal interrupted the wait (issei addition).
+            Err(_) if stopped() => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
         draw = app.step(input, Instant::now(), &mut ticker);
         if app.should_quit() {

@@ -53,6 +53,68 @@ pub struct AppRun {
     pub ready_at: Option<Instant>,
     /// The debug adapter attached to it in this run (debug mode only).
     pub adapter: Option<DebugKind>,
+    /// The last [`TAIL_LINES`] lines the app itself printed (stdout and
+    /// stderr, as written; none of issei's own lines): what a failed
+    /// start shows under issei's reason. Raw: [`mask_secrets`] before
+    /// showing.
+    pub tail: VecDeque<String>,
+    /// Where its debugger can be attached from, once it listens: the
+    /// project root and the folder it runs in (`debug_ready`).
+    pub debug_at: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl AppRun {
+    /// What an editor attaches to, once its debugger listens.
+    pub fn attach_target(&self) -> Option<crate::debug::attach::Target> {
+        let (_, cwd) = self.debug_at.as_ref()?;
+        Some(crate::debug::attach::Target {
+            app_id: self.app_id.clone(),
+            adapter: self.adapter?,
+            port: if self.adapter == Some(DebugKind::Lldb) {
+                None
+            } else {
+                self.debug_port
+            },
+            pid: self.pid.unwrap_or(0),
+            cwd: cwd.clone(),
+        })
+    }
+}
+
+/// How many of an app's own last output lines a failure shows (the TUI
+/// under the reason, the `fail` event's `tail`).
+pub const TAIL_LINES: usize = 20;
+
+/// `line` with every one of `secrets` (an app's secret values) replaced
+/// by the mask. Values shorter than [`MASK_MIN`] are left: masking a
+/// two-letter value would garble the very output being shown.
+pub fn mask_secrets(line: &str, secrets: &[String]) -> String {
+    let mut out = line.to_string();
+    // The longest first: a value inside another is not left half shown.
+    let mut by_len: Vec<&String> = secrets.iter().collect();
+    by_len.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in by_len {
+        if s.chars().count() >= MASK_MIN && out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), crate::db::browse::MASK);
+        }
+    }
+    out
+}
+
+/// The shortest secret value [`mask_secrets`] hides.
+pub const MASK_MIN: usize = 4;
+
+/// The failure of `app` as shown: `(reason, tail)` with the tail's
+/// secrets masked, or `None` when it did not fail. `secrets`: the app's
+/// secret values ([`crate::launch::AppLaunch::secret_values`]).
+pub fn failure(app: &AppRun, secrets: &[String]) -> Option<(String, Vec<String>)> {
+    let AppStatus::Failed(reason) = &app.status else {
+        return None;
+    };
+    Some((
+        reason.clone(),
+        app.tail.iter().map(|l| mask_secrets(l, secrets)).collect(),
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +134,9 @@ pub struct RunState {
     pub last_reason: Option<String>,
     /// A failed run whose teardown has completed.
     pub stopped_after_failure: bool,
+    /// The project roots the editor was opened on for this debug run
+    /// (*open editor on debug*: once per project).
+    pub editor_opened: Vec<std::path::PathBuf>,
 }
 
 impl RunState {
@@ -88,6 +153,7 @@ impl RunState {
             launch_json: None,
             last_reason: None,
             stopped_after_failure: false,
+            editor_opened: Vec::new(),
         }
     }
 
@@ -126,6 +192,8 @@ impl RunState {
                         logs: VecDeque::new(),
                         ready_at: None,
                         adapter: s.adapter,
+                        tail: VecDeque::new(),
+                        debug_at: None,
                     })
                     .collect();
             }
@@ -176,6 +244,12 @@ impl RunState {
                     Stream::Stdout => tracing::Level::INFO,
                     Stream::Stderr => tracing::Level::WARN,
                 };
+                if let Some(a) = self.app_mut(app_id) {
+                    a.tail.push_back(line.clone());
+                    while a.tail.len() > TAIL_LINES {
+                        a.tail.pop_front();
+                    }
+                }
                 self.push_log(app_id, level, line.clone());
             }
             RunEvent::Ready { app_id } => {
@@ -224,6 +298,8 @@ impl RunState {
                 adapter,
                 port,
                 pid,
+                root,
+                cwd,
                 ..
             } => {
                 self.push_log(
@@ -231,6 +307,25 @@ impl RunState {
                     tracing::Level::INFO,
                     debug_line(*adapter, *port, *pid),
                 );
+                let mut line = None;
+                if let Some(a) = self.app_mut(app_id) {
+                    a.debug_at = Some((root.clone(), cwd.clone()));
+                    if a.pid.is_none() && *pid > 0 {
+                        a.pid = Some(*pid);
+                    }
+                    line = a
+                        .attach_target()
+                        .and_then(|t| crate::debug::attach::one_line(&t));
+                }
+                // For an editor you attach from: the configuration to
+                // paste (`C` copies every ready app's).
+                if let Some(l) = line {
+                    self.push_log(
+                        app_id,
+                        tracing::Level::INFO,
+                        format!("attach config (VS Code launch.json, C copies it): {l}"),
+                    );
+                }
             }
             RunEvent::DebugFailed {
                 app_id,
@@ -360,6 +455,35 @@ mod tests {
         });
         assert_eq!(s.phase, Phase::Stopped);
         assert!(!s.is_active());
+    }
+
+    #[test]
+    fn a_failure_keeps_the_app_s_last_lines_with_its_secrets_masked() {
+        let mut s = state();
+        for i in 0..(TAIL_LINES + 5) {
+            s.apply(&RunEvent::Output {
+                app_id: "job".into(),
+                stream: Stream::Stderr,
+                line: format!("line {i} token=s3cret-value-long and s3cret"),
+            });
+        }
+        assert!(failure(&s.apps[1], &[]).is_none(), "not failed yet");
+        s.apply(&RunEvent::Failed {
+            app_id: "job".into(),
+            reason: "exited with code 1".into(),
+        });
+        let secrets = vec![
+            "s3cret".to_string(),
+            "s3cret-value-long".to_string(),
+            "ab".into(),
+        ];
+        let (reason, tail) = failure(&s.apps[1], &secrets).unwrap();
+        assert_eq!(reason, "exited with code 1");
+        assert_eq!(tail.len(), TAIL_LINES, "the last lines only");
+        assert_eq!(tail[0], "line 5 token=******** and ********");
+        assert!(tail.iter().all(|l| !l.contains("s3cret")));
+        // Too short to mask: left as printed.
+        assert_eq!(mask_secrets("ab cd", &secrets), "ab cd");
     }
 
     #[test]

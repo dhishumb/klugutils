@@ -686,6 +686,9 @@ impl View<Msg> for StoryTab {
             Constraint::Min(10),
         ])
         .areas(area);
+        // The inner view draws a notice in its bottom row: the sidebar
+        // ends above it too, so both bottom borders share a row.
+        let side = super::above_notice(side, &self.ws.borrow());
         self.render_sidebar(f, side, theme);
         self.inner.render(f, content, theme);
         if self.ws.borrow().wside.focus {

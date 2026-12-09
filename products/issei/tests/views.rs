@@ -847,10 +847,19 @@ mod browse {
         let (_d, ws) = workspace();
         let bus: EventBus<Msg> = EventBus::new();
         let mut v = BrowseView::at(ws.clone(), bus.sender(), &fixture(""));
-        // Down to mixed-mono (entries are sorted: gitops, locust,
-        // mixed-mono, …).
-        v.on_key(key('j'));
-        v.on_key(key('j'));
+        // Down to mixed-mono (entries are the fixture folders, sorted;
+        // counted, so a new fixture does not move the cursor).
+        let mut dirs: Vec<String> = std::fs::read_dir(fixture(""))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        dirs.sort();
+        let at = dirs.iter().position(|d| d == "mixed-mono").unwrap();
+        for _ in 0..at {
+            v.on_key(key('j'));
+        }
         v.on_key(key('l'));
         let text = frame(&mut v, 200, 24);
         assert!(text.contains("backend/"), "{text}");

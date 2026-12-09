@@ -39,7 +39,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 14;
+pub const SCHEMA_VERSION: i32 = 15;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -359,6 +359,21 @@ DELETE FROM project_env_vars
                                 WHERE m.project_id = project_env_vars.project_id
                                   AND m.key = project_env_vars.key);
 DROP TABLE v14_moved;
+"#,
+    // v15: the owner's own word on whether a key of a gitops project is
+    // a secret (`#` in the Env tab, `issei env mark`), per key across
+    // every env. It wins over the name rule and over what the stored
+    // values say, and no import (onboarding again, a refresh) changes
+    // it: a value stored later for the key takes this flag. Nothing is
+    // moved: a store's values keep the flags they had.
+    r#"
+CREATE TABLE project_key_marks (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    key        TEXT NOT NULL,
+    secret     INTEGER NOT NULL,
+    marked_at  TEXT NOT NULL,
+    PRIMARY KEY(project_id, key)
+);
 "#,
 ];
 
@@ -873,6 +888,9 @@ pub(crate) mod tests {
         ALTER TABLE project_env_vars DROP COLUMN gitops_value;
         ALTER TABLE project_env_vars DROP COLUMN gitops_differs;";
 
+    /// What v15 added, dropped (winding a store back to v14).
+    pub(crate) const UNDO_V15: &str = "DROP TABLE project_key_marks;";
+
     #[test]
     fn now_is_rfc3339_utc_to_the_second() {
         let n = now();
@@ -932,6 +950,7 @@ pub(crate) mod tests {
                 "profiles",
                 "project_env_vars",
                 "project_envs",
+                "project_key_marks",
                 "project_onboarding",
                 "projects",
                 "run_backups",
@@ -1097,7 +1116,7 @@ pub(crate) mod tests {
             .execute_batch(&format!(
                 "ALTER TABLE apps DROP COLUMN env_policy; ALTER TABLE apps DROP COLUMN venv;
                  ALTER TABLE apps DROP COLUMN venv_activate;
-                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V12} PRAGMA user_version = 8;"
+                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V15} {UNDO_V12} PRAGMA user_version = 8;"
             ))
             .unwrap();
         let want = table_counts(db.conn()).unwrap();
