@@ -1401,7 +1401,8 @@ fn the_grid_lists_envs_local_dit_xq1_then_the_rest_then_prod() {
         at("dit") < at("xq1") && at("xq1") < at("pac") && at("pac") < at("prod"),
         "{header}"
     );
-    // `env show --json` (an array Pluck reads) keeps the store's order.
+    // `env show --json` lists them in the same order (4.2.0; before, it
+    // kept the store's own order).
     let ws = w.ws.borrow();
     let p = w.project();
     let rows = storeenv::rows(&ws.db, &ws.cfg, &p, None, None, false).unwrap();
@@ -1411,7 +1412,58 @@ fn the_grid_lists_envs_local_dit_xq1_then_the_rest_then_prod() {
             seen.push(&r.env);
         }
     }
-    assert_eq!(seen, ["local", "prod", "xq1", "pac", "dit"]);
+    assert_eq!(seen, ["local", "dit", "xq1", "pac", "prod"]);
+    // And the command itself.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .args(["env", "show", "widget-api", "--json"])
+        .env("ISSEI_HOME", ws.db.root())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    for r in &rows {
+        let e = r["env"].as_str().unwrap().to_string();
+        if !seen.contains(&e) {
+            seen.push(e);
+        }
+    }
+    assert_eq!(seen, ["local", "dit", "xq1", "pac", "prod"]);
+}
+
+#[test]
+fn a_start_sweeps_only_stale_editor_files_from_the_store_s_tmp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let t = root.join("tmp");
+    std::fs::create_dir_all(t.join("dir.store.env")).unwrap();
+    for f in [
+        "a.store.env",
+        "widget-api-1234.store.env",
+        "keep.env",
+        "notes.txt",
+    ] {
+        std::fs::write(t.join(f), "SECRET=x\n").unwrap();
+    }
+    std::fs::write(root.join("outside.store.env"), "SECRET=x\n").unwrap();
+    assert_eq!(issei::tui::views::store_env::sweep_stale(root), 2);
+    let mut left: Vec<String> = std::fs::read_dir(&t)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    // A folder named like one, other files and anything outside `tmp/`
+    // stay.
+    assert_eq!(left, ["dir.store.env", "keep.env", "notes.txt"]);
+    assert!(root.join("outside.store.env").exists());
+    // No `tmp/` at all: nothing to do, no error.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(issei::tui::views::store_env::sweep_stale(empty.path()), 0);
 }
 
 #[test]

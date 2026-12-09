@@ -353,6 +353,7 @@ mod tests {
             notes: Vec::new(),
             mode: Mode::Debug,
             debug_wait: false,
+            secret_keys: Vec::new(),
         }
     }
 

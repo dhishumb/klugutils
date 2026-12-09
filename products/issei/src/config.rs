@@ -36,6 +36,43 @@ pub struct Config {
     pub gitops: GitopsConfig,
     /// The work half: Jira, git rules, the coding agent.
     pub work: WorkConfig,
+    /// Which layout the TUI opens in: `classic` (the default: the nine
+    /// tabs as they have always been) or `projects` (the project-first
+    /// layout). `issei --projects` / `--classic` override it for one run.
+    pub layout: String,
+}
+
+/// The TUI's layout ([`Config::layout`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Classic,
+    Projects,
+}
+
+impl Layout {
+    /// `classic` / `projects` (any case, surrounding space ignored);
+    /// anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Layout::Classic),
+            "projects" => Some(Layout::Projects),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Layout::Classic => "classic",
+            Layout::Projects => "projects",
+        }
+    }
+}
+
+impl Config {
+    /// The layout setting; anything unreadable is the classic one.
+    pub fn layout_value(&self) -> Layout {
+        Layout::parse(&self.layout).unwrap_or(Layout::Classic)
+    }
 }
 
 /// The gitops repo's layout, as onboarding reads it: in a project's
@@ -257,6 +294,7 @@ impl Default for Config {
             env_policy: "replace".into(),
             gitops: GitopsConfig::default(),
             work: WorkConfig::default(),
+            layout: Layout::Classic.as_str().into(),
         }
     }
 }

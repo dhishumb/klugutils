@@ -244,6 +244,7 @@ mod tests {
             notes: Vec::new(),
             mode: Mode::Run,
             debug_wait: false,
+            secret_keys: Vec::new(),
         }
     }
 

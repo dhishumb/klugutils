@@ -13,6 +13,9 @@
 //! - `storeenv`: that env as the Env tab and `issei env` see and edit it
 //!   (origins, placeholders, the edits).
 //! - `launch`: plan, pre-flight, orchestrator (all-or-nothing).
+//! - `runnables`: what the project-first layout lists as a project's
+//!   apps (a folder app and the launch config that runs the same
+//!   program as one row).
 //! - `debug`: `.vscode/launch.json` attach configs and the editor hook.
 //! - `tui`: the ratatui shell (vendored from sono-tui) and the views.
 //! - `work`: stories → their repos and a plan → a coding agent (local model or ACP).
@@ -33,6 +36,7 @@ pub mod logs;
 pub mod model;
 pub mod onboard;
 pub mod projenv;
+pub mod runnables;
 pub mod storeenv;
 pub mod tui;
 pub mod work;

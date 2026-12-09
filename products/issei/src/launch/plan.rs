@@ -79,9 +79,25 @@ pub struct AppLaunch {
     /// (`--debug-wait`): its port may open long after the ready
     /// timeout, which then does not fail the launch.
     pub debug_wait: bool,
+    /// The keys of its env that are secret (marked so in the store, or
+    /// named like one): their values are masked wherever the app's own
+    /// output is shown back (a failure's tail).
+    pub secret_keys: Vec<String>,
 }
 
 impl AppLaunch {
+    /// The values of its secret keys in this launch's env (none blank):
+    /// what [`super::state::mask_secrets`] hides.
+    pub fn secret_values(&self) -> Vec<String> {
+        self.env
+            .iter()
+            .filter(|(k, v)| {
+                !v.is_empty() && (self.secret_keys.contains(k) || crate::envfile::is_secret_key(k))
+            })
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
     /// The debug adapter that attaches to this app in this run: its
     /// debug kind when it runs in debug mode, else none.
     pub fn adapter(&self) -> Option<DebugKind> {
@@ -567,11 +583,29 @@ fn build_app(
                 .unwrap_or_default();
             v.apply(&mut env_pairs, &mut env_unset, &base);
         }
+        // `uv run` makes and uses the project's venv itself: the old
+        // warning, the app starts.
+        None if !venv_failed
+            && app.venv != crate::model::VenvSetting::Off
+            && (app.kind == AppKind::Python || super::venv::looks_python(&argv))
+            && debugcmd::is_uv_run(&argv) =>
+        {
+            warnings.push(super::venv::no_venv(&project.slug, &app.app_id));
+        }
+        // Anything else would run whatever `python` is on PATH and die
+        // on its first import: a pre-flight error, nothing starts
+        // (`venv = off` never gets here).
         None if !venv_failed
             && app.venv != crate::model::VenvSetting::Off
             && (app.kind == AppKind::Python || super::venv::looks_python(&argv)) =>
         {
-            warnings.push(super::venv::no_venv(&project.slug, &app.app_id));
+            errors.push(super::venv::no_venv_error(
+                &project.slug,
+                &app.app_id,
+                &cwd,
+                &project.root,
+                &super::venv::sync_dir(&cwd, &project.root),
+            ));
         }
         None => {}
     }
@@ -661,6 +695,11 @@ fn build_app(
         (AppRole::Task, _) => ReadyCheck::Exit0,
     };
     let _ = cfg;
+    let secret_keys: Vec<String> = vars
+        .iter()
+        .filter(|v| v.secret || crate::envfile::is_secret_key(&v.key))
+        .map(|v| v.key.clone())
+        .collect();
     Ok(AppLaunch {
         app_id: app.app_id.clone(),
         project_slug: project.slug.clone(),
@@ -689,6 +728,7 @@ fn build_app(
         notes,
         mode,
         debug_wait: debug_wait && matches!(debug_kind, DebugKind::Debugpy | DebugKind::Node),
+        secret_keys,
     })
 }
 

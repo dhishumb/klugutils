@@ -130,6 +130,7 @@ pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("work: agent", "agent"),
     ("work: clone dir", "branches and handover"),
     ("work: kludge db", "kludge"),
+    ("layout", "layout  (which screens the TUI opens with)"),
 ];
 
 /// The heading that starts at field `i`, if any.
@@ -760,6 +761,19 @@ pub const FIELDS: &[Field] = &[
         set: |c, v| {
             c.work.knowledge_chunks = num(v)?;
             Ok(())
+        },
+    },
+    Field {
+        label: "layout",
+        kind: Kind::Text,
+        help: "classic (the nine tabs) or projects (project-first); read at start; issei --projects / --classic for one run",
+        get: |c| c.layout_value().as_str().to_string(),
+        set: |c, v| match crate::config::Layout::parse(v) {
+            Some(l) => {
+                c.layout = l.as_str().into();
+                Ok(())
+            }
+            None => Err(format!("`{}`: classic or projects", v.trim())),
         },
     },
 ];

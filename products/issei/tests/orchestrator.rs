@@ -75,6 +75,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         notes: Vec::new(),
         mode: Mode::Run,
         debug_wait: false,
+        secret_keys: Vec::new(),
     }
 }
 

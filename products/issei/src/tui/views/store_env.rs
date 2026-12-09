@@ -60,8 +60,9 @@ pub const NO_EDITOR: &str =
     "no editor configured: set Settings → editor command (or $VISUAL / $EDITOR); nothing opened";
 
 /// The editor `E` runs: the *editor command* setting, else `$VISUAL`,
-/// else `$EDITOR`; `None` when all three are empty.
-fn editor_command(cfg: &crate::config::Config) -> Option<String> {
+/// else `$EDITOR`; `None` when all three are empty. The classic grid's
+/// `E` / `A` take the same.
+pub(super) fn editor_command(cfg: &crate::config::Config) -> Option<String> {
     let set = cfg.editor.command.trim();
     if !set.is_empty() {
         return Some(set.to_string());
@@ -71,6 +72,45 @@ fn editor_command(cfg: &crate::config::Config) -> Option<String> {
         .filter_map(|v| std::env::var(v).ok())
         .map(|v| v.trim().to_string())
         .find(|v| !v.is_empty())
+}
+
+/// At start: remove the `*.store.env` files a crash left in
+/// `<store>/tmp` while the editor had them (`E` writes them there and
+/// removes them when the editor returns; a crash in between leaves one,
+/// which may hold secrets in plain text). Only that pattern, only that
+/// folder, nothing below it. A file that cannot be removed is logged
+/// and left; nothing here can stop the start. Returns how many went.
+pub fn sweep_stale(store_root: &Path) -> usize {
+    let dir = store_root.join("tmp");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // A plain file (never followed through a link, never a folder).
+        let plain = e.file_type().is_ok_and(|t| t.is_file());
+        if !plain || !name.ends_with(".store.env") {
+            continue;
+        }
+        match std::fs::remove_file(e.path()) {
+            Ok(()) => n += 1,
+            Err(err) => tracing::warn!(
+                "a stale editor file in {} was not removed ({name}): {err}",
+                dir.display()
+            ),
+        }
+    }
+    if n > 0 {
+        tracing::info!(
+            "removed {n} stale editor file(s) from {} (left by an earlier issei)",
+            dir.display()
+        );
+    }
+    n
 }
 
 /// The env handed to the editor by `E`, until it returns.

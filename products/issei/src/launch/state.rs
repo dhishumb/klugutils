@@ -53,6 +53,47 @@ pub struct AppRun {
     pub ready_at: Option<Instant>,
     /// The debug adapter attached to it in this run (debug mode only).
     pub adapter: Option<DebugKind>,
+    /// The last [`TAIL_LINES`] lines the app itself printed (stdout and
+    /// stderr, as written; none of issei's own lines): what a failed
+    /// start shows under issei's reason. Raw: [`mask_secrets`] before
+    /// showing.
+    pub tail: VecDeque<String>,
+}
+
+/// How many of an app's own last output lines a failure shows (the TUI
+/// under the reason, the `fail` event's `tail`).
+pub const TAIL_LINES: usize = 20;
+
+/// `line` with every one of `secrets` (an app's secret values) replaced
+/// by the mask. Values shorter than [`MASK_MIN`] are left: masking a
+/// two-letter value would garble the very output being shown.
+pub fn mask_secrets(line: &str, secrets: &[String]) -> String {
+    let mut out = line.to_string();
+    // The longest first: a value inside another is not left half shown.
+    let mut by_len: Vec<&String> = secrets.iter().collect();
+    by_len.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in by_len {
+        if s.chars().count() >= MASK_MIN && out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), crate::db::browse::MASK);
+        }
+    }
+    out
+}
+
+/// The shortest secret value [`mask_secrets`] hides.
+pub const MASK_MIN: usize = 4;
+
+/// The failure of `app` as shown: `(reason, tail)` with the tail's
+/// secrets masked, or `None` when it did not fail. `secrets`: the app's
+/// secret values ([`crate::launch::AppLaunch::secret_values`]).
+pub fn failure(app: &AppRun, secrets: &[String]) -> Option<(String, Vec<String>)> {
+    let AppStatus::Failed(reason) = &app.status else {
+        return None;
+    };
+    Some((
+        reason.clone(),
+        app.tail.iter().map(|l| mask_secrets(l, secrets)).collect(),
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +167,7 @@ impl RunState {
                         logs: VecDeque::new(),
                         ready_at: None,
                         adapter: s.adapter,
+                        tail: VecDeque::new(),
                     })
                     .collect();
             }
@@ -176,6 +218,12 @@ impl RunState {
                     Stream::Stdout => tracing::Level::INFO,
                     Stream::Stderr => tracing::Level::WARN,
                 };
+                if let Some(a) = self.app_mut(app_id) {
+                    a.tail.push_back(line.clone());
+                    while a.tail.len() > TAIL_LINES {
+                        a.tail.pop_front();
+                    }
+                }
                 self.push_log(app_id, level, line.clone());
             }
             RunEvent::Ready { app_id } => {
@@ -360,6 +408,35 @@ mod tests {
         });
         assert_eq!(s.phase, Phase::Stopped);
         assert!(!s.is_active());
+    }
+
+    #[test]
+    fn a_failure_keeps_the_app_s_last_lines_with_its_secrets_masked() {
+        let mut s = state();
+        for i in 0..(TAIL_LINES + 5) {
+            s.apply(&RunEvent::Output {
+                app_id: "job".into(),
+                stream: Stream::Stderr,
+                line: format!("line {i} token=s3cret-value-long and s3cret"),
+            });
+        }
+        assert!(failure(&s.apps[1], &[]).is_none(), "not failed yet");
+        s.apply(&RunEvent::Failed {
+            app_id: "job".into(),
+            reason: "exited with code 1".into(),
+        });
+        let secrets = vec![
+            "s3cret".to_string(),
+            "s3cret-value-long".to_string(),
+            "ab".into(),
+        ];
+        let (reason, tail) = failure(&s.apps[1], &secrets).unwrap();
+        assert_eq!(reason, "exited with code 1");
+        assert_eq!(tail.len(), TAIL_LINES, "the last lines only");
+        assert_eq!(tail[0], "line 5 token=******** and ********");
+        assert!(tail.iter().all(|l| !l.contains("s3cret")));
+        // Too short to mask: left as printed.
+        assert_eq!(mask_secrets("ab cd", &secrets), "ab cd");
     }
 
     #[test]

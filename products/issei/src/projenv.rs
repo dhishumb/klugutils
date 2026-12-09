@@ -758,8 +758,7 @@ pub fn env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<S
 }
 
 /// [`env_names`] in the store's own order (`local` first, then the
-/// gitops folders as found): the order `env show --json` keeps, since
-/// Pluck reads that array.
+/// gitops folders as found); every list shows [`env_names`]' order.
 pub fn stored_env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<String>> {
     let Some(o) = db.onboarding(project_id)? else {
         return Ok(Vec::new());

@@ -523,11 +523,10 @@ pub fn rows(
         Some(e) => Some(env_name(db, cfg, project, e)?),
         None => None,
     };
-    // The store's own env order, not the listing order: `env show
-    // --json` is an array Pluck reads, kept as it was (the text output
-    // sorts its rows by `projenv::order_envs`).
+    // The listing order (`projenv::order_envs`: local, dit, xq1, prod
+    // by default), the same as the text output and every other list.
     let stored = match project.id {
-        Some(pid) => projenv::stored_env_names(db, cfg, pid)?,
+        Some(pid) => projenv::env_names(db, cfg, pid)?,
         None => Vec::new(),
     };
     let mut out = Vec::new();

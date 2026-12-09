@@ -7,6 +7,22 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [4.2.0] — 2026-12-08
+
+An opt-in project-first layout (`issei --projects`), a Python app with no venv refused before it starts, and a failed start that shows the app's own last lines. *Upgrading:* nothing to run (no schema change); plain `issei` opens the classic tabs as before.
+
+### Added
+- **The project-first layout**, opt-in: `issei --projects` for one run, or `issei settings set layout projects` (the *layout* row at the end of Settings) to open with it; `issei --classic` forces the classic tabs; the default, `classic`, is the TUI exactly as it was. Three screens replace apps / env / run: **projects** (the list, most recently used first, `/` filters as you type, `▶` on a running one; the project's page with its env at the top and four sections: *Apps* — Enter runs, `b` debugs; *Env* — a one-line count, Enter opens the env view in place; *Gitops* — where its envs come from and when they were last read, Enter / `r` reads again; *Configs* — its VS Code launch configs, imported or `o` to import), **profiles** (the run profiles and their apps across projects; Enter launches all, Enter / `b` one app; `a` / `e` / `d` create, rename, delete; `a` / `d` on its apps add or remove one) and **running (N)** (every app of the run: app, project, env, mode, port, state, uptime; the classic dashboard's keys). Story, agent, lint, settings, store and logs are the same tabs at the same digits. The same plan, pre-flight, start, profiles and env view as the classic tabs; nothing new is stored but the *layout* setting, and no message, `--json` field or event is added for it.
+- **One row per thing you run** on a project's page: an app found in the folder and an app imported from a launch config that run the same program (same folder; the same run command, or the config's program / module / `uvicorn` target named in the folder app's command) are one row, `folder + launch.json: <config>`, Enter running the folder's command and `b` debugging as the config does; anything that cannot be told apart is two rows labelled `from folder` / `from launch.json: <config>`. Presentation only: the stored apps are not changed (`runnables`).
+- **A failed start shows why in the app's own words.** The last 20 lines an app printed are kept; when it fails while starting they are shown verbatim under issei's one-line reason (the classic Run tab and the running screen), with the app's own secret values masked (its env's secret keys; values of 4 characters or more). The TUI also masks those values in the log it keeps and shows (`y` / `w` included).
+- **`launch --json` / `--events`: a `fail` gains `tail`** (the app's last lines, masked the same way) when the app printed anything; `type`, `app` and `reason` are unchanged, and a `fail` with nothing to show (a pre-flight refusal, a silent exit) is exactly as before.
+- A start of the TUI removes the editor files a crash may have left in issei's `tmp` folder (`*.store.env` only); a failure is logged and never stops the start.
+
+### Changed
+- **A Python app with no venv is not started.** An app that runs Python (by kind or command), whose *venv* is `auto` or a path, with no venv found and a start command that is not `uv run`, is a pre-flight **error** (it was a warning): `python app: no venv found for <app> (looked in <folder> …); it is not started: run `uv sync` in <folder> first, or name one: issei app set …`. Nothing starts, in either layout or from the CLI, `--force` or not; the CLI also reports it as the existing `fail` event and exits 1. `uv run` apps keep the warning (uv makes the venv itself); `venv = off` is unchanged. Issei never runs `uv sync`.
+- `issei env show --json` lists a gitops project's environments in the one env order (`local, dit, xq1, prod` by default), as the text output and the env tab do (4.1.0 kept the store's order there).
+- The classic env grid's `E` / `A` with no editor anywhere (the setting empty, no `$VISUAL` / `$EDITOR`) say so in the same one line as a gitops project's `E`, and open nothing.
+
 ## [4.1.0] — 2026-12-08
 
 Mass edit of a gitops project's env, one environment at a time, and one order for its environments everywhere they are listed. *Upgrading:* nothing to run (no schema change).

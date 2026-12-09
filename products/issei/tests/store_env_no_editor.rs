@@ -93,4 +93,34 @@ fn e_with_no_editor_anywhere_says_so_in_one_line() {
         std::fs::read_dir(tmp_dir).unwrap().next().is_none(),
         "no file written"
     );
+
+    // The classic grid (a project without gitops): `E` and `A` say the
+    // same line and run nothing (4.2.0: they used to export the file and
+    // then fail on an empty command).
+    let classic = path.join("plain-api");
+    copy_dir(&fixture("node-single"), &classic);
+    {
+        let mut w = ws.borrow_mut();
+        let draft = detect::scan(&classic, &cfg).unwrap();
+        issei::onboard::onboard(&w.db, draft).unwrap();
+        w.reload().unwrap();
+        let i = w.projects.iter().position(|p| p.root == classic).unwrap();
+        w.select_project(i);
+        w.notice = None;
+    }
+    let mut v = EnvGridView::new(ws.clone(), bus.sender());
+    term.draw(|f| v.render(f, f.area(), &Theme::default()))
+        .unwrap();
+    for k in ['E', 'A'] {
+        ws.borrow_mut().notice = None;
+        let out = v.on_key(KeyEvent::new(KeyCode::Char(k), KeyModifiers::NONE));
+        assert!(matches!(out, KeyOutcome::Consumed), "{k}: nothing run");
+        let notice = ws.borrow().notice.clone().unwrap_or_default();
+        assert_eq!(notice, format!("error: {NO_EDITOR}"), "{k}");
+    }
+    let tmp_dir = ws.borrow().tmp_dir().unwrap();
+    assert!(
+        std::fs::read_dir(tmp_dir).unwrap().next().is_none(),
+        "no file written by the classic grid either"
+    );
 }

@@ -2115,7 +2115,8 @@ fn a_uv_workspace_venv_above_the_root_and_uv_project_environment_are_used() {
     }
 
     // $HOME below the workspace root: the look never goes past it, so
-    // no venv, and pre-flight says so.
+    // no venv, and pre-flight refuses the app (it does not start
+    // through `uv run`: a pre-flight error since 4.2.0).
     let home = tempfile::tempdir().unwrap();
     let issei = || {
         let mut c = Command::cargo_bin("issei").unwrap();
@@ -2136,7 +2137,7 @@ fn a_uv_workspace_venv_above_the_root_and_uv_project_environment_are_used() {
         text.lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
             .any(|e| e["type"] == "preflight"
-                && e["level"] == "warn"
+                && e["level"] == "error"
                 && e["text"]
                     .as_str()
                     .unwrap()
@@ -3714,7 +3715,18 @@ fn the_debug_chain_contract_events_and_list_fields_hold() {
     let fail = of(&seen2, "fail");
     assert!(!fail.is_empty(), "{seen2:?}");
     for f in &fail {
-        assert_eq!(keys_of(f), key_set(&["type", "app", "reason"]));
+        // `type`, `app`, `reason` as ever; since 4.2.0 one added field,
+        // `tail` (the app's own last lines), when the app printed any.
+        let mut keys = keys_of(f);
+        if keys.remove("tail") {
+            assert!(
+                f["tail"]
+                    .as_array()
+                    .is_some_and(|t| !t.is_empty() && t.iter().all(|l| l.is_string())),
+                "{f}"
+            );
+        }
+        assert_eq!(keys, key_set(&["type", "app", "reason"]));
         assert!(f["app"].is_string() && f["reason"].is_string());
     }
 

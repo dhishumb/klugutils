@@ -113,11 +113,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v4.1.0             # optional: pin to the latest tagged release
+git checkout v4.2.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v4.1.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v4.2.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -166,6 +166,38 @@ fields.
 | **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
 | **8 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
 | **9 logs** | issei's own log |
+
+### The project-first layout (opt-in)
+
+`issei --projects` opens the TUI with three screens in place of apps /
+env / run: **1 projects**, **2 profiles**, **3 running (N)**; tabs 4-9
+are the same story, agent, lint, settings, store and logs. To make it
+the one issei opens with: `issei settings set layout projects` (or the
+*layout* row at the end of Settings); `issei --classic` opens the
+classic tabs for one run whatever the setting says, and plain `issei`
+with the setting at its default (`classic`) is exactly as before.
+Everything behind the screens is the classic one: the same plan,
+pre-flight and start, the same profiles, the same env view.
+
+| Screen | What |
+|---|---|
+| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type. `l` / Enter opens the project's page on the right: the **env** it runs in at the top (Space cycles it: `local, dit, xq1, prod` for a gitops project, in the *gitops: env order*), then **Apps** (name, kind, port, state; Enter runs one, `b` debugs it, `b` for *break*: it starts under its debugger), **Env** (`42 keys · 6 secrets · 3 missing for xq1`; Enter opens the env view right there, `h` / Esc back), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Configs** (its VS Code launch configs: the imported ones with their app, the others with `o` to import). A pre-flight error (a Python app with no venv, say) is listed under Apps and nothing starts; warnings start on a second Enter. On the list, `a` adds a project, `o` onboards it, `e` aliases, `d` removes, `r` rescans |
+| **2 profiles** | your run profiles on the left; the selected one's apps (of any project, in start order) on the right with the env they start in (Space cycles it). Enter on a profile starts them all (`b`: all debugged); Enter / `b` on one app runs / debugs it alone. `a` new profile (a name, then its apps), `e` rename, `d` delete; on its apps `a` adds, `d` removes one. The same profiles as the classic Run tab and `issei launch --profile` |
+| **3 running** | every app of the run, of whatever project: app, project, env, mode, port, state, uptime; the selected app's output under it; `x` stops, `r` relaunches, `l` scrolls the log, `y` / `w` copy / save it |
+
+One row per thing you run: when an app found in the folder and an app
+imported from a launch config run the same program (same folder, and
+the same command, or the config's `program` / `module` / the target
+it hands `uvicorn` named in the folder app's command), the page shows
+them as one row, `folder + launch.json: <config>`: Enter runs the
+folder's command, `b` debugs as the launch config does. Anything it
+cannot tell apart stays two rows, `from folder` and `from launch.json:
+<config>`. The store is not changed; the classic tabs list both.
+
+When an app fails while starting, its last lines (a traceback, a
+compiler error) are shown verbatim under issei's one-line reason, on
+the running screen and on the classic Run tab, with the app's own
+secret values masked.
 
 `?` shows the keys of the current tab in the layout every klugutils
 product shares: **Type** (what you can type into from here, and the key
@@ -225,7 +257,12 @@ recover` and `store check` take `--json` and print one JSON value with stable fi
 `planned`, `env`, `spawned`, `output`, `up`, `done`, `debug_ready`,
 `debug_fail`, `fail`, `all_up`, `stopping`, `teardown`, `down`), or
 writes them to a file with `--events <path>` while the terminal gets
-text. `debug_ready` comes once a debugged app's debugger is listening
+text. A `fail` for an app that printed something carries `tail` too
+(4.2.0): its last 20 lines as it printed them, its secret values
+masked; `app` and `reason` are as before. A Python app with no venv
+(and not started through `uv run`) is a pre-flight error and a `fail`
+naming it; nothing starts, `--force` or not (`uv sync` in its folder, or
+`issei app set <slug> <app> --venv <path|off>`). `debug_ready` comes once a debugged app's debugger is listening
 (`app`, `adapter`, `port`, `pid`, `root`, `cwd`, `launch_json`, `config`
 = the launch.json entry to pick); `profile list --json` marks the
 profiles issei made with `"default": true`. Data goes to stdout, messages to stderr; exit 0 is

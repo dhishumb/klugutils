@@ -9,8 +9,11 @@ pub mod env_grid;
 pub mod launch;
 pub mod lint;
 pub mod pickup;
+pub mod profiles;
 pub mod project_detail;
+pub mod projects;
 pub mod run;
+pub mod running;
 pub mod settings;
 pub mod sidebar;
 pub mod store;
@@ -101,6 +104,12 @@ pub const STORE: usize = 7;
 pub const LOGS: usize = 8;
 /// How many leading tabs are project tabs.
 pub const PROJECT_TABS: usize = 3;
+/// The project-first layout's own three tabs (`issei --projects`); the
+/// story, agent, lint, settings, store and logs tabs keep the indices
+/// above in both layouts.
+pub const PROJECTS: usize = 0;
+pub const PROFILES: usize = 1;
+pub const RUNNING: usize = 2;
 
 /// Word-wrap `text` to `width` columns (paragraph breaks kept; a word
 /// longer than the width is cut).

@@ -247,6 +247,14 @@ impl EnvGridView {
             return KeyOutcome::Consumed;
         };
         let mut ws = self.ws.borrow_mut();
+        // No editor at all: the store view's one line, nothing written
+        // or run (an empty command used to fail after the export).
+        let mut cfg = ws.cfg.clone();
+        let Some(command) = super::store_env::editor_command(&cfg) else {
+            ws.error(super::store_env::NO_EDITOR);
+            return KeyOutcome::Consumed;
+        };
+        cfg.editor.command = command;
         let slug = ws.project().map(|p| p.slug.clone()).unwrap_or_default();
         let root = ws.project().map(|p| p.root.clone()).unwrap_or_default();
         let tmp = match ws.tmp_dir() {
@@ -272,7 +280,7 @@ impl EnvGridView {
             ws.error(e.to_string());
             return KeyOutcome::Consumed;
         }
-        let argv = ws.cfg.editor_argv(&root, std::slice::from_ref(&path));
+        let argv = cfg.editor_argv(&root, std::slice::from_ref(&path));
         let files = vec![EditedFile {
             app_row_id: id,
             envs,

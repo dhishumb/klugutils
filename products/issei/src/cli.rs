@@ -22,6 +22,27 @@ use crate::{
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+    /// Open the TUI in the project-first layout (projects, profiles,
+    /// running) for this run; `issei settings set layout projects`
+    /// makes it the one it opens with.
+    #[arg(long, conflicts_with = "classic")]
+    pub projects: bool,
+    /// Open the TUI in the classic layout for this run, whatever the
+    /// *layout* setting says.
+    #[arg(long)]
+    pub classic: bool,
+}
+
+impl Cli {
+    /// The layout the flags ask for; `None` = the *layout* setting's.
+    pub fn layout(&self) -> Option<crate::config::Layout> {
+        use crate::config::Layout;
+        match (self.projects, self.classic) {
+            (true, _) => Some(Layout::Projects),
+            (_, true) => Some(Layout::Classic),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -544,10 +565,16 @@ pub fn main() -> anyhow::Result<()> {
     {
         crate::logs::sweep(&root.join("logs"));
     }
+    let layout = cli.layout();
+    if layout.is_some() && cli.command.is_some() {
+        cli_out::usage(
+            "--projects / --classic choose the TUI's layout: give them without a command",
+        );
+    }
     match cli.command {
         None => {
             crate::db::set_quiet();
-            tui_main()
+            tui_main(layout)
         }
         Some(Command::Story { cmd }) => story(cmd),
         Some(Command::Token {
@@ -1331,8 +1358,8 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
                     print_json(&serde_json::to_value(&rows)?);
                     return Ok(());
                 }
-                // Each app's envs in the listing order (the JSON keeps
-                // the store's order: Pluck reads that array).
+                // Each app's envs in the listing order (the JSON rows
+                // come in it already).
                 let mut rows = rows;
                 let apps: Vec<&str> = project.apps.iter().map(|a| a.app_id.as_str()).collect();
                 let order = crate::projenv::env_names(&db, &cfg, project.id.unwrap_or_default())?;
@@ -2180,6 +2207,11 @@ struct Sink {
     json: bool,
     tty: bool,
     file: Option<(PathBuf, std::fs::File)>,
+    /// Each app's last own output lines (`launch::state::TAIL_LINES`),
+    /// for the `tail` of its `fail` event.
+    tails: std::collections::HashMap<String, std::collections::VecDeque<String>>,
+    /// Each app's secret values, masked in that tail.
+    secrets: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Sink {
@@ -2223,12 +2255,43 @@ impl Sink {
     }
 
     fn event(&mut self, ev: &crate::launch::RunEvent) -> std::io::Result<()> {
+        use crate::launch::{RunEvent, state};
         let text = if self.json {
             String::new()
         } else {
             cli_out::run_event_text(ev, self.tty)
         };
-        self.line(&cli_out::run_event_json(ev), &text)
+        let mut value = cli_out::run_event_json(ev);
+        match ev {
+            RunEvent::Output { app_id, line, .. } => {
+                let t = self.tails.entry(app_id.clone()).or_default();
+                t.push_back(line.clone());
+                while t.len() > state::TAIL_LINES {
+                    t.pop_front();
+                }
+            }
+            // An app's `fail` carries its own last lines (the traceback,
+            // the compiler's error), secrets masked: one added field,
+            // `tail`, only when the app printed something (a pre-flight
+            // refusal or a silent exit keeps the event exactly as it
+            // was); `app` and `reason` as they were.
+            RunEvent::Failed { app_id, .. }
+                if !app_id.is_empty() && self.tails.get(app_id).is_some_and(|t| !t.is_empty()) =>
+            {
+                let none = Vec::new();
+                let secrets = self.secrets.get(app_id).unwrap_or(&none);
+                let tail: Vec<String> = self
+                    .tails
+                    .get(app_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|l| state::mask_secrets(l, secrets))
+                    .collect();
+                value["tail"] = serde_json::json!(tail);
+            }
+            _ => {}
+        }
+        self.line(&value, &text)
     }
 
     fn stopping(&mut self, sig: &str) {
@@ -2328,6 +2391,12 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
             Some(p) => Some((p.clone(), Sink::open_events(p)?)),
             None => None,
         },
+        tails: Default::default(),
+        secrets: plan
+            .apps
+            .iter()
+            .map(|a| (a.app_id.clone(), a.secret_values()))
+            .collect(),
     };
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
@@ -2355,6 +2424,21 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
                     reason: w.clone(),
                 });
             }
+        }
+    }
+    // A Python app with no venv is not started: that app fails, as the
+    // existing `fail` event, and the launch exits 1 (pre-flight errors);
+    // no `--force` starts it.
+    for a in &plan.apps {
+        for e in a
+            .errors
+            .iter()
+            .filter(|e| e.starts_with(crate::launch::venv::NO_VENV))
+        {
+            let _ = sink.event(&RunEvent::Failed {
+                app_id: a.app_id.clone(),
+                reason: e.clone(),
+            });
         }
     }
     if preflight::has_errors(&findings) {
@@ -2462,8 +2546,8 @@ fn stdout_closed() -> bool {
     }
 }
 
-fn tui_main() -> anyhow::Result<()> {
-    crate::tui::host::run_tui()
+fn tui_main(layout: Option<crate::config::Layout>) -> anyhow::Result<()> {
+    crate::tui::host::run_tui(layout)
 }
 
 fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {

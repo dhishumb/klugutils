@@ -5,19 +5,35 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use tracing_subscriber::prelude::*;
 
+use crate::config::Layout;
 use crate::tui::{
     App, EventBus, RunOpts, Theme, TuiLogLayer, UiSender,
     msg::Msg,
     views::{
         LINT, PROJECT_TABS, agent::AgentView, env_grid::EnvGridView, lint::LintView,
-        project_detail::ProjectView, run::RunTab, settings::SettingsView, sidebar::ProjectTab,
-        store::StoreView, stories::StoryTab, story::StoryView,
+        profiles::ProfilesView, project_detail::ProjectView, projects::ProjectsView, run::RunTab,
+        running::RunningView, settings::SettingsView, sidebar::ProjectTab, store::StoreView,
+        stories::StoryTab, story::StoryView,
     },
     widgets::LogView,
     workspace::{Shared, Workspace},
 };
 
-pub fn run_tui() -> anyhow::Result<()> {
+/// The layout a start opens: the flag's (`--projects` / `--classic`),
+/// else the *layout* setting's (classic unless it says projects).
+pub fn layout_for(flag: Option<Layout>, cfg: &crate::config::Config) -> Layout {
+    flag.unwrap_or_else(|| cfg.layout_value())
+}
+
+/// Push the tabs of `layout` (a test builds the same app from it).
+pub fn push_layout(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>, layout: Layout) {
+    match layout {
+        Layout::Classic => push_tabs(app, ws, tx),
+        Layout::Projects => push_project_tabs(app, ws, tx),
+    }
+}
+
+pub fn run_tui(flag: Option<Layout>) -> anyhow::Result<()> {
     let bus: EventBus<Msg> = EventBus::new();
     let file_layer = file_log_layer();
     tracing_subscriber::registry()
@@ -34,6 +50,9 @@ pub fn run_tui() -> anyhow::Result<()> {
     {
         let mut w = ws.borrow_mut();
         let root = w.db.root().to_path_buf();
+        // Editor files a crash left (they may hold secrets in plain
+        // text): gone before anything else; never stops the start.
+        crate::tui::views::store_env::sweep_stale(&root);
         w.engine = Some(crate::tui::engine::Engine::start(tx.clone(), root)?);
         if let Some(e) = &w.engine {
             e.kludge_roots(w.cfg.work.clone());
@@ -48,7 +67,8 @@ pub fn run_tui() -> anyhow::Result<()> {
         }
     }
     let mut app = App::new(bus, Theme::default());
-    push_tabs(&mut app, &ws, &tx);
+    let layout = layout_for(flag, &ws.borrow().cfg);
+    push_layout(&mut app, &ws, &tx, layout);
     tracing::info!(
         "issei {} — store {}",
         env!("CARGO_PKG_VERSION"),
@@ -137,6 +157,37 @@ pub fn push_tabs(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>) {
     app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(LogView::new("logs")));
     app.set_tab_dividers(&[PROJECT_TABS, LINT]);
+}
+
+/// The project-first layout's nine tabs: projects, profiles, running,
+/// then the story, agent, lint, settings, store and logs tabs exactly as
+/// the classic layout has them (the same views, at the same digits).
+/// Every engine job, message and view it uses is the classic one's;
+/// only the first three screens are its own.
+pub fn push_project_tabs(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>) {
+    app.push_view(Box::new(ProjectsView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(ProfilesView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(RunningView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(StoryTab::new(
+        ws.clone(),
+        tx.clone(),
+        Box::new(StoryView::new(ws.clone(), tx.clone())),
+        true,
+    )));
+    app.push_view(Box::new(StoryTab::new(
+        ws.clone(),
+        tx.clone(),
+        Box::new(AgentView::new(ws.clone(), tx.clone())),
+        false,
+    )));
+    // Lint's Enter goes to the env cell: here the project page's env.
+    app.push_view(Box::new(
+        LintView::new(ws.clone(), tx.clone()).env_tab(crate::tui::views::PROJECTS),
+    ));
+    app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(LogView::new("logs")));
+    app.set_tab_dividers(&[crate::tui::views::STORY, LINT]);
 }
 
 /// An optional file log under the store (`logs/issei.log`), WARN and
