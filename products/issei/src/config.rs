@@ -263,6 +263,10 @@ pub struct TimeoutConfig {
     pub ready_secs: u64,
     /// A task must exit within this; 0 = no limit.
     pub task_secs: u64,
+    /// In an ordered launch (a run profile), a task still running this
+    /// long after its start, with no exit, is taken as started (a
+    /// service) and the next app starts; 0 = always wait for its exit.
+    pub task_settle_secs: u64,
     /// A `debug_pre` step (e.g. `cargo build`) must finish within this.
     pub build_secs: u64,
     /// SIGTERM → SIGKILL grace.
@@ -339,6 +343,7 @@ impl Default for TimeoutConfig {
         Self {
             ready_secs: 60,
             task_secs: 0,
+            task_settle_secs: 15,
             build_secs: 600,
             term_grace_secs: 5,
             probe_interval_ms: 250,

@@ -408,6 +408,39 @@ fn planned(v: &ProjectsView) -> (Vec<String>, Mode) {
     (p.apps.iter().map(|a| a.app_id.clone()).collect(), p.mode)
 }
 
+/// `v` on an Apps row flips its role, service ↔ task, in the store
+/// (both apps of a folder + launch.json row: one program); a task's row
+/// says so. The classic Project view edits it as the `role` field.
+#[test]
+fn v_on_an_apps_row_flips_its_role() {
+    let (_d, ws) = store_with(|db, path| vscode_project(db, path, &["node", "src/index.js"]));
+    let bus: EventBus<Msg> = EventBus::new();
+    let (mut v, _) = page_over(&ws, &bus);
+    let roles = |ws: &Shared| {
+        let w = ws.borrow();
+        let p = w.db.get_project("vscode-mono").unwrap().unwrap();
+        let folder = p.apps.iter().find(|a| a.name != "Widget web").unwrap().role;
+        let config = p.apps.iter().find(|a| a.name == "Widget web").unwrap().role;
+        (folder, config)
+    };
+    let (before, _) = roles(&ws);
+    let flipped = match before {
+        AppRole::Service => AppRole::Task,
+        AppRole::Task => AppRole::Service,
+    };
+    v.on_key(KeyEvent::from(KeyCode::Enter)); // into the page
+    v.on_key(KeyEvent::from(KeyCode::Char('j'))); // the app row
+    v.on_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(roles(&ws), (flipped, flipped));
+    let s = draw(&mut v);
+    let row = s.lines().find(|l| l.contains("· stopped")).unwrap();
+    // At the row's end (the test frame cuts its last character).
+    assert_eq!(row.contains("[task"), flipped == AppRole::Task, "{s}");
+    v.on_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(roles(&ws), (before, before));
+    assert!(v.hints().iter().any(|(k, _)| *k == "v"), "{:?}", v.hints());
+}
+
 #[test]
 fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
     let (_d, ws) = store_with(|db, path| vscode_project(db, path, &["node", "src/index.js"]));

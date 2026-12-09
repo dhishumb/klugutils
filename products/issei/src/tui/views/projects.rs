@@ -299,6 +299,42 @@ impl ProjectsView {
         self.page = true;
     }
 
+    /// `v` on an Apps row: flip its role, service ↔ task (both apps of a
+    /// folder + launch.json row: they run the same program). A run
+    /// profile waits for a task to finish before the next app; a
+    /// service is up once its port listens.
+    fn flip_role(&mut self, i: usize) {
+        use crate::model::AppRole;
+        let mut ws = self.ws.borrow_mut();
+        let Some(p) = ws.project().cloned() else {
+            return;
+        };
+        let origins = self.origins(&p);
+        let Some(r) = runnables::rows(&p, origins.as_deref()).get(i).cloned() else {
+            return;
+        };
+        let role = match p.apps[r.run].role {
+            AppRole::Service => AppRole::Task,
+            AppRole::Task => AppRole::Service,
+        };
+        let mut err = None;
+        for idx in [r.run, r.debug] {
+            let mut a = p.apps[idx].clone();
+            if a.role == role {
+                continue;
+            }
+            a.role = role;
+            if let Err(e) = ws.db.update_app(&a) {
+                err = Some(e.to_string());
+            }
+        }
+        match err {
+            Some(e) => ws.error(e),
+            None => ws.notice(format!("{}: {role}", p.apps[r.run].app_id)),
+        }
+        let _ = ws.reload();
+    }
+
     /// A project letter (`a o e d r`): the projects tree's own action
     /// on the selected project.
     fn project_letter(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
@@ -499,6 +535,7 @@ impl ProjectsView {
             (KeyCode::Char(DEBUG_KEY), Some(Row::App(i))) => return self.launch(i, Mode::Debug),
             (KeyCode::Enter | KeyCode::Char('e'), Some(Row::Keys)) => self.open_env(),
             (KeyCode::Char('e'), Some(Row::App(_))) => self.open_env(),
+            (KeyCode::Char('v'), Some(Row::App(i))) => self.flip_role(i),
             (KeyCode::Enter, Some(Row::Gitops)) => {
                 return self.project_letter(KeyEvent::from(KeyCode::Char('r')));
             }
@@ -712,6 +749,16 @@ impl ProjectsView {
                         Style::default().fg(state.2),
                     ),
                     Span::styled(label, muted),
+                    // A service is the usual thing to run; a task (run
+                    // to its end, waited for in a profile) says so.
+                    Span::styled(
+                        if a.role == crate::model::AppRole::Task {
+                            "  [task]"
+                        } else {
+                            ""
+                        },
+                        muted,
+                    ),
                 ])
                 .style(sel(ri)),
             );
@@ -719,7 +766,9 @@ impl ProjectsView {
         }
         if !p.apps.is_empty() {
             lines.push(Line::from(Span::styled(
-                format!("  Enter runs the app, {DEBUG_KEY} debugs it (in {env}); e opens its env"),
+                format!(
+                    "  Enter runs the app, {DEBUG_KEY} debugs it (in {env}); e opens its env; v: service / task"
+                ),
                 muted,
             )));
         }
@@ -1060,6 +1109,10 @@ impl View<Msg> for ProjectsView {
                 h.push(("Enter", "run"));
                 h.push(("b", "debug (b = break: starts under its debugger)"));
                 h.push(("e", "its env"));
+                h.push((
+                    "v",
+                    "service / task (a run profile waits for a task to finish)",
+                ));
             }
             Some(Row::Keys) => h.push(("Enter / e", "open the env")),
             Some(Row::Gitops) => h.push(("Enter / r", "read gitops again")),

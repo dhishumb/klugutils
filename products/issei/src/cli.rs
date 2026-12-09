@@ -1681,12 +1681,18 @@ fn kludge(apply: bool) -> anyhow::Result<()> {
 
 #[derive(Subcommand, Debug)]
 pub enum AppCmd {
-    /// Change an app's settings (its env policy, venv, run and debug
-    /// commands); prints the app's env policy (the stored one and the
-    /// one a launch would use), its venv setting and its commands.
+    /// Change an app's settings (its role, env policy, venv, run and
+    /// debug commands); prints the app's role, its env policy (the stored
+    /// one and the one a launch would use), its venv setting and its
+    /// commands.
     Set {
         slug: String,
         app: String,
+        /// `service` (it keeps running; up once its port listens) or
+        /// `task` (it runs to its end; a run profile waits for that
+        /// before the next app).
+        #[arg(long, value_name = "service|task")]
+        role: Option<String>,
         /// `replace`, `issei-wins`, `project-wins`, or `inherit` to
         /// use the *env policy* setting again.
         #[arg(long, value_name = "POLICY")]
@@ -1712,7 +1718,8 @@ pub enum AppCmd {
         /// from a Python run command.
         #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
         debug: Option<String>,
-        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate","run","debug"}`.
+        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate","run","debug"}`
+        /// (the role: `issei list --json`).
         #[arg(long)]
         json: bool,
     },
@@ -1725,6 +1732,7 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
         AppCmd::Set {
             slug,
             app,
+            role,
             env_policy,
             venv,
             venv_activate,
@@ -1743,6 +1751,13 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 Some("on" | "true" | "yes" | "1") => Some(true),
                 Some("off" | "false" | "no" | "0") => Some(false),
                 Some(v) => cli_out::usage(&format!("--venv-activate {v}: on or off")),
+            };
+            let role = match role.as_deref().map(str::trim) {
+                None => None,
+                Some(r) => match r.parse::<crate::model::AppRole>() {
+                    Ok(r) => Some(r),
+                    Err(_) => cli_out::usage(&format!("--role {r}: service or task")),
+                },
             };
             let policy = match env_policy.as_deref().map(str::trim) {
                 None => None,
@@ -1763,6 +1778,10 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 .find(|a| a.app_id == app)
                 .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
             let mut changed = false;
+            if let Some(r) = role {
+                a.role = r;
+                changed = true;
+            }
             if let Some(p) = policy {
                 a.env_policy = p;
                 changed = true;
@@ -1804,6 +1823,7 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                     "debug": a.debug,
                 }));
             } else {
+                println!("{slug}/{app}: role {}", a.role);
                 match a.env_policy {
                     Some(p) => println!("{slug}/{app}: env policy {p}"),
                     None => println!("{slug}/{app}: env policy {effective} (the setting)"),
@@ -2212,6 +2232,8 @@ struct Sink {
     tails: std::collections::HashMap<String, std::collections::VecDeque<String>>,
     /// Each app's secret values, masked in that tail.
     secrets: std::collections::HashMap<String, Vec<String>>,
+    /// A `down` is written: the launch's end is in the events.
+    ended: bool,
 }
 
 impl Sink {
@@ -2237,6 +2259,21 @@ impl Sink {
     /// and the file is dropped, the run goes on.
     fn line(&mut self, value: &serde_json::Value, text: &str) -> std::io::Result<()> {
         use std::io::Write;
+        self.file_line(value);
+        let mut out = std::io::stdout().lock();
+        if self.json {
+            writeln!(out, "{value}")
+        } else {
+            writeln!(out, "{text}")
+        }
+    }
+
+    /// `value` in the events file, if there is one.
+    fn file_line(&mut self, value: &serde_json::Value) {
+        use std::io::Write;
+        if value["type"] == "down" {
+            self.ended = true;
+        }
         if let Some((path, f)) = &mut self.file
             && let Err(e) = writeln!(f, "{value}")
         {
@@ -2246,12 +2283,47 @@ impl Sink {
             );
             self.file = None;
         }
-        let mut out = std::io::stdout().lock();
-        if self.json {
-            writeln!(out, "{value}")
-        } else {
-            writeln!(out, "{text}")
+    }
+
+    /// A line for the events file only: stdout (text or `--json`) is
+    /// as it always was for a launch that ends before it starts, and a
+    /// terminal already has the sentence (`issei: …` on stderr).
+    fn record(&mut self, ev: &crate::launch::RunEvent) {
+        self.file_line(&cli_out::run_event_json(ev));
+    }
+
+    /// A launch that ends before (or without) its supervisor's
+    /// teardown: the existing `fail` with the terminal's sentence, `app`
+    /// the profile or the slugs (`launch_label`), then `down` (nothing
+    /// was started, nothing restored) so a reader sees an end. Once
+    /// only: after a `down` nothing more is written.
+    fn refused(&mut self, app: &str, reason: &str) {
+        use crate::launch::RunEvent;
+        if self.ended {
+            return;
         }
+        self.record(&RunEvent::Failed {
+            app_id: app.to_string(),
+            reason: reason.to_string(),
+        });
+        self.down();
+    }
+
+    /// The `down` of a launch nothing was started for.
+    fn down(&mut self) {
+        if !self.ended {
+            self.record(&crate::launch::RunEvent::Stopped {
+                restored: 0,
+                errors: Vec::new(),
+            });
+        }
+    }
+
+    /// A usage error once the events may be open: its `fail` and
+    /// `down`, then the usage exit (2).
+    fn refuse_usage(&mut self, app: &str, msg: &str) -> ! {
+        self.refused(app, msg);
+        cli_out::usage(msg)
     }
 
     fn event(&mut self, ev: &crate::launch::RunEvent) -> std::io::Result<()> {
@@ -2302,9 +2374,59 @@ impl Sink {
     }
 }
 
+/// What a launch-level `fail` names as its `app` (Pluck shows `fail
+/// <app>: <reason>`): the profile, else the slugs given.
+fn launch_label(profile: Option<&str>, slugs: &[String]) -> String {
+    match profile {
+        Some(p) => p.to_string(),
+        None if !slugs.is_empty() => slugs.join(","),
+        None => "launch".into(),
+    }
+}
+
+/// `issei launch`. With `--events` the file is opened first, so every
+/// way the launch declines or fails from then on is in it: at least one
+/// `fail` with the sentence the terminal shows (one per app when the
+/// refusal is an app's), then `down` as the last line. Only a refusal
+/// before the file exists (it cannot be created; a usage error, which
+/// still writes there when it can) is not in it. Exit codes as before.
 fn launch(args: LaunchArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
 
+    use crate::model::Mode;
+    let label = launch_label(args.profile.as_deref(), &args.slugs);
+    let mut sink = Sink {
+        json: args.json,
+        tty: std::io::stdout().is_terminal(),
+        file: None,
+        tails: Default::default(),
+        secrets: Default::default(),
+        ended: false,
+    };
+    let early_usage = (args.debug_apps.iter().any(|s| !s.trim().is_empty())
+        && matches!(args.mode, Some(Mode::Debug | Mode::Test)))
+    .then_some(
+        "--debug-apps picks the debugged apps of a run; not with --mode debug (every app) or --mode test",
+    );
+    if let Some(p) = &args.events {
+        match Sink::open_events(p) {
+            Ok(f) => sink.file = Some((p.clone(), f)),
+            // The usage error is the one said (exit 2), file or not.
+            Err(_) if early_usage.is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(msg) = early_usage {
+        sink.refuse_usage(&label, msg);
+    }
+    let out = launch_run(args, &mut sink, &label);
+    if let Err(e) = &out {
+        sink.refused(&label, &format!("{e:#}"));
+    }
+    out
+}
+
+fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<()> {
     use crate::launch::{RunEvent, plan, ports, preflight};
     use crate::model::Mode;
     let LaunchArgs {
@@ -2318,19 +2440,14 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
         debug_apps,
         debug_wait,
         db_env,
-        json,
-        events,
+        json: _,
+        events: _,
     } = args;
     let debug_apps: Vec<String> = debug_apps
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if !debug_apps.is_empty() && matches!(mode, Some(Mode::Debug | Mode::Test)) {
-        cli_out::usage(
-            "--debug-apps picks the debugged apps of a run; not with --mode debug (every app) or --mode test",
-        );
-    }
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
     let profile = match profile.as_deref() {
@@ -2370,34 +2487,28 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
         .filter(|id| !plan.apps.iter().any(|a| &a.app_id == *id))
         .collect();
     if !unknown.is_empty() {
-        cli_out::usage(&format!(
-            "--debug-apps: no app {} in this launch (its apps: {})",
-            unknown
-                .iter()
-                .map(|s| format!("`{s}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            plan.apps
-                .iter()
-                .map(|a| a.app_id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        sink.refuse_usage(
+            label,
+            &format!(
+                "--debug-apps: no app {} in this launch (its apps: {})",
+                unknown
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                plan.apps
+                    .iter()
+                    .map(|a| a.app_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
     }
-    let mut sink = Sink {
-        json,
-        tty: std::io::stdout().is_terminal(),
-        file: match &events {
-            Some(p) => Some((p.clone(), Sink::open_events(p)?)),
-            None => None,
-        },
-        tails: Default::default(),
-        secrets: plan
-            .apps
-            .iter()
-            .map(|a| (a.app_id.clone(), a.secret_values()))
-            .collect(),
-    };
+    sink.secrets = plan
+        .apps
+        .iter()
+        .map(|a| (a.app_id.clone(), a.secret_values()))
+        .collect();
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
         let text = format!(
@@ -2408,43 +2519,28 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
         );
         let _ = sink.line(&cli_out::preflight_json(f), &text);
     }
-    // Secrets an app needs with no value in its env: that app fails
-    // before anything starts, as the existing `fail` event (a program
-    // driving the launch reads it), and the launch exits 1 below
-    // (pre-flight warnings); `--force` starts without them.
-    if !force {
-        for a in &plan.apps {
-            for w in a
-                .warnings
-                .iter()
-                .filter(|w| w.starts_with(crate::projenv::MISSING_SECRETS))
-            {
-                let _ = sink.event(&RunEvent::Failed {
-                    app_id: a.app_id.clone(),
-                    reason: w.clone(),
-                });
-            }
-        }
-    }
-    // A Python app with no venv is not started: that app fails, as the
-    // existing `fail` event, and the launch exits 1 (pre-flight errors);
-    // no `--force` starts it.
-    for a in &plan.apps {
-        for e in a
-            .errors
-            .iter()
-            .filter(|e| e.starts_with(crate::launch::venv::NO_VENV))
-        {
+    // A refused launch: each finding that stops it (every error; every
+    // warning without `--force`: missing secrets, no venv, a port in
+    // use, a missing program, …) is the existing `fail` event with the
+    // finding's own sentence, of its app (the launch's for one that is
+    // no app's), then `down`; the exit is 1 as before.
+    let errors = preflight::has_errors(&findings);
+    let warned = preflight::has_warnings(&findings) && !force;
+    if errors || warned {
+        for f in findings.iter().filter(|f| {
+            f.level == preflight::Level::Error || (f.level == preflight::Level::Warn && !force)
+        }) {
             let _ = sink.event(&RunEvent::Failed {
-                app_id: a.app_id.clone(),
-                reason: e.clone(),
+                app_id: f.app_id.clone().unwrap_or_else(|| label.to_string()),
+                reason: f.text.clone(),
             });
         }
+        sink.down();
     }
-    if preflight::has_errors(&findings) {
+    if errors {
         anyhow::bail!("pre-flight failed");
     }
-    if preflight::has_warnings(&findings) && !force {
+    if warned {
         anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
     }
     let tty = sink.tty;
@@ -2521,6 +2617,9 @@ fn launch(args: LaunchArgs) -> anyhow::Result<()> {
             }
         }
         let _ = sup.shutdown().await;
+        // Every end of a run is the supervisor's `down`; should its
+        // channel close first, the reader still sees an end.
+        sink.refused(label, "the launch's supervisor stopped before its teardown");
         if failed {
             std::process::exit(1);
         }

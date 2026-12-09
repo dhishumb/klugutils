@@ -34,6 +34,14 @@ pub fn is_uv_run(argv: &[String]) -> bool {
     argv.len() >= 2 && file_name(&argv[0]) == "uv" && argv[1] == "run"
 }
 
+/// Whether `argv` is a `uv run` that syncs the project's venv first
+/// (making it when there is none): not with `--no-sync`, which uses
+/// the venv as it is and makes an empty one when there is none
+/// (`uv help run`; `--frozen` / `--locked` still sync).
+pub fn uv_syncs(argv: &[String]) -> bool {
+    is_uv_run(argv) && !argv.iter().any(|t| t == "--no-sync")
+}
+
 /// `uv run …` → `uv run --no-sync …` (uv would otherwise sync the
 /// project's venv against the index before every start); nothing when
 /// the argv is not `uv run` or already says `--no-sync`.

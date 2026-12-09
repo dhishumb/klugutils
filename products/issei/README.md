@@ -66,7 +66,9 @@ Lint, settings, store and logs are global.
   saves the set with its env and mode, Space loads it, Enter starts it,
   `issei launch --profile checkout` from the shell. A profile starts
   its apps in its order, each one once the one before it is up (a
-  service answers on its port, a task exited 0). In the Run tab's log
+  service answers on its port, a task exited 0; a task that is still
+  running after *task settle* — 15 s — or answers on its own port is
+  taken as a service and the next app starts, one line saying so). In the Run tab's log
   pane `y` copies the shown log (`pbcopy`; the X11 clipboard on Linux) and `w` saves it to a file.
 - **Alias** a project (`e` in the projects list, or `issei alias`): the
   short name issei calls it in the list, in stories and on the CLI.
@@ -181,7 +183,7 @@ pre-flight and start, the same profiles, the same env view.
 
 | Screen | What |
 |---|---|
-| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type. `l` / Enter opens the project's page on the right: the **env** it runs in at the top (Space cycles it: `local, dit, xq1, prod` for a gitops project, in the *gitops: env order*), then **Apps** (name, kind, port, state; Enter runs one, `b` debugs it, `b` for *break*: it starts under its debugger), **Env** (`42 keys · 6 secrets · 3 missing for xq1`; Enter opens the env view right there, `h` / Esc back), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Configs** (its VS Code launch configs: the imported ones with their app, the others with `o` to import). A pre-flight error (a Python app with no venv, say) is listed under Apps and nothing starts; warnings start on a second Enter. On the list, `a` adds a project, `o` onboards it, `e` aliases, `d` removes, `r` rescans |
+| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type. `l` / Enter opens the project's page on the right: the **env** it runs in at the top (Space cycles it: `local, dit, xq1, prod` for a gitops project, in the *gitops: env order*), then **Apps** (name, kind, port, state, `[task]` on a task; Enter runs one, `b` debugs it, `b` for *break*: it starts under its debugger; `v` makes it a service or a task), **Env** (`42 keys · 6 secrets · 3 missing for xq1`; Enter opens the env view right there, `h` / Esc back), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Configs** (its VS Code launch configs: the imported ones with their app, the others with `o` to import). A pre-flight error (a Python app with no venv, say) is listed under Apps and nothing starts; warnings start on a second Enter. On the list, `a` adds a project, `o` onboards it, `e` aliases, `d` removes, `r` rescans |
 | **2 profiles** | your run profiles on the left; the selected one's apps (of any project, in start order) on the right with the env they start in (Space cycles it). Enter on a profile starts them all (`b`: all debugged); Enter / `b` on one app runs / debugs it alone. `a` new profile (a name, then its apps), `e` rename, `d` delete; on its apps `a` adds, `d` removes one. The same profiles as the classic Run tab and `issei launch --profile` |
 | **3 running** | every app of the run, of whatever project: app, project, env, mode, port, state, uptime; the selected app's output under it; `x` stops, `r` relaunches, `l` scrolls the log, `y` / `w` copy / save it |
 
@@ -224,6 +226,7 @@ issei launch payments --events /tmp/run.jsonl    # the JSON events to a 0600 fil
 issei app set payments api --env-policy issei-wins   # that app's policy from now on (inherit = the setting)
 issei app set payments api --venv ../.venv           # the Python venv its commands run in (off | auto = look for one)
 issei app set payments api --run 'python server.py' --debug ''   # its run command; an empty debug = derive one from run
+issei app set payments worker --role service        # it keeps running (a task: runs to its end, waited for in a profile)
 issei profile save checkout payments billing web --env qa --mode debug
 issei launch --profile checkout                  # the saved set, in its order; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
@@ -260,9 +263,17 @@ writes them to a file with `--events <path>` while the terminal gets
 text. A `fail` for an app that printed something carries `tail` too
 (4.2.0): its last 20 lines as it printed them, its secret values
 masked; `app` and `reason` are as before. A Python app with no venv
-(and not started through `uv run`) is a pre-flight error and a `fail`
+(`uv run` included: issei runs it `--no-sync`, which would make an empty
+venv) is a pre-flight error and a `fail`
 naming it; nothing starts, `--force` or not (`uv sync` in its folder, or
-`issei app set <slug> <app> --venv <path|off>`). `debug_ready` comes once a debugged app's debugger is listening
+`issei app set <slug> <app> --venv <path|off>`). Every launch that
+declines or fails to start writes, with `--events`, at least one `fail`
+with the sentence the terminal shows (one per app for an app's
+pre-flight error or warning, else one whose `app` is the profile or the
+slugs: an unknown profile, project or app, a store that does not open, a
+usage error) and then `down` as the last line; the exit code is as
+before, and only a refusal before the file can be made (its folder is
+not there) is not in it. `debug_ready` comes once a debugged app's debugger is listening
 (`app`, `adapter`, `port`, `pid`, `root`, `cwd`, `launch_json`, `config`
 = the launch.json entry to pick); `profile list --json` marks the
 profiles issei made with `"default": true`. Data goes to stdout, messages to stderr; exit 0 is
@@ -520,7 +531,7 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
    (or an app whose *venv activate* is on) runs its commands through
    its own `bin/activate` instead. Pre-flight shows the venv per app
    (`venv: <path> (found in <dir>)` or `(set)`) and warns when an app
-   that runs Python has none; an exit on an import error names the
+   that runs Python has none (an error: it is not started); an exit on an import error names the
    venv, the `python` found, and the setting that fixes it. A Node app
    gets its `node_modules/.bin` in front of `PATH`. A `uv run` command
    never syncs first: issei adds `--no-sync` (the venv is used as it
@@ -528,7 +539,17 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
 3. Services are probed on their port; tasks must exit 0. When everything
    is up, the Run tab says *all up*. A profile's apps start in the
    profile's order, each once the one before it is up (or, a task, has
-   exited 0); any other set starts together.
+   exited 0); any other set starts together. A task a profile waits for
+   that answers on its own port, waits for its debugger
+   (`--debug-wait`), or is still running after *task settle* (15 s; 0 =
+   always wait for its exit) is taken as a service: one line says so
+   (`<app>: still running after 15s; treating it as a service (set its
+   role with issei app set … --role service)`), it is up, and the next
+   app starts; it still fails the run if it then exits non-zero. Never
+   in test mode. A newly found Python app without `main.py` / `app.py` /
+   `server.py` is a task unless its run command serves (uvicorn,
+   gunicorn, hypercorn, daphne, granian, `http.server`, `runserver`,
+   `flask run`, a `{port}`) or `[tool.issei] port_key` is set.
 4. The first failure, a `q`, or `x` in the Run tab sends SIGTERM to every
    group, SIGKILL after the grace period, then restores the `.env` files.
 

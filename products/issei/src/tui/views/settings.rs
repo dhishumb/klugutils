@@ -338,6 +338,16 @@ pub const FIELDS: &[Field] = &[
             Ok(())
         },
     },
+    Field {
+        label: "task settle (s)",
+        kind: Kind::Number,
+        help: "in a run profile, a task still running after this starts the next app (treated as a service); 0 = wait for its exit",
+        get: |c| c.timeouts.task_settle_secs.to_string(),
+        set: |c, v| {
+            c.timeouts.task_settle_secs = num(v)?;
+            Ok(())
+        },
+    },
     // ---- gitops (onboarding) ----
     Field {
         label: "gitops: values key",

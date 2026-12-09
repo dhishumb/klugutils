@@ -565,6 +565,13 @@ fn build_app(
     // app. An app that runs Python with none gets a warning before the
     // import error would come.
     let mut env_unset = Vec::new();
+    // `uv run` never syncs: every command of the app, pre-steps too.
+    // Before the venv check below, which reads the command as it runs.
+    debugcmd::no_sync(&mut argv);
+    let pre = pre.map(|mut p| {
+        debugcmd::no_sync(&mut p);
+        p
+    });
     let (venv, venv_failed) = match super::venv::resolve(app, &cwd, &project.root) {
         Ok(v) => (v, false),
         Err(e) => {
@@ -583,12 +590,14 @@ fn build_app(
                 .unwrap_or_default();
             v.apply(&mut env_pairs, &mut env_unset, &base);
         }
-        // `uv run` makes and uses the project's venv itself: the old
-        // warning, the app starts.
+        // A `uv run` that syncs makes and uses the project's venv
+        // itself: the old warning, the app starts. One with `--no-sync`
+        // (and Issei gives every `uv run` that, above) makes an empty
+        // venv and dies on its first import: the error below.
         None if !venv_failed
             && app.venv != crate::model::VenvSetting::Off
             && (app.kind == AppKind::Python || super::venv::looks_python(&argv))
-            && debugcmd::is_uv_run(&argv) =>
+            && debugcmd::uv_syncs(&argv) =>
         {
             warnings.push(super::venv::no_venv(&project.slug, &app.app_id));
         }
@@ -610,12 +619,6 @@ fn build_app(
         None => {}
     }
 
-    // `uv run` never syncs: every command of the app, pre-steps too.
-    debugcmd::no_sync(&mut argv);
-    let pre = pre.map(|mut p| {
-        debugcmd::no_sync(&mut p);
-        p
-    });
     // debugpy: frozen modules off; the venv's own debugpy when it has
     // one (no uv overlay, no index); else uv fetches it for the run.
     if mode == Mode::Debug && debugcmd::runs_debugpy(&argv) {
@@ -1099,7 +1102,9 @@ mod tests {
             assert_eq!(v.source, Source::Found(p.root.clone()), "{}", a.app_id);
         }
         assert_eq!(plan.apps[0].cwd, p.root.join("svc"));
-        // No venv: the warning for the app that runs Python only.
+        // No venv: the error for the app that runs Python only. Its
+        // `uv run` goes `--no-sync` (it would make an empty venv), so
+        // it is refused like `python …`.
         let (_d, db, mut p) = stored("py-uv-fastapi");
         let mut other = App::new("other", ".", AppKind::Custom);
         other.role = crate::model::AppRole::Task;
@@ -1119,17 +1124,20 @@ mod tests {
         let a = &plan.apps[0];
         assert!(a.venv.is_none() && a.env_unset.is_empty());
         assert!(!a.env.iter().any(|(k, _)| k == "VIRTUAL_ENV"));
-        assert_eq!(a.warnings.len(), 1, "{:?}", a.warnings);
+        assert_eq!(&a.argv[..3], ["uv", "run", "--no-sync"]);
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+        assert_eq!(a.errors.len(), 1, "{:?}", a.errors);
         assert!(
-            a.warnings[0].starts_with("python app: no venv found")
-                && a.warnings[0].contains(&format!("issei app set {} {} --venv", p.slug, a.app_id)),
+            a.errors[0].starts_with("python app: no venv found for")
+                && a.errors[0].contains("run `uv sync` in")
+                && a.errors[0].contains(&format!("issei app set {} {} --venv", p.slug, a.app_id)),
             "{}",
-            a.warnings[0]
+            a.errors[0]
         );
         assert!(
-            plan.apps[1].warnings.is_empty(),
+            plan.apps[1].warnings.is_empty() && plan.apps[1].errors.is_empty(),
             "{:?}",
-            plan.apps[1].warnings
+            plan.apps[1]
         );
         // The setting: a path wins over the look, off turns it off, a
         // wrong path is a pre-flight error.

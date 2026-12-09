@@ -2002,7 +2002,9 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
         wait_exit(&mut child, deadline, "SIGTERM");
     }
 
-    // No venv: one pre-flight warning (a launch needs --force past it).
+    // No venv: one pre-flight error, nothing starts (4.2.0: its `uv
+    // run` goes `--no-sync`, which would make an empty venv; `--force`
+    // does not pass it).
     let home = tempfile::tempdir().unwrap();
     let issei = || {
         let mut c = Command::cargo_bin("issei").unwrap();
@@ -2024,7 +2026,7 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
         .filter(|e: &serde_json::Value| e["type"] == "preflight")
         .collect();
     assert_eq!(warn.len(), 1, "{text}");
-    assert_eq!(warn[0]["level"], "warn");
+    assert_eq!(warn[0]["level"], "error");
     assert!(
         warn[0]["text"]
             .as_str()
@@ -2033,7 +2035,7 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
         "{}",
         warn[0]
     );
-    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("pre-flight has warnings"),);
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("pre-flight failed"));
 }
 
 /// A uv workspace (an app and a custom package, one `.venv` at the

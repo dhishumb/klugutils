@@ -785,7 +785,7 @@ fn normalize(p: &Path) -> PathBuf {
 }
 
 /// `--port N`, `--port=N`, `-p N`.
-fn port_in_args(args: &[String]) -> Option<u16> {
+pub(crate) fn port_in_args(args: &[String]) -> Option<u16> {
     let ok = |s: &str| s.parse::<u16>().ok().filter(|p| *p > 0);
     let mut i = args.iter();
     while let Some(a) = i.next() {

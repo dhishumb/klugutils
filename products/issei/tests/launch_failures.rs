@@ -1,7 +1,9 @@
 //! Why a start failed, from the CLI: a Python app with no venv is a
-//! pre-flight failure (nothing starts, one `fail` event names it), and
-//! an app that dies while starting leaves its own last lines in its
-//! `fail` event (`tail`, secrets masked; `app` and `reason` as before).
+//! pre-flight failure (nothing starts, one `fail` event names it), an
+//! app that dies while starting leaves its own last lines in its `fail`
+//! event (`tail`, secrets masked; `app` and `reason` as before), and
+//! every way a launch declines ends its events file with a `fail` that
+//! says why and then `down`.
 
 use std::{
     io::{BufRead, BufReader},
@@ -85,9 +87,15 @@ impl World {
     }
 
     fn launch(&self, extra: &[&str]) -> Command {
+        let mut c = self.cmd(&["launch", "pyapp", "--json"]);
+        c.args(extra);
+        c
+    }
+
+    /// `issei <args>` against this world's store, folder and `$HOME`.
+    fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(ISSEI);
-        c.args(["launch", "pyapp", "--json"])
-            .args(extra)
+        c.args(args)
             .env("ISSEI_HOME", &self.home)
             // The venv look stops at $HOME; no uv project around.
             .env("HOME", &self.path)
@@ -203,15 +211,12 @@ fn a_python_app_with_no_venv_fails_pre_flight_and_nothing_starts() {
     assert_eq!(keys(fails[0]), ["app", "reason", "type"]);
     assert_eq!(fails[0]["app"], "svc");
     assert_eq!(fails[0]["reason"], text);
-    // The events file carries the same one `fail`.
-    let file: Vec<Value> = std::fs::read_to_string(&events_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    // The events file carries the same one `fail`, then `down`.
+    let file = read_events(&events_file);
     let ffails = of(&file, "fail");
     assert_eq!(ffails.len(), 1, "{file:?}");
     assert_eq!(ffails[0]["app"], "svc");
+    ends_with_fail_then_down(&file, "svc", text);
 
     // Even `--force` does not start it.
     let (code, events) = w.run_to_end(&["--force"]);
@@ -235,33 +240,268 @@ fn the_same_app_with_a_venv_launches() {
     let _ = w.port;
 }
 
+/// `uv run --no-sync` uses the venv as it is: with none it makes an
+/// empty one and the app dies on its first import. Issei gives every
+/// `uv run` `--no-sync`, so an app started through `uv run` with no
+/// venv is refused like `python …`, with the `uv sync` hint, whether
+/// the flag was written or added.
 #[test]
-fn an_app_started_through_uv_run_without_a_venv_is_not_blocked() {
+fn an_app_started_through_uv_run_no_sync_without_a_venv_is_refused() {
+    for run in [
+        ["uv", "run", "--no-sync", "python", "worker.py"].as_slice(),
+        ["uv", "run", "python", "worker.py"].as_slice(),
+    ] {
+        let w = world(
+            AppKind::Python,
+            Some(run.iter().map(|s| s.to_string()).collect()),
+            VenvSetting::Auto,
+        );
+        let events_file = w.path.join("events.jsonl");
+        let (code, events) = w.run_to_end(&["--events", events_file.to_str().unwrap()]);
+        assert_eq!(code, Some(1), "{run:?}: {events:?}");
+        let no_venv: Vec<&Value> = of(&events, "preflight")
+            .into_iter()
+            .filter(|e| {
+                e["level"] == "error"
+                    && e["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("python app: no venv found")
+            })
+            .collect();
+        assert_eq!(no_venv.len(), 1, "{run:?}: {events:?}");
+        let text = no_venv[0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("python app: no venv found for svc")
+                && text.contains(&format!("run `uv sync` in {} first", w.repo().display())),
+            "{text}"
+        );
+        assert!(of(&events, "spawned").is_empty(), "{events:?}");
+        assert!(!w.repo().join(".venv").exists(), "uv never ran");
+        ends_with_fail_then_down(&read_events(&events_file), "svc", text);
+        // `--force` does not pass an error either.
+        let (code, events) = w.run_to_end(&["--force"]);
+        assert_eq!(code, Some(1));
+        assert!(of(&events, "spawned").is_empty(), "{events:?}");
+    }
+}
+
+/// The JSON lines of an events file.
+fn read_events(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+/// The events end with a `fail` and then `down` (an end a reader
+/// sees), and a `fail` of `app` says `reason`, the existing fields
+/// only.
+fn ends_with_fail_then_down(file: &[Value], app: &str, reason: &str) {
+    let n = file.len();
+    assert!(n >= 2, "{file:?}");
+    assert_eq!(file[n - 1]["type"], "down", "{file:?}");
+    assert_eq!(
+        keys(&file[n - 1]),
+        ["errors", "restored", "type"],
+        "{file:?}"
+    );
+    assert_eq!(file[n - 2]["type"], "fail", "{file:?}");
+    let f = of(file, "fail")
+        .into_iter()
+        .find(|f| f["app"] == app && f["reason"] == reason)
+        .unwrap_or_else(|| panic!("no fail of {app} saying {reason}: {file:?}"));
+    let k = keys(f);
+    assert!(
+        k == ["app", "reason", "type"] || k == ["app", "reason", "tail", "type"],
+        "{f}"
+    );
+    assert_eq!(
+        file.iter().filter(|e| e["type"] == "down").count(),
+        1,
+        "one end: {file:?}"
+    );
+}
+
+/// Each way a launch declines before anything runs, with `--events`:
+/// the exit code and the terminal's sentence as before, and the events
+/// file ends with a `fail` saying the same, then `down`.
+#[test]
+fn every_refusal_ends_the_events_with_fail_then_down() {
+    let stderr_line = |out: &std::process::Output| {
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        err.lines()
+            .last()
+            .unwrap_or_default()
+            .strip_prefix("issei: ")
+            .unwrap_or_else(|| panic!("{err}"))
+            .to_string()
+    };
+
+    // A pre-flight error of the app's (its program is not there).
     let w = world(
-        AppKind::Python,
-        Some(vec![
-            "uv".into(),
-            "run".into(),
-            "python".into(),
-            "main.py".into(),
-        ]),
+        AppKind::Custom,
+        Some(vec!["definitely-not-a-program-xyz".into()]),
         VenvSetting::Auto,
     );
-    let (_code, events) = w.run_to_end(&[]);
-    let pre = of(&events, "preflight");
-    assert!(
-        !pre.iter().any(|e| e["level"] == "error"),
-        "no pre-flight error: {events:?}"
+    let ev = w.path.join("a.jsonl");
+    let out = w
+        .launch(&["--events", ev.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr_line(&out), "pre-flight failed");
+    ends_with_fail_then_down(
+        &read_events(&ev),
+        "svc",
+        "`definitely-not-a-program-xyz` not found",
     );
-    assert!(
-        pre.iter().any(|e| e["level"] == "warn"
-            && e["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("python app: no venv found")),
-        "the old warning stays: {events:?}"
+
+    // A pre-flight warning without --force (an override file beside
+    // the .env); with --force it starts.
+    let w = world(AppKind::Custom, None, VenvSetting::Auto);
+    std::fs::write(w.repo().join(".env.local"), "X=1\n").unwrap();
+    let ev = w.path.join("b.jsonl");
+    let out = w
+        .launch(&["--events", ev.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr_line(&out),
+        "pre-flight has warnings; pass --force to start anyway"
     );
-    assert!(of(&events, "fail").is_empty(), "{events:?}");
+    let file = read_events(&ev);
+    ends_with_fail_then_down(
+        &file,
+        "svc",
+        ".env.local exists next to .env and may override the values issei writes",
+    );
+    assert!(of(&file, "planned").is_empty(), "{file:?}");
+
+    // Its port is taken.
+    let w = world(AppKind::Custom, None, VenvSetting::Auto);
+    let _held = std::net::TcpListener::bind(("127.0.0.1", w.port)).unwrap();
+    let ev = w.path.join("c.jsonl");
+    let out = w
+        .launch(&["--events", ev.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    ends_with_fail_then_down(
+        &read_events(&ev),
+        "svc",
+        &format!("port {} is already in use", w.port),
+    );
+    drop(_held);
+
+    // Not the app's: an unknown profile, project or app, a store that
+    // does not open. The `fail` names the profile or the slugs.
+    let w = world(AppKind::Custom, None, VenvSetting::Auto);
+    // A store folder that cannot be made (under a plain file): no key
+    // is ever asked for.
+    let file = w.path.join("store-file");
+    std::fs::write(&file, "not a folder").unwrap();
+    let not_a_dir = file.join("store");
+    for (args, app, home) in [
+        (vec!["launch", "--profile", "nope"], "nope", None),
+        (vec!["launch", "zzz"], "zzz", None),
+        (vec!["launch", "pyapp", "--apps", "nope"], "pyapp", None),
+        (vec!["launch", "pyapp"], "pyapp", Some(&not_a_dir)),
+    ] {
+        let ev = w.path.join("d.jsonl");
+        let mut c = w.cmd(&args);
+        c.args(["--events", ev.to_str().unwrap()]);
+        if let Some(h) = home {
+            c.env("ISSEI_HOME", h);
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let said = stderr_line(&out);
+        println!("{args:?}: {said}");
+        ends_with_fail_then_down(&read_events(&ev), app, &said);
+    }
+
+    // A usage error once the file is open: exit 2, and the same end.
+    for (extra, says) in [
+        (
+            vec!["--debug-apps", "nope"],
+            "--debug-apps: no app `nope` in this launch (its apps: svc)",
+        ),
+        (
+            vec!["--debug-apps", "svc", "--mode", "test"],
+            "--debug-apps picks the debugged apps of a run; not with --mode debug (every app) or --mode test",
+        ),
+    ] {
+        let ev = w.path.join("e.jsonl");
+        let mut args = vec!["--force", "--events", ev.to_str().unwrap()];
+        args.extend(extra.iter().copied());
+        let out = w.launch(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+        assert!(out.stdout.is_empty(), "{extra:?}: nothing on stdout");
+        assert_eq!(stderr_line(&out), says);
+        ends_with_fail_then_down(&read_events(&ev), "pyapp", says);
+    }
+
+    // The events file cannot be made: the refusal is as before (exit 1,
+    // the reason on stderr), and no file.
+    let ev = w.path.join("no-such-dir/f.jsonl");
+    let out = w
+        .launch(&["--events", ev.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_line(&out).starts_with(&format!("--events {}: ", ev.display())),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!ev.exists());
+    // … and with a usage error too, the usage error (exit 2).
+    let out = w
+        .launch(&[
+            "--events",
+            ev.to_str().unwrap(),
+            "--debug-apps",
+            "svc",
+            "--mode",
+            "debug",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// A start that fails in the supervisor (the program cannot be run):
+/// its `fail`, the teardown, and `down` last, as always.
+#[test]
+fn a_spawn_failure_ends_the_events_with_down() {
+    let w = world(AppKind::Custom, None, VenvSetting::Auto);
+    let prog = w.repo().join("not-executable");
+    std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+    {
+        let db = Db::open(&w.home).unwrap();
+        let p = db.get_project("pyapp").unwrap().unwrap();
+        let mut a = p.apps[0].clone();
+        a.run = vec![prog.display().to_string()];
+        db.update_app(&a).unwrap();
+    }
+    let ev = w.path.join("events.jsonl");
+    let (code, _) = w.run_to_end(&["--events", ev.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    let file = read_events(&ev);
+    let n = file.len();
+    assert_eq!(file[n - 1]["type"], "down", "{file:?}");
+    let fail = of(&file, "fail");
+    assert_eq!(fail.len(), 1, "{file:?}");
+    assert_eq!(fail[0]["app"], "svc");
+    assert!(
+        fail[0]["reason"].as_str().unwrap().starts_with("spawn: "),
+        "{}",
+        fail[0]
+    );
+    assert_eq!(of(&file, "planned").len(), 1, "{file:?}");
 }
 
 #[test]

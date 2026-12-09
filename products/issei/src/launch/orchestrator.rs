@@ -191,6 +191,9 @@ enum Internal {
     DebugReady(String),
     /// The app's debugger did not listen; why.
     DebugTimeout(String, String),
+    /// A task of an ordered run looks long-running (its port listens,
+    /// or it is still running after the settle time); why, as words.
+    Settled(String, String),
 }
 
 struct Proc {
@@ -221,6 +224,9 @@ struct Running {
     waiting_on: Option<String>,
     /// Debugged apps whose debugger has not been seen listening yet.
     debug_pending: HashSet<String>,
+    /// Tasks of an ordered run taken as started (services) because they
+    /// kept running: [`promote`].
+    promoted: HashSet<String>,
     /// The roots whose launch.json holds this run's entries.
     launch_json: HashSet<PathBuf>,
     launch_json_sent: bool,
@@ -326,6 +332,8 @@ fn handle(
             check_all_ready(r, emit);
             advance(r, &app_id, emit)
         }
+        // A task taken as a service runs as long as it likes.
+        Internal::Timeout(app_id) if r.promoted.contains(&app_id) => None,
         Internal::Timeout(app_id) => {
             emit(RunEvent::Failed {
                 app_id: app_id.clone(),
@@ -338,12 +346,19 @@ fn handle(
                 return None;
             }
             r.debug_pending.remove(&app_id);
-            if let Some(a) = r.app(&app_id).cloned() {
-                emit(debug_ready(r, &a));
+            let a = r.app(&app_id).cloned();
+            if let Some(a) = &a {
+                emit(debug_ready(r, a));
             }
             check_all_ready(r, emit);
-            None
+            // A task that waits for its debugger cannot finish before a
+            // client attaches: the next app must not wait for it.
+            match a {
+                Some(a) if a.debug_wait => promote(r, &app_id, "it waits for its debugger", emit),
+                _ => None,
+            }
         }
+        Internal::Settled(app_id, why) => promote(r, &app_id, &why, emit),
         Internal::DebugTimeout(app_id, reason) => {
             if !r.debug_pending.remove(&app_id) || r.proc_exited(&app_id) {
                 return None;
@@ -454,6 +469,48 @@ fn advance(
     None
 }
 
+/// An ordered run waits for `app_id`, a task, to finish; it is plainly
+/// long-running (`why`), so it is taken as started: one line says so,
+/// it is `up`, and the next app starts. Its exit is then read as a
+/// task's (0: `done`; else the run fails, as for a task). Nothing for
+/// an app that is not waited for, has exited, or is not a task.
+fn promote(
+    r: &mut Running,
+    app_id: &str,
+    why: &str,
+    emit: &(dyn Fn(RunEvent) + Sync),
+) -> Option<(String, Vec<String>)> {
+    let a = r.app(app_id).cloned()?;
+    if !r.plan.ordered
+        || a.ready != ReadyCheck::Exit0
+        || r.waiting_on.as_deref() != Some(app_id)
+        || r.proc_exited(app_id)
+        || r.done.iter().any(|d| d == app_id)
+        || !r.promoted.insert(app_id.to_string())
+    {
+        return None;
+    }
+    let bare = app_id
+        .strip_prefix(&format!("{}/", a.project_slug))
+        .unwrap_or(app_id);
+    emit(RunEvent::Output {
+        app_id: String::new(),
+        stream: Stream::Stdout,
+        line: format!(
+            "{app_id}: {why}; treating it as a service (set its role with issei app set {} {bare} --role service)",
+            a.project_slug
+        ),
+    });
+    if !r.ready.iter().any(|x| x == app_id) {
+        r.ready.push(app_id.to_string());
+        emit(RunEvent::Ready {
+            app_id: app_id.to_string(),
+        });
+    }
+    check_all_ready(r, emit);
+    advance(r, app_id, emit)
+}
+
 /// The `debug_ready` event of `a`.
 fn debug_ready(r: &Running, a: &AppLaunch) -> RunEvent {
     RunEvent::DebugReady {
@@ -528,7 +585,8 @@ fn check_all_ready(r: &mut Running, emit: &(dyn Fn(RunEvent) + Sync)) {
     }
     let all = r.plan.apps.iter().all(|a| match a.ready {
         ReadyCheck::Tcp(_) => r.ready.contains(&a.app_id),
-        ReadyCheck::Exit0 => r.done.contains(&a.app_id),
+        // A task taken as a service ([`promote`]) is up.
+        ReadyCheck::Exit0 => r.done.contains(&a.app_id) || r.promoted.contains(&a.app_id),
     });
     // Every debugger listens too: `all_up` comes after each `debug_ready`.
     if all && r.debug_pending.is_empty() {
@@ -586,6 +644,7 @@ async fn start(
         queue: VecDeque::new(),
         waiting_on: None,
         debug_pending: HashSet::new(),
+        promoted: HashSet::new(),
         launch_json: HashSet::new(),
         launch_json_sent: false,
         live: Arc::new(AtomicBool::new(true)),
@@ -819,6 +878,30 @@ fn spawn_one(
             };
             let _ = tokio::time::timeout(Duration::from_millis(500), drain).await;
             let _ = tx.send(Internal::Exited(id, code, signal));
+        });
+    }
+    // A task an ordered run waits for that does not end: its port
+    // listening (when it has one) or the settle time passed with no
+    // exit says it is long-running ([`promote`]). Never in test mode,
+    // where every app is a task meant to finish.
+    let settle = Duration::from_secs(cfg.timeouts.task_settle_secs);
+    if r.plan.ordered && a.ready == ReadyCheck::Exit0 && a.mode != Mode::Test && !settle.is_zero() {
+        let (tx, id, live, port) = (itx.clone(), a.app_id.clone(), r.live.clone(), a.port);
+        tokio::spawn(async move {
+            let why = match port.filter(|p| *p > 0) {
+                Some(p) => match ports::probe_while(p, Some(settle), interval, &live).await {
+                    Some(true) => format!("listens on its port {p}"),
+                    Some(false) => format!("still running after {}s", settle.as_secs()),
+                    None => return,
+                },
+                None => {
+                    tokio::time::sleep(settle).await;
+                    format!("still running after {}s", settle.as_secs())
+                }
+            };
+            if live.load(Ordering::SeqCst) {
+                let _ = tx.send(Internal::Settled(id, why));
+            }
         });
     }
     // Readiness probe: no deadline for an app that waits for its
