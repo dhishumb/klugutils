@@ -47,6 +47,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("rewrite-old-paths") => rewrite_old_paths(&args[1..]),
+        Some("rule") | Some("rules") => rule(&args[1..]),
         #[cfg(target_os = "macos")]
         Some("hot-swap") => service::hot_swap(args),
         Some("service") => service::run(&args[1..]),
@@ -113,6 +114,104 @@ fn rewrite_old_paths(args: &[String]) -> ExitCode {
         }
         Err(e) => fail(&format!("rewrite-old-paths: {e}")),
     }
+}
+
+const RULE_USAGE: &str = "\
+usage: tatami rule add <app> [--workspace <name>] [--follow]
+       tatami rule list
+       tatami rule remove <app>
+<app> is the app's name as the Dock shows it, or a word of it (zoom, chrome,
+\"google chrome\"); an app id works too. Without --workspace the workspace is
+named after the app.";
+
+/// `rule add|list|remove`: the config's rules, edited in place (comments
+/// kept, checked by the real parser, written atomically). The daemon picks
+/// the change up as it does any edit of the file; no daemon is needed to
+/// edit, only to say which running apps a name matches.
+fn rule(args: &[String]) -> ExitCode {
+    let path = tatami_config::config_path();
+    match args.first().map(String::as_str) {
+        Some("add") => {
+            let mut app: Vec<&str> = Vec::new();
+            let mut workspace = None;
+            let mut follow = false;
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--follow" | "-f" => follow = true,
+                    "--workspace" | "-w" => match rest.next() {
+                        Some(w) => workspace = Some(w.clone()),
+                        None => return fail("rule add: --workspace needs a name"),
+                    },
+                    s if s.starts_with('-') => {
+                        return fail(&format!("rule add: unknown flag {s}\n{RULE_USAGE}"));
+                    }
+                    s => app.push(s),
+                }
+            }
+            let spec = tatami_config::rules::RuleSpec {
+                app: app.join(" "),
+                workspace,
+                follow,
+            };
+            match tatami_config::rules::add(&path, &spec) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&format!("rule add: {e}")),
+            }
+        }
+        Some("remove") | Some("rm") => {
+            let app = args[1..].join(" ");
+            match tatami_config::rules::remove(&path, &app) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&format!("rule remove: {e}")),
+            }
+        }
+        Some("list") | Some("ls") | None => match tatami_config::load(&path) {
+            Ok(cfg) => {
+                print!(
+                    "{}",
+                    tatami_config::rules::list_text(&cfg, running_apps().as_deref())
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&format!("rule list: {e}")),
+        },
+        Some(other) => fail(&format!("rule: unknown `{other}`\n{RULE_USAGE}")),
+    }
+}
+
+/// The apps the daemon has, as `(bundle id, name)`; `None` when it does
+/// not answer (not running, or an older one).
+fn running_apps() -> Option<Vec<(Option<String>, String)>> {
+    let mut s = connect().ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = Request {
+        id: 1,
+        args: vec!["list-apps".into(), "--json".into()],
+        protocol: PROTOCOL_VERSION,
+    };
+    write_frame(&mut s, &req).ok()?;
+    let r = read_frame::<_, Response>(&mut s).ok()??;
+    let rows = r.data.filter(|_| r.ok)?;
+    Some(
+        rows.as_array()?
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name")?.as_str()?.to_string();
+                let bundle = a
+                    .get("bundle_id")
+                    .and_then(|b| b.as_str())
+                    .map(str::to_string);
+                Some((bundle, name))
+            })
+            .collect(),
+    )
 }
 
 fn connect() -> Result<UnixStream, String> {
@@ -235,6 +334,10 @@ usage: tatami <command> [args...]      send a command to the running daemon
        tatami service enable|disable   start tatamid at login (the launchd agent), or not
        tatami service start|stop|restart|status   the daemon through launchd
        tatami config-template          print the commented default config
+       tatami rule add <app> [--workspace <name>] [--follow]
+                                       new windows of <app> (zoom, chrome) open on
+                                       a workspace named after it, or <name>
+       tatami rule list | remove <app> the rules, which running apps they match
        tatami doctor                   environment checks
        tatami --version
 

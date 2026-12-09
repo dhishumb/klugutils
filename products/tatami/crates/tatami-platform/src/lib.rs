@@ -501,4 +501,8 @@ impl Platform for MacPlatform {
     fn set_menu(&mut self, items: &[MenuItem]) {
         self.status.set_menu(self.mtm, items);
     }
+
+    fn screen_locked(&self) -> Option<bool> {
+        apps::screen_locked()
+    }
 }

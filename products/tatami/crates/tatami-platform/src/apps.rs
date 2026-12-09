@@ -160,6 +160,24 @@ pub fn all_windows() -> Vec<ServerWindow> {
     out
 }
 
+/// Whether the screen is locked, from the login session's dictionary:
+/// `CGSSessionScreenIsLocked` is there and true while it is, absent
+/// otherwise. `None` with no session dictionary (no window server
+/// session) or a value of another type: it cannot say.
+pub fn screen_locked() -> Option<bool> {
+    use objc2_core_foundation::{CFBoolean, CFString, CFType};
+    let d = objc2_core_graphics::CGSessionCopyCurrentDictionary()?;
+    let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+    // SAFETY: the key is a valid CFString; a present value is a CF object owned by `d`.
+    let v = unsafe { d.value(&*key as *const CFString as *const _) };
+    if v.is_null() {
+        return Some(false);
+    }
+    // SAFETY: non-null values of this dictionary are live CF objects.
+    let v = unsafe { &*(v as *const CFType) };
+    v.downcast_ref::<CFBoolean>().map(|b| b.as_bool())
+}
+
 /// The number under `key`, if the dictionary has one.
 fn dict_num(
     d: &objc2_core_foundation::CFDictionary,

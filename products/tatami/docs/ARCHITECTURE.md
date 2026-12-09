@@ -546,6 +546,46 @@ assignments, relays out everything, broadcasts `monitors` and marks
 the state dirty. Re-attaching a display does not bring its old
 workspaces back; a profile restore does.
 
+**Lock, sleep and wake** (macOS). The platform reports
+`PlatformEvent::Session`: the screen locked and unlocked
+(`com.apple.screenIsLocked` / `…Unlocked` on the distributed center),
+the Mac and its displays sleeping and waking (NSWorkspace). The reactor
+keeps one flag per source (`Away`); the first one set notes what each
+monitor shows, the monitor set and the focused window (`BeforeAway`).
+While a flag is set, and `SESSION_SETTLE` (5 s) after the last clears
+(`settle_until`), the session is *held* (`session_held`): a
+`ScreensChanged` only sets `screens_held` (and pushes the end to
+`SCREENS_SETTLE` after it), so `one_each_now` cannot flip; and a focus
+event on a parked window switches nothing and is not noted. Around an
+unlock macOS reports the laptop's screen alone while a docked monitor
+resyncs, and apps raise their own windows; either, taken at its word,
+rearranged the desk. When it settles, `session_settled` reads the
+screens once: a different uuid set goes through `apply_screens` (the
+path `on_screens_changed` takes); the same set is refreshed if its
+frames moved, then `put_back` switches each monitor back to its noted
+workspace (laid out, the rest parked) and restores the focused window
+without a switch, unless nothing needed switching back and the system's
+focus is on a window in sight. A switch of ours while held (a command, a
+follow rule) updates the note. Valves, so a missed notification cannot
+hold for good: a key with actions ends the hold before it runs
+(`drain`), and a sleep older than `LOCK_CHECK_AFTER` on the reactor's clock
+(which stops while the Mac sleeps) is taken as over, and a lock that
+old is checked on each app scan with `Platform::screen_locked` (`CGSessionCopyCurrentDictionary`'s
+`CGSSessionScreenIsLocked`); an unlock or wake never preceded by a going
+away settles all the same. X11 sends no session events.
+
+**Rules** place a new window (`adopt` → `classify` → `rule_for`):
+the user's `[[rules]]` first, then `[workspaces] app_workspaces` (each
+entry an `app` rule for a workspace of its name, `app_workspace_rule`),
+then the built-in float rules. `app` matches the app's name as a run of
+whole words, or the bundle id (`app_matches`). The rule's workspace is
+made when missing and kept; `follow` switches its monitor to it and
+focuses the window. `tatami rule` (`tatami-config/src/rules.rs`) edits
+the config text: spans from `toml::Spanned`, the result parsed by
+`Config::parse` and refused if it adds a warning, written by temp file
+and rename; `ctrl+p` in the overview sends `Outcome::Rule` and the
+daemon does the same write, then reloads.
+
 ## Keys
 
 plyterm's shape: the chord is the prefix. Outside a mode only chords

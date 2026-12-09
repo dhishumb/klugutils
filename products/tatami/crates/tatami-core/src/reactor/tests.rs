@@ -591,8 +591,10 @@ fn rules_float_ignore_and_workspace() {
         "floating left alone"
     );
     assert!(!t.r.by_handle.contains_key(&h[2]), "ignored");
-    // No workspace is called 3: a rule never makes one, and the window
-    // stays where it opened.
+    // No workspace is called 3: the mail window was open at start, and a
+    // rule makes its workspace only for a window that appears (see
+    // `a_rule_makes_its_workspace_only_for_a_window_that_appears`), so
+    // it stays where it opened.
     assert!(t.r.model.find("3").is_none());
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
     assert_eq!(t.frame(h[3]), r(500.0, 0.0, 500.0, H), "mail tiles here");
@@ -720,6 +722,161 @@ fn a_rule_makes_its_workspace_only_for_a_window_that_appears() {
     let mut t = start(f, c, None);
     let w = t.open("com.slack", "dm", 0.0);
     assert_eq!(t.r.model.name_of(t.ws_of(w)), Some("1"));
+}
+
+#[test]
+fn a_follow_rule_shows_its_workspace_and_without_follow_you_stay() {
+    let mut c = cfg();
+    c.rules = vec![
+        Rule {
+            app: Some("chrome".into()),
+            workspace: Some("web".into()),
+            follow: true,
+            ..Rule::default()
+        },
+        Rule {
+            app: Some("slack".into()),
+            workspace: Some("chat".into()),
+            ..Rule::default()
+        },
+    ];
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.term", "shell", 0.0)],
+    );
+    let mut t = start(f, c, None);
+    t.focus(h[0]);
+    // Without follow: made, filled, and you stay where you are.
+    let slack = open_app(&mut t, "com.tinyspeck.slackmacgap", "Slack", "general");
+    assert_eq!(ws_name_of(&t, slack), "chat");
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.focused(), Some(h[0]));
+    // With follow: the workspace is shown and the new window focused.
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    let web = t.r.model.find("web").expect("made by the rule");
+    assert_eq!(t.ws_of(page), web);
+    assert_eq!(t.visible_name("m1"), "web");
+    assert_eq!(t.focused(), Some(page));
+    assert_eq!(t.frame(page), r(0.0, 0.0, W, H), "laid out, in sight");
+    // Moved to the other monitor and hidden there, it is followed there.
+    t.ok("move-workspace-to-monitor right");
+    assert_eq!(t.r.ws_monitor(web), t.mon_id("m2"));
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.ok("workspace 2");
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    assert_eq!(t.visible_name("m2"), "2");
+    let docs = open_app(&mut t, "com.google.Chrome", "Google Chrome", "docs");
+    assert_eq!(t.ws_of(docs), web);
+    assert_eq!(t.visible_name("m2"), "web");
+    assert_eq!(t.focused(), Some(docs));
+}
+
+#[test]
+fn app_workspaces_place_apps_by_plain_name_on_kept_workspaces() {
+    // The owner: "zoom goes on a zoom workspace, chrome on chrome, ermine
+    // on ermine, and then I can move them to monitors".
+    let (f, h) = fake_with(vec![laptop("lap", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut c = cfg_laptop();
+    c.workspaces.app_workspaces = vec!["zoom".into(), "chrome".into(), "ermine".into()];
+    c.rules = vec![Rule {
+        app: Some("ermine".into()),
+        workspace: Some("notes".into()),
+        ..Rule::default()
+    }];
+    let mut t = start(f, c, None);
+    assert!(t.r.one_each_on, "the lone laptop spreads new windows");
+    t.focus(h[0]);
+    let call = open_app(&mut t, "us.zoom.xos", "zoom.us", "Meeting");
+    let zoom = t.r.model.find("zoom").expect("the first window makes it");
+    assert_eq!(t.ws_of(call), zoom);
+    assert!(t.r.model.is_kept(zoom), "kept, as one made by hand");
+    assert_eq!(t.focused(), Some(h[0]), "quiet, as any rule");
+    // Its next window tiles in beside it, not on a zoom-2.
+    let chat = open_app(&mut t, "us.zoom.xos", "zoom.us", "Chat");
+    assert_eq!(t.tiles_in(zoom), [call, chat]);
+    assert!(t.r.model.find("zoom-2").is_none());
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    assert_eq!(ws_name_of(&t, page), "chrome");
+    // A [[rules]] entry for the same app wins over the list.
+    let note = open_app(&mut t, "dev.ermine", "Ermine", "n");
+    assert_eq!(ws_name_of(&t, note), "notes");
+    assert!(t.r.model.find("ermine").is_none());
+    // The laptop's spread never splits it.
+    t.ok("workspace zoom");
+    t.ok("spread-workspaces");
+    assert_eq!(t.tiles_in(zoom), [call, chat], "kept workspaces stay whole");
+    // A window of an app on no list still gets one of its own.
+    let x = open_app(&mut t, "com.x", "X", "x");
+    assert_eq!(ws_name_of(&t, x), "x");
+}
+
+#[test]
+fn ctrl_p_on_the_overview_writes_a_rule_for_the_window_s_app() {
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg(), None);
+    t.focus(h[0]);
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    let rules = |t: &mut T| -> Vec<tatami_config::rules::RuleSpec> {
+        std::mem::take(&mut t.out)
+            .into_iter()
+            .filter_map(|o| match o {
+                Outcome::Rule(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    };
+    const K_P: u16 = 35;
+    // On workspace 1: chrome goes to 1.
+    t.ok("overview");
+    let id = t.r.by_handle[&page];
+    select(&mut t, OverviewItem::Window(id));
+    t.out.clear();
+    assert_eq!(t.key(down(K_P, ctrl())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(
+        rules(&mut t),
+        [tatami_config::rules::RuleSpec {
+            app: "chrome".into(),
+            workspace: Some("1".into()),
+            follow: false
+        }]
+    );
+    assert!(t.r.overview, "the list stays open");
+    assert!(t.r.flash.as_ref().is_some_and(|f| f.0.contains("chrome")));
+    // On a workspace called chrome: the plain list entry.
+    t.key(down(53, Mods::default()));
+    t.focus(page);
+    t.ok("move-node-to-workspace --create --focus-follows-window chrome");
+    t.ok("overview");
+    select(&mut t, OverviewItem::Window(id));
+    t.out.clear();
+    t.key(down(K_P, ctrl()));
+    t.drain();
+    assert_eq!(
+        rules(&mut t),
+        [tatami_config::rules::RuleSpec {
+            app: "chrome".into(),
+            workspace: None,
+            follow: false
+        }]
+    );
+    // On a workspace line, not a window: said, nothing written.
+    let ws = t.ws_of(page);
+    select(&mut t, OverviewItem::Workspace(ws));
+    t.key(down(K_P, ctrl()));
+    t.drain();
+    assert!(rules(&mut t).is_empty());
+    // A plain p is still a window's letter, and the `?` list names ctrl+p.
+    assert!(
+        super::OVERVIEW_KEYS
+            .iter()
+            .any(|(k, d)| *k == "ctrl+p" && d.contains("always open"))
+    );
 }
 
 // ---- frame transactions ------------------------------------------------------
@@ -3099,6 +3256,56 @@ fn move_workspace_to_monitor_carries_it_whole() {
 }
 
 #[test]
+fn alt_w_and_an_arrow_moves_the_shown_workspace_to_the_monitor_that_way() {
+    // m1 with m2 to its right and m3 below it.
+    let below = MonitorInfo {
+        frame: r(0.0, H, W, H),
+        visible: r(0.0, H, W, H),
+        ..mon("m3", 0.0)
+    };
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W), below],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 300.0)],
+    );
+    t.focus(h[0]);
+    let one = t.ws_of(h[0]);
+    let press = |t: &mut T, code: u16, mods: Mods| {
+        t.key(RawKeyEvent::Flags { mods: alt() });
+        assert_eq!(t.key(down(K_W, alt())), KeyDisposition::Swallow);
+        t.drain();
+        assert_eq!(t.key(down(code, mods)), KeyDisposition::Swallow);
+        t.drain();
+        t.settle();
+        assert_eq!(t.r.keys.mode(), None, "one-shot");
+    };
+    const LEFT: u16 = 123;
+    const RIGHT: u16 = 124;
+    const DOWN: u16 = 125;
+    const UP: u16 = 126;
+    // Alt still held or let go, the arrow is the mode's.
+    for (code, mods, to) in [
+        (RIGHT, Mods::default(), "m2"),
+        (LEFT, alt(), "m1"),
+        (DOWN, Mods::default(), "m3"),
+        (UP, Mods::default(), "m1"),
+    ] {
+        press(&mut t, code, mods);
+        let m = t.mon_id(to);
+        assert_eq!(t.r.ws_monitor(one), m, "to {to}");
+        assert_eq!(t.r.model.visible_on(m), Some(one), "shown on {to}");
+        assert_eq!(t.tiles_in(one), [h[0], h[1]], "whole");
+        assert_eq!(t.r.focused_monitor, m, "focus goes along");
+    }
+    let f = t.frame(h[0]);
+    assert_eq!((f.x, f.y), (0.0, 0.0), "laid out on m1 again");
+    // `m` is still the next monitor in the list (m3, below, comes before
+    // m2: left to right, then top to bottom).
+    press(&mut t, 0x2E, Mods::default());
+    assert_eq!(t.r.ws_monitor(one), t.r.order[1]);
+    assert_eq!(t.r.order[1], t.mon_id("m3"));
+}
+
+#[test]
 fn native_fullscreen_leaves_the_tree_until_it_exits() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],
@@ -3605,6 +3812,263 @@ fn a_lock_and_unlock_is_not_a_screen_change() {
     // A monitor that really left is still acted on.
     t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(t.r.order.len(), 1);
+}
+
+/// What the reactor logs while `f` runs, at info and above.
+fn log_of(f: impl FnOnce()) -> String {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let sink = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    // See the_log_names_apps_by_bundle_and_never_carries_titles_or_typing.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    tracing::subscriber::with_default(sub, f);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+fn session(t: &mut T, ev: crate::platform::SessionEvent) {
+    t.event(PlatformEvent::Session(ev));
+}
+
+#[test]
+fn a_lock_holds_screens_and_focus_and_puts_back_what_was_shown() {
+    // The owner's desk after an unlock: Teams in front with Chrome
+    // behind it. During the lock macOS reported no screens, then the
+    // same ones, and apps raised their own windows; a raised window on
+    // a hidden workspace switched that workspace in.
+    use crate::platform::{Platform as _, SessionEvent as S};
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.google.Chrome", "page", 0.0),
+            win("com.microsoft.teams2", "chat", 400.0),
+            win("com.bruno", "api", W),
+        ],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create teams");
+    t.fake().raise(h[0]).unwrap();
+    t.pump();
+    t.settle();
+    let teams = t.ws_of(h[1]);
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.focused(), Some(h[0]));
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    let log = log_of(|| {
+        session(&mut t, S::ScreensSleep);
+        session(&mut t, S::Locked);
+        assert!(t.r.session_held());
+        t.fake().take_calls();
+        // No screens, then the same: remembered, not acted on.
+        t.replug(Vec::new());
+        assert_eq!(t.r.order.len(), 2, "nothing acted on");
+        // Teams raises its window as the session comes back.
+        t.fake().raise(h[1]).unwrap();
+        t.pump();
+        t.settle();
+        assert_eq!(t.visible_name("m1"), "1", "no switch while locked");
+        session(&mut t, S::ScreensWake);
+        session(&mut t, S::Unlocked);
+        t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+        assert!(t.r.session_held(), "still settling");
+        t.focus(h[1]);
+        assert_eq!(t.visible_name("m1"), "1", "no switch while settling");
+        assert!(
+            !t.calls()
+                .iter()
+                .any(|c| matches!(c, FakeCall::SetFrame { .. })),
+            "no layout while held"
+        );
+        t.elapse(super::SESSION_SETTLE);
+        t.settle();
+    });
+    assert!(!t.r.session_held());
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.visible_name("m2"), "2");
+    assert_eq!(t.ws_of(h[1]), teams, "Teams stays on its own workspace");
+    assert!(is_parked(&t.frame(h[1]), &mons), "and hidden");
+    assert_eq!(t.focused(), Some(h[0]), "Chrome has the focus back");
+    assert_eq!(t.fake().focused_window(), Some(h[0]), "and is in front");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert_eq!(t.r.order.len(), 2);
+    for line in [
+        "session: away; holding screen changes and focus switches",
+        "session: a screen change while away or settling; held",
+        "session: focus reached a hidden window while away or settling; not switching",
+        "session: back; settling before reading the screens",
+        "session: settled; the monitors before and after",
+        "before=m1, m2 after=m1, m2",
+        "session: put back what was shown before",
+        "focus=com.google.Chrome",
+    ] {
+        assert!(log.contains(line), "{line:?} not in:\n{log}");
+    }
+    for title in ["page", "chat", "api"] {
+        assert!(!log.contains(&format!("\"{title}\"")), "a title in:\n{log}");
+    }
+}
+
+#[test]
+fn a_lone_laptop_screen_while_locked_does_not_turn_one_window_each_on() {
+    // A monitor behind a dock goes dark at the lock and resyncs after
+    // the wake; meanwhile macOS reports the laptop's screen alone. Taken
+    // as an undocking, one window each turned on and spread the desk.
+    use crate::platform::SessionEvent as S;
+    let both = || vec![laptop("lap", 0.0), mon("ext", W)];
+    let (f, h) = fake_with(
+        both(),
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", W),
+        ],
+    );
+    let mut t = start(f, cfg_laptop(), None);
+    assert!(!t.r.one_each_on);
+    let ws1 = t.ws_of(h[0]);
+    let n = t.r.workspaces.len();
+    session(&mut t, S::Locked);
+    t.replug(vec![laptop("lap", 0.0)]);
+    assert!(!t.r.one_each_on, "not while locked");
+    assert_eq!(t.r.order.len(), 2);
+    session(&mut t, S::Unlocked);
+    // Still the laptop alone a second after the unlock (Touch ID).
+    t.elapse(Duration::from_secs(1));
+    t.replug(vec![laptop("lap", 0.0)]);
+    assert!(!t.r.one_each_on, "not while settling");
+    // The external monitor back before the wait is out.
+    t.fake().set_screens(both());
+    t.pump();
+    t.elapse(super::SCREENS_SETTLE);
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!t.r.session_held());
+    assert!(!t.r.one_each_on);
+    assert_eq!(t.r.order.len(), 2);
+    assert_eq!(t.tiles_in(ws1), [h[0], h[1]], "nothing spread");
+    assert_eq!(t.r.workspaces.len(), n, "no workspace made");
+    // The displays sleeping and waking alone, no lock: the same.
+    session(&mut t, S::ScreensSleep);
+    t.replug(vec![laptop("lap", 0.0)]);
+    session(&mut t, S::ScreensWake);
+    t.replug(both());
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!t.r.one_each_on);
+    assert_eq!(t.tiles_in(ws1), [h[0], h[1]]);
+}
+
+#[test]
+fn a_monitor_that_really_went_while_locked_is_acted_on_after_the_settle() {
+    use crate::platform::SessionEvent as S;
+    let (f, h) = fake_with(
+        vec![laptop("lap", 0.0), mon("ext", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", W)],
+    );
+    let mut t = start(f, cfg_laptop(), None);
+    let log = log_of(|| {
+        session(&mut t, S::Sleep);
+        session(&mut t, S::Locked);
+        // Undocked while asleep: the laptop alone, then and after.
+        t.replug(vec![laptop("lap", 0.0)]);
+        session(&mut t, S::Wake);
+        assert!(t.r.session_held(), "still locked");
+        session(&mut t, S::Unlocked);
+        t.elapse(super::SESSION_SETTLE);
+        t.settle();
+    });
+    assert!(!t.r.session_held());
+    assert_eq!(t.r.order.len(), 1, "the monitor left");
+    assert!(t.r.one_each_on, "the lone laptop, after the settle");
+    let lap = t.mon_id("lap");
+    assert_eq!(t.r.ws_monitor(t.ws_of(h[1])), lap, "its windows came along");
+    assert!(log.contains("before=ext, lap after=lap"), "{log}");
+    assert!(
+        log.contains("session: the monitors changed while away; acting on it"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_missed_unlock_or_a_key_ends_the_hold() {
+    use crate::platform::SessionEvent as S;
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create b");
+    t.focus(h[0]);
+    // Locked, and the system says so: held, however long.
+    t.fake().set_screen_locked(Some(true));
+    session(&mut t, S::Locked);
+    for _ in 0..10 {
+        t.elapse(super::APP_SCAN_EVERY);
+    }
+    assert!(t.r.session_held());
+    // The unlock notification never came; the system says unlocked.
+    t.fake().set_screen_locked(Some(false));
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(t.r.away == super::Away::default(), "taken as unlocked");
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!t.r.session_held());
+    // A system that cannot say: a Tatami key ends it at once, and runs.
+    t.fake().set_screen_locked(None);
+    session(&mut t, S::Locked);
+    for _ in 0..10 {
+        t.elapse(super::APP_SCAN_EVERY);
+    }
+    assert!(t.r.session_held());
+    t.focus(h[1]);
+    assert_eq!(t.visible_name("m1"), "1");
+    // A command still runs, and what it shows is what is kept.
+    t.ok("workspace b");
+    assert_eq!(t.visible_name("m1"), "b");
+    t.key(RawKeyEvent::Flags { mods: alt() });
+    assert_eq!(t.key(down(K_H, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert!(!t.r.session_held(), "the key ended it");
+    assert_eq!(t.visible_name("m1"), "b", "not undone by the put back");
+    t.ok("workspace 1");
+    // An unlock with no lock seen settles all the same, then ends.
+    session(&mut t, S::Unlocked);
+    assert!(t.r.session_held());
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!t.r.session_held());
+    assert_eq!(t.visible_name("m1"), "1");
+    // A sleep whose wake was never reported: the clock runs, so it ended.
+    session(&mut t, S::Sleep);
+    for _ in 0..3 {
+        t.elapse(super::APP_SCAN_EVERY);
+    }
+    assert!(t.r.session_held(), "not yet");
+    for _ in 0..2 {
+        t.elapse(super::APP_SCAN_EVERY);
+    }
+    assert!(!t.r.away.any(), "taken as awake");
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!t.r.session_held());
 }
 
 #[test]

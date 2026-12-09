@@ -43,6 +43,13 @@ new_window = "tile"          # a new window joins the visible workspace; "own-wo
 # in workspaces you made or named. Plugging a monitor in merges nothing
 # back. "always" on every monitor, "never" leaves it to new_window.
 one_window_each = "laptop"
+# Apps by plain name, each on a workspace of its own named after it:
+# ["zoom", "chrome", "ermine"]. A name is matched as whole words in any
+# case ("chrome" is Google Chrome, "zoom" is zoom.us); no app id needed.
+# The app's first new window makes the workspace, its later ones tile
+# into it, and it stays (no spread splits it); move it to any monitor
+# (alt+w then an arrow). `tatami rule add <app>` adds one; [[rules]] win.
+app_workspaces = []
 # Shared model only, AeroSpace's syntax: pin a workspace to a monitor.
 # [workspaces.monitor-force-assignment]
 # "1" = "main"
@@ -65,18 +72,21 @@ auto_keep = 8                # automatic profiles kept (the oldest go; a profile
 command = ""                 # `info` (alt+i) shows this command's output on the sheet, one "label<TAB>value" row per line
 refresh_ms = 1000            # and runs it again this often while the sheet is open (0: once)
 
-# Rules are checked in order, yours before the built-in ones (System
-# Settings, Calculator, Archive Utility, Installer, Digital Color Meter and
-# any browser's "Picture in Picture" window float). Match on app_id (the
+# Rules are checked in order, yours before app_workspaces and the
+# built-in ones (System Settings, Calculator, Archive Utility, Installer,
+# Digital Color Meter and any browser's "Picture in Picture" window
+# float). Match on app (a plain name, as in app_workspaces), app_id (the
 # bundle id on macOS, `tatami list-apps`; the WM_CLASS class on Linux,
 # `xprop WM_CLASS`), app_name_regex or title_regex; then float = true,
 # workspace = "<name>" or ignore = true (leave the window entirely alone).
 # A workspace rule sends every new window of the app to the workspace of
-# that name, quietly (you stay where you are); with no such workspace the
-# window stays where it opened.
+# that name, quietly (you stay where you are; follow = true takes you
+# there); the first such window makes the workspace when none has the
+# name. `tatami rule add|list|remove` edits these for you.
 # [[rules]]
-# app_id = "com.google.Chrome"     # Linux: "Google-chrome"
+# app = "chrome"                   # or app_id = "com.google.Chrome" (Linux: "Google-chrome")
 # workspace = "web"
+# follow = true
 #
 # [[rules]]
 # title_regex = "^Picture in Picture$"

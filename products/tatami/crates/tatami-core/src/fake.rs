@@ -107,6 +107,8 @@ struct State {
     next_handle: u64,
     /// How many times an app was asked for its windows.
     window_scans: usize,
+    /// What `screen_locked` answers.
+    locked: Option<bool>,
 }
 
 impl State {
@@ -178,6 +180,16 @@ impl FakePlatform {
     /// `Platform::hands_focus_on` (X11's answer when off).
     pub fn set_hands_focus_on(&self, on: bool) {
         self.st.borrow_mut().no_successor = !on;
+    }
+
+    /// What `Platform::screen_locked` answers (`None`: it cannot say).
+    pub fn set_screen_locked(&self, locked: Option<bool>) {
+        self.st.borrow_mut().locked = locked;
+    }
+
+    /// Queue a session event, as the observers would.
+    pub fn session(&self, ev: crate::platform::SessionEvent) {
+        self.st.borrow_mut().events.push(PlatformEvent::Session(ev));
     }
 
     pub fn set_mouse(&self, p: tatami_protocol::Point) {
@@ -700,6 +712,10 @@ impl Platform for FakePlatform {
 
     fn warp_mouse(&self, p: tatami_protocol::Point) {
         self.st.borrow_mut().mouse = Some(p);
+    }
+
+    fn screen_locked(&self) -> Option<bool> {
+        self.st.borrow().locked
     }
 
     fn set_key_scope(&mut self, scope: &crate::KeyScope, _leader: tatami_keymap::Mods) {

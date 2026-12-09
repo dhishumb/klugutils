@@ -9,7 +9,9 @@
 
 mod keys;
 pub mod legacy;
+pub mod rules;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -273,6 +275,12 @@ pub struct Workspaces {
     pub new_window: NewWindow,
     /// `laptop` (default), `always` or `never`: see [`OneWindowEach`].
     pub one_window_each: OneWindowEach,
+    /// Apps by plain name (`["zoom", "chrome"]`), each with a workspace
+    /// of its own named after the entry: the app's first new window makes
+    /// it (kept, so no spread splits it), its later ones tile into it. A
+    /// name matches the app's name as whole words in any case ([`app_matches`]);
+    /// knowing an app's id was the obstacle to a rule. `[[rules]]` win.
+    pub app_workspaces: Vec<String>,
     /// Shared model only, AeroSpace's syntax: `name = pattern` or
     /// `name = [patterns]`, a pattern being `main`, `secondary`, a 1-based
     /// index or a monitor-name regex. The first monitor present wins.
@@ -420,25 +428,53 @@ impl Default for Info {
 
 /// `[[rules]]`: AeroSpace's on-window-detected, flattened. Every matcher
 /// given must match; the first matching rule wins. Regexes are kept as
-/// text here and compiled by whoever matches windows. `app_id` is the
-/// bundle id on macOS and the `WM_CLASS` class on X11. `workspace` names
-/// a workspace a new window of the app goes to, quietly, when one of that
-/// name exists; it never makes one.
+/// text here and matched by [`text_match`]. `app` is a plain name
+/// ([`app_matches`]); `app_id` is the bundle id on macOS and the
+/// `WM_CLASS` class on X11. `workspace` names the workspace a new window
+/// of the app goes to, quietly; the first such window makes it when no
+/// workspace has the name (a window found by a scan at start does not).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Rule {
+    /// A plain app name (`chrome`, `zoom`), or an app's id.
+    pub app: Option<String>,
     pub app_id: Option<String>,
     pub app_name_regex: Option<String>,
     pub title_regex: Option<String>,
     pub float: bool,
     pub workspace: Option<String>,
+    /// When this rule puts a new window on its workspace, show that
+    /// workspace and focus the window; off, you stay where you are.
+    pub follow: bool,
     /// Leave the window entirely alone.
     pub ignore: bool,
 }
 
 impl Rule {
     fn has_matcher(&self) -> bool {
-        self.app_id.is_some() || self.app_name_regex.is_some() || self.title_regex.is_some()
+        self.app.is_some()
+            || self.app_id.is_some()
+            || self.app_name_regex.is_some()
+            || self.title_regex.is_some()
+    }
+
+    /// Every matcher this rule has holds for the window.
+    pub fn matches(&self, bundle: Option<&str>, app: &str, title: &str) -> bool {
+        self.app
+            .as_ref()
+            .is_none_or(|n| app_matches(n, bundle, app))
+            && self
+                .app_id
+                .as_ref()
+                .is_none_or(|id| bundle == Some(id.as_str()))
+            && self
+                .app_name_regex
+                .as_ref()
+                .is_none_or(|p| text_match(p, app))
+            && self
+                .title_regex
+                .as_ref()
+                .is_none_or(|p| text_match(p, title))
     }
 
     fn has_effect(&self) -> bool {
@@ -467,7 +503,7 @@ impl Config {
         let mut warnings = Vec::new();
         cfg.rules.retain(|r| {
             let problem = match (r.has_matcher(), r.has_effect()) {
-                (false, _) => "matches nothing (needs app_id, app_name_regex or title_regex)",
+                (false, _) => "matches nothing (needs app, app_id, app_name_regex or title_regex)",
                 (_, false) => "does nothing (needs float, workspace or ignore)",
                 _ => return true,
             };
@@ -487,6 +523,24 @@ impl Config {
                 ));
             }
         }
+        let mut seen: Vec<String> = Vec::new();
+        cfg.workspaces.app_workspaces.retain(|a| {
+            let name = app_workspace_name(a);
+            let problem = if a.trim().is_empty() {
+                Some("is empty".to_string())
+            } else if seen.contains(&name) {
+                Some("is listed twice".to_string())
+            } else {
+                tatami_protocol::check_workspace_name(&name).err()
+            };
+            seen.push(name);
+            let Some(p) = problem else { return true };
+            warnings.push(format!(
+                "{}: app_workspaces entry `{a}` {p}; skipped",
+                path.display()
+            ));
+            false
+        });
         for w in &warnings {
             tracing::warn!("{w}");
         }
@@ -495,10 +549,127 @@ impl Config {
     }
 
     /// The user's rules, then the built-in ones (so the user's win).
+    /// `app_workspaces` is not here: see [`Config::rule_for`].
     pub fn rules_in_effect(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().chain(BUILTIN_RULES.iter())
     }
 
+    /// The rule for a window: the first of the user's `[[rules]]`, then
+    /// `[workspaces] app_workspaces` (as a rule sending the app to the
+    /// workspace named after its entry), then the built-in rules.
+    pub fn rule_for(&self, bundle: Option<&str>, app: &str, title: &str) -> Option<Cow<'_, Rule>> {
+        if let Some(r) = self.rules.iter().find(|r| r.matches(bundle, app, title)) {
+            return Some(Cow::Borrowed(r));
+        }
+        if let Some(entry) = self
+            .workspaces
+            .app_workspaces
+            .iter()
+            .find(|a| app_matches(a, bundle, app))
+        {
+            return Some(Cow::Owned(app_workspace_rule(entry)));
+        }
+        BUILTIN_RULES
+            .iter()
+            .find(|r| r.matches(bundle, app, title))
+            .map(Cow::Borrowed)
+    }
+
+    /// The `app_workspaces` entries that match more than one of `apps`
+    /// (`(bundle, name)` of the apps running), each with the names it
+    /// matches: such an entry sends both apps' windows to one workspace.
+    pub fn ambiguous_app_names<'a>(
+        &'a self,
+        apps: &[(Option<&str>, &str)],
+    ) -> Vec<(&'a str, Vec<String>)> {
+        let mut out = Vec::new();
+        let named = self
+            .rules
+            .iter()
+            .filter_map(|r| r.app.as_deref())
+            .chain(self.workspaces.app_workspaces.iter().map(String::as_str));
+        for entry in named {
+            let mut hit: Vec<String> = apps
+                .iter()
+                .filter(|(b, n)| app_matches(entry, *b, n))
+                .map(|(_, n)| n.to_string())
+                .collect();
+            hit.sort();
+            hit.dedup();
+            if hit.len() > 1 && !out.iter().any(|(e, _): &(&str, _)| *e == entry) {
+                out.push((entry, hit));
+            }
+        }
+        out
+    }
+}
+
+/// The workspace an `app_workspaces` entry sends its app to: the entry,
+/// trimmed and lowercased, a space as `-` (`Google Chrome` → `google-chrome`).
+pub fn app_workspace_name(entry: &str) -> String {
+    entry
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase()
+}
+
+/// An `app_workspaces` entry as the rule it stands for.
+pub fn app_workspace_rule(entry: &str) -> Rule {
+    Rule {
+        app: Some(entry.to_string()),
+        workspace: Some(app_workspace_name(entry)),
+        ..Rule::default()
+    }
+}
+
+/// Whether the plain name `name` (`chrome`, `zoom`, `google chrome`) is
+/// this app: its words are words of the app's name, in order, in any
+/// case (`chrome` is Google Chrome, `zoom` is zoom.us, `code` is Visual
+/// Studio Code; `chrom` is nothing), or it is the app's id exactly (any
+/// case). Words are runs of letters and digits, so a `.` or `-` splits
+/// them on both sides.
+pub fn app_matches(name: &str, bundle: Option<&str>, app: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if bundle.is_some_and(|b| b.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let want = words(name);
+    let have = words(app);
+    !want.is_empty() && have.windows(want.len()).any(|w| w == want.as_slice())
+}
+
+/// `^`/`$`-anchored, case-insensitive substring match: the regexes of
+/// `[[rules]]` without a regex crate; anchors cover the common cases.
+pub fn text_match(pat: &str, text: &str) -> bool {
+    let pat = pat.to_lowercase();
+    let text = text.to_lowercase();
+    let (start, rest) = match pat.strip_prefix('^') {
+        Some(r) => (true, r),
+        None => (false, pat.as_str()),
+    };
+    let (end, core) = match rest.strip_suffix('$') {
+        Some(c) => (true, c),
+        None => (false, rest),
+    };
+    match (start, end) {
+        (true, true) => text == core,
+        (true, false) => text.starts_with(core),
+        (false, true) => text.ends_with(core),
+        (false, false) => text.contains(core),
+    }
+}
+
+impl Config {
     /// The keymap this config describes, plus every warning met building
     /// it (also logged).
     pub fn keymap(&self) -> (Keymap<Action>, Vec<String>) {
@@ -526,12 +697,8 @@ pub static BUILTIN_RULES: std::sync::LazyLock<Vec<Rule>> = std::sync::LazyLock::
 
 fn builtin_rules() -> Vec<Rule> {
     let float = Rule {
-        app_id: None,
-        app_name_regex: None,
-        title_regex: None,
         float: true,
-        workspace: None,
-        ignore: false,
+        ..Rule::default()
     };
     let mut rules: Vec<Rule> = [
         "com.apple.systempreferences",
@@ -940,6 +1107,116 @@ preset = "tatami"
         assert_eq!(
             km.lookup_mode("service", &c("q")),
             Some(&[Action::Quit, Action::Normal][..])
+        );
+        // alt+w and an arrow: the workspace shown here to the monitor that way.
+        for (k, d) in [
+            ("left", Dir::Left),
+            ("right", Dir::Right),
+            ("up", Dir::Up),
+            ("down", Dir::Down),
+        ] {
+            assert_eq!(
+                km.lookup_mode("workspaces", &c(k)),
+                Some(
+                    &[
+                        Action::MoveWorkspaceToMonitor {
+                            target: MonitorTarget::Dir(d),
+                            wrap: false
+                        },
+                        Action::Normal
+                    ][..]
+                ),
+                "{k}"
+            );
+        }
+        assert_eq!(
+            km.lookup_mode("workspaces", &c("m")),
+            Some(
+                &[
+                    Action::MoveWorkspaceToMonitor {
+                        target: MonitorTarget::Next,
+                        wrap: false
+                    },
+                    Action::Normal
+                ][..]
+            ),
+            "m is still the next monitor"
+        );
+    }
+
+    #[test]
+    fn a_plain_name_is_an_app_by_its_words() {
+        let chrome = (Some("com.google.Chrome"), "Google Chrome");
+        for (name, app, yes) in [
+            ("chrome", chrome, true),
+            ("Chrome", chrome, true),
+            ("google chrome", chrome, true),
+            ("com.google.chrome", chrome, true),
+            ("chrom", chrome, false),
+            ("google", chrome, true),
+            ("zoom", (Some("us.zoom.xos"), "zoom.us"), true),
+            ("zoom", (None, "Zoom Workplace"), true),
+            ("ermine", (Some("dev.ermine"), "Ermine"), true),
+            ("code", (None, "Visual Studio Code"), true),
+            ("teams", (None, "Microsoft Teams (work or school)"), true),
+            ("outlook", (None, "Microsoft Outlook"), true),
+            ("bruno", (None, "Bruno"), true),
+            ("chrome", (None, "Google-chrome"), true),
+            ("", chrome, false),
+            ("  ", chrome, false),
+            ("studio code", (None, "Visual Studio Code"), true),
+            ("code studio", (None, "Visual Studio Code"), false),
+        ] {
+            assert_eq!(app_matches(name, app.0, app.1), yes, "{name} ~ {app:?}");
+        }
+        assert_eq!(app_workspace_name(" Google  Chrome "), "google-chrome");
+    }
+
+    #[test]
+    fn app_workspaces_place_apps_after_the_users_rules_and_before_the_built_ins() {
+        let cfg = parse(
+            "[workspaces]\napp_workspaces = [\"zoom\", \"chrome\", \"calculator\"]\n\
+             [[rules]]\napp = \"zoom\"\nworkspace = \"calls\"\nfollow = true\n",
+        );
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        let r = cfg
+            .rule_for(Some("us.zoom.xos"), "zoom.us", "Meeting")
+            .unwrap();
+        assert_eq!(r.workspace.as_deref(), Some("calls"), "[[rules]] win");
+        assert!(r.follow);
+        let r = cfg
+            .rule_for(Some("com.google.Chrome"), "Google Chrome", "x")
+            .unwrap();
+        assert_eq!(r.workspace.as_deref(), Some("chrome"));
+        assert!(!r.follow && !r.float);
+        // Your list beats a built-in float.
+        let r = cfg
+            .rule_for(Some("com.apple.calculator"), "Calculator", "")
+            .unwrap();
+        assert_eq!(r.workspace.as_deref(), Some("calculator"));
+        assert!(cfg.rule_for(Some("com.x"), "X", "").is_none());
+        assert!(
+            cfg.rule_for(Some("com.apple.systempreferences"), "System Settings", "")
+                .unwrap()
+                .float
+        );
+        // An entry that cannot be a workspace, or twice: said and skipped.
+        let cfg = parse("[workspaces]\napp_workspaces = [\"zoom\", \"next\", \"\", \"Zoom\"]\n");
+        assert_eq!(cfg.workspaces.app_workspaces, ["zoom"]);
+        assert_eq!(cfg.warnings.len(), 3, "{:#?}", cfg.warnings);
+        // A name that matches two running apps.
+        let cfg = parse("[workspaces]\napp_workspaces = [\"zoom\", \"chrome\"]\n");
+        let amb = cfg.ambiguous_app_names(&[
+            (Some("us.zoom.xos"), "zoom.us"),
+            (Some("us.zoom.rooms"), "Zoom Rooms"),
+            (Some("com.google.Chrome"), "Google Chrome"),
+        ]);
+        assert_eq!(
+            amb,
+            vec![(
+                "zoom",
+                vec!["Zoom Rooms".to_string(), "zoom.us".to_string()]
+            )]
         );
     }
 
