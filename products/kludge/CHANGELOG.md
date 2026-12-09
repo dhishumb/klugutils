@@ -52,6 +52,27 @@ storage change.
   with a status line, instead of showing a hash read over the old
   connection under the new one. A picked connection removed from another
   window now says which connection is used instead.
+- **A breakpoint reached only one of two debug-set apps that share a
+  folder.** Two apps with the same root - one folder run two ways, as
+  Issei can hand over (the folder's app and one from a VS Code launch
+  config), each its own process and debug port - now both get the
+  folder's breakpoints, when set, removed, on attach and on reattach.
+  Before, only the last of them did, so a request to the other ran
+  through without stopping. A stop still brings forward the workspace of
+  the app that stopped, and the two stay two apps and two workspaces. A
+  nested app root still wins alone over its parent's. `<leader> d u`'s
+  run-to-cursor line goes to the app in front only.
+- **The server log's line about a handed store key says what happened.**
+  On a store that did not exist yet it read `the handed key does not
+  open the store; reading the Keychain`, even where no Keychain was
+  asked (a debug build's test key). It now names the case - no store
+  there yet, the key does not open it, it could not be checked, it was
+  not read - and where the key comes from instead (`the Keychain
+  dev.dhishumb.kludge/<account>`, `the Secret Service ...`, `the test
+  key`). The key handling itself is unchanged.
+- **The README's `kludge --version` examples** show what it prints, the
+  wordmark and the version (`:(){:k|:l|:u|:d|:g|:e&};: 8.14.0`), as it
+  has since 1.2.0.
 
 ## [8.13.0] — 2026-12-07
 

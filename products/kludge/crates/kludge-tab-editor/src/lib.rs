@@ -6612,27 +6612,16 @@ impl EditorTab {
     }
 
     fn push_breakpoints_for(&mut self, path: &Path) {
-        let mut specs: Vec<kludge_dap::BreakpointSpec> = self
-            .breakpoints
-            .get(path)
-            .map(|m| {
-                m.iter()
-                    .map(|(&line, meta)| kludge_dap::BreakpointSpec {
-                        line,
-                        condition: meta.condition.clone(),
-                        log_message: meta.log_message.clone(),
-                        hit_condition: meta.hit_condition.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let specs = self.breakpoint_specs(path);
         let lines: Vec<u32> = specs.iter().map(|s| s.line).collect();
-        // `<leader> d u`'s one-shot goes to the adapter, not the gutter.
+        // `<leader> d u`'s one-shot goes to the adapter, not the gutter -
+        // and only to the front session, the one it continues.
+        let mut front_specs = specs.clone();
         if let Some((p, line)) = &self.dap_oneshot
             && p == path
             && !lines.contains(line)
         {
-            specs.push(kludge_dap::BreakpointSpec::line_only(*line));
+            front_specs.push(kludge_dap::BreakpointSpec::line_only(*line));
         }
         // Mirror the per-file breakpoint set into any open buffer
         // pointing at the same path so the visual marker (full-line
@@ -6642,11 +6631,17 @@ impl EditorTab {
                 buf.set_dap_breakpoints(lines.iter().copied());
             }
         }
-        // In a debug set the file's owning app gets them, whichever is
-        // in front; a file under no app's root keeps them for later.
-        let session = match self.debug_set_route(path) {
-            None => self.dap_session.clone(),
-            Some(Ok(session)) => session,
+        // In a debug set every app owning the file gets them (two apps
+        // with one root both do), whichever is in front; a file under no
+        // app's root keeps them for later.
+        let targets: Vec<(DapSession, bool)> = match self.debug_set_route(path) {
+            None => self
+                .dap_session
+                .clone()
+                .map(|s| (s, true))
+                .into_iter()
+                .collect(),
+            Some(Ok(targets)) => targets,
             Some(Err(set)) => {
                 if !specs.is_empty() {
                     self.set_status(
@@ -6657,10 +6652,15 @@ impl EditorTab {
                         StatusKind::Info,
                     );
                 }
-                None
+                Vec::new()
             }
         };
-        if let Some(s) = session {
+        for (s, front) in targets {
+            let specs = if front {
+                front_specs.clone()
+            } else {
+                specs.clone()
+            };
             // The actor forwards a BreakpointsUpdated event when the
             // adapter replies; the receiver here is just to avoid
             // dropping it before the response lands.

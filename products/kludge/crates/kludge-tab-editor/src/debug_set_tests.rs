@@ -1002,3 +1002,6 @@ fn outside_a_set_the_keys_skip_set_rows() {
         "a set row was loaded outside its set: {seen:?}"
     );
 }
+
+#[path = "debug_set_roots_tests.rs"]
+mod roots_tests;

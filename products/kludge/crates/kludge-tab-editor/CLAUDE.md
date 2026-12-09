@@ -1089,10 +1089,27 @@ debugpy holds one client: another session's set has it) ->
 `debug_set_fail`: the session disconnected, `Failed`, `debug set: <app>:
 <why> - <leader> d d twice tries again` (no retry).
 Breakpoints: `push_breakpoints_for` routes by `debug_set_route(path)` -
-the app whose root holds the file (`owner_of`, the longest root when
-roots nest), whichever is in front; a file under no app's root keeps its
-breakpoints and says `breakpoint kept: <file> is under no app of set
-<name>`; a reattach re-sends them on `Initialized`.
+every app that owns the file, whichever is in front: `owners_of` (pure)
+gives the apps whose root holds it at the longest root (roots compared
+by path components), **all of them when several share that root** (8.14:
+Issei can hand over one folder run two ways - an app found from the
+folder and one made from a VS Code launch config, each its own process
+and debug port; before, `max_by_key` gave only the last of them, so the
+first never got `setBreakpoints` and never stopped). A nested root still
+wins alone. Each attached owner gets `setBreakpoints` for the file
+(an owner not attached gets it on attach: the front's `Initialized` arm
+through `front_breakpoint_paths`, a background one's through
+`debug_set_bg_initialized`, both `owners_of(..).contains(i)`, so a
+reattach re-sends to every tied app). `<leader> d u`'s one-shot line
+rides only the front session's specs (the one it continues), never a
+tied sibling's. A file under no app's root keeps its breakpoints and
+says `breakpoint kept: <file> is under no app of set <name>`. Nothing
+else maps a file to an app: a stop belongs to the app whose events
+channel it came on (`poll_debug_set` tags each event with its app), so
+the front becomes that app's workspace even when its root equals
+another's; the header, `also stopped` / `<leader> d g` and the
+workspace rows `<set>/<app>` go by app, so two apps with one root stay
+two apps, two entries, two workspaces.
 
 **Keys**: `<leader> w 1`..`9` (`workspace_nth`: the set's Nth app, else
 the Nth saved workspace by name), `<leader> w n` / `p` (8.14: the set's
@@ -1124,9 +1141,19 @@ enabled}], front }`, saved on open, a switch, `d d`, and checkpoint
 completions' readers. Two sessions each with a set share nothing (the
 managers are each session's siblings).
 
-Tests: `debug_set::tests` (`merge_open`, `owner_of`, the row's JSON, the
-attach configs), `debug_set_tests` (Python fake programs listening on
-127.0.0.1 with a control port; `skipped: no python3` without one):
+Tests: `debug_set::tests` (`merge_open`, `owners_of` - nested and tied
+roots -, the row's JSON, the attach configs), `debug_set_roots_tests`
+(8.14, a child of `debug_set_tests`; in-process Rust fake programs on
+127.0.0.1 that record every request, no python3):
+`two_apps_with_one_root_both_get_the_breakpoint_and_its_removal`,
+`a_stop_brings_its_own_apps_workspace_forward` (both ways, then both
+stopped at one line and `<leader> d g`),
+`a_nested_root_wins_alone_over_a_shorter_one`,
+`three_apps_two_tied_route_each_file`,
+`reattach_resends_to_both_tied_apps`,
+`run_to_cursor_goes_to_the_front_app_only`; `debug_set_tests` (Python
+fake programs listening on 127.0.0.1 with a control port; `skipped: no
+python3` without one):
 `a_set_attaches_both_routes_breakpoints_and_follows_stops`,
 `off_on_and_reattach_after_a_restart`,
 `a_second_stop_within_the_coalesce_window_stays`,

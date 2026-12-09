@@ -154,7 +154,7 @@ Confirm:
 
 ```sh
 kludge --version
-# → kludge 8.14.0
+# → :(){:k|:l|:u|:d|:g|:e&};: 8.14.0
 ```
 
 For a guided first-run setup (profile name, embedding backend,
@@ -190,7 +190,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 8.14.0
+./target/release/kludge --version   # → :(){:k|:l|:u|:d|:g|:e&};: 8.14.0
 ```
 
 The script always builds the checkout it runs from (`cargo build
