@@ -115,11 +115,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v4.2.0             # optional: pin to the latest tagged release
+git checkout v5.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v4.2.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v5.0.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -262,7 +262,7 @@ recover` and `store check` take `--json` and print one JSON value with stable fi
 `debug_fail`, `fail`, `all_up`, `stopping`, `teardown`, `down`), or
 writes them to a file with `--events <path>` while the terminal gets
 text. A `fail` for an app that printed something carries `tail` too
-(4.2.0): its last 20 lines as it printed them, its secret values
+(5.0.0): its last 20 lines as it printed them, its secret values
 masked; `app` and `reason` are as before. A Python app with no venv
 (`uv run` included: issei runs it `--no-sync`, which would make an empty
 venv) is a pre-flight error and a `fail`
@@ -411,7 +411,7 @@ is yours from then on, and neither a refresh nor onboarding again
 changes it back. A secret is never copied upward on its own. A project
 with neither `local` nor `dit` keeps the env file's values for every
 environment, as before. Secrets are flagged, masked and never printed.
-A store from before 4.2.0 keeps the secrets the old rule made (every
+A store from before 5.0.0 keeps the secrets the old rule made (every
 key only the env file had, `PORT` too): issei cannot tell those from
 ones you meant, so it unmasks nothing; `#` / `issei env mark --plain`
 turns one plain.

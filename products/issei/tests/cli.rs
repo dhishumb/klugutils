@@ -719,7 +719,8 @@ fn env_show_set_and_unset() {
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 20000 + (std::process::id() % 20000) as u16;
+    // A stride per process so parallel test binaries do not overlap.
+    let base = 20000 + (std::process::id() % 200) as u16 * 50;
     loop {
         let port = base + NEXT.fetch_add(1, Ordering::SeqCst);
         let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
@@ -2053,7 +2054,7 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
         wait_exit(&mut child, deadline, "SIGTERM");
     }
 
-    // No venv: one pre-flight error, nothing starts (4.2.0: its `uv
+    // No venv: one pre-flight error, nothing starts (5.0.0: its `uv
     // run` goes `--no-sync`, which would make an empty venv; `--force`
     // does not pass it).
     let home = tempfile::tempdir().unwrap();
@@ -2169,7 +2170,7 @@ fn a_uv_workspace_venv_above_the_root_and_uv_project_environment_are_used() {
 
     // $HOME below the workspace root: the look never goes past it, so
     // no venv, and pre-flight refuses the app (it does not start
-    // through `uv run`: a pre-flight error since 4.2.0).
+    // through `uv run`: a pre-flight error since 5.0.0).
     let home = tempfile::tempdir().unwrap();
     let issei = || {
         let mut c = Command::cargo_bin("issei").unwrap();
@@ -3823,7 +3824,7 @@ fn the_debug_chain_contract_events_and_list_fields_hold() {
     let fail = of(&seen2, "fail");
     assert!(!fail.is_empty(), "{seen2:?}");
     for f in &fail {
-        // `type`, `app`, `reason` as ever; since 4.2.0 one added field,
+        // `type`, `app`, `reason` as ever; since 5.0.0 one added field,
         // `tail` (the app's own last lines), when the app printed any.
         let mut keys = keys_of(f);
         if keys.remove("tail") {

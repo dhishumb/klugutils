@@ -7,7 +7,7 @@
 //! - The keys the project's `.env` has and no environment in gitops has
 //!   are stored for the lower envs (`local`, `dit`) from that `.env`,
 //!   and never written over by a refresh (the store is where they live
-//!   now). Since 4.2.0 such a key is a secret only when its name (or a
+//!   now). Since 5.0.0 such a key is a secret only when its name (or a
 //!   URL with a password as its value) says so; any other is a plain
 //!   value (`PORT`). The owner flips a key either way (`#`, `issei env
 //!   mark`), and that mark wins over the rule and every later import.
@@ -643,7 +643,7 @@ pub fn own_host_keys(port_key: Option<&str>) -> Vec<String> {
 /// as `DB_PORT`) picks from the non-secret keys gitops gives the dev env
 /// (`shared`: the deployed config names the port the app listens on);
 /// only when gitops names none, from every non-secret key. So a `PORT`
-/// only the project's env file has (a plain value since 4.2.0) never
+/// only the project's env file has (a plain value since 5.0.0) never
 /// hides gitops's own port key (`SVC_PORT`).
 pub fn own_port_keys(vars: &[EnvVar], shared: &BTreeSet<String>, app: Option<&App>) -> Vec<String> {
     let mut out = Vec::new();
@@ -1213,7 +1213,7 @@ pub struct Report {
     /// The env file's secret keys in the store.
     pub secrets_total: usize,
     /// Keys from the env file added this time as plain values: their
-    /// names do not say secret (added in 4.2.0).
+    /// names do not say secret (added in 5.0.0).
     pub plain_added: Vec<String>,
     /// Keys from the env file that gitops now has too (the store's
     /// value is kept).
@@ -1777,7 +1777,7 @@ mod tests {
         assert_eq!(local[0].value, "3017");
         assert_eq!(local[1].value, "svc.dit.example.test");
         assert_eq!(changed, vec!["HOST"]);
-        // A PORT only the .env had (a plain value since 4.2.0, not in
+        // A PORT only the .env had (a plain value since 5.0.0, not in
         // gitops) does not hide the gitops port key: detection looks at
         // gitops's keys first, and the app's own port key is the app's
         // too, so both are.

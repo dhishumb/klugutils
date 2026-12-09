@@ -1406,7 +1406,7 @@ fn the_grid_lists_envs_local_dit_xq1_then_the_rest_then_prod() {
         at("dit") < at("xq1") && at("xq1") < at("pac") && at("pac") < at("prod"),
         "{header}"
     );
-    // `env show --json` lists them in the same order (4.2.0; before, it
+    // `env show --json` lists them in the same order (5.0.0; before, it
     // kept the store's own order).
     let ws = w.ws.borrow();
     let p = w.project();
@@ -1489,7 +1489,7 @@ fn the_env_order_setting_overrides_the_default() {
     assert_eq!(w.grid().envs, ["local", "dit", "xq1", "pac", "prod"]);
 }
 
-// --- Which keys are secrets (4.2.0) -------------------------------------
+// --- Which keys are secrets (5.0.0) -------------------------------------
 //
 // A key only the project's `.env` has is a secret only when its name (or
 // a URL with a password as its value) says so; any other is a plain
@@ -1810,7 +1810,7 @@ fn issei_env_mark_flips_a_key_and_never_prints_a_value() {
     assert_eq!(snapshot(&repo), before, "the project folder is untouched");
 }
 
-// ---- the store view's two panes end on one row (4.2.0) ----
+// ---- the store view's two panes end on one row (5.0.0) ----
 
 /// The row of the lowest `└` in column `x` of `view` drawn at `w`×`h`
 /// (a pane's bottom-left corner).

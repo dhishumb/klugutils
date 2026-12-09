@@ -612,7 +612,7 @@ EMPTY=\n";
         }
     }
 
-    /// The wider name rule (4.2.0): names are the one automatic signal.
+    /// The wider name rule (5.0.0): names are the one automatic signal.
     #[test]
     fn secret_rule_catches_the_usual_give_aways_and_not_lookups() {
         for k in [

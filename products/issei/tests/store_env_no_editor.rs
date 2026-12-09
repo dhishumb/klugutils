@@ -95,7 +95,7 @@ fn e_with_no_editor_anywhere_says_so_in_one_line() {
     );
 
     // The classic grid (a project without gitops): `E` and `A` say the
-    // same line and run nothing (4.2.0: they used to export the file and
+    // same line and run nothing (5.0.0: they used to export the file and
     // then fail on an empty command).
     let classic = path.join("plain-api");
     copy_dir(&fixture("node-single"), &classic);

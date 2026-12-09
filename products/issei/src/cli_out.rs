@@ -655,7 +655,7 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             cwd,
         } => {
             // Then, for an editor you attach from: the project's own
-            // attach config on that port, and one to paste (4.2.0).
+            // attach config on that port, and one to paste (5.0.0).
             let t = crate::debug::attach::Target {
                 app_id: app_id.clone(),
                 adapter: *adapter,

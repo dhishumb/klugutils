@@ -339,7 +339,7 @@ pub fn no_venv(slug: &str, app_id: &str) -> String {
 }
 
 /// How the pre-flight *error* for a Python app with no venv begins
-/// (4.2.0: such an app is not started). The same words the old warning
+/// (5.0.0: such an app is not started). The same words the old warning
 /// began with, so a reader that knew it still knows it.
 pub const NO_VENV: &str = "python app: no venv found";
 

@@ -22,7 +22,8 @@ const ISSEI: &str = env!("CARGO_BIN_EXE_issei");
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 20000 + (std::process::id() % 20000) as u16;
+    // A stride per process so parallel test binaries do not overlap.
+    let base = 20000 + (std::process::id() % 200) as u16 * 50;
     loop {
         let port = base + NEXT.fetch_add(1, Ordering::SeqCst);
         let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
