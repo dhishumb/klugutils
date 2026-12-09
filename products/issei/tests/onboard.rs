@@ -436,7 +436,8 @@ fn the_dev_env_and_the_layout_are_settings_or_project_answers() {
     let e = projenv::resolve(&w.db, &cfg, &p, None, "qa9")
         .unwrap_err()
         .to_string();
-    assert!(e.contains("it has: dit, pac, prod, xq1"), "{e}");
+    // Listed in the env order (local, dit, xq1, the rest, prod).
+    assert!(e.contains("it has: dit, xq1, pac, prod"), "{e}");
 }
 
 #[test]

@@ -64,7 +64,15 @@ pub struct GitopsConfig {
     pub qa_env: String,
     /// The environment a launch with `--env prod` uses.
     pub prod_env: String,
+    /// The order a gitops project's environments are listed in (the Env
+    /// tab's columns, `issei env show`, the Apps tab's line): these
+    /// first, as listed; an env not listed goes before `prod`, by name
+    /// (`projenv::order_envs`).
+    pub env_order: Vec<String>,
 }
+
+/// [`GitopsConfig::env_order`]'s default.
+pub const DEFAULT_ENV_ORDER: [&str; 4] = ["local", "dit", "xq1", "prod"];
 
 impl Default for GitopsConfig {
     fn default() -> Self {
@@ -76,6 +84,7 @@ impl Default for GitopsConfig {
             dev_env: "dit".into(),
             qa_env: String::new(),
             prod_env: "prod".into(),
+            env_order: DEFAULT_ENV_ORDER.iter().map(|s| s.to_string()).collect(),
         }
     }
 }

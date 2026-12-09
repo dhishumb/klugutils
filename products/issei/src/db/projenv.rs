@@ -451,6 +451,20 @@ impl Db {
         }
     }
 
+    /// Delete one stored value (no transaction of its own: the caller's
+    /// holds it). Whether there was one.
+    pub fn delete_project_var(
+        &self,
+        project_id: i64,
+        env: &str,
+        key: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM project_env_vars WHERE project_id = ?1 AND env = ?2 AND key = ?3",
+            params![project_id, env, key],
+        )? > 0)
+    }
+
     /// Delete a key from every env of a project (`*` and `local`
     /// included). How many values went.
     pub fn delete_project_key(&self, project_id: i64, key: &str) -> anyhow::Result<usize> {

@@ -7,6 +7,19 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [4.1.0] — 2026-12-08
+
+Mass edit of a gitops project's env, one environment at a time, and one order for its environments everywhere they are listed. *Upgrading:* nothing to run (no schema change).
+
+### Added
+- **`E` on a gitops project's env tab opens the environment under the cursor in your editor** — Issei's own *editor command* / *editor args* setting, the one a debug launch opens (`$VISUAL` / `$EDITOR` only when the setting is empty; with none at all, one line says so and nothing is opened). The file is `KEY=value` lines: every key with a value, then each secret with no value as an empty `KEY=` under `# missing secret`, so filling a higher environment's secrets is open, type, save. While the grid masks secrets a filled secret is written as `********` (left as it is, the value is kept); after `*`, or with *mask secrets* off, the file holds the values in plain text. Saving applies only what differs from what was handed out: a changed value is stored (origin `edited`), a new line is a new key, a line taken out (or emptied) removes its value — a secret's goes back to `- needs value`, a value gitops gave is kept blank and `edited` so a refresh does not bring it back (`t` does) — and one line says what happened: `saved xq1: 2 changed (2 secrets filled), 0 new, 0 removed; 1 of 3 secrets missing for xq1`. A file that does not parse (or a `********` where there was no value) changes nothing and names the line, never quoting it. An editor that exits non-zero (`kludge`'s `:cq`) changes nothing. The file is `0600` in issei's own `tmp` folder (never the project folder) and is removed when the editor returns, whatever happened.
+- **`I` imports a file into the environment under the cursor** (merged: its values stored, its new keys added, nothing removed, a blank never clears a value), and **`S` sets one key in one environment across apps** (a gitops project's value once per project, any other app its own; an app the environment does not exist for is skipped and named).
+- **`issei import <slug> <app> <file|-> --env <env>` works on a gitops project**: `--env` is any of its environments (or local / dev / qa / prod as a launch maps them); the same merge as `I`, one counts line, never a value; a file that does not parse exits 1 and changes nothing. A project without gitops imports exactly as before.
+- **A setting for the order of a gitops project's environments**, *gitops: env order* (`issei settings set gitops-env-order`), default `local, dit, xq1, prod`: the names it lists come first in its order, any other environment goes before `prod` in name order. It orders the env tab's columns, the copy / set-across env hints, the Apps tab's line, onboarding and refresh reports, the error listing a project's environments and `issei env show`'s text. `issei env show --json` keeps the store's order (Pluck reads that array).
+
+### Changed
+- The text that turns edited `KEY=value` text into store changes (`storeenv::text`: parse, diff, apply, summary, refuse on a bad line) is separate from how the text is obtained, so the editor can be replaced without touching it. The classic env grid's `E` / `A` share the same editor launcher with it, unchanged.
+
 ## [4.0.0] — 2026-12-07
 
 A gitops project's env lives in issei's store and is edited there: gitops is only imported, the project's `.env` fills the lower environments, and every other environment shows its secrets as `- needs value` until you fill them. Major, because the store moves: the `.env` secrets stored for every environment become values of `local` and `dit` only, so a launch against a higher environment no longer gets them on its own. *Upgrading:* nothing to run: the store migrates itself to schema v14 on the first open (a copy from before is kept as `issei.db.pre-4.0.0`), keeping every value. Fill the higher environments' secrets in the env tab or with `issei env set`.

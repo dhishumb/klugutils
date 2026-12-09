@@ -113,11 +113,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v4.0.0             # optional: pin to the latest tagged release
+git checkout v4.1.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v4.0.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v4.1.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -158,7 +158,7 @@ fields.
 | Tab | What |
 |---|---|
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
-| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, editable in place, every key × `local` and each environment, secrets masked, `- needs value` where a secret has none, where each value came from; `r` reads gitops again (your edits kept), `t` takes gitops's value for one marked `gitops differs` |
+| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, editable in place, every key × `local` and each environment, secrets masked, `- needs value` where a secret has none, where each value came from; `r` reads gitops again (your edits kept), `t` takes gitops's value for one marked `gitops differs`. Mass edit, one environment at a time: `E` opens the one under the cursor in your editor (the *editor command* setting, as for debugging): `KEY=value` lines, each secret with no value an empty `KEY=` under `# missing secret`, a filled secret `********` while masked (keep it to keep the value); save and close applies only what you changed (a line taken out removes its value), one line says what; `I` merges a file into it, `S` sets one key in one environment across apps. The columns follow *gitops: env order* (`local, dit, xq1`, the rest, `prod`) |
 | **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the run profiles (one per app made for you, and yours: `Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project; the number beside a check is its place in the start order); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
 | **4 story** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
 | **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
@@ -181,6 +181,7 @@ The same things exist as subcommands for scripts and CI-less automation:
 ```sh
 issei add ~/src/payments        # scan + store without the TUI
 issei import payments api --env qa secrets.env   # merge a file (or `-` for stdin) into one env
+issei import widget-api web --env xq1 secrets.env   # a gitops project: into its store env xq1 (counts printed, never a value)
 issei lint                      # env hygiene across every project; exit 1 on errors
 issei doctor                    # what the machine has for the agent; --apply pins work: agent
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything

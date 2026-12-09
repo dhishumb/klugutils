@@ -265,6 +265,8 @@ impl EnvGridView {
                 tmp.join(format!("{slug}.{}.all.env", app.app_id)),
                 envops::export_all_text(&ws.db, id, &slug, &app.app_id),
             ),
+            // The store view hands out its own (`store_env`).
+            EditedEnvs::Store => return KeyOutcome::Consumed,
         };
         if let Err(e) = text.and_then(|t| write_private(&path, &t).map_err(Into::into)) {
             ws.error(e.to_string());
@@ -277,18 +279,7 @@ impl EnvGridView {
             path,
         }];
         drop(ws);
-        let job: SuspendJob<Msg> = Box::new(move || {
-            let error = match argv.split_first() {
-                Some((cmd, args)) => match std::process::Command::new(cmd).args(args).status() {
-                    Ok(s) if s.success() => None,
-                    Ok(s) => Some(format!("{cmd} exited with {s}")),
-                    Err(e) => Some(format!("{cmd}: {e}")),
-                },
-                None => Some("no editor configured (Settings → editor)".into()),
-            };
-            Msg::EditorDone { files, error }
-        });
-        KeyOutcome::Suspend(job)
+        KeyOutcome::Suspend(editor_job(argv, files))
     }
 
     fn import_edited(&mut self, files: &[EditedFile], error: &Option<String>) {
@@ -316,6 +307,8 @@ impl EnvGridView {
                 }
                 EditedEnvs::All => envops::import_all_text(&ws.db, f.app_row_id, &text)
                     .map_err(|e| anyhow::anyhow!("nothing imported: {e}")),
+                // The store view's file: it reads its own (never here).
+                EditedEnvs::Store => continue,
             };
             match done {
                 Ok(counts) if counts.is_empty() => {
@@ -379,7 +372,25 @@ impl EnvGridView {
     }
 }
 
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+/// The job that runs the editor (`argv`: the *editor command* setting
+/// with the files' paths, never a value) while the TUI is suspended and
+/// answers `Msg::EditorDone` for `files`, with how the editor failed.
+/// The env grid's `E` / `A` and the store env's `E` share it.
+pub(super) fn editor_job(argv: Vec<String>, files: Vec<EditedFile>) -> SuspendJob<Msg> {
+    Box::new(move || {
+        let error = match argv.split_first() {
+            Some((cmd, args)) => match std::process::Command::new(cmd).args(args).status() {
+                Ok(s) if s.success() => None,
+                Ok(s) => Some(format!("{cmd} exited with {s}")),
+                Err(e) => Some(format!("{cmd}: {e}")),
+            },
+            None => Some("no editor configured (Settings → editor)".into()),
+        };
+        Msg::EditorDone { files, error }
+    })
+}
+
+pub(super) fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)

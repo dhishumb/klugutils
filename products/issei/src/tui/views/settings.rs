@@ -432,6 +432,26 @@ pub const FIELDS: &[Field] = &[
             Ok(())
         },
     },
+    Field {
+        label: "gitops: env order",
+        kind: Kind::List,
+        help: "the order a gitops project's envs are listed in, comma-separated; one not listed goes before prod, by name (local, dit, xq1, prod)",
+        get: |c| c.gitops.env_order.join(", "),
+        set: |c, v| {
+            let mut names: Vec<String> = Vec::new();
+            for n in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !names.iter().any(|x| x == n) {
+                    names.push(n.to_string());
+                }
+            }
+            c.gitops.env_order = if names.is_empty() {
+                crate::config::GitopsConfig::default().env_order
+            } else {
+                names
+            };
+            Ok(())
+        },
+    },
     // ---- work half ----
     Field {
         label: "work: jira url",

@@ -187,12 +187,19 @@ pub enum Command {
         cmd: ProfileCmd,
     },
     /// Merge a .env-style file (or stdin with `-`) into one env of an app.
+    /// For a project onboarded with gitops the env is the project's, in
+    /// the store: its values are stored (origin `edited`), its new keys
+    /// added, nothing removed and a blank never clears a value; a file
+    /// that does not parse changes nothing and names the line. Prints
+    /// counts, never a value.
     Import {
         slug: String,
         app: String,
         file: PathBuf,
+        /// local / dev / qa / prod, or for a project onboarded with
+        /// gitops one of its environments (`dit`, `xq1`).
         #[arg(long, default_value = "local")]
-        env: crate::model::EnvName,
+        env: String,
     },
     /// Undo a run that never ended (issei was killed): stop the apps it
     /// left running and put back their `.env` files. A run whose issei
@@ -600,7 +607,7 @@ pub fn main() -> anyhow::Result<()> {
             app,
             file,
             env,
-        }) => import(&slug, &app, &file, env),
+        }) => import(&slug, &app, &file, &env),
         Some(Command::Restore {
             dry_run,
             json,
@@ -1135,30 +1142,50 @@ fn dbenv_cmd(slug: &str, env: &str, app: Option<&str>, json: bool) -> anyhow::Re
     Ok(())
 }
 
-fn import(
-    slug: &str,
-    app: &str,
-    file: &std::path::Path,
-    env: crate::model::EnvName,
-) -> anyhow::Result<()> {
+fn import(slug: &str, app: &str, file: &std::path::Path, env: &str) -> anyhow::Result<()> {
     let db = Db::open_default()?;
-    let project = db
-        .get_project(slug)?
-        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let (project, store) = env_project(&db, slug, Some(env))?;
+    let read = || -> anyhow::Result<String> {
+        Ok(if file.as_os_str() == "-" {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+            s
+        } else {
+            std::fs::read_to_string(file)
+                .map_err(|e| anyhow::anyhow!("read {}: {e}", file.display()))?
+        })
+    };
+    if store {
+        // The same path as the Env tab's `I` (`storeenv::text`).
+        let a = project
+            .apps
+            .iter()
+            .find(|a| a.app_id == app)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+        let cfg = Config::load(&db)?;
+        let env = store_env_name(&db, &cfg, &project, env);
+        let text = read()?;
+        let done = crate::storeenv::text::apply(
+            &db,
+            &cfg,
+            &project,
+            Some(&a),
+            &env,
+            &text,
+            crate::storeenv::text::Mode::Merge,
+        )?;
+        println!("{slug}/{app} {}", done.line());
+        return Ok(());
+    }
+    let env = classic_env(env);
     let id = project
         .apps
         .iter()
         .find(|a| a.app_id == app)
         .and_then(|a| a.id)
         .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
-    let text = if file.as_os_str() == "-" {
-        let mut s = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-        s
-    } else {
-        std::fs::read_to_string(file)
-            .map_err(|e| anyhow::anyhow!("read {}: {e}", file.display()))?
-    };
+    let text = read()?;
     let c = crate::envops::import_values(&db, id, env, &text)?;
     println!(
         "{slug}/{app} {env}: {} new key(s), {} value(s) changed, {} line(s) skipped",
@@ -1304,6 +1331,17 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
                     print_json(&serde_json::to_value(&rows)?);
                     return Ok(());
                 }
+                // Each app's envs in the listing order (the JSON keeps
+                // the store's order: Pluck reads that array).
+                let mut rows = rows;
+                let apps: Vec<&str> = project.apps.iter().map(|a| a.app_id.as_str()).collect();
+                let order = crate::projenv::env_names(&db, &cfg, project.id.unwrap_or_default())?;
+                rows.sort_by_key(|r| {
+                    (
+                        apps.iter().position(|a| *a == r.app),
+                        order.iter().position(|e| *e == r.env),
+                    )
+                });
                 for r in &rows {
                     println!(
                         "{:<14} {:<5} {:<28} {}{}",

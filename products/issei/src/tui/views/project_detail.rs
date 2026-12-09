@@ -270,9 +270,19 @@ fn onboarding_lines(
         let dev = crate::projenv::layout_for(&ws.cfg, &o).dev_env;
         let mut names: Vec<String> = Vec::new();
         if envs.iter().any(|e| e.name == dev) {
-            names.push(format!("local ← {dev}"));
+            names.push(crate::projenv::LOCAL.to_string());
         }
         names.extend(envs.iter().map(|e| e.name.clone()));
+        let names: Vec<String> = crate::projenv::order_envs(&ws.cfg.gitops.env_order, names)
+            .into_iter()
+            .map(|n| {
+                if n == crate::projenv::LOCAL {
+                    format!("local ← {dev}")
+                } else {
+                    n
+                }
+            })
+            .collect();
         format!(
             "  env from the store: {} · {secrets} secret(s) · {configs} run/debug config(s)",
             names.join(", ")

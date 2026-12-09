@@ -10,6 +10,8 @@
 //! [`projenv::resolve`] for that env and the selected app. Nothing here
 //! prints or logs a value.
 
+pub mod text;
+
 use crate::{
     config::Config,
     db::Db,
@@ -399,6 +401,93 @@ pub fn copy_column(
     Ok((filled, kept))
 }
 
+/// What [`set_across`] did: where the value went, and where it could
+/// not go, with the reason. Labels and reasons only, never the value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Across {
+    /// `widget-api (xq1)` for a gitops project, `shop/web (qa)` for an
+    /// app's own values.
+    pub set: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+impl Across {
+    /// `set API_KEY in 2 place(s): widget-api (xq1), shop/web (qa)`,
+    /// then what was skipped and why.
+    pub fn line(&self, key: &str) -> String {
+        let mut s = format!(
+            "set {key} in {} place(s){}",
+            self.set.len(),
+            if self.set.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", self.set.join(", "))
+            }
+        );
+        if !self.skipped.is_empty() {
+            s.push_str(&format!("; skipped: {}", self.skipped.join("; ")));
+        }
+        s
+    }
+}
+
+/// Set `key` to `value` in one env, typed as `env`, for every app in
+/// `targets`: an app of a project whose env is in the store sets the
+/// project's value (once per project) in the store env `env` names
+/// ([`env_name`]: one of its envs, or local / dev / qa / prod as a
+/// launch maps them), any other app its own value in local / dev / qa /
+/// prod. A target `env` names nothing for is skipped, with the reason.
+pub fn set_across(
+    db: &Db,
+    cfg: &Config,
+    targets: &[(Project, App)],
+    env: &str,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<Across> {
+    if !envfile::is_valid_key(key) {
+        anyhow::bail!("`{key}` is not a valid key");
+    }
+    let mut out = Across::default();
+    let mut done: Vec<i64> = Vec::new();
+    let mut store = false;
+    for (p, a) in targets {
+        if from_store(db, p) {
+            let Some(pid) = p.id else { continue };
+            if done.contains(&pid) {
+                continue;
+            }
+            done.push(pid);
+            match env_name(db, cfg, p, env) {
+                Ok(name) => {
+                    set(db, cfg, p, Some(a), &name, key, value, None)?;
+                    store = true;
+                    out.set.push(format!("{} ({name})", p.slug));
+                }
+                Err(e) => out.skipped.push(format!("{e:#}")),
+            }
+            continue;
+        }
+        let Some(id) = a.id else { continue };
+        match env.trim().parse::<EnvName>() {
+            Ok(e) => {
+                db.env_set_across(&[id], e, key, value)?;
+                out.set.push(format!("{}/{} ({e})", p.slug, a.app_id));
+            }
+            Err(_) => out.skipped.push(format!(
+                "`{}/{}` has no `{}` env (local, dev, qa, prod)",
+                p.slug,
+                a.app_id,
+                env.trim()
+            )),
+        }
+    }
+    if store {
+        db.rebuild_master()?;
+    }
+    Ok(out)
+}
+
 /// One row of `issei env show` for a project that takes its env from
 /// the store: the fields of the classic rows, then where the value came
 /// from (added fields only).
@@ -434,6 +523,13 @@ pub fn rows(
         Some(e) => Some(env_name(db, cfg, project, e)?),
         None => None,
     };
+    // The store's own env order, not the listing order: `env show
+    // --json` is an array Pluck reads, kept as it was (the text output
+    // sorts its rows by `projenv::order_envs`).
+    let stored = match project.id {
+        Some(pid) => projenv::stored_env_names(db, cfg, pid)?,
+        None => Vec::new(),
+    };
     let mut out = Vec::new();
     for a in project
         .apps
@@ -441,7 +537,10 @@ pub fn rows(
         .filter(|a| app.is_none_or(|id| a.app_id == id))
     {
         let g = grid(db, cfg, project, Some(a));
-        for (c, name) in g.envs.iter().enumerate() {
+        for name in &stored {
+            let Some(c) = g.col(name) else {
+                continue;
+            };
             if env.as_ref().is_some_and(|e| e != name) {
                 continue;
             }

@@ -273,7 +273,7 @@ fn the_onboarding_overlay_asks_library_github_gitops_and_stores() {
     let n = ws.notice.clone().unwrap_or_default();
     assert!(
         n.starts_with(
-            "onboarded `widget-api` · no GitHub · 4 environment(s): dit pac prod xq1 · 2 secret(s)"
+            "onboarded `widget-api` · no GitHub · 4 environment(s): dit xq1 pac prod · 2 secret(s)"
         ),
         "{n}"
     );
@@ -583,7 +583,7 @@ fn the_apps_tab_says_how_the_project_was_onboarded() {
     let text = picture("apps-tab-onboarding-summary", &mut v, 140, 16);
     assert!(text.contains("GitHub none · gitops "), "{text}");
     assert!(
-        text.contains("env from the store: local ← dit, dit, pac, prod, xq1 · 2 secret(s)"),
+        text.contains("env from the store: local ← dit, dit, xq1, pac, prod · 2 secret(s)"),
         "{text}"
     );
 }

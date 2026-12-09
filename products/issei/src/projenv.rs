@@ -747,9 +747,20 @@ pub fn known_secrets(db: &Db, project_id: i64, app: Option<&App>) -> anyhow::Res
     Ok(out)
 }
 
-/// The environments a project has in the store: `local` first when its
-/// dev environment is there, then the gitops ones.
+/// The environments a project has in the store, in the order they are
+/// listed ([`order_envs`] by the *gitops: env order* setting): `local`
+/// when its dev environment is there, and the gitops ones.
 pub fn env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<String>> {
+    Ok(order_envs(
+        &cfg.gitops.env_order,
+        stored_env_names(db, cfg, project_id)?,
+    ))
+}
+
+/// [`env_names`] in the store's own order (`local` first, then the
+/// gitops folders as found): the order `env show --json` keeps, since
+/// Pluck reads that array.
+pub fn stored_env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<String>> {
     let Some(o) = db.onboarding(project_id)? else {
         return Ok(Vec::new());
     };
@@ -761,6 +772,49 @@ pub fn env_names(db: &Db, cfg: &Config, project_id: i64) -> anyhow::Result<Vec<S
     }
     out.extend(envs.into_iter().map(|e| e.name));
     Ok(out)
+}
+
+/// The one order a gitops project's environments are listed in, by
+/// `order` (the *gitops: env order* setting, `local, dit, xq1, prod` by
+/// default): the names it lists first, in its order; a name it does not
+/// list goes right before `prod` (at the end when `prod` is not in
+/// it), in name order. Each name once.
+pub fn order_envs(order: &[String], names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let names: Vec<String> = names.into_iter().collect();
+    let prod = order.iter().position(|o| o == "prod");
+    // (place, name): a listed name at its index, one not listed just
+    // before prod's (or after every listed one).
+    let unlisted = prod.unwrap_or(order.len());
+    let mut keyed: Vec<(usize, bool, String)> = names
+        .into_iter()
+        .map(|n| match order.iter().position(|o| *o == n) {
+            Some(i) if Some(i) >= prod && prod.is_some() => (i, true, n),
+            Some(i) => (i, false, n),
+            None => (unlisted, false, n),
+        })
+        .collect();
+    // Listed names before prod keep their places; the unlisted share
+    // prod's place but sort before it (`false` < `true`), by name.
+    keyed.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let mut out: Vec<String> = Vec::new();
+    for (_, _, n) in keyed {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// [`order_envs`] for anything that carries an env name: `items` sorted
+/// (stably) by where its name goes.
+pub fn sort_by_env_order<T>(order: &[String], items: &mut [T], name: impl Fn(&T) -> &str) {
+    let ranked = order_envs(order, items.iter().map(|t| name(t).to_string()));
+    items.sort_by_key(|t| {
+        ranked
+            .iter()
+            .position(|n| n == name(t))
+            .unwrap_or(usize::MAX)
+    });
 }
 
 /// The env of `project` (for `app`, which decides `local`'s port and
@@ -792,6 +846,7 @@ pub fn resolve(
             n.push(LOCAL.into());
         }
         n.extend(envs.iter().map(|e| e.name.clone()));
+        let n = order_envs(&cfg.gitops.env_order, n);
         if n.is_empty() {
             "none: onboard it with a gitops folder".to_string()
         } else {
@@ -1122,6 +1177,13 @@ pub struct Report {
 }
 
 impl Report {
+    /// Its environments (and what changed in each) in the order they are
+    /// listed ([`order_envs`]).
+    pub fn order_envs(&mut self, order: &[String]) {
+        sort_by_env_order(order, &mut self.envs, |e| &e.name);
+        sort_by_env_order(order, &mut self.diffs, |d| &d.env);
+    }
+
     /// The report as lines for a terminal or a notice.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -1412,7 +1474,10 @@ pub fn onboard(
         report.configs = configs.len();
     }
     match read {
-        Some(read) => store_read(db, &project, &read, &layout, &env_file, &mut report)?,
+        Some(read) => {
+            store_read(db, &project, &read, &layout, &env_file, &mut report)?;
+            report.order_envs(&cfg.gitops.env_order);
+        }
         // No gitops (or a library): nothing from an earlier answer is
         // used at launch any more; the secrets stay in the store.
         None => db.clear_gitops(pid)?,
@@ -1550,6 +1615,7 @@ pub fn refresh_read(
         ..Default::default()
     };
     store_read(db, project, &read, &layout, &o.env_file, &mut report)?;
+    report.order_envs(&cfg.gitops.env_order);
     let configs = run_configs_for(project);
     db.replace_detected_configs(pid, &configs)?;
     report.configs = configs.len();
@@ -1562,6 +1628,39 @@ pub fn refresh_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn envs_are_listed_local_dit_xq1_then_the_rest_by_name_then_prod() {
+        let order = names(&crate::config::DEFAULT_ENV_ORDER);
+        assert_eq!(
+            order_envs(&order, names(&["prod", "xq1", "dit", "local", "pac"])),
+            names(&["local", "dit", "xq1", "pac", "prod"])
+        );
+        assert_eq!(
+            order_envs(&order, names(&["zz", "prod", "aa", "dit"])),
+            names(&["dit", "aa", "zz", "prod"])
+        );
+        // Each name once; an empty list keeps nothing back.
+        assert_eq!(order_envs(&order, names(&["dit", "dit"])), names(&["dit"]));
+        assert!(order_envs(&order, Vec::new()).is_empty());
+        // Another order: its names first; one it lists after prod stays
+        // after it; without prod the rest go last.
+        assert_eq!(
+            order_envs(
+                &names(&["pac", "local", "prod", "dit"]),
+                names(&["dit", "local", "xq1", "prod", "pac"])
+            ),
+            names(&["pac", "local", "xq1", "prod", "dit"])
+        );
+        assert_eq!(
+            order_envs(&names(&["xq1"]), names(&["prod", "local", "xq1"])),
+            names(&["xq1", "local", "prod"])
+        );
+    }
 
     fn var(k: &str, v: &str) -> EnvVar {
         EnvVar::new(k, v)

@@ -274,7 +274,8 @@ fn cell<'a>(g: &'a storeenv::Grid, k: &str, env: &str) -> &'a storeenv::Cell {
 fn onboarding_fills_local_and_dit_from_the_env_file_and_shows_placeholders_elsewhere() {
     let w = world();
     let g = w.grid();
-    assert_eq!(g.envs, ["local", "dit", "pac", "prod", "xq1"]);
+    // In the env order (4.1.0): local, dit, xq1, the rest, prod.
+    assert_eq!(g.envs, ["local", "dit", "xq1", "pac", "prod"]);
     // The .env's secrets: values in local and dit, origin .env.
     for env in ["local", "dit"] {
         for k in ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD"] {
@@ -306,12 +307,12 @@ fn onboarding_fills_local_and_dit_from_the_env_file_and_shows_placeholders_elsew
         [
             ("local", 1, 3),
             ("dit", 1, 3),
+            ("xq1", 3, 3),
             ("pac", 3, 3),
-            ("prod", 3, 3),
-            ("xq1", 3, 3)
+            ("prod", 3, 3)
         ]
     );
-    assert_eq!(g.missing[4].line(), "3 of 3 secrets missing for xq1");
+    assert_eq!(g.missing[2].line(), "3 of 3 secrets missing for xq1");
     // gitops values show their origin; local's come from dit.
     assert_eq!(cell(&g, "DB_HOST", "dit").origin, Some(Origin::Gitops));
     assert_eq!(cell(&g, "DB_HOST", "local").origin, Some(Origin::Derived));
@@ -854,4 +855,579 @@ fn the_cli_edits_a_gitops_project_and_a_launch_names_missing_secrets() {
     assert_eq!(out.get_output().status.code(), Some(1));
 
     assert_eq!(snapshot(&repo), before, "the project folder is untouched");
+}
+
+// ---- mass edit, one env at a time (4.1.0) ----
+
+/// The editor setting: `sh -c <script> <files> [more args]` (`$0` is
+/// the env file).
+fn set_editor(w: &World, script: String, more: &[&str]) {
+    let mut ws = w.ws.borrow_mut();
+    ws.cfg.editor.command = "sh".into();
+    let mut args = vec!["-c".to_string(), script, "{files}".to_string()];
+    args.extend(more.iter().map(|s| s.to_string()));
+    ws.cfg.editor.args = args;
+}
+
+/// `E` on `env`: the suspend job run as the shell runs it, its message
+/// fed back. The notice afterwards.
+fn edit_in_editor(w: &World, v: &mut EnvGridView, env: &str) -> String {
+    masked_frame(v, 200, 30);
+    let g = w.grid();
+    go(v, &g, &g.keys[0], env);
+    let KeyOutcome::Suspend(job) = v.on_key(key('E')) else {
+        panic!("E: expected a suspend job");
+    };
+    let msg = job();
+    v.on_msg(&msg);
+    w.ws.borrow().notice.clone().unwrap_or_default()
+}
+
+/// Issei's scratch folder for editor files is empty again.
+fn tmp_empty(w: &World) {
+    let tmp = w.ws.borrow().tmp_dir().unwrap();
+    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().flatten().collect();
+    assert!(left.is_empty(), "left in {}: {left:?}", tmp.display());
+}
+
+/// A sed edit of the file in place (same path), portable.
+fn sed(exprs: &str) -> String {
+    format!("sed {exprs} \"$0\" > \"$0.new\" && cat \"$0.new\" > \"$0\" && rm \"$0.new\"")
+}
+
+#[test]
+fn e_lists_missing_secrets_empty_and_filling_two_stores_them_edited() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    let seen = w._tmp.path().join("seen.env");
+    let mode = w._tmp.path().join("mode");
+    set_editor(
+        &w,
+        format!(
+            "cp \"$0\" '{}'; (stat -f %Lp \"$0\" 2>/dev/null || stat -c %a \"$0\") > '{}'; {}",
+            seen.display(),
+            mode.display(),
+            sed(
+                "-e 's/^WIDGET_API_TOKEN=$/WIDGET_API_TOKEN=fake-xq1-token/' -e 's/^SHARED_DB_PASSWORD=$/SHARED_DB_PASSWORD=fake-xq1-pw/'"
+            )
+        ),
+        &[],
+    );
+    let before = w.grid();
+    let xq1 = |g: &storeenv::Grid| g.missing.iter().find(|m| m.env == "xq1").unwrap().missing;
+    assert_eq!(xq1(&before), 3);
+    let notice = edit_in_editor(&w, &mut v, "xq1");
+    // The file the editor saw: every missing secret an empty line under
+    // the comment, the gitops values as they are, no secret value.
+    let text = std::fs::read_to_string(&seen).unwrap();
+    for k in ["WIDGET_API_TOKEN", "SHARED_DB_PASSWORD", "API_KEY"] {
+        assert!(
+            text.contains(&format!("# missing secret\n{k}=\n")),
+            "{k}:\n{text}"
+        );
+    }
+    assert!(text.contains("DB_HOST=db.xq1.example.test\n"), "{text}");
+    assert!(!text.contains("fake-"), "{text}");
+    assert_eq!(std::fs::read_to_string(&mode).unwrap().trim(), "600");
+    // Two filled: stored, origin edited, the missing count down by two.
+    assert_eq!(
+        notice,
+        "saved xq1: 2 changed (2 secrets filled), 0 new, 0 removed; 1 of 3 secrets missing for xq1"
+    );
+    let g = w.grid();
+    for (k, val) in [
+        ("WIDGET_API_TOKEN", "fake-xq1-token"),
+        ("SHARED_DB_PASSWORD", "fake-xq1-pw"),
+    ] {
+        let c = cell(&g, k, "xq1");
+        assert_eq!(c.value.as_deref(), Some(val), "{k}");
+        assert_eq!(c.origin, Some(Origin::Edited), "{k}");
+        assert!(c.secret && !c.needs_value, "{k}");
+    }
+    assert_eq!(xq1(&g), 1);
+    // Nothing else moved; the other envs keep their placeholders.
+    assert!(cell(&g, "WIDGET_API_TOKEN", "pac").needs_value);
+    assert_eq!(cell(&g, "DB_HOST", "xq1").origin, Some(Origin::Gitops));
+    masked_frame(&mut v, 200, 30);
+    tmp_empty(&w);
+    w.untouched();
+}
+
+#[test]
+fn e_launches_the_configured_editor_with_its_args_and_the_file_stays_in_issei_s_folder() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    let rec = w._tmp.path().join("argv");
+    // The setting's args: {files}, a literal, {root}.
+    set_editor(
+        &w,
+        format!("printf '%s\\n' \"$0\" \"$@\" > '{}'", rec.display()),
+        &["--wait", "{root}"],
+    );
+    let notice = edit_in_editor(&w, &mut v, "dit");
+    let argv: Vec<String> = std::fs::read_to_string(&rec)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    let tmp = w.ws.borrow().tmp_dir().unwrap();
+    assert_eq!(argv.len(), 3, "{argv:?}");
+    assert!(
+        Path::new(&argv[0]).starts_with(&tmp),
+        "the file is in issei's own folder: {argv:?}"
+    );
+    assert!(argv[0].ends_with(".dit.store.env"), "{argv:?}");
+    assert_eq!(argv[1], "--wait");
+    // {root} is the project root as an argument; nothing is written there.
+    assert_eq!(Path::new(&argv[2]), w.repo.as_path());
+    assert_eq!(
+        notice,
+        "saved dit: nothing changed; 1 of 3 secrets missing for dit"
+    );
+    tmp_empty(&w);
+    w.untouched();
+}
+
+#[test]
+fn an_editor_that_exits_non_zero_cancels_and_the_file_is_removed() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    // As `kludge <file>` after `:cq`: the file was changed, exit 1.
+    set_editor(
+        &w,
+        format!(
+            "{}; exit 1",
+            sed("-e 's/^WIDGET_API_TOKEN=$/WIDGET_API_TOKEN=fake-cancelled/'")
+        ),
+        &[],
+    );
+    let notice = edit_in_editor(&w, &mut v, "xq1");
+    assert!(
+        notice.starts_with("error: editor: sh exited with")
+            && notice.ends_with("(nothing changed)"),
+        "{notice}"
+    );
+    assert!(!notice.contains("fake-"), "{notice}");
+    assert!(cell(&w.grid(), "WIDGET_API_TOKEN", "xq1").needs_value);
+    tmp_empty(&w);
+    w.untouched();
+}
+
+#[test]
+fn a_file_that_does_not_parse_changes_nothing_and_names_the_line() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    set_editor(
+        &w,
+        format!(
+            "{}; printf 'fake-not-a-pair\\n' >> \"$0\"",
+            sed(
+                "-e 's/^WIDGET_API_TOKEN=$/WIDGET_API_TOKEN=fake-x/' -e 's/^DB_HOST=.*/DB_HOST=changed/'"
+            )
+        ),
+        &[],
+    );
+    let before = w.grid();
+    let notice = edit_in_editor(&w, &mut v, "xq1");
+    assert!(
+        notice.starts_with("error: nothing changed: line ") && notice.ends_with(": not KEY=value"),
+        "{notice}"
+    );
+    assert!(!notice.contains("fake-"), "{notice}");
+    assert_eq!(w.grid(), before, "nothing applied");
+    tmp_empty(&w);
+}
+
+#[test]
+fn a_removed_line_removes_the_value_and_a_removed_secret_is_a_placeholder_again() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    let g = w.grid();
+    assert_eq!(
+        cell(&g, "SHARED_DB_PASSWORD", "dit").origin,
+        Some(Origin::Dotenv)
+    );
+    assert_eq!(cell(&g, "DB_HOST", "dit").origin, Some(Origin::Gitops));
+    set_editor(
+        &w,
+        sed("-e '/^SHARED_DB_PASSWORD=/d' -e '/^DB_HOST=/d'"),
+        &[],
+    );
+    let notice = edit_in_editor(&w, &mut v, "dit");
+    assert_eq!(
+        notice,
+        "saved dit: 0 changed, 0 new, 2 removed; 2 of 3 secrets missing for dit"
+    );
+    let g = w.grid();
+    let pw = cell(&g, "SHARED_DB_PASSWORD", "dit");
+    assert!(pw.value.is_none() && pw.needs_value && pw.secret, "{pw:?}");
+    // The gitops value is blanked, origin edited: a refresh keeps it.
+    let host = cell(&g, "DB_HOST", "dit");
+    assert_eq!(
+        (host.value.as_deref(), host.origin),
+        (None, Some(Origin::Edited))
+    );
+    // The secret left masked in the file (********) kept its value.
+    assert_eq!(
+        cell(&g, "WIDGET_API_TOKEN", "dit").value.as_deref(),
+        Some("fake-token-1")
+    );
+    let p = w.project();
+    {
+        let ws = w.ws.borrow();
+        projenv::refresh(
+            &ws.db,
+            &ws.cfg,
+            &p,
+            &issei::gitops::remote::GhCli { bin: None },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        cell(&w.grid(), "DB_HOST", "dit").value,
+        None,
+        "still removed"
+    );
+    // The launch carries neither.
+    let plan = launch_env(&w, EnvName::Dev, None);
+    assert!(!plan.apps[0].env_text.contains("DB_HOST="));
+    assert!(!plan.apps[0].env_text.contains("SHARED_DB_PASSWORD="));
+    tmp_empty(&w);
+    w.untouched();
+}
+
+#[test]
+fn the_text_core_applies_an_edit_without_any_editor() {
+    use issei::storeenv::text::{self, Mode};
+    let w = world();
+    let ws = w.ws.borrow();
+    let p = w.project();
+    let app = Some(&p.apps[0]);
+    let base = text::export(&ws.db, &ws.cfg, &p, app, "xq1", true).unwrap();
+    assert!(!base.contains("fake-"));
+    let edited = base
+        .replace("API_KEY=\n", "API_KEY=fake-k\n")
+        .replace("DB_HOST=db.xq1.example.test\n", "")
+        + "BRAND_NEW=1\n";
+    let a = text::apply(
+        &ws.db,
+        &ws.cfg,
+        &p,
+        app,
+        "xq1",
+        &edited,
+        Mode::Edit { base: &base },
+    )
+    .unwrap();
+    assert_eq!(
+        (a.changed, a.filled, a.added, a.removed),
+        (1, 1, 1, 1),
+        "{}",
+        a.line()
+    );
+    let g = w.grid();
+    assert_eq!(cell(&g, "API_KEY", "xq1").value.as_deref(), Some("fake-k"));
+    assert_eq!(cell(&g, "BRAND_NEW", "xq1").value.as_deref(), Some("1"));
+    assert_eq!(cell(&g, "DB_HOST", "xq1").value, None);
+    // Applied again on the new state: nothing changes.
+    let again = text::export(&ws.db, &ws.cfg, &p, app, "xq1", true).unwrap();
+    let a = text::apply(
+        &ws.db,
+        &ws.cfg,
+        &p,
+        app,
+        "xq1",
+        &again,
+        Mode::Edit { base: &again },
+    )
+    .unwrap();
+    assert_eq!(
+        a.line(),
+        "xq1: nothing changed; 2 of 3 secrets missing for xq1"
+    );
+    // Unmasked, the file holds the secret's value as the grid shows it
+    // after `*`.
+    let open = text::export(&ws.db, &ws.cfg, &p, app, "xq1", false).unwrap();
+    assert!(open.contains("API_KEY=fake-k\n"));
+    drop(ws);
+    w.untouched();
+}
+
+/// The file `I` and `issei import` read in the tests below.
+const IMPORT: &str = "WIDGET_API_TOKEN=fake-imp-1\nDB_HOST=db.imported.example.test\nNEW_KEY=1\nSHARED_DB_PASSWORD=\n";
+const IMPORTED: &str =
+    "xq1: 2 changed (1 secret filled), 1 new, 0 removed; 2 of 3 secrets missing for xq1";
+
+#[test]
+fn i_merges_a_file_into_the_env_under_the_cursor() {
+    use issei::tui::msg::FilePickId;
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    masked_frame(&mut v, 200, 30);
+    let g = w.grid();
+    go(&mut v, &g, "DB_HOST", "xq1");
+    let KeyOutcome::Overlay(_) = v.on_key(key('I')) else {
+        panic!("I: expected the file picker");
+    };
+    let file = w._tmp.path().join("secrets.env");
+    std::fs::write(&file, IMPORT).unwrap();
+    v.on_msg(&Msg::FilePicked(FilePickId::StoreImport, file));
+    let notice = w.ws.borrow().notice.clone().unwrap_or_default();
+    assert_eq!(notice, format!("imported into {IMPORTED}"));
+    let g = w.grid();
+    assert_eq!(
+        cell(&g, "WIDGET_API_TOKEN", "xq1").origin,
+        Some(Origin::Edited)
+    );
+    assert_eq!(
+        cell(&g, "DB_HOST", "xq1").value.as_deref(),
+        Some("db.imported.example.test")
+    );
+    // A blank never clears, a key not in the file is left alone.
+    assert!(cell(&g, "SHARED_DB_PASSWORD", "xq1").needs_value);
+    assert!(cell(&g, "WIDGET_HOST", "xq1").value.is_some());
+    masked_frame(&mut v, 200, 30);
+    w.untouched();
+}
+
+#[test]
+fn the_cli_import_applies_a_file_to_a_gitops_env_the_same_way() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let repo = tmp.join("widget-api");
+    copy_dir(&fixture("node-single"), &repo);
+    std::fs::write(repo.join(".env"), DOTENV).unwrap();
+    let before = snapshot(&repo);
+    let issei = || {
+        let mut c = assert_cmd::Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    let no_secret = |out: &assert_cmd::assert::Assert| {
+        let o = out.get_output();
+        let s = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(!s.contains("fake-"), "a secret was printed: {s}");
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("fake-"));
+        s
+    };
+    issei()
+        .args(["onboard"])
+        .arg(&repo)
+        .args(["--gitops"])
+        .arg(fixture("gitops/widget-api"))
+        .args(["--no-github"])
+        .write_stdin("")
+        .assert()
+        .success();
+    let file = tmp.join("secrets.env");
+    std::fs::write(&file, IMPORT).unwrap();
+    let out = issei()
+        .args(["import", "widget-api", "web", "--env", "xq1"])
+        .arg(&file)
+        .assert()
+        .success();
+    assert_eq!(no_secret(&out).trim(), format!("widget-api/web {IMPORTED}"));
+    // The value went in (checked, not printed).
+    let out = issei()
+        .args([
+            "env",
+            "show",
+            "widget-api",
+            "--env",
+            "xq1",
+            "--reveal",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(rows.iter().any(|r| r["key"] == "WIDGET_API_TOKEN"
+        && r["value"] == "fake-imp-1"
+        && r["origin"] == "edited"));
+    // From stdin; a bad line: exit 1, the line named, nothing changed.
+    let out = issei()
+        .args(["import", "widget-api", "web", "--env", "xq1", "-"])
+        .write_stdin("API_KEY=fake-k\nfake-oops\n")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    no_secret(&out);
+    let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(
+        err.contains("nothing changed: line 2: not KEY=value"),
+        "{err}"
+    );
+    let out = issei()
+        .args(["env", "show", "widget-api", "--env", "xq1", "--json"])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let k = rows.iter().find(|r| r["key"] == "API_KEY").unwrap();
+    assert_eq!(k["needs_value"], true, "API_KEY was not stored");
+    // An env the project does not have: a usage error, exit 2.
+    let out = issei()
+        .args(["import", "widget-api", "web", "--env", "staging"])
+        .arg(&file)
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+    assert_eq!(snapshot(&repo), before, "the project folder is untouched");
+}
+
+#[test]
+fn s_sets_one_key_in_one_env_across_apps() {
+    use issei::tui::msg::PickId;
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    masked_frame(&mut v, 200, 30);
+    let KeyOutcome::Overlay(_) = v.on_key(key('S')) else {
+        panic!("S: expected the key prompt");
+    };
+    let key_name = "WIDGET_API_TOKEN".to_string();
+    v.on_msg(&Msg::Prompt(
+        PromptId::StoreSetAcrossKey,
+        Some(key_name.clone()),
+    ));
+    assert!(v.take_overlay().is_some(), "the value prompt");
+    v.on_msg(&Msg::Prompt(
+        PromptId::StoreSetAcrossValue {
+            key: key_name.clone(),
+        },
+        Some("fake-across".into()),
+    ));
+    assert!(v.take_overlay().is_some(), "the env prompt");
+    v.on_msg(&Msg::Prompt(
+        PromptId::StoreSetAcrossEnv {
+            key: key_name.clone(),
+            value: "fake-across".into(),
+        },
+        Some("xq1".into()),
+    ));
+    assert!(v.take_overlay().is_some(), "the apps picker");
+    let p = w.project();
+    let target = (p.id.unwrap(), p.apps[0].id.unwrap());
+    let pick = |env: &str| {
+        Msg::Picked(
+            PickId::StoreSetAcross {
+                key: key_name.clone(),
+                value: "fake-across".into(),
+                env: env.into(),
+                targets: vec![target],
+            },
+            Some(vec![0]),
+        )
+    };
+    v.on_msg(&pick("xq1"));
+    let notice = w.ws.borrow().notice.clone().unwrap_or_default();
+    assert_eq!(
+        notice,
+        "set WIDGET_API_TOKEN in 1 place(s): widget-api (xq1)"
+    );
+    let g = w.grid();
+    assert_eq!(
+        cell(&g, "WIDGET_API_TOKEN", "xq1").value.as_deref(),
+        Some("fake-across")
+    );
+    assert!(
+        cell(&g, "WIDGET_API_TOKEN", "pac").needs_value,
+        "one env only"
+    );
+    // An env the project does not have: skipped, said.
+    v.on_msg(&pick("staging"));
+    let notice = w.ws.borrow().notice.clone().unwrap_or_default();
+    assert!(
+        notice.starts_with(
+            "set WIDGET_API_TOKEN in 0 place(s); skipped: `widget-api` has no `staging`"
+        ),
+        "{notice}"
+    );
+    masked_frame(&mut v, 200, 30);
+    w.untouched();
+}
+
+#[test]
+fn the_store_env_tab_lists_the_mass_edit_keys_and_no_all_envs_file() {
+    let w = world();
+    let (mut v, _bus) = env_grid(&w);
+    let text = masked_frame(&mut v, 220, 30);
+    assert!(
+        text.contains("E env in editor · I import · S set across apps"),
+        "{text}"
+    );
+    let hints: Vec<&str> = v.hints().iter().map(|(k, _)| *k).collect();
+    for k in ["E", "I", "S"] {
+        assert!(hints.contains(&k), "{hints:?}");
+    }
+    assert!(!hints.contains(&"A"), "one env at a time: {hints:?}");
+    let KeyOutcome::Consumed = v.on_key(key('A')) else {
+        panic!("A is not a suspend here");
+    };
+    tmp_empty(&w);
+}
+
+// ---- env order (4.1.0) ----
+
+#[test]
+fn the_grid_lists_envs_local_dit_xq1_then_the_rest_then_prod() {
+    let w = world();
+    // Stored as prod, xq1, pac (one the order does not name), dit.
+    {
+        let ws = w.ws.borrow();
+        ws.db
+            .conn()
+            .execute(
+                "UPDATE project_envs SET position = CASE env
+                     WHEN 'prod' THEN 0 WHEN 'xq1' THEN 1 WHEN 'pac' THEN 2 WHEN 'dit' THEN 3 END
+                 WHERE project_id = ?1",
+                [w.pid()],
+            )
+            .unwrap();
+    }
+    assert_eq!(w.grid().envs, ["local", "dit", "xq1", "pac", "prod"]);
+    // On screen, in that order.
+    let (mut v, _bus) = env_grid(&w);
+    let text = masked_frame(&mut v, 200, 30);
+    let header = text
+        .lines()
+        .find(|l| l.contains("origin ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    let at = |e: &str| {
+        header
+            .find(&format!(" {e} "))
+            .unwrap_or_else(|| panic!("{e}: {header}"))
+    };
+    assert!(
+        at("dit") < at("xq1") && at("xq1") < at("pac") && at("pac") < at("prod"),
+        "{header}"
+    );
+    // `env show --json` (an array Pluck reads) keeps the store's order.
+    let ws = w.ws.borrow();
+    let p = w.project();
+    let rows = storeenv::rows(&ws.db, &ws.cfg, &p, None, None, false).unwrap();
+    let mut seen: Vec<&str> = Vec::new();
+    for r in &rows {
+        if !seen.contains(&r.env.as_str()) {
+            seen.push(&r.env);
+        }
+    }
+    assert_eq!(seen, ["local", "prod", "xq1", "pac", "dit"]);
+}
+
+#[test]
+fn the_env_order_setting_overrides_the_default() {
+    let w = world();
+    let f = issei::tui::views::settings::field("gitops-env-order").unwrap();
+    {
+        let mut ws = w.ws.borrow_mut();
+        assert_eq!((f.get)(&ws.cfg), "local, dit, xq1, prod");
+        (f.set)(&mut ws.cfg, "xq1, pac, local, dit, prod").unwrap();
+    }
+    assert_eq!(w.grid().envs, ["xq1", "pac", "local", "dit", "prod"]);
+    // A shorter list: the rest before prod, by name.
+    (f.set)(&mut w.ws.borrow_mut().cfg, "prod").unwrap();
+    assert_eq!(w.grid().envs, ["dit", "local", "pac", "xq1", "prod"]);
+    // Emptied: the default again.
+    (f.set)(&mut w.ws.borrow_mut().cfg, " ").unwrap();
+    assert_eq!(w.grid().envs, ["local", "dit", "xq1", "pac", "prod"]);
 }
