@@ -58,6 +58,27 @@ pub struct AppRun {
     /// start shows under issei's reason. Raw: [`mask_secrets`] before
     /// showing.
     pub tail: VecDeque<String>,
+    /// Where its debugger can be attached from, once it listens: the
+    /// project root and the folder it runs in (`debug_ready`).
+    pub debug_at: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl AppRun {
+    /// What an editor attaches to, once its debugger listens.
+    pub fn attach_target(&self) -> Option<crate::debug::attach::Target> {
+        let (_, cwd) = self.debug_at.as_ref()?;
+        Some(crate::debug::attach::Target {
+            app_id: self.app_id.clone(),
+            adapter: self.adapter?,
+            port: if self.adapter == Some(DebugKind::Lldb) {
+                None
+            } else {
+                self.debug_port
+            },
+            pid: self.pid.unwrap_or(0),
+            cwd: cwd.clone(),
+        })
+    }
 }
 
 /// How many of an app's own last output lines a failure shows (the TUI
@@ -113,6 +134,9 @@ pub struct RunState {
     pub last_reason: Option<String>,
     /// A failed run whose teardown has completed.
     pub stopped_after_failure: bool,
+    /// The project roots the editor was opened on for this debug run
+    /// (*open editor on debug*: once per project).
+    pub editor_opened: Vec<std::path::PathBuf>,
 }
 
 impl RunState {
@@ -129,6 +153,7 @@ impl RunState {
             launch_json: None,
             last_reason: None,
             stopped_after_failure: false,
+            editor_opened: Vec::new(),
         }
     }
 
@@ -168,6 +193,7 @@ impl RunState {
                         ready_at: None,
                         adapter: s.adapter,
                         tail: VecDeque::new(),
+                        debug_at: None,
                     })
                     .collect();
             }
@@ -272,6 +298,8 @@ impl RunState {
                 adapter,
                 port,
                 pid,
+                root,
+                cwd,
                 ..
             } => {
                 self.push_log(
@@ -279,6 +307,25 @@ impl RunState {
                     tracing::Level::INFO,
                     debug_line(*adapter, *port, *pid),
                 );
+                let mut line = None;
+                if let Some(a) = self.app_mut(app_id) {
+                    a.debug_at = Some((root.clone(), cwd.clone()));
+                    if a.pid.is_none() && *pid > 0 {
+                        a.pid = Some(*pid);
+                    }
+                    line = a
+                        .attach_target()
+                        .and_then(|t| crate::debug::attach::one_line(&t));
+                }
+                // For an editor you attach from: the configuration to
+                // paste (`C` copies every ready app's).
+                if let Some(l) = line {
+                    self.push_log(
+                        app_id,
+                        tracing::Level::INFO,
+                        format!("attach config (VS Code launch.json, C copies it): {l}"),
+                    );
+                }
             }
             RunEvent::DebugFailed {
                 app_id,

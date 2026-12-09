@@ -2,6 +2,7 @@
 //! run until quit.
 
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 use tracing_subscriber::prelude::*;
 
@@ -33,7 +34,156 @@ pub fn push_layout(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>, layout: 
     }
 }
 
+/// The signal that asked the TUI to stop (SIGHUP: the terminal went
+/// away; SIGTERM: a kill), 0 for none. The handler only stores it, the
+/// one thing a handler may safely do; the loop reads it (at most a tick
+/// later, or at once when the signal interrupts its wait) and returns,
+/// and [`run_tui`] tears down as a quit does.
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_stop_signal(sig: nix::libc::c_int) {
+    STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+/// Set once the controlling terminal hung up with no signal to say so
+/// (a pty whose master closed without a SIGHUP: a multiplexer's pane
+/// gone, a CLOCAL line). Without this check the input reader sees EOF
+/// forever and the loop spins with every app still running.
+static TTY_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether stdin was a terminal when the TUI started (only then is a
+/// hang-up on it the terminal's loss).
+static TTY_WATCHED: AtomicBool = AtomicBool::new(false);
+
+fn stop_requested() -> bool {
+    if STOP_SIGNAL.load(Ordering::SeqCst) != 0 || TTY_GONE.load(Ordering::SeqCst) {
+        return true;
+    }
+    if TTY_WATCHED.load(Ordering::Relaxed) && terminal_hung_up() {
+        TTY_GONE.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// stdin's terminal reports a hang-up or an error (`poll`, no wait).
+fn terminal_hung_up() -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::empty())];
+    match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(_) => fds[0]
+            .revents()
+            .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR)),
+        Err(_) => false,
+    }
+}
+
+/// SIGHUP and SIGTERM set [`STOP_SIGNAL`] instead of ending the process
+/// with every app still running and every `.env` still replaced. No
+/// `SA_RESTART`: a blocked wait returns at once. A second signal during
+/// the teardown changes nothing (the teardown is already going).
+fn install_stop_signals() {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+    use std::io::IsTerminal;
+    TTY_WATCHED.store(std::io::stdin().is_terminal(), Ordering::Relaxed);
+    let act = SigAction::new(
+        SigHandler::Handler(on_stop_signal),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    for sig in [Signal::SIGHUP, Signal::SIGTERM] {
+        // SAFETY: the handler only stores into an atomic.
+        if let Err(e) = unsafe { sigaction(sig, &act) } {
+            tracing::warn!("{sig}: no handler ({e}); it would end issei without a teardown");
+        }
+    }
+}
+
+/// Who tears down: nobody yet, the UI thread (its loop came back), the
+/// watcher (it did not, in time).
+static TEARDOWN: AtomicU8 = AtomicU8::new(0);
+const BY_UI: u8 = 1;
+const BY_WATCHER: u8 = 2;
+
+fn claim_teardown(who: u8) -> bool {
+    TEARDOWN
+        .compare_exchange(0, who, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+fn stop_reason() -> Option<&'static str> {
+    match STOP_SIGNAL.load(Ordering::SeqCst) {
+        nix::libc::SIGHUP => Some("SIGHUP (the terminal went away)"),
+        nix::libc::SIGTERM => Some("SIGTERM"),
+        _ if TTY_GONE.load(Ordering::SeqCst) => Some("the terminal hung up"),
+        _ => None,
+    }
+}
+
+/// How long the UI thread has, after a stop, to come back and tear down
+/// itself (its loop looks at least once a tick, 250 ms).
+const UI_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// A thread that, once a stop is asked ([`stop_requested`]) and the UI
+/// thread has not started the teardown within [`UI_GRACE`], does it:
+/// the supervisor stops every app (the same grace as `x` and the CLI)
+/// and puts every `.env` back, journalled as any stop is; the terminal
+/// is handed back where there still is one; the process exits 0. The UI
+/// thread is left where it is (stuck in a read, or an editor).
+fn spawn_stop_watcher(sup: crate::launch::Supervisor, rt: tokio::runtime::Handle, grace_secs: u64) {
+    let spawned = std::thread::Builder::new()
+        .name("issei-stop-watch".into())
+        .spawn(move || {
+            let mut since: Option<std::time::Instant> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if TEARDOWN.load(Ordering::SeqCst) != 0 {
+                    return;
+                }
+                if !stop_requested() {
+                    continue;
+                }
+                let at = *since.get_or_insert_with(std::time::Instant::now);
+                if at.elapsed() < UI_GRACE || !claim_teardown(BY_WATCHER) {
+                    continue;
+                }
+                tracing::warn!(
+                    "{}: the screen did not answer; stopping every app and putting every .env back",
+                    stop_reason().unwrap_or("stop")
+                );
+                let ack = sup.shutdown();
+                let wait = std::time::Duration::from_secs(grace_secs + 3);
+                let _ = rt.block_on(async { tokio::time::timeout(wait, ack).await });
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::event::DisableBracketedPaste,
+                    crossterm::terminal::LeaveAlternateScreen
+                );
+                let _ = crossterm::terminal::disable_raw_mode();
+                std::process::exit(0);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("no stop watcher ({e}): a stuck screen would not tear down on a signal");
+    }
+}
+
+/// Run `ui`, then `teardown`, whatever `ui` did: returned, failed (the
+/// terminal gone mid-draw or mid-read), or panicked; a panic goes on
+/// after the teardown.
+pub fn run_then_teardown<T>(ui: impl FnOnce() -> T, teardown: impl FnOnce()) -> T {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ui));
+    teardown();
+    match out {
+        Ok(v) => v,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
 pub fn run_tui(flag: Option<Layout>) -> anyhow::Result<()> {
+    install_stop_signals();
     let bus: EventBus<Msg> = EventBus::new();
     let file_layer = file_log_layer();
     tracing_subscriber::registry()
@@ -100,23 +250,55 @@ pub fn run_tui(flag: Option<Layout>) -> anyhow::Result<()> {
             |yes| Some(crate::tui::msg::Msg::Confirm(crate::tui::msg::ConfirmId::RestoreBackups, yes)),
         )));
     }
-    let result = crate::tui::run(
-        app,
-        RunOpts {
-            title: "issei",
-            confirm_quit: false,
-            ..RunOpts::default()
-        },
-    );
-    // Stop anything still running and put every `.env` back before exit.
-    let (engine, grace) = {
-        let mut w = ws.borrow_mut();
-        (w.engine.take(), w.cfg.timeouts.term_grace_secs)
-    };
-    if let Some(e) = engine {
-        e.shutdown(std::time::Duration::from_secs(grace + 3));
+    // The UI thread may not come back to see a stop (crossterm's reader
+    // spins forever on a terminal that hung up; an editor `E` runs in the
+    // foreground): a watcher does the teardown then.
+    if let Some(e) = &ws.borrow().engine {
+        let (sup, rt) = e.teardown_handle();
+        let grace = ws.borrow().cfg.timeouts.term_grace_secs;
+        spawn_stop_watcher(sup, rt, grace);
     }
+    // Stop anything still running and put every `.env` back before exit,
+    // on every way out: `q`, SIGHUP / SIGTERM, the terminal lost (the
+    // loop's draw or read fails), a panic on the UI thread.
+    let teardown = || {
+        if !claim_teardown(BY_UI) {
+            // The watcher has it and ends the process when done.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        if let Some(why) = stop_reason() {
+            tracing::warn!("{why}: stopping every app and putting every .env back");
+        }
+        let (engine, grace) = match ws.try_borrow_mut() {
+            Ok(mut w) => (w.engine.take(), w.cfg.timeouts.term_grace_secs),
+            Err(_) => (None, 0),
+        };
+        if let Some(e) = engine {
+            e.shutdown(std::time::Duration::from_secs(grace + 3));
+        }
+    };
+    let result = run_then_teardown(
+        || {
+            crate::tui::run(
+                app,
+                RunOpts {
+                    title: "issei",
+                    confirm_quit: false,
+                    stop: Some(stop_requested),
+                    ..RunOpts::default()
+                },
+            )
+        },
+        teardown,
+    );
     drop(ws);
+    // Ended by a signal: the work is done; the loop's own error (a dead
+    // terminal's EIO) is not news.
+    if stop_requested() {
+        return Ok(());
+    }
     result
 }
 
@@ -216,4 +398,32 @@ where
             .with_ansi(false)
             .with_filter(filter),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic on the UI thread still tears down, then goes on as the
+    /// panic it was; a return and an error tear down once too.
+    #[test]
+    fn the_teardown_runs_after_a_return_an_error_and_a_panic() {
+        let ran = std::cell::Cell::new(0);
+        assert_eq!(run_then_teardown(|| 7, || ran.set(ran.get() + 1)), 7);
+        let err: anyhow::Result<()> = run_then_teardown(
+            || Err(anyhow::anyhow!("tty gone")),
+            || ran.set(ran.get() + 1),
+        );
+        assert!(err.is_err());
+        assert_eq!(ran.get(), 2);
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_then_teardown(|| -> u8 { panic!("ui thread") }, || ran.set(ran.get() + 1))
+        }));
+        std::panic::set_hook(hook);
+        assert_eq!(ran.get(), 3);
+        let p = out.expect_err("the panic goes on");
+        assert_eq!(p.downcast_ref::<&str>(), Some(&"ui thread"));
+    }
 }

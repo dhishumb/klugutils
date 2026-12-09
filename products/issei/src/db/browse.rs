@@ -144,7 +144,7 @@ pub fn mask_pairs(s: &str) -> String {
             out.push(',');
         }
         match part.split_once('=') {
-            Some((k, v)) if !v.trim().is_empty() && crate::envfile::is_secret_key(k.trim()) => {
+            Some((k, v)) if !v.trim().is_empty() && crate::envfile::is_secret_pair(k.trim(), v) => {
                 out.push_str(k);
                 out.push('=');
                 out.push_str(MASK);
@@ -232,7 +232,8 @@ mod tests {
                 "project_env_vars",
                 "master_env",
                 "master_env_projects",
-                "run_configs"
+                "run_configs",
+                "project_key_marks"
             ]
         );
         assert_eq!(t[0], ("settings".into(), 2));

@@ -169,6 +169,13 @@ impl Engine {
 
     /// Tear down any run (restoring `.env` files) and stop the runtime.
     /// Blocks for at most `timeout`.
+    /// A way to tear the launches down from another thread (the TUI's
+    /// stop watcher, when the UI thread cannot come back to do it): the
+    /// supervisor's handle and the runtime it runs on.
+    pub fn teardown_handle(&self) -> (Supervisor, tokio::runtime::Handle) {
+        (self.sup.clone(), self.rt.handle().clone())
+    }
+
     pub fn shutdown(self, timeout: Duration) {
         let ack = self.sup.shutdown();
         let _ = self

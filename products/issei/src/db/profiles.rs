@@ -339,7 +339,8 @@ mod tests {
         .unwrap();
         db.conn()
             .execute_batch(&format!(
-                "ALTER TABLE profiles DROP COLUMN is_default; {} PRAGMA user_version = 10;",
+                "{} ALTER TABLE profiles DROP COLUMN is_default; {} PRAGMA user_version = 10;",
+                super::super::tests::UNDO_V15,
                 super::super::tests::UNDO_V12
             ))
             .unwrap();

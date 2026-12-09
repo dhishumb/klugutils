@@ -858,12 +858,15 @@ fn an_oddly_named_env_file_is_found_chosen_and_read_for_secrets() {
     let (p, r) = onboard(&w, &root, with_gitops(fixture("gitops/widget-api")));
     let pid = p.id.unwrap();
     assert_eq!(r.env_file, ".env.development (the first found)");
+    // Its keys: the token a secret by name, the other a plain value.
     assert!(
-        r.secrets_added.contains(&"WIDGET_ONLY_DEV".to_string()),
+        r.secrets_added.contains(&"WIDGET_API_TOKEN".to_string()),
         "{:?}",
         r.secrets_added
     );
+    assert_eq!(r.plain_added, vec!["WIDGET_ONLY_DEV".to_string()]);
     assert!(!r.secrets_added.contains(&"WIDGET_FROM_CONFIG".to_string()));
+    assert!(!r.plain_added.contains(&"WIDGET_FROM_CONFIG".to_string()));
     for l in r.lines() {
         no_secret_in(&l);
     }
@@ -879,7 +882,8 @@ fn an_oddly_named_env_file_is_found_chosen_and_read_for_secrets() {
     )
     .unwrap();
     assert_eq!(r.env_file, "config/local.env");
-    assert_eq!(r.secrets_added, vec!["WIDGET_FROM_CONFIG".to_string()]);
+    assert!(r.secrets_added.is_empty(), "{:?}", r.secrets_added);
+    assert_eq!(r.plain_added, vec!["WIDGET_FROM_CONFIG".to_string()]);
     let o = w.db.onboarding(pid).unwrap().unwrap();
     assert_eq!(
         o.env_file,

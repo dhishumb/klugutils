@@ -92,7 +92,8 @@ impl AppLaunch {
         self.env
             .iter()
             .filter(|(k, v)| {
-                !v.is_empty() && (self.secret_keys.contains(k) || crate::envfile::is_secret_key(k))
+                !v.is_empty()
+                    && (self.secret_keys.contains(k) || crate::envfile::is_secret_pair(k, v))
             })
             .map(|(_, v)| v.clone())
             .collect()
@@ -700,7 +701,7 @@ fn build_app(
     let _ = cfg;
     let secret_keys: Vec<String> = vars
         .iter()
-        .filter(|v| v.secret || crate::envfile::is_secret_key(&v.key))
+        .filter(|v| v.secret || crate::envfile::is_secret_pair(&v.key, &v.value))
         .map(|v| v.key.clone())
         .collect();
     Ok(AppLaunch {

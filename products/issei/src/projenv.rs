@@ -4,10 +4,13 @@
 //!
 //! - gitops gives the non-secret values of each environment (`dit`,
 //!   `pac`, `prod`, … whatever folders there are; see [`crate::gitops`]).
-//! - Secrets are the keys the project's `.env` has and no environment
-//!   in gitops has; their values come from that `.env`, are stored once
-//!   for every environment (env `*`) flagged secret, and are never
-//!   written over by a refresh (the store is where they live now).
+//! - The keys the project's `.env` has and no environment in gitops has
+//!   are stored for the lower envs (`local`, `dit`) from that `.env`,
+//!   and never written over by a refresh (the store is where they live
+//!   now). Since 4.2.0 such a key is a secret only when its name (or a
+//!   URL with a password as its value) says so; any other is a plain
+//!   value (`PORT`). The owner flips a key either way (`#`, `issei env
+//!   mark`), and that mark wins over the rule and every later import.
 //! - `local` is not stored: it is the dev environment (`dit`, the
 //!   *gitops: dev env* setting) with the app's own host keys set to
 //!   `localhost` and its port key to the app's local port, worked out
@@ -507,31 +510,44 @@ pub fn env_file_answer(root: &Path, typed: &str) -> Result<EnvFile, String> {
     ))
 }
 
-/// The secrets in `files`: keys that no gitops environment has, with a
-/// value (blank = unset, nothing to keep). The first file to have a key
-/// wins. Notes name files and counts, never values.
-pub fn deduce_secrets(
+/// The keys in `files` that no gitops environment has, with a value
+/// (blank = unset, nothing to keep), each with whether it is a secret:
+/// only when its name, or its value (a URL with a password), says so
+/// ([`crate::envfile::is_secret_pair`]); any other is a plain value
+/// (`PORT`). The owner's mark of a key wins over this when stored
+/// ([`Db::add_env_file_values`]). The first file to have a key wins.
+/// Notes name files and counts, never values.
+pub fn env_file_keys(
     files: &[PathBuf],
     gitops_keys: &BTreeSet<String>,
-) -> (Vec<(String, String)>, Vec<String>) {
-    let mut out: Vec<(String, String)> = Vec::new();
+) -> (Vec<(String, String, bool)>, Vec<String>) {
+    let mut out: Vec<(String, String, bool)> = Vec::new();
     let mut notes = Vec::new();
     for f in files {
         let Ok(text) = std::fs::read_to_string(f) else {
-            notes.push(format!("{}: not readable; no secrets from it", f.display()));
+            notes.push(format!("{}: not readable; nothing from it", f.display()));
             continue;
         };
         let doc = EnvDoc::parse(&text);
-        let mut n = 0;
+        let (mut secrets, mut plain) = (0, 0);
         for (k, v) in doc.pairs() {
-            if gitops_keys.contains(&k) || v.is_empty() || out.iter().any(|(x, _)| *x == k) {
+            if gitops_keys.contains(&k) || v.is_empty() || out.iter().any(|(x, _, _)| *x == k) {
                 continue;
             }
-            out.push((k, v));
-            n += 1;
+            let secret = crate::envfile::is_secret_pair(&k, &v);
+            if secret {
+                secrets += 1;
+            } else {
+                plain += 1;
+            }
+            out.push((k, v, secret));
         }
-        if n > 0 {
-            notes.push(format!("{}: {n} secret(s) not in gitops", f.display()));
+        if secrets + plain > 0 {
+            notes.push(format!(
+                "{}: {} key(s) not in gitops ({secrets} secret, {plain} plain)",
+                f.display(),
+                secrets + plain
+            ));
         }
     }
     (out, notes)
@@ -624,20 +640,27 @@ pub fn own_host_keys(port_key: Option<&str>) -> Vec<String> {
 /// The keys that hold an app's own port in `vars`: the app's port key
 /// when it is there, and the one issei's detection
 /// (`detect::ports::port_key_from_keys`, which skips dependencies such
-/// as `DB_PORT`) picks from the non-secret (gitops) keys.
-pub fn own_port_keys(vars: &[EnvVar], app: Option<&App>) -> Vec<String> {
+/// as `DB_PORT`) picks from the non-secret keys gitops gives the dev env
+/// (`shared`: the deployed config names the port the app listens on);
+/// only when gitops names none, from every non-secret key. So a `PORT`
+/// only the project's env file has (a plain value since 4.2.0) never
+/// hides gitops's own port key (`SVC_PORT`).
+pub fn own_port_keys(vars: &[EnvVar], shared: &BTreeSet<String>, app: Option<&App>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(k) = app.and_then(|a| a.port_key.clone())
         && vars.iter().any(|v| v.key == k)
     {
         out.push(k);
     }
-    let plain: Vec<&str> = vars
-        .iter()
-        .filter(|v| !v.secret)
-        .map(|v| v.key.as_str())
-        .collect();
-    if let Some(k) = crate::detect::ports::port_key_from_keys(&plain)
+    let plain = |only_shared: bool| -> Vec<&str> {
+        vars.iter()
+            .filter(|v| !v.secret && (!only_shared || shared.contains(&v.key)))
+            .map(|v| v.key.as_str())
+            .collect()
+    };
+    let detected = crate::detect::ports::port_key_from_keys(&plain(true))
+        .or_else(|| crate::detect::ports::port_key_from_keys(&plain(false)));
+    if let Some(k) = detected
         && !out.contains(&k)
     {
         out.push(k);
@@ -650,10 +673,15 @@ pub fn own_port_keys(vars: &[EnvVar], app: Option<&App>) -> Vec<String> {
 /// `localhost` and its port keys ([`own_port_keys`]) are the app's port
 /// (its *default port*: the one its sample or `.env` gave; without one
 /// the dev value stays). Without an app only the generic host keys
-/// change. Returns the values and the keys that were changed.
-pub fn derive_local(dev: &[EnvVar], app: Option<&App>) -> (Vec<EnvVar>, Vec<String>) {
+/// change. `shared`: the keys gitops gives the dev env (see
+/// [`own_port_keys`]). Returns the values and the keys that were changed.
+pub fn derive_local(
+    dev: &[EnvVar],
+    shared: &BTreeSet<String>,
+    app: Option<&App>,
+) -> (Vec<EnvVar>, Vec<String>) {
     let ports = if app.is_some() {
-        own_port_keys(dev, app)
+        own_port_keys(dev, shared, app)
     } else {
         Vec::new()
     };
@@ -725,20 +753,33 @@ fn meta_of(s: &StoredVar) -> Meta {
 /// The secret keys known for `app` of a project, in order: every key a
 /// stored value of the project marks secret (any env), then the app's
 /// own secret keys (its sample's, its env file's: the per-app values)
-/// the project's store has no value of at all. An env with no value for
-/// one shows it as a placeholder.
+/// the project's store has no value of at all. The owner's marks
+/// ([`Db::mark_project_key`]) decide over both: a key marked secret is
+/// one even with no value anywhere, a key marked plain never is. An env
+/// with no value for one shows it as a placeholder.
 pub fn known_secrets(db: &Db, project_id: i64, app: Option<&App>) -> anyhow::Result<Vec<String>> {
     let all = db.project_env_all(project_id)?;
+    let marks = db.key_marks(project_id)?;
+    let plain = |k: &str| marks.get(k) == Some(&false);
     let mut out: Vec<String> = Vec::new();
     for s in all.iter().filter(|s| s.secret) {
-        if !out.contains(&s.key) {
+        if !out.contains(&s.key) && !plain(&s.key) {
             out.push(s.key.clone());
+        }
+    }
+    for (k, _) in marks.iter().filter(|(_, s)| **s) {
+        if !out.contains(k) {
+            out.push(k.clone());
         }
     }
     if let Some(id) = app.and_then(|a| a.id) {
         for env in EnvName::ALL {
             for v in db.env_list(id, env)? {
-                if v.secret && !out.contains(&v.key) && !all.iter().any(|s| s.key == v.key) {
+                if v.secret
+                    && !out.contains(&v.key)
+                    && !plain(&v.key)
+                    && !all.iter().any(|s| s.key == v.key)
+                {
                     out.push(v.key);
                 }
             }
@@ -872,7 +913,13 @@ pub fn resolve(
     }
     let mut vars: Vec<EnvVar> = Vec::new();
     let mut meta = std::collections::BTreeMap::new();
+    // The keys gitops gives the source env: where `local`'s port key is
+    // detected ([`own_port_keys`]).
+    let mut shared: BTreeSet<String> = BTreeSet::new();
     for s in db.project_env_vars(pid, source)? {
+        if s.gitops_value.is_some() {
+            shared.insert(s.key.clone());
+        }
         meta.insert(s.key.clone(), meta_of(&s));
         vars.push(to_var(s));
     }
@@ -892,7 +939,7 @@ pub fn resolve(
     }
     let mut changed = Vec::new();
     if local {
-        let (derived, ch) = derive_local(&vars, app);
+        let (derived, ch) = derive_local(&vars, &shared, app);
         vars = derived;
         changed = ch;
         for m in meta.values_mut() {
@@ -1163,7 +1210,11 @@ pub struct Report {
     pub imported: RefreshCounts,
     /// Secret keys added this time.
     pub secrets_added: Vec<String>,
+    /// The env file's secret keys in the store.
     pub secrets_total: usize,
+    /// Keys from the env file added this time as plain values: their
+    /// names do not say secret (added in 4.2.0).
+    pub plain_added: Vec<String>,
     /// Keys from the env file that gitops now has too (the store's
     /// value is kept).
     pub shadowed: Vec<String>,
@@ -1285,6 +1336,12 @@ impl Report {
                     )
                 }
             ));
+            if !self.plain_added.is_empty() {
+                out.push(format!(
+                    "  plain values from the env file: {} (not secret by name; # in the Env tab or issei env mark --secret makes one a secret)",
+                    self.plain_added.join(", ")
+                ));
+            }
         }
         if !self.shadowed.is_empty() {
             out.push(format!(
@@ -1502,22 +1559,25 @@ fn store_read(
     report.notes.extend(read.notes.iter().cloned());
     let keys = read.all_keys();
     let files = dotenv_files(&project.root, &project.apps, env_file);
-    let (secrets, notes) = deduce_secrets(&files, &keys);
+    let (from_file, notes) = env_file_keys(&files, &keys);
     report.notes.extend(notes);
     // The env file's values are the lower envs' (`local`, `dit`); every
-    // other env shows its keys as placeholders to fill by hand.
+    // other env shows its secrets as placeholders to fill by hand, and
+    // has no value of its plain keys (nothing missing).
     let lower = lower_envs(&db.project_envs(pid)?, &layout.dev_env);
-    if lower.is_empty() && !secrets.is_empty() {
+    if lower.is_empty() && !from_file.is_empty() {
         report.notes.push(format!(
-            "no `{LOCAL}` or `{DIT}` environment: the env file's secrets are kept for every environment, as before (name the dev env with --dev-env)"
+            "no `{LOCAL}` or `{DIT}` environment: the env file's values are kept for every environment, as before (name the dev env with --dev-env)"
         ));
     }
-    report.secrets_added = db.add_secrets(pid, &secrets, &lower)?;
+    let (secrets, plain) = db.add_env_file_values(pid, &from_file, &lower)?;
+    report.secrets_added = secrets;
+    report.plain_added = plain;
     let stored = db.project_env_all(pid)?;
     let mut total: Vec<&str> = Vec::new();
     let mut shadowed: Vec<String> = Vec::new();
     for s in stored.iter().filter(|s| s.origin == "dotenv") {
-        if !total.contains(&s.key.as_str()) {
+        if s.secret && !total.contains(&s.key.as_str()) {
             total.push(&s.key);
         }
         let gitops_has = if s.env == ALL_ENVS {
@@ -1697,7 +1757,9 @@ mod tests {
         let mut app = App::new("svc", ".", crate::model::AppKind::Node);
         app.port_key = Some("PORT".into()); // not in dev: detection picks SVC_PORT
         app.default_port = Some(4100);
-        let (local, changed) = derive_local(&dev, Some(&app));
+        // Every dev key here is gitops's.
+        let shared: BTreeSet<String> = dev.iter().map(|v| v.key.clone()).collect();
+        let (local, changed) = derive_local(&dev, &shared, Some(&app));
         let get = |k: &str| local.iter().find(|v| v.key == k).unwrap().value.clone();
         assert_eq!(get("SVC_PORT"), "4100");
         assert_eq!(get("SVC_HOST"), "localhost");
@@ -1711,35 +1773,67 @@ mod tests {
         // No app: only the generic host keys.
         let mut with_host = dev.clone();
         with_host.push(var("HOST", "0.0.0.0"));
-        let (local, changed) = derive_local(&with_host, None);
+        let (local, changed) = derive_local(&with_host, &shared, None);
         assert_eq!(local[0].value, "3017");
         assert_eq!(local[1].value, "svc.dit.example.test");
         assert_eq!(changed, vec!["HOST"]);
-        // A PORT only the .env had (a secret) does not hide the gitops
-        // port key: both are the app's.
-        let mut with_secret_port = dev.clone();
-        let mut p = var("PORT", "9999");
-        p.secret = true;
-        with_secret_port.push(p);
-        app.port_key = Some("PORT".into());
-        let (local, changed) = derive_local(&with_secret_port, Some(&app));
-        assert_eq!(local[0].value, "4100");
-        assert_eq!(local[4].value, "4100");
+        // A PORT only the .env had (a plain value since 4.2.0, not in
+        // gitops) does not hide the gitops port key: detection looks at
+        // gitops's keys first, and the app's own port key is the app's
+        // too, so both are.
+        let mut with_env_file_port = dev.clone();
+        let p = var("PORT", "9999");
+        assert!(!p.secret, "PORT is plain");
+        with_env_file_port.push(p);
+        let (local, changed) = derive_local(&with_env_file_port, &shared, Some(&app));
+        assert_eq!(local[0].value, "4100", "SVC_PORT, gitops's port key");
+        assert_eq!(local[4].value, "4100", "PORT, the app's own port key");
         assert_eq!(changed, vec!["SVC_PORT", "SVC_HOST", "PORT"]);
+        // The app naming no port key: gitops's SVC_PORT is still the
+        // one picked, never the env file's PORT (which detection would
+        // prefer by name).
+        app.port_key = None;
+        let (local, changed) = derive_local(&with_env_file_port, &shared, Some(&app));
+        assert_eq!(local[0].value, "4100");
+        assert_eq!(local[4].value, "9999", "the env file's PORT stays");
+        assert_eq!(changed, vec!["SVC_PORT", "SVC_HOST"]);
+        // Gitops naming no port key at all: every plain key is looked at.
+        let only_hosts: Vec<EnvVar> = vec![var("SVC_HOST", "h"), var("PORT", "9999")];
+        let hosts: BTreeSet<String> = ["SVC_HOST".to_string()].into();
+        let (local, changed) = derive_local(&only_hosts, &hosts, Some(&app));
+        assert_eq!(local[1].value, "4100");
+        assert_eq!(changed, vec!["PORT"]);
     }
 
     #[test]
-    fn secrets_are_dotenv_keys_gitops_lacks_with_a_value() {
+    fn env_file_keys_are_those_gitops_lacks_secret_only_by_name_or_url() {
         let t = tempfile::tempdir().unwrap();
         let a = t.path().join("a.env");
         let b = t.path().join("b.env");
-        std::fs::write(&a, "SVC_PORT=1\nSVC_TOKEN=tok-a\nBLANK=\n").unwrap();
+        std::fs::write(
+            &a,
+            "SVC_PORT=1\nSVC_TOKEN=tok-a\nBLANK=\nPORT=8000\nDATABASE_URL=postgres://u:fake-pw@db/app\nCACHE_URL=redis://cache:6379\n",
+        )
+        .unwrap();
         std::fs::write(&b, "SVC_TOKEN=tok-b\nOTHER_KEY=k\n").unwrap();
         let gitops: BTreeSet<String> = ["SVC_PORT".to_string()].into();
-        let (s, notes) = deduce_secrets(&[a, b], &gitops);
-        let keys: Vec<&str> = s.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, vec!["SVC_TOKEN", "OTHER_KEY"]);
+        let (s, notes) = env_file_keys(&[a, b], &gitops);
+        let keys: Vec<(&str, bool)> = s.iter().map(|(k, _, f)| (k.as_str(), *f)).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("SVC_TOKEN", true),
+                ("PORT", false),
+                ("DATABASE_URL", true),
+                ("CACHE_URL", false),
+                ("OTHER_KEY", true),
+            ]
+        );
         assert!(s[0].1 == "tok-a", "the first file wins");
+        assert!(
+            notes[0].contains("4 key(s) not in gitops (2 secret, 2 plain)"),
+            "{notes:?}"
+        );
         assert!(
             notes.iter().all(|n| !n.contains("tok-")),
             "no value in notes"

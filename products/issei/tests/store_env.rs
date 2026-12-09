@@ -161,11 +161,16 @@ impl World {
 /// `widget-api` (node-single's app `web`, with a `.env`) onboarded from
 /// a copy of the widget-api gitops fixture (dit, pac, prod, xq1).
 fn world() -> World {
+    world_with(DOTENV)
+}
+
+/// [`world`] with this `.env`.
+fn world_with(dotenv: &str) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap();
     let repo = path.join("widget-api");
     copy_dir(&fixture("node-single"), &repo);
-    std::fs::write(repo.join(".env"), DOTENV).unwrap();
+    std::fs::write(repo.join(".env"), dotenv).unwrap();
     let gitops = path.join("gitops/widget-api");
     copy_dir(&fixture("gitops/widget-api"), &gitops);
     let before = snapshot(&repo);
@@ -1154,7 +1159,7 @@ fn the_text_core_applies_an_edit_without_any_editor() {
 }
 
 /// The file `I` and `issei import` read in the tests below.
-const IMPORT: &str = "WIDGET_API_TOKEN=fake-imp-1\nDB_HOST=db.imported.example.test\nNEW_KEY=1\nSHARED_DB_PASSWORD=\n";
+const IMPORT: &str = "WIDGET_API_TOKEN=fake-imp-1\nDB_HOST=db.imported.example.test\nNEW_SETTING=1\nSHARED_DB_PASSWORD=\n";
 const IMPORTED: &str =
     "xq1: 2 changed (1 secret filled), 1 new, 0 removed; 2 of 3 secrets missing for xq1";
 
@@ -1482,4 +1487,411 @@ fn the_env_order_setting_overrides_the_default() {
     // Emptied: the default again.
     (f.set)(&mut w.ws.borrow_mut().cfg, " ").unwrap();
     assert_eq!(w.grid().envs, ["local", "dit", "xq1", "pac", "prod"]);
+}
+
+// --- Which keys are secrets (4.2.0) -------------------------------------
+//
+// A key only the project's `.env` has is a secret only when its name (or
+// a URL with a password as its value) says so; any other is a plain
+// value of `local` / `dit`, with no value and nothing missing elsewhere.
+// The owner flips a key either way (`#`, `issei env mark`), and that mark
+// survives a refresh and onboarding again.
+
+const PORT_DOTENV: &str = "PORT=3999\nAPI_TOKEN=fake-api-token\n";
+
+impl World {
+    fn refresh(&self) {
+        let ws = self.ws.borrow();
+        projenv::refresh(
+            &ws.db,
+            &ws.cfg,
+            &self.project(),
+            &issei::gitops::remote::GhCli { bin: None },
+        )
+        .unwrap();
+    }
+
+    fn onboard_again(&self) {
+        let ws = self.ws.borrow();
+        projenv::onboard(
+            &ws.db,
+            &ws.cfg,
+            Target::Stored(self.project()),
+            Answers {
+                gitops: Some(self.gitops.clone()),
+                ..Answers::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// The pre-flight warnings of a launch in store env `env`.
+    fn warnings(&self, env: &str) -> Vec<String> {
+        launch_env(self, EnvName::Local, Some(env)).apps[0]
+            .warnings
+            .clone()
+    }
+
+    /// One env as the mass edit (`E`) writes it, masked.
+    fn mass_edit(&self, env: &str) -> String {
+        let ws = self.ws.borrow();
+        let p = self.project();
+        storeenv::text::export(&ws.db, &ws.cfg, &p, Some(&p.apps[0]), env, true).unwrap()
+    }
+}
+
+const HIGHER: [&str; 3] = ["xq1", "pac", "prod"];
+
+/// PORT as a plain `.env` value: in local and dit, shown; nowhere a
+/// placeholder; no launch names it.
+fn port_is_plain(w: &World) {
+    let g = w.grid();
+    for env in ["local", "dit"] {
+        let c = cell(&g, "PORT", env);
+        assert_eq!(c.value.as_deref(), Some("3999"), "{env}");
+        assert!(!c.secret && !c.needs_value, "{env}: {c:?}");
+        assert_eq!(c.origin, Some(Origin::Dotenv), "{env}");
+        assert!(w.mass_edit(env).contains("\nPORT=3999\n"), "{env}");
+    }
+    for env in HIGHER {
+        let c = cell(&g, "PORT", env);
+        assert_eq!(c.value, None, "{env}");
+        assert!(
+            !c.secret && !c.needs_value,
+            "{env}: an ordinary key with no value"
+        );
+        assert!(
+            !w.mass_edit(env).lines().any(|l| l.starts_with("PORT=")),
+            "{env}"
+        );
+    }
+    for env in g.envs.clone() {
+        let warn = w.warnings(&env).join("\n");
+        assert!(!warn.contains("PORT"), "{env}: {warn}");
+    }
+}
+
+/// PORT as a secret: masked, a placeholder where empty, named by a
+/// launch there.
+fn port_is_secret(w: &World) {
+    let g = w.grid();
+    for env in ["local", "dit"] {
+        let c = cell(&g, "PORT", env);
+        assert_eq!(c.value.as_deref(), Some("3999"), "the value never changes");
+        assert!(c.secret && !c.needs_value, "{env}: {c:?}");
+        let text = w.mass_edit(env);
+        assert!(text.contains("\nPORT=********\n"), "{env}: {text}");
+        assert!(!text.contains("3999"), "{env}: {text}");
+        assert!(!w.warnings(env).join("\n").contains("PORT"), "{env}");
+    }
+    for env in HIGHER {
+        let c = cell(&g, "PORT", env);
+        assert!(
+            c.secret && c.needs_value && c.value.is_none(),
+            "{env}: {c:?}"
+        );
+        let text = w.mass_edit(env);
+        assert!(
+            text.contains("# missing secret\n") && text.contains("\nPORT=\n"),
+            "{env}: {text}"
+        );
+        let warn = w.warnings(env).join("\n");
+        assert!(
+            warn.contains(&format!("secrets missing for {env}:")),
+            "{env}: {warn}"
+        );
+        assert!(warn.contains("PORT"), "{env}: {warn}");
+    }
+}
+
+#[test]
+fn a_dotenv_only_port_is_plain_and_a_token_is_a_secret() {
+    let w = world_with(PORT_DOTENV);
+    port_is_plain(&w);
+    // API_TOKEN: a secret by name, placeholders as before.
+    let g = w.grid();
+    for env in ["local", "dit"] {
+        let c = cell(&g, "API_TOKEN", env);
+        assert!(c.secret && c.value.is_some() && !c.needs_value, "{env}");
+    }
+    for env in HIGHER {
+        let c = cell(&g, "API_TOKEN", env);
+        assert!(c.secret && c.needs_value, "{env}");
+        assert!(w.warnings(env).join("\n").contains("API_TOKEN"), "{env}");
+    }
+    // `env show` lists PORT where it has a value only.
+    let ws = w.ws.borrow();
+    let rows = storeenv::rows(&ws.db, &ws.cfg, &w.project(), None, None, false).unwrap();
+    let port: Vec<(&str, bool, bool)> = rows
+        .iter()
+        .filter(|r| r.key == "PORT")
+        .map(|r| (r.env.as_str(), r.masked, r.needs_value))
+        .collect();
+    assert_eq!(port, [("local", false, false), ("dit", false, false)]);
+    drop(ws);
+    let mut v = env_grid(&w).0;
+    let text = masked_frame(&mut v, 200, 30);
+    assert!(text.contains("3999"), "a plain value is shown:\n{text}");
+    w.untouched();
+}
+
+#[test]
+fn the_owner_flips_port_to_secret_and_back_and_a_refresh_keeps_it() {
+    let w = world_with(PORT_DOTENV);
+    let (mut v, _bus) = env_grid(&w);
+    masked_frame(&mut v, 200, 30);
+    go(&mut v, &w.grid(), "PORT", "dit");
+    v.on_key(key('#'));
+    assert_eq!(
+        w.ws.borrow().notice.clone().unwrap_or_default(),
+        "PORT is secret now: masked, a placeholder where empty"
+    );
+    port_is_secret(&w);
+    let text = masked_frame(&mut v, 200, 30);
+    assert!(!text.contains("3999"), "masked now:\n{text}");
+    // Neither a refresh nor onboarding again undoes the owner's mark.
+    w.refresh();
+    port_is_secret(&w);
+    w.onboard_again();
+    port_is_secret(&w);
+    // And back.
+    let (mut v, _bus) = env_grid(&w);
+    go(&mut v, &w.grid(), "PORT", "dit");
+    v.on_key(key('#'));
+    assert_eq!(
+        w.ws.borrow().notice.clone().unwrap_or_default(),
+        "PORT is not secret: shown"
+    );
+    port_is_plain(&w);
+    w.refresh();
+    w.onboard_again();
+    port_is_plain(&w);
+    w.untouched();
+}
+
+#[test]
+fn an_owner_s_plain_mark_on_a_name_matched_key_survives_a_refresh() {
+    let w = world_with(PORT_DOTENV);
+    {
+        let ws = w.ws.borrow();
+        storeenv::mark(&ws.db, &w.project(), "API_TOKEN", false).unwrap();
+    }
+    let check = |w: &World| {
+        let g = w.grid();
+        for env in g.envs.clone() {
+            let c = cell(&g, "API_TOKEN", &env);
+            assert!(!c.secret && !c.needs_value, "{env}: {c:?}");
+            assert!(!w.warnings(&env).join("\n").contains("API_TOKEN"), "{env}");
+        }
+    };
+    check(&w);
+    w.refresh();
+    check(&w);
+    w.onboard_again();
+    check(&w);
+}
+
+#[test]
+fn a_secret_mark_outlives_the_key_s_values_and_comes_back_with_them() {
+    let w = world_with(PORT_DOTENV);
+    {
+        let ws = w.ws.borrow();
+        let p = w.project();
+        storeenv::mark(&ws.db, &p, "PORT", true).unwrap();
+        // Every value gone: the mark alone keeps PORT a secret to fill.
+        for env in ["local", "dit"] {
+            storeenv::unset(&ws.db, &ws.cfg, &p, env, &["PORT".to_string()])
+                .unwrap()
+                .unwrap();
+        }
+    }
+    let g = w.grid();
+    for env in g.envs.clone() {
+        let c = cell(&g, "PORT", &env);
+        assert!(c.secret && c.needs_value, "{env}: {c:?}");
+    }
+    // Onboarding again brings the `.env`'s value back, as the owner's
+    // secret, not as the name rule's plain value.
+    w.onboard_again();
+    port_is_secret(&w);
+}
+
+#[test]
+fn issei_env_mark_flips_a_key_and_never_prints_a_value() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let repo = tmp.join("widget-api");
+    copy_dir(&fixture("node-single"), &repo);
+    std::fs::write(repo.join(".env"), PORT_DOTENV).unwrap();
+    let before = snapshot(&repo);
+    let issei = || {
+        let mut c = assert_cmd::Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei()
+        .args(["onboard"])
+        .arg(&repo)
+        .args(["--gitops"])
+        .arg(fixture("gitops/widget-api"))
+        .args(["--no-github"])
+        .write_stdin("")
+        .assert()
+        .success();
+    let show = |env: &str| -> Vec<serde_json::Value> {
+        let out = issei()
+            .args(["env", "show", "widget-api", "--env", env, "--json"])
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let port = |rows: &[serde_json::Value]| {
+        rows.iter()
+            .find(|r| r["key"] == "PORT")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    assert_eq!(port(&show("dit"))["value"], "3999");
+    assert_eq!(
+        port(&show("xq1")),
+        serde_json::Value::Null,
+        "no row: nothing missing"
+    );
+    let clean = |out: &assert_cmd::assert::Assert| {
+        let o = out.get_output();
+        let s = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(
+            !s.contains("3999") && !s.contains("fake-"),
+            "a value was printed: {s}"
+        );
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("3999"));
+        s
+    };
+    let out = issei()
+        .args(["env", "mark", "widget-api", "PORT", "--secret", "--json"])
+        .assert()
+        .success();
+    let j: serde_json::Value = serde_json::from_str(&clean(&out)).unwrap();
+    assert_eq!(
+        j,
+        serde_json::json!({"project": "widget-api", "key": "PORT", "secret": true, "values": 2})
+    );
+    let dit = port(&show("dit"));
+    assert_eq!(dit["masked"], true);
+    assert_eq!(dit["value"], "********");
+    assert_eq!(port(&show("xq1"))["needs_value"], true);
+    let out = issei()
+        .args(["env", "mark", "widget-api", "PORT", "--plain"])
+        .assert()
+        .success();
+    assert_eq!(
+        clean(&out).trim(),
+        "widget-api PORT: plain in every env (shown; never a missing secret)"
+    );
+    assert_eq!(port(&show("dit"))["value"], "3999");
+    assert_eq!(port(&show("xq1")), serde_json::Value::Null);
+    // Neither flag: a usage error; a key the project does not have: 1.
+    let out = issei()
+        .args(["env", "mark", "widget-api", "PORT"])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+    let out = issei()
+        .args(["env", "mark", "widget-api", "NOPE_KEY", "--secret"])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stderr).contains("has no key `NOPE_KEY`"),
+        "{:?}",
+        out.get_output()
+    );
+    assert_eq!(snapshot(&repo), before, "the project folder is untouched");
+}
+
+// ---- the store view's two panes end on one row (4.2.0) ----
+
+/// The row of the lowest `└` in column `x` of `view` drawn at `w`×`h`
+/// (a pane's bottom-left corner).
+fn bottom_at(view: &mut dyn View<Msg>, x: u16, w: u16, h: u16) -> Option<u16> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| view.render(f, f.area(), &Theme::default()))
+        .unwrap();
+    let buf = term.backend().buffer();
+    (0..h).rev().find(|&y| buf[(x, y)].symbol() == "└")
+}
+
+/// Both panes' bottom borders, the list's (column 0) and the store
+/// view's (column `right`), on the same row; that row.
+fn same_bottoms(view: &mut dyn View<Msg>, right: u16, what: &str) -> u16 {
+    let (w, h) = (150, 34);
+    let left = bottom_at(view, 0, w, h);
+    let r = bottom_at(view, right, w, h);
+    assert!(left.is_some(), "{what}: no left pane border");
+    assert_eq!(left, r, "{what}: the panes' bottom borders differ");
+    left.unwrap()
+}
+
+/// `E` through `view`, its suspend job run as the shell runs it.
+fn mass_edit_through(view: &mut dyn View<Msg>) {
+    let KeyOutcome::Suspend(job) = view.on_key(key('E')) else {
+        panic!("E: expected a suspend job");
+    };
+    let msg = job();
+    view.on_msg(&msg);
+}
+
+/// After `E` returned to the store view the right pane's border was one
+/// row above the left's: the view draws the summary in its own bottom
+/// row, and the pane beside it did not leave that row (the project-first
+/// page also took a second row for it). Both layouts, before an edit,
+/// with the summary line after it, and without it once it is gone.
+#[test]
+fn the_store_view_s_panes_end_on_one_row_before_and_after_a_mass_edit() {
+    use issei::tui::views::{projects::ProjectsView, sidebar::ProjectTab};
+    let w = world();
+    set_editor(&w, sed("-e 's/^\\(WIDGET_LOG_LEVEL=\\).*/\\1warn/'"), &[]);
+    let notice = |w: &World| w.ws.borrow().notice.clone();
+
+    // Classic: the projects sidebar (26 wide) beside the Env tab.
+    let bus: EventBus<Msg> = EventBus::new();
+    let inner = Box::new(EnvGridView::new(w.ws.clone(), bus.sender()));
+    let mut tab = ProjectTab::new(w.ws.clone(), bus.sender(), inner, true);
+    w.ws.borrow_mut().side.focus = false;
+    w.ws.borrow_mut().notice = None;
+    let before = same_bottoms(&mut tab, 26, "classic, before E");
+    // dit: the grid's second env column.
+    tab.on_key(key('g'));
+    tab.on_key(key('l'));
+    tab.on_key(key('l'));
+    mass_edit_through(&mut tab);
+    assert!(notice(&w).is_some_and(|n| !n.is_empty()), "E said nothing");
+    let with = same_bottoms(&mut tab, 26, "classic, after E with its summary");
+    assert_eq!(with, before - 1, "the summary takes the bottom row");
+    w.ws.borrow_mut().notice = None;
+    assert_eq!(
+        same_bottoms(&mut tab, 26, "classic, after E, no summary"),
+        before
+    );
+
+    // Project-first: the projects list (30 wide) beside the page's env.
+    let mut page = ProjectsView::new(w.ws.clone(), bus.sender());
+    page.on_key(code(KeyCode::Enter)); // into the page
+    page.on_key(key('j')); // the app row
+    page.on_key(key('e')); // its env, on the page
+    let before = same_bottoms(&mut page, 30, "projects, before E");
+    page.on_key(key('g'));
+    page.on_key(key('l'));
+    page.on_key(key('l'));
+    mass_edit_through(&mut page);
+    assert!(notice(&w).is_some_and(|n| !n.is_empty()), "E said nothing");
+    let with = same_bottoms(&mut page, 30, "projects, after E with its summary");
+    assert_eq!(with, before - 1);
+    w.ws.borrow_mut().notice = None;
+    assert_eq!(
+        same_bottoms(&mut page, 30, "projects, after E, no summary"),
+        before
+    );
+    w.untouched();
 }

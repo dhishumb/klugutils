@@ -465,7 +465,15 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
     v.on_key(KeyEvent::from(KeyCode::Enter)); // into the page
     v.on_key(KeyEvent::from(KeyCode::Char('j'))); // the app row
     v.on_key(KeyEvent::from(KeyCode::Char('b')));
-    assert_eq!(planned(&v), (vec![config], Mode::Debug));
+    assert_eq!(planned(&v), (vec![config.clone()], Mode::Debug));
+    assert!(!v.checked_plan().unwrap().apps[0].debug_wait);
+    // `B`: the same, the app waiting for its debugger (`--debug-wait`).
+    v.on_key(KeyEvent::from(KeyCode::Char('B')));
+    assert_eq!(planned(&v), (vec![config.clone()], Mode::Debug));
+    assert!(v.checked_plan().unwrap().apps[0].debug_wait);
+    assert!(v.hints().iter().any(|(k, _)| *k == "B"), "{:?}", v.hints());
+    v.on_key(KeyEvent::from(KeyCode::Char('b')));
+    assert!(!v.checked_plan().unwrap().apps[0].debug_wait);
     v.on_key(KeyEvent::from(KeyCode::Enter));
     assert_eq!(planned(&v), (vec![folder], Mode::Run));
     // Presentation only: the store still holds both apps.
@@ -478,6 +486,66 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
         .apps
         .len();
     assert_eq!(db_apps, 2);
+}
+
+/// A folder app on :8101 and the launch config running the same program
+/// on :8103 (the rehearsal's shape): one row, and the page says which
+/// key uses which port; each key's plan has that port.
+#[test]
+fn a_merged_row_says_enter_runs_the_folder_s_port_and_b_the_config_s() {
+    let (_d, ws) = store_with(|db, path| {
+        vscode_project(db, path, &["node", "src/index.js"]);
+        let p = db.get_project("vscode-mono").unwrap().unwrap();
+        for mut a in p.apps {
+            a.default_port = Some(if a.name == "Widget web" { 8103 } else { 8101 });
+            db.update_app(&a).unwrap();
+        }
+    });
+    ws.borrow_mut().reload().unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let (mut v, s) = page_over(&ws, &bus);
+    let rows: Vec<&str> = s.lines().filter(|l| l.contains("· stopped")).collect();
+    assert_eq!(rows.len(), 1, "{s}");
+    assert!(rows[0].contains(":8101 b:8103"), "{s}");
+    let (folder, config) = {
+        let w = ws.borrow();
+        let p = &w.projects[0];
+        let f = p.apps.iter().find(|a| a.name != "Widget web").unwrap();
+        let c = p.apps.iter().find(|a| a.name == "Widget web").unwrap();
+        (f.app_id.clone(), c.app_id.clone())
+    };
+    let hint = format!("  {folder}: Enter runs :8101 (folder); b debugs :8103 via \"Widget web\"");
+    assert!(s.lines().any(|l| l.ends_with(&hint[2..])), "{s}");
+    v.on_key(KeyEvent::from(KeyCode::Enter)); // into the page
+    v.on_key(KeyEvent::from(KeyCode::Char('j'))); // the app row
+    v.on_key(KeyEvent::from(KeyCode::Char('b')));
+    let p = v.checked_plan().unwrap();
+    assert_eq!(
+        (p.apps[0].app_id.as_str(), p.apps[0].port),
+        (config.as_str(), Some(8103))
+    );
+    v.on_key(KeyEvent::from(KeyCode::Enter));
+    let p = v.checked_plan().unwrap();
+    assert_eq!(
+        (p.apps[0].app_id.as_str(), p.apps[0].port),
+        (folder.as_str(), Some(8101))
+    );
+
+    // The same port on both: one port, no `b` mark.
+    {
+        let w = ws.borrow();
+        let p = w.db.get_project("vscode-mono").unwrap().unwrap();
+        for mut a in p.apps {
+            a.default_port = Some(8101);
+            w.db.update_app(&a).unwrap();
+        }
+    }
+    ws.borrow_mut().reload().unwrap();
+    let (_v, s) = page_over(&ws, &bus);
+    let row = s.lines().find(|l| l.contains("· stopped")).unwrap();
+    assert!(row.contains(":8101 ") && !row.contains(" b:"), "{s}");
+    let hint = format!("  {folder}: Enter runs :8101 (folder); b debugs :8101 via \"Widget web\"");
+    assert!(s.lines().any(|l| l.ends_with(&hint[2..])), "{s}");
 }
 
 #[test]

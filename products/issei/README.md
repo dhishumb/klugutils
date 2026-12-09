@@ -183,7 +183,7 @@ pre-flight and start, the same profiles, the same env view.
 
 | Screen | What |
 |---|---|
-| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type. `l` / Enter opens the project's page on the right: the **env** it runs in at the top (Space cycles it: `local, dit, xq1, prod` for a gitops project, in the *gitops: env order*), then **Apps** (name, kind, port, state, `[task]` on a task; Enter runs one, `b` debugs it, `b` for *break*: it starts under its debugger; `v` makes it a service or a task), **Env** (`42 keys · 6 secrets · 3 missing for xq1`; Enter opens the env view right there, `h` / Esc back), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Configs** (its VS Code launch configs: the imported ones with their app, the others with `o` to import). A pre-flight error (a Python app with no venv, say) is listed under Apps and nothing starts; warnings start on a second Enter. On the list, `a` adds a project, `o` onboards it, `e` aliases, `d` removes, `r` rescans |
+| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type. `l` / Enter opens the project's page on the right: the **env** it runs in at the top (Space cycles it: `local, dit, xq1, prod` for a gitops project, in the *gitops: env order*), then **Apps** (name, kind, port, state, `[task]` on a task; Enter runs one, `b` debugs it, `b` for *break*: it starts under its debugger, `B` debugs it waiting for your editor to attach; `v` makes it a service or a task), **Env** (`42 keys · 6 secrets · 3 missing for xq1`; Enter opens the env view right there, `h` / Esc back), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Configs** (its VS Code launch configs: the imported ones with their app, the others with `o` to import). A pre-flight error (a Python app with no venv, say) is listed under Apps and nothing starts; warnings start on a second Enter. On the list, `a` adds a project, `o` onboards it, `e` aliases, `d` removes, `r` rescans |
 | **2 profiles** | your run profiles on the left; the selected one's apps (of any project, in start order) on the right with the env they start in (Space cycles it). Enter on a profile starts them all (`b`: all debugged); Enter / `b` on one app runs / debugs it alone. `a` new profile (a name, then its apps), `e` rename, `d` delete; on its apps `a` adds, `d` removes one. The same profiles as the classic Run tab and `issei launch --profile` |
 | **3 running** | every app of the run, of whatever project: app, project, env, mode, port, state, uptime; the selected app's output under it; `x` stops, `r` relaunches, `l` scrolls the log, `y` / `w` copy / save it |
 
@@ -223,6 +223,7 @@ issei launch payments billing web --mode debug   # several projects as one set
 issei launch payments --env-policy project-wins  # keep the repo's own .env keys for this run
 issei launch --profile checkout --debug-apps api,web   # those two in debug, the rest run; --debug-wait holds them for a debugger
 issei launch payments --events /tmp/run.jsonl    # the JSON events to a 0600 file while the terminal gets text
+issei debug attach-config payments api           # while a debug run is up: the VS Code attach config to paste (--json)
 issei app set payments api --env-policy issei-wins   # that app's policy from now on (inherit = the setting)
 issei app set payments api --venv ../.venv           # the Python venv its commands run in (off | auto = look for one)
 issei app set payments api --run 'python server.py' --debug ''   # its run command; an empty debug = derive one from run
@@ -332,7 +333,8 @@ Then it asks four things:
 
 1. **A library?** Then it is stored with its GitHub and nothing else is
    asked: a library has nothing to run and no env.
-2. **Its env file**, where its secrets come from. Every env file found
+2. **Its env file**, where its secrets and the lower environments'
+   other values gitops lacks come from. Every env file found
    is offered, the likeliest first: `.env`, `.env.local`, then other
    `.env.<name>` (`.env.development`, `.env.dev`, …), `<name>.env` and
    `env` files, at the root, in `env/` and `config/`, and in each app's
@@ -389,13 +391,30 @@ Then it asks four things:
 **The store is the source of truth; gitops is only imported.** Gitops
 never holds a secret: it is read at onboarding and on refresh, and what
 it gave lands in the (encrypted) store, where every value can be edited
-in place. Keys the project's env file has and gitops does not are its
-**secrets**: the env file is the template. Its secret keys appear in
-every environment; its values fill the lower ones only (`local` and
-`dit`), and every other environment shows the key as `- needs value`
-until you fill it in. A secret is never copied upward on its own. A
-project with neither `local` nor `dit` keeps its secrets for every
+in place. Keys the project's env file has and gitops does not are taken
+from it: the env file is the template, and its values fill the lower
+environments only (`local` and `dit`). Such a key is a **secret** only
+when its name says so (`…SECRET…`, `…PASSWORD…` / `…PASSWD…` / `…PWD…`,
+`…TOKEN…`, `…API_KEY…`, `…CREDENTIAL…`, a word `AUTH`, a name ending in
+`_KEY` or holding `ACCESS_KEY`, `…DSN…`, `CONN_STR`, `PRIVATE_KEY`; not a
+name ending `_URL`, `_HOST`, `_PATH`, `_ENDPOINT`, `_NAME`, `_ORDER`, nor
+a lookup's `PORT_KEY` / `SORT_KEY` / `PUBLIC_KEY` …), or its value is a
+URL with a password in it (`postgres://app:pw@db/app`). A secret
+appears in every environment, and every environment with no value
+shows it as `- needs value` until you fill it in; a launch there names
+it. Any other key (`PORT`, `LOG_LEVEL`) is a plain value: shown, in
+`local` and `dit`, simply empty in the other environments, never
+missing and never stopping a launch. **You decide in the end**: `#` on
+a key in the env tab, or `issei env mark <slug> <KEY> --secret|--plain`,
+flips it for every environment (the value is not touched); that choice
+is yours from then on, and neither a refresh nor onboarding again
+changes it back. A secret is never copied upward on its own. A project
+with neither `local` nor `dit` keeps the env file's values for every
 environment, as before. Secrets are flagged, masked and never printed.
+A store from before 4.2.0 keeps the secrets the old rule made (every
+key only the env file had, `PORT` too): issei cannot tell those from
+ones you meant, so it unmasks nothing; `#` / `issei env mark --plain`
+turns one plain.
 `local` is the dev environment (`dit`) with the app's own host keys set
 to `localhost` and its port key to the app's port, worked out at
 launch so a refreshed dev flows through; a value set for `local` itself
@@ -403,7 +422,8 @@ is used over it.
 
 The **env tab** of such a project shows every key × `local` and each
 environment, editable: `Enter` (or `i`) edits a cell, `a` adds a key to
-every environment, `d` deletes one, `#` marks a secret, `c` copies a
+every environment, `d` deletes one, `#` flips a key between secret and
+plain (yours, kept on refresh), `c` copies a
 column into another's empty cells, `*` reveals (when *mask secrets* is
 on), `/` filters. A line under the header counts what is missing:
 `3 of 9 secrets missing for xq1`. The last column says where the value
@@ -430,6 +450,7 @@ issei onboard ~/src/widget-api --gitops https://github.com/acme/gitops --env-fil
 issei onboard ~/src/tiny-lib --library
 issei refresh widget-api        # read the gitops again (a folder, or the repo through gh); edits and secrets kept
 printf '%s' "$T" | issei env set widget-api web xq1 API_TOKEN   # fill a placeholder (dev / local / any env name)
+issei env mark widget-api PORT --plain     # not a secret after all (--secret the other way); no value read or printed
 issei env show widget-api --env xq1 --json   # the store env as the tab shows it; each row has its origin
 issei dbenv widget-api --env local   # what a launch would write, secrets masked
 issei master --env dit          # every key across onboarded projects: common or differing
@@ -597,6 +618,23 @@ require("dap.ext.vscode").load_launchjs(nil, {
   lldb = { "rust" },
 })
 ```
+
+**VS Code.** Once a debugged app's debugger listens, issei has the
+configuration VS Code attaches with, with absolute paths so it works
+pasted anywhere (`.vscode/launch.json`'s `"configurations"`, your user
+settings' `"launch"`): `C` on the running screen copies every listening
+app's, the running log shows each one's on a line, `issei launch
+--mode debug` prints it under the debugger line, and `issei debug
+attach-config <slug> [app] [--json]` prints it while the run is up.
+When your own `launch.json` already has an attach config on that port,
+issei names it instead (`VS Code: run "Attach api"`). Then *Run and
+Debug* → that config → F5. *Open editor on debug* (Settings) opens the
+editor once per project, on its folder, when its debugged apps listen
+(VS Code: `code <folder>`; a terminal editor waits for `o`). `B` on
+an app row of the project-first layout debugs it waiting for you to
+attach first (`--debug-wait`), so an early breakpoint is not run past.
+debugpy takes one client: a second editor attaching is told the app is
+already being debugged.
 
 On macOS, attaching lldb to a process needs Developer Tools access (the
 one-time prompt, or `DevToolsSecurity -enable`). If attach is refused,

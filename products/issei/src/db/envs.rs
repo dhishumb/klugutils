@@ -228,7 +228,7 @@ impl Db {
                     key,
                     value,
                     pos,
-                    crate::envfile::is_secret_key(key) as i64,
+                    crate::envfile::is_secret_pair(key, value) as i64,
                     now()
                 ],
             )?;

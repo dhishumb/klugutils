@@ -58,6 +58,11 @@ const LIST_WIDTH: u16 = 30;
 /// app starts under its debugger, as Pluck's Shift+Enter starts it).
 pub const DEBUG_KEY: char = 'b';
 
+/// The same, but the app waits for a debugger to attach before its
+/// first line (`--debug-wait`): for an editor you attach from (VS Code),
+/// so an early breakpoint is not run past before you attach.
+pub const DEBUG_WAIT_KEY: char = 'B';
+
 /// The embedded project tab's content: never shown (the tab is there
 /// for its project bookkeeping and its letters).
 struct Blank;
@@ -91,6 +96,7 @@ struct Checked {
     app_id: String,
     env: String,
     mode: Mode,
+    wait: bool,
     plan: LaunchPlan,
     findings: Vec<preflight::Finding>,
 }
@@ -125,6 +131,9 @@ pub struct ProjectsView {
     read_tx: mpsc::Sender<ConfigsRead>,
     read_rx: mpsc::Receiver<ConfigsRead>,
     checked: Option<Checked>,
+    /// The last debug key was `B`: the debugged app waits for its
+    /// debugger (`--debug-wait`).
+    wait: bool,
     /// `(slug, env)` → the Env section's line.
     summaries: HashMap<(String, String), String>,
 }
@@ -151,6 +160,7 @@ impl ProjectsView {
             read_tx,
             read_rx,
             checked: None,
+            wait: false,
             summaries: HashMap::new(),
         }
     }
@@ -372,9 +382,14 @@ impl ProjectsView {
         let idx = if mode == Mode::Debug { r.debug } else { r.run };
         let app_id = p.apps[idx].app_id.clone();
         let env = self.env_of(&ws, &p);
+        let wait = self.wait && mode == Mode::Debug;
         drop(ws);
         let again = self.checked.as_ref().is_some_and(|c| {
-            c.slug == p.slug && c.app_id == app_id && c.env == env && c.mode == mode
+            c.slug == p.slug
+                && c.app_id == app_id
+                && c.env == env
+                && c.mode == mode
+                && c.wait == wait
         });
         if again
             && let Some(c) = &self.checked
@@ -391,6 +406,7 @@ impl ProjectsView {
             mode,
             plan::Opts {
                 db_env,
+                debug_wait: wait,
                 ..plan::Opts::default()
             },
         );
@@ -414,6 +430,7 @@ impl ProjectsView {
                     app_id: app_id.clone(),
                     env: env.clone(),
                     mode,
+                    wait,
                     plan: plan.clone(),
                     findings,
                 });
@@ -424,7 +441,11 @@ impl ProjectsView {
                     ));
                     KeyOutcome::Consumed
                 } else if warnings > 0 {
-                    let key = if mode == Mode::Debug { "b" } else { "Enter" };
+                    let key = match (mode, wait) {
+                        (Mode::Debug, true) => "B",
+                        (Mode::Debug, false) => "b",
+                        _ => "Enter",
+                    };
                     ws.notice(format!(
                         "pre-flight: {warnings} warning(s) — {key} again to start anyway"
                     ));
@@ -532,7 +553,14 @@ impl ProjectsView {
             (KeyCode::Esc, _) => self.page = false,
             (KeyCode::Enter | KeyCode::Char(' '), Some(Row::Env)) => self.cycle_env(),
             (KeyCode::Enter, Some(Row::App(i))) => return self.launch(i, Mode::Run),
-            (KeyCode::Char(DEBUG_KEY), Some(Row::App(i))) => return self.launch(i, Mode::Debug),
+            (KeyCode::Char(DEBUG_KEY), Some(Row::App(i))) => {
+                self.wait = false;
+                return self.launch(i, Mode::Debug);
+            }
+            (KeyCode::Char(DEBUG_WAIT_KEY), Some(Row::App(i))) => {
+                self.wait = true;
+                return self.launch(i, Mode::Debug);
+            }
             (KeyCode::Enter | KeyCode::Char('e'), Some(Row::Keys)) => self.open_env(),
             (KeyCode::Char('e'), Some(Row::App(_))) => self.open_env(),
             (KeyCode::Char('v'), Some(Row::App(i))) => self.flip_role(i),
@@ -733,7 +761,19 @@ impl ProjectsView {
                 .or_else(|| app_run(&ws, &p.slug, &p.apps[r.debug].app_id))
                 .map(state_text)
                 .unwrap_or_else(|| ("·", "stopped".into(), theme.muted));
-            let port = a.default_port.map(|p| format!(":{p}")).unwrap_or_default();
+            // The port Enter's app uses; on a folder + launch.json row
+            // whose config is set to another port, that one too, marked
+            // `b` (never a port the key would not use; a config with no
+            // port of its own is the same program on its own default).
+            let run_port = a.default_port;
+            let debug_port = p.apps[r.debug].default_port;
+            let port = match (run_port, debug_port) {
+                (rp, Some(dp)) if r.debug != r.run && rp != Some(dp) => format!(
+                    "{} b:{dp}",
+                    rp.map(|p| format!(":{p}")).unwrap_or_else(|| "-".into()),
+                ),
+                (rp, _) => rp.map(|p| format!(":{p}")).unwrap_or_default(),
+            };
             let label = r.label();
             at.push(lines.len());
             lines.push(
@@ -767,15 +807,29 @@ impl ProjectsView {
         if !p.apps.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  Enter runs the app, {DEBUG_KEY} debugs it (in {env}); e opens its env; v: service / task"
+                    "  Enter runs, {DEBUG_KEY} debugs (in {env}), {DEBUG_WAIT_KEY} debugs waiting for an attach; e: its env; v: service / task"
                 ),
                 muted,
             )));
         }
-        if runnables.iter().any(|r| r.debugs_with.is_some()) {
+        // Each folder + launch.json row: what each key runs, on which
+        // port (the running screen shows the one it got).
+        for r in runnables.iter().filter(|r| r.debug != r.run) {
+            let Some(with) = &r.debugs_with else {
+                continue;
+            };
+            let on = |i: usize| {
+                p.apps[i]
+                    .default_port
+                    .map(|p| format!(" :{p}"))
+                    .unwrap_or_default()
+            };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  folder + launch.json: Enter runs the folder's command, {DEBUG_KEY} debugs via the config"
+                    "  {}: Enter runs{} (folder); {DEBUG_KEY} debugs{} via \"{with}\"",
+                    p.apps[r.run].app_id,
+                    on(r.run),
+                    on(r.debug),
                 ),
                 muted,
             )));
@@ -1108,6 +1162,10 @@ impl View<Msg> for ProjectsView {
             Some(Row::App(_)) => {
                 h.push(("Enter", "run"));
                 h.push(("b", "debug (b = break: starts under its debugger)"));
+                h.push((
+                    "B",
+                    "debug, waiting for your editor to attach first (VS Code: early breakpoints)",
+                ));
                 h.push(("e", "its env"));
                 h.push((
                     "v",
@@ -1131,7 +1189,14 @@ impl View<Msg> for ProjectsView {
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         self.load_launched();
-        let area = {
+        // The env view hosted on the page draws the notice in its own
+        // pane (its bottom row); drawn here too, it took a second row
+        // off that pane and its border ended above the list's. So: the
+        // page draws it across both panes, except while the env view is
+        // open, when the list ends above the env view's notice row.
+        let area = if self.env_open {
+            area
+        } else {
             let ws = self.ws.borrow();
             with_notice(f, area, &ws, theme)
         };
@@ -1140,6 +1205,11 @@ impl View<Msg> for ProjectsView {
             Constraint::Min(10),
         ])
         .areas(area);
+        let list = if self.env_open {
+            super::above_notice(list, &self.ws.borrow())
+        } else {
+            list
+        };
         self.render_list(f, list, theme);
         if self.env_open {
             let [top, rest] =

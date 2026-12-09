@@ -175,6 +175,41 @@ impl DashboardView {
         });
     }
 
+    /// `C`: the VS Code attach configuration of every app whose
+    /// debugger listens, to the clipboard (as `y` copies the log), to
+    /// paste into a launch.json's `"configurations"`.
+    fn copy_attach_config(&self) {
+        let targets: Vec<crate::debug::attach::Target> = self
+            .ws
+            .borrow()
+            .run
+            .as_ref()
+            .map(|r| r.apps.iter().filter_map(|a| a.attach_target()).collect())
+            .unwrap_or_default();
+        let text = crate::debug::attach::snippet(&targets);
+        if text.is_empty() {
+            self.ws
+                .borrow_mut()
+                .notice("no debugger listens in this run — nothing to attach to");
+            return;
+        }
+        let n = targets.len();
+        let path = self
+            .search_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::tui::clipboard::copy(&format!("{text}\n"), &path);
+            tx.app(Msg::LogExported(res.map(|()| {
+                format!(
+                    "copied the attach config of {n} app(s): paste it into .vscode/launch.json's \"configurations\" (or your user settings' \"launch\")"
+                )
+            })));
+        });
+    }
+
     fn attach_hint(&self) -> String {
         let ws = self.ws.borrow();
         let Some(run) = &ws.run else {
@@ -414,8 +449,11 @@ impl View<Msg> for DashboardView {
             ("a", "merged"),
             ("x", "stop all"),
             ("r", "relaunch"),
-            ("o", "editor"),
+            ("o", "editor (on the project)"),
             ("c", "attach info"),
+            // `C`: `y`'s copy for the attach configuration, next to
+            // `c` that shows where it attaches.
+            ("C", "copy the VS Code attach config (launch.json entries)"),
         ]
     }
 
@@ -617,6 +655,7 @@ impl View<Msg> for DashboardView {
                 let hint = self.attach_hint();
                 self.ws.borrow_mut().notice(hint);
             }
+            KeyCode::Char('C') => self.copy_attach_config(),
             _ => return KeyOutcome::Pass,
         }
         KeyOutcome::Consumed
@@ -674,18 +713,13 @@ impl View<Msg> for DashboardView {
                     }
                     RunEvent::LaunchJsonWritten(p) => {
                         ws.notice(format!("attach configs written to {}", p.display()));
-                        if ws.cfg.editor.open_on_debug && !ws.cfg.editor.terminal {
-                            let root = ws.project().map(|p| p.root.clone()).unwrap_or_default();
-                            let argv = ws.cfg.editor_argv(&root, &[]);
-                            if let Err(e) = crate::debug::editor::open_detached(&argv) {
-                                ws.error(format!("editor: {e}"));
-                            }
-                        } else if ws.cfg.editor.open_on_debug {
-                            ws.notice(format!(
-                                "attach configs written to {} — press o to open the editor",
-                                p.display()
-                            ));
-                        }
+                    }
+                    // The editor opens on a project once its debugged
+                    // apps listen (not at spawn: nothing to attach to
+                    // yet), once per project.
+                    RunEvent::DebugReady { root, .. } => {
+                        let root = root.clone();
+                        super::open_on_debug_ready(&mut ws, &root);
                     }
                     RunEvent::Failed { app_id, reason } if app_id.is_empty() => {
                         ws.error(reason.clone());

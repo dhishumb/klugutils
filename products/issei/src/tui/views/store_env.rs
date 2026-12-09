@@ -2,7 +2,8 @@
 //! (onboarded with gitops): every key × `local` and each environment,
 //! as a launch writes them ([`crate::storeenv::grid`]), edited in place
 //! with the Env tab's keys: `Enter` / `i` edit a cell, `a` add a key,
-//! `d` delete one, `#` mark it secret, `c` copy a column into another's
+//! `d` delete one, `#` flip it between secret and plain (the owner's
+//! mark, kept over the name rule and every refresh), `c` copy a column into another's
 //! empty values, `*` reveal (the *mask secrets* setting), `/` filter,
 //! `y` / `p` yank and paste, `r` refresh from gitops, `t` take gitops's
 //! value where it differs from an edit. Each row says where the value in
@@ -53,7 +54,7 @@ const MASK: &str = "••••••••";
 /// What an empty secret the app needs shows (ASCII).
 pub const NEEDS_VALUE: &str = "- needs value";
 /// The footer: the keys people could not find, always shown.
-pub const FOOTER: &str = "* reveal · Enter edit · E env in editor · I import · S set across apps · a add · d delete · # secret · c copy column · t take gitops · r refresh from gitops · / filter";
+pub const FOOTER: &str = "* reveal · Enter edit · E env in editor · I import · S set across apps · a add · d delete · # secret/plain · c copy column · t take gitops · r refresh from gitops · / filter";
 
 /// The one line `E` gives when there is no editor to open.
 pub const NO_EDITOR: &str =
@@ -63,15 +64,7 @@ pub const NO_EDITOR: &str =
 /// else `$EDITOR`; `None` when all three are empty. The classic grid's
 /// `E` / `A` take the same.
 pub(super) fn editor_command(cfg: &crate::config::Config) -> Option<String> {
-    let set = cfg.editor.command.trim();
-    if !set.is_empty() {
-        return Some(set.to_string());
-    }
-    ["VISUAL", "EDITOR"]
-        .iter()
-        .filter_map(|v| std::env::var(v).ok())
-        .map(|v| v.trim().to_string())
-        .find(|v| !v.is_empty())
+    cfg.editor_program()
 }
 
 /// At start: remove the `*.store.env` files a crash left in
@@ -672,7 +665,7 @@ impl View<Msg> for StoreEnvView {
             ("*", "reveal"),
             ("a", "add key"),
             ("d", "delete key"),
-            ("#", "mark secret"),
+            ("#", "secret <-> plain (yours: kept on refresh)"),
             ("c", "copy column into empty values"),
             // `t`: the one key the classic grid has no use for, kept
             // next to the mark it answers ("gitops differs").

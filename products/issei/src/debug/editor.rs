@@ -6,10 +6,19 @@ use std::process::{Command, Stdio};
 /// Start a GUI editor detached from the TUI (its own session, no
 /// terminal), so it outlives issei and never draws on our screen.
 pub fn open_detached(argv: &[String]) -> std::io::Result<()> {
+    open_detached_in(argv, None)
+}
+
+/// [`open_detached`] with its working folder `dir` (the project root
+/// when it opens a project).
+pub fn open_detached_in(argv: &[String], dir: Option<&std::path::Path>) -> std::io::Result<()> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("no editor configured"))?;
     let mut cmd = Command::new(prog);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

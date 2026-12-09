@@ -411,6 +411,51 @@ impl Config {
         Some(entries.join(":"))
     }
 
+    /// The editor to run: the *editor command* setting, else `$VISUAL`,
+    /// else `$EDITOR`; `None` when all three are empty.
+    pub fn editor_program(&self) -> Option<String> {
+        let set = self.editor.command.trim();
+        if !set.is_empty() {
+            return Some(set.to_string());
+        }
+        ["VISUAL", "EDITOR"]
+            .iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .map(|v| v.trim().to_string())
+            .find(|v| !v.is_empty())
+    }
+
+    /// The argv that opens the editor on a project folder (`o`, and a
+    /// debug run with *open editor on debug*): the *editor args* with
+    /// `{root}` the folder and `{files}` / `{file}` the folder too unless
+    /// `{root}` is already there, so a plain `{files}` (or `--wait
+    /// {files}`) opens the project instead of an empty window. A GUI
+    /// editor is not waited on here (it runs detached), so its `--wait`
+    /// / `-w` is left out. `None` when there is no editor at all.
+    pub fn editor_open_argv(&self, root: &std::path::Path) -> Option<Vec<String>> {
+        let program = self.editor_program()?;
+        let args = if self.editor.args.is_empty() {
+            vec!["{files}".to_string()]
+        } else {
+            self.editor.args.clone()
+        };
+        let names_root = args.iter().any(|a| a.contains("{root}"));
+        let folder = root.display().to_string();
+        let mut argv = vec![program];
+        for a in args {
+            match a.as_str() {
+                "--wait" | "-w" if !self.editor.terminal => {}
+                "{files}" | "{file}" => {
+                    if !names_root {
+                        argv.push(folder.clone());
+                    }
+                }
+                _ => argv.push(a.replace("{root}", &folder)),
+            }
+        }
+        Some(argv)
+    }
+
     /// The editor argv with placeholders expanded. `files` may be empty.
     pub fn editor_argv(&self, root: &std::path::Path, files: &[std::path::PathBuf]) -> Vec<String> {
         let mut argv = vec![self.editor.command.clone()];

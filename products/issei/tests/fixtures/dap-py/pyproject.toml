@@ -1,0 +1,13 @@
+[project]
+name = "dap-py"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = []
+
+# The DAP attach proof (tests/dap_attach.rs): a plain `python app.py`,
+# debugged through the venv's own debugpy (the test builds `.venv` in a
+# temp copy; this folder holds no venv).
+[tool.issei]
+run = ["python", "app.py"]
+role = "service"
+port_key = "PORT"

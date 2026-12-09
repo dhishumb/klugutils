@@ -1009,6 +1009,57 @@ fn headless_launch_tears_down_when_its_reader_goes_away() {
     assert!(db.runs_open().unwrap().is_empty());
 }
 
+/// `issei launch … > /dev/null` with no terminal: macOS's `poll` says
+/// POLLNVAL for `/dev/null`, which is not a reader going away. The
+/// launch keeps running until it is stopped.
+#[test]
+fn headless_launch_to_dev_null_keeps_running() {
+    let (home, repo, _port) = launch_fixture();
+    let events = home.path().join("events.jsonl");
+    let null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .args(["launch", "p", "--force", "--json", "--events"])
+        .arg(&events)
+        .env("ISSEI_HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(null)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let read = || std::fs::read_to_string(&events).unwrap_or_default();
+    while !read().contains("\"type\":\"all_up\"") {
+        if let Some(s) = child.try_wait().unwrap() {
+            panic!("issei exited ({s:?}) before all_up: {}", read());
+        }
+        assert!(Instant::now() < deadline, "no all_up: {}", read());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Several of its half-second watch ticks.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "stopped on its own: {}",
+        read()
+    );
+    assert!(!read().contains("stdout closed"), "{}", read());
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = wait_exit(&mut child, deadline, "SIGTERM");
+    assert!(status.success(), "{status:?}: {}", read());
+    assert!(read().contains("\"signal\":\"SIGTERM\""), "{}", read());
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join(".env")).unwrap(),
+        "ORIGINAL=1\n"
+    );
+}
+
 #[test]
 fn headless_launch_tears_down_when_its_parent_dies() {
     let (home, repo, _port) = launch_fixture();
@@ -2799,6 +2850,52 @@ fn debug_apps_mix_modes_in_one_launch_and_events_go_to_a_file() {
         !text.iter().any(|l| l.starts_with('{')),
         "no JSON on stdout without --json: {text:?}"
     );
+    // Then the configuration to paste, absolute paths, one line.
+    let cfg_line = text
+        .iter()
+        .find_map(|l| l.strip_prefix("  attach config (VS Code launch.json): "))
+        .unwrap_or_else(|| panic!("{text:?}"));
+    let pasted: serde_json::Value = serde_json::from_str(cfg_line).unwrap();
+    let dir = repo.path().display().to_string();
+    assert_eq!(
+        pasted,
+        json!({"name": "Attach dbg (issei)", "type": "debugpy", "request": "attach",
+               "connect": {"host": "127.0.0.1", "port": dp},
+               "pathMappings": [{"localRoot": dir, "remoteRoot": dir}],
+               "justMyCode": false})
+    );
+    // `issei debug attach-config` while the run is up: the same entry.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .env("ISSEI_HOME", home.path())
+        .args(["debug", "attach-config", "p", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        got,
+        json!([{"app": "dbg", "adapter": "debugpy", "port": dp, "pid": ready["pid"],
+                "cwd": repo.path(), "listening": true, "config": pasted,
+                "vscode": null}])
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .env("ISSEI_HOME", home.path())
+        .args(["debug", "attach-config", "p", "dbg"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        shown.starts_with(&format!("dbg: debugpy on 127.0.0.1:{dp}\n")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("// paste into .vscode/launch.json \"configurations\""),
+        "{shown}"
+    );
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child.id() as i32),
         nix::sys::signal::Signal::SIGTERM,
@@ -2817,6 +2914,15 @@ fn debug_apps_mix_modes_in_one_launch_and_events_go_to_a_file() {
             .lines()
             .any(|l| l == "old")
     );
+    // The run is down: nothing to attach to, exit 1, one line.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .env("ISSEI_HOME", home.path())
+        .args(["debug", "attach-config", "p"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no debug run of `p` is up"), "{err}");
 }
 
 #[test]

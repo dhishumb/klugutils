@@ -287,10 +287,11 @@ pub struct EnvVar {
 impl EnvVar {
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
         let key = key.into();
-        let secret = crate::envfile::is_secret_key(&key);
+        let value = value.into();
+        let secret = crate::envfile::is_secret_pair(&key, &value);
         Self {
             key,
-            value: value.into(),
+            value,
             position: 0,
             comment: None,
             secret,

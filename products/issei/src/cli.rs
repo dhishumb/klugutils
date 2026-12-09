@@ -108,6 +108,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: EnvCmd,
     },
+    /// What an editor you attach from needs for a debug run that is up:
+    /// read only, nothing is written anywhere.
+    Debug {
+        #[command(subcommand)]
+        cmd: DebugCmd,
+    },
     /// Remove a project from the store (the repo is untouched).
     Remove { slug: String },
     /// An app's settings: `app set <slug> <app> --env-policy …`.
@@ -443,6 +449,25 @@ pub enum EnvCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Mark a key a secret or plain, in every env of the project (no
+    /// value is read or printed; the value stays as it is). A secret is
+    /// masked, and an env with no value for it shows `- needs value` and
+    /// refuses a launch without `--force`; a plain key is shown and never
+    /// missing. For a project onboarded with gitops the mark is the
+    /// owner's: onboarding again and a refresh keep it. Exactly one of
+    /// `--secret` / `--plain`.
+    Mark {
+        slug: String,
+        key: String,
+        #[arg(long, conflicts_with = "plain", required_unless_present = "plain")]
+        secret: bool,
+        #[arg(long)]
+        plain: bool,
+        /// `{"project","key","secret","values"}`: `values` = how many
+        /// stored values took the flag.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove keys from one env of an app (of the project, for one
     /// onboarded with gitops), all or nothing.
     Unset {
@@ -451,6 +476,26 @@ pub enum EnvCmd {
         env: String,
         #[arg(required = true)]
         keys: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DebugCmd {
+    /// The VS Code attach configuration of each debugged app of a
+    /// running debug launch of the project (`issei launch <slug> --mode
+    /// debug`, or `b` in the TUI): paste it into `.vscode/launch.json`'s
+    /// `"configurations"` or your user settings' `"launch"`. Names the
+    /// project's own attach config on the same port when it has one.
+    /// Exit 1 when no debug run of the project is up.
+    AttachConfig {
+        slug: String,
+        /// One app only.
+        app: Option<String>,
+        /// `[{"app","adapter","port","pid","cwd","listening","config","vscode"}]`:
+        /// `config` is the launch.json entry, `vscode` the name of the
+        /// project's own matching attach config (or null).
         #[arg(long)]
         json: bool,
     },
@@ -596,6 +641,7 @@ pub fn main() -> anyhow::Result<()> {
         }) => dbenv_cmd(&slug, &env, app.as_deref(), json),
         Some(Command::List { json }) => list(json),
         Some(Command::Env { cmd }) => env_cmd(cmd),
+        Some(Command::Debug { cmd }) => debug_cmd(cmd),
         Some(Command::Lint { json }) => lint(json),
         Some(Command::Kludge { apply }) => kludge(apply),
         Some(Command::Doctor { apply, json }) => doctor(apply, json),
@@ -1327,6 +1373,105 @@ fn store_env_name(db: &Db, cfg: &Config, project: &crate::model::Project, env: &
         .unwrap_or_else(|e| cli_out::usage(&format!("{e:#}")))
 }
 
+fn debug_cmd(cmd: DebugCmd) -> anyhow::Result<()> {
+    let DebugCmd::AttachConfig { slug, app, json } = cmd;
+    let db = Db::open_default()?;
+    let project = db
+        .get_project(&slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let open = db.runs_open()?;
+    let live = open.iter().any(|r| {
+        r.owner_alive()
+            && r.project_slug
+                .as_deref()
+                .is_none_or(|s| s.split('+').any(|x| x == slug))
+    });
+    let copy = db.root().join("launch").join(format!("{slug}.json"));
+    let read = std::fs::read_to_string(&copy)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let (true, Some(read)) = (live, read) else {
+        anyhow::bail!(
+            "no debug run of `{slug}` is up: start one (issei launch {slug} --mode debug, or b in the TUI), then ask again"
+        );
+    };
+    // The pids from the journal of the live run (the copy has none).
+    let pid_of = |app: &str| {
+        open.iter()
+            .filter(|r| r.owner_alive())
+            .flat_map(|r| r.pids.iter())
+            .find(|p| p.app_id == app)
+            .map(|p| p.pid)
+    };
+    let targets: Vec<_> = crate::debug::attach::targets_from_copy(&read, &project.root)
+        .into_iter()
+        .map(|mut t| {
+            if t.pid == 0 {
+                t.pid = pid_of(&t.app_id).unwrap_or(0);
+            }
+            t
+        })
+        .filter(|t| {
+            app.as_deref().is_none_or(|a| {
+                t.app_id == a || t.app_id.rsplit_once('/').is_some_and(|(_, x)| x == a)
+            })
+        })
+        .collect();
+    if targets.is_empty() {
+        anyhow::bail!(
+            "the debug run of `{slug}` has no {}debugger to attach to",
+            app.as_deref()
+                .map(|a| format!("`{a}` "))
+                .unwrap_or_default()
+        );
+    }
+    let listening =
+        |t: &crate::debug::attach::Target| t.port.is_none_or(|p| !crate::launch::ports::is_free(p));
+    if json {
+        print_json(&serde_json::Value::Array(
+            targets
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "app": t.app_id,
+                        "adapter": t.adapter.to_string(),
+                        "port": t.port,
+                        "pid": t.pid,
+                        "cwd": t.cwd,
+                        "listening": listening(t),
+                        "config": crate::debug::attach::vscode(t),
+                        "vscode": crate::debug::attach::matching_config(&project.root, t),
+                    })
+                })
+                .collect(),
+        ));
+        return Ok(());
+    }
+    for t in &targets {
+        println!(
+            "{}: {}{}",
+            t.app_id,
+            match t.port {
+                Some(p) => format!("{} on 127.0.0.1:{p}", t.adapter),
+                None => format!("{} by pid {}", t.adapter, t.pid),
+            },
+            if listening(t) {
+                ""
+            } else {
+                " (not listening now)"
+            }
+        );
+        if let Some(n) = crate::debug::attach::matching_config(&project.root, t) {
+            println!("  VS Code: run \"{n}\" (your launch.json)");
+        }
+    }
+    println!(
+        "\n// paste into .vscode/launch.json \"configurations\" (or your user settings' \"launch\"):"
+    );
+    println!("{}", crate::debug::attach::snippet(&targets));
+    Ok(())
+}
+
 fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     match cmd {
@@ -1491,6 +1636,54 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
                 "{slug}/{app} {env} {key}: {}{}",
                 if existed { "set" } else { "created" },
                 if flag { " (secret)" } else { "" }
+            );
+            Ok(())
+        }
+        EnvCmd::Mark {
+            slug,
+            key,
+            secret,
+            plain: _,
+            json,
+        } => {
+            let (project, store) = env_project(&db, &slug, None)?;
+            let pid = project.id.unwrap_or_default();
+            let in_store = store && db.project_env_all(pid)?.iter().any(|v| v.key == key);
+            let mut in_apps = false;
+            for a in project.apps.iter().filter_map(|a| a.id) {
+                for e in crate::model::EnvName::ALL {
+                    in_apps |= db.env_get(a, e, &key)?.is_some();
+                }
+            }
+            let known = store && crate::projenv::known_secrets(&db, pid, None)?.contains(&key);
+            if !in_store && !in_apps && !known {
+                anyhow::bail!("`{slug}` has no key `{key}`: issei env show {slug}");
+            }
+            let values = if store {
+                crate::storeenv::mark(&db, &project, &key, secret)?
+            } else {
+                let mut n = 0;
+                for a in project.apps.iter().filter_map(|a| a.id) {
+                    n += db.env_set_secret(a, &key, secret)?;
+                }
+                n
+            };
+            if json {
+                print_json(&serde_json::json!({
+                    "project": slug,
+                    "key": key,
+                    "secret": secret,
+                    "values": values,
+                }));
+                return Ok(());
+            }
+            println!(
+                "{slug} {key}: {}",
+                if secret {
+                    "a secret in every env (masked; an env with no value needs one before it launches)"
+                } else {
+                    "plain in every env (shown; never a missing secret)"
+                }
             );
             Ok(())
         }
@@ -2630,19 +2823,35 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
 /// Whether nobody reads our stdout any more: the pipe's other end is
 /// closed, which `poll` reports as a hang-up (macOS) or an error
 /// (Linux) when asked whether the pipe is writable; asked for nothing,
-/// macOS says nothing. A terminal or a file never says so.
+/// macOS says nothing. A terminal or a file never says so, and neither
+/// does `/dev/null`: macOS's `poll` answers `POLLNVAL` for a character
+/// device it cannot poll, so `POLLNVAL` alone counts only when fd 1 is
+/// really gone (`fstat` fails).
 fn stdout_closed() -> bool {
     use std::os::fd::AsFd;
 
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     let out = std::io::stdout();
     let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLOUT)];
-    match poll(&mut fds, PollTimeout::ZERO) {
-        Ok(n) if n > 0 => fds[0].revents().is_some_and(|r| {
-            r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
-        }),
-        _ => false,
+    let revents = match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(n) if n > 0 => fds[0].revents(),
+        _ => None,
+    };
+    closed_by(revents, || nix::sys::stat::fstat(out.as_fd()).is_ok())
+}
+
+/// What [`stdout_closed`] makes of `poll`'s answer: an error or a
+/// hang-up is a closed reader; `POLLNVAL` is one only when `fd_ok` says
+/// the descriptor is not there (asked only then).
+fn closed_by(revents: Option<nix::poll::PollFlags>, fd_ok: impl FnOnce() -> bool) -> bool {
+    use nix::poll::PollFlags;
+    let Some(r) = revents else {
+        return false;
+    };
+    if r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP) {
+        return true;
     }
+    r.contains(PollFlags::POLLNVAL) && !fd_ok()
 }
 
 fn tui_main(layout: Option<crate::config::Layout>) -> anyhow::Result<()> {
@@ -3194,4 +3403,46 @@ fn setting_field(key: &str) -> &'static crate::tui::views::settings::Field {
             keys.join(", ")
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nix::poll::PollFlags;
+
+    use super::closed_by;
+
+    #[test]
+    fn pollnval_on_a_descriptor_that_is_there_is_not_a_closed_reader() {
+        // `/dev/null` on macOS: POLLNVAL, but fstat works.
+        assert!(!closed_by(Some(PollFlags::POLLNVAL), || true));
+        // fd 1 really gone.
+        assert!(closed_by(Some(PollFlags::POLLNVAL), || false));
+        // A pipe whose reader went away: hang-up (macOS) or error (Linux),
+        // whatever fstat says.
+        assert!(closed_by(Some(PollFlags::POLLHUP), || true));
+        assert!(closed_by(Some(PollFlags::POLLERR), || true));
+        // Writable, or nothing to say.
+        assert!(!closed_by(Some(PollFlags::POLLOUT), || false));
+        assert!(!closed_by(None, || false));
+    }
+
+    #[test]
+    fn dev_null_as_stdout_is_not_closed() {
+        use std::os::fd::AsFd;
+
+        use nix::poll::{PollFd, PollTimeout, poll};
+        let null = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let mut fds = [PollFd::new(null.as_fd(), PollFlags::POLLOUT)];
+        let revents = match poll(&mut fds, PollTimeout::ZERO) {
+            Ok(n) if n > 0 => fds[0].revents(),
+            _ => None,
+        };
+        assert!(
+            !closed_by(revents, || nix::sys::stat::fstat(null.as_fd()).is_ok()),
+            "{revents:?}"
+        );
+    }
 }

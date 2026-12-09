@@ -270,14 +270,15 @@ pub fn set(
                     || projenv::known_secrets(db, pid, app)?
                         .iter()
                         .any(|k| k == key)
-                    || envfile::is_secret_key(key),
+                    || envfile::is_secret_pair(key, value),
             )
         }
     };
     let created = db.set_project_value(pid, &env, key, value, secret)?;
-    // A flag given is the key's in every env, as for an app's own values.
+    // A flag given is the key's in every env, as for an app's own
+    // values, and the owner's mark: kept over every later import.
     if let Some(s) = flag {
-        db.set_project_secret(pid, key, s)?;
+        db.mark_project_key(pid, key, s)?;
     }
     Ok(created)
 }
@@ -345,8 +346,8 @@ pub fn delete_key(db: &Db, project: &Project, key: &str) -> anyhow::Result<usize
     Ok(n)
 }
 
-/// Flip whether `key` is secret, in every env of the project and its
-/// apps' own values. The new flag.
+/// Flip whether `key` is secret ([`mark`] with the other flag). The new
+/// flag.
 pub fn toggle_secret(
     db: &Db,
     project: &Project,
@@ -359,14 +360,28 @@ pub fn toggle_secret(
     let now = projenv::known_secrets(db, pid, app)?
         .iter()
         .any(|k| k == key);
-    let secret = !now;
-    db.set_project_secret(pid, key, secret)?;
+    mark(db, project, key, !now)?;
+    Ok(!now)
+}
+
+/// The owner's word on `key`: a secret (masked everywhere; an env with
+/// no value shows `- needs value` and a launch there is refused without
+/// `--force`) or plain (shown; nothing missing), in every env of the
+/// project and in its apps' own values. No value changes. The mark is
+/// kept: onboarding again and a refresh never undo it, and a value
+/// stored later for the key takes it. How many store values took it.
+pub fn mark(db: &Db, project: &Project, key: &str, secret: bool) -> anyhow::Result<usize> {
+    let pid = project
+        .id
+        .ok_or_else(|| anyhow::anyhow!("project {} is not stored", project.slug))?;
+    let n = db.mark_project_key(pid, key, secret)?;
     for a in &project.apps {
         if let Some(id) = a.id {
             db.env_set_secret(id, key, secret)?;
         }
     }
-    Ok(secret)
+    db.rebuild_master()?;
+    Ok(n)
 }
 
 /// Copy `from`'s values into `to` where `to` has none (its placeholders
