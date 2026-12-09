@@ -396,10 +396,78 @@ fn synthesize_paste() -> Result<(), String> {
 /// Send the OS copy keystroke (⌘c / Ctrl+c; Ctrl+Shift+c in a Linux
 /// terminal, where Ctrl+c would interrupt) to the frontmost app. The
 /// clipboard watcher then records the result like any other copy.
+///
+/// 3.47.0: one log line per press with what came of it (`CopyOutcome`),
+/// so a press that sent nothing is told from one that sent the keystroke
+/// to an app with nothing selected. The clipboard is never read here.
 pub fn synthesize_copy() {
-    if let Err(e) = synthesize_chord('c', in_terminal()) {
-        say!("copy synth failed ({e}); check Accessibility permission");
+    let shift = in_terminal();
+    let result = synthesize_chord('c', shift);
+    // Asked only after a failure, and without the prompt: macOS shows no
+    // dialog for `AXIsProcessTrustedWithOptions(prompt: false)`.
+    report_copy(result, shift, || {
+        crate::platform::accessibility_trusted(false)
+    });
+}
+
+/// What a press of the copy key came to (3.47.0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    /// The keystroke went to the app in front (whether it had anything
+    /// selected to copy is the app's business; the clipboard watcher
+    /// records a copy as it records any).
+    Sent,
+    /// Not sent: no Accessibility grant (macOS).
+    NotPermitted,
+    /// Not sent, or not all of it: the reason.
+    Failed(String),
+}
+
+impl CopyOutcome {
+    /// `trusted` is asked only for a failure: a failure without the
+    /// grant is that, anything else is the reason itself.
+    pub fn of(result: Result<(), String>, trusted: impl FnOnce() -> bool) -> Self {
+        match result {
+            Ok(()) => Self::Sent,
+            Err(_) if !trusted() => Self::NotPermitted,
+            Err(e) => Self::Failed(e),
+        }
     }
+
+    /// The log line: the outcome and the keystroke, never what was copied.
+    pub fn line(&self, shift: bool) -> String {
+        let chord = copy_chord(shift);
+        match self {
+            Self::Sent => format!("copy key: {chord} sent to the app in front"),
+            Self::NotPermitted => format!(
+                "copy key: not permitted, {chord} not sent: {} has no Accessibility grant \
+                 (System Settings, Privacy & Security, Accessibility)",
+                crate::brand::APP_NAME
+            ),
+            Self::Failed(e) => format!("copy key: {chord} failed: {e}"),
+        }
+    }
+}
+
+/// The copy keystroke as the log names it: `Cmd+c` on macOS, `Ctrl+c`
+/// elsewhere, `Ctrl+Shift+c` in a Linux terminal.
+fn copy_chord(shift: bool) -> &'static str {
+    match (cfg!(target_os = "macos"), shift) {
+        (true, _) => "Cmd+c",
+        (false, true) => "Ctrl+Shift+c",
+        (false, false) => "Ctrl+c",
+    }
+}
+
+/// Log a copy press's outcome, one line; returns it (tests).
+fn report_copy(
+    result: Result<(), String>,
+    shift: bool,
+    trusted: impl FnOnce() -> bool,
+) -> CopyOutcome {
+    let outcome = CopyOutcome::of(result, trusted);
+    say!("{}", outcome.line(shift));
+    outcome
 }
 
 /// The terminals whose paste is Ctrl+Shift+v (3.38.0, Linux), by
@@ -503,6 +571,66 @@ mod tests {
             ("Navigator", "firefox"),
         ] {
             assert!(!is_terminal(i, c), "{i} / {c}");
+        }
+    }
+
+    /// 3.47.0 (plan `docs/plans/batch-1209.md`, P2): each copy press logs
+    /// one line with its outcome, sent, not permitted or failed with the
+    /// reason, and nothing else: the line is the whole of what is said,
+    /// so no clipboard text can be in it (the path never reads the
+    /// clipboard). The grant is asked only after a failure. No keystroke
+    /// is sent here: the results are given.
+    #[test]
+    fn a_copy_press_logs_its_outcome_and_never_the_clipboard() {
+        let chord = copy_chord(false);
+        let lines = |o: &CopyOutcome| {
+            crate::brand::said()
+                .lines()
+                .filter(|l| *l == o.line(false))
+                .count()
+        };
+        // Sent: the grant is not asked.
+        let sent = report_copy(Ok(()), false, || panic!("asked the grant after a send"));
+        assert_eq!(sent, CopyOutcome::Sent);
+        assert_eq!(
+            sent.line(false),
+            format!("copy key: {chord} sent to the app in front")
+        );
+        // Not permitted: a failure without the grant.
+        let denied = report_copy(Err("NoPermission".into()), false, || false);
+        assert_eq!(denied, CopyOutcome::NotPermitted);
+        assert_eq!(
+            denied.line(false),
+            format!(
+                "copy key: not permitted, {chord} not sent: {} has no Accessibility grant \
+                 (System Settings, Privacy & Security, Accessibility)",
+                crate::brand::APP_NAME
+            )
+        );
+        // Failed: with the grant, the reason as given.
+        let failed = report_copy(Err("failed creating event source".into()), false, || true);
+        assert_eq!(
+            failed,
+            CopyOutcome::Failed("failed creating event source".into())
+        );
+        assert_eq!(
+            failed.line(false),
+            format!("copy key: {chord} failed: failed creating event source")
+        );
+        // One line each, in the log (no other test presses the copy key).
+        for o in [&sent, &denied, &failed] {
+            assert_eq!(lines(o), 1, "{}", o.line(false));
+        }
+        // The keystroke's name per platform and target.
+        if cfg!(target_os = "macos") {
+            assert_eq!(copy_chord(true), "Cmd+c");
+            assert_eq!(chord, "Cmd+c");
+        } else {
+            assert_eq!(copy_chord(true), "Ctrl+Shift+c");
+            assert_eq!(chord, "Ctrl+c");
+        }
+        for o in [&sent, &denied, &failed] {
+            assert!(o.line(true).is_ascii(), "{}", o.line(true));
         }
     }
 

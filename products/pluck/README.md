@@ -19,7 +19,8 @@ pluck ls                   # index, kind, age, preview
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
 Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Passwords,
 Browser, and the Code, Data & cloud, Run and System groups; `Space` there
-shows a jump key for every entry), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+shows a jump key for every entry, and the footer says `Space jump keys` until
+you type), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -478,7 +479,7 @@ command line.
 | `Ctrl+Shift+y` | anywhere | Open Passwords directly, when `yoink` is installed (3.35.0) |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
-| `Ctrl+Shift+c` | anywhere | Copy in the current app |
+| `Ctrl+Shift+c` | anywhere | Copy in the current app (each press logs sent, not permitted or failed; never the text) |
 | `Ctrl+Shift+1`–`Ctrl+Shift+9` | anywhere | Paste slot N without opening the panel |
 | type / `Up` `Down` / `Enter` | panel | Filter / move / paste the item |
 | `Tab` | panel | Text → Media → Pinned → Secrets |

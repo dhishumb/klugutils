@@ -230,6 +230,10 @@ f  Artifacts              Run
   `Enter`.
 - `Up`, `Down` and `Enter` work on the jump rows too; `Esc` leaves jump
   mode (the menu stays). A space after typed text is a plain space.
+- The footer says so (3.47.0): with nothing typed, the menu's (and a
+  group's) reads `Enter open   Space jump keys   Ctrl+, settings   Ctrl+/
+  help   Esc`; the `Space` hint goes once you type; in jump mode it reads
+  `a letter opens it   Up Down Enter   Esc leave`.
 - Change a letter in Settings › Hotkeys › **Jump keys** (`jump_keys` in
   config.json), as `name=letter`, comma-separated: `dynamodb=y, s3=3`.
   A letter you give takes it from the entry that had it.
@@ -2563,7 +2567,12 @@ window still edits `config.json`; the daemon reads it when it starts.
   you clear afterwards stays clear.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
-  used because it is the interrupt key in terminals.
+  used because it is the interrupt key in terminals. Each press logs
+  one line (3.47.0): `copy key: Cmd+c sent to the app in front`,
+  `copy key: not permitted, Cmd+c not sent: Pluck has no Accessibility
+  grant (…)`, or `copy key: Cmd+c failed: <reason>`; never what was
+  copied. A sent keystroke with nothing selected copies nothing, and
+  nothing new appears in the Clipboard.
 - **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
   hotkeys, default `Ctrl+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`).
   `CmdOrCtrl+Shift` works too.

@@ -7212,6 +7212,19 @@ impl PluckApp {
             return MENU_NOTE.to_string();
         }
         let mut hints: Vec<String> = match self.open_source() {
+            // 3.47.0: `Space jump keys` while nothing is typed, where
+            // `handle_jump_keys` takes it (the menu or a group); once
+            // something is typed a space is a space, and the hint goes.
+            None if self.query.is_empty()
+                && matches!(self.view, View::Root | View::Group { .. }) =>
+            {
+                vec![
+                    keys::OPEN.hint(),
+                    keys::JUMP.hint(),
+                    keys::SETTINGS.hint(),
+                    keys::HELP.hint(),
+                ]
+            }
             None => vec![keys::OPEN.hint(), keys::SETTINGS.hint(), keys::HELP.hint()],
             Some(SourceId::Clipboard) => {
                 let enter = if self.cfg.paste_on_select {
@@ -13599,6 +13612,90 @@ mod tests {
         assert_eq!(app.open_source(), Some(SourceId::Notes));
     }
 
+    /// 3.47.0 (plan `docs/plans/batch-1209.md`, P1): "can we put that on
+    /// the footer that space is there as well". The main menu's footer
+    /// names `Space` while nothing is typed, not once something is (a
+    /// space is then a space), and in jump mode says what to do next; a
+    /// group, where `Space` works too, says so as well; no glyph.
+    #[test]
+    fn the_menus_footer_names_space_until_something_is_typed() {
+        let ctx = egui::Context::default();
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        // Past the 3.22.0 note, which the first menu shows once instead.
+        app.cfg.seen_menu_322 = true;
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, vec![]);
+        let empty = app.footer_text();
+        assert_eq!(
+            empty,
+            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc"
+        );
+        // Typed: the hint goes, and Space is text.
+        frame(&mut app, &ctx, vec![egui::Event::Text("no".into())]);
+        assert_eq!(app.query, "no");
+        let typed = app.footer_text();
+        assert_eq!(typed, "Enter open   Ctrl+, settings   Ctrl+/ help   Esc");
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(Key::Space, Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_eq!(app.query, "no ");
+        assert!(!app.jump);
+        assert!(
+            !app.footer_text().contains("Space"),
+            "{}",
+            app.footer_text()
+        );
+        // Cleared: back.
+        app.query.clear();
+        assert_eq!(app.footer_text(), empty);
+        // Jump mode: what to do next, and nothing about Space.
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(Key::Space, Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert!(app.jump);
+        let jump = app.footer_text();
+        assert_eq!(jump, "a letter opens it   Up Down Enter   Esc leave");
+        // Esc leaves: the hint is back.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.jump);
+        assert_eq!(app.footer_text(), empty);
+        // A group: Space starts jump mode there too, so it is named.
+        app.enter_view(View::Group {
+            id: GroupId::Data,
+            from_root: true,
+        });
+        assert_eq!(
+            app.footer_text(),
+            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Left back   Esc"
+        );
+        // A source's list: Space is its own (or text), never named.
+        app.enter_view(View::open(SourceId::Notes, 0, true));
+        assert!(
+            !app.footer_text().contains("Space"),
+            "{}",
+            app.footer_text()
+        );
+        for s in [&empty, &typed, &jump] {
+            assert!(s.is_ascii(), "{s}");
+            assert!(!s.chars().any(|c| GLYPHS.contains(&c)), "{s}");
+        }
+    }
+
     /// g: Browser with Google's search row first and the field saying so.
     #[test]
     fn the_google_jump_puts_its_search_first() {
@@ -14334,7 +14431,7 @@ mod tests {
         app.handle_event(&ctx, crate::Event::ShowMenu);
         assert_eq!(
             app.footer_text(),
-            "Enter open   Ctrl+, settings   Ctrl+/ help   Esc"
+            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc"
         );
     }
 

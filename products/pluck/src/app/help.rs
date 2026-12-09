@@ -425,13 +425,14 @@ mod tests {
         assert!(app.note.ed.keys);
     }
 
-    /// The root's footer names the help.
+    /// The root's footer names the help (3.47.0: and, with nothing typed,
+    /// the jump keys).
     #[test]
     fn the_main_menus_footer_names_the_help() {
         let app = app();
         assert_eq!(
             app.view_footer_text(),
-            "Enter open   Ctrl+, settings   Ctrl+/ help   Esc"
+            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc"
         );
     }
 

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## v3.47.0 — 2026-12-08
+
+### Added
+
+- **The main menu's footer says `Space` is there.** The jump keys (3.35.0) take a `Space` first, on the menu with nothing typed, and nothing on screen said so: "can we put that on the footer that space is there as well". With nothing typed, the footer of the main menu (and of a group, where `Space` works too) now reads `Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc`; once something is typed the hint goes (a space is then a space), and in jump mode the footer says, as before, `a letter opens it   Up Down Enter   Esc leave`. The hint comes from the keys table (`src/keys.rs`), whose `Space` row the help (`Ctrl+/`) already listed under Type. No key changed.
+- **The copy key logs what came of each press.** `Ctrl+Shift+c` sends the copy keystroke to the app in front, and a press that sent nothing looked the same as one that sent it to an app with nothing selected: a send logged nothing. Each press now logs one line: `copy key: Cmd+c sent to the app in front` (`Ctrl+c`, or `Ctrl+Shift+c` in a terminal, on Linux), `copy key: not permitted, Cmd+c not sent: Pluck has no Accessibility grant (System Settings, Privacy & Security, Accessibility)` when the keystroke failed and macOS says the grant is missing (asked without its prompt, and only after a failure), or `copy key: Cmd+c failed: <reason>`. Never what was copied: the copy path does not read the clipboard. Nothing changes on screen.
+
 ## v3.46.0 — 2026-12-06
 
 ### Changed

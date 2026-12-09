@@ -104,6 +104,15 @@ pub const TUCK: Binding = Binding {
     place: Place::Shared,
     hint: "tuck away",
 };
+/// `Space` on the main menu (or a group) with nothing typed: jump mode
+/// (3.35.0). 3.47.0: the menu's footer names it while nothing is typed;
+/// typed text takes a space as a space, so the hint goes then.
+pub const JUMP: Binding = Binding {
+    keys: &["Space"],
+    what: "on an empty main-menu search: jump keys, one letter per entry",
+    place: Place::Type,
+    hint: "jump keys",
+};
 
 /// Every key of the panel, in the order the help lists them (within a
 /// section, groups in the order they first appear).
@@ -114,11 +123,7 @@ pub const KEYS: &[Binding] = &[
         "at the main menu: search every source; in a source: narrow its list",
         Place::Type,
     ),
-    row(
-        &["Space"],
-        "on an empty main-menu search: jump keys, one letter per entry",
-        Place::Type,
-    ),
+    JUMP,
     // `/` alone: a fold would read `/words` as two keys.
     row(
         &["/"],
@@ -718,7 +723,8 @@ mod tests {
         assert_eq!(ESC.hint(), "Esc");
         assert_eq!(TUCK.hint(), "Ctrl+Shift+h tuck away");
         assert_eq!(OPEN.hint(), "Enter open");
-        for b in [HELP, SETTINGS, OPEN, BACK, ESC, TUCK] {
+        assert_eq!(JUMP.hint(), "Space jump keys");
+        for b in [HELP, SETTINGS, OPEN, BACK, ESC, TUCK, JUMP] {
             assert!(
                 KEYS.iter().any(|k| k.keys == b.keys && k.place == b.place),
                 "{:?} is not in KEYS",
