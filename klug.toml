@@ -108,7 +108,7 @@ platforms = ["macos", "linux"]                   # linux: works (Secret Service,
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
-tag = "v8.13.0"
+tag = "v8.14.0"
 # scripts/install.sh installs kludge and links kl -> kludge. It restarts a
 # server with no session itself (nothing is lost); under klug (KLUG=1) it
 # never asks about one with sessions: it leaves it running and exits 0,
@@ -126,7 +126,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
-tag = "v4.0.0"
+tag = "v5.0.0"
 binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
@@ -138,7 +138,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.13.0"
+tag = "v1.14.0"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
 # macOS from 1.10.0: both are links into $APP_DIR/Tatami.app (bundle id
 # com.vgupta.tatami; the agent runs its Contents/MacOS/tatamid), as Pluck's
@@ -220,7 +220,7 @@ platforms = ["macos", "linux"]                   # linux: the Secret Service, el
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.46.0"
+tag = "v3.47.0"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]
