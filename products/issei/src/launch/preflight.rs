@@ -176,7 +176,33 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
         }
     }
     out.sort_by(|a, b| b.level.cmp(&a.level).then(a.app_id.cmp(&b.app_id)));
+    follow_missing_secrets(&mut out);
     out
+}
+
+/// The info line naming missing secrets that are secret only by the
+/// pre-5.0 rule ([`crate::projenv::OLD_RULE`]) goes right after its
+/// app's missing-secrets warning, the line it explains, instead of with
+/// the other info lines at the end.
+fn follow_missing_secrets(out: &mut Vec<Finding>) {
+    let notes: Vec<Finding> = out
+        .iter()
+        .filter(|f| f.level == Level::Info && f.text.contains(crate::projenv::OLD_RULE))
+        .cloned()
+        .collect();
+    for n in notes {
+        let Some(at) = out.iter().position(|f| {
+            f.level == Level::Warn
+                && f.app_id == n.app_id
+                && f.text.starts_with(crate::projenv::MISSING_SECRETS)
+        }) else {
+            continue;
+        };
+        if let Some(from) = out.iter().position(|f| *f == n) {
+            let f = out.remove(from);
+            out.insert(at + 1, f);
+        }
+    }
 }
 
 pub fn has_errors(findings: &[Finding]) -> bool {

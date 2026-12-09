@@ -1,6 +1,8 @@
 //! The TUI ended by anything but `q` tears down as `q` does: SIGHUP (a
 //! terminal tab closed), SIGTERM (a kill), the controlling terminal lost
-//! (its pty master closed: the kernel's SIGHUP, then EIO). Every case
+//! (its pty master closed: the kernel's SIGHUP, then EIO), and a
+//! terminal lost that is not the controlling one (no SIGHUP at all: on
+//! macOS only a `poll` that asks for input sees the hang-up). Every case
 //! is a real `issei --projects` on a pty of its own, a run started from
 //! the profiles screen by keys, then the signal: the app's process is
 //! gone, its port closed, the `.env` back byte for byte with no backup
@@ -126,7 +128,10 @@ impl Drop for Tui {
 }
 
 impl Tui {
-    fn start(home: &Path) -> Tui {
+    /// `controlling`: the pty is issei's controlling terminal (a session
+    /// of its own, as a terminal emulator starts a shell); else it is
+    /// only its stdin / stdout / stderr, and losing it sends no SIGHUP.
+    fn start(home: &Path, controlling: bool) -> Tui {
         let OpenptyResult { master, slave } = openpty(
             &Winsize {
                 ws_row: 36,
@@ -159,14 +164,16 @@ impl Tui {
         // SAFETY: only async-signal-safe calls between fork and exec: a
         // session of its own with the pty as its controlling terminal,
         // as a terminal emulator starts a shell.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::from)?;
-                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        if controlling {
+            unsafe {
+                cmd.pre_exec(|| {
+                    nix::unistd::setsid().map_err(std::io::Error::from)?;
+                    if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         let child = cmd.spawn().unwrap();
         drop(slave);
@@ -232,8 +239,11 @@ impl Tui {
 
 enum End {
     Signal(Signal),
-    /// The pty master closed: the terminal is gone.
+    /// The pty master closed: the controlling terminal is gone.
     TerminalLost,
+    /// The pty master closed, the pty not being issei's controlling
+    /// terminal: no SIGHUP comes.
+    UncontrolledTerminalLost,
 }
 
 /// One pty test at a time (see [`Tui::start`]).
@@ -249,7 +259,8 @@ fn torn_down_by(end: End) {
     let env = repo.join(".env");
     let bak: PathBuf = issei::launch::envwrite::backup_path(&env);
 
-    let mut tui = Tui::start(&home);
+    let controlling = !matches!(end, End::UncontrolledTerminalLost);
+    let mut tui = Tui::start(&home, controlling);
     until("the projects screen", 30, || tui.drew("profiles"));
     tui.keys("2");
     until("the profiles screen", 10, || tui.drew("aaa svc"));
@@ -270,7 +281,7 @@ fn torn_down_by(end: End) {
             kill(Pid::from_raw(tui.pid() as i32), sig).unwrap();
             true
         }
-        End::TerminalLost => {
+        End::TerminalLost | End::UncontrolledTerminalLost => {
             // Every copy of the master closed: the terminal is gone.
             tui.stop_reader.store(true, Ordering::SeqCst);
             tui.reader.take().unwrap().join().unwrap();
@@ -278,8 +289,16 @@ fn torn_down_by(end: End) {
             false
         }
     };
+    // Seen within seconds of the loss (the stop watcher's grace, then the
+    // app's stop), not only when a signal comes later.
+    let lost = Instant::now();
     let status = tui.exit(30);
     assert!(status.success(), "{status:?}");
+    assert!(
+        lost.elapsed() < Duration::from_secs(10),
+        "issei took {:?} to tear down",
+        lost.elapsed()
+    );
     // The app's group is stopped, its port closed.
     until("the app gone", 10, || !alive(app_pid));
     assert!(!port_open(port));
@@ -316,4 +335,9 @@ fn sigterm_stops_the_run_and_puts_the_env_back() {
 #[test]
 fn losing_the_terminal_stops_the_run_and_puts_the_env_back() {
     torn_down_by(End::TerminalLost);
+}
+
+#[test]
+fn losing_a_terminal_that_is_not_the_controlling_one_stops_the_run_and_puts_the_env_back() {
+    torn_down_by(End::UncontrolledTerminalLost);
 }

@@ -79,6 +79,9 @@ pub struct Grid {
     pub problem: Option<String>,
     /// Per env, the app's secrets with no value.
     pub missing: Vec<Missing>,
+    /// The project's keys [`projenv::OLD_RULE`]
+    /// ([`projenv::old_rule_secrets`]): a notice names them and `R`.
+    pub old_rule: Vec<String>,
 }
 
 impl Grid {
@@ -205,6 +208,7 @@ pub fn grid(db: &Db, cfg: &Config, project: &Project, app: Option<&App>) -> Grid
             total: known.len(),
         })
         .collect();
+    g.old_rule = projenv::old_rule_secrets(db, pid).unwrap_or_default();
     g
 }
 
@@ -382,6 +386,32 @@ pub fn mark(db: &Db, project: &Project, key: &str, secret: bool) -> anyhow::Resu
     }
     db.rebuild_master()?;
     Ok(n)
+}
+
+/// The keys of `project` that are a secret only by the pre-5.0 rule
+/// ([`projenv::old_rule_secrets`]); none for a project whose env is not
+/// in the store ([`from_store`]).
+pub fn old_rule(db: &Db, project: &Project) -> anyhow::Result<Vec<String>> {
+    match project.id {
+        Some(pid) if from_store(db, project) => projenv::old_rule_secrets(db, pid),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Make the keys [`old_rule`] names plain, each exactly as `issei env
+/// mark <slug> KEY --plain` does ([`mark`]: the owner's mark, kept over
+/// every refresh and onboarding again). `only`: just these of them (the
+/// keys a confirm named; one that is no longer a candidate is left
+/// alone). The keys made plain, by name; no value is read or changed.
+pub fn relax(db: &Db, project: &Project, only: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+    let keys: Vec<String> = old_rule(db, project)?
+        .into_iter()
+        .filter(|k| only.is_none_or(|o| o.contains(k)))
+        .collect();
+    for k in &keys {
+        mark(db, project, k, false)?;
+    }
+    Ok(keys)
 }
 
 /// Copy `from`'s values into `to` where `to` has none (its placeholders

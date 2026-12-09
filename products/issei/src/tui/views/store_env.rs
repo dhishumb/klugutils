@@ -3,7 +3,10 @@
 //! as a launch writes them ([`crate::storeenv::grid`]), edited in place
 //! with the Env tab's keys: `Enter` / `i` edit a cell, `a` add a key,
 //! `d` delete one, `#` flip it between secret and plain (the owner's
-//! mark, kept over the name rule and every refresh), `c` copy a column into another's
+//! mark, kept over the name rule and every refresh), `R` make plain, after
+//! a confirm that names them, every key a store made before 5.0.0 made
+//! secret by its old rule (a notice line names them while there are
+//! any; `issei env relax`), `c` copy a column into another's
 //! empty values, `*` reveal (the *mask secrets* setting), `/` filter,
 //! `y` / `p` yank and paste, `r` refresh from gitops, `t` take gitops's
 //! value where it differs from an edit. Each row says where the value in
@@ -55,6 +58,16 @@ const MASK: &str = "••••••••";
 pub const NEEDS_VALUE: &str = "- needs value";
 /// The footer: the keys people could not find, always shown.
 pub const FOOTER: &str = "* reveal · Enter edit · E env in editor · I import · S set across apps · a add · d delete · # secret/plain · c copy column · t take gitops · r refresh from gitops · / filter";
+
+/// The key that makes plain every key secret only by the pre-5.0 rule
+/// (`#` flips one): its notice line and `?` name it.
+pub const RELAX_KEY: char = 'R';
+
+/// The notice line while the project has keys secret only by the
+/// pre-5.0 rule: up to five named, and the key that relaxes them all.
+pub fn old_rule_notice(keys: &[String]) -> String {
+    projenv::old_rule_line(keys, false, &RELAX_KEY.to_string(), 5)
+}
 
 /// The one line `E` gives when there is no editor to open.
 pub const NO_EDITOR: &str =
@@ -490,6 +503,12 @@ impl StoreEnvView {
                 muted
             },
         )));
+        if !g.old_rule.is_empty() {
+            head.push(Line::from(Span::styled(
+                old_rule_notice(&g.old_rule),
+                Style::default().fg(theme.warn),
+            )));
+        }
         if let Some(p) = &g.problem {
             head.push(Line::from(Span::styled(
                 p.clone(),
@@ -666,6 +685,9 @@ impl View<Msg> for StoreEnvView {
             ("a", "add key"),
             ("d", "delete key"),
             ("#", "secret <-> plain (yours: kept on refresh)"),
+            // `R`: `#` for every key at once, only those the pre-5.0
+            // rule made secret; asks first, naming them.
+            ("R", "make plain the keys secret only by the pre-5.0 rule"),
             ("c", "copy column into empty values"),
             // `t`: the one key the classic grid has no use for, kept
             // next to the mark it answers ("gitops differs").
@@ -773,6 +795,34 @@ impl View<Msg> for StoreEnvView {
             }
             KeyCode::Char('*') => self.reveal = !self.reveal,
             KeyCode::Char('#') => self.toggle_secret(),
+            KeyCode::Char(RELAX_KEY) => {
+                if g.old_rule.is_empty() {
+                    self.ws.borrow_mut().notice(format!(
+                        "no key of `{}` is {}: nothing to make plain",
+                        g.slug,
+                        projenv::OLD_RULE
+                    ));
+                    return KeyOutcome::Consumed;
+                }
+                let keys = g.old_rule.clone();
+                let n = keys.len();
+                let tx = self.tx.clone();
+                let id = ConfirmId::StoreRelax(keys.clone());
+                return KeyOutcome::Overlay(Box::new(Confirm::new(
+                    "make plain",
+                    format!(
+                        "Make {} plain in every env of `{}`? {} {} by the pre-5.0 rule only: {}. (# makes one a secret again)",
+                        if n == 1 { "this key" } else { "these keys" },
+                        g.slug,
+                        if n == 1 { "It is" } else { "They are" },
+                        if n == 1 { "a secret" } else { "secrets" },
+                        keys.join(", ")
+                    ),
+                    true,
+                    tx,
+                    move |yes| Some(Msg::Confirm(id.clone(), yes)),
+                )));
+            }
             KeyCode::Char('t') => {
                 let differs = g
                     .cell(self.row, self.col)
@@ -926,6 +976,29 @@ impl View<Msg> for StoreEnvView {
                 let mut ws = self.ws.borrow_mut();
                 match storeenv::delete_key(&ws.db, &p, k) {
                     Ok(n) => ws.notice(format!("deleted {k} ({n} value(s))")),
+                    Err(e) => ws.error(format!("{e:#}")),
+                }
+                drop(ws);
+                self.after_edit();
+                true
+            }
+            Msg::Confirm(ConfirmId::StoreRelax(keys), yes) => {
+                if !*yes {
+                    self.ws
+                        .borrow_mut()
+                        .notice("nothing made plain: the keys stay secret");
+                    return true;
+                }
+                let Some((p, _)) = self.selected() else {
+                    return true;
+                };
+                let mut ws = self.ws.borrow_mut();
+                match storeenv::relax(&ws.db, &p, Some(keys)) {
+                    Ok(done) if done.is_empty() => ws.notice("nothing made plain"),
+                    Ok(done) => ws.notice(format!(
+                        "plain now in every env: {} (# makes one a secret again)",
+                        done.join(", ")
+                    )),
                     Err(e) => ws.error(format!("{e:#}")),
                 }
                 drop(ws);

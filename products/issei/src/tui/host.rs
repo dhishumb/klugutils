@@ -51,33 +51,43 @@ extern "C" fn on_stop_signal(sig: nix::libc::c_int) {
 /// forever and the loop spins with every app still running.
 static TTY_GONE: AtomicBool = AtomicBool::new(false);
 
-/// Whether stdin was a terminal when the TUI started (only then is a
-/// hang-up on it the terminal's loss).
-static TTY_WATCHED: AtomicBool = AtomicBool::new(false);
+/// Whether stdin (the keys) and stdout (the screen) were terminals when
+/// the TUI started: only then is a hang-up on one the terminal's loss.
+static STDIN_WATCHED: AtomicBool = AtomicBool::new(false);
+static STDOUT_WATCHED: AtomicBool = AtomicBool::new(false);
 
 fn stop_requested() -> bool {
     if STOP_SIGNAL.load(Ordering::SeqCst) != 0 || TTY_GONE.load(Ordering::SeqCst) {
         return true;
     }
-    if TTY_WATCHED.load(Ordering::Relaxed) && terminal_hung_up() {
+    let watched = |w: &AtomicBool| w.load(Ordering::Relaxed);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    if (watched(&STDIN_WATCHED) && hung_up(std::os::fd::AsFd::as_fd(&stdin)))
+        || (watched(&STDOUT_WATCHED) && hung_up(std::os::fd::AsFd::as_fd(&stdout)))
+    {
         TTY_GONE.store(true, Ordering::SeqCst);
         return true;
     }
     false
 }
 
-/// stdin's terminal reports a hang-up or an error (`poll`, no wait).
-fn terminal_hung_up() -> bool {
+/// The terminal on `fd` hung up or failed (`poll`, no wait, nothing
+/// read). Readiness is asked for (`POLLIN`, and `POLLOUT` for a screen
+/// opened write-only): macOS reports nothing at all for a pty whose
+/// master closed when no event is asked, only `POLLIN | POLLHUP` when
+/// `POLLIN` is, and with no controlling terminal no SIGHUP says so
+/// either. Readable input is not a hang-up; a hang-up or an error is,
+/// and `POLLNVAL` only when the descriptor is really gone
+/// ([`crate::cli::closed_by`], as for a headless launch's stdout).
+fn hung_up(fd: std::os::fd::BorrowedFd<'_>) -> bool {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use std::os::fd::AsFd;
-    let stdin = std::io::stdin();
-    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::empty())];
-    match poll(&mut fds, PollTimeout::ZERO) {
-        Ok(_) => fds[0]
-            .revents()
-            .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR)),
-        Err(_) => false,
-    }
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN | PollFlags::POLLOUT)];
+    let revents = match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(n) if n > 0 => fds[0].revents(),
+        _ => None,
+    };
+    crate::cli::closed_by(revents, || nix::sys::stat::fstat(fd).is_ok())
 }
 
 /// SIGHUP and SIGTERM set [`STOP_SIGNAL`] instead of ending the process
@@ -87,7 +97,8 @@ fn terminal_hung_up() -> bool {
 fn install_stop_signals() {
     use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
     use std::io::IsTerminal;
-    TTY_WATCHED.store(std::io::stdin().is_terminal(), Ordering::Relaxed);
+    STDIN_WATCHED.store(std::io::stdin().is_terminal(), Ordering::Relaxed);
+    STDOUT_WATCHED.store(std::io::stdout().is_terminal(), Ordering::Relaxed);
     let act = SigAction::new(
         SigHandler::Handler(on_stop_signal),
         SaFlags::empty(),
@@ -425,5 +436,33 @@ mod tests {
         assert_eq!(ran.get(), 3);
         let p = out.expect_err("the panic goes on");
         assert_eq!(p.downcast_ref::<&str>(), Some(&"ui thread"));
+    }
+
+    /// A pty that is nobody's controlling terminal: live, live with
+    /// input waiting (not a hang-up, and the input is still there after),
+    /// then its master closed (a hang-up, which macOS reports only when
+    /// input is asked for).
+    #[test]
+    fn a_pty_slave_is_hung_up_only_once_its_master_closed() {
+        use std::os::fd::AsFd;
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let slave = pty.slave.as_fd();
+        assert!(!hung_up(slave), "a live terminal");
+        // Raw, so one byte is readable at once (no line to wait for).
+        let mut t = nix::sys::termios::tcgetattr(slave).unwrap();
+        nix::sys::termios::cfmakeraw(&mut t);
+        nix::sys::termios::tcsetattr(slave, nix::sys::termios::SetArg::TCSANOW, &t).unwrap();
+        nix::unistd::write(&pty.master, b"k").unwrap();
+        let readable = || {
+            let mut fds = [nix::poll::PollFd::new(slave, nix::poll::PollFlags::POLLIN)];
+            nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(1000u16)).unwrap() > 0
+        };
+        assert!(readable(), "the key is waiting");
+        assert!(!hung_up(slave), "input waiting is not a hang-up");
+        assert!(readable(), "and it was not consumed");
+        let mut buf = [0u8; 4];
+        assert_eq!(nix::unistd::read(slave, &mut buf).unwrap(), 1);
+        drop(pty.master);
+        assert!(hung_up(slave), "the master closed");
     }
 }

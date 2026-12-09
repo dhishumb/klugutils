@@ -468,6 +468,30 @@ pub enum EnvCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Make plain the keys a store made before 5.0.0 made secret by its
+    /// old rule (every key of the project's env file that gitops lacks):
+    /// a key flagged secret, not marked by you, in no gitops environment,
+    /// whose name and every value the name / value rule calls plain. Each
+    /// is marked plain as `issei env mark <slug> KEY --plain` does (your
+    /// mark: a refresh keeps it). Names only; no value is read or
+    /// printed. Nothing is ever relaxed without this (or `R` in the Env
+    /// tab).
+    Relax {
+        /// The project; or `--all`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        slug: Option<String>,
+        /// Every project whose env is in the store.
+        #[arg(long)]
+        all: bool,
+        /// List the keys; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// `[{"project","keys","applied"}]`: `applied` = the keys were
+        /// made plain by this call (false under `--dry-run`, and when
+        /// there were none).
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove keys from one env of an app (of the project, for one
     /// onboarded with gitops), all or nothing.
     Unset {
@@ -1366,6 +1390,30 @@ fn env_project(
     }
 }
 
+/// `issei env relax`'s line for one project: what was made plain
+/// (`applied`), what would be (`--dry-run`), or nothing to do. Names only.
+fn relax_line(slug: &str, keys: &[String], applied: bool) -> String {
+    let n = keys.len();
+    let list = keys.join(", ");
+    match (n, applied) {
+        (0, _) => format!("{slug}: nothing to relax"),
+        (1, true) => format!(
+            "{slug}: 1 key was secret only by the old rule and is plain now: {list} (issei env mark {slug} KEY --secret puts it back)"
+        ),
+        (n, true) => format!(
+            "{slug}: {n} keys were secret only by the old rule and are plain now: {list} (issei env mark {slug} KEY --secret puts one back)"
+        ),
+        (1, false) => format!(
+            "{slug}: 1 key is secret only by the old rule: {list} ({} makes it plain)",
+            crate::projenv::relax_command(slug)
+        ),
+        (n, false) => format!(
+            "{slug}: {n} keys are secret only by the old rule: {list} ({} makes them plain)",
+            crate::projenv::relax_command(slug)
+        ),
+    }
+}
+
 /// The store env `env` names for `project` (a usage error, exit 2, when
 /// it names none of its envs).
 fn store_env_name(db: &Db, cfg: &Config, project: &crate::model::Project, env: &str) -> String {
@@ -1685,6 +1733,42 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
                     "plain in every env (shown; never a missing secret)"
                 }
             );
+            Ok(())
+        }
+        EnvCmd::Relax {
+            slug,
+            all: _,
+            dry_run,
+            json,
+        } => {
+            let projects = match &slug {
+                Some(s) => vec![env_project(&db, s, None)?.0],
+                None => db
+                    .list_projects()?
+                    .into_iter()
+                    .filter(|p| crate::storeenv::from_store(&db, p))
+                    .collect(),
+            };
+            let mut out = Vec::new();
+            for p in &projects {
+                let keys = if dry_run {
+                    crate::storeenv::old_rule(&db, p)?
+                } else {
+                    crate::storeenv::relax(&db, p, None)?
+                };
+                let applied = !dry_run && !keys.is_empty();
+                if !json {
+                    println!("{}", relax_line(&p.slug, &keys, applied));
+                }
+                out.push(serde_json::json!({
+                    "project": p.slug,
+                    "keys": keys,
+                    "applied": applied,
+                }));
+            }
+            if json {
+                print_json(&serde_json::Value::Array(out));
+            }
             Ok(())
         }
         EnvCmd::Unset {
@@ -2843,7 +2927,10 @@ fn stdout_closed() -> bool {
 /// What [`stdout_closed`] makes of `poll`'s answer: an error or a
 /// hang-up is a closed reader; `POLLNVAL` is one only when `fd_ok` says
 /// the descriptor is not there (asked only then).
-fn closed_by(revents: Option<nix::poll::PollFlags>, fd_ok: impl FnOnce() -> bool) -> bool {
+pub(crate) fn closed_by(
+    revents: Option<nix::poll::PollFlags>,
+    fd_ok: impl FnOnce() -> bool,
+) -> bool {
     use nix::poll::PollFlags;
     let Some(r) = revents else {
         return false;

@@ -11,6 +11,10 @@
 //!   URL with a password as its value) says so; any other is a plain
 //!   value (`PORT`). The owner flips a key either way (`#`, `issei env
 //!   mark`), and that mark wins over the rule and every later import.
+//!   A store made before 5.0.0 keeps the flags it had (every such key a
+//!   secret); [`old_rule_secrets`] names the keys that are secret only
+//!   by that old rule, and nothing but the owner (`issei env relax`,
+//!   `R` in the Env tab) makes them plain.
 //! - `local` is not stored: it is the dev environment (`dit`, the
 //!   *gitops: dev env* setting) with the app's own host keys set to
 //!   `localhost` and its port key to the app's local port, worked out
@@ -21,7 +25,7 @@
 //! Nothing here prints or logs a value; reports name keys only.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -433,7 +437,7 @@ pub fn layout_for(cfg: &Config, o: &Onboarding) -> Layout {
 }
 
 /// The env files secrets are taken from. Chosen: that file (a missing
-/// one is named in a note by [`deduce_secrets`]); none: nothing; not
+/// one is named in a note by [`env_file_keys`]); none: nothing; not
 /// chosen: the project's first env file ([`crate::detect::env_files`]:
 /// `.env`, `.env.local`, …), then each app's own (its env target),
 /// those that exist, once each.
@@ -521,6 +525,19 @@ pub fn env_file_keys(
     files: &[PathBuf],
     gitops_keys: &BTreeSet<String>,
 ) -> (Vec<(String, String, bool)>, Vec<String>) {
+    env_file_keys_flagged(files, gitops_keys, &BTreeMap::new())
+}
+
+/// [`env_file_keys`], its notes counting each key by the flag the store
+/// gives it (`flags`: [`Db::key_flags`], the owner's mark, else the
+/// key's stored values'), the name rule only for a key the store does
+/// not know: what the store holds after the import, not what the rule
+/// alone would say (a store made before 5.0.0 keeps its flags).
+pub fn env_file_keys_flagged(
+    files: &[PathBuf],
+    gitops_keys: &BTreeSet<String>,
+    flags: &BTreeMap<String, bool>,
+) -> (Vec<(String, String, bool)>, Vec<String>) {
     let mut out: Vec<(String, String, bool)> = Vec::new();
     let mut notes = Vec::new();
     for f in files {
@@ -535,7 +552,7 @@ pub fn env_file_keys(
                 continue;
             }
             let secret = crate::envfile::is_secret_pair(&k, &v);
-            if secret {
+            if flags.get(&k).copied().unwrap_or(secret) {
                 secrets += 1;
             } else {
                 plain += 1;
@@ -729,6 +746,9 @@ pub struct Resolved {
     /// here, in order: the Env tab's `- needs value` rows; a launch
     /// names them before it starts.
     pub missing: Vec<String>,
+    /// The keys of `missing` that are [`OLD_RULE`] ([`old_rule_secrets`]):
+    /// a launch's pre-flight says so after the missing line.
+    pub old_rule: Vec<String>,
 }
 
 fn to_var(s: StoredVar) -> EnvVar {
@@ -786,6 +806,78 @@ pub fn known_secrets(db: &Db, project_id: i64, app: Option<&App>) -> anyhow::Res
         }
     }
     Ok(out)
+}
+
+/// What a key secret only by the pre-5.0 rule is called, in every
+/// sentence that names such keys.
+pub const OLD_RULE: &str = "secret only by the pre-5.0 rule";
+
+/// The keys of a project that are a secret only because a store made
+/// before 5.0.0 flagged every key of the project's env file that gitops
+/// lacks (5.0.0 keeps stored flags): a key is one when
+/// - a stored value of it is flagged secret,
+/// - the owner has no mark for it ([`Db::key_marks`]: either way, the
+///   owner's word stands),
+/// - no gitops environment of the project has it (none of its stored
+///   values carries a gitops value or came from gitops: what the last
+///   import recorded of the keys gitops gave, the set the env file's
+///   keys are taken against), and
+/// - [`crate::envfile::is_secret_pair`] says plain for its name and for
+///   every stored value of it (one value that is a URL with a password
+///   keeps it a secret).
+///
+/// In the store's order (by env, then position), each key once. Only
+/// names; nothing is changed here: [`crate::storeenv::relax`] makes them
+/// plain, and only when the owner asks.
+pub fn old_rule_secrets(db: &Db, project_id: i64) -> anyhow::Result<Vec<String>> {
+    let all = db.project_env_all(project_id)?;
+    let marks = db.key_marks(project_id)?;
+    let mut keys: Vec<&str> = Vec::new();
+    for s in &all {
+        if !keys.contains(&s.key.as_str()) {
+            keys.push(&s.key);
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .filter(|k| {
+            let rows = || all.iter().filter(|s| s.key == *k);
+            !marks.contains_key(*k)
+                && rows().any(|s| s.secret)
+                && rows().all(|s| s.gitops_value.is_none() && s.origin != "gitops")
+                && !crate::envfile::is_secret_key(k)
+                && rows().all(|s| !crate::envfile::is_secret_pair(k, &s.value))
+        })
+        .map(String::from)
+        .collect())
+}
+
+/// The one sentence that names keys [`OLD_RULE`] and the way to make
+/// them plain (`how`: `issei env relax acme`, `R`): `3 of these are …`
+/// after a list of missing secrets (`of_these`), else `3 keys are …`.
+/// At most `max` names, then `+N more`. Names only, never a value.
+pub fn old_rule_line(keys: &[String], of_these: bool, how: &str, max: usize) -> String {
+    let n = keys.len();
+    let lead = match (of_these, n) {
+        (true, 1) => "1 of these is".to_string(),
+        (true, n) => format!("{n} of these are"),
+        (false, 1) => "1 key is".to_string(),
+        (false, n) => format!("{n} keys are"),
+    };
+    let names = if n > max {
+        format!("{}, +{} more", keys[..max].join(", "), n - max)
+    } else {
+        keys.join(", ")
+    };
+    format!(
+        "{lead} {OLD_RULE} ({names}): {how} makes {} plain",
+        if n == 1 { "it" } else { "them" }
+    )
+}
+
+/// The command that relaxes a project's [`old_rule_secrets`].
+pub fn relax_command(slug: &str) -> String {
+    format!("issei env relax {slug}")
 }
 
 /// The environments a project has in the store, in the order they are
@@ -984,6 +1076,16 @@ pub fn resolve(
                 .any(|v| &v.key == k && !v.value.trim().is_empty())
         })
         .collect();
+    let old_rule: Vec<String> = if missing.is_empty() {
+        Vec::new()
+    } else {
+        let old = old_rule_secrets(db, pid)?;
+        missing
+            .iter()
+            .filter(|k| old.contains(k))
+            .cloned()
+            .collect()
+    };
     let label = match (local, changed.is_empty()) {
         (true, true) => format!("local = {source}{with_secrets}"),
         (true, false) => format!(
@@ -998,6 +1100,7 @@ pub fn resolve(
         vars,
         meta,
         missing,
+        old_rule,
     })
 }
 
@@ -1218,6 +1321,10 @@ pub struct Report {
     /// Keys from the env file that gitops now has too (the store's
     /// value is kept).
     pub shadowed: Vec<String>,
+    /// Keys [`OLD_RULE`] ([`old_rule_secrets`]) after this import: a
+    /// store made before 5.0.0 keeps them secret until the owner relaxes
+    /// them (added in 5.0.0).
+    pub old_rule: Vec<String>,
     pub configs: usize,
     pub master_keys: usize,
     pub notes: Vec<String>,
@@ -1340,6 +1447,17 @@ impl Report {
                 out.push(format!(
                     "  plain values from the env file: {} (not secret by name; # in the Env tab or issei env mark --secret makes one a secret)",
                     self.plain_added.join(", ")
+                ));
+            }
+            if !self.old_rule.is_empty() {
+                out.push(format!(
+                    "  {}",
+                    old_rule_line(
+                        &self.old_rule,
+                        false,
+                        &relax_command(&self.slug),
+                        usize::MAX
+                    )
                 ));
             }
         }
@@ -1559,7 +1677,10 @@ fn store_read(
     report.notes.extend(read.notes.iter().cloned());
     let keys = read.all_keys();
     let files = dotenv_files(&project.root, &project.apps, env_file);
-    let (from_file, notes) = env_file_keys(&files, &keys);
+    // Counted as stored: a key the store knows keeps its flag (the
+    // owner's mark, else its values'), so the note says what the store
+    // holds, not what the name rule alone would make of a new key.
+    let (from_file, notes) = env_file_keys_flagged(&files, &keys, &db.key_flags(pid)?);
     report.notes.extend(notes);
     // The env file's values are the lower envs' (`local`, `dit`); every
     // other env shows its secrets as placeholders to fill by hand, and
@@ -1591,6 +1712,7 @@ fn store_read(
     }
     report.secrets_total = total.len();
     report.shadowed = shadowed;
+    report.old_rule = old_rule_secrets(db, pid)?;
     report.envs = db.project_envs(pid)?;
     Ok(())
 }
@@ -1837,6 +1959,26 @@ mod tests {
         assert!(
             notes.iter().all(|n| !n.contains("tok-")),
             "no value in notes"
+        );
+    }
+
+    #[test]
+    fn the_old_rule_line_names_keys_counts_and_the_way_out() {
+        let keys: Vec<String> = ["A", "B", "C", "D", "E", "F", "G"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            old_rule_line(&keys[..1], true, "issei env relax acme", usize::MAX),
+            "1 of these is secret only by the pre-5.0 rule (A): issei env relax acme makes it plain"
+        );
+        assert_eq!(
+            old_rule_line(&keys, false, "R", 5),
+            "7 keys are secret only by the pre-5.0 rule (A, B, C, D, E, +2 more): R makes them plain"
+        );
+        assert_eq!(
+            old_rule_line(&keys[..5], false, "R", 5),
+            "5 keys are secret only by the pre-5.0 rule (A, B, C, D, E): R makes them plain"
         );
     }
 }

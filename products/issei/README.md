@@ -412,9 +412,17 @@ changes it back. A secret is never copied upward on its own. A project
 with neither `local` nor `dit` keeps the env file's values for every
 environment, as before. Secrets are flagged, masked and never printed.
 A store from before 5.0.0 keeps the secrets the old rule made (every
-key only the env file had, `PORT` too): issei cannot tell those from
-ones you meant, so it unmasks nothing; `#` / `issei env mark --plain`
-turns one plain.
+key only the env file had, `PORT` too) and unmasks nothing on a guess.
+It names them where you will look: a launch refused for missing secrets
+adds `3 of these are secret only by the pre-5.0 rule (PORT, FEATURE_X,
+CACHE_URL): issei env relax acme makes them plain`, the env tab shows a
+notice line naming them and `R`, and a refresh says the same. **`issei
+env relax --all`** (`--dry-run` to list first; or one `<slug>`) makes
+plain every key that is flagged secret, not marked by you, in no gitops
+environment, and secret by neither its name nor any value; `R` in the
+env tab does the same for that project after a yes. Each is your plain
+mark, as `issei env mark --plain` would make it; `--secret` puts one
+back.
 `local` is the dev environment (`dit`) with the app's own host keys set
 to `localhost` and its port key to the app's port, worked out at
 launch so a refreshed dev flows through; a value set for `local` itself
@@ -423,7 +431,8 @@ is used over it.
 The **env tab** of such a project shows every key × `local` and each
 environment, editable: `Enter` (or `i`) edits a cell, `a` adds a key to
 every environment, `d` deletes one, `#` flips a key between secret and
-plain (yours, kept on refresh), `c` copies a
+plain (yours, kept on refresh), `R` makes plain the keys an older store
+made secret by the pre-5.0 rule (it asks first), `c` copies a
 column into another's empty cells, `*` reveals (when *mask secrets* is
 on), `/` filters. A line under the header counts what is missing:
 `3 of 9 secrets missing for xq1`. The last column says where the value
@@ -451,6 +460,7 @@ issei onboard ~/src/tiny-lib --library
 issei refresh widget-api        # read the gitops again (a folder, or the repo through gh); edits and secrets kept
 printf '%s' "$T" | issei env set widget-api web xq1 API_TOKEN   # fill a placeholder (dev / local / any env name)
 issei env mark widget-api PORT --plain     # not a secret after all (--secret the other way); no value read or printed
+issei env relax --all --dry-run   # keys a store from before 5.0.0 made secret only because the .env had them; without --dry-run: plain
 issei env show widget-api --env xq1 --json   # the store env as the tab shows it; each row has its origin
 issei dbenv widget-api --env local   # what a launch would write, secrets masked
 issei master --env dit          # every key across onboarded projects: common or differing

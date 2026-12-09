@@ -386,14 +386,26 @@ fn build_app(
     // An onboarded project with gitops envs: the store's environment
     // (gitops values, secrets, `local` derived from dev); else the app's
     // own env values, as always.
-    let (vars, env_source, missing) =
+    // Missing secrets that a store made before 5.0.0 made secret by its
+    // old rule: one info line after the missing one, naming them and the
+    // command that makes them plain (the `fail` reason stays the missing
+    // line alone).
+    let (vars, env_source, missing, old_rule) =
         match crate::projenv::for_launch(db, cfg, project, app, env, opts.db_env.as_deref())? {
             Some(r) => {
                 let missing = (!r.missing.is_empty())
                     .then(|| crate::projenv::missing_line(&r.env, &r.missing));
-                (r.vars, Some(r.label), missing)
+                let old_rule = (!r.old_rule.is_empty()).then(|| {
+                    crate::projenv::old_rule_line(
+                        &r.old_rule,
+                        true,
+                        &crate::projenv::relax_command(&project.slug),
+                        usize::MAX,
+                    )
+                });
+                (r.vars, Some(r.label), missing, old_rule)
             }
-            None => (db.env_list(id, env)?, None, None),
+            None => (db.env_list(id, env)?, None, None, None),
         };
     let app_dir = project.root.join(&app.dir);
     let cwd = if app.dir.as_os_str() == "." {
@@ -432,6 +444,8 @@ fn build_app(
     // placeholders): said before anything starts; `--force` starts
     // without them.
     warnings.extend(missing);
+    // Said right after the missing line ([`super::preflight::check`]).
+    notes.extend(old_rule);
     let role = if mode == Mode::Test {
         AppRole::Task
     } else {

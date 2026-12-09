@@ -134,6 +134,9 @@ pub enum ConfirmId {
     DeleteKey(String),
     /// Delete a key from every env of a project whose env is in the store.
     StoreDeleteKey(String),
+    /// Make these keys of the selected store project plain: the ones a
+    /// store made before 5.0.0 made secret by its old rule (`R`).
+    StoreRelax(Vec<String>),
     StopRun,
     RestoreBackups,
     DeleteStory(String),

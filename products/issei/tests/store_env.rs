@@ -1895,3 +1895,440 @@ fn the_store_view_s_panes_end_on_one_row_before_and_after_a_mass_edit() {
     );
     w.untouched();
 }
+
+// ---- keys secret only by the pre-5.0 rule (5.0.0) ----
+//
+// A store made before 5.0.0 flagged every `.env` key gitops lacks a
+// secret, and 5.0.0 keeps stored flags. Such a key (flagged, no owner's
+// mark, in no gitops env, name and every value plain by the rule) is
+// named where the owner looks (a refused launch, the Env tab, a refresh)
+// and made plain only when the owner asks: `issei env relax`, or `R` and
+// a yes. Never a value in any of it.
+
+/// PORT, FEATURE_X, CACHE_URL: plain by name and value (the candidates).
+/// API_TOKEN: a secret by name. QUEUE_URL: a URL with a password.
+/// OWNER_FLAG: marked secret by the owner. DB_HOST (below): gitops's.
+const OLD_DOTENV: &str = "PORT=3999\nFEATURE_X=on\nCACHE_URL=redis://cache.example.test:6379\nAPI_TOKEN=fake-api-token\nQUEUE_URL=amqp://mq:fake-queue-pw@mq.example.test/\nOWNER_FLAG=fake-owner\n";
+const OLD_KEYS: [&str; 6] = [
+    "PORT",
+    "FEATURE_X",
+    "CACHE_URL",
+    "API_TOKEN",
+    "QUEUE_URL",
+    "OWNER_FLAG",
+];
+const CANDIDATES: [&str; 3] = ["PORT", "FEATURE_X", "CACHE_URL"];
+
+/// What a store made before 5.0.0 holds: every `.env` key gitops lacks
+/// flagged secret (as 4.0.0 stored them), the owner's secret mark on
+/// OWNER_FLAG, and a gitops key (DB_HOST) flagged secret too.
+fn mark_the_old_way(db: &Db, pid: i64) {
+    for k in OLD_KEYS {
+        assert!(db.set_project_secret(pid, k, true).unwrap() > 0, "{k}");
+    }
+    db.mark_project_key(pid, "OWNER_FLAG", true).unwrap();
+    assert!(db.set_project_secret(pid, "DB_HOST", true).unwrap() > 0);
+}
+
+fn old_world() -> World {
+    let w = world_with(OLD_DOTENV);
+    mark_the_old_way(&w.ws.borrow().db, w.pid());
+    w
+}
+
+fn names(keys: &[&str]) -> Vec<String> {
+    keys.iter().map(|k| k.to_string()).collect()
+}
+
+impl World {
+    fn candidates(&self) -> Vec<String> {
+        projenv::old_rule_secrets(&self.ws.borrow().db, self.pid()).unwrap()
+    }
+
+    /// The pre-flight of a launch in store env `env`: (level, text).
+    fn preflight(&self, env: &str) -> Vec<(String, String)> {
+        let plan = launch_env(self, EnvName::Local, Some(env));
+        issei::launch::preflight::check(&plan, &|_| true)
+            .into_iter()
+            .map(|f| (f.level.as_str().to_string(), f.text))
+            .collect()
+    }
+}
+
+/// No value of [`OLD_DOTENV`] in `text`.
+fn no_old_value(text: &str) {
+    for v in [
+        "3999",
+        "fake-",
+        "cache.example.test",
+        "mq.example.test",
+        "FEATURE_X=on",
+    ] {
+        assert!(!text.contains(v), "a value ({v}) is shown:\n{text}");
+    }
+}
+
+#[test]
+fn the_old_rule_s_secrets_are_exactly_the_flagged_plain_keys_gitops_lacks() {
+    let w = old_world();
+    assert_eq!(w.candidates(), names(&CANDIDATES));
+    // Everything else stays as it was: secret.
+    let g = w.grid();
+    for k in OLD_KEYS.iter().chain(["DB_HOST"].iter()) {
+        assert!(cell(&g, k, "dit").secret, "{k}");
+    }
+    assert_eq!(g.old_rule, names(&CANDIDATES));
+    // A store 5.0.0 made has none.
+    let fresh = world_with(OLD_DOTENV);
+    assert!(fresh.candidates().is_empty());
+    // Nothing is relaxed by reading: a refresh and onboarding again keep
+    // the flags (and the candidates).
+    w.refresh();
+    w.onboard_again();
+    assert_eq!(w.candidates(), names(&CANDIDATES));
+    assert!(cell(&w.grid(), "PORT", "dit").secret);
+}
+
+#[test]
+fn a_refused_launch_names_the_old_rule_s_keys_after_the_missing_line() {
+    let w = old_world();
+    let lines = w.preflight("prod");
+    let at = lines
+        .iter()
+        .position(|(l, t)| l == "warn" && t.starts_with("secrets missing for prod: "))
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    for k in CANDIDATES
+        .iter()
+        .chain(["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"].iter())
+    {
+        assert!(lines[at].1.contains(k), "{k}: {}", lines[at].1);
+    }
+    assert_eq!(
+        lines[at + 1],
+        (
+            "info".to_string(),
+            "3 of these are secret only by the pre-5.0 rule (PORT, FEATURE_X, CACHE_URL): issei env relax widget-api makes them plain".to_string()
+        ),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|(_, t)| t.contains("pre-5.0")).count(),
+        1,
+        "one line: {lines:?}"
+    );
+    // The `fail` reason is the missing line alone, as before.
+    let warnings = w.warnings("prod");
+    assert!(
+        !warnings.iter().any(|t| t.contains("pre-5.0")),
+        "{warnings:?}"
+    );
+    no_old_value(&format!("{lines:?}"));
+    // An env where nothing the old rule made is missing: no such line.
+    let dit = w.preflight("dit");
+    assert!(!dit.iter().any(|(_, t)| t.contains("pre-5.0")), "{dit:?}");
+}
+
+#[test]
+fn a_refresh_counts_by_the_stored_flags_and_names_the_old_rule_s_keys() {
+    let w = old_world();
+    let refresh = |w: &World| {
+        let ws = w.ws.borrow();
+        projenv::refresh(
+            &ws.db,
+            &ws.cfg,
+            &w.project(),
+            &issei::gitops::remote::GhCli { bin: None },
+        )
+        .unwrap()
+    };
+    let report = refresh(&w);
+    let text = report.lines().join("\n");
+    // Six keys not in gitops, every one of them secret in the store.
+    assert!(
+        text.contains("6 key(s) not in gitops (6 secret, 0 plain)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  3 keys are secret only by the pre-5.0 rule (PORT, FEATURE_X, CACHE_URL): issei env relax widget-api makes them plain"),
+        "{text}"
+    );
+    assert_eq!(report.old_rule, names(&CANDIDATES));
+    no_old_value(&text);
+    // Relaxed: the count follows the store, and no such line.
+    storeenv::relax(&w.ws.borrow().db, &w.project(), None).unwrap();
+    let text = refresh(&w).lines().join("\n");
+    assert!(
+        text.contains("6 key(s) not in gitops (3 secret, 3 plain)"),
+        "{text}"
+    );
+    assert!(!text.contains("pre-5.0"), "{text}");
+}
+
+#[test]
+fn relaxing_makes_them_plain_for_good_and_a_secret_mark_puts_one_back() {
+    let w = old_world();
+    let done = storeenv::relax(&w.ws.borrow().db, &w.project(), None).unwrap();
+    assert_eq!(done, names(&CANDIDATES));
+    assert!(w.candidates().is_empty());
+    let check = |w: &World| {
+        let g = w.grid();
+        for k in CANDIDATES {
+            for env in g.envs.clone() {
+                let c = cell(&g, k, &env);
+                assert!(!c.secret && !c.needs_value, "{k} {env}: {c:?}");
+            }
+        }
+        for k in ["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"] {
+            assert!(cell(&g, k, "prod").needs_value, "{k}");
+        }
+        // The higher-env launch is refused for the real secrets only.
+        let warn = w.warnings("prod").join("\n");
+        assert!(warn.contains("secrets missing for prod: "), "{warn}");
+        for k in CANDIDATES {
+            assert!(!warn.contains(k), "{k}: {warn}");
+        }
+        for k in ["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"] {
+            assert!(warn.contains(k), "{k}: {warn}");
+        }
+        assert!(
+            !w.preflight("prod")
+                .iter()
+                .any(|(_, t)| t.contains("pre-5.0"))
+        );
+    };
+    check(&w);
+    // The owner's choice: a refresh and onboarding again keep it.
+    w.refresh();
+    check(&w);
+    w.onboard_again();
+    check(&w);
+    // `issei env mark … --secret` puts one back, and it is the owner's
+    // secret now, not a candidate.
+    storeenv::mark(&w.ws.borrow().db, &w.project(), "PORT", true).unwrap();
+    assert!(w.warnings("prod").join("\n").contains("PORT"));
+    assert!(w.candidates().is_empty());
+    w.untouched();
+}
+
+#[test]
+fn the_env_tab_names_the_old_rule_s_keys_and_r_relaxes_them_after_a_yes() {
+    let w = old_world();
+    let (mut v, bus) = env_grid(&w);
+    let notice = "3 keys are secret only by the pre-5.0 rule (PORT, FEATURE_X, CACHE_URL): R makes them plain";
+    let text = masked_frame(&mut v, 200, 30);
+    assert!(text.contains(notice), "{text}");
+    no_old_value(&text);
+    let hints: Vec<&str> = v.hints().iter().map(|(k, _)| *k).collect();
+    assert!(hints.contains(&"R"), "{hints:?}");
+    // R asks, naming the keys; n changes nothing.
+    let ask = |v: &mut EnvGridView| -> Box<dyn View<Msg>> {
+        match v.on_key(key('R')) {
+            KeyOutcome::Overlay(o) => o,
+            _ => panic!("R: expected a confirm"),
+        }
+    };
+    let answer = |v: &mut EnvGridView, o: &mut Box<dyn View<Msg>>, c: char| {
+        o.on_key(key(c));
+        while let Some(ev) = bus.try_recv() {
+            if let issei::tui::UiEvent::App(m) = ev {
+                v.on_msg(&m);
+            }
+        }
+    };
+    let mut o = ask(&mut v);
+    let dialog = frame(&mut *o, 160, 30);
+    for k in CANDIDATES {
+        assert!(dialog.contains(k), "{k}:\n{dialog}");
+    }
+    no_old_value(&dialog);
+    answer(&mut v, &mut o, 'n');
+    assert_eq!(w.candidates(), names(&CANDIDATES));
+    assert!(cell(&w.grid(), "PORT", "dit").secret);
+    assert!(masked_frame(&mut v, 200, 30).contains(notice));
+    // y: plain, said, and the notice gone.
+    let mut o = ask(&mut v);
+    answer(&mut v, &mut o, 'y');
+    assert!(w.candidates().is_empty());
+    assert_eq!(
+        w.ws.borrow().notice.clone().unwrap_or_default(),
+        "plain now in every env: PORT, FEATURE_X, CACHE_URL (# makes one a secret again)"
+    );
+    let text = frame(&mut v, 200, 30);
+    assert!(!text.contains("pre-5.0"), "{text}");
+    assert!(text.contains("3999"), "PORT is shown now:\n{text}");
+    // Nothing left: R says so and asks nothing.
+    assert!(matches!(v.on_key(key('R')), KeyOutcome::Consumed));
+    w.untouched();
+    // The project-first layout's page hosts the same view.
+    let w = old_world();
+    let mut page = issei::tui::views::projects::ProjectsView::new(w.ws.clone(), bus.sender());
+    page.on_key(code(KeyCode::Enter));
+    page.on_key(key('j'));
+    page.on_key(key('e'));
+    let text = masked_frame(&mut page, 220, 34);
+    assert!(text.contains(notice), "{text}");
+    assert!(matches!(page.on_key(key('R')), KeyOutcome::Overlay(_)));
+    w.untouched();
+}
+
+/// `issei env relax` on a store made the old way, by the real binary.
+#[test]
+fn issei_env_relax_lists_applies_and_never_prints_a_value() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path().canonicalize().unwrap();
+    let repo = tmp.join("widget-api");
+    copy_dir(&fixture("node-single"), &repo);
+    std::fs::write(repo.join(".env"), OLD_DOTENV).unwrap();
+    let before = snapshot(&repo);
+    let issei = || {
+        let mut c = assert_cmd::Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    let clean = |out: &assert_cmd::assert::Assert| {
+        let o = out.get_output();
+        let s = String::from_utf8_lossy(&o.stdout).to_string();
+        no_old_value(&s);
+        no_old_value(&String::from_utf8_lossy(&o.stderr));
+        s
+    };
+    issei()
+        .args(["onboard"])
+        .arg(&repo)
+        .args(["--gitops"])
+        .arg(fixture("gitops/widget-api"))
+        .args(["--no-github"])
+        .write_stdin("")
+        .assert()
+        .success();
+    let pid_in = |db: &Db| db.get_project("widget-api").unwrap().unwrap().id.unwrap();
+    {
+        let db = Db::open(home.path()).unwrap();
+        mark_the_old_way(&db, pid_in(&db));
+    }
+    let candidates = || {
+        let db = Db::open(home.path()).unwrap();
+        projenv::old_rule_secrets(&db, pid_in(&db)).unwrap()
+    };
+    // --dry-run: listed, nothing changed.
+    let out = issei()
+        .args(["env", "relax", "widget-api", "--dry-run"])
+        .assert()
+        .success();
+    assert_eq!(
+        clean(&out).trim(),
+        "widget-api: 3 keys are secret only by the old rule: PORT, FEATURE_X, CACHE_URL (issei env relax widget-api makes them plain)"
+    );
+    let out = issei()
+        .args(["env", "relax", "--all", "--dry-run", "--json"])
+        .assert()
+        .success();
+    let j: serde_json::Value = serde_json::from_str(&clean(&out)).unwrap();
+    assert_eq!(
+        j,
+        serde_json::json!([{"project": "widget-api",
+            "keys": ["PORT", "FEATURE_X", "CACHE_URL"], "applied": false}])
+    );
+    assert_eq!(candidates(), names(&CANDIDATES));
+    // A launch in prod is refused; the line after the missing one names
+    // the old rule's keys and the command; the `fail` event's reason is
+    // the missing line, as before.
+    let out = issei()
+        .args(["launch", "widget-api", "--db-env", "prod"])
+        .write_stdin("")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    let text = clean(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("secrets missing for prod: "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(lines[at].starts_with("warn"), "{text}");
+    assert!(lines[at + 1].starts_with("info"), "{text}");
+    assert!(
+        lines[at + 1].ends_with("3 of these are secret only by the pre-5.0 rule (PORT, FEATURE_X, CACHE_URL): issei env relax widget-api makes them plain"),
+        "{text}"
+    );
+    let out = issei()
+        .args(["launch", "widget-api", "--db-env", "prod", "--json"])
+        .write_stdin("")
+        .assert()
+        .failure();
+    let events: Vec<serde_json::Value> = clean(&out)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let reason = |e: &serde_json::Value| e["reason"].as_str().unwrap_or_default().to_string();
+    let fail = events
+        .iter()
+        .find(|e| e["type"] == "fail" && reason(e).starts_with("secrets missing for prod: "))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert!(
+        reason(fail).ends_with("--force starts without them)"),
+        "{fail}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e["type"] != "fail" || !reason(e).contains("pre-5.0")),
+        "no fail for the info line: {events:?}"
+    );
+    // Applied: the owner's marks.
+    let out = issei()
+        .args(["env", "relax", "widget-api"])
+        .assert()
+        .success();
+    assert_eq!(
+        clean(&out).trim(),
+        "widget-api: 3 keys were secret only by the old rule and are plain now: PORT, FEATURE_X, CACHE_URL (issei env mark widget-api KEY --secret puts one back)"
+    );
+    assert!(candidates().is_empty());
+    let out = issei()
+        .args(["env", "relax", "widget-api", "--json"])
+        .assert()
+        .success();
+    let j: serde_json::Value = serde_json::from_str(&clean(&out)).unwrap();
+    assert_eq!(
+        j,
+        serde_json::json!([{"project": "widget-api", "keys": [], "applied": false}])
+    );
+    let out = issei().args(["env", "relax", "--all"]).assert().success();
+    assert_eq!(clean(&out).trim(), "widget-api: nothing to relax");
+    // The launch now misses the real secrets only.
+    let out = issei()
+        .args(["launch", "widget-api", "--db-env", "prod"])
+        .write_stdin("")
+        .assert()
+        .failure();
+    let text = clean(&out);
+    let missing = text
+        .lines()
+        .find(|l| l.contains("secrets missing for prod: "))
+        .unwrap_or_else(|| panic!("{text}"));
+    for k in CANDIDATES {
+        assert!(!missing.contains(k), "{k}: {missing}");
+    }
+    assert!(!text.contains("pre-5.0"), "{text}");
+    // A refresh keeps them plain; a secret mark puts one back for good.
+    let out = issei().args(["refresh", "widget-api"]).assert().success();
+    assert!(!clean(&out).contains("pre-5.0"));
+    assert!(candidates().is_empty());
+    issei()
+        .args(["env", "mark", "widget-api", "PORT", "--secret"])
+        .assert()
+        .success();
+    let out = issei()
+        .args(["env", "relax", "widget-api", "--dry-run"])
+        .assert()
+        .success();
+    assert_eq!(clean(&out).trim(), "widget-api: nothing to relax");
+    // An unknown project: exit 1; none named: a usage error.
+    let out = issei().args(["env", "relax", "nope"]).assert().failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    let out = issei().args(["env", "relax"]).assert().failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+    assert_eq!(snapshot(&repo), before, "the project folder is untouched");
+}
