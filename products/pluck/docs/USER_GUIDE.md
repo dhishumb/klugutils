@@ -2031,6 +2031,41 @@ older one the footer names what needs updating (`Debug needs Kludge
   last pane when Issei ends, or brings it back with a saved session) is
   not running: a new launch starts, and that pane is closed once the new
   tab is open, so one tab is left (3.47.0).
+- **Kludge or your editor** (3.47.0). A debugger takes one client: if
+  Kludge attaches first, VS Code's attach fails ("already being
+  debugged"). So before each launch Pluck asks Issei which editor is
+  yours (`issei settings get editor-command --json`, Issei's Settings ›
+  editor command) and takes one of two routes:
+  - **Kludge** (as above): when no editor is set, when Issei cannot say
+    (an older Issei, the call failing), or when the editor is Kludge
+    (`kludge` or `kl`, at any path).
+  - **Your editor**: any other editor (`code`, `cursor`, `nvim`, ...).
+    The same launch, tab and messages, but no Kludge. Once the apps are
+    ready Pluck asks Issei for the VS Code attach configurations (`issei
+    debug attach-config <project> --json`, Issei 4.2.0; once per
+    project) and says where to attach: the footer reads `debug: acme: 2
+    debuggers listening; attach from VS Code (details: Enter on its row
+    under Running in Ply)`, the row's tag `running, attach from your
+    editor`, and `Enter` on the row lists each app (`api: debugpy on
+    127.0.0.1:5678`) with either your own launch.json configuration that
+    already matches (`run "Attach api" in VS Code`) or the configuration
+    to paste into `.vscode/launch.json` `"configurations"`; there
+    `Ctrl+c` copies just the configurations to paste. With Issei's
+    *open editor on debug* on and a GUI editor, Pluck also opens the
+    editor at each debugged project's root, once per project (Issei's
+    *editor args*, with `--wait` left out). A terminal editor (Issei's
+    *editor is a terminal app*) is never started: the footer says `open
+    nvim yourself; debuggers listening on api 127.0.0.1:5678 (...)`.
+    With an Issei before 4.2.0 the ports come from its events, without
+    configurations to paste. Apps that never became ready are named
+    (`1 debugger listening, not ready: web`), and none ready reads
+    `nothing to attach to: no debugger is listening (...)`.
+
+  `debug_editor` in config.json makes the choice: `kludge` (the default:
+  always Kludge, Issei is not asked), `auto` (Issei's editor decides, as
+  above: set this when VS Code is your editor) or `editor` (never
+  Kludge). The default is Kludge because Issei's own editor setting
+  starts out as `code`.
 - **Inside Kludge** (Kludge 8.0.0): one workspace per app, attached;
   `<leader> w 1..9` switches workspace; `<leader> d d` turns a debugger
   off or on; a stop switches to that workspace, and `<leader> d g` goes

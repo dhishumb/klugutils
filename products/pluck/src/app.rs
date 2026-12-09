@@ -1087,6 +1087,7 @@ impl PluckApp {
                     i.set_path(&cfg.issei_path);
                     i.set_envs(&cfg.run_envs);
                     i.set_debug_apps(&cfg.debug_apps);
+                    i.set_debug_editor(&cfg.debug_editor);
                 }
                 if let Some(a) = r.artifactory.as_mut() {
                     a.set_config(
@@ -1285,6 +1286,7 @@ impl PluckApp {
                 i.set_places(&self.cfg.run_places);
                 i.set_envs(&self.cfg.run_envs);
                 i.set_debug_apps(&self.cfg.debug_apps);
+                i.set_debug_editor(&self.cfg.debug_editor);
             }
             if let Some(a) = self.registry.artifactory.as_mut() {
                 a.set_config(

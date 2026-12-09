@@ -126,7 +126,18 @@ pub struct Fake {
     pub mine: Mutex<Option<(i32, &'static str)>>,
     /// `story find @me` waits while this is set (5 s at most): a slow Jira.
     pub hold: AtomicBool,
+    /// 3.47.0: `settings get <key> --json` answers from these (a key not
+    /// here: Issei's usage error, exit 2); None: the verb is unknown, as
+    /// before (`UNKNOWN_VERB`).
+    pub settings: Mutex<Option<Vec<(String, String)>>>,
+    /// 3.47.0: Issei 4.2.0's `debug attach-config <slug> --json`, by slug
+    /// (0, stdout) or (exit, stderr); a slug not here: exit 1, no debug
+    /// run up. None: an Issei without the verb (`UNKNOWN_VERB`).
+    pub attach: Mutex<Option<AttachAnswers>>,
 }
+
+/// `debug attach-config`'s answers by slug: (0, stdout) or (exit, stderr).
+pub type AttachAnswers = Vec<(String, (i32, String))>;
 
 /// `story list --json`: `base`, then a story per key added.
 fn stories_with(base: &str, added: &[String]) -> String {
@@ -360,6 +371,32 @@ impl Runner for Fake {
             ["token", "test", "BAD-1", "--json"] => out(1, TOKEN_TEST_FAIL),
             ["token", "test", ..] => out(0, TOKEN_TEST),
             ["settings", "get", "--json"] => out(0, SETTINGS_GET),
+            // 3.47.0: one setting, as Issei prints it.
+            ["settings", "get", key, "--json"] if self.settings.lock().unwrap().is_some() => {
+                let set = self.settings.lock().unwrap().clone().unwrap_or_default();
+                match set.iter().find(|(k, _)| k == key) {
+                    Some((_, v)) => out(
+                        0,
+                        &serde_json::json!({"key": key, "label": key, "kind": "text",
+                            "secret": false, "value": v})
+                        .to_string(),
+                    ),
+                    None => fail(2, &format!("issei: no setting `{key}`; the keys are: …\n")),
+                }
+            }
+            ["debug", "attach-config", slug, "--json"] if self.attach.lock().unwrap().is_some() => {
+                let all = self.attach.lock().unwrap().clone().unwrap_or_default();
+                match all.iter().find(|(s, _)| s == slug) {
+                    Some((_, (0, json))) => out(0, json),
+                    Some((_, (code, err))) => fail(*code, err),
+                    None => fail(
+                        1,
+                        &format!(
+                            "issei: no debug run of `{slug}` is up: start one (issei launch {slug} --mode debug, or b in the TUI), then ask again\n"
+                        ),
+                    ),
+                }
+            }
             ["settings", "set", "jira-auth", v, "--json"] if !["basic", "bearer"].contains(v) => {
                 fail(1, BAD_AUTH)
             }
@@ -494,6 +531,8 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         added: Mutex::new(Vec::new()),
         mine: Mutex::new(None),
         hold: AtomicBool::new(false),
+        settings: Mutex::new(None),
+        attach: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -5919,4 +5958,787 @@ fn issei_1_5_stories_is_as_before() {
     assert_eq!(texts(&rows), ["DEMO-1  Add a fake refund endpoint", "Help"]);
     assert_eq!(mine_finds(&f) + finds(&f), 0);
     assert!(!k.mine_waiting());
+}
+
+// ───────── 3.47.0: the editor route (Issei's editor is not Kludge) ─────────
+
+/// A scratch place for one editor-route test: the two projects' roots,
+/// a fake editor (a shell script under the temp dir that records its
+/// argv and the folder it ran in, one file per start, so two started at
+/// once never mix; never the real one) and its records. Removed on
+/// drop.
+struct EditorScratch {
+    dir: PathBuf,
+    shop: PathBuf,
+    web: PathBuf,
+    record: PathBuf,
+}
+
+impl EditorScratch {
+    fn new(tag: &str) -> EditorScratch {
+        let dir =
+            std::env::temp_dir().join(format!("pluck-test-editor-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (shop, web, bin) = (dir.join("demo-shop"), dir.join("demo-web"), dir.join("bin"));
+        for d in [&shop, &web, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let record = dir.join("starts");
+        std::fs::create_dir_all(&record).unwrap();
+        for name in ["code", "nvim"] {
+            let f = bin.join(name);
+            std::fs::write(
+                &f,
+                format!(
+                    "#!/bin/sh\nf='{}'/$$\n{{ printf 'cwd=%s\\n' \"$(pwd -P)\"; for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; printf 'end\\n'; }} > \"$f.part\" && mv \"$f.part\" \"$f\"\n",
+                    record.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        EditorScratch {
+            dir,
+            shop,
+            web,
+            record,
+        }
+    }
+
+    /// The fake editor called `name` (`code`, `nvim`).
+    fn editor(&self, name: &str) -> String {
+        self.dir
+            .join("bin")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The debug list with the projects' roots here.
+    fn list(&self) -> &'static str {
+        let l = LIST_DEBUG
+            .replace("/Users/me/src/demo-shop", &self.shop.to_string_lossy())
+            .replace("/Users/me/src/demo-web", &self.web.to_string_lossy());
+        Box::leak(l.into_boxed_str())
+    }
+
+    /// Each start of the fake editor so far: (the folder it ran in, its
+    /// argv after the program).
+    fn starts(&self) -> Vec<(PathBuf, Vec<String>)> {
+        let mut text = String::new();
+        for e in std::fs::read_dir(&self.record)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if e.path().extension().is_none() {
+                text.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            }
+        }
+        let mut out = Vec::new();
+        let mut cur: Option<(PathBuf, Vec<String>)> = None;
+        for l in text.lines() {
+            if let Some(c) = l.strip_prefix("cwd=") {
+                cur = Some((PathBuf::from(c), Vec::new()));
+            } else if let Some(a) = l.strip_prefix("arg=") {
+                if let Some(c) = cur.as_mut() {
+                    c.1.push(a.to_string());
+                }
+            } else if l == "end" {
+                out.extend(cur.take());
+            }
+        }
+        out
+    }
+
+    /// The starts once there are `n` (3 s at most), then a little longer
+    /// to see no more come.
+    fn starts_after(&self, n: usize) -> Vec<(PathBuf, Vec<String>)> {
+        let t = Instant::now();
+        while self.starts().len() < n && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        self.starts()
+    }
+}
+
+impl Drop for EditorScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The folder as `pwd -P` says it (macOS: /var is /private/var).
+fn real(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap()
+}
+
+/// `debug_source` (Issei 4.2.0) over the scratch's projects, with Issei's
+/// settings and its `debug attach-config` answers set (None: none).
+fn editor_source(
+    s: &EditorScratch,
+    tag: &str,
+    settings: Option<Vec<(&str, String)>>,
+    attach: Option<Vec<(&str, (i32, String))>>,
+) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
+    let (mut k, f, p) = with_ply("issei 4.2.0\n", "ply 3.5.0\n", PLY_LS);
+    *f.list.lock().unwrap() = Some(s.list());
+    *f.settings.lock().unwrap() =
+        settings.map(|v| v.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    *f.attach.lock().unwrap() =
+        attach.map(|v| v.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    k.kludge = Some((
+        PathBuf::from("/x/kludge"),
+        Arc::new(KludgeVersion("kludge 8.0.0")),
+    ));
+    *k.kludge_version.lock().unwrap() = None;
+    k.debug_alive = Duration::from_secs(60);
+    k.events_dir = Some(scratch_events(&format!("editor-{tag}")));
+    settle(&mut k, &[2], |k| {
+        !loading(k, &[2]) && k.debug_gate() != Err(debug::CHECKING.to_string())
+    });
+    (k, f, p)
+}
+
+/// Issei's settings for the fake (None: an Issei without the verb).
+type IsseiSettings = Option<Vec<(&'static str, String)>>;
+
+/// Issei's editor `command` with these settings (open on debug, a
+/// terminal app); its args `--wait {files}`, as Issei's default for a
+/// GUI editor.
+fn editor_settings(command: &str, open: bool, terminal: bool) -> IsseiSettings {
+    Some(vec![
+        ("editor-command", command.to_string()),
+        ("editor-args", "--wait {files}".into()),
+        ("open-editor-on-debug", open.to_string()),
+        ("editor-is-a-terminal-app", terminal.to_string()),
+    ])
+}
+
+/// A VS Code attach configuration as Issei 4.2.0 writes one.
+fn vscode_config(app: &str, adapter: &str, port: u16, cwd: &str) -> serde_json::Value {
+    if adapter == "debugpy" {
+        serde_json::json!({"name": format!("Attach {app} (issei)"), "type": "debugpy",
+            "request": "attach", "connect": {"host": "127.0.0.1", "port": port},
+            "pathMappings": [{"localRoot": cwd, "remoteRoot": cwd}], "justMyCode": false})
+    } else {
+        serde_json::json!({"name": format!("Attach {app} (issei)"), "type": "node",
+            "request": "attach", "address": "127.0.0.1", "port": port, "cwd": cwd,
+            "localRoot": cwd, "remoteRoot": cwd, "skipFiles": ["<node_internals>/**"]})
+    }
+}
+
+/// One app of `debug attach-config --json`.
+fn attach_entry(
+    app: &str,
+    adapter: &str,
+    port: u16,
+    cwd: &str,
+    vscode: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({"app": app, "adapter": adapter, "port": port, "pid": 41, "cwd": cwd,
+        "listening": true, "config": vscode_config(app, adapter, port, cwd), "vscode": vscode})
+}
+
+/// `debug_ready` for `app` in `cwd`.
+fn ready_in(app: &str, adapter: &str, port: u16, root: &Path, cwd: &Path) -> String {
+    serde_json::json!({"type": "debug_ready", "app": app, "adapter": adapter, "port": port,
+        "pid": 41, "root": root, "cwd": cwd, "launch_json": null,
+        "config": format!("issei: {app}")})
+    .to_string()
+}
+
+/// Issei's calls of a verb (`settings`, `debug`).
+fn issei_calls(f: &Fake, verb: &str) -> Vec<Vec<String>> {
+    calls(f).into_iter().filter(|c| c[0] == verb).collect()
+}
+
+/// No Kludge in any `ply run`.
+fn no_kludge(p: &crate::ply::tests::FakePly) {
+    assert!(
+        ply_runs(p)
+            .iter()
+            .all(|c| !c.contains(&"left".into()) && !c.contains(&"/x/kludge".into())),
+        "no Kludge: {:?}",
+        ply_runs(p)
+    );
+}
+
+const DETAILS_AT: &str = "(details: Enter on its row under Running in Ply)";
+
+fn s_(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+#[test]
+fn the_editor_route_opens_no_kludge_and_says_where_to_attach_from_vs_code() {
+    let s = EditorScratch::new("vscode");
+    let (api, web) = (s.shop.join("api"), s.shop.join("web"));
+    let attach = serde_json::json!([
+        attach_entry(
+            "api",
+            "debugpy",
+            5678,
+            &api.to_string_lossy(),
+            Some("Attach api")
+        ),
+        attach_entry("web", "node", 9229, &web.to_string_lossy(), None),
+    ])
+    .to_string();
+    let (mut k, f, p) = editor_source(
+        &s,
+        "vscode",
+        editor_settings(&s.editor("code"), true, false),
+        Some(vec![("demo-shop", (0, attach))]),
+    );
+    debug_shop(&mut k);
+    let (tab, events) = debug_tab(&p);
+    // The route was read before the launch: one call for the editor,
+    // then its args, open on debug and terminal.
+    assert_eq!(
+        issei_calls(&f, "settings"),
+        [
+            s_(&["settings", "get", "editor-command", "--json"]),
+            s_(&["settings", "get", "editor-args", "--json"]),
+            s_(&["settings", "get", "open-editor-on-debug", "--json"]),
+            s_(&["settings", "get", "editor-is-a-terminal-app", "--json"]),
+        ]
+    );
+    let dash = tab.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        tab[dash + 1..dash + 6],
+        ["/x/issei", "launch", "demo-shop", "--env", "local"],
+        "the same launch"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        issei_calls(&f, "debug").is_empty(),
+        "nothing asked before the apps settle"
+    );
+    issei_writes(&events, &format!("{PLANNED_SHOP}\n"));
+    footer_until(
+        &mut k,
+        "debug: demo-shop: waiting for api, web (0 of 2 ready)",
+    );
+    issei_writes(
+        &events,
+        &format!(
+            "{}\n{}\n",
+            ready_in("api", "debugpy", 5678, &s.shop, &api),
+            ready_in("web", "node", 9229, &s.shop, &web)
+        ),
+    );
+    let want = format!("debug: demo-shop: 2 debuggers listening; attach from VS Code {DETAILS_AT}");
+    let seen = footer_until(&mut k, "debuggers listening");
+    assert!(seen.contains(&want), "{seen:?}");
+    assert_eq!(
+        issei_calls(&f, "debug"),
+        [s_(&["debug", "attach-config", "demo-shop", "--json"])],
+        "once, after they settled"
+    );
+    // The editor: once for the project, in its root, Issei's argv
+    // (--wait dropped for a GUI editor, {files} the folder).
+    let starts = s.starts_after(1);
+    assert_eq!(
+        starts,
+        [(real(&s.shop), vec![s.shop.to_string_lossy().into_owned()])],
+        "the fake editor's argv after its program, and its folder"
+    );
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.attach.is_some());
+    assert_eq!(row.tag(), "running, attach from your editor");
+    assert_eq!(row.hint(), "in Ply demo · tab 2 · pane 1");
+    let d = ply_row_detail(&mut k, "debug: demo-shop");
+    assert!(
+        d.contains("\nAttach from VS Code: Pluck does not open Kludge (a debugger takes one client, and VS Code is Issei's editor).\n"),
+        "{d}"
+    );
+    assert!(
+        d.contains("\napi: debugpy on 127.0.0.1:5678\n  run \"Attach api\" in VS Code\n"),
+        "{d}"
+    );
+    assert!(
+        d.contains(
+            "\nweb: node on 127.0.0.1:9229\n  paste this into .vscode/launch.json \"configurations\" (Ctrl+c copies it):\n    {\n      \"name\": \"Attach web (issei)\",\n"
+        ),
+        "{d}"
+    );
+    assert!(
+        d.contains(&format!(
+            "\nOpened VS Code at {}: {} {}\n",
+            s.shop.display(),
+            s.editor("code"),
+            s.shop.display()
+        )),
+        "{d}"
+    );
+    // Ctrl+c in the detail copies web's configuration alone (api has one
+    // of the owner's own to run).
+    let paste = row.attach.as_ref().unwrap().paste.clone().unwrap();
+    let back: serde_json::Value = serde_json::from_str(&paste).unwrap();
+    assert_eq!(
+        back,
+        vscode_config("web", "node", 9229, &web.to_string_lossy())
+    );
+    assert!(crate::brand::said().contains(&format!("issei: {want}")));
+    assert!(
+        crate::brand::said()
+            .contains("issei: debug: demo-shop: attach configurations of demo-shop: 2")
+    );
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.over);
+    assert_eq!(row.tag(), "ended");
+    assert_eq!(s.starts().len(), 1, "once per project per run");
+    no_kludge(&p);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// A profile over demo-shop's api and demo-web: one attach-config and
+/// one editor per project, each in its own root.
+const PROFILE_BOTH: &str = r#"[{"apps":[{"app":"api","project":"demo-shop"},{"app":"demo-web","project":"demo-web"}],"created_at":"2026-12-08T00:00:00Z","env":"local","mode":"run","name":"both"}]"#;
+
+#[test]
+fn a_profile_over_two_projects_opens_the_editor_once_in_each_root() {
+    let s = EditorScratch::new("profile");
+    let api = s.shop.join("api");
+    let shop_attach = serde_json::json!([attach_entry(
+        "api",
+        "debugpy",
+        5678,
+        &api.to_string_lossy(),
+        None
+    )])
+    .to_string();
+    let web_attach = serde_json::json!([attach_entry(
+        "demo-web",
+        "node",
+        9229,
+        &s.web.to_string_lossy(),
+        None
+    )])
+    .to_string();
+    let (mut k, f, p) = editor_source(
+        &s,
+        "profile",
+        editor_settings(&s.editor("code"), true, false),
+        Some(vec![
+            ("demo-shop", (0, shop_attach)),
+            ("demo-web", (0, web_attach)),
+        ]),
+    );
+    *f.profiles.lock().unwrap() = Some(PROFILE_BOTH);
+    k.reload(&[2]);
+    settle(&mut k, &[2], |k| !loading(k, &[2]));
+    let r = run_row(&mut k, "both");
+    assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Choose);
+    let rows = level(&mut k, &[2, CHOOSE]);
+    assert_eq!(texts(&rows), ["demo-shop/api", "demo-web/demo-web"]);
+    let Action::Issei(Op::DebugStart { row }) = k.activate(&rows[0]) else {
+        panic!("Enter starts")
+    };
+    assert_eq!(k.debug_start(row, &waker()), DebugGo::Started);
+    let (_, events) = debug_tab(&p);
+    let planned = r#"{"type":"planned","apps":[{"app":"demo-shop/api","mode":"debug","adapter":"debugpy"},{"app":"demo-web/demo-web","mode":"debug","adapter":"node"}]}"#;
+    issei_writes(
+        &events,
+        &format!(
+            "{planned}\n{}\n{}\n",
+            ready_in("demo-shop/api", "debugpy", 5678, &s.shop, &api),
+            ready_in("demo-web/demo-web", "node", 9229, &s.web, &s.web)
+        ),
+    );
+    let seen = footer_until(&mut k, "debuggers listening");
+    assert!(
+        seen.contains(&format!(
+            "debug: both: 2 debuggers listening; attach from VS Code {DETAILS_AT}"
+        )),
+        "{seen:?}"
+    );
+    assert_eq!(
+        issei_calls(&f, "debug"),
+        [
+            s_(&["debug", "attach-config", "demo-shop", "--json"]),
+            s_(&["debug", "attach-config", "demo-web", "--json"]),
+        ]
+    );
+    let mut starts = s.starts_after(2);
+    starts.sort();
+    let mut want = vec![
+        (real(&s.shop), vec![s.shop.to_string_lossy().into_owned()]),
+        (real(&s.web), vec![s.web.to_string_lossy().into_owned()]),
+    ];
+    want.sort();
+    assert_eq!(starts, want, "twice, each in its project's root");
+    let d = ply_row_detail(&mut k, "debug: both");
+    assert!(
+        d.contains("\ndemo-shop/api: debugpy on 127.0.0.1:5678\n  paste this"),
+        "{d}"
+    );
+    assert!(
+        d.contains("\ndemo-web/demo-web: node on 127.0.0.1:9229\n  paste this"),
+        "{d}"
+    );
+    let paste = debug_row(&mut k, "debug: both", |r| r.attach.is_some())
+        .attach
+        .unwrap()
+        .paste
+        .unwrap();
+    assert!(
+        paste.contains("\"Attach api (issei)\"") && paste.contains("\"Attach demo-web (issei)\"")
+    );
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// demo-web (one app, debugged at once): the launch, then `lines`.
+fn debug_web(k: &mut IsseiSource, p: &crate::ply::tests::FakePly, lines: &str) -> PathBuf {
+    let r = run_row(k, "demo-web");
+    assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Started);
+    let (_, events) = debug_tab(p);
+    issei_writes(&events, lines);
+    events
+}
+
+#[test]
+fn open_editor_on_debug_off_or_a_terminal_editor_starts_nothing() {
+    // VS Code with open on debug off: told, nothing started.
+    let s = EditorScratch::new("off");
+    let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
+    let attach = serde_json::json!([attach_entry(
+        "demo-web",
+        "node",
+        9229,
+        &s.web.to_string_lossy(),
+        None
+    )])
+    .to_string();
+    let (mut k, _f, p) = editor_source(
+        &s,
+        "off",
+        editor_settings(&s.editor("code"), false, false),
+        Some(vec![("demo-web", (0, attach.clone()))]),
+    );
+    let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
+    let seen = footer_until(&mut k, "debugger listening");
+    assert!(
+        seen.contains(&format!(
+            "debug: demo-web: 1 debugger listening; attach from VS Code {DETAILS_AT}"
+        )),
+        "{seen:?}"
+    );
+    assert!(s.starts_after(1).is_empty(), "open editor on debug is off");
+    let d = ply_row_detail(&mut k, "debug: demo-web");
+    assert!(!d.contains("Opened"), "{d}");
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+    // A terminal editor (nvim), open on debug on: Pluck starts none.
+    let s = EditorScratch::new("nvim");
+    let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
+    let (mut k, _f, p) = editor_source(
+        &s,
+        "nvim",
+        editor_settings(&s.editor("nvim"), true, true),
+        Some(vec![("demo-web", (0, attach))]),
+    );
+    let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
+    let want = format!(
+        "debug: demo-web: open nvim yourself; debuggers listening on demo-web 127.0.0.1:9229 {DETAILS_AT}"
+    );
+    let seen = footer_until(&mut k, "yourself");
+    assert!(seen.contains(&want), "{seen:?}");
+    assert!(
+        s.starts_after(1).is_empty(),
+        "a terminal editor is never started"
+    );
+    let d = ply_row_detail(&mut k, "debug: demo-web");
+    assert!(
+        d.contains("\nnvim is a terminal app (Issei's editor-is-a-terminal-app): Pluck starts none; open it yourself and attach from it.\n"),
+        "{d}"
+    );
+    assert!(d.contains("Attach from nvim:"), "{d}");
+    assert!(crate::brand::said().contains(&format!("issei: {want}")));
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+#[test]
+fn an_issei_without_attach_config_gives_the_ports_from_its_events() {
+    let s = EditorScratch::new("old");
+    let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
+    let (mut k, f, p) = editor_source(
+        &s,
+        "old",
+        editor_settings(&s.editor("code"), false, false),
+        None,
+    );
+    let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
+    let seen = footer_until(&mut k, "debugger listening");
+    assert!(
+        seen.contains(&format!(
+            "debug: demo-web: 1 debugger listening; attach from VS Code {DETAILS_AT}"
+        )),
+        "{seen:?}"
+    );
+    assert_eq!(issei_calls(&f, "debug").len(), 1, "asked, refused");
+    let d = ply_row_detail(&mut k, "debug: demo-web");
+    assert!(
+        d.contains(&format!(
+            "\ndemo-web: node on 127.0.0.1:9229 (in {})\n",
+            s.web.display()
+        )),
+        "{d}"
+    );
+    assert!(
+        d.contains("\nNo attach configuration from Issei for demo-web (issei debug attach-config: this Issei has no such verb (Issei 4.2.0 has it)): attach to the ports above from VS Code.\n"),
+        "{d}"
+    );
+    let row = debug_row(&mut k, "debug: demo-web", |r| r.attach.is_some());
+    assert_eq!(row.attach.clone().unwrap().paste, None, "nothing to paste");
+    assert_eq!(row.tag(), "running, attach from your editor");
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// Kludge as Issei's editor, at any path; no editor; the setting not
+/// known or the verb not known (an older Issei); Pluck's `debug_editor`
+/// set to kludge: the Kludge route, the same argv as before, nothing
+/// asked of `debug attach-config`.
+#[test]
+fn kludge_no_editor_or_an_unreadable_setting_keeps_the_kludge_route() {
+    let s = EditorScratch::new("kludge");
+    let cases: Vec<(&str, IsseiSettings, &str)> = vec![
+        ("kludge", editor_settings("kludge", true, true), "auto"),
+        ("kl", editor_settings("/x/kl", true, true), "auto"),
+        ("unset", editor_settings("", true, false), "auto"),
+        ("unknown-key", Some(Vec::new()), "auto"),
+        ("old-issei", None, "auto"),
+        (
+            "forced",
+            editor_settings(&s.editor("code"), true, false),
+            "kludge",
+        ),
+    ];
+    for (tag, settings, over) in cases {
+        let (mut k, f, p) = editor_source(&s, &format!("kludge-{tag}"), settings, Some(Vec::new()));
+        k.set_debug_editor(over);
+        let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
+        let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
+        status_with(&mut k, "kludge: demo-web: attached");
+        let kludge = ply_runs(&p)
+            .into_iter()
+            .find(|c| c.contains(&"left".into()))
+            .unwrap();
+        let dash = kludge.iter().position(|a| a == "--").unwrap();
+        let web = s.web.to_string_lossy().into_owned();
+        assert_eq!(
+            kludge[..dash],
+            [
+                "run",
+                "debug",
+                "--split",
+                "left",
+                "--size",
+                "65%",
+                "--at",
+                "1",
+                "--at-title",
+                "debug: demo-web",
+                "--cwd",
+                &web,
+                "--title",
+                "kludge: demo-web",
+                "--json"
+            ],
+            "{tag}"
+        );
+        assert_eq!(
+            kludge[dash + 1..],
+            [
+                "/x/kludge",
+                "debug",
+                "--set",
+                "demo-web",
+                "--app",
+                &format!("demo-web={web}:9229:node")
+            ],
+            "{tag}"
+        );
+        assert!(issei_calls(&f, "debug").is_empty(), "{tag}");
+        let asked = issei_calls(&f, "settings");
+        if over == "kludge" {
+            assert!(asked.is_empty(), "debug_editor kludge asks Issei nothing");
+        } else {
+            assert_eq!(
+                asked,
+                [s_(&["settings", "get", "editor-command", "--json"])],
+                "{tag}: one call"
+            );
+        }
+        assert!(s.starts().is_empty(), "{tag}");
+        let row = debug_row(&mut k, "debug: demo-web", |_| true);
+        assert!(row.attach.is_none() && row.editor.is_none(), "{tag}");
+        issei_writes(&events, "{\"type\":\"down\"}\n");
+        file_goes(&events);
+        let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+    }
+}
+
+#[test]
+fn the_editor_route_still_reports_a_failed_launch() {
+    let s = EditorScratch::new("fail");
+    let (mut k, f, p) = editor_source(
+        &s,
+        "fail",
+        editor_settings(&s.editor("code"), true, false),
+        Some(Vec::new()),
+    );
+    let fail = r#"{"type":"fail","app":"demo-web","reason":"pre-flight: no node_modules (npm install)","tail":["npm ERR! missing script: dev","API_KEY=********"]}"#;
+    let events = debug_web(
+        &mut k,
+        &p,
+        &format!("{PLANNED_WEB}\n{fail}\n{{\"type\":\"down\"}}\n"),
+    );
+    let seen = footer_until(&mut k, "the launch failed");
+    assert!(
+        seen.contains(&"debug: demo-web: the launch failed: demo-web: pre-flight: no node_modules (npm install) (its last 2 lines: Enter on its row under Running in Ply)".to_string()),
+        "{seen:?}"
+    );
+    file_goes(&events);
+    let row = debug_row(&mut k, "debug: demo-web", |r| r.failed.is_some());
+    assert_eq!(row.tag(), "failed");
+    let d = ply_row_detail(&mut k, "debug: demo-web");
+    assert!(
+        d.contains("  npm ERR! missing script: dev\n  API_KEY=********\n"),
+        "{d}"
+    );
+    assert!(issei_calls(&f, "debug").is_empty(), "nothing to attach to");
+    assert!(
+        s.starts_after(1).is_empty(),
+        "no editor for a failed launch"
+    );
+    no_kludge(&p);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+#[test]
+fn the_editor_route_after_quiet_gives_the_ready_apps_and_names_the_rest() {
+    let s = EditorScratch::new("partial");
+    let api = s.shop.join("api");
+    let attach = serde_json::json!([
+        attach_entry(
+            "api",
+            "debugpy",
+            5678,
+            &api.to_string_lossy(),
+            Some("Attach api")
+        ),
+        attach_entry(
+            "web",
+            "node",
+            9229,
+            &s.shop.join("web").to_string_lossy(),
+            None
+        ),
+    ])
+    .to_string();
+    let (mut k, f, p) = editor_source(
+        &s,
+        "partial",
+        editor_settings(&s.editor("code"), true, false),
+        Some(vec![("demo-shop", (0, attach))]),
+    );
+    k.debug_quiet = Duration::from_millis(1500);
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    issei_writes(
+        &events,
+        &format!(
+            "{PLANNED_SHOP}\n{}\n",
+            ready_in("api", "debugpy", 5678, &s.shop, &api)
+        ),
+    );
+    footer_until(&mut k, "debug: demo-shop: waiting for web (1 of 2 ready)");
+    let seen = footer_until(&mut k, "debugger listening");
+    assert!(
+        seen.contains(&"debug: demo-shop: stopped waiting: web never reported in 1 s".to_string()),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&format!(
+            "debug: demo-shop: 1 debugger listening, not ready: web; attach from VS Code {DETAILS_AT}"
+        )),
+        "{seen:?}"
+    );
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.attach.is_some());
+    assert_eq!(
+        row.tag(),
+        "running, attach from your editor (not ready: web)"
+    );
+    assert!(row.failed.is_none());
+    let d = ply_row_detail(&mut k, "debug: demo-shop");
+    assert!(
+        d.contains("\napi: debugpy on 127.0.0.1:5678\n  run \"Attach api\" in VS Code\n"),
+        "{d}"
+    );
+    assert!(!d.contains("\nweb: node"), "only the ready ones: {d}");
+    assert!(
+        d.contains("\nNot ready:\n  web: never reported in 1 s\n"),
+        "{d}"
+    );
+    assert_eq!(
+        row.attach.clone().unwrap().paste,
+        None,
+        "api has the owner's own config"
+    );
+    assert_eq!(issei_calls(&f, "debug").len(), 1);
+    assert_eq!(s.starts_after(1).len(), 1);
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+#[test]
+fn the_editor_route_with_none_ready_says_nothing_to_attach_to() {
+    let s = EditorScratch::new("none");
+    let (mut k, f, p) = editor_source(
+        &s,
+        "none",
+        editor_settings(&s.editor("code"), true, false),
+        Some(Vec::new()),
+    );
+    k.debug_quiet = Duration::from_millis(300);
+    debug_shop(&mut k);
+    let (_, events) = debug_tab(&p);
+    issei_writes(&events, &format!("{PLANNED_SHOP}\n"));
+    let seen = footer_until(&mut k, "nothing to attach to");
+    assert!(
+        seen.contains(
+            &"debug: demo-shop: nothing to attach to: no debugger is listening (api: never reported in 300 ms; web: never reported in 300 ms)"
+                .to_string()
+        ),
+        "{seen:?}"
+    );
+    let row = debug_row(&mut k, "debug: demo-shop", |r| r.failed.is_some());
+    assert_eq!(row.tag(), "running, nothing to attach to");
+    assert!(issei_calls(&f, "debug").is_empty());
+    assert!(s.starts_after(1).is_empty());
+    no_kludge(&p);
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
 }

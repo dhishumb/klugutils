@@ -105,6 +105,12 @@ pub struct Config {
     /// None for a row: every app with a debugger. Written by the panel
     /// (the debug chooser's Space).
     pub debug_apps: BTreeMap<String, Vec<String>>,
+    /// What Debug attaches from (3.47.0): `auto` (the default: Kludge,
+    /// unless Issei's `editor-command` names another editor, which is
+    /// then told where to attach and Kludge is not opened), `kludge`
+    /// (always Kludge; Issei is not asked) or `editor` (never Kludge).
+    /// Anything else is `auto`.
+    pub debug_editor: String,
     /// The collection the Import curl form (3.11.0) last imported into:
     /// what it offers next time. Empty: none yet (the form asks). Before
     /// 3.18.0 `kludge_import_collection`, which still loads.
@@ -340,6 +346,7 @@ impl Default for Config {
             run_places: BTreeMap::new(),
             run_envs: BTreeMap::new(),
             debug_apps: BTreeMap::new(),
+            debug_editor: "kludge".into(),
             issei_hotkey: String::new(),
             issei_path: String::new(),
             artifactory_url: String::new(),
@@ -602,6 +609,12 @@ impl Config {
         self.http_profile = self.http_profile.trim().to_string();
         self.http_import_collection = self.http_import_collection.trim().to_string();
         self.issei_path = self.issei_path.trim().to_string();
+        let de = self.debug_editor.trim().to_lowercase();
+        self.debug_editor = if crate::sources::issei::editor::CONFIG_VALUES.contains(&de.as_str()) {
+            de
+        } else {
+            d.debug_editor
+        };
         self.artifactory_url =
             crate::sources::artifactory::api::normalize_base(&self.artifactory_url);
         self.artifactory_repo = self.artifactory_repo.trim().to_string();
@@ -860,6 +873,25 @@ mod tests {
             parse(r#"{"issei_hotkey": "Ctrl+Shift+i", "issei_path": " /a/bin:/b "}"#).unwrap();
         assert_eq!(set.issei_hotkey, "Ctrl+Shift+i");
         assert_eq!(set.issei_path, "/a/bin:/b", "trimmed");
+    }
+
+    #[test]
+    fn debug_editor_is_kludge_unless_auto_or_editor() {
+        let (cfg, _) = parse("{}").unwrap();
+        assert_eq!(
+            cfg.debug_editor, "kludge",
+            "missing: Kludge, the prime case"
+        );
+        for (v, want) in [
+            (" Kludge ", "kludge"),
+            ("editor", "editor"),
+            ("auto", "auto"),
+            ("vscode", "kludge"),
+            ("", "kludge"),
+        ] {
+            let (c, _) = parse(&serde_json::json!({ "debug_editor": v }).to_string()).unwrap();
+            assert_eq!(c.debug_editor, want, "{v:?}");
+        }
     }
 
     #[test]

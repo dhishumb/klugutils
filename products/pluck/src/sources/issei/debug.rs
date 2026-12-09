@@ -53,6 +53,19 @@
 //! name with no launch in it is closed (`leftovers`): that shell, or the
 //! tab 0 Ply revives under the old name when the session was saved (its
 //! last pane closed), which `ply ls` lists as not live before the run.
+//!
+//! 3.47.0, the editor route (`super::editor`): "kludge is my prime case
+//! but vscode should also be supported". Before the launch the worker
+//! asks Issei for its editor (`settings get editor-command --json`). No
+//! editor, a failed call, or Kludge (`kludge`, `kl`) is the Kludge route
+//! above, the same calls as before. Any other editor is the editor
+//! route: the same launch, tab, tailing and reporting, but once the apps
+//! settle no Kludge is opened (debugpy takes one client; a Kludge
+//! attached first makes VS Code's attach fail). Instead the worker asks
+//! `debug attach-config <slug> --json` once per project, opens Issei's
+//! editor at each project's root once when Issei's "open editor on debug"
+//! is on and it is no terminal app, and says where to attach (`Said::
+//! Attach`): the footer, the row's tag and detail, the log.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -63,6 +76,7 @@ use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 
+use super::editor::{self, Decided, EditorJob};
 use super::inply::Note;
 use super::{Built, DebugGo, Done, Item, Nav, Payload, TOOL, Target, parse};
 use crate::ply;
@@ -178,6 +192,15 @@ pub struct Job {
     /// launch …`, no `--events`, no `env` in front; no secret is in it):
     /// what the owner is told when the launch ended without saying why.
     pub by_hand: String,
+}
+
+/// What happens once the debugged apps settle (3.47.0, module docs):
+/// Kludge beside Issei, or the owner told how to attach from Issei's
+/// editor.
+#[derive(Clone, Debug)]
+pub enum Route {
+    Kludge,
+    Editor(Box<EditorJob>),
 }
 
 /// `cd <cwd> && <issei argv>`: the launch as typed in a terminal.
@@ -465,7 +488,8 @@ pub fn event(line: &str) -> Option<Event> {
 }
 
 /// What the debug launch has heard: the apps to wait for, the ready ones,
-/// the failed ones, and whether Kludge went.
+/// the failed ones, and whether Kludge went (on the editor route: whether
+/// the owner was told where to attach).
 #[derive(Debug, Default)]
 pub struct Heard {
     /// The apps debugged, in the order planned.
@@ -473,27 +497,40 @@ pub struct Heard {
     pub ready: BTreeMap<String, Ready>,
     pub failed: BTreeMap<String, String>,
     pub kludge: bool,
+    /// The editor route (3.47.0): an lldb app is not said as Kludge's.
+    pub editor: bool,
 }
 
 impl Heard {
+    /// An app debugged with an adapter Pluck does not wait for (lldb).
+    fn other(&self, app: &str, adapter: &str) -> String {
+        if self.editor {
+            format!("{app}: {adapter} debugger, not waited for (attach to it by its pid)")
+        } else {
+            format!("{app}: no debugger Kludge can attach ({adapter})")
+        }
+    }
+
     /// Take in one event; the footer line it makes, if any.
     pub fn take(&mut self, name: &str, ev: Event) -> Option<String> {
         match ev {
             Event::Planned { wanted, other } => {
                 let n = wanted.len();
                 self.wanted = Some(wanted);
-                let mut said: Vec<String> = other
-                    .iter()
-                    .map(|(a, k)| format!("{a}: no debugger Kludge can attach ({k})"))
-                    .collect();
+                let mut said: Vec<String> = other.iter().map(|(a, k)| self.other(a, k)).collect();
                 if n == 0 {
-                    said.push("no app has a debugger Kludge attaches to".into());
+                    said.push(if self.editor {
+                        "no app has a debugpy or node debugger".into()
+                    } else {
+                        "no app has a debugger Kludge attaches to".into()
+                    });
                 }
                 (!said.is_empty()).then(|| format!("{}: {}", tab_title(name), said.join(" · ")))
             }
             Event::NoKludge { app, adapter } => Some(format!(
-                "{}: {app}: no debugger Kludge can attach ({adapter})",
-                tab_title(name)
+                "{}: {}",
+                tab_title(name),
+                self.other(&app, &adapter)
             )),
             Event::Ready(r) => {
                 let line = format!(
@@ -587,6 +624,10 @@ pub enum Said {
     Started(ply::Started),
     /// Kludge went beside it.
     Kludge(ply::Started),
+    /// The editor route was taken (3.47.0): Issei's editor, by name.
+    Route(String),
+    /// The editor route's word once the apps settled: where to attach.
+    Attach(editor::Attach),
     /// A footer line.
     Line(String),
     /// What the tab's row says while it runs (`waiting for acme-worker (2
@@ -677,6 +718,8 @@ struct Tail<'a> {
     job: &'a Job,
     /// The Issei pane `ply run` answered with (Kludge goes beside it).
     pane: u64,
+    /// Kludge, or Issei's editor (3.47.0).
+    route: &'a Route,
     said: &'a dyn Fn(Said),
     heard: Heard,
     /// Each `fail`, in the order said (one per app: a second for an app
@@ -726,7 +769,7 @@ impl Tail<'_> {
             }
             // Not once the launch is gone: Kludge beside no pane.
             if self.heard.settled() && !self.ending {
-                self.kludge();
+                self.went();
             }
         }
         let w = self.heard.waiting();
@@ -737,6 +780,114 @@ impl Tail<'_> {
             (self.said)(Said::Note(w.clone()));
             self.waiting = w;
         }
+    }
+
+    /// The apps settled (or `QUIET` gave up on some): the route's step,
+    /// once.
+    fn went(&mut self) {
+        let route = self.route;
+        match route {
+            Route::Kludge => self.kludge(),
+            Route::Editor(ed) => self.attach(ed),
+        }
+    }
+
+    /// The editor route (3.47.0, module docs): no Kludge; Issei's attach
+    /// configurations by project, the editor opened at each project's
+    /// root once (when Issei's settings say so), and the owner told where
+    /// each debugger listens. None ready is a failure, as for Kludge.
+    fn attach(&mut self, ed: &EditorJob) {
+        self.heard.kludge = true;
+        let ready = self.heard.ready_list();
+        let missing: Vec<(String, String)> = self
+            .heard
+            .wanted
+            .iter()
+            .flatten()
+            .filter(|a| !self.heard.ready.contains_key(*a))
+            .map(|a| {
+                let why = self.heard.failed.get(a).cloned();
+                (a.clone(), why.unwrap_or_else(|| "not ready".into()))
+            })
+            .collect();
+        if ready.is_empty() {
+            let why: Vec<String> = missing.iter().map(|(a, r)| format!("{a}: {r}")).collect();
+            let why = if why.is_empty() {
+                "nothing to attach to: no debugger is listening".to_string()
+            } else {
+                format!(
+                    "nothing to attach to: no debugger is listening ({})",
+                    why.join("; ")
+                )
+            };
+            self.failed(why, Vec::new(), false);
+            return;
+        }
+        let title = self.title();
+        // The projects, in the order their apps were planned.
+        let mut slugs: Vec<String> = Vec::new();
+        for r in &ready {
+            if let Some(s) = ed.slug_of(&r.app)
+                && !slugs.contains(&s)
+            {
+                slugs.push(s);
+            }
+        }
+        let mut asked = BTreeMap::new();
+        for slug in &slugs {
+            let args = editor::attach_args(slug);
+            let got = super::call(&*ed.issei, &args, super::LIST_TIMEOUT)
+                .map_err(|e| {
+                    if e == parse::NEEDS_NEWER || crate::sources::cli::needs_newer(&e) {
+                        editor::NO_ATTACH_VERB.to_string()
+                    } else {
+                        e
+                    }
+                })
+                .and_then(|t| editor::attach_configs(&t));
+            match &got {
+                Ok(list) => say!(
+                    "issei: {title}: attach configurations of {slug}: {}",
+                    list.len()
+                ),
+                Err(e) => say!(
+                    "issei: {title}: no attach configurations of {slug} ({}); the ports from its events",
+                    e.lines().next().unwrap_or("")
+                ),
+            }
+            asked.insert(slug.clone(), got);
+        }
+        let mut opened = Vec::new();
+        if ed.editor.opens() {
+            for slug in &slugs {
+                let Some(root) = ed.roots.get(slug) else {
+                    say!("issei: {title}: {slug} has no root to open the editor at");
+                    continue;
+                };
+                if opened.iter().any(|(r, _)| r == root) {
+                    continue;
+                }
+                let argv = ed.editor.open_argv(root);
+                let how = match (ed.open)(&argv, root) {
+                    Ok(()) => {
+                        say!(
+                            "issei: {title}: opened {} in {}",
+                            crate::terminal::shell_line(&argv),
+                            root.display()
+                        );
+                        Ok(argv)
+                    }
+                    Err(e) => {
+                        say!("issei: {title}: {} not opened: {e}", argv[0]);
+                        Err(e)
+                    }
+                };
+                opened.push((root.clone(), how));
+            }
+        }
+        let told = editor::tell(ed, &ready, &asked, &missing, &opened);
+        say!("issei: {title}: {}", told.said);
+        (self.said)(Said::Attach(told));
     }
 
     /// Kludge, once, with the ready apps; none ready is a failure.
@@ -805,8 +956,9 @@ impl Tail<'_> {
         (self.said)(Said::Line(line));
         self.waiting = None;
         let some = !self.heard.ready_list().is_empty();
-        self.kludge();
-        if some && !self.told {
+        self.went();
+        // The editor route said the apps not ready in its own words.
+        if some && !self.told && matches!(self.route, Route::Kludge) {
             (self.said)(Said::Note(Some(format!(
                 "Kludge without {names} (never reported)"
             ))));
@@ -877,11 +1029,26 @@ impl Tail<'_> {
 /// events file when the launch ends, once read to the end. `alive`: how
 /// often `ply ls` is asked whether the launch is still in its tab.
 /// `said` reports each step. Blocking for the launch's life; its own
-/// thread.
+/// thread. The Kludge route; the source runs `run_routed`.
+#[cfg(test)]
 pub fn run(
     ply: &dyn Runner,
     log: &str,
     job: &Job,
+    alive: Duration,
+    quiet: Duration,
+    said: &dyn Fn(Said),
+) {
+    run_routed(ply, log, job, &Route::Kludge, alive, quiet, said);
+}
+
+/// [`run`] on `route` (3.47.0): on the editor route, `Said::Route` once
+/// the tab is open, and `Said::Attach` where Kludge would open.
+pub fn run_routed(
+    ply: &dyn Runner,
+    log: &str,
+    job: &Job,
+    route: &Route,
     alive: Duration,
     quiet: Duration,
     said: &dyn Fn(Said),
@@ -896,6 +1063,9 @@ pub fn run(
         }
     };
     said(Said::Started(started.clone()));
+    if let Route::Editor(ed) = route {
+        said(Said::Route(ed.editor.name()));
+    }
     // The new tab is open: any other pane of its name with no launch in
     // it goes, so one tab is left. Read now, not before the run: a saved
     // session is listed not live until `ply run` revives it, its tab 0 a
@@ -912,8 +1082,12 @@ pub fn run(
         log,
         job,
         pane: started.pane,
+        route,
         said,
-        heard: Heard::default(),
+        heard: Heard {
+            editor: matches!(route, Route::Editor(_)),
+            ..Heard::default()
+        },
         fails: Vec::new(),
         down: false,
         news: Instant::now(),
@@ -1334,7 +1508,26 @@ impl super::IsseiSource {
             .or_else(|| self.home.clone())
             .unwrap_or_else(|| PathBuf::from("/"));
         // Ply passes on PATH only; the rest goes through `env`.
-        let env = vec![("PATH".to_string(), self.launch_path())];
+        let path = self.launch_path();
+        let env = vec![("PATH".to_string(), path.clone())];
+        // The editor route's facts (3.47.0), read here, used by the
+        // worker only if Issei's editor is not Kludge: the project of a
+        // bare app id, and each project's root.
+        let single = match &self.nodes[n].item {
+            Item::RunProject { slug } => Some(slug.clone()),
+            Item::RunProfile { members, .. } => members
+                .first()
+                .map(|m| m.0.clone())
+                .filter(|p| members.iter().all(|(q, _)| q == p)),
+            _ => None,
+        };
+        let roots: BTreeMap<String, PathBuf> = self
+            .projects
+            .iter()
+            .filter(|p| !p.root.is_empty())
+            .map(|p| (p.slug.clone(), PathBuf::from(&p.root)))
+            .collect();
+        let (issei_r, over) = (self.runner.clone(), self.debug_editor.clone());
         let by_hand = by_hand(&cwd, &issei);
         let issei = ply::with_pane_env(issei, &ply::pane_vars());
         let job = Job {
@@ -1392,7 +1585,37 @@ impl super::IsseiSource {
                     Found::None => {}
                 }
             }
-            run(&*ply, TOOL.log, &job, alive, quiet, &|said| {
+            // The route, once, before the launch (`editor::decide`).
+            let get = |key: &str| {
+                super::call(&*issei_r, &editor::settings_args(key), super::LIST_TIMEOUT)
+            };
+            let route = match editor::decide(&over, &get) {
+                Decided::Kludge(why) => {
+                    say!("issei: {title}: Kludge opens beside Issei ({why})");
+                    Route::Kludge
+                }
+                Decided::Editor(ed) => {
+                    say!(
+                        "issei: {title}: no Kludge: Issei's editor is {}; the owner attaches from it",
+                        if ed.command.is_empty() {
+                            "not set (debug_editor is editor)".to_string()
+                        } else {
+                            ed.command.clone()
+                        }
+                    );
+                    let path = path.clone();
+                    Route::Editor(Box::new(EditorJob {
+                        editor: ed,
+                        issei: issei_r.clone(),
+                        single,
+                        roots,
+                        open: std::sync::Arc::new(move |argv: &[String], root: &Path| {
+                            editor::spawn(argv, root, &path)
+                        }),
+                    }))
+                }
+            };
+            run_routed(&*ply, TOOL.log, &job, &route, alive, quiet, &|said| {
                 send(match said {
                     Said::Started(st) => Payload::PlyStarted {
                         title: title.clone(),
@@ -1409,6 +1632,14 @@ impl super::IsseiSource {
                         st.tab + 1
                     )),
                     Said::Line(l) => Payload::Status(l),
+                    Said::Route(editor) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Route(editor),
+                    },
+                    Said::Attach(a) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Attach(a),
+                    },
                     Said::Over => Payload::DebugNote {
                         title: title.clone(),
                         note: Note::Over,

@@ -25,10 +25,17 @@
 //! flow failed, as the hint, with the app's last lines (Issei's `fail`
 //! `tail`, masked by Issei) in its detail; with several apps failed,
 //! the detail has each app's whole reason and lines, app by app.
+//!
+//! On the editor route (3.47.0, `super::editor`) the row says where to
+//! attach once the apps settled: `running, attach from your editor` as
+//! its tag, each app's debugger (and the VS Code configuration to paste,
+//! or the owner's own one to run) in its detail, where Ctrl+c copies the
+//! configurations to paste.
 
 use std::time::{Duration, Instant};
 
 use super::debug::AppFail;
+use super::editor::Attach;
 use crate::ply::{self, PaneState};
 use crate::sources::cli::took;
 
@@ -65,6 +72,10 @@ pub struct PlyRun {
     /// Each `fail` Issei sent: its app, whole reason and last lines, as
     /// sent.
     pub fails: Vec<AppFail>,
+    /// The editor route (3.47.0): Issei's editor, by name.
+    pub editor: Option<String>,
+    /// Where to attach from it, once the apps settled.
+    pub attach: Option<Attach>,
 }
 
 /// What a debug tab's worker says of its row.
@@ -82,6 +93,10 @@ pub enum Note {
         fails: Vec<AppFail>,
         over: bool,
     },
+    /// The editor route was taken (3.47.0): Issei's editor, by name.
+    Route(String),
+    /// Where to attach from the editor (no Kludge).
+    Attach(Attach),
 }
 
 impl Note {
@@ -89,7 +104,8 @@ impl Note {
     pub fn footer(&self, title: &str) -> Option<String> {
         match self {
             Note::Says(n) => n.as_ref().map(|n| format!("{title}: {n}")),
-            Note::Over => None,
+            Note::Over | Note::Route(_) => None,
+            Note::Attach(a) => Some(format!("{title}: {}", a.said)),
             Note::Failed { why, fails, .. } => {
                 let n: usize = fails.iter().map(|f| f.tail.len()).sum();
                 let whose = match (fails.len(), n) {
@@ -121,6 +137,8 @@ impl PlyRun {
             failed: None,
             over: false,
             fails: Vec::new(),
+            editor: None,
+            attach: None,
         }
     }
 
@@ -137,6 +155,11 @@ impl PlyRun {
                 self.failed = Some(why);
                 self.fails = fails;
                 self.over |= over;
+            }
+            Note::Route(e) => self.editor = Some(e),
+            Note::Attach(a) => {
+                self.note = None;
+                self.attach = Some(a);
             }
         }
     }
@@ -198,8 +221,18 @@ impl PlyRun {
         let runs = self.running() && !self.over;
         match (&self.failed, &self.note) {
             (Some(_), _) if !runs => return "failed".into(),
+            (Some(_), _) if self.stop_at.is_none() && self.editor.is_some() => {
+                return "running, nothing to attach to".into();
+            }
             (Some(_), _) if self.stop_at.is_none() => return "running, Kludge not opened".into(),
             (None, Some(n)) if runs && self.stop_at.is_none() => return n.clone(),
+            (None, None) if runs && self.stop_at.is_none() && self.attach.is_some() => {
+                return self
+                    .attach
+                    .as_ref()
+                    .map(|a| a.tag.clone())
+                    .unwrap_or_default();
+            }
             (None, _) if self.over && self.running() => return "ended".into(),
             _ => {}
         }
@@ -248,6 +281,9 @@ impl PlyRun {
         }
         if let Some(n) = &self.note {
             t.push_str(&format!("\nDebug: {n}\n"));
+        }
+        if let Some(a) = &self.attach {
+            t.push_str(&format!("\n{}", a.detail));
         }
         if let Some(why) = &self.failed {
             t.push_str(&format!("\nDebug failed: {why}\n"));
@@ -400,6 +436,49 @@ mod tests {
         ended.noted(Note::Over);
         assert_eq!(ended.tag(), "ended");
         assert_eq!(Note::Over.footer("debug: b"), None);
+    }
+
+    /// The editor route (3.47.0): the row says where to attach, and a
+    /// flow with nothing to attach to does not name Kludge.
+    #[test]
+    fn an_editor_route_row_says_where_to_attach() {
+        let started = ply::Started {
+            pane: 4,
+            session: "debug".into(),
+            tab: 0,
+        };
+        let mut r = PlyRun::new("debug: acme".into(), &started);
+        assert_eq!(Note::Route("VS Code".into()).footer("debug: acme"), None);
+        r.noted(Note::Route("VS Code".into()));
+        r.noted(Note::Says(Some("waiting for web (1 of 2 ready)".into())));
+        let a = Attach {
+            said: "2 debuggers listening; attach from VS Code (details: Enter on its row under Running in Ply)".into(),
+            tag: "running, attach from your editor".into(),
+            detail: "Attach from VS Code: ...\n".into(),
+            paste: None,
+        };
+        assert_eq!(
+            Note::Attach(a.clone()).footer("debug: acme").as_deref(),
+            Some(
+                "debug: acme: 2 debuggers listening; attach from VS Code (details: Enter on its row under Running in Ply)"
+            )
+        );
+        r.noted(Note::Attach(a));
+        assert_eq!(r.tag(), "running, attach from your editor");
+        assert_eq!(r.hint(), "in Ply debug · tab 1 · pane 4");
+        let t = r.text(true);
+        assert!(t.contains("\nAttach from VS Code: ...\n"), "{t}");
+        assert!(!t.contains("Debug: waiting"), "the wait is over: {t}");
+        r.noted(Note::Over);
+        assert_eq!(r.tag(), "ended");
+        let mut none = PlyRun::new("debug: b".into(), &started);
+        none.noted(Note::Route("VS Code".into()));
+        none.noted(Note::Failed {
+            why: "nothing to attach to: no debugger is listening".into(),
+            fails: Vec::new(),
+            over: false,
+        });
+        assert_eq!(none.tag(), "running, nothing to attach to");
     }
 
     fn fail(app: &str, reason: &str, tail: &[&str]) -> AppFail {

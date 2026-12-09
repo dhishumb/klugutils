@@ -116,6 +116,7 @@
 //! are fetched again each time Stories is entered or lists again.
 
 pub mod debug;
+pub mod editor;
 pub mod inply;
 pub mod launch;
 pub mod parse;
@@ -853,6 +854,9 @@ pub struct IsseiSource {
     kludge_asking: Arc<AtomicBool>,
     /// Config `debug_apps`: the apps debugged, by Run row key.
     debug_sel: BTreeMap<String, Vec<String>>,
+    /// Config `debug_editor` (3.47.0): `auto`, `kludge` or `editor`
+    /// (`editor::decide`).
+    debug_editor: String,
     /// The chooser level shown (child `CHOOSE`).
     chooser: Option<usize>,
     /// Where the panel goes once an answer is in (`take_nav`).
@@ -1631,6 +1635,7 @@ impl IsseiSource {
             kludge_version: Arc::new(Mutex::new(None)),
             kludge_asking: Arc::new(AtomicBool::new(false)),
             debug_sel: BTreeMap::new(),
+            debug_editor: "auto".into(),
             chooser: None,
             nav: None,
             debug_alive: debug::ALIVE,
@@ -1672,6 +1677,11 @@ impl IsseiSource {
     /// Config `debug_apps` (3.25.0: the apps debugged, by Run row).
     pub fn set_debug_apps(&mut self, d: &BTreeMap<String, Vec<String>>) {
         self.debug_sel.clone_from(d);
+    }
+
+    /// Config `debug_editor` (3.47.0: Kludge or Issei's editor on Debug).
+    pub fn set_debug_editor(&mut self, d: &str) {
+        self.debug_editor = d.to_string();
     }
 
     /// The PATH a launch gets (`launch::launch_path`).
@@ -4980,6 +4990,19 @@ impl Source for IsseiSource {
         {
             self.details.remove(&id);
         }
+    }
+
+    /// Ctrl+c in a debug tab's detail on the editor route (3.47.0): the
+    /// VS Code attach configurations to paste, alone; otherwise the
+    /// panel copies the detail's text.
+    fn copy_detail(&mut self, id: u64, _wake: &Waker) -> Option<String> {
+        let paste = self.ply_run(id)?.attach.as_ref()?.paste.clone()?;
+        Some(match crate::paste::copy_text(&paste, true) {
+            Ok(()) => "copied the attach configurations (paste them into .vscode/launch.json \
+                       \"configurations\")"
+                .into(),
+            Err(e) => e,
+        })
     }
 
     fn detail_keys(&self, id: u64) -> Vec<String> {

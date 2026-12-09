@@ -432,19 +432,44 @@ impl Source for AppsSource {
     }
 }
 
-/// [`spawn`] for a program that opens a window: a fullscreen window the person was in
+/// [`spawn_in`] for a program that opens a window: a fullscreen window the person was in
 /// leaves fullscreen first (`crate::fullscreen`), so the new one is not hidden under it.
 pub fn spawn_window(argv: &[String]) -> Result<(), String> {
+    spawn_window_in(argv, None, None)
+}
+
+/// [`spawn_window`] in `dir` (None: home), the program found on `path`
+/// first and given it as its PATH (3.47.0: an editor Issei names, which
+/// launchd's PATH may not have).
+pub fn spawn_window_in(
+    argv: &[String],
+    dir: Option<&Path>,
+    path: Option<&str>,
+) -> Result<(), String> {
     crate::fullscreen::before_launch(&argv.join(" "));
-    spawn(argv)
+    spawn_in(argv, dir, path)
+}
+
+/// `prog` on the directories of `path` (a PATH), else [`find_program`].
+fn find_program_on(prog: &str, path: Option<&str>) -> Option<PathBuf> {
+    if !prog.contains('/')
+        && let Some(p) = path
+        && let Some(found) = std::env::split_paths(p)
+            .map(|d| d.join(prog))
+            .find(|p| command::is_executable(p))
+    {
+        return Some(found);
+    }
+    find_program(prog)
 }
 
 /// Start `argv` detached: its own process group, stdio on /dev/null,
 /// without the daemon's supervisor variables (so a restart of Pluck's
-/// unit leaves it running). Reaped on a thread.
-pub fn spawn(argv: &[String]) -> Result<(), String> {
+/// unit leaves it running), in `dir` (None: home), found on and given
+/// `path` when one is given. Reaped on a thread.
+fn spawn_in(argv: &[String], dir: Option<&Path>, path: Option<&str>) -> Result<(), String> {
     let (prog, args) = argv.split_first().ok_or("nothing to run")?;
-    let bin = find_program(prog).ok_or_else(|| format!("{prog}: not found"))?;
+    let bin = find_program_on(prog, path).ok_or_else(|| format!("{prog}: not found"))?;
     let mut cmd = std::process::Command::new(&bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -453,8 +478,18 @@ pub fn spawn(argv: &[String]) -> Result<(), String> {
         .env_remove("PLUCK_UNIT")
         .env_remove("INVOCATION_ID")
         .env_remove("JOURNAL_STREAM");
-    if let Some(h) = directories::BaseDirs::new() {
-        cmd.current_dir(h.home_dir());
+    if let Some(p) = path {
+        cmd.env("PATH", p);
+    }
+    match dir {
+        Some(d) => {
+            cmd.current_dir(d);
+        }
+        None => {
+            if let Some(h) = directories::BaseDirs::new() {
+                cmd.current_dir(h.home_dir());
+            }
+        }
     }
     #[cfg(unix)]
     {
