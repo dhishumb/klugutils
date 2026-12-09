@@ -632,12 +632,18 @@ the token. A taken name keeps the form open: `Tab` to `replace`, `y`,
 ### The Flows block
 
 Flows have their own block in the Collections view, between the
-providers and the tree: `- flows (3)`, then one row per flow of every
+providers and the tree: `- flows  (3)`, then one row per flow of every
 collection (`name  collection`). `k` on the tree's first row goes up into
 it. On a flow, `Enter` opens the request it fills with the flow applied
 (FLOWID as a request var, its body, its headers); the tab is marked
 modified and nothing is saved. A flow that fills both executeflow and
 previewWorkflow asks which first. `d` deletes a flow after `y`.
+
+`/` narrows the rows as you type, by name, collection or flow id (never
+by a secret value); the head reads `- flows  (2 of 5)  /night`. `Enter`
+keeps the filter, `Esc` clears it (a second `Esc` leaves the block as
+before). The filter stays through `r` and through changes from another
+client or `kl`.
 
 ### Run a flow
 
@@ -878,7 +884,9 @@ path, `yq` the query string. In the response pane `yy` copies a line and
 
 ## Providers
 
-A checkbox row at the top of the Collections tree lists *providers*:
+A block at the top of the Collections tree, drawn like the Flows block
+(`+ providers` closed, `- providers  (3)` listed, one `name` row per
+provider, `saved` beside one with an entry), lists *providers*:
 APIs run through one `runprovider` endpoint as `{"input": {...},
 "providername": "<name>"}`, read from Valkey. They need the Cloud
 addon and these settings in `[http.providers]`
@@ -898,8 +906,10 @@ Make the runprovider request once: an ordinary request, `POST
 {{BASE}}/runprovider`.
 
 1. In the tree press `k` from the first row to reach the providers rows,
-   then `m` or `Enter` on `[ ] providers` to list them.
-2. `/` narrows the list; `Enter` keeps the filter.
+   then `m` or `Enter` on `+ providers` to list them (`m` again hides
+   them).
+2. `/` narrows the list (the head reads `- providers  (2 of 3)  /add`);
+   `Enter` keeps the filter, `Esc` clears it.
 3. `Enter` on a provider puts its body into the runprovider request: the
    tab in front if its URL ends in `runprovider`, else another open one,
    else the first in the `providers` collection, else the first
@@ -914,15 +924,15 @@ With neither you get an empty `input`.
 
 ### Save a provider's entry
 
-With the body filled out, press `s` on the provider row. The row turns
-`[x]`; from then on `Enter` puts that body back, together with its own
+With the body filled out, press `s` on the provider row. The row shows
+`saved` beside the name; from then on `Enter` puts that body back, together with its own
 `security_context` header if the entry had one. `d` then `y` deletes the
 entry; `r` lists again.
 
 From a shell, `kl http providers save <name> -` saves the body on stdin
 as the same entry (`{{KEY}}` kept as typed); the name must be a listed
 provider or one with an entry (else exit 1); an empty body or a
-terminal stdin is exit 2; an open tab marks the `[x]` on its next frame.
+terminal stdin is exit 2; an open tab shows `saved` on its next frame.
 `kl http providers [filter]` lists, `providers show <name>` prints the
 body the tab would fill.
 

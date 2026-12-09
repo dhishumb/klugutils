@@ -6,6 +6,74 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.14.0] — 2026-12-08
+
+Upgrading: nothing to do; `./klug update` installs it. No protocol or
+storage change.
+
+### Added
+
+- **`<leader> w l` lists your workspaces.** The saved workspaces with
+  their buffer counts, read from the store each time it opens, so one
+  saved or deleted in another terminal shows at once. Type to narrow,
+  `Enter` switches (refused while a buffer is unsaved, as `<leader> w N`
+  is), `Esc` closes. The one you are in says `(current)`; one another
+  terminal has in front says `(session 4)` - switching to it is allowed,
+  the text is shared. In a debug set the set's apps come first with
+  their state (`1 api [attached]`), then the other workspaces dimmed.
+- **`/` filters the Flows block** as it filters the providers: by name,
+  collection or flow id (never by a secret value), `Enter` keeps the
+  filter, `Esc` clears it, and the head reads `- flows  (2 of 5)  /night`.
+  The filter stays through `r` and through changes from another window.
+  Before, `/` there did nothing.
+
+### Changed
+
+- **The providers block is drawn like the Flows block.** `+ providers`
+  folded, `- providers  (3)` listed, `- providers  (2 of 3)  /add`
+  filtered, one `name` row per provider with `saved` beside one that has
+  an entry - instead of the `[ ] providers` / `[x]` checkboxes. An empty
+  listing reads `(none under <prefix>)` and a failed one `(the listing
+  failed: r lists again)` on the head. The keys are the same.
+- **The Adapt view's header names the Valkey connection** the hash was
+  read over: `Adapt: <name> (<env>)  valkey <connection>  provider_id
+  ...`.
+
+### Fixed
+
+- **A debug set's workspaces could be overwritten.** `:wload other`
+  inside a set loaded another workspace into the front app, and the next
+  save wrote it over that app's row. Inside a set only its apps load now
+  (another name is refused and says how to leave the set), and `<leader>
+  w n` / `p` cycle the set's apps. Outside a set, `<leader> w n` / `p` /
+  `1..9` skip a set app's `<set>/<app>` row, which only works inside its
+  set.
+- **An Adapt open that lands after you connected elsewhere** is dropped
+  with a status line, instead of showing a hash read over the old
+  connection under the new one. A picked connection removed from another
+  window now says which connection is used instead.
+- **A breakpoint reached only one of two debug-set apps that share a
+  folder.** Two apps with the same root - one folder run two ways, as
+  Issei can hand over (the folder's app and one from a VS Code launch
+  config), each its own process and debug port - now both get the
+  folder's breakpoints, when set, removed, on attach and on reattach.
+  Before, only the last of them did, so a request to the other ran
+  through without stopping. A stop still brings forward the workspace of
+  the app that stopped, and the two stay two apps and two workspaces. A
+  nested app root still wins alone over its parent's. `<leader> d u`'s
+  run-to-cursor line goes to the app in front only.
+- **The server log's line about a handed store key says what happened.**
+  On a store that did not exist yet it read `the handed key does not
+  open the store; reading the Keychain`, even where no Keychain was
+  asked (a debug build's test key). It now names the case - no store
+  there yet, the key does not open it, it could not be checked, it was
+  not read - and where the key comes from instead (`the Keychain
+  dev.dhishumb.kludge/<account>`, `the Secret Service ...`, `the test
+  key`). The key handling itself is unchanged.
+- **The README's `kludge --version` examples** show what it prints, the
+  wordmark and the version (`:(){:k|:l|:u|:d|:g|:e&};: 8.14.0`), as it
+  has since 1.2.0.
+
 ## [8.13.0] — 2026-12-07
 
 Upgrading: nothing to do; `./klug update` installs it.

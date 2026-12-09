@@ -61,7 +61,9 @@ the app keeps running (already the attach rule).
 
 **Breakpoints** stay per file (`editor/breakpoints`, unchanged). Each
 app's debugger gets the breakpoints of files under its root (the
-longest root prefix wins when roots nest). A file under no root: the
+longest root prefix wins when roots nest; 8.14: apps that share that
+root - one folder run two ways, each its own process and port - all
+get them). A file under no root: the
 breakpoint is kept and sent nowhere; status line `breakpoint kept: <file>
 is under no app of set <name>`. A toggle in any workspace goes to the
 owning app's debugger whatever workspace is in front.

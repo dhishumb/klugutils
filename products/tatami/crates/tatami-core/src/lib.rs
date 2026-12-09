@@ -20,7 +20,7 @@ pub mod workspace;
 pub use ids::{MonitorId, NodeId, WindowId, WorkspaceId};
 pub use platform::{
     AppInfo, EventSink, KeyDisposition, KeyScope, KeySink, LiveWindow, MenuItem, Mods, MonitorInfo,
-    OverlayContent, OverlayRow, Platform, PlatformError, PlatformEvent, RawKeyEvent, SetOrder,
-    Shape, WindowInfo, distinct_screens,
+    OverlayContent, OverlayRow, Platform, PlatformError, PlatformEvent, RawKeyEvent, SessionEvent,
+    SetOrder, Shape, WindowInfo, distinct_screens,
 };
 pub use reactor::{Outcome, Reactor};

@@ -441,8 +441,9 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `:wload <name>` - Restore one (changed file buffers stay open in the shared store; refused while a scratch buffer has unsaved edits)
 - `:wlist / :ws` - List the saved workspaces
 - `:wdel <name>` - Delete a workspace
-- `<leader> w n / <leader> w p` - The next / previous workspace by name
+- `<leader> w n / <leader> w p` - The next / previous workspace by name (a debug set's app row is skipped); in a debug set its next / previous app
 - `<leader> w 1..9` - Workspace N: in a debug set its Nth app, else the Nth saved workspace by name
+- `<leader> w l` - The saved workspaces, read now: type to filter, Enter switches as <leader> w N does (same refusals), Esc closes; the current one says (current), one another session has in front says (session N). In a debug set its apps come first with their state, the rest dimmed (a set switches only between its apps)
 ### Editor - leaving the editor
 - `<leader> 1..9` - Jump to kludge tab N; the editor keeps its buffers and splits
 - `:tab N` - Jump to kludge tab N (from 1)
@@ -522,7 +523,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `Up / Down` - Move the selection
 - `PgUp / PgDn` - Move ten rows
 - `Home / End` - First / last row
-- `Enter` - Go there (the jump is recorded: <leader> [ comes back); a note opens in the Notes tab
+- `Enter` - Go there (the jump is recorded: <leader> [ comes back); a note opens in the Notes tab; a workspace (<leader> w l) is switched to
 - `Esc` - Close the picker
 ### Editor - rename prompt
 - `type` - The new name (prefilled with the symbol under the cursor)
@@ -1014,9 +1015,9 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `h / Left / Esc` - Back to the tree
 ### HTTP - providers
 - `j / k  g / G` - Rows of the providers list (the shown ones); k on the tree's first row comes up here, j past the last goes back
-- `m / Enter` - On the providers row: list the providers from Valkey ([http.providers]), or collapse the list
+- `m / Enter` - On the providers head: list the providers from Valkey ([http.providers]), or collapse the list (the head then reads + providers)
 - `Enter / l / o` - A provider: put its body into the runprovider request (the tab in front, another open tab, or the first in a collection) - its saved entry, else a sample from its schema; the tab is marked modified, nothing is saved
-- `s` - Save the runprovider request's current body (and its own security_context header, if it sets one) as this provider's entry: [x]. Without one, security_context comes from [http.providers]
+- `s` - Save the runprovider request's current body (and its own security_context header, if it sets one) as this provider's entry: saved beside its name. Without one, security_context comes from [http.providers]
 - `d` - Delete this provider's saved entry (y deletes, any other key keeps it)
 - `/` - Narrow the provider rows (any case); Enter keeps the filter, Esc clears it
 - `r / R` - Read the provider keys from Valkey (and the saved entries) again; the filter stays
@@ -1032,8 +1033,14 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `Enter / l / o` - A flow: open the request it fills with it applied - its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved. Filling two (executeflow, previewWorkflow): asks which
 - `d` - Delete the flow (y deletes, any other key keeps it)
 - `a` - Requests saved with a flow id typed in (executeFlow/<id>) become flows named after the id: a store backup first, each request deleted once its flow reads back (y asks first)
-- `r / R` - Read the flows from the store again
+- `/` - Narrow the flow rows by name, collection or flow id (any case); the head reads (2 of 5); Enter keeps the filter, Esc clears it
+- `r / R` - Read the flows from the store again; the filter stays
+- `Esc` - Clear a kept filter
 - `] / [` - Leave the sidebar
+### HTTP - flows filter (/)
+- `type` - Narrow the flow rows by name, collection or flow id (any case); Backspace erases
+- `Enter` - Keep the filter and give the keys back to the list
+- `Esc` - Clear the filter
 ### HTTP - flow's request
 - `j / k  g / G` - The requests the flow fills
 - `Enter / l / 1-9` - Open that request with the flow applied (the tab marked modified, nothing saved)

@@ -146,7 +146,13 @@ pub enum VaultData {
 pub enum AdaptTag {
     /// `A` (or `R`) on a Valkey key: its hash, read to find
     /// `metadata.provider_id` (`request`: a newer `A` drops an older one).
-    Open { key: String, request: u64 },
+    /// `conn`: the Valkey connection it is read over, filled by the tab
+    /// when the job runs (the Adapt header names it).
+    Open {
+        key: String,
+        request: u64,
+        conn: String,
+    },
     /// The DynamoDB table list (`scoped::named_tables`, else `ListTables`),
     /// for discovering the stores by suffix.
     Tables,
@@ -395,6 +401,18 @@ impl Job {
     /// view's connection).
     pub fn adapt_valkey(&self) -> bool {
         matches!(self, Job::Adapt { work, .. } if work.valkey())
+    }
+
+    /// Name the Valkey connection an Adapt open reads its hash over
+    /// (`AdaptTag::Open::conn`); any other job is left as it is.
+    pub fn set_adapt_conn(&mut self, name: &str) {
+        if let Job::Adapt {
+            tag: AdaptTag::Open { conn, .. },
+            ..
+        } = self
+        {
+            *conn = name.to_string();
+        }
     }
 }
 

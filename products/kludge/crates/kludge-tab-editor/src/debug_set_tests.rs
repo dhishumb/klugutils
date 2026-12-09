@@ -228,11 +228,11 @@ impl Drop for Fake {
     }
 }
 
-struct Fx {
-    tab: EditorTab,
-    kv: Arc<kludge_storage::SqliteStore>,
-    dir: PathBuf,
-    rt: tokio::runtime::Runtime,
+pub(crate) struct Fx {
+    pub(crate) tab: EditorTab,
+    pub(crate) kv: Arc<kludge_storage::SqliteStore>,
+    pub(crate) dir: PathBuf,
+    pub(crate) rt: tokio::runtime::Runtime,
 }
 
 impl Drop for Fx {
@@ -246,7 +246,7 @@ impl Drop for Fx {
 
 /// An editor with a debugger (trace in memory) over a temp dir holding
 /// `api/app.py`, `web/app.py`, `worker/app.py` and `other.py`.
-fn fixture(name: &str) -> Fx {
+pub(crate) fn fixture(name: &str) -> Fx {
     let dir = std::env::temp_dir().join(format!("kludge-ed-dset-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -262,10 +262,21 @@ fn fixture(name: &str) -> Fx {
     Fx { tab, kv, dir, rt }
 }
 
-fn tab_over(
+pub(crate) fn tab_over(
     rt: &tokio::runtime::Runtime,
     kv: Arc<kludge_storage::SqliteStore>,
     dir: &Path,
+) -> EditorTab {
+    tab_sharing(rt, kv, dir, kludge_buffer::new_shared_docs())
+}
+
+/// [`tab_over`] with `docs` as its shared document text (two sessions of
+/// one server share it).
+pub(crate) fn tab_sharing(
+    rt: &tokio::runtime::Runtime,
+    kv: Arc<kludge_storage::SqliteStore>,
+    dir: &Path,
+    docs: SharedDocs,
 ) -> EditorTab {
     let dap = Arc::new(DapManager::new(
         rt.handle().clone(),
@@ -277,13 +288,13 @@ fn tab_over(
         kv,
         Some(dap),
         SessionCtx::new(dir.to_path_buf(), "sh".into()),
-        kludge_buffer::new_shared_docs(),
+        docs,
     );
     tab.registers = Registers::in_memory();
     tab
 }
 
-fn arg(dir: &Path, app: &str, port: u16) -> DebugAppArg {
+pub(crate) fn arg(dir: &Path, app: &str, port: u16) -> DebugAppArg {
     DebugAppArg {
         app: app.into(),
         root: dir.join(app).display().to_string(),
@@ -292,7 +303,7 @@ fn arg(dir: &Path, app: &str, port: u16) -> DebugAppArg {
     }
 }
 
-fn open_set(tab: &mut EditorTab, name: &str, apps: Vec<DebugAppArg>) {
+pub(crate) fn open_set(tab: &mut EditorTab, name: &str, apps: Vec<DebugAppArg>) {
     let open = DebugSetOpen {
         name: name.into(),
         apps,
@@ -306,11 +317,11 @@ fn open_set(tab: &mut EditorTab, name: &str, apps: Vec<DebugAppArg>) {
     assert!(tab.debug_set.is_some(), "{}", status(tab));
 }
 
-fn status(tab: &EditorTab) -> String {
+pub(crate) fn status(tab: &EditorTab) -> String {
     tab.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
 }
 
-fn feed(tab: &mut EditorTab, keys: &str) {
+pub(crate) fn feed(tab: &mut EditorTab, keys: &str) {
     for c in keys.chars() {
         tab.handle_event(&Event::Key(KeyEvent::new(
             KeyCode::Char(c),
@@ -320,7 +331,7 @@ fn feed(tab: &mut EditorTab, keys: &str) {
 }
 
 /// The header row as text.
-fn header(tab: &EditorTab) -> String {
+pub(crate) fn header(tab: &EditorTab) -> String {
     tab.debug_set_header()
         .unwrap_or_default()
         .iter()
@@ -328,7 +339,7 @@ fn header(tab: &EditorTab) -> String {
         .collect()
 }
 
-fn front(tab: &EditorTab) -> usize {
+pub(crate) fn front(tab: &EditorTab) -> usize {
     tab.debug_set.as_ref().unwrap().front
 }
 
@@ -374,7 +385,7 @@ fn wait(tab: &mut EditorTab, what: &str, done: impl Fn(&EditorTab) -> bool) {
     }
 }
 
-fn active_path_row(tab: &EditorTab) -> Option<(PathBuf, usize)> {
+pub(crate) fn active_path_row(tab: &EditorTab) -> Option<(PathBuf, usize)> {
     let b = tab.active_buffer()?;
     Some((b.path.clone(), b.editor.cursor.row))
 }
@@ -893,3 +904,104 @@ fn a_sets_app_roots_are_queued_for_indexing() {
         .collect();
     assert_eq!(roots, vec![dir.join("api"), dir.join("web")]);
 }
+
+/// A port nothing listens on (the set's apps stay `waiting`).
+pub(crate) fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The buffers a saved workspace row holds.
+pub(crate) fn row_buffers(kv: &kludge_storage::SqliteStore, name: &str) -> Vec<String> {
+    let bytes = kv
+        .get(WORKSPACES_TREE, name.as_bytes())
+        .unwrap()
+        .unwrap_or_else(|| panic!("no row {name}"));
+    let data: WorkspaceData = serde_json::from_slice(&bytes).unwrap();
+    data.buffers
+}
+
+/// K1b, the first hazard: with a set open, `:wload` of a workspace that
+/// is none of the set's apps must not land - else the next flush writes
+/// its buffers into the front app's row `<set>/<app>`.
+#[test]
+fn a_set_refuses_loading_a_workspace_outside_it() {
+    let mut fx = fixture("k1b-load");
+    let dir = fx.dir.clone();
+    fx.tab.open_path(&dir.join("other.py"));
+    fx.tab.workspace_save("other");
+    let closed = closed_port();
+    open_set(
+        &mut fx.tab,
+        "demo",
+        vec![arg(&dir, "api", closed), arg(&dir, "web", closed)],
+    );
+    fx.tab.open_path(&dir.join("api/app.py"));
+    fx.tab.poll();
+    let api = dir.join("api/app.py").display().to_string();
+    assert_eq!(row_buffers(&fx.kv, "demo/api"), vec![api.clone()]);
+    fx.tab.handle_command(":wload other");
+    fx.tab.poll();
+    fx.tab.checkpoint();
+    assert_eq!(
+        row_buffers(&fx.kv, "demo/api"),
+        vec![api.clone()],
+        "the set app's row keeps its own buffers; status {:?}",
+        status(&fx.tab)
+    );
+    assert_eq!(
+        active_path_row(&fx.tab).map(|p| p.0),
+        Some(dir.join("api/app.py")),
+        "the front app's workspace stays in front"
+    );
+}
+
+/// K1b, the second hazard: outside a set, `<leader> w n / p` and `w N`
+/// never land on a set app's row `<set>/<app>` (it is only valid inside
+/// its set, with its debugger).
+#[test]
+fn outside_a_set_the_keys_skip_set_rows() {
+    let fx = fixture("k1b-cycle");
+    let dir = fx.dir.clone();
+    let closed = closed_port();
+    // Another session ran set `demo`: its rows `demo/api`, `demo/web`.
+    let mut s = tab_over(&fx.rt, fx.kv.clone(), &dir);
+    open_set(
+        &mut s,
+        "demo",
+        vec![arg(&dir, "api", closed), arg(&dir, "web", closed)],
+    );
+    s.open_path(&dir.join("api/app.py"));
+    feed(&mut s, " w2");
+    s.open_path(&dir.join("web/app.py"));
+    s.checkpoint();
+    s.debug_set_close();
+    assert!(s.workspace_exists("demo/api") && s.workspace_exists("demo/web"));
+    // This session: no set.
+    let mut tab = tab_over(&fx.rt, fx.kv.clone(), &dir);
+    tab.open_path(&dir.join("other.py"));
+    tab.workspace_save("alpha");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        feed(&mut tab, " wn");
+        seen.push(tab.current_workspace.clone().unwrap_or_default());
+    }
+    for _ in 0..4 {
+        feed(&mut tab, " wp");
+        seen.push(tab.current_workspace.clone().unwrap_or_default());
+    }
+    for n in 1..=4 {
+        feed(&mut tab, &format!(" w{n}"));
+        seen.push(tab.current_workspace.clone().unwrap_or_default());
+    }
+    assert!(
+        seen.iter().all(|w| !w.starts_with("demo/")),
+        "a set row was loaded outside its set: {seen:?}"
+    );
+}
+
+#[path = "debug_set_roots_tests.rs"]
+mod roots_tests;

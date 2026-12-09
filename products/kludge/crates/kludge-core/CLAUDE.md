@@ -966,6 +966,20 @@ The which-key sheet's title gets `[<tab> | profile:<name>]`
 - Glyph guard screens `editor:popup` (on the overlay background) and
   `editor:tree-prompt` (`EditorTab::show_sample_popup` /
   `show_sample_tree_prompt`).
+- `Services::open_workspaces: Arc<kludge_tab_editor::OpenWorkspaces>`
+  (8.14): one per server, session id -> the workspace that session's
+  Editor has in front (`<leader> w l`'s `(session N)`; the editor crate's
+  "Workspaces"). `tab_slots`' editor constructor hands it over
+  (`set_open_workspaces`); `server::session::spawn_session` sets the ctx's
+  id (`SessionCtx::set_session_id`) before the `App` is built and removes
+  the session's row when its thread ends - a quit, an error or a panic,
+  after `catch_unwind`, before `Quit` is written. Standalone has no id,
+  so nothing is published. Test: `server::ws_list_tests::
+  the_workspace_list_marks_another_live_session` (two sessions on an
+  in-process server over socket pairs: A's list marks B's workspace
+  `(session N)`, A switches to it and sees B's unsaved text, B ends and
+  the mark goes); glyph guard screen `editor:workspace-list`
+  (a debug set's list, on the overlay background).
 
 ## Tab keys a tab can claim
 

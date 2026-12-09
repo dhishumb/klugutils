@@ -224,7 +224,7 @@ impl Global {
                 NSApplicationDidChangeScreenParametersNotification,
             )
         };
-        let tokens = vec![
+        let mut tokens = vec![
             observe(&ws, launch, sh, |sh, n| {
                 if let Some(a) = app_of(n).map(|a| crate::apps::info(&a))
                     && a.pid > 0
@@ -244,6 +244,7 @@ impl Global {
             }),
             observe(&dc, screens, sh, |sh, _| sh.emit(Ev::ScreensChanged)),
         ];
+        tokens.extend(session_observers(&ws, sh));
         Self {
             tokens,
             trust: trust_poll(sh),
@@ -261,6 +262,49 @@ impl Drop for Global {
             t.invalidate();
         }
     }
+}
+
+/// The session's comings and goings (`PlatformEvent::Session`): sleep and
+/// wake from NSWorkspace, the screen lock from the distributed center
+/// (`com.apple.screenIsLocked` and `…Unlocked` are not public constants,
+/// but are what loginwindow posts and what every lock-aware app watches).
+/// A name that is never posted costs nothing: the reactor then only has
+/// the others, and with none of them behaves as before.
+fn session_observers(
+    ws: &Retained<NSNotificationCenter>,
+    sh: &Rc<Shared>,
+) -> Vec<(Retained<NSNotificationCenter>, Token)> {
+    use objc2_app_kit::{
+        NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+        NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
+    };
+    use objc2_foundation::{NSDistributedNotificationCenter, NSString};
+    use tatami_core::SessionEvent as S;
+    // SAFETY: reading immutable framework constants.
+    let (sleep, wake, ssleep, swake) = unsafe {
+        (
+            NSWorkspaceWillSleepNotification,
+            NSWorkspaceDidWakeNotification,
+            NSWorkspaceScreensDidSleepNotification,
+            NSWorkspaceScreensDidWakeNotification,
+        )
+    };
+    let dist: Retained<NSNotificationCenter> =
+        Retained::into_super(NSDistributedNotificationCenter::defaultCenter());
+    let locked = NSString::from_str("com.apple.screenIsLocked");
+    let unlocked = NSString::from_str("com.apple.screenIsUnlocked");
+    vec![
+        observe(ws, sleep, sh, |sh, _| sh.emit(Ev::Session(S::Sleep))),
+        observe(ws, wake, sh, |sh, _| sh.emit(Ev::Session(S::Wake))),
+        observe(ws, ssleep, sh, |sh, _| {
+            sh.emit(Ev::Session(S::ScreensSleep))
+        }),
+        observe(ws, swake, sh, |sh, _| sh.emit(Ev::Session(S::ScreensWake))),
+        observe(&dist, &locked, sh, |sh, _| sh.emit(Ev::Session(S::Locked))),
+        observe(&dist, &unlocked, sh, |sh, _| {
+            sh.emit(Ev::Session(S::Unlocked))
+        }),
+    ]
 }
 
 fn observe(

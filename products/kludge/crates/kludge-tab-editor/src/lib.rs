@@ -55,6 +55,8 @@ mod note_links;
 mod pass2;
 mod preview;
 mod why;
+mod ws_list;
+pub use ws_list::OpenWorkspaces;
 use daily::{prep, same_line};
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use lsp_ui::{PickItem, PickOutcome, Picker};
@@ -366,6 +368,13 @@ pub struct EditorTab {
     global_marks: BTreeMap<char, JumpLoc>,
     /// The references / symbols / diagnostics picker, when open.
     picker: Option<Picker>,
+    /// The picker open is the workspace list (`<leader> w l`).
+    ws_list_open: bool,
+    /// The server's note of each session's workspace in front (none in
+    /// standalone mode and most tests): `ws_list.rs`.
+    open_ws: Option<Arc<ws_list::OpenWorkspaces>>,
+    /// What this view last published there (`None`: nothing yet).
+    ws_published: Option<Option<String>>,
     /// `notes/code_links` as read (`<leader> t n`, `[editor] note_links`).
     notes: note_links::NoteLinks,
     /// `<leader> r n`: the new name being typed, prefilled.
@@ -865,6 +874,9 @@ impl EditorTab {
             jumps: JumpList::new(100),
             global_marks: BTreeMap::new(),
             picker: None,
+            ws_list_open: false,
+            open_ws: None,
+            ws_published: None,
             rename_prompt: None,
             leader_r_pending: false,
             leader_m_pending: false,
@@ -1914,18 +1926,19 @@ impl EditorTab {
 
     /// Cycle through saved workspaces in sorted order. Bound to
     /// `<leader> w n` (delta = +1) and `<leader> w p` (delta = -1).
+    /// In a debug set they cycle its apps (`<leader> w N`'s switch);
+    /// outside one a set app's row `<set>/<app>` is skipped.
     fn cycle_workspace(&mut self, delta: i32) {
-        let Some(kv) = self.ws_kv() else {
+        if let Some(set) = self.debug_set.as_ref() {
+            let len = set.apps.len() as i32;
+            let to = (set.front as i32 + delta).rem_euclid(len) as usize;
+            self.debug_set_switch(to);
+            return;
+        }
+        let Some(names) = self.listed_workspace_names() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        let mut names: Vec<String> = kv
-            .iter_keys(WORKSPACES_TREE, 0, usize::MAX)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| String::from_utf8_lossy(&k).into_owned())
-            .collect();
-        names.sort();
         if names.is_empty() {
             self.set_status("no workspaces saved".into(), StatusKind::Info);
             return;
@@ -1953,6 +1966,34 @@ impl EditorTab {
         if name.is_empty() {
             self.set_status(":wload needs a name".into(), StatusKind::Error);
             return;
+        }
+        // A debug set shows its apps' workspaces only: every flush saves
+        // what is shown into the front app's row `<set>/<app>`, so another
+        // workspace loaded here would overwrite it. One of the set's apps
+        // goes through the set's switch; anything else is refused.
+        if let Some(set) = self.debug_set.as_ref() {
+            let front = debug_set::workspace_name(&set.name, &set.apps[set.front].cfg.app);
+            if name != front {
+                let app = set
+                    .apps
+                    .iter()
+                    .position(|a| debug_set::workspace_name(&set.name, &a.cfg.app) == name);
+                match app {
+                    Some(i) => {
+                        self.debug_set_switch(i);
+                    }
+                    None => {
+                        let msg = format!(
+                            "`{name}` is not an app of debug set {} - <leader> w 1..{} switches \
+                             its apps; to leave the set end this session (<leader> <leader> q)",
+                            set.name,
+                            set.apps.len()
+                        );
+                        self.set_status(msg, StatusKind::Error);
+                    }
+                }
+                return;
+            }
         }
         let Some(kv) = self.ws_kv() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
@@ -2376,6 +2417,9 @@ impl Tab for EditorTab {
         if std::mem::take(&mut self.workspace_dirty) {
             self.flush_auto_workspace();
         }
+        // The server's note of the workspace in front (`<leader> w l`'s
+        // `(session N)` in the other sessions).
+        self.publish_workspace();
         // The markdown preview follows its buffer (text + cursor).
         let preview = self.sync_preview();
         // Pass 2: git signs / blame, inlay hints, the comment agent.
@@ -2493,6 +2537,10 @@ impl Tab for EditorTab {
             }
             if self.dap_exception_picker.is_some() {
                 self.render_exception_picker(frame, area);
+            }
+            // `<leader> w l` from the explorer with no buffer open.
+            if let Some(p) = self.picker.as_ref() {
+                p.render(frame, area);
             }
             return;
         }
@@ -2622,6 +2670,13 @@ impl Tab for EditorTab {
                 PickOutcome::Close => {
                     self.picker = None;
                     self.notes.picking = false;
+                    self.ws_list_open = false;
+                }
+                // `<leader> w l`'s list: the keys' own switch.
+                PickOutcome::Jump(it) if self.ws_list_open => {
+                    self.picker = None;
+                    self.ws_list_open = false;
+                    self.workspace_list_pick(&it);
                 }
                 // `<leader> t n`'s list: the Notes tab at that note.
                 PickOutcome::Jump(it)
@@ -2710,6 +2765,8 @@ impl Tab for EditorTab {
             match key.code {
                 KeyCode::Char('n') => self.cycle_workspace(1),
                 KeyCode::Char('p') => self.cycle_workspace(-1),
+                // `<leader> w l`: the list (`ws_list.rs`).
+                KeyCode::Char('l') => self.open_workspace_list(),
                 // `<leader> w 1..9`: a debug set's Nth app, else the Nth
                 // workspace by name.
                 KeyCode::Char(c @ '1'..='9') => self.workspace_nth(c as usize - '1' as usize),
@@ -3445,6 +3502,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("w n", "next workspace"),
     ("w p", "previous workspace"),
     ("w 1-9", "workspace N (set: app N)"),
+    ("w l", "list workspaces"),
     ("t s", "add tests + format"),
     ("d b", "toggle breakpoint"),
     ("d c", "continue / launch"),
@@ -3520,6 +3578,7 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
     ("w n", "next workspace"),
     ("w p", "previous workspace"),
     ("w 1-9", "workspace N (set: app N)"),
+    ("w l", "list workspaces"),
     ("d d", "debugger on / off (set)"),
     ("d g", "go to the other stop"),
 ];
@@ -3576,7 +3635,7 @@ impl EditorTab {
                 // saved workspaces by name. Esc / anything else cancels.
                 self.leader_w_pending = true;
                 self.set_status(
-                    "workspace: n = next | p = previous | 1..9 = workspace N (a debug set's app) | Esc = cancel".into(),
+                    "workspace: n = next | p = previous | 1..9 = workspace N (a debug set's app) | l = list | Esc = cancel".into(),
                     StatusKind::Info,
                 );
                 true
@@ -6553,27 +6612,16 @@ impl EditorTab {
     }
 
     fn push_breakpoints_for(&mut self, path: &Path) {
-        let mut specs: Vec<kludge_dap::BreakpointSpec> = self
-            .breakpoints
-            .get(path)
-            .map(|m| {
-                m.iter()
-                    .map(|(&line, meta)| kludge_dap::BreakpointSpec {
-                        line,
-                        condition: meta.condition.clone(),
-                        log_message: meta.log_message.clone(),
-                        hit_condition: meta.hit_condition.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let specs = self.breakpoint_specs(path);
         let lines: Vec<u32> = specs.iter().map(|s| s.line).collect();
-        // `<leader> d u`'s one-shot goes to the adapter, not the gutter.
+        // `<leader> d u`'s one-shot goes to the adapter, not the gutter -
+        // and only to the front session, the one it continues.
+        let mut front_specs = specs.clone();
         if let Some((p, line)) = &self.dap_oneshot
             && p == path
             && !lines.contains(line)
         {
-            specs.push(kludge_dap::BreakpointSpec::line_only(*line));
+            front_specs.push(kludge_dap::BreakpointSpec::line_only(*line));
         }
         // Mirror the per-file breakpoint set into any open buffer
         // pointing at the same path so the visual marker (full-line
@@ -6583,11 +6631,17 @@ impl EditorTab {
                 buf.set_dap_breakpoints(lines.iter().copied());
             }
         }
-        // In a debug set the file's owning app gets them, whichever is
-        // in front; a file under no app's root keeps them for later.
-        let session = match self.debug_set_route(path) {
-            None => self.dap_session.clone(),
-            Some(Ok(session)) => session,
+        // In a debug set every app owning the file gets them (two apps
+        // with one root both do), whichever is in front; a file under no
+        // app's root keeps them for later.
+        let targets: Vec<(DapSession, bool)> = match self.debug_set_route(path) {
+            None => self
+                .dap_session
+                .clone()
+                .map(|s| (s, true))
+                .into_iter()
+                .collect(),
+            Some(Ok(targets)) => targets,
             Some(Err(set)) => {
                 if !specs.is_empty() {
                     self.set_status(
@@ -6598,10 +6652,15 @@ impl EditorTab {
                         StatusKind::Info,
                     );
                 }
-                None
+                Vec::new()
             }
         };
-        if let Some(s) = session {
+        for (s, front) in targets {
+            let specs = if front {
+                front_specs.clone()
+            } else {
+                specs.clone()
+            };
             // The actor forwards a BreakpointsUpdated event when the
             // adapter replies; the receiver here is just to avoid
             // dropping it before the response lands.
@@ -7466,7 +7525,7 @@ mod which_key_tests {
         let sheet = leader_sheet(' ', false, leader_level(false, true, false, false).unwrap());
         assert_eq!(sheet.level, "leader/w");
         assert_eq!(sheet.title, "Space w  workspace");
-        assert_eq!(keys(&sheet), vec!["1-9", "n", "p"]);
+        assert_eq!(keys(&sheet), vec!["1-9", "l", "n", "p"]);
         let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
         assert_eq!(sheet.level, "leader/t");
         let ks = keys(&sheet);
@@ -7761,3 +7820,6 @@ mod all_buffers_tests;
 
 #[cfg(test)]
 mod debug_set_tests;
+
+#[cfg(test)]
+mod ws_list_tests;

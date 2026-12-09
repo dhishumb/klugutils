@@ -40,6 +40,15 @@ pub fn install(fatal_exits: bool, daemon: bool, handed: Option<(String, kludge_s
     }
 }
 
+/// Where the platform provider [`install`] puts in place keeps
+/// `account`'s key (`Keychain dev.dhishumb.kludge/<account>`, `Secret
+/// Service ...`, a debug build's `test key`): a name only, nothing is
+/// read. The daemon's log line when a handed key is not used names it.
+#[cfg(unix)]
+pub(crate) fn platform_name(account: &str) -> String {
+    key::platform_provider().describe(account)
+}
+
 #[cfg(test)]
 mod tests {
     /// No test reaches the Keychain: only `main` (through this module)

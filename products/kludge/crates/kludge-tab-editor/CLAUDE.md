@@ -532,7 +532,58 @@ document store rather than blocking the switch, and refuses while a
 scratch buffer is dirty. `<leader> w n` / `p` cycle by name (from the
 current workspace, else the first); `<leader> w 1..9` is the Nth by
 name (refused while a buffer is dirty, as `w n`), in a debug set the
-set's Nth app.
+set's Nth app. All three go through `listed_workspace_names` (8.14): a
+debug set app's row (`<set>/<app>`, a set remembered in
+`editor/debug_sets` - `ws_list::is_set_row`) is left out, since it is
+only valid inside its set.
+
+**The list, `<leader> w l`** (8.14, `src/ws_list.rs`; also in
+`EXPLORER_LEADER_TREE`, and drawn with no buffer open). The editor's
+`Picker` titled `workspaces`, footer verb `switch` (`Picker::with_verb`),
+its rows read from `editor/workspaces` at each open, never cached
+(`workspace_list_items`): `name  N buffers  (current)  (session 4)`, the
+current row selected; `ws_list_open` routes the picker's `Jump` to
+`workspace_list_pick`. Outside a set: every listed workspace. Inside a
+set: its apps first, `1 api [attached]` (numbered as `<leader> w N`,
+the state word `debug_set`'s `word`), then the other workspaces dimmed
+(`Picker::with_dimmed`). `Enter` never calls `workspace_load` itself: a
+set's app goes through `debug_set_switch`, any other row through
+`workspace_switch_to` (`<leader> w N`'s path, the dirty refusal
+included), so the list refuses exactly what the keys refuse. Empty:
+`no workspaces saved`.
+
+**`(session N)`** - `ws_list::OpenWorkspaces`, one per server
+(kludge-core `Services::open_workspaces`, handed over by
+`set_open_workspaces` in `tab_slots`): session id -> the workspace that
+session's Editor has in front. `publish_workspace` (from `Tab::poll`;
+one comparison when nothing moved, `ws_published`) sets it under
+`SessionCtx::session_id`; the server removes the row when the session
+ends - a quit, an error or a panic (`server::session`). Information only:
+switching to a workspace open elsewhere is allowed, as `:wload` always
+was (file text is shared). Its lock is held for a map insert / clone,
+never I/O, and survives poisoning. No server (standalone, most tests): no
+registry, no `(session N)`.
+
+**A debug set holds only its apps** (8.14). Every flush saves what is
+shown into the front app's row, so `workspace_load` in a set loads only
+the front app's own row; another app's row goes through
+`debug_set_switch`, and any other name is refused with ``x` is not an
+app of debug set <s> - <leader> w 1..N switches its apps; to leave the
+set end this session (<leader> <leader> q)`` (before, `:wload other`
+inside a set overwrote the front app's row with another workspace's
+buffers). `<leader> w n` / `p` in a set cycle its apps, wrapping
+(`cycle_workspace`). Tests: `ws_list_tests`
+(`the_list_opens_filters_switches_and_closes`,
+`a_dirty_buffer_refuses_the_pick_as_w_n_does`,
+`another_sessions_save_and_delete_show_on_the_next_open`,
+`a_workspace_in_front_elsewhere_is_marked`,
+`in_a_set_the_apps_come_first_and_switch_through_the_set`,
+`outside_a_set_the_list_leaves_set_rows_out`), `ws_list::tests`,
+`debug_set_tests::{a_set_refuses_loading_a_workspace_outside_it,
+outside_a_set_the_keys_skip_set_rows}`; kludge-core
+`server::ws_list_tests::the_workspace_list_marks_another_live_session`
+(two live sessions of one in-process server) and the glyph guard's
+`editor:workspace-list`.
 
 To open a file: press `E` (capital) on it in the Files tab, or
 `:e <path>` from any buffer, or use the explorer sidebar. Files-tab
@@ -1038,13 +1089,33 @@ debugpy holds one client: another session's set has it) ->
 `debug_set_fail`: the session disconnected, `Failed`, `debug set: <app>:
 <why> - <leader> d d twice tries again` (no retry).
 Breakpoints: `push_breakpoints_for` routes by `debug_set_route(path)` -
-the app whose root holds the file (`owner_of`, the longest root when
-roots nest), whichever is in front; a file under no app's root keeps its
-breakpoints and says `breakpoint kept: <file> is under no app of set
-<name>`; a reattach re-sends them on `Initialized`.
+every app that owns the file, whichever is in front: `owners_of` (pure)
+gives the apps whose root holds it at the longest root (roots compared
+by path components), **all of them when several share that root** (8.14:
+Issei can hand over one folder run two ways - an app found from the
+folder and one made from a VS Code launch config, each its own process
+and debug port; before, `max_by_key` gave only the last of them, so the
+first never got `setBreakpoints` and never stopped). A nested root still
+wins alone. Each attached owner gets `setBreakpoints` for the file
+(an owner not attached gets it on attach: the front's `Initialized` arm
+through `front_breakpoint_paths`, a background one's through
+`debug_set_bg_initialized`, both `owners_of(..).contains(i)`, so a
+reattach re-sends to every tied app). `<leader> d u`'s one-shot line
+rides only the front session's specs (the one it continues), never a
+tied sibling's. A file under no app's root keeps its breakpoints and
+says `breakpoint kept: <file> is under no app of set <name>`. Nothing
+else maps a file to an app: a stop belongs to the app whose events
+channel it came on (`poll_debug_set` tags each event with its app), so
+the front becomes that app's workspace even when its root equals
+another's; the header, `also stopped` / `<leader> d g` and the
+workspace rows `<set>/<app>` go by app, so two apps with one root stay
+two apps, two entries, two workspaces.
 
 **Keys**: `<leader> w 1`..`9` (`workspace_nth`: the set's Nth app, else
-the Nth saved workspace by name), `<leader> d d`
+the Nth saved workspace by name), `<leader> w n` / `p` (8.14: the set's
+next / previous app, wrapping), `<leader> w l` (8.14: the apps with
+their states, then the rest dimmed - see Workspaces; `:wload` of a
+workspace outside the set is refused there), `<leader> d d`
 (`debug_set_toggle_front`: off = `terminate()` - `disconnect {
 terminateDebuggee: false }`, the app runs on - breakpoints kept,
 `debug set: <app> off - breakpoints kept; <leader> d d attaches again`;
@@ -1070,9 +1141,19 @@ enabled}], front }`, saved on open, a switch, `d d`, and checkpoint
 completions' readers. Two sessions each with a set share nothing (the
 managers are each session's siblings).
 
-Tests: `debug_set::tests` (`merge_open`, `owner_of`, the row's JSON, the
-attach configs), `debug_set_tests` (Python fake programs listening on
-127.0.0.1 with a control port; `skipped: no python3` without one):
+Tests: `debug_set::tests` (`merge_open`, `owners_of` - nested and tied
+roots -, the row's JSON, the attach configs), `debug_set_roots_tests`
+(8.14, a child of `debug_set_tests`; in-process Rust fake programs on
+127.0.0.1 that record every request, no python3):
+`two_apps_with_one_root_both_get_the_breakpoint_and_its_removal`,
+`a_stop_brings_its_own_apps_workspace_forward` (both ways, then both
+stopped at one line and `<leader> d g`),
+`a_nested_root_wins_alone_over_a_shorter_one`,
+`three_apps_two_tied_route_each_file`,
+`reattach_resends_to_both_tied_apps`,
+`run_to_cursor_goes_to_the_front_app_only`; `debug_set_tests` (Python
+fake programs listening on 127.0.0.1 with a control port; `skipped: no
+python3` without one):
 `a_set_attaches_both_routes_breakpoints_and_follows_stops`,
 `off_on_and_reattach_after_a_restart`,
 `a_second_stop_within_the_coalesce_window_stays`,

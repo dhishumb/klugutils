@@ -94,7 +94,8 @@
 "enter" = "normal"
 
 # ---- alt+w — workspaces and monitors. One-shot: a key does its thing
-# and you are back in normal mode. h/l walk this monitor's workspaces.
+# and you are back in normal mode. h/l walk this monitor's workspaces;
+# the arrows carry the workspace shown here to the monitor that way.
 
 [modes.workspaces]
 "h" = ["workspace prev", "normal"]
@@ -102,6 +103,10 @@
 "n" = ["focus-monitor next", "normal"]
 "p" = ["focus-monitor prev", "normal"]
 "m" = ["move-workspace-to-monitor next", "normal"]
+"left" = ["move-workspace-to-monitor left", "normal"]
+"right" = ["move-workspace-to-monitor right", "normal"]
+"up" = ["move-workspace-to-monitor up", "normal"]
+"down" = ["move-workspace-to-monitor down", "normal"]
 "c" = ["workspace-new", "normal"]                # a new workspace here; the sheet asks its name
 "r" = ["rename-workspace", "normal"]             # the sheet asks a new name for the one shown
 "d" = ["delete-workspace", "normal"]             # the one shown, when it is empty

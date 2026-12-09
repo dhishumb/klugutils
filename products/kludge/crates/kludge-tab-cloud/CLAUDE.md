@@ -653,9 +653,17 @@ fixture's are `alpha-adapt-*`, its keys `adaptv2:dev:<name>`, its users
   `A: not an Adapt provider hash (no metadata.provider_id)` (`A: <key>
   is no hash: ...` for a missing / non-hash key, `A: <key>: <error>` on
   a failure) and the tab stays. An older `request` is dropped. The
-  header row above the panes reads `Adapt: <name> (<env>)  provider_id
-  <pid>  key <key>` (`key_parts`: the key's last segment and the one
-  before). `R` re-reads the hash and every store (`refresh` ->
+  header row above the panes reads `Adapt: <name> (<env>)  valkey
+  <conn>  provider_id <pid>  key <key>` (`key_parts`: the key's last
+  segment and the one before; `<conn>` the connection the hash was read
+  over - `AdaptTag::Open::conn`, filled by `run` from
+  `adapt_valkey_target` (`Job::set_adapt_conn`), `Open::conn`; an
+  `[aws]` row without `aws:`, the profile's own `profile` - placed
+  before the long id so a 120-column row shows it). An open whose answer
+  lands after another connect (`Done::conn_epoch` != `valkey_epoch`) is
+  dropped in `merge_done` as the Valkey view's results are - the Adapt
+  view's `loading` still counted down, the note `STALE_ADAPT_OPEN` (8.14).
+  Which connection is resolved is unchanged. `R` re-reads the hash and every store (`refresh` ->
   `request_open`; the table list too: the tab invalidates the hub's
   list cache, the view its memo).
 - **Tables are discovered** (`adapt::discover(names, cfg, env)`): each
@@ -1285,7 +1293,9 @@ value and its view. Each pane refreshes its own level:
    again), then the view does level 1. Nothing changed -> nothing else:
    `adopt_env` resets only on a `PROFILE_KEYS` change, and
    `merge_conns` drops the pick only when it is neither stored nor an
-   `[aws]` row (`aws_row`). Through v5.7.0 it looked for an `[aws]` pick
+   `[aws]` row (`aws_row`) - and says so (8.14): `valkey: connection
+   <name> is gone (removed elsewhere); using <what valkey_target picks
+   now> now` (or `nothing connected - Enter on a connection connects`). Through v5.7.0 it looked for an `[aws]` pick
    (`aws:<name>`, the profile's `ELASTICACHE_CACHES`, never stored) in
    the store, so every connection re-read (`R` on the left, any
    `connections::generation()` move) reconnected to the profile's own
@@ -1700,7 +1710,11 @@ with its keys and no Scan, `ListTables` once per session;
 in the user store`, the README rendered, Health;
 `each_health_flag_from_the_fixture`; `a_failing_user_store_and_the_masked_export`
 (People's error, the rest intact; the export holds no apiKey / raw jwt);
-`two_deployments_and_a_missing_store`; `adapt_is_left_by_esc_or_bracket`
+`two_deployments_and_a_missing_store`;
+`the_header_names_the_connection_and_a_stale_open_is_dropped` (the
+header over `profile` and a stored connection, an open overtaken by a
+connect dropped with the note, a removed pick named on the status
+line); `adapt_is_left_by_esc_or_bracket`
 (`4` inert, `R`); `every_adapt_state_is_ascii`; the probe
 `measure_adapt_view`, `#[ignore]`), kludge-storage's
 `the_adapt_keys_are_unseeded_once_and_a_set_one_kept`, the glyph

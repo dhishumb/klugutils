@@ -180,13 +180,30 @@ pub fn merge_open(
     Ok((apps, front))
 }
 
-/// The app whose root holds `path`: the longest root wins when roots nest.
-pub fn owner_of<'a>(roots: impl Iterator<Item = &'a str>, path: &Path) -> Option<usize> {
-    roots
-        .enumerate()
-        .filter(|(_, r)| path.starts_with(r))
-        .max_by_key(|(_, r)| r.len())
-        .map(|(i, _)| i)
+/// The apps whose root holds `path`, in set order: the longest root wins
+/// when roots nest, and every app with that root when several share it
+/// (one folder run two ways - each its own process and debug port - so
+/// each debugger gets the file's breakpoints). Empty: no app's root
+/// holds it. Roots compare by path components, so `/r/api` and
+/// `/r/api/` are one root.
+pub fn owners_of<'a>(roots: impl Iterator<Item = &'a str>, path: &Path) -> Vec<usize> {
+    let mut best = 0;
+    let mut owners = Vec::new();
+    for (i, r) in roots.enumerate() {
+        let root = Path::new(r);
+        if !path.starts_with(root) {
+            continue;
+        }
+        let depth = root.components().count();
+        if depth > best {
+            best = depth;
+            owners.clear();
+        }
+        if depth == best {
+            owners.push(i);
+        }
+    }
+    owners
 }
 
 /// The workspace row of `app` in `set`.
@@ -785,8 +802,9 @@ impl EditorTab {
         }
     }
 
-    /// A background app's adapter is ready: its breakpoints (the files
-    /// under its root), then `configurationDone`.
+    /// A background app's adapter is ready: its breakpoints (the files it
+    /// owns - shared with an app of the same root), then
+    /// `configurationDone`.
     fn debug_set_bg_initialized(&mut self, i: usize) {
         let Some(set) = self.debug_set.as_ref() else {
             return;
@@ -798,7 +816,7 @@ impl EditorTab {
         let paths: Vec<PathBuf> = self
             .breakpoints
             .keys()
-            .filter(|p| owner_of(roots.iter().copied(), p) == Some(i))
+            .filter(|p| owners_of(roots.iter().copied(), p).contains(&i))
             .cloned()
             .collect();
         for p in paths {
@@ -1097,24 +1115,37 @@ impl EditorTab {
         self.refresh_dap_state_labels();
     }
 
-    /// Where a breakpoint of `path` goes while a set is open: `Ok(Some)`
-    /// its owning app's session, `Ok(None)` an owner not attached now
-    /// (its breakpoints go on attach), `Err` no app's root holds it.
+    /// Where a breakpoint of `path` goes while a set is open: `Ok` the
+    /// sessions of every owning app attached now (`owners_of`: two apps
+    /// with one root both own its files), each with whether it is the
+    /// front app's - an owner not attached gets them on attach; `Err` no
+    /// app's root holds it (the set's name).
     pub(crate) fn debug_set_route(
         &self,
         path: &Path,
-    ) -> Option<Result<Option<DapSession>, String>> {
+    ) -> Option<Result<Vec<(DapSession, bool)>, String>> {
         let set = self.debug_set.as_ref()?;
-        let owner = owner_of(set.apps.iter().map(|a| a.cfg.root.as_str()), path);
-        Some(match owner {
-            None => Err(set.name.clone()),
-            Some(i) if i == set.front => Ok(self.dap_session.clone()),
-            Some(i) => Ok(set.apps[i].slot.session.clone()),
-        })
+        let owners = owners_of(set.apps.iter().map(|a| a.cfg.root.as_str()), path);
+        if owners.is_empty() {
+            return Some(Err(set.name.clone()));
+        }
+        Some(Ok(owners
+            .into_iter()
+            .filter_map(|i| {
+                let front = i == set.front;
+                let session = if front {
+                    self.dap_session.clone()
+                } else {
+                    set.apps[i].slot.session.clone()
+                };
+                session.map(|s| (s, front))
+            })
+            .collect()))
     }
 
     /// The files whose breakpoints the front session gets on
-    /// `Initialized`: all of them, or in a set those under the front app.
+    /// `Initialized`: all of them, or in a set those the front app owns
+    /// (with any app of the same root).
     pub(crate) fn front_breakpoint_paths(&self) -> Vec<PathBuf> {
         let Some(set) = self.debug_set.as_ref() else {
             return self.breakpoints.keys().cloned().collect();
@@ -1122,29 +1153,23 @@ impl EditorTab {
         let roots: Vec<&str> = set.apps.iter().map(|a| a.cfg.root.as_str()).collect();
         self.breakpoints
             .keys()
-            .filter(|p| owner_of(roots.iter().copied(), p) == Some(set.front))
+            .filter(|p| owners_of(roots.iter().copied(), p).contains(&set.front))
             .cloned()
             .collect()
     }
 
     /// `<leader> w N`: in a set, its Nth app; else the Nth saved
-    /// workspace by name (the `<leader> w n / p` order).
+    /// workspace by name (the `<leader> w n / p` order, a set app's row
+    /// `<set>/<app>` left out).
     pub(crate) fn workspace_nth(&mut self, n: usize) {
         if self.debug_set.is_some() {
             self.debug_set_switch(n);
             return;
         }
-        let Some(kv) = self.ws_kv() else {
+        let Some(names) = self.listed_workspace_names() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        let mut names: Vec<String> = kv
-            .iter_keys(WORKSPACES_TREE, 0, usize::MAX)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| String::from_utf8_lossy(&k).into_owned())
-            .collect();
-        names.sort();
         let Some(target) = names.get(n).cloned() else {
             self.set_status(
                 format!("no workspace {} ({} saved)", n + 1, names.len()),
@@ -1152,14 +1177,7 @@ impl EditorTab {
             );
             return;
         };
-        if self.buffers.iter().any(|b| b.dirty) {
-            self.set_status(
-                "buffers are dirty - :w or :bd! before switching workspaces".into(),
-                StatusKind::Error,
-            );
-            return;
-        }
-        self.workspace_load(&target);
+        self.workspace_switch_to(&target);
     }
 
     /// The header row's spans: `1 api [attached]  2 web [stopped]`, the
@@ -1321,12 +1339,28 @@ mod tests {
     #[test]
     fn the_longest_root_owns_a_file() {
         let roots = ["/r/api", "/r/api/plugins", "/r/web"];
-        let own = |p: &str| owner_of(roots.iter().copied(), Path::new(p));
-        assert_eq!(own("/r/api/app.py"), Some(0));
-        assert_eq!(own("/r/api/plugins/x.py"), Some(1));
-        assert_eq!(own("/r/web/src/i.js"), Some(2));
-        assert_eq!(own("/r/apix/a.py"), None);
-        assert_eq!(own("/elsewhere.py"), None);
+        let own = |p: &str| owners_of(roots.iter().copied(), Path::new(p));
+        assert_eq!(own("/r/api/app.py"), [0]);
+        assert_eq!(own("/r/api/plugins/x.py"), [1]);
+        assert_eq!(own("/r/web/src/i.js"), [2]);
+        assert!(own("/r/apix/a.py").is_empty());
+        assert!(own("/elsewhere.py").is_empty());
+    }
+
+    /// Apps sharing a root all own its files (in set order); a longer
+    /// root still wins alone over a tie at a shorter one, and a tie at
+    /// the longer root is all of it. A trailing `/` is the same root.
+    #[test]
+    fn tied_roots_all_own_a_file() {
+        let roots = ["/r/api", "/r/web", "/r/api/", "/r/api/plugins"];
+        let own = |p: &str| owners_of(roots.iter().copied(), Path::new(p));
+        assert_eq!(own("/r/api/server.py"), [0, 2]);
+        assert_eq!(own("/r/api/plugins/x.py"), [3]);
+        assert_eq!(own("/r/web/i.js"), [1]);
+        let nested = ["/r/api", "/r/api/plugins", "/r/api/plugins"];
+        let own = |p: &str| owners_of(nested.iter().copied(), Path::new(p));
+        assert_eq!(own("/r/api/plugins/x.py"), [1, 2]);
+        assert_eq!(own("/r/api/a.py"), [0]);
     }
 
     /// The app's config: named `<set>/<app>`, an attach, its root the cwd.

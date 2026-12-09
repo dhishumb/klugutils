@@ -114,25 +114,68 @@ fn zero(b: &mut [u8]) {
 
 /// The daemon's start: the handed key for the store at `db`, when it was
 /// passed and opens the store (`(account, key)` for `store_key::install`);
-/// otherwise a log line and `None` (the Keychain read with the UI off).
+/// otherwise a log line saying why and which provider answers instead
+/// (the platform's: the Keychain read with the UI off, the Secret
+/// Service, or a debug build's `KLUDGE_TEST_DB_KEY`), and `None`.
 pub(crate) fn daemon_key(args: &[String], db: &Path) -> Option<(String, DbKey)> {
-    let fd = key_fd_arg(args)?;
-    let key = match read_key_fd(fd) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("kludge server: the handed key was not read: {e}");
-            return None;
-        }
-    };
-    match kludge_storage::encrypt_migration::key_opens(db, &key) {
-        Ok(true) => Some((kludge_storage::key::account_for(db), key)),
-        _ => {
-            eprintln!(
-                "kludge server: the handed key does not open the store; reading the Keychain"
-            );
-            None
-        }
+    key_fd_arg(args)?;
+    let account = kludge_storage::key::account_for(db);
+    let fallback = crate::store_key::platform_name(&account);
+    let (taken, line) = check_handed(args, db, &fallback);
+    if let Some(line) = line {
+        eprintln!("{line}");
     }
+    taken.map(|key| (account, key))
+}
+
+/// Why a handed key is not used.
+#[derive(Debug)]
+enum NotUsed {
+    /// The fd gave no key (the error).
+    NotRead(String),
+    /// No store at the path yet: there is nothing to prove it against.
+    NoStore,
+    /// The store is there and the key does not open it.
+    WrongKey,
+    /// The check itself failed (the error).
+    Unchecked(String),
+}
+
+/// The log line for a handed key not used; `fallback` names the provider
+/// that answers instead (`KeyProvider::describe`: `Keychain
+/// dev.dhishumb.kludge/<account>`, `test key`, ...).
+fn not_used_line(why: &NotUsed, db: &Path, fallback: &str) -> String {
+    let why = match why {
+        NotUsed::NotRead(e) => format!("the handed key was not read ({e})"),
+        NotUsed::NoStore => format!(
+            "no store at {} yet, so the handed key is not used",
+            db.display()
+        ),
+        NotUsed::WrongKey => format!("the handed key does not open the store at {}", db.display()),
+        NotUsed::Unchecked(e) => format!(
+            "the handed key could not be checked against {} ({e})",
+            db.display()
+        ),
+    };
+    format!("kludge server: {why}; the key comes from the {fallback}")
+}
+
+/// [`daemon_key`] with the fallback's name given: the key taken, or the
+/// line to log. No `--key-fd`: neither.
+fn check_handed(args: &[String], db: &Path, fallback: &str) -> (Option<DbKey>, Option<String>) {
+    let Some(fd) = key_fd_arg(args) else {
+        return (None, None);
+    };
+    let why = match read_key_fd(fd) {
+        Err(e) => NotUsed::NotRead(e.to_string()),
+        Ok(_) if !db.exists() => NotUsed::NoStore,
+        Ok(key) => match kludge_storage::encrypt_migration::key_opens(db, &key) {
+            Ok(true) => return (Some(key), None),
+            Ok(false) => NotUsed::WrongKey,
+            Err(e) => NotUsed::Unchecked(e.text().to_string()),
+        },
+    };
+    (None, Some(not_used_line(&why, db, fallback)))
 }
 
 #[cfg(test)]
@@ -237,6 +280,78 @@ mod tests {
             fd.into_raw_fd_for_test().to_string(),
         ];
         assert!(daemon_key(&args, &db).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each reason a handed key is not used has its own true line, naming
+    /// the provider that answers instead; a key that opens the store and
+    /// no `--key-fd` log nothing.
+    #[test]
+    fn the_log_line_says_why_and_what_answers_instead() {
+        let dir = std::env::temp_dir().join(format!("kludge-handoff-why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("kludge.db");
+        let handed = |key: &DbKey| {
+            let fd = hand_over(key).unwrap();
+            vec![
+                "--key-fd".to_string(),
+                fd.into_raw_fd_for_test().to_string(),
+            ]
+        };
+        // A brand-new store: nothing to check the key against.
+        let (k, line) = check_handed(&handed(&DbKey::test_key()), &db, "test key");
+        assert!(k.is_none());
+        assert_eq!(
+            line.unwrap(),
+            format!(
+                "kludge server: no store at {} yet, so the handed key is not used; \
+                 the key comes from the test key",
+                db.display()
+            )
+        );
+        assert!(!db.exists(), "the check creates no store");
+        // The store there, the key opens it: taken, nothing logged.
+        drop(kludge_storage::SqliteStore::open_keyed(&db, &DbKey::test_key()).unwrap());
+        let (k, line) = check_handed(&handed(&DbKey::test_key()), &db, "test key");
+        assert!(k.is_some_and(|k| k.same_as(&DbKey::test_key())));
+        assert_eq!(line, None);
+        // Another key: does not open it.
+        let other = DbKey::generate().unwrap();
+        let (k, line) = check_handed(
+            &handed(&other),
+            &db,
+            "Keychain dev.dhishumb.kludge/db-key-0123456789ab",
+        );
+        assert!(k.is_none());
+        assert_eq!(
+            line.unwrap(),
+            format!(
+                "kludge server: the handed key does not open the store at {}; \
+                 the key comes from the Keychain dev.dhishumb.kludge/db-key-0123456789ab",
+                db.display()
+            )
+        );
+        // No `--key-fd`: no key, no line.
+        let (k, line) = check_handed(&[], &db, "test key");
+        assert!(k.is_none() && line.is_none());
+        // The other two, worded.
+        assert_eq!(
+            not_used_line(&NotUsed::NotRead("bad".into()), &db, "test key"),
+            "kludge server: the handed key was not read (bad); the key comes from the test key"
+        );
+        assert_eq!(
+            not_used_line(
+                &NotUsed::Unchecked("sqlite open: x".into()),
+                &db,
+                "test key"
+            ),
+            format!(
+                "kludge server: the handed key could not be checked against {} \
+                 (sqlite open: x); the key comes from the test key",
+                db.display()
+            )
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

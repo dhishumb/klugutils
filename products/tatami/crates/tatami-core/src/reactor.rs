@@ -83,6 +83,10 @@ pub enum Outcome {
     /// A monitor was named (`rename-monitor`): every given name, by
     /// uuid, for the daemon to write (`tatami_state::save_monitor_names`).
     MonitorNames(BTreeMap<String, String>),
+    /// A rule to write into the config (`ctrl+p` on the overview): the
+    /// daemon edits the file (`tatami_config::rules::add`, as `tatami rule
+    /// add` does) and reloads it.
+    Rule(tatami_config::rules::RuleSpec),
 }
 
 /// The `info` sheet while it is open. Closing it drops the history.
@@ -118,6 +122,24 @@ const DRAG_SETTLE: Duration = Duration::from_millis(200);
 /// each half-connected set a desk of its own, filed and restored in turn.
 /// The last change this long ago is the one acted on.
 const SCREENS_SETTLE: Duration = Duration::from_secs(2);
+/// After the screen unlocks (or the Mac or its displays wake), screen
+/// changes and focus switches are still held this long; then the screens
+/// are read once and what was shown is put back (`session_settled`). A
+/// monitor behind a dock goes dark at the lock and resyncs after the wake
+/// in two to four seconds; with Touch ID the unlock can come within a
+/// second of the wake, so a shorter wait read the laptop's screen alone,
+/// took it for an undocking and spread every window. Five seconds covers
+/// that resync with a margin. Longer costs more: until it ends, Cmd-Tab
+/// to an app on a hidden workspace does not switch to it. A screen
+/// report during the wait pushes its end to `SCREENS_SETTLE` after it,
+/// and a Tatami key ends it at once (the user is there and acting).
+const SESSION_SETTLE: Duration = Duration::from_secs(5);
+/// The screen taken for locked this long, the system is asked on the
+/// app scan whether it still is (`Platform::screen_locked`): an unlock
+/// whose notification never came must not hold screens and focus for
+/// good. Not at once: the lock notification can come before the system
+/// says locked.
+const LOCK_CHECK_AFTER: Duration = Duration::from_secs(10);
 /// A desk left sooner than this since it appeared is not filed unless it
 /// has a file already: a dock whose HDMI lead goes in a moment after the
 /// dock itself, or a monitor that blinks, is not a desk anyone arranged.
@@ -248,6 +270,34 @@ struct Mon {
     corner: Corner,
 }
 
+/// Why the session is away, one flag per source (`SessionEvent`): the
+/// screen can stay locked after the displays wake, and the displays can
+/// sleep with the screen unlocked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Away {
+    locked: bool,
+    asleep: bool,
+    screens_asleep: bool,
+}
+
+impl Away {
+    fn any(self) -> bool {
+        self.locked || self.asleep || self.screens_asleep
+    }
+}
+
+/// What was on screen when the session went away; put back once it has
+/// settled (`session_settled`).
+#[derive(Debug, Clone)]
+struct BeforeAway {
+    /// The monitors' uuids, sorted: the set a change is judged against.
+    monitors: Vec<String>,
+    /// What each monitor showed.
+    shown: Vec<(MonitorId, WorkspaceId)>,
+    focused: Option<WindowId>,
+    focused_monitor: MonitorId,
+}
+
 #[derive(Debug, Clone)]
 struct App {
     info: AppInfo,
@@ -371,6 +421,17 @@ pub struct Reactor<P: Platform> {
     overview_peek_at: Option<Instant>,
     /// When the pending screen change is acted on (`SCREENS_SETTLE`).
     screens_at: Option<Instant>,
+    /// The screen is locked, the Mac or its displays asleep (`on_session`).
+    away: Away,
+    /// When `away` last went from nothing to something.
+    away_since: Option<Instant>,
+    /// What was shown as the session went away; taken by `session_settled`.
+    before_away: Option<BeforeAway>,
+    /// The session is back and settling until then (`SESSION_SETTLE`).
+    settle_until: Option<Instant>,
+    /// A screen change came while away or settling: held, and the screens
+    /// are read once when it settles.
+    screens_held: bool,
     /// Windows a call just said no longer exist (`NoWindow`); forgotten
     /// in `finish`, after the pass that found them.
     gone: Vec<WindowId>,
@@ -412,6 +473,9 @@ pub struct Reactor<P: Platform> {
     /// `[workspaces] one_window_each` is in force (`one_each_now`), as of
     /// the last start, screen change or reload: turning on spreads.
     one_each_on: bool,
+    /// Rule names already said to match more than one running app
+    /// (`say_ambiguous_names`).
+    ambiguous_said: Vec<String>,
     out: Vec<Outcome>,
     scratch: Vec<Placement>,
     scratch_ids: Vec<WindowId>,
@@ -465,27 +529,6 @@ fn chord_words(c: &KeyChord, out: &mut String) {
         out.push(' ');
     }
     out.push_str(&c.display_relative(strip));
-}
-
-/// `^`/`$`-anchored, case-insensitive substring match. Rules carry regex
-/// text but there is no regex crate here; anchors cover the common cases.
-fn text_match(pat: &str, text: &str) -> bool {
-    let pat = pat.to_lowercase();
-    let text = text.to_lowercase();
-    let (start, rest) = match pat.strip_prefix('^') {
-        Some(r) => (true, r),
-        None => (false, pat.as_str()),
-    };
-    let (end, core) = match rest.strip_suffix('$') {
-        Some(c) => (true, c),
-        None => (false, rest),
-    };
-    match (start, end) {
-        (true, true) => text == core,
-        (true, false) => text.starts_with(core),
-        (false, true) => text.ends_with(core),
-        (false, false) => text.contains(core),
-    }
 }
 
 /// `frame` is where `target` asked, allowing for a size the app insists on.
@@ -556,7 +599,7 @@ pub(crate) enum OverviewItem {
 /// The overview's keys, listed on `?` and in the key help (`alt+/`,
 /// `help::build`), so both say what `overview_key` does. A line reads on
 /// its own: the highlighted line is "this".
-pub(crate) const OVERVIEW_KEYS: [(&str, &str); 13] = [
+pub(crate) const OVERVIEW_KEYS: [(&str, &str); 14] = [
     ("↑ ↓", "move the highlight"),
     ("→ ←", "show or hide a monitor's windows"),
     ("Enter", "show the workspace, focus the window"),
@@ -569,6 +612,7 @@ pub(crate) const OVERVIEW_KEYS: [(&str, &str); 13] = [
     ("ctrl+n  +", "new workspace on this monitor"),
     ("ctrl+r  =", "rename (label) this workspace or monitor"),
     ("ctrl+d  -", "delete this workspace (when empty)"),
+    ("ctrl+p", "always open this window's app in this workspace"),
     ("Esc", "close"),
 ];
 
@@ -715,6 +759,11 @@ impl<P: Platform> Reactor<P> {
             overview_peek_raised: false,
             overview_peek_at: None,
             screens_at: None,
+            away: Away::default(),
+            away_since: None,
+            before_away: None,
+            settle_until: None,
+            screens_held: false,
             gone: Vec::new(),
             overview_keep: None,
             overview_help: false,
@@ -733,10 +782,12 @@ impl<P: Platform> Reactor<P> {
             scratch: Vec::new(),
             scratch_ids: Vec::new(),
             one_each_on: false,
+            ambiguous_said: Vec::new(),
         };
         let screens = distinct_screens(r.p.screens());
         r.sync_screens(screens);
         r.rescan();
+        r.say_ambiguous_names();
         let focus =
             r.p.focused_window()
                 .and_then(|h| r.by_handle.get(&h).copied())
@@ -905,7 +956,19 @@ impl<P: Platform> Reactor<P> {
                     }
                 }
             }
+            // Away or settling, a screen change is remembered, not acted
+            // on: the screens are read once when the session settles.
+            PlatformEvent::ScreensChanged if self.session_held() => {
+                if !self.screens_held {
+                    tracing::info!("session: a screen change while away or settling; held");
+                }
+                self.screens_held = true;
+                if let Some(t) = self.settle_until.as_mut() {
+                    *t = (*t).max(self.now + SCREENS_SETTLE);
+                }
+            }
             PlatformEvent::ScreensChanged => self.screens_at = Some(self.now + SCREENS_SETTLE),
+            PlatformEvent::Session(ev) => self.on_session(ev),
             // A menu row may chain commands with a `;` word (`focus-monitor
             // 2 ; workspace 3`); the chain stops at the first failure.
             PlatformEvent::Command(args) => {
@@ -964,7 +1027,8 @@ impl<P: Platform> Reactor<P> {
             return self.prompt_key(keycode, mods, now);
         }
         // Ctrl and cmd chords go on as usual over the overview, but for
-        // its own ctrl+n / ctrl+r / ctrl+d (workspaces and monitors).
+        // its own ctrl+n / ctrl+r / ctrl+d (workspaces and monitors) and
+        // ctrl+p (always open this app here).
         if self.overview
             && let RawKeyEvent::Down { keycode, mods, .. } = raw
             && !mods.cmd
@@ -973,7 +1037,7 @@ impl<P: Platform> Reactor<P> {
                     && !mods.shift
                     && matches!(
                         self.p.keyname(keycode),
-                        Some(KeyName::Char('n' | 'r' | 'd'))
+                        Some(KeyName::Char('n' | 'r' | 'd' | 'p'))
                     )))
         {
             return self.overview_key(keycode, mods, now);
@@ -1029,6 +1093,18 @@ impl<P: Platform> Reactor<P> {
     pub fn drain(&mut self, now: Instant) -> Vec<Outcome> {
         self.now = now;
         if !self.key_queue.is_empty() {
+            // A Tatami key: the user is at an unlocked screen and acting,
+            // so whatever the session's notifications said, it is back and
+            // settled before the key runs.
+            if self.session_held() {
+                if self.away.any() {
+                    tracing::warn!(away = ?self.away, "session: a key while taken for away; taking it as back");
+                    self.away = Away::default();
+                }
+                tracing::info!("session: a key ends the settling");
+                self.settle_until = None;
+                self.session_settled();
+            }
             self.follow_mouse();
         }
         if let Some(id) = self.overview_pick.take()
@@ -1120,11 +1196,16 @@ impl<P: Platform> Reactor<P> {
         if now >= self.next_app_scan {
             self.next_app_scan = now + APP_SCAN_EVERY;
             self.rescan_new_apps();
+            self.session_poll();
         }
         self.settle_drag();
         if self.screens_at.is_some_and(|t| t <= now) {
             self.screens_at = None;
             self.on_screens_changed();
+        }
+        if !self.away.any() && self.settle_until.is_some_and(|t| t <= now) {
+            self.settle_until = None;
+            self.session_settled();
         }
         self.expire_stubborn();
         if self.overview_peek_at.is_some_and(|t| t <= now) {
@@ -1277,6 +1358,7 @@ impl<P: Platform> Reactor<P> {
             pk,
             info,
             self.screens_at,
+            self.settle_until.filter(|_| !self.away.any()),
             self.wins.values().filter_map(|m| m.stubborn_until).min(),
             Some(self.next_app_scan),
         ]
@@ -1311,6 +1393,7 @@ impl<P: Platform> Reactor<P> {
         // Takes effect for the next window; nothing is spread on a reload
         // (`spread-workspaces` does that on purpose).
         self.one_each_on = self.one_each_now();
+        self.say_ambiguous_names();
         self.resolve_forced();
         self.relayout_all();
         self.status_dirty = true;
@@ -1711,6 +1794,13 @@ impl<P: Platform> Reactor<P> {
                 self.overview_ws_delete(on_ws);
                 KeyDisposition::Swallow
             }
+            // ctrl+p pins the highlighted window's app to its workspace:
+            // the same rule `tatami rule add` writes, without an app id or
+            // the config file.
+            (_, Some(KeyName::Char('p'))) if ctrl_only => {
+                self.overview_pin(current);
+                KeyDisposition::Swallow
+            }
             (false, Some(KeyName::Char('-'))) => {
                 self.overview_ws_delete(on_ws);
                 KeyDisposition::Swallow
@@ -1887,6 +1977,44 @@ impl<P: Platform> Reactor<P> {
             self.overview_leave();
             self.rename_prompt(ws);
         }
+    }
+
+    /// `ctrl+p` on the overview: from now on the highlighted window's app
+    /// opens its new windows on the workspace that window is on. The
+    /// daemon writes the rule into the config (`Outcome::Rule`) and the
+    /// reload puts it in force; what it says is flashed. The app is named
+    /// by its plain name (`chrome` for Google Chrome, as `app_workspace`
+    /// names its workspaces), or by its id when the name has no word in
+    /// it. The list stays open: several can be pinned in a row.
+    fn overview_pin(&mut self, current: Option<OverviewItem>) {
+        let say = |r: &mut Self, msg: String| {
+            r.flash = Some((msg, r.now + FLASH_FOR));
+            r.status_dirty = true;
+        };
+        let Some(OverviewItem::Window(w)) = current else {
+            say(self, "ctrl+p: highlight a window first".to_string());
+            return;
+        };
+        let Some(m) = self.wins.get(w) else { return };
+        let (app, bundle) = (m.w.app_name.clone(), m.w.bundle_id.clone());
+        let ws = self.ws_name(m.ws).to_string();
+        let base = app_ws_base(&app);
+        let name = if tatami_config::app_matches(&base, bundle.as_deref(), &app) {
+            base
+        } else if let Some(b) = bundle {
+            b
+        } else {
+            say(self, format!("ctrl+p: {app} has no name a rule can use"));
+            return;
+        };
+        let spec = tatami_config::rules::RuleSpec {
+            workspace: (tatami_config::app_workspace_name(&name) != ws).then(|| ws.clone()),
+            app: name,
+            follow: false,
+        };
+        tracing::info!(app = %spec.app, workspace = %ws, "overview: pin the app to its workspace");
+        say(self, format!("{}: new windows open on {ws}", spec.app));
+        self.out.push(Outcome::Rule(spec));
     }
 
     /// Delete `ws` if it may go (empty, not its monitor's only one); the
@@ -3397,20 +3525,15 @@ impl<P: Platform> Reactor<P> {
         self.pointer_to(m, None);
     }
 
-    /// The first rule (the user's, then the built-ins) that matches.
+    /// The first rule that matches: the user's, then `app_workspaces`,
+    /// then the built-ins (`Config::rule_for`).
     fn rule_for(
         &self,
         bundle: Option<&str>,
         app: &str,
         title: &str,
-    ) -> Option<&tatami_config::Rule> {
-        self.cfg.rules_in_effect().find(|r| {
-            r.app_id
-                .as_ref()
-                .is_none_or(|id| bundle == Some(id.as_str()))
-                && r.app_name_regex.as_ref().is_none_or(|p| text_match(p, app))
-                && r.title_regex.as_ref().is_none_or(|p| text_match(p, title))
-        })
+    ) -> Option<std::borrow::Cow<'_, tatami_config::Rule>> {
+        self.cfg.rule_for(bundle, app, title)
     }
 
     /// Where a rule sends window `id`: the workspace its rule names, when
@@ -3418,11 +3541,8 @@ impl<P: Platform> Reactor<P> {
     /// appeared makes it in `adopt`).
     fn rule_workspace(&self, id: WindowId) -> Option<WorkspaceId> {
         let w = &self.wins.get(id)?.w;
-        let name = self
-            .rule_for(w.bundle_id.as_deref(), &w.app_name, &w.title)?
-            .workspace
-            .as_deref()?;
-        self.model.find(name)
+        let rule = self.rule_for(w.bundle_id.as_deref(), &w.app_name, &w.title)?;
+        self.model.find(rule.workspace.as_deref()?)
     }
 
     // ---- monitors ----------------------------------------------------------
@@ -3581,6 +3701,263 @@ impl<P: Platform> Reactor<P> {
                 .all(|s| self.monitors.values().any(|m| m.info == *s))
     }
 
+    // ---- the session: lock, sleep, wake ------------------------------------
+
+    /// Away, or back and not settled yet: screen changes are held, a
+    /// focus event does not switch workspaces, and so one window each
+    /// cannot turn on (it turns on only from a screen change).
+    fn session_held(&self) -> bool {
+        self.away.any() || self.settle_until.is_some()
+    }
+
+    /// The monitors, left to right, as a log line names them.
+    fn monitors_text(&self) -> String {
+        let v: Vec<String> = self
+            .order
+            .iter()
+            .map(|&m| format!("{} ({})", self.monitors[m].info.name, self.mon_uuid(m)))
+            .collect();
+        v.join(", ")
+    }
+
+    /// What each monitor shows, as a log line names it.
+    fn shown_text(&self, shown: &[(MonitorId, WorkspaceId)]) -> String {
+        let v: Vec<String> = shown
+            .iter()
+            .filter(|(m, ws)| self.monitors.contains_key(*m) && self.workspaces.contains_key(*ws))
+            .map(|&(m, ws)| format!("{}: {}", self.mon_label(m), self.ws_name(ws)))
+            .collect();
+        v.join(", ")
+    }
+
+    fn shown_now(&self) -> Vec<(MonitorId, WorkspaceId)> {
+        self.order
+            .iter()
+            .filter_map(|&m| self.model.visible_on(m).map(|ws| (m, ws)))
+            .collect()
+    }
+
+    fn uuids_sorted(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.order.iter().map(|&m| self.mon_uuid(m)).collect();
+        v.sort();
+        v
+    }
+
+    /// The screen locked or unlocked, the Mac or its displays slept or
+    /// woke. Both likely causes of a desk found rearranged after an
+    /// unlock happen in that window: macOS reports the laptop's screen
+    /// alone while an external monitor resyncs (one window each turned on
+    /// and spread everything), and apps raise their own windows as the
+    /// session comes back (a focus event on a parked window switched its
+    /// workspace in). So going away notes what is shown and holds screen
+    /// changes and those switches; coming back holds them `SESSION_SETTLE`
+    /// longer, then `session_settled` reads the screens once and puts back
+    /// what was shown.
+    fn on_session(&mut self, ev: crate::platform::SessionEvent) {
+        use crate::platform::SessionEvent as S;
+        let was = self.away;
+        match ev {
+            S::Locked => self.away.locked = true,
+            S::Sleep => self.away.asleep = true,
+            S::ScreensSleep => self.away.screens_asleep = true,
+            // A coming back also ends what it cannot outlast: displays
+            // awake mean the Mac is, an unlocked screen means both are.
+            S::Wake => self.away.asleep = false,
+            S::ScreensWake => {
+                self.away.screens_asleep = false;
+                self.away.asleep = false;
+            }
+            S::Unlocked => self.away = Away::default(),
+        }
+        let back = matches!(ev, S::Unlocked | S::Wake | S::ScreensWake);
+        if self.away.any() && !was.any() {
+            self.away_since = Some(self.now);
+            // Gone again while settling: what was shown before the first
+            // going is the truer picture, and is kept.
+            let settling = self.settle_until.take().is_some();
+            if !settling || self.before_away.is_none() {
+                self.before_away = Some(BeforeAway {
+                    monitors: self.uuids_sorted(),
+                    shown: self.shown_now(),
+                    focused: self.focused,
+                    focused_monitor: self.focused_monitor,
+                });
+            }
+            // A change already waiting its 2 s is held with the rest.
+            if self.screens_at.take().is_some() {
+                self.screens_held = true;
+            }
+            let shown = self.shown_text(&self.shown_now());
+            let focus = self
+                .focused
+                .and_then(|f| self.wins.get(f))
+                .map(|m| m.w.app_label().to_string())
+                .unwrap_or_else(|| "none".into());
+            tracing::info!(
+                event = ?ev,
+                away = ?self.away,
+                monitors = %self.monitors_text(),
+                shown = %shown,
+                focus = %focus,
+                "session: away; holding screen changes and focus switches"
+            );
+        } else if !self.away.any() && (was.any() || (back && self.settle_until.is_none())) {
+            // Back. A coming back with no going seen (the daemon started
+            // while locked, a missed notification) settles all the same:
+            // it is when macOS churns screens and focus.
+            if self.before_away.is_none() {
+                self.before_away = Some(BeforeAway {
+                    monitors: self.uuids_sorted(),
+                    shown: self.shown_now(),
+                    focused: self.focused,
+                    focused_monitor: self.focused_monitor,
+                });
+            }
+            self.away_since = None;
+            self.settle_until = Some(self.now + SESSION_SETTLE);
+            tracing::info!(
+                event = ?ev,
+                seen_going = was.any(),
+                settle_ms = SESSION_SETTLE.as_millis() as u64,
+                "session: back; settling before reading the screens"
+            );
+        } else {
+            tracing::info!(event = ?ev, away = ?self.away, "session: noted");
+        }
+    }
+
+    /// On the app scan while away for `LOCK_CHECK_AFTER`: a wake or an
+    /// unlock whose notification was missed must not hold screens and
+    /// focus for good. The clock does not run while the Mac sleeps, so a
+    /// sleep this old on it is one that ended (or never began); a lock is
+    /// asked of the system.
+    fn session_poll(&mut self) {
+        if self
+            .away_since
+            .is_none_or(|t| self.now.duration_since(t) < LOCK_CHECK_AFTER)
+        {
+            return;
+        }
+        if self.away.asleep {
+            tracing::warn!("session: awake though no wake was reported; taking it as awake");
+            self.on_session(crate::platform::SessionEvent::Wake);
+        }
+        if self.away.locked && self.p.screen_locked() == Some(false) {
+            tracing::warn!(
+                "session: the system says unlocked though no unlock was reported; taking it as unlocked"
+            );
+            self.on_session(crate::platform::SessionEvent::Unlocked);
+        }
+    }
+
+    /// The session has settled: read the screens once. A different set
+    /// of monitors from the one before is a real change and is acted on
+    /// as any screen change is; the same set (a lock, a wake) puts back
+    /// what each monitor showed and the focused window, without a
+    /// workspace switch of its own.
+    fn session_settled(&mut self) {
+        let held = std::mem::take(&mut self.screens_held);
+        let Some(before) = self.before_away.take() else {
+            if held {
+                self.on_screens_changed();
+            }
+            return;
+        };
+        let screens = distinct_screens(self.p.screens());
+        let mut after: Vec<String> = screens.iter().map(|s| s.uuid.clone()).collect();
+        after.sort();
+        tracing::info!(
+            before = %before.monitors.join(", "),
+            after = %after.join(", "),
+            changes_held = held,
+            "session: settled; the monitors before and after"
+        );
+        if !screens.is_empty() && after != before.monitors {
+            tracing::info!("session: the monitors changed while away; acting on it");
+            self.apply_screens(screens);
+            return;
+        }
+        if screens.is_empty() {
+            tracing::info!("session: no screens reported; keeping the monitors as they were");
+        } else if !self.screens_unchanged(&screens) {
+            // The same monitors, arranged or sized anew.
+            self.apply_screens(screens);
+        }
+        self.put_back(before);
+    }
+
+    /// Show again what each monitor showed before the session went away,
+    /// lay out the shown workspaces and park the rest, and give the focus
+    /// back to the window that had it if it is in sight.
+    fn put_back(&mut self, before: BeforeAway) {
+        let mut changed = Vec::new();
+        for &(m, ws) in &before.shown {
+            if !self.monitors.contains_key(m)
+                || !self.workspaces.contains_key(ws)
+                || self.model.monitor_of(ws) != Some(m)
+                || self.model.visible_on(m) == Some(ws)
+            {
+                continue;
+            }
+            let was = self
+                .model
+                .visible_on(m)
+                .map(|w| self.ws_name(w).to_string())
+                .unwrap_or_default();
+            changed.push(format!(
+                "{}: {} (was {was})",
+                self.mon_label(m),
+                self.ws_name(ws)
+            ));
+            let sw = self.model.switch(m, ws);
+            self.apply_switch(sw, false);
+        }
+        if self.monitors.contains_key(before.focused_monitor) {
+            self.focused_monitor = before.focused_monitor;
+        }
+        // The focus: back on the window that had it. Not when nothing had
+        // to be switched back and the window the system has focused is one
+        // in sight: that is a click since the unlock as likely as an app's
+        // doing, and taking it away would be the theft this guards against.
+        let mut focus = String::from("unchanged");
+        let target = before.focused.filter(|&id| {
+            self.wins.get(id).is_some_and(|m| {
+                self.model.is_visible(m.ws) && m.w.kind != WindowKind::NativeFullscreen
+            })
+        });
+        let os = self
+            .p
+            .focused_window()
+            .and_then(|h| self.by_handle.get(&h).copied())
+            .filter(|&id| self.model.is_visible(self.wins[id].ws) && !self.wins[id].w.hidden);
+        match (target, os) {
+            (Some(t), Some(o)) if t == o => {
+                if self.note_focused(t) {
+                    self.relayout(self.wins[t].ws);
+                }
+            }
+            (_, Some(o)) if changed.is_empty() => {
+                focus = format!("left on {} (in sight)", self.wins[o].w.app_label());
+                if self.note_focused(o) {
+                    self.relayout(self.wins[o].ws);
+                }
+            }
+            (Some(t), _) => {
+                focus = self.wins[t].w.app_label().to_string();
+                self.focus_window(t);
+            }
+            (None, _) => {}
+        }
+        self.relayout_all();
+        self.status_dirty = true;
+        tracing::info!(
+            shown = %self.shown_text(&self.shown_now()),
+            switched = %if changed.is_empty() { "none".to_string() } else { changed.join(", ") },
+            focus = %focus,
+            "session: put back what was shown before"
+        );
+    }
+
     fn on_screens_changed(&mut self) {
         // One snapshot for the whole pass. Locking and unlocking the
         // screen reports screen changes too, with no screens at all and
@@ -3596,6 +3973,11 @@ impl<P: Platform> Reactor<P> {
             tracing::debug!("screens: unchanged");
             return;
         }
+        self.apply_screens(screens);
+    }
+
+    /// Act on a set of screens that is not the one we have.
+    fn apply_screens(&mut self, screens: Vec<MonitorInfo>) {
         // Leaving a desk: hand its layout to the daemon before the
         // vanished monitor's workspaces are folded into the rest, so what
         // is filed is the arrangement as it was, not the fallback.
@@ -4542,10 +4924,38 @@ impl<P: Platform> Reactor<P> {
         self.sweep_dead_apps();
         let pid = info.pid;
         self.observe(info);
+        self.say_ambiguous_names();
         for w in self.p.app_windows(pid) {
             if !self.by_handle.contains_key(&w.handle) {
                 self.adopt(w, true);
             }
+        }
+    }
+
+    /// A plain app name of the rules (`app_workspaces`, a rule's `app`)
+    /// that matches two running apps sends both to one workspace: said
+    /// in the log, once per name for the daemon's life (`tatami rule
+    /// list` says it too).
+    fn say_ambiguous_names(&mut self) {
+        let apps: Vec<(Option<&str>, &str)> = self
+            .apps
+            .values()
+            .map(|a| (a.info.bundle_id.as_deref(), a.info.name.as_str()))
+            .collect();
+        let found: Vec<(String, Vec<String>)> = self
+            .cfg
+            .ambiguous_app_names(&apps)
+            .into_iter()
+            .filter(|(n, _)| !self.ambiguous_said.iter().any(|s| s == n))
+            .map(|(n, hit)| (n.to_string(), hit))
+            .collect();
+        for (name, hit) in found {
+            tracing::warn!(
+                name = %name,
+                apps = %hit.join(", "),
+                "rules: this name matches more than one running app; all of them go to its workspace (a longer name picks one)"
+            );
+            self.ambiguous_said.push(name);
         }
     }
 
@@ -4595,17 +5005,19 @@ impl<P: Platform> Reactor<P> {
     /// says about its size while launching is not trusted (a window that
     /// floats is dead to the keys), and a size it insists on is learned
     /// from the frame writes.
-    /// What to do with a window: its kind, a rule's workspace, and
-    /// whether it floats on its own word rather than a rule's.
+    /// What to do with a window: its kind, a rule's workspace, whether
+    /// it floats on its own word rather than a rule's, and whether the
+    /// rule follows it (`follow`).
     fn classify(
         &self,
         info: &WindowInfo,
         app: &AppInfo,
-    ) -> Option<(WindowKind, Option<String>, bool)> {
+    ) -> Option<(WindowKind, Option<String>, bool, bool)> {
         if info.role != "AXWindow" {
             return None;
         }
         let rule = self.rule_for(app.bundle_id.as_deref(), &app.name, &info.title);
+        let rule = rule.as_deref();
         if rule.is_some_and(|r| r.ignore) {
             return None;
         }
@@ -4628,6 +5040,7 @@ impl<P: Platform> Reactor<P> {
             kind,
             rule.and_then(|r| r.workspace.clone()),
             on_word && kind == WindowKind::Floating,
+            rule.is_some_and(|r| r.follow),
         ))
     }
 
@@ -4636,20 +5049,22 @@ impl<P: Platform> Reactor<P> {
     /// caller lays out.
     fn adopt(&mut self, info: WindowInfo, fresh: bool) {
         let app = self.app_info(info.pid);
-        let Some((kind, rule_ws, on_word)) = self.classify(&info, &app) else {
+        let Some((kind, rule_ws, on_word, follow)) = self.classify(&info, &app) else {
             return;
         };
         let m = self.monitor_for_rect(&info.frame);
         // A rule's workspace takes the window, wherever it is, quietly:
-        // nothing is switched to it. A window that just appeared makes the
-        // workspace when no workspace has the name yet (on the monitor it
-        // opened on, kept); one a scan finds (a start, a hot swap) does
-        // not, and stays where it opened as if no rule had named one.
+        // nothing is switched to it unless the rule says `follow`. A
+        // window that just appeared makes the workspace when no workspace
+        // has the name yet (on the monitor it opened on, kept); one a scan
+        // finds (a start, a hot swap) does not, and stays where it opened
+        // as if no rule had named one.
         let rule_ws = rule_ws.and_then(|n| match self.model.find(&n) {
             Some(ws) => Some(ws),
             None if fresh => self.rule_ws_make(m, &n),
             None => None,
         });
+        let follow = follow && fresh && rule_ws.is_some() && !info.minimized;
         // One window each: a new tile gets a workspace of its own named
         // after its app, shown below. A float (a dialog, a rule's) stays
         // on the workspace in front, and a rule's workspace wins.
@@ -4725,6 +5140,18 @@ impl<P: Platform> Reactor<P> {
             let sw = self.model.switch(m, ws);
             self.apply_switch(sw, false);
         }
+        // A rule that follows its windows shows the rule's workspace, on
+        // the monitor it is on (it may have been moved to another).
+        if follow && self.enabled && !self.model.is_visible(ws) {
+            let to = self.ws_monitor(ws);
+            tracing::info!(
+                app = %self.wins[id].w.app_label(),
+                workspace = %self.ws_name(ws),
+                "rule: following the new window"
+            );
+            let sw = self.model.switch(to, ws);
+            self.apply_switch(sw, false);
+        }
         // A floating window parked by a daemon that was killed is still off
         // in a corner; tiled strays come back through the layout, floating
         // ones need pulling in by hand.
@@ -4741,7 +5168,8 @@ impl<P: Platform> Reactor<P> {
             }
         }
         let focus_now = self.pending_focus.take_if(|h| *h == handle).is_some()
-            || (fresh && self.visible_ws(self.focused_monitor) == Some(ws));
+            || (fresh && self.visible_ws(self.focused_monitor) == Some(ws))
+            || (follow && self.model.is_visible(ws));
         if fresh && focus_now && kind == WindowKind::Tiled && self.p.fullscreen_gives_way() {
             self.fullscreen_gives_way(ws, id);
         }
@@ -5147,6 +5575,20 @@ impl<P: Platform> Reactor<P> {
             self.set_away(id, |w| w.hidden = false);
         }
         if self.enabled && !self.model.is_visible(ws) {
+            // Away or settling: the session coming back activates apps
+            // and raises their windows on its own (Teams over Chrome), so
+            // the event is not the user reaching for the window. Nothing
+            // is switched and the focus is not taken; `put_back` restores
+            // what was focused.
+            if self.session_held() {
+                tracing::info!(
+                    app = %self.wins[id].w.app_label(),
+                    window = ?self.wins[id].w.handle,
+                    workspace = %self.ws_name(ws),
+                    "session: focus reached a hidden window while away or settling; not switching"
+                );
+                return;
+            }
             // A parked window of the app we just raised another window of:
             // the activation's side effect (the app's old key window
             // surfaces first), not the user. Re-assert what they asked
@@ -5206,6 +5648,19 @@ impl<P: Platform> Reactor<P> {
         self.focused_monitor = sw.focus_monitor;
         if focus {
             self.focus_ws(sw.target);
+        }
+        // A switch of ours while the session is held (a command, a follow
+        // rule; focus events switch nothing then) is wanted: what is put
+        // back when it settles is this, not what the lock found.
+        if self.before_away.is_some() {
+            let (shown, focused) = (self.shown_now(), self.focused);
+            if let Some(b) = self.before_away.as_mut() {
+                b.shown = shown;
+                b.focused_monitor = sw.focus_monitor;
+                if focus {
+                    b.focused = focused;
+                }
+            }
         }
         let workspace = self
             .visible_ws(sw.focus_monitor)

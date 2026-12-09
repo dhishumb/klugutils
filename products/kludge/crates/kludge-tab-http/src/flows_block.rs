@@ -18,8 +18,16 @@
 //! moves the flows saved as requests into Flows (`flows::adopt`: a
 //! store backup first) after a `y`, on a worker. `r` reads them again.
 //!
-//! State is per session (the tab); [`HttpTab::poll_flows`] re-reads when
-//! a flow or a collection was written anywhere in this process.
+//! `/` (8.14) narrows the rows as the providers block's `/` does
+//! (`side_block`: the same keys, the same head `- flows  (2 of 5)  /q`):
+//! any case, over a flow's name, collection and flow id (an id whose
+//! var name says secret is left out). The providers block and this one
+//! are drawn by the same `side_block` helpers.
+//!
+//! State is per session (the tab), the filter included;
+//! [`HttpTab::poll_flows`] re-reads when a flow or a collection was
+//! written anywhere in this process, keeping the filter and putting the
+//! cursor on a row that is still there.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -27,7 +35,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -36,6 +44,7 @@ use crate::entries::{self, Entry};
 use crate::flows;
 use crate::popup::{PickKind, Popup};
 use crate::profiles::SideView;
+use crate::side_block;
 use crate::{HttpTab, Pane, Prompt, StatusKind};
 
 /// Keys the block passes on to the tab (the area keys and globals), as
@@ -47,11 +56,17 @@ const PASS_KEYS: &str = "][}{xsSAHLECY'";
 pub(crate) struct FlowsState {
     /// The block folded (`Enter` / `m` on its head).
     pub(crate) folded: bool,
-    /// `Some(0)` = the head, `Some(i + 1)` = flow `i`; `None` = the tree or
-    /// the providers block has the cursor.
+    /// `Some(0)` = the head, `Some(i + 1)` = shown row `i`; `None` = the
+    /// tree or the providers block has the cursor.
     pub(crate) cursor: Option<usize>,
     /// Every flow, by collection then name.
     pub(crate) flows: Vec<Entry>,
+    /// Indexes into `flows` of the rows shown (the `/` filter's, 8.14).
+    pub(crate) shown: Vec<usize>,
+    /// The kept `/` filter (per session; a re-read keeps it).
+    pub(crate) filter: String,
+    /// The `/` filter being typed.
+    pub(crate) query: Option<String>,
     /// How many requests are flows saved as requests (`flows::adoptable`).
     pub(crate) adoptable: usize,
     /// `(entries, collections)` generations when read; `None` = not yet.
@@ -63,14 +78,38 @@ pub(crate) struct FlowsState {
 }
 
 impl FlowsState {
-    /// Rows the cursor moves over: the head, then (unfolded) each flow.
+    /// Rows the cursor moves over: the head, then (unfolded) each shown
+    /// flow.
     pub(crate) fn rows(&self) -> usize {
-        1 + if self.folded { 0 } else { self.flows.len() }
+        1 + if self.folded { 0 } else { self.shown.len() }
     }
 
     /// The flow on cursor row `at` (`at > 0`).
     fn at(&self, at: usize) -> Option<&Entry> {
-        at.checked_sub(1).and_then(|i| self.flows.get(i))
+        at.checked_sub(1)
+            .and_then(|i| self.shown.get(i))
+            .and_then(|&i| self.flows.get(i))
+    }
+
+    /// What the `/` filter matches in a flow: its name, its collection and
+    /// its flow id - never a value whose name says secret.
+    fn hay(e: &Entry) -> String {
+        let id = flows::flowid_var(e)
+            .filter(|(k, _)| !kludge_storage::is_secret_key(k))
+            .map_or("", |(_, v)| v);
+        format!("{} {} {id}", e.name, e.collection)
+    }
+
+    /// Recompute the shown rows and keep the cursor on a row (after a
+    /// re-read, a delete, an adopt or a filter key).
+    pub(crate) fn refilter(&mut self) {
+        let needle = side_block::needle(self.query.as_deref(), &self.filter);
+        self.shown = side_block::narrow(self.flows.iter().map(Self::hay), needle);
+        self.top = 0;
+        let last = self.rows() - 1;
+        if let Some(c) = self.cursor {
+            self.cursor = Some(c.min(last));
+        }
     }
 }
 
@@ -84,9 +123,25 @@ impl HttpTab {
         ));
         f.flows = entries::load_all(&*self.kv);
         f.adoptable = flows::adoptable(&*self.kv);
-        let last = f.rows() - 1;
-        if let Some(c) = f.cursor {
-            f.cursor = Some(c.min(last));
+        // The filter stays; the cursor lands on a row that is there.
+        let top = f.top;
+        f.refilter();
+        f.top = top;
+    }
+
+    /// Whether the Flows block's `/` filter is being typed (it owns every
+    /// key).
+    pub(crate) fn flows_typing(&self) -> bool {
+        self.flows.query.is_some()
+    }
+
+    /// A key while the Flows block's `/` filter is typed: text narrows,
+    /// `Enter` keeps, `Esc` clears (`side_block::query_key`, the providers
+    /// block's).
+    pub(crate) fn flows_query_key(&mut self, code: KeyCode) {
+        let f = &mut self.flows;
+        if side_block::query_key(&mut f.query, &mut f.filter, code) {
+            f.refilter();
         }
     }
 
@@ -197,6 +252,18 @@ impl HttpTab {
                 self.load_flows();
                 let n = self.flows.flows.len();
                 self.set_status(format!("flows: {n} in the store"), StatusKind::Info);
+            }
+            // The providers block's `/` (8.14): narrow the rows.
+            KeyCode::Char('/') => {
+                if self.flows.folded {
+                    self.set_status("flows: folded (m unfolds them)".into(), StatusKind::Info);
+                } else {
+                    self.flows.query = Some(self.flows.filter.clone());
+                }
+            }
+            KeyCode::Esc if !self.flows.filter.is_empty() => {
+                self.flows.filter.clear();
+                self.flows.refilter();
             }
             KeyCode::Enter | KeyCode::Char('l' | 'o') | KeyCode::Right if at > 0 => {
                 if let Some(e) = self.flows.at(at).cloned() {
@@ -383,8 +450,18 @@ impl HttpTab {
         else {
             return;
         };
-        self.flows.folded = false;
-        self.flows.cursor = Some(i + 1);
+        let f = &mut self.flows;
+        if !f.shown.contains(&i) {
+            // A filter hides the new flow: shown it is.
+            f.query = None;
+            f.filter.clear();
+            f.refilter();
+        }
+        let Some(row) = f.shown.iter().position(|&s| s == i) else {
+            return;
+        };
+        f.folded = false;
+        f.cursor = Some(row + 1);
         self.providers.cursor = None;
         self.side_view = SideView::Collections;
         self.focused = Pane::Sidebar;
@@ -398,25 +475,14 @@ impl HttpTab {
         }
         self.ensure_flows();
         let focused = self.focused == Pane::Sidebar;
-        let sel = |on: bool| {
-            if on && focused {
-                Style::default()
-                    .bg(Color::LightMagenta)
-                    .fg(Color::Black)
-                    .bold()
-            } else if on {
-                Style::default().bg(Color::DarkGray).fg(Color::Gray)
-            } else {
-                Style::default()
-            }
-        };
+        let sel = |on: bool| side_block::sel(focused, on);
         let cursor = self.flows.cursor;
         // The flows get at most a third of the sidebar; they scroll.
         let room = (area.height / 3).saturating_sub(1).max(1) as usize;
         let children = if self.flows.folded {
             0
         } else {
-            self.flows.flows.len().min(room)
+            self.flows.shown.len().min(room)
         };
         if let Some(c) = cursor.filter(|c| *c > 0) {
             let i = c - 1;
@@ -427,28 +493,36 @@ impl HttpTab {
             }
         }
         let f = &self.flows;
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = side_block::dim();
         let mut lines = Vec::with_capacity(2 + children);
-        let mut head = vec![Span::styled(
-            if f.folded { "+ flows" } else { "- flows" },
+        let mut head = vec![side_block::head_label(
+            "flows",
+            !f.folded,
             sel(cursor == Some(0)).fg(Color::LightYellow),
         )];
         if f.flows.is_empty() {
             head.push(Span::styled("  (none: I imports a flow's curl)", dim));
-        } else {
+        } else if f.folded {
             head.push(Span::styled(format!("  ({})", f.flows.len()), dim));
+        } else {
+            head.extend(side_block::count_spans(
+                f.shown.len(),
+                f.flows.len(),
+                f.query.as_deref(),
+                &f.filter,
+            ));
         }
         if f.adopting.is_some() {
             head.push(Span::styled("  moving...", dim));
         }
         lines.push(Line::from(head));
-        for (row, e) in f.flows.iter().enumerate().skip(f.top).take(children) {
-            let style = sel(cursor == Some(row + 1));
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(e.name.clone(), style.fg(Color::LightGreen)),
-                Span::styled(format!("  {}", e.collection), dim),
-            ]));
+        let rows = f.shown.iter().enumerate().skip(f.top).take(children);
+        for (row, e) in rows.filter_map(|(row, &i)| f.flows.get(i).map(|e| (row, e))) {
+            lines.push(side_block::row(
+                &e.name,
+                Some(&e.collection),
+                sel(cursor == Some(row + 1)),
+            ));
         }
         if f.adoptable > 0 {
             // Two short lines: the sidebar is narrow.
@@ -465,6 +539,9 @@ impl HttpTab {
         }
         let h = (lines.len() as u16).min(area.height);
         let block = Rect { height: h, ..area };
+        if self.flows.query.is_some() {
+            kludge_tab_api::place_cursor_at_mark(frame, block, &lines, false);
+        }
         frame.render_widget(Paragraph::new(lines), block);
         Rect {
             y: area.y + h,
@@ -476,7 +553,8 @@ impl HttpTab {
     /// The glyph guard's Flows states (kludge-core), in memory only:
     /// `list` (two flows, one request saved as a flow, the cursor on the
     /// first), `delete` (its delete question), `adopt` (the move
-    /// question), `target` (the two-target picker).
+    /// question), `target` (the two-target picker), `filter` (`/night`
+    /// being typed: one of two shown).
     pub fn show_flows_sample(&mut self, which: &str) {
         let flow = |c: &str, n: &str| {
             let mut e = Entry::new(c, n);
@@ -498,6 +576,10 @@ impl HttpTab {
             cursor: Some(1),
             ..FlowsState::default()
         };
+        if which == "filter" {
+            self.flows.query = Some("night".into());
+        }
+        self.flows.refilter();
         self.prompt = None;
         self.popup = None;
         self.focused = Pane::Sidebar;

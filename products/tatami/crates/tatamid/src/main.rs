@@ -1049,6 +1049,21 @@ impl Daemon {
                 Outcome::Info(cmd) => {
                     self.run_info(tatami_config::legacy::fallback("info", &cmd).unwrap_or(cmd))
                 }
+                // `ctrl+p` on the overview: written as `tatami rule add`
+                // writes it (comments kept, the file checked before and
+                // after, replaced atomically), then reloaded. A refusal
+                // leaves the file alone and is said in the menu bar.
+                Outcome::Rule(spec) => match tatami_config::rules::add(&self.config_path, &spec) {
+                    Ok(msg) => {
+                        tracing::info!("rule saved: {msg}");
+                        self.want_reload = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("rule for {} not saved: {e}", spec.app);
+                        self.reactor
+                            .flash(format!("rule not saved: {e}"), now, CONFIG_FLASH_FOR);
+                    }
+                },
                 Outcome::MonitorNames(names) => {
                     let path = tatami_state::monitor_names_path();
                     if let Err(e) = tatami_state::save_monitor_names(&path, &names) {

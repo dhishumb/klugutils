@@ -161,6 +161,25 @@ pub enum KeyDisposition {
     Swallow,
 }
 
+/// One of the session's comings and goings (`PlatformEvent::Session`).
+/// Each "gone" has its "back"; a "back" also ends what it cannot outlast
+/// (the screen unlocked means the displays and the Mac are awake).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// `com.apple.screenIsLocked`.
+    Locked,
+    /// `com.apple.screenIsUnlocked`.
+    Unlocked,
+    /// `NSWorkspaceWillSleepNotification`.
+    Sleep,
+    /// `NSWorkspaceDidWakeNotification`.
+    Wake,
+    /// `NSWorkspaceScreensDidSleepNotification`.
+    ScreensSleep,
+    /// `NSWorkspaceScreensDidWakeNotification`.
+    ScreensWake,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlatformEvent {
     AppLaunched(AppInfo),
@@ -175,6 +194,10 @@ pub enum PlatformEvent {
     TitleChanged(WindowHandle, String),
     /// Monitors added, removed or rearranged; call `Platform::screens`.
     ScreensChanged,
+    /// The screen locked or unlocked, the Mac slept or woke, the displays
+    /// slept or woke (macOS). Around these, macOS reports screens and
+    /// focus it does not mean; the reactor holds both until it settles.
+    Session(SessionEvent),
     /// Accessibility trust was granted (or lost).
     TrustChanged(bool),
     /// The user picked a menu item (or another platform UI) that maps to a
@@ -197,6 +220,7 @@ impl PlatformEvent {
             PlatformEvent::WindowMinimized(..) => "window-minimized",
             PlatformEvent::TitleChanged(..) => "title-changed",
             PlatformEvent::ScreensChanged => "screens-changed",
+            PlatformEvent::Session(_) => "session",
             PlatformEvent::TrustChanged(_) => "trust-changed",
             PlatformEvent::Command(_) => "command",
         }
@@ -447,5 +471,12 @@ pub trait Platform {
     /// table, which is also what the fake speaks.
     fn keyname(&self, keycode: u16) -> Option<tatami_keymap::KeyName> {
         tatami_keymap::keycode::mac::keyname_from_keycode(keycode)
+    }
+    /// Whether the screen is locked now, asked of the system rather than
+    /// learned from a notification; `None` when it cannot say. Only a
+    /// check that a missed unlock has not left the reactor holding for
+    /// good (`Reactor::session_poll`). X11: `None`.
+    fn screen_locked(&self) -> Option<bool> {
+        None
     }
 }

@@ -28,6 +28,7 @@ pub(crate) const HTTP_TABLES: &[&HelpTable] = &[
     &PROVIDERS,
     &PROVIDERS_FILTER,
     &FLOWS,
+    &FLOWS_FILTER,
     &FLOW_TARGET_PICKER,
     &PROFILES_LIST,
     &PROFILES_GRID,
@@ -433,8 +434,8 @@ pub(crate) const PROVIDERS: HelpTable = HelpTable {
         ),
         (
             "m / Enter",
-            "list / collapse",
-            "On the providers row: list the providers from Valkey ([http.providers]), or collapse the list",
+            "list / fold",
+            "On the providers head: list the providers from Valkey ([http.providers]), or collapse the list (the head then reads + providers)",
         ),
         (
             "Enter / l / o",
@@ -444,7 +445,7 @@ pub(crate) const PROVIDERS: HelpTable = HelpTable {
         (
             "s",
             "save entry",
-            "Save the runprovider request's current body (and its own security_context header, if it sets one) as this provider's entry: [x]. Without one, security_context comes from [http.providers]",
+            "Save the runprovider request's current body (and its own security_context header, if it sets one) as this provider's entry: saved beside its name. Without one, security_context comes from [http.providers]",
         ),
         (
             "d",
@@ -496,8 +497,37 @@ pub(crate) const FLOWS: HelpTable = HelpTable {
             "move into Flows",
             "Requests saved with a flow id typed in (executeFlow/<id>) become flows named after the id: a store backup first, each request deleted once its flow reads back (y asks first)",
         ),
-        ("r / R", "read again", "Read the flows from the store again"),
+        (
+            "/",
+            "filter",
+            "Narrow the flow rows by name, collection or flow id (any case); the head reads (2 of 5); Enter keeps the filter, Esc clears it",
+        ),
+        (
+            "r / R",
+            "read again",
+            "Read the flows from the store again; the filter stays",
+        ),
+        ("Esc", "clear filter", "Clear a kept filter"),
         ("] / [", "area", "Leave the sidebar"),
+    ],
+};
+
+/// The Flows block's `/` filter being typed (8.14).
+pub(crate) const FLOWS_FILTER: HelpTable = HelpTable {
+    title: "HTTP - flows filter (/)",
+    here: "Here: flows filter",
+    keys: &[
+        (
+            "type",
+            "narrow",
+            "Narrow the flow rows by name, collection or flow id (any case); Backspace erases",
+        ),
+        (
+            "Enter",
+            "keep",
+            "Keep the filter and give the keys back to the list",
+        ),
+        ("Esc", "clear", "Clear the filter"),
     ],
 };
 
@@ -1588,6 +1618,9 @@ impl HttpTab {
         }
         if self.providers_typing() {
             return &PROVIDERS_FILTER;
+        }
+        if self.flows_typing() {
+            return &FLOWS_FILTER;
         }
         if let Some(p) = &self.popup {
             return match p {

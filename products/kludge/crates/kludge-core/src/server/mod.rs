@@ -18,6 +18,8 @@
 
 mod accept_backoff;
 pub mod session;
+#[cfg(test)]
+mod ws_list_tests;
 
 use std::collections::HashMap;
 use std::io;

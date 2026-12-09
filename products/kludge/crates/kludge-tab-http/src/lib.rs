@@ -140,6 +140,7 @@ mod resp_tools;
 mod response;
 mod runner;
 mod scripts;
+mod side_block;
 mod stream;
 mod tabs;
 #[cfg(test)]
@@ -1377,7 +1378,7 @@ pub struct HttpTab {
     tree: TreeState,
     /// The collection-vars grid under the tree.
     coll_vars: Option<coll_vars::CollVars>,
-    /// The sidebar's providers checkbox and list (`[http.providers]`).
+    /// The sidebar's providers block (`[http.providers]`).
     providers: providers::ProvidersState,
     /// The sidebar's Flows block (8.9, `flows_block.rs`).
     flows: flows_block::FlowsState,
@@ -2802,6 +2803,10 @@ impl HttpTab {
 
         if self.providers_typing() {
             self.providers_query_key(key.code);
+            return;
+        }
+        if self.flows_typing() {
+            self.flows_query_key(key.code);
             return;
         }
 
@@ -5518,6 +5523,7 @@ impl Tab for HttpTab {
             || self.resp_captures()
             || self.prompt.is_some()
             || self.providers_typing()
+            || self.flows_typing()
             || self.tree.captures()
             || self.coll_vars_capture()
             || self.prof_raw.is_some()
@@ -5540,6 +5546,7 @@ impl Tab for HttpTab {
             || self.body_edit.is_some()
             || self.prompt.is_some()
             || self.providers_typing()
+            || self.flows_typing()
             || self.history_open
             || self.tree.captures()
             || self.coll_vars_capture()
@@ -5835,6 +5842,12 @@ impl Tab for HttpTab {
             if let Some(q) = self.providers.query.as_mut() {
                 q.push_str(&kludge_tab_api::paste_line(text));
                 self.providers.refilter();
+                return;
+            }
+            // The Flows block's `/` filter being typed.
+            if let Some(q) = self.flows.query.as_mut() {
+                q.push_str(&kludge_tab_api::paste_line(text));
+                self.flows.refilter();
                 return;
             }
             // The name prompts (new request / collection / env).

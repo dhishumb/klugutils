@@ -46,6 +46,11 @@ pub struct Picker {
     pub query: String,
     pub selected: usize,
     filtered: Vec<usize>,
+    /// Rows drawn dim (`items` indexes): the workspace list's rows that
+    /// are not the open debug set's.
+    dimmed: Vec<bool>,
+    /// What `Enter` does, in the footer (`jump`, `switch`).
+    verb: &'static str,
 }
 
 /// `query` as a case-insensitive subsequence of `hay`.
@@ -67,9 +72,36 @@ impl Picker {
             query: String::new(),
             selected: 0,
             filtered: Vec::new(),
+            dimmed: Vec::new(),
+            verb: "jump",
         };
         p.refilter();
         p
+    }
+
+    /// The footer's word for `Enter` (default `jump`).
+    #[must_use]
+    pub fn with_verb(mut self, verb: &'static str) -> Self {
+        self.verb = verb;
+        self
+    }
+
+    /// Draw the rows at `rows` (indexes into `items`) dim.
+    #[must_use]
+    pub fn with_dimmed(mut self, rows: impl IntoIterator<Item = usize>) -> Self {
+        self.dimmed = vec![false; self.items.len()];
+        for i in rows {
+            if let Some(d) = self.dimmed.get_mut(i) {
+                *d = true;
+            }
+        }
+        self
+    }
+
+    /// Is row `i` of `items` drawn dim?
+    #[must_use]
+    pub fn is_dimmed(&self, i: usize) -> bool {
+        self.dimmed.get(i).copied().unwrap_or(false)
     }
 
     fn refilter(&mut self) {
@@ -89,6 +121,7 @@ impl Picker {
     }
 
     /// The rows shown, after the filter.
+    #[cfg(test)]
     #[must_use]
     pub fn visible(&self) -> Vec<&PickItem> {
         self.filtered.iter().map(|&i| &self.items[i]).collect()
@@ -177,14 +210,20 @@ impl Picker {
         kludge_tab_api::place_cursor(frame, rows[0], rows[0].x + qw, rows[0].y);
         let width = rows[1].width as usize;
         let items: Vec<ListItem> = self
-            .visible()
-            .into_iter()
-            .map(|it| {
+            .filtered
+            .iter()
+            .map(|&i| {
+                let it = &self.items[i];
                 let label = ascii_clip(&it.label, width.saturating_sub(2));
                 let room = width.saturating_sub(label.chars().count() + 3);
                 let detail = ascii_clip(&it.detail, room);
+                let label_style = if self.is_dimmed(i) {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
                 ListItem::new(Line::from(vec![
-                    Span::raw(label),
+                    Span::styled(label, label_style),
                     Span::raw("  "),
                     Span::styled(detail, Style::default().fg(Color::DarkGray)),
                 ]))
@@ -210,7 +249,7 @@ impl Picker {
         }
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "type filter  Up/Down move  Enter jump  Esc close",
+                format!("type filter  Up/Down move  Enter {}  Esc close", self.verb),
                 Style::default().fg(Color::DarkGray),
             )),
             rows[2],

@@ -16,7 +16,9 @@ What it does differently from AeroSpace:
   name on the `alt+o` overview or in Pluck (there are no `alt+1`…`9`);
   `alt+shift+m` sends a window to one by name, making it when the name is
   new. A rule can tie an app to a workspace: every Chrome window into
-  `web` (made by the first), quietly. On the laptop's screen alone every
+  `web` (made by the first), quietly, or just `app_workspaces = ["zoom",
+  "chrome"]`; `tatami rule add zoom` writes one, and `ctrl+p` in
+  `alt+o` pins the highlighted window's app. On the laptop's screen alone every
   new window gets a workspace of its own, named after its app. AeroSpace's
   shared pool is one config line away.
 - **plyterm-style keys.** The chord you press is the prefix. One-press
@@ -125,10 +127,10 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+shift+e` | the whole container: horizontal ↔ vertical |
 | `alt+a` | accordion: horizontal ↔ vertical |
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: tall master on the left / wide master on top |
-| `alt+/` | the key help: the basics and one line per mode; typing searches every key, `Esc` closes |
+| `alt+/` | the key help, laid out as the `?` list in `alt+o`: plain headings, a key and what it does on each row, one line per mode; typing searches every key, `Esc` closes |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
-| `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `ctrl+n` new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete (empty) (`+` `=` `-` too); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name; `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
-| `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `c` new, `r` rename, `d` delete (empty), `s` spread: each window its own workspace |
+| `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `ctrl+n` new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete (empty) (`+` `=` `-` too); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name, `ctrl+p` always opens its app on this workspace (writes a rule); `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
+| `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `←↓↑→` move it to the monitor that way, `c` new, `r` rename, `d` delete (empty), `s` spread: each window its own workspace |
 | `alt+m` | **move** (sticky): `hjkl` move, `HJKL` move to monitor, `n` swap next |
 | `alt+r` | **resize** (sticky): `h`/`l` width, `j`/`k` height, `-`/`+` smart, `=` balance |
 | `alt+s` | **service**: `r` reload config, `f` flatten, `c` save a profile, `e` enable toggle, `b` balance, `u` hot-swap to the installed build, `q` quit |
@@ -167,6 +169,7 @@ accordion_padding = 30
 model = "per-monitor"          # one workspace per monitor to start with; or "shared" (AeroSpace semantics)
 names = []                     # what tatami calls workspaces it makes itself; else the lowest free number
 persistent = []                # kept when empty, like one you made or named
+app_workspaces = []            # ["zoom", "chrome"]: each app's windows on a workspace of its name
 
 [restore]
 enabled = true
@@ -186,8 +189,9 @@ app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digita
 float = true                   # or ignore = true
 
 [[rules]]
-app_id = "com.google.Chrome"   # macOS bundle id; on Linux the WM_CLASS class ("Google-chrome")
-workspace = "web"              # every new window goes to the workspace called web, quietly; none: it stays put
+app = "chrome"                 # the app's name in plain words; or app_id = "com.google.Chrome" (Linux: "Google-chrome")
+workspace = "web"              # every new window goes to web, quietly; the first one makes it
+follow = true                  # and takes you there
 
 [keys]
 preset = "tatami"              # built-in, or ~/.config/tatami/keymaps/<name>.toml
@@ -214,6 +218,10 @@ Names follow AeroSpace. Plus:
 - `tatami rename-monitor [[monitor] name]`: a name of your own for a
   monitor (number, uuid or name to pick it; `""` gives its own back),
   kept across restarts and replugging
+- `tatami rule add <app> [--workspace <name>] [--follow]`, `rule list`,
+  `rule remove <app>`: where an app's new windows open, written into
+  `config.toml` with its comments kept (never over a config that does
+  not parse); `rule list` names the running apps each rule matches
 
 - `tatami profile save [name]` / `restore <name>` / `list` / `delete <name>`
   (the menu's Profiles section; the automatic ones are `auto/<time>`)

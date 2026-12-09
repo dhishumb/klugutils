@@ -1,4 +1,4 @@
-//! Tests for the providers checkbox (`providers.rs`), over the in-memory
+//! Tests for the providers block (`providers.rs`), over the in-memory
 //! `MockValkeyReader`.
 
 use std::sync::Arc;
@@ -293,7 +293,7 @@ fn unconfigured_or_without_the_cloud_addon_the_row_is_inert() {
     let mut t = tab(&rt, kv.clone(), Some(m.clone()), ProvidersConfig::default());
     let sc = screen(&mut t, 260, 30);
     assert!(
-        sc.contains("[ ] providers (set [http.providers] valkey, prefix)"),
+        sc.contains("+ providers  (set [http.providers] valkey, prefix)"),
         "{sc}"
     );
     up_to_providers(&mut t);
@@ -310,7 +310,7 @@ fn unconfigured_or_without_the_cloud_addon_the_row_is_inert() {
     // The slim build (no Cloud addon): no reader.
     let mut t = tab(&rt, kv, None, cfg());
     let sc = screen(&mut t, 260, 30);
-    assert!(sc.contains("[ ] providers (needs the Cloud addon)"), "{sc}");
+    assert!(sc.contains("+ providers  (needs the Cloud addon)"), "{sc}");
     up_to_providers(&mut t);
     keys(&mut t, "m");
     assert!(!t.providers.on && status(&t).contains("Cloud addon"));
@@ -376,7 +376,7 @@ fn enter_fills_the_runprovider_request_in_front_in_place() {
             .any(|v| v.key == "security_context" && v.value == "{\"user\":\"ctx-1\"}")
     );
     assert!(
-        screen(&mut t, 120, 30).contains("[ ] getMarketMovers"),
+        !screen(&mut t, 120, 30).contains("getMarketMovers  saved"),
         "no entry until s"
     );
 
@@ -519,7 +519,7 @@ fn s_saves_the_entry_enter_fills_from_it_and_d_deletes_it() {
     assert!(e.saved_at > 0);
     let sc = screen(&mut t, 120, 30);
     assert!(
-        row_of(&sc, "getMarketMovers").contains("[x] getMarketMovers"),
+        row_of(&sc, "getMarketMovers").contains("getMarketMovers  saved"),
         "{sc}"
     );
     // Another provider (no entry: its schema) fills the request.
@@ -572,7 +572,7 @@ fn s_saves_the_entry_enter_fills_from_it_and_d_deletes_it() {
     assert_eq!(status(&t), "provider getMarketMovers: entry deleted");
     let sc = screen(&mut t, 120, 30);
     assert!(
-        row_of(&sc, "getMarketMovers").contains("[ ] getMarketMovers"),
+        !row_of(&sc, "getMarketMovers").contains("getMarketMovers  saved"),
         "{sc}"
     );
     // `d` without an entry says so.
@@ -604,7 +604,7 @@ fn slash_filters_the_provider_rows() {
     keys(&mut t, "VA");
     assert_eq!(t.providers.shown.len(), 2);
     let sc = screen(&mut t, 120, 30);
-    assert!(sc.contains("[x] providers  2 of 3  /VA"), "{sc}");
+    assert!(sc.contains("- providers  (2 of 3)  /VA"), "{sc}");
     assert!(!sc.contains("getMarketMovers"), "{sc}");
     // `q`, digits, `j` are text while typing.
     keys(&mut t, "q\x08");
@@ -628,7 +628,7 @@ fn slash_filters_the_provider_rows() {
         ("VA", 2)
     );
     let sc = screen(&mut t, 120, 30);
-    assert!(sc.contains("[x] providers  2 of 3  /VA"), "{sc}");
+    assert!(sc.contains("- providers  (2 of 3)  /VA"), "{sc}");
     // Enter on a shown row fills that provider.
     keys(&mut t, "\n");
     drain(&mut t);
@@ -636,11 +636,11 @@ fn slash_filters_the_provider_rows() {
     // `/` again starts from the kept filter; Esc clears it.
     keys(&mut t, "/x");
     assert_eq!(t.providers.shown.len(), 0);
-    assert!(screen(&mut t, 120, 30).contains("[x] providers  0 of 3  /VAx"));
+    assert!(screen(&mut t, 120, 30).contains("- providers  (0 of 3)  /VAx"));
     keys(&mut t, "\x1b");
     assert!(t.providers.query.is_none() && t.providers.filter.is_empty());
     assert_eq!(t.providers.shown.len(), 3);
-    assert!(screen(&mut t, 120, 30).contains("[x] providers  (3)"));
+    assert!(screen(&mut t, 120, 30).contains("- providers  (3)"));
     // Esc on the block clears a kept filter (the block keeps the cursor).
     keys(&mut t, "G/rep\n");
     assert_eq!(t.providers.shown.len(), 1);
@@ -680,15 +680,15 @@ fn m_lists_once_with_entry_marks_and_r_lists_again() {
     assert_eq!(status(&t), format!("providers: 3 under {PREFIX}"));
     let sc = screen(&mut t, 120, 30);
     assert!(
-        row_of(&sc, "providers  (3)").contains("[x] providers"),
+        row_of(&sc, "providers  (3)").contains("- providers"),
         "{sc}"
     );
     assert!(
-        row_of(&sc, "AddressValidation").contains("[x] AddressValidation"),
+        row_of(&sc, "AddressValidation").contains("AddressValidation  saved"),
         "{sc}"
     );
     assert!(
-        row_of(&sc, "getMarketMovers").contains("[ ] getMarketMovers"),
+        !row_of(&sc, "getMarketMovers").contains("getMarketMovers  saved"),
         "{sc}"
     );
     // The tree's own rows are still below.
@@ -712,7 +712,7 @@ fn m_lists_once_with_entry_marks_and_r_lists_again() {
     keys(&mut t, "r");
     drain(&mut t);
     assert_eq!(m.calls(), vec![format!("SCAN dev-cache {PREFIX}*")]);
-    assert!(screen(&mut t, 120, 30).contains("[x] RepAvailability"));
+    assert!(screen(&mut t, 120, 30).contains("RepAvailability  saved"));
     // An old row with defaults only loads.
     kv.put(TREE_PROVIDERS, b"Old", br#"{"body": "{}"}"#)
         .unwrap();
@@ -724,7 +724,7 @@ fn m_lists_once_with_entry_marks_and_r_lists_again() {
     assert!(!t.providers.on);
     let sc = screen(&mut t, 120, 30);
     assert!(
-        !sc.contains("getMarketMovers") && sc.contains("[ ] providers"),
+        !sc.contains("getMarketMovers") && sc.contains("+ providers"),
         "{sc}"
     );
     keys(&mut t, "j");
@@ -995,7 +995,7 @@ fn only_valkey_and_prefix_are_required() {
     let mut t = tab(&rt, kv.clone(), Some(m.clone()), p);
     let sc = screen(&mut t, 260, 30);
     assert!(
-        sc.contains("[ ] providers (set [http.providers] prefix)"),
+        sc.contains("+ providers  (set [http.providers] prefix)"),
         "{sc}"
     );
     let mut t = tab(&rt, kv, Some(m.clone()), cfg());
@@ -1009,7 +1009,7 @@ fn only_valkey_and_prefix_are_required() {
 /// 8.4: `store_provider_entry` (`kludge http providers save`) writes the
 /// row `s` writes - the body as given, `{{KEY}}` kept, no header for a new
 /// entry -, a replace keeps the old entry's header and says so, and an
-/// open tab shows the `[x]` on its next poll, no `r`.
+/// open tab shows `saved` on its next poll, no `r`.
 #[test]
 fn a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll() {
     let rt = rt();
@@ -1020,7 +1020,7 @@ fn a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll() {
     listed(&mut t);
     let sc = screen(&mut t, 120, 30);
     assert!(
-        !row_of(&sc, "getMarketMovers").contains("[x]"),
+        !row_of(&sc, "getMarketMovers").contains("getMarketMovers  saved"),
         "{sc}"
     );
     let body = r#"{"input": {"token": "{{API_TOKEN}}"}}"#;
@@ -1046,7 +1046,7 @@ fn a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll() {
     assert!(t.poll_providers(), "the poll re-reads and asks for a draw");
     let sc = screen(&mut t, 120, 30);
     assert!(
-        row_of(&sc, "getMarketMovers").contains("[x] getMarketMovers"),
+        row_of(&sc, "getMarketMovers").contains("getMarketMovers  saved"),
         "{sc}"
     );
     // No "nothing new" check: the generation is one counter per process,
@@ -1068,5 +1068,106 @@ fn a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll() {
     assert_eq!(
         (e.body.as_str(), e.header.as_deref()),
         ("{}", Some("{\"user\":\"me\"}"))
+    );
+}
+
+/// The block's head row on screen (260 wide: the sidebar holds a long
+/// note whole).
+fn head_of(t: &mut HttpTab) -> String {
+    let sc = screen(t, 260, 30);
+    row_of(&sc, " providers").to_string()
+}
+
+/// 8.14: every state of the block, drawn as the Flows block is: off
+/// `+ providers`, listing, listed `- providers  (3)` with `saved` beside
+/// a provider with an entry, filtered `(2 of 3)  /q`, empty, a failed
+/// listing, unconfigured - and the key behaviour unchanged (`m` toggles
+/// on the head).
+#[test]
+fn every_state_draws_like_the_flows_block() {
+    let rt = rt();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let m = mock();
+    let mut t = tab(&rt, kv.clone(), Some(m.clone()), cfg());
+    // Off: the folded head alone.
+    let head = head_of(&mut t);
+    assert!(
+        head.contains("+ providers ") && !head.contains("("),
+        "{head}"
+    );
+    // Listing (the reply not merged yet).
+    up_to_providers(&mut t);
+    keys(&mut t, "m");
+    assert!(head_of(&mut t).contains("- providers  listing..."));
+    drain(&mut t);
+    // Listed: the count; `saved` only beside an entry.
+    assert!(head_of(&mut t).contains("- providers  (3)"));
+    store_provider_entry(&*kv, "RepAvailability", "{}").unwrap();
+    t.poll_providers();
+    let sc = screen(&mut t, 260, 30);
+    assert!(
+        row_of(&sc, "RepAvailability").contains("  RepAvailability  saved"),
+        "{sc}"
+    );
+    assert!(
+        row_of(&sc, "AddressValidation").contains("  AddressValidation "),
+        "{sc}"
+    );
+    assert!(
+        !row_of(&sc, "AddressValidation").contains("AddressValidation  saved"),
+        "{sc}"
+    );
+    assert!(
+        !sc.contains("[x]") && !sc.contains("[ ]"),
+        "no checkbox left: {sc}"
+    );
+    // Filtered: typed, then kept.
+    keys(&mut t, "/va");
+    assert!(head_of(&mut t).contains("- providers  (2 of 3)  /va"));
+    keys(&mut t, "\n");
+    assert!(head_of(&mut t).contains("- providers  (2 of 3)  /va"));
+    keys(&mut t, "\x1b");
+    assert!(head_of(&mut t).contains("- providers  (3)"));
+    // `m` on the head folds it again.
+    keys(&mut t, "gm");
+    assert!(!t.providers.on);
+    assert!(!head_of(&mut t).contains("(3)"));
+
+    // Empty: nothing under the prefix.
+    let empty = Arc::new(MockValkeyReader::new());
+    let mut t = tab(&rt, kv.clone(), Some(empty), cfg());
+    up_to_providers(&mut t);
+    keys(&mut t, "m");
+    drain(&mut t);
+    let head = head_of(&mut t);
+    assert!(
+        head.contains(&format!("- providers  (none under {PREFIX})")),
+        "{head}"
+    );
+
+    // A failed listing: the status line says why, the head says so.
+    let failing = mock();
+    failing.fail_with(Some("connection refused"));
+    let mut t = tab(&rt, kv.clone(), Some(failing.clone()), cfg());
+    up_to_providers(&mut t);
+    keys(&mut t, "m");
+    drain(&mut t);
+    assert!(status(&t).contains("connection refused"), "{}", status(&t));
+    let head = head_of(&mut t);
+    assert!(
+        head.contains("- providers  (the listing failed: r lists again)"),
+        "{head}"
+    );
+    failing.fail_with(None);
+    keys(&mut t, "r");
+    drain(&mut t);
+    assert!(head_of(&mut t).contains("- providers  (3)"));
+
+    // Unconfigured: folded, the reason beside it.
+    let mut t = tab(&rt, kv, Some(m), ProvidersConfig::default());
+    let head = head_of(&mut t);
+    assert!(
+        head.contains("+ providers  (set [http.providers] valkey, prefix)"),
+        "{head}"
     );
 }

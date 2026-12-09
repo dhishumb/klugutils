@@ -1,23 +1,27 @@
-//! The sidebar's providers checkbox (`[http.providers]`): provider names
+//! The sidebar's providers block (`[http.providers]`): provider names
 //! read from Valkey; `Enter` on one fills the body of the one
 //! `runprovider` request in place.
 //!
 //! ```text
 //! +- Collections | Profiles --------+
-//! | [x] providers  2 of 3  /add     |
-//! |   [x] AddressValidation         |
-//! |   [ ] getMarketMovers           |
-//! | + api  (4)                      |
+//! | - providers  (2 of 3)  /add     |
+//! |   AddressValidation  saved      |
+//! |   RepAvailability               |
+//! | - flows  (3)                    |
 //! ```
 //!
-//! The block sits above the collections tree with a cursor of its own
-//! (`ProvidersState::cursor`; `None` = the tree has it): `k` on the tree's
-//! first row goes up into it, `j` past its last row comes back. `m` /
-//! `Enter` on the providers row toggles it; on lists the keys
-//! (`SCAN <prefix>*` through the session's [`ValkeyReader`]), one child row
-//! per provider name (the text after the prefix up to the next `:` or
-//! `/`), marked `[x]` when the provider has a saved entry
-//! (`http/providers`). `r` lists again; `/` narrows the rows.
+//! The block sits above the Flows block and the collections tree with a
+//! cursor of its own (`ProvidersState::cursor`; `None` = the tree or the
+//! Flows block has it): `k` on the Flows head goes up into it, `j` past
+//! its last row goes down to the Flows head. It is drawn as the Flows
+//! block is (8.14, `side_block`): `+ providers` while off (its state is
+//! still `ProvidersState::on`), `- providers  (N)` on. `m` / `Enter` on
+//! the head turns it on or off; on lists the keys (`SCAN <prefix>*`
+//! through the session's [`ValkeyReader`]), one child row per provider
+//! name (the text after the prefix up to the next `:` or `/`), `saved`
+//! beside it when the provider has a saved entry (`http/providers`). `r`
+//! lists again; `/` narrows the rows (`side_block`'s filter, shared with
+//! the Flows block).
 //!
 //! **The target** is the one runprovider request (`provider_target`): the
 //! request tab in front when its URL's last path segment is `runprovider`,
@@ -56,12 +60,13 @@ use kludge_tab_api::valkey::{Reply, ValkeyReader};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
     widgets::Paragraph,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::side_block;
 use crate::{BodyKind, HttpTab, KvPair, Pane, Prompt, SidebarRef, StatusKind};
 
 use schema::Json;
@@ -263,7 +268,7 @@ pub(crate) fn read_schema_blocking(
 /// The providers block's per-session state.
 #[derive(Default)]
 pub(crate) struct ProvidersState {
-    /// The checkbox.
+    /// Listed (`- providers`) or folded (`+ providers`).
     pub(crate) on: bool,
     /// `Some(0)` = the providers row, `Some(i + 1)` = shown row `i`;
     /// `None` = the collections tree has the cursor.
@@ -283,6 +288,9 @@ pub(crate) struct ProvidersState {
     pub(crate) cfg: ProvidersConfig,
     pub(crate) reader: Option<Arc<dyn ValkeyReader>>,
     listing: Option<Reply<Vec<String>>>,
+    /// The last listing failed (its error went to the status line; the
+    /// head says so while no names are listed).
+    failed: bool,
     reading: Option<SchemaRead>,
     /// The first child row drawn (scrolling).
     top: usize,
@@ -297,7 +305,7 @@ impl ProvidersState {
 
     /// What narrows the rows: the query being typed, else the kept filter.
     fn needle(&self) -> &str {
-        self.query.as_deref().unwrap_or(&self.filter)
+        side_block::needle(self.query.as_deref(), &self.filter)
     }
 
     /// The name on shown row `i`.
@@ -311,14 +319,7 @@ impl ProvidersState {
     /// Recompute the shown rows (case-insensitive substring) and keep the
     /// cursor on a row.
     pub(crate) fn refilter(&mut self) {
-        let needle = self.needle().to_lowercase();
-        self.shown = self
-            .names
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| needle.is_empty() || n.to_lowercase().contains(&needle))
-            .map(|(i, _)| i)
-            .collect();
+        self.shown = side_block::narrow(&self.names, self.needle());
         self.top = 0;
         let last = self.rows() - 1;
         if let Some(c) = self.cursor {
@@ -740,7 +741,7 @@ impl HttpTab {
         }
     }
 
-    /// Why the checkbox can't work, if it can't.
+    /// Why the block can't list, if it can't.
     fn providers_unavailable(&self) -> Option<String> {
         if self.providers.reader.is_none() {
             return Some("needs the Cloud addon".into());
@@ -839,6 +840,7 @@ impl HttpTab {
         let conn = cfg.valkey.trim().to_string();
         reader.set_profile(&self.app_profile);
         self.providers.listing = Some(reader.scan(&conn, &pattern));
+        self.providers.failed = false;
         self.set_status(
             format!("providers: listing {pattern} on {}...", conn_label(&conn)),
             StatusKind::Info,
@@ -1029,24 +1031,9 @@ impl HttpTab {
     /// `Esc` clears.
     pub(crate) fn providers_query_key(&mut self, code: KeyCode) {
         let p = &mut self.providers;
-        let Some(q) = p.query.as_mut() else {
-            return;
-        };
-        match code {
-            KeyCode::Char(c) => q.push(c),
-            KeyCode::Backspace => {
-                q.pop();
-            }
-            KeyCode::Enter => {
-                p.filter = p.query.take().unwrap_or_default();
-            }
-            KeyCode::Esc => {
-                p.query = None;
-                p.filter.clear();
-            }
-            _ => return,
+        if side_block::query_key(&mut p.query, &mut p.filter, code) {
+            p.refilter();
         }
-        p.refilter();
     }
 
     /// A key in the Collections view: the providers block's, when it has
@@ -1139,7 +1126,10 @@ impl HttpTab {
                                 StatusKind::Info,
                             );
                         }
-                        Err(e) => self.set_status(format!("providers: {e}"), StatusKind::Error),
+                        Err(e) => {
+                            self.providers.failed = true;
+                            self.set_status(format!("providers: {e}"), StatusKind::Error)
+                        }
                     }
                 }
             }
@@ -1189,37 +1179,19 @@ impl HttpTab {
         true
     }
 
-    /// Draw the block at the top of the Collections view; the area left
-    /// for the tree.
+    /// Draw the block at the top of the Collections view, as the Flows
+    /// block is drawn (`side_block`, 8.14); the area left for the tree.
     pub(crate) fn render_providers(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         if area.height < 3 {
             return area;
         }
         let focused = self.focused == Pane::Sidebar;
-        let sel = |on: bool| {
-            if on && focused {
-                Style::default()
-                    .bg(Color::LightMagenta)
-                    .fg(Color::Black)
-                    .bold()
-            } else if on {
-                Style::default().bg(Color::DarkGray).fg(Color::Gray)
-            } else {
-                Style::default()
-            }
-        };
+        let sel = |on: bool| side_block::sel(focused, on);
         let p = &self.providers;
         let cursor = p.cursor;
         // The children get at most half the sidebar; they scroll.
         let room = (area.height / 2).saturating_sub(1).max(1) as usize;
-        let children = if p.on {
-            p.shown
-                .len()
-                .max(usize::from(p.listing.is_some() && p.names.is_empty()))
-                .min(room)
-        } else {
-            0
-        };
+        let children = if p.on { p.shown.len().min(room) } else { 0 };
         if let Some(c) = cursor.filter(|c| *c > 0) {
             let i = c - 1;
             if i < self.providers.top {
@@ -1229,39 +1201,41 @@ impl HttpTab {
             }
         }
         let p = &self.providers;
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = side_block::dim();
         let mut lines = Vec::with_capacity(1 + children);
         let head = match self.providers_unavailable() {
             Some(why) => Line::from(vec![
-                Span::styled("[ ] providers", sel(cursor == Some(0)).fg(Color::DarkGray)),
-                Span::styled(format!(" ({why})"), dim),
+                side_block::head_label(
+                    "providers",
+                    false,
+                    sel(cursor == Some(0)).fg(Color::DarkGray),
+                ),
+                Span::styled(format!("  ({why})"), dim),
             ]),
             None => {
-                let mut v = vec![Span::styled(
-                    if p.on {
-                        "[x] providers"
-                    } else {
-                        "[ ] providers"
-                    },
+                let mut v = vec![side_block::head_label(
+                    "providers",
+                    p.on,
                     sel(cursor == Some(0)).fg(Color::LightYellow),
                 )];
-                let needle = p.needle();
-                if p.on && p.listing.is_some() {
+                if !p.on {
+                    // Off: the head alone, as a folded Flows block.
+                } else if p.listing.is_some() {
                     v.push(Span::styled("  listing...", dim));
-                } else if p.on && (p.query.is_some() || !needle.is_empty()) {
+                } else if p.failed && p.names.is_empty() {
+                    v.push(Span::styled("  (the listing failed: r lists again)", dim));
+                } else if p.names.is_empty() {
                     v.push(Span::styled(
-                        format!("  {} of {}  ", p.shown.len(), p.names.len()),
+                        format!("  (none under {})", cut(&p.cfg.prefix, 40)),
                         dim,
                     ));
-                    v.push(Span::styled(
-                        format!("/{}", cut(needle, 40)),
-                        Style::default().fg(Color::LightCyan),
+                } else {
+                    v.extend(side_block::count_spans(
+                        p.shown.len(),
+                        p.names.len(),
+                        p.query.as_deref(),
+                        &p.filter,
                     ));
-                    if p.query.is_some() {
-                        v.push(kludge_tab_api::cursor_mark());
-                    }
-                } else if p.on {
-                    v.push(Span::styled(format!("  ({})", p.names.len()), dim));
                 }
                 Line::from(v)
             }
@@ -1270,20 +1244,8 @@ impl HttpTab {
         if p.on {
             for (row, &n) in p.shown.iter().enumerate().skip(p.top).take(children) {
                 let name = &p.names[n];
-                let saved = p.entries.contains_key(name);
-                let mark = if saved { "[x] " } else { "[ ] " };
-                let style = sel(cursor == Some(row + 1));
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("{mark}{name}"),
-                        style.fg(if saved {
-                            Color::LightGreen
-                        } else {
-                            Color::Gray
-                        }),
-                    ),
-                ]));
+                let saved = p.entries.contains_key(name).then_some("saved");
+                lines.push(side_block::row(name, saved, sel(cursor == Some(row + 1))));
             }
         }
         let h = (lines.len() as u16).min(area.height);

@@ -384,6 +384,10 @@ pub struct Services {
     /// sessions has one text behind it, so edits in one terminal show
     /// up in the others; each view keeps its own cursor and mode.
     pub docs: kludge_buffer::shared::SharedDocs,
+    /// Which workspace each session's Editor has in front, by session id
+    /// (`<leader> w l`'s `(session N)`): published by the Editor, removed
+    /// by the server when the session ends (`server::session`).
+    pub open_workspaces: Arc<kludge_tab_editor::OpenWorkspaces>,
     /// The chat conversation, shared by every session on this server.
     ///
     /// One transcript, one set of agent sessions, one set of in-flight
@@ -607,6 +611,8 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
                 ctx.clone(),
                 s.docs.clone(),
             );
+            // `<leader> w l`: the server's note of each session's workspace.
+            editor.set_open_workspaces(s.open_workspaces.clone());
             // `<leader> t c`: a one-shot agent over the shared registry
             // (the Ask modal's path - never the chat lock).
             editor.set_agent(Arc::new(crate::agent_oneshot::RegistryAgent {
@@ -931,6 +937,7 @@ impl Services {
             embed,
             sysmon,
             docs,
+            open_workspaces: Arc::new(kludge_tab_editor::OpenWorkspaces::default()),
             chat,
             agents_registry,
             tab_help: Mutex::new(HashMap::new()),
@@ -6529,13 +6536,14 @@ mod glyph_guard_tests {
                 let tab = app.tab_mut(http).as_any_mut().unwrap();
                 tab.downcast_mut::<HttpTab>().unwrap().show_entries_sample("close");
             }
-            // The providers checkbox, over a mock Valkey reader.
+            // The providers block (drawn like Flows since 8.14), over a
+            // mock Valkey reader.
             for (which, want) in [
-                ("off", "[ ] providers"),
-                ("list", "[x] providers  (3)"),
-                ("filter", "[x] providers  1 of 3  /add"),
+                ("off", "+ providers"),
+                ("list", "- providers  (3)"),
+                ("filter", "- providers  (1 of 3)  /add"),
                 ("delete", "delete  provider entry AddressValidation"),
-                ("unconfigured", "[ ] providers (set"),
+                ("unconfigured", "+ providers  (set"),
             ] {
                 let tab = app.tab_mut(http).as_any_mut().unwrap();
                 tab.downcast_mut::<HttpTab>().unwrap().show_providers_sample(which);
@@ -6551,6 +6559,8 @@ mod glyph_guard_tests {
                 ("delete", "delete  flow nightly of cfaas"),
                 ("adopt", "move  1 request saved as flows into Flows"),
                 ("target", "open flow nightly on which request?"),
+                // 8.14: `/` narrows the block as it does the providers.
+                ("filter", "- flows  (1 of 2)  /night"),
             ] {
                 let tab = app.tab_mut(http).as_any_mut().unwrap();
                 tab.downcast_mut::<HttpTab>()
@@ -6756,6 +6766,21 @@ mod glyph_guard_tests {
             screen_text(&buf)
         );
         out.push(("editor:debug-set-header".into(), buf));
+        // `<leader> w l` (8.14) in the set: its apps with their states,
+        // then the other workspaces dimmed.
+        type_str(&mut app, ":wsave glyphs\n");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('w'), NONE);
+        press(&mut app, KeyCode::Char('l'), NONE);
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains(" workspaces (")
+                && screen_text(&buf).contains("1 api [attached]"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:workspace-list".into(), buf));
+        press(&mut app, KeyCode::Esc, NONE);
         if let Some(&ed) = app.roles.get(&TabRole::Editor) {
             let tab = app.tab_mut(ed).as_any_mut().unwrap();
             tab.downcast_mut::<EditorTab>().unwrap().show_sample_debug_set(false);
@@ -8093,6 +8118,7 @@ mod glyph_guard_tests {
             "search:ask",
             "search:replace",
             "editor:picker",
+            "editor:workspace-list",
             "editor:popup",
             "process",
 

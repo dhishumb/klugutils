@@ -850,11 +850,20 @@ pub(crate) const WORKSPACES: HelpTable = HelpTable {
         ),
         (":wlist / :ws", "list", "List the saved workspaces"),
         (":wdel <name>", "delete", "Delete a workspace"),
-        ("<leader> w n / <leader> w p", "next / prev", "The next / previous workspace by name"),
+        (
+            "<leader> w n / <leader> w p",
+            "next / prev",
+            "The next / previous workspace by name (a debug set's app row is skipped); in a debug set its next / previous app",
+        ),
         (
             "<leader> w 1..9",
             "workspace N",
             "Workspace N: in a debug set its Nth app, else the Nth saved workspace by name",
+        ),
+        (
+            "<leader> w l",
+            "list",
+            "The saved workspaces, read now: type to filter, Enter switches as <leader> w N does (same refusals), Esc closes; the current one says (current), one another session has in front says (session N). In a debug set its apps come first with their state, the rest dimmed (a set switches only between its apps)",
         ),
     ],
 };
@@ -1169,7 +1178,7 @@ pub(crate) const PICKER: HelpTable = HelpTable {
         (
             "Enter",
             "jump",
-            "Go there (the jump is recorded: <leader> [ comes back); a note opens in the Notes tab",
+            "Go there (the jump is recorded: <leader> [ comes back); a note opens in the Notes tab; a workspace (<leader> w l) is switched to",
         ),
         ("Esc", "close", "Close the picker"),
     ],
