@@ -16,7 +16,8 @@ use objc2_app_kit::{
 };
 use objc2_application_services::{AXError, AXObserver, AXUIElement};
 use objc2_core_foundation::{
-    CFAbsoluteTimeGetCurrent, CFRetained, CFRunLoopSource, CFRunLoopTimer, CFString,
+    CFAbsoluteTimeGetCurrent, CFDictionary, CFNotificationCenter, CFNotificationSuspensionBehavior,
+    CFRetained, CFRunLoopSource, CFRunLoopTimer, CFString,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSNotificationName, NSOperationQueue,
@@ -208,6 +209,7 @@ type Token = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 /// Process-wide observers; removed on drop.
 pub(crate) struct Global {
     tokens: Vec<(Retained<NSNotificationCenter>, Token)>,
+    _distributed: Distributed,
     trust: Option<CFRetained<CFRunLoopTimer>>,
 }
 
@@ -247,6 +249,7 @@ impl Global {
         tokens.extend(session_observers(&ws, sh));
         Self {
             tokens,
+            _distributed: Distributed::start(),
             trust: trust_poll(sh),
         }
     }
@@ -265,34 +268,34 @@ impl Drop for Global {
 }
 
 /// The session's comings and goings (`PlatformEvent::Session`): sleep and
-/// wake from NSWorkspace, the screen lock from the distributed center
-/// (`com.apple.screenIsLocked` and `…Unlocked` are not public constants,
-/// but are what loginwindow posts and what every lock-aware app watches).
-/// A name that is never posted costs nothing: the reactor then only has
-/// the others, and with none of them behaves as before.
+/// wake and fast user switching from NSWorkspace; the screen lock and the
+/// screen saver from the distributed center (`com.apple.screenIsLocked`,
+/// `…Unlocked`, `com.apple.screensaver.didstart`, `…didstop` are not
+/// public constants, but are what loginwindow and the saver post and what
+/// every lock-aware app watches; see `Distributed`). A name that is never
+/// posted costs nothing: the reactor then only has the others and its own
+/// poll of the lock (`Reactor::session_poll`).
 fn session_observers(
     ws: &Retained<NSNotificationCenter>,
     sh: &Rc<Shared>,
 ) -> Vec<(Retained<NSNotificationCenter>, Token)> {
     use objc2_app_kit::{
         NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
-        NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
+        NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+        NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
     };
-    use objc2_foundation::{NSDistributedNotificationCenter, NSString};
     use tatami_core::SessionEvent as S;
     // SAFETY: reading immutable framework constants.
-    let (sleep, wake, ssleep, swake) = unsafe {
+    let (sleep, wake, ssleep, swake, resign, active) = unsafe {
         (
             NSWorkspaceWillSleepNotification,
             NSWorkspaceDidWakeNotification,
             NSWorkspaceScreensDidSleepNotification,
             NSWorkspaceScreensDidWakeNotification,
+            NSWorkspaceSessionDidResignActiveNotification,
+            NSWorkspaceSessionDidBecomeActiveNotification,
         )
     };
-    let dist: Retained<NSNotificationCenter> =
-        Retained::into_super(NSDistributedNotificationCenter::defaultCenter());
-    let locked = NSString::from_str("com.apple.screenIsLocked");
-    let unlocked = NSString::from_str("com.apple.screenIsUnlocked");
     vec![
         observe(ws, sleep, sh, |sh, _| sh.emit(Ev::Session(S::Sleep))),
         observe(ws, wake, sh, |sh, _| sh.emit(Ev::Session(S::Wake))),
@@ -300,11 +303,108 @@ fn session_observers(
             sh.emit(Ev::Session(S::ScreensSleep))
         }),
         observe(ws, swake, sh, |sh, _| sh.emit(Ev::Session(S::ScreensWake))),
-        observe(&dist, &locked, sh, |sh, _| sh.emit(Ev::Session(S::Locked))),
-        observe(&dist, &unlocked, sh, |sh, _| {
-            sh.emit(Ev::Session(S::Unlocked))
-        }),
+        observe(ws, resign, sh, |sh, _| sh.emit(Ev::Session(S::SwitchedOut))),
+        observe(ws, active, sh, |sh, _| sh.emit(Ev::Session(S::SwitchedIn))),
     ]
+}
+
+/// The distributed notifications the session is told by, each with its
+/// event. Through CoreFoundation, not `NSDistributedNotificationCenter`'s
+/// block API: AppKit suspends distributed delivery to an app that is not
+/// active, and tatamid, an accessory app, never is; the block API cannot
+/// ask for delivery regardless, `CFNotificationCenterAddObserver` can
+/// (`DeliverImmediately`). 1.14.0 registered through the block API and a
+/// daemon at work logged no lock or unlock for a whole session (that the
+/// suspension was the cause is inferred, not proven; the reactor polls the
+/// lock as well, so it no longer depends on these).
+const DISTRIBUTED: [(&str, tatami_core::SessionEvent); 4] = [
+    (
+        "com.apple.screenIsLocked",
+        tatami_core::SessionEvent::Locked,
+    ),
+    (
+        "com.apple.screenIsUnlocked",
+        tatami_core::SessionEvent::Unlocked,
+    ),
+    (
+        "com.apple.screensaver.didstart",
+        tatami_core::SessionEvent::SaverStarted,
+    ),
+    (
+        "com.apple.screensaver.didstop",
+        tatami_core::SessionEvent::SaverStopped,
+    ),
+];
+
+/// The observer key `Distributed` registers under: any unique address.
+static DISTRIBUTED_KEY: u8 = 0;
+
+fn distributed_key() -> *const c_void {
+    (&raw const DISTRIBUTED_KEY).cast()
+}
+
+/// The distributed observers; removed on drop. Delivered on the main
+/// run loop (the thread that registered), into `Shared::emit` through
+/// `CURRENT`, as the AX callback is.
+pub(crate) struct Distributed {
+    center: Option<CFRetained<CFNotificationCenter>>,
+}
+
+impl Distributed {
+    fn start() -> Self {
+        let Some(center) = CFNotificationCenter::distributed_center() else {
+            tracing::warn!(
+                "no distributed notification center; the lock is known from the poll only"
+            );
+            return Self { center: None };
+        };
+        for (name, _) in DISTRIBUTED {
+            let name = CFString::from_static_str(name);
+            // SAFETY: a static key, a callback of the right ABI, a live
+            // name (the center copies it), no object filter.
+            unsafe {
+                center.add_observer(
+                    distributed_key(),
+                    Some(distributed_callback),
+                    Some(&name),
+                    ptr::null(),
+                    CFNotificationSuspensionBehavior::DeliverImmediately,
+                )
+            };
+        }
+        Self {
+            center: Some(center),
+        }
+    }
+}
+
+impl Drop for Distributed {
+    fn drop(&mut self) {
+        if let Some(c) = &self.center {
+            // SAFETY: the key every observation above was registered under.
+            unsafe { c.remove_every_observer(distributed_key()) };
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn distributed_callback(
+    _: *mut CFNotificationCenter,
+    _: *mut c_void,
+    name: *const CFString,
+    _: *const c_void,
+    _: *const CFDictionary,
+) {
+    // SAFETY: the center passes the posted name, alive for the call.
+    let Some(name) = (unsafe { name.as_ref() }) else {
+        return;
+    };
+    let name = name.to_string();
+    let Some(&(_, ev)) = DISTRIBUTED.iter().find(|(n, _)| *n == name) else {
+        return;
+    };
+    if let Some(sh) = CURRENT.with_borrow(Weak::upgrade) {
+        sh.emit(Ev::Session(ev));
+    }
 }
 
 fn observe(

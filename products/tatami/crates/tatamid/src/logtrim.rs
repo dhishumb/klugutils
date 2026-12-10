@@ -1,8 +1,13 @@
-//! The log keeps the last hour, and warnings, errors and panics the last
-//! day. A window manager's log is for "what just happened", and kept
-//! longer it is a diary of the user's day: which apps, when; a warning or
-//! an error is kept longer so that a failure overnight, or a window that
-//! refused its frame during a meeting, still leaves a trace hours later. launchd
+//! The log keeps the last hour, and warnings, errors, panics and the
+//! record of the desk the last day. A window manager's log is for "what
+//! just happened", and kept longer it is a diary of the user's day: which
+//! apps, when; a warning or an error is kept longer so that a failure
+//! overnight, or a window that refused its frame during a meeting, still
+//! leaves a trace hours later, and so are the lines that say what a dock,
+//! an unlock or a restore did (`screens:`, `desk …`, `session:`,
+//! `layout:`, profile saves and restores): they name monitors and
+//! workspaces, never a window's title, and without them a dock that went
+//! wrong in the morning had no trace by lunch. launchd
 //! holds the file open for append as our stdout and stderr, so it cannot
 //! be rotated by rename; instead the file is rewritten in place with the
 //! lines still kept, and launchd's next append lands after them. A line
@@ -75,9 +80,39 @@ fn kept(body: &[u8], cutoff: &[u8], error_cutoff: &[u8]) -> Vec<u8> {
 fn kept_a_day(line: &[u8]) -> bool {
     let plain = strip_colour(line);
     let mut words = plain.split(|&b| b == b' ').filter(|w| !w.is_empty());
-    matches!(words.nth(1), Some(b"ERROR" | b"WARN"))
-        || plain.windows(12).any(|w| w == b"panicked at ")
+    let _stamp = words.next();
+    match words.next() {
+        Some(b"ERROR" | b"WARN") => return true,
+        Some(b"INFO") => {
+            // The message is what follows the level.
+            let at = plain
+                .windows(5)
+                .position(|w| w == b"INFO ")
+                .map_or(plain.len(), |i| i + 5);
+            let msg = plain[at..].trim_ascii_start();
+            if DESK_RECORD.iter().any(|p| msg.starts_with(p)) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    plain.windows(12).any(|w| w == b"panicked at ")
 }
+
+/// The starts of the info lines that record what happened to the desk:
+/// a change of monitors, the session going and coming back, a profile or
+/// desk saved or restored, the layout asserted again.
+const DESK_RECORD: [&[u8]; 9] = [
+    b"screens:",
+    b"desk ",
+    b"desk:",
+    b"session:",
+    b"layout:",
+    b"profile ",
+    b"profile:",
+    b"saved profile",
+    b"restor",
+];
 
 /// `2026-11-05T17:48:08` from the start of a line, past any colour codes
 /// a log from before plain output still has.
@@ -164,6 +199,27 @@ mod tests {
             fs::read_to_string(&p).unwrap(),
             format!("{error}{warn}{panic}{bare_panic}{new}")
         );
+        fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn what_a_dock_an_unlock_or_a_restore_did_stays_a_day() {
+        let p = scratch("desk");
+        let kept = "2026-11-05T03:00:00.000000Z  INFO screens: 1 Built-in 1512x982+0+0 lap\n\
+                    2026-11-05T03:00:01.000000Z  INFO desk change decided: no saved layout for it from=a to=b\n\
+                    2026-11-05T03:00:01.100000Z  INFO desk restored: its saved layout is in force\n\
+                    2026-11-05T03:00:02.000000Z  INFO session: back; settling before reading the screens event=Unlocked\n\
+                    2026-11-05T03:00:03.000000Z  INFO layout: laid out again with every give-up forgotten (the session is back)\n\
+                    2026-11-05T03:00:04.000000Z  INFO saved profile work (12 windows)\n\
+                    2026-11-05T03:00:05.000000Z  INFO restoring 12 windows from profile work\n\
+                    2026-11-05T03:00:06.000000Z  INFO profile auto/x saved automatically\n\
+                    \x1b[2m2026-11-05T03:00:07.000000Z\x1b[0m \x1b[32m INFO\x1b[0m restore: gave up waiting for windows app=com.a\n";
+        let dropped = "2026-11-05T03:00:08.000000Z  INFO tile is out of its slot; laying its workspace out again\n\
+                       2026-11-05T03:00:09.000000Z  INFO a key mentions screens: here\n";
+        let new = "2026-11-05T15:30:00.000000Z  INFO new\n";
+        fs::write(&p, format!("{kept}{dropped}{new}")).unwrap();
+        trim(&p, HOUR, DAY).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), format!("{kept}{new}"));
         fs::remove_file(&p).unwrap();
     }
 

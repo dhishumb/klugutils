@@ -20,7 +20,6 @@ objc2-foundation = { workspace = true, features = [
     "NSArray",
     "NSEnumerator",
     "NSNotification",
-    "NSDistributedNotificationCenter",
     "NSOperation",
     "NSAttributedString",
     "NSGeometry",
@@ -69,6 +68,7 @@ objc2-core-foundation = { workspace = true, features = [
     "CFRunLoop",
     "CFDate",
     "CFMachPort",
+    "CFNotificationCenter",
     "block2",
 ] }
 objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGGeometry", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation", "CGWindow", "CGError", "CGSession"] }

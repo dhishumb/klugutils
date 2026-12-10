@@ -41,6 +41,21 @@ pub(super) struct Spec {
     held: Option<WindowId>,
 }
 
+/// What a restore waits for, for a slot no window took yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Await {
+    /// Missing apps are launched (per `restore.launch_apps`) and every
+    /// slot waits `restore.timeout_s` (a profile, a start).
+    Launch,
+    /// Nothing is launched; a slot of an app that is running waits
+    /// `restore.timeout_s` for its window (shown late, behind a lock,
+    /// on a monitor still waking), one of an app that is not running
+    /// goes at once (a desk).
+    Running,
+    /// Every slot no window took goes at once (a hot swap's start).
+    Nothing,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct RestoreSession {
     /// Ordered by id, which is tree order: ties go to the first.
@@ -48,6 +63,8 @@ pub(super) struct RestoreSession {
     deadlines: HashMap<String, Instant>,
     launched: HashSet<String>,
     pub(super) total: usize,
+    /// A desk's: the layout is asserted once more when it ends.
+    desk: bool,
 }
 
 impl RestoreSession {
@@ -115,14 +132,19 @@ impl<P: Platform> Reactor<P> {
         // neighbour then took the whole monitor. (A start has just
         // scanned.)
         self.rescan();
-        self.restore_inner(saved, true, true, false);
+        self.restore_inner(saved, Await::Launch, true, false);
         self.finish()
     }
 
     /// A desk's layout for the monitors present (a dock or undock, or the
-    /// menu). The windows that exist are re-slotted; nothing is launched
-    /// and nothing is waited for: an app you quit at work is not brought
-    /// back by coming home. With `spread` (monitors just left,
+    /// menu). As strong as a profile's, but for launching: every running
+    /// app is asked for its windows first (one shown without a create
+    /// event, or missed while the monitors came up, was otherwise left
+    /// where macOS put it), and a slot of an app that is running waits
+    /// `restore.timeout_s` for its window as a profile's does. Nothing is
+    /// launched, and a slot of an app that is not running goes at once:
+    /// an app you quit at work is not brought back by coming home, nor
+    /// left as a hole. With `spread` (monitors just left,
     /// `Outcome::DeskChanged`), windows the layout does not know (opened
     /// since the desk was last used) go to free workspaces as an unplug
     /// spreads them, not all into the visible one.
@@ -131,10 +153,27 @@ impl<P: Platform> Reactor<P> {
     /// again, as the unplug itself spread it.
     pub fn restore_desk(&mut self, saved: SavedState, spread: bool, now: Instant) -> Vec<Outcome> {
         self.now = now;
-        self.restore_inner(saved, false, true, spread);
+        let total = saved.window_count();
+        let name = saved.desk_name();
+        self.rescan();
+        let ok = self.restore_inner(saved, Await::Running, true, spread);
         if spread && self.one_each_on {
             self.spread_one_each_all("desk restored");
         }
+        let waiting = self.restore.as_ref().map_or(0, |s| s.pending());
+        match self.restore.as_mut() {
+            Some(s) => s.desk = true,
+            // Nothing waited for: done now.
+            None if ok => self.reassert_at = Some(self.now + super::REASSERT_AFTER),
+            None => {}
+        }
+        tracing::info!(
+            desk = %name,
+            saved = total,
+            waiting,
+            applied = ok,
+            "desk restored: its saved layout is in force; {waiting} slot(s) wait for a window of a running app"
+        );
         self.finish()
     }
 
@@ -359,10 +398,8 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
-    /// `false` when nothing was done (another workspace model). With
-    /// `launch`, missing apps are launched (per `restore.launch_apps`) and
-    /// their windows waited for; without, unmatched slots are dropped at
-    /// the next tick.
+    /// `false` when nothing was done (another workspace model). `wait`
+    /// says what a slot no window took yet waits for (`Await`).
     /// The layout a restored workspace root takes. A plain row of
     /// windows saved as tiles is what every layout looked like before the
     /// master default; with a master layout as the default, such a row
@@ -404,7 +441,7 @@ impl<P: Platform> Reactor<P> {
     pub(super) fn restore_inner(
         &mut self,
         mut saved: SavedState,
-        launch: bool,
+        wait: Await,
         out: bool,
         spread: bool,
     ) -> bool {
@@ -617,16 +654,23 @@ impl<P: Platform> Reactor<P> {
             self.focused_monitor = m;
         }
 
-        if launch {
+        if wait == Await::Launch {
             self.launch_missing();
         }
+        let later = self.now + Duration::from_secs(self.cfg.restore.timeout_s);
+        let running: HashSet<String> = self
+            .apps
+            .values()
+            .flat_map(|a| [a.info.bundle_id.clone(), Some(a.info.name.clone())])
+            .flatten()
+            .collect();
         if let Some(s) = self.restore.as_mut() {
-            let deadline = if launch {
-                self.now + Duration::from_secs(self.cfg.restore.timeout_s)
-            } else {
-                self.now
-            };
             for sp in s.specs.values().filter(|sp| sp.held.is_none()) {
+                let deadline = match wait {
+                    Await::Launch => later,
+                    Await::Running if running.contains(&sp.key) => later,
+                    Await::Running | Await::Nothing => self.now,
+                };
                 s.deadlines.insert(sp.key.clone(), deadline);
             }
         }
@@ -914,7 +958,12 @@ impl<P: Platform> Reactor<P> {
         self.emit(IpcEvent::Restore { pending, total });
         self.status_dirty = true;
         if pending == 0 {
-            self.restore = None;
+            // A desk's restore is over: its layout asserted once more,
+            // the apps having had their time.
+            if self.restore.take().is_some_and(|s| s.desk) {
+                tracing::info!("desk restored: every slot filled or given up");
+                self.reassert_at = Some(self.now + super::REASSERT_AFTER);
+            }
         }
     }
 }
