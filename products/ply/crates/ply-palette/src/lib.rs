@@ -241,6 +241,13 @@ pub enum Action {
     /// `restart anyway` — `restart now` without first checking that the
     /// daemon it starts can read the state key.
     RestartAnyway,
+    /// `inspect` — the focused pane's terminal state from plyd and every
+    /// window, differences flagged, onto the clipboard (`ply inspect`).
+    /// Touches nothing in the pane.
+    InspectPane,
+    /// `probe keys` — the next keys are shown (modifiers, the bytes they
+    /// would send, the encoding) instead of being sent. Esc ends it.
+    ProbeKeys,
 }
 
 /// What `font size …` asked for.
@@ -351,6 +358,8 @@ impl Action {
             Upgrade => "upgrade the daemon (shells keep running)".into(),
             Unlock => "unlock saved sessions".into(),
             RestartAnyway => "restart without the key check".into(),
+            InspectPane => "inspect pane state (to clipboard)".into(),
+            ProbeKeys => "probe keys (show, don't send)".into(),
         }
     }
 }
@@ -494,6 +503,8 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["restart", "anyway"] => RestartAnyway,
         ["unlock"] | ["store", "unlock"] | ["unlock", "sessions"] => Unlock,
         ["upgrade"] => Upgrade,
+        ["inspect"] | ["inspect", "pane"] | ["pane", "state"] => InspectPane,
+        ["probe"] | ["probe", "keys"] | ["key", "probe"] | ["keys", "probe"] => ProbeKeys,
         ["focus"] => return Err(ParseError::BadFocus),
         ["focus", "next"] | ["next", "pane"] => FocusNext,
         ["focus", arg] => Focus(dir_arg(arg).ok_or(ParseError::BadFocus)?),
@@ -697,6 +708,8 @@ restart now           restart plyterm and its daemon — every shell ends; layou
 restart anyway        restart now without that check — saved sessions may come up locked until `unlock`
 unlock                open locked saved sessions: what `ply store unlock` does (macOS may ask: Always Allow)
 upgrade               switch the daemon to the newly installed plyd — every shell keeps running
+inspect               the focused pane's terminal state from plyd and the window, differences flagged, to the clipboard (touches nothing)
+probe keys            show what the next keys would send instead of sending them (Esc ends)
 ";
 
 /// `COMMAND_REFERENCE` as `(command, what it does)` pairs, split at each
@@ -764,6 +777,10 @@ mod tests {
         assert_eq!(parse("restart-now").unwrap(), Action::RestartNow);
         assert_eq!(parse("restart anyway").unwrap(), Action::RestartAnyway);
         assert_eq!(parse("unlock").unwrap(), Action::Unlock);
+        assert_eq!(parse("inspect").unwrap(), Action::InspectPane);
+        assert_eq!(parse("inspect pane").unwrap(), Action::InspectPane);
+        assert_eq!(parse("probe keys").unwrap(), Action::ProbeKeys);
+        assert_eq!(parse("key-probe").unwrap(), Action::ProbeKeys);
         assert_eq!(parse(" Store Unlock ").unwrap(), Action::Unlock);
         assert!(COMMAND_REFERENCE.contains("\nunlock "));
         assert!(COMMAND_REFERENCE.contains("\nrestart anyway "));

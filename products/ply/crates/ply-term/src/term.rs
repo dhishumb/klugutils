@@ -19,7 +19,7 @@ use crate::mode::TermMode;
 /// Default scrollback capacity (rows of history kept above the active screen).
 pub const DEFAULT_SCROLLBACK_ROWS: usize = 10_000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct CursorState {
     row: u16,
     col: u16,
@@ -848,6 +848,106 @@ fn dump_row<'a>(
     }
 }
 
+/// Put the cursor at `c` in a dump: a CUP, and when `c` is waiting to
+/// wrap, the cell in the last column printed again so the receiving
+/// parser is waiting too. No sequence sets a pending wrap directly;
+/// printing into the last column is how xterm gets there, and the cell
+/// already holds that character. Leaves the SGR at its default.
+fn dump_cursor(out: &mut Vec<u8>, grid: &Grid, c: &CursorState) {
+    let cols = grid.cols();
+    if c.col < cols || cols == 0 {
+        out.extend_from_slice(format!("\x1b[{};{}H", c.row + 1, c.col + 1).as_bytes());
+        return;
+    }
+    let mut start = cols - 1;
+    if cols >= 2
+        && grid
+            .cell(c.row, start)
+            .is_some_and(|cell| cell.is_wide_continuation())
+    {
+        start -= 1;
+    }
+    out.extend_from_slice(format!("\x1b[{};{}H", c.row + 1, start + 1).as_bytes());
+    let blank = Cell::default();
+    let cell = grid.cell(c.row, start).unwrap_or(&blank);
+    let mut sgr = SgrState::default();
+    sgr.set(cell.fg, cell.bg, cell.ul, cell.flags);
+    sgr.emit(out);
+    if cell.ch.is_empty() {
+        out.push(b' ');
+    } else {
+        out.extend_from_slice(cell.ch.as_bytes());
+    }
+    out.extend_from_slice(b"\x1b[0m");
+}
+
+/// `CSI > flags u` for each entry of a kitty keyboard stack, bottom
+/// first, so the receiving parser holds the whole stack and a program's
+/// later pop lands where it does here.
+fn dump_kitty_stack(out: &mut Vec<u8>, stack: &[u8]) {
+    for f in stack {
+        out.extend_from_slice(format!("\x1b[>{f}u").as_bytes());
+    }
+}
+
+/// One row's cells for `Term::inspect`: `col:glyph/width` for every cell
+/// up to the last one that isn't a default blank, then how many blanks
+/// follow. A glyph is `'c'` for printable ASCII, else its code points
+/// (`U+276F`, `U+2764+FE0F`); `cont` is the right half of a wide glyph,
+/// `empty` a cell nothing was printed in. A width Ply gives that differs
+/// from the base character's own (VS16 promotes `❤` to 2) is marked
+/// `/2 (base 1)`, the disagreement with a shell that counts 1.
+fn inspect_row(grid: &Grid, row: u16) -> String {
+    let cols = grid.cols();
+    let default_blank = |c: &Cell| {
+        c.ch.is_empty()
+            && c.bg == Color::Default
+            && !c.flags.intersects(Flags::WIDE | Flags::WIDE_CONTINUATION)
+    };
+    let end = (0..cols)
+        .rev()
+        .find(|&c| grid.cell(row, c).is_some_and(|cell| !default_blank(cell)))
+        .map_or(0, |c| c + 1);
+    let mut parts: Vec<String> = Vec::new();
+    for c in 0..end {
+        let Some(cell) = grid.cell(row, c) else {
+            continue;
+        };
+        let n = c + 1;
+        if cell.is_wide_continuation() {
+            parts.push(format!("{n}:cont"));
+            continue;
+        }
+        let w = if cell.is_wide() { 2 } else { 1 };
+        let glyph = match cell.ch.as_str() {
+            "" => "empty".to_string(),
+            s if s.len() == 1 && s.as_bytes()[0].is_ascii_graphic() || s == " " => {
+                format!("'{s}'")
+            }
+            s => {
+                let cps: Vec<String> = s.chars().map(|ch| format!("{:04X}", ch as u32)).collect();
+                format!("U+{}", cps.join("+"))
+            }
+        };
+        let base = cell
+            .ch
+            .chars()
+            .next()
+            .and_then(UnicodeWidthChar::width)
+            .unwrap_or(1)
+            .max(1);
+        if !cell.ch.is_empty() && base != w {
+            parts.push(format!("{n}:{glyph}/{w} (base {base})"));
+        } else {
+            parts.push(format!("{n}:{glyph}/{w}"));
+        }
+    }
+    if end < cols {
+        parts.push(format!("{}-{}: blank", end + 1, cols));
+    }
+    parts.join(" ")
+}
+
 /// Bytes held back during a DEC 2026 synchronized update.
 struct SyncBuffer {
     started: std::time::Instant,
@@ -1219,6 +1319,34 @@ impl Term {
                 format!("\x1b[{};{}r", st.scroll_top + 1, st.scroll_bottom + 1).as_bytes(),
             );
         }
+        let main_grid = if on_alt {
+            st.saved_primary.as_ref().unwrap_or(&st.grid)
+        } else {
+            &st.grid
+        };
+        // The DECSC slot: where `ESC 8` / `CSI u` will go, with the
+        // attributes it brings back. Lost before, so a program that saved
+        // the cursor before a resync restored it to the top-left corner
+        // in the window and to the right place in the daemon.
+        if st.saved_cursor != CursorState::default() {
+            let sc = st.saved_cursor;
+            dump_cursor(&mut out, main_grid, &sc);
+            let mut want = SgrState::default();
+            want.set(sc.fg, sc.bg, sc.ul, sc.flags);
+            want.emit(&mut out);
+            out.extend_from_slice(b"\x1b7\x1b[0m");
+        }
+        // The main screen's kitty keyboard stack, whole, while the main
+        // screen is the one active; the alt screen's below.
+        dump_kitty_stack(&mut out, &st.kitty_kbd_main);
+        if !on_alt && !st.kitty_kbd_alt.is_empty() {
+            // A stack left on the alt screen by a program that has since
+            // left it: pushed from inside an alt screen entered and left
+            // again (the primary grid and cursor come back untouched).
+            out.extend_from_slice(b"\x1b[?1047h");
+            dump_kitty_stack(&mut out, &st.kitty_kbd_alt);
+            out.extend_from_slice(b"\x1b[?1047l");
+        }
         // Primary cursor. When the alt screen is live this is the position
         // DEC 1049 will restore on exit.
         let primary_cursor = if on_alt {
@@ -1226,17 +1354,11 @@ impl Term {
         } else {
             st.cursor
         };
-        out.extend_from_slice(
-            format!(
-                "\x1b[{};{}H",
-                primary_cursor.row + 1,
-                primary_cursor.col + 1
-            )
-            .as_bytes(),
-        );
+        dump_cursor(&mut out, main_grid, &primary_cursor);
 
         if on_alt {
             out.extend_from_slice(b"\x1b[?1049h");
+            dump_kitty_stack(&mut out, &st.kitty_kbd_alt);
             let (rows, cols) = (st.grid.rows(), st.grid.cols());
             for r in 0..rows {
                 let cells = (0..cols).filter_map(|c| st.grid.cell(r, c));
@@ -1251,9 +1373,7 @@ impl Term {
                     format!("\x1b[{};{}r", st.scroll_top + 1, st.scroll_bottom + 1).as_bytes(),
                 );
             }
-            out.extend_from_slice(
-                format!("\x1b[{};{}H", st.cursor.row + 1, st.cursor.col + 1).as_bytes(),
-            );
+            dump_cursor(&mut out, &st.grid, &st.cursor);
         }
 
         // Modes.
@@ -1285,10 +1405,6 @@ impl Term {
         if m.contains(TermMode::BRACKETED_PASTE) {
             out.extend_from_slice(b"\x1b[?2004h");
         }
-        let flags = st.kitty_flags();
-        if flags != 0 {
-            out.extend_from_slice(format!("\x1b[={flags};1u").as_bytes());
-        }
         if st.g0_charset == Charset::DecSpecialGraphics {
             out.extend_from_slice(b"\x1b(0");
         }
@@ -1314,6 +1430,14 @@ impl Term {
             out.extend_from_slice(b"\x1b[?25l");
         } else {
             out.extend_from_slice(b"\x1b[?25h");
+        }
+        // A synchronized update still being held: the receiving parser
+        // holds the same bytes, so the ESU that releases them here
+        // releases them there. Dropped before, which left a replica
+        // missing whatever the frame drew.
+        if let Some(sync) = &st.sync {
+            out.extend_from_slice(b"\x1b[?2026h");
+            out.extend_from_slice(&sync.buf);
         }
         out
     }
@@ -1566,8 +1690,201 @@ impl Term {
         }
     }
 
+    /// Where the cursor is drawn: the last column while a wrap is
+    /// pending (see `pending_wrap`), never one past it.
     pub fn cursor(&self) -> (u16, u16) {
-        (self.state.cursor.row, self.state.cursor.col)
+        (self.state.cursor.row, self.state.cursor_col())
+    }
+
+    /// The last character printed filled the last column and the next
+    /// one wraps first (xterm's wrap flag).
+    pub fn pending_wrap(&self) -> bool {
+        self.state.pending_wrap()
+    }
+
+    /// The terminal's state for `ply inspect`, as `(name, value)` lines in
+    /// a fixed order: size, cursor, every mode that changes what a key
+    /// sends or how text lands, the kitty keyboard stacks, and the cells
+    /// of the cursor row and the prompt row. Nothing else of the screen
+    /// and no scrollback: those may hold secrets. Reads only.
+    ///
+    /// Names that start with `~` are expected to differ between two
+    /// terms that agree (a hold's age); a comparison skips them.
+    pub fn inspect(&self) -> Vec<(String, String)> {
+        let st = &self.state;
+        let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
+        let mut v: Vec<(String, String)> = Vec::new();
+        let mut put = |k: &str, val: String| v.push((k.to_string(), val));
+        put("size", format!("{} rows x {} cols", st.rows, st.cols));
+        let on_alt = st.mode.contains(TermMode::ALT_SCREEN);
+        put(
+            "screen",
+            if on_alt { "alternate" } else { "main" }.to_string(),
+        );
+        let where_ = |c: &CursorState| {
+            format!(
+                "row {}, col {}{}",
+                c.row + 1,
+                c.col.min(st.cols.saturating_sub(1)) + 1,
+                if c.col >= st.cols {
+                    ", wrap pending"
+                } else {
+                    ""
+                }
+            )
+        };
+        put("cursor (1-based)", where_(&st.cursor));
+        put("pending wrap", on_off(st.pending_wrap()));
+        put(
+            "cursor visible",
+            on_off(!st.mode.contains(TermMode::CURSOR_HIDDEN)),
+        );
+        put(
+            "saved cursor (DECSC)",
+            if st.saved_cursor == CursorState::default() {
+                "none".into()
+            } else {
+                where_(&st.saved_cursor)
+            },
+        );
+        put(
+            "DECCKM application cursor keys",
+            on_off(st.mode.contains(TermMode::APPLICATION_CURSOR)),
+        );
+        put(
+            "application keypad",
+            on_off(st.mode.contains(TermMode::APPLICATION_KEYPAD)),
+        );
+        put(
+            "DECAWM autowrap",
+            on_off(st.mode.contains(TermMode::AUTOWRAP)),
+        );
+        put("origin mode", on_off(st.mode.contains(TermMode::ORIGIN)));
+        put(
+            "bracketed paste (2004)",
+            on_off(st.mode.contains(TermMode::BRACKETED_PASTE)),
+        );
+        let mouse = match self.mouse_mode() {
+            MouseMode::Off => "off",
+            MouseMode::X10 => "X10 (9)",
+            MouseMode::Click => "click (1000)",
+            MouseMode::ButtonMotion => "button motion (1002)",
+            MouseMode::AnyMotion => "any motion (1003)",
+        };
+        let sgr = if st.mode.contains(TermMode::MOUSE_SGR) {
+            ", SGR encoding (1006)"
+        } else {
+            ""
+        };
+        put("mouse reporting", format!("{mouse}{sgr}"));
+        put(
+            "focus reporting (1004)",
+            on_off(st.mode.contains(TermMode::FOCUS_REPORT)),
+        );
+        let stack = |s: &[u8]| {
+            if s.is_empty() {
+                "empty".to_string()
+            } else {
+                let v: Vec<String> = s.iter().map(u8::to_string).collect();
+                format!("[{}] (bottom to top)", v.join(", "))
+            }
+        };
+        put(
+            "kitty keyboard stack, main screen",
+            stack(&st.kitty_kbd_main),
+        );
+        put(
+            "kitty keyboard stack, alternate screen",
+            stack(&st.kitty_kbd_alt),
+        );
+        put(
+            "keys encode as",
+            match st.kitty_flags() {
+                0 => "legacy (no kitty flags on the active screen)".into(),
+                f => format!("kitty flags {f}"),
+            },
+        );
+        match &st.sync {
+            Some(sync) => {
+                put(
+                    "synchronized update (2026)",
+                    format!("holding {} bytes", sync.buf.len()),
+                );
+                put(
+                    "~synchronized update held for",
+                    format!("{} ms", sync.started.elapsed().as_millis()),
+                );
+            }
+            None => put("synchronized update (2026)", "off".into()),
+        }
+        put(
+            "G0 charset",
+            match st.g0_charset {
+                Charset::Ascii => "ASCII",
+                Charset::DecSpecialGraphics => "DEC special graphics (ESC ( 0)",
+            }
+            .into(),
+        );
+        let full = st.scroll_top == 0 && st.scroll_bottom + 1 >= st.rows;
+        put(
+            "scroll region (DECSTBM)",
+            format!(
+                "rows {}-{}{}",
+                st.scroll_top + 1,
+                st.scroll_bottom + 1,
+                if full { " (full screen)" } else { "" }
+            ),
+        );
+        // OSC 133: the newest prompt start on the screen, if any.
+        let prompt_row = if on_alt {
+            None
+        } else {
+            st.marks
+                .iter()
+                .rev()
+                .find(|(_, k)| *k == b'A')
+                .and_then(|(abs, _)| abs.checked_sub(st.abs_base))
+                .filter(|r| *r < st.rows as u64)
+                .map(|r| r as u16)
+        };
+        put(
+            "shell integration (OSC 133)",
+            if st.marks.is_empty() {
+                "no marks seen".into()
+            } else if st.at_prompt {
+                "at a prompt".into()
+            } else {
+                "a command is running".into()
+            },
+        );
+        put(
+            "prompt start (OSC 133 A)",
+            match prompt_row {
+                Some(r) => format!("row {}", r + 1),
+                None if on_alt => "not shown (alternate screen)".into(),
+                None => "not on screen".into(),
+            },
+        );
+        if let Some((below, col)) = st.input_at {
+            put(
+                "input start (OSC 133 B)",
+                format!("{below} rows below the prompt start, col {}", col + 1),
+            );
+        }
+        let row = st.cursor.row;
+        put(
+            &format!("row {} (cursor) cells", row + 1),
+            inspect_row(&st.grid, row),
+        );
+        if let Some(p) = prompt_row
+            && p != row
+        {
+            put(
+                &format!("row {} (prompt start) cells", p + 1),
+                inspect_row(&st.grid, p),
+            );
+        }
+        v
     }
 
     /// Revision stamp of a visible row: identical between two calls only
@@ -2267,6 +2584,8 @@ impl State {
         self.pending_response.extend_from_slice(resp.as_bytes());
     }
 
+    /// Clamp the cursor onto the screen, ending a pending wrap: what a
+    /// sequence that moves the cursor or edits the line does.
     fn clamp_cursor(&mut self) {
         if self.cursor.row >= self.rows {
             self.cursor.row = self.rows.saturating_sub(1);
@@ -2274,6 +2593,34 @@ impl State {
         if self.cursor.col >= self.cols {
             self.cursor.col = self.cols.saturating_sub(1);
         }
+    }
+
+    /// Clamp the row only, keeping a pending wrap (`col == cols`): what
+    /// SGR, a mode change, a report or DECRC does. xterm keeps its
+    /// wrap flag across those, so text that reached the last column
+    /// still wraps on the next character even with a colour change in
+    /// between; clamping here drew that character over the last column.
+    fn clamp_keep_wrap(&mut self) {
+        if self.cursor.row >= self.rows {
+            self.cursor.row = self.rows.saturating_sub(1);
+        }
+        if self.cursor.col > self.cols {
+            self.cursor.col = self.cols.saturating_sub(1);
+        }
+    }
+
+    /// Whether the last character printed filled the last column and the
+    /// next one wraps first (xterm's "do_wrap"). Ply keeps that as
+    /// `col == cols`.
+    fn pending_wrap(&self) -> bool {
+        self.cursor.col >= self.cols
+    }
+
+    /// The column the cursor is on as xterm counts it: the last one
+    /// while a wrap is pending. Moves and edits start from here, so BS
+    /// from a pending wrap lands on cols-2 and EL erases the last column.
+    fn cursor_col(&self) -> u16 {
+        self.cursor.col.min(self.cols.saturating_sub(1))
     }
 
     fn newline(&mut self) {
@@ -2336,9 +2683,9 @@ impl State {
     }
 
     fn backspace(&mut self) {
-        if self.cursor.col > 0 {
-            self.cursor.col -= 1;
-        }
+        // From a pending wrap the cursor is on the last column, so one
+        // back is the column before it (xterm); not the last column.
+        self.cursor.col = self.cursor_col().saturating_sub(1);
     }
 
     fn horizontal_tab(&mut self) {
@@ -2684,12 +3031,17 @@ impl State {
 
     fn cursor_forward(&mut self, n: u16) {
         let n = n.max(1);
-        self.cursor.col = (self.cursor.col + n).min(self.cols.saturating_sub(1));
+        self.cursor.col = self
+            .cursor_col()
+            .saturating_add(n)
+            .min(self.cols.saturating_sub(1));
     }
 
     fn cursor_back(&mut self, n: u16) {
         let n = n.max(1);
-        self.cursor.col = self.cursor.col.saturating_sub(n);
+        // Counted from the last column when a wrap is pending (xterm with
+        // reverse-wrap off): CUB 1 there is cols-2, not cols-1.
+        self.cursor.col = self.cursor_col().saturating_sub(n);
     }
 
     fn cursor_position(&mut self, row: u16, col: u16) {
@@ -2700,7 +3052,9 @@ impl State {
 
     fn erase_in_line(&mut self, n: u16) {
         let row = self.cursor.row;
-        let col = self.cursor.col;
+        // At a pending wrap the cursor is on the last column, and EL 0
+        // erases it (xterm's ClearRight); `col == cols` erased nothing.
+        let col = self.cursor_col();
         let cols = self.cols;
         match n {
             0 => self.grid.clear_range(row, col, cols), // cursor → end
@@ -2712,7 +3066,7 @@ impl State {
 
     fn erase_in_display(&mut self, n: u16) {
         let row = self.cursor.row;
-        let col = self.cursor.col;
+        let col = self.cursor_col();
         let rows = self.rows;
         let cols = self.cols;
         match n {
@@ -2735,7 +3089,7 @@ impl State {
 
     fn insert_chars(&mut self, n: u16) {
         let row = self.cursor.row;
-        let col = self.cursor.col;
+        let col = self.cursor_col();
         let cols = self.cols;
         if col >= cols {
             return;
@@ -2753,7 +3107,7 @@ impl State {
 
     fn delete_chars(&mut self, n: u16) {
         let row = self.cursor.row;
-        let col = self.cursor.col;
+        let col = self.cursor_col();
         let cols = self.cols;
         if col >= cols {
             return;
@@ -2905,8 +3259,10 @@ impl State {
     }
 
     fn restore_cursor(&mut self) {
+        // DECSC saves xterm's wrap flag with the position, and DECRC
+        // brings it back.
         self.cursor = self.saved_cursor;
-        self.clamp_cursor();
+        self.clamp_keep_wrap();
     }
 }
 
@@ -3116,7 +3472,11 @@ impl Perform for State {
             0x09 => self.horizontal_tab(),
             0x0a..=0x0c => {
                 // A hard line feed: whatever follows is a new logical line.
+                // It moves the cursor, so a pending wrap ends: the next
+                // character goes on the last column of the new row, not
+                // a row further down.
                 self.grid.set_wrapped(self.cursor.row, false);
+                self.cursor.col = self.cursor_col();
                 self.newline();
             }
             0x0d => self.carriage_return(),
@@ -3226,9 +3586,10 @@ impl Perform for State {
                 .grid
                 .scroll_down_region(self.scroll_top, self.scroll_bottom, arg(0, 1)),
             'X' => {
-                let n = arg(0, 1).min(self.cols.saturating_sub(self.cursor.col));
+                // ECH from a pending wrap erases the last column.
+                let col = self.cursor_col();
+                let n = arg(0, 1).min(self.cols.saturating_sub(col));
                 let row = self.cursor.row;
-                let col = self.cursor.col;
                 self.grid.clear_range(row, col, col + n);
             }
             '@' => self.insert_chars(arg(0, 1)),
@@ -3279,7 +3640,7 @@ impl Perform for State {
                     // CSI ? 6 n — extended cursor position. Same payload as DSR 6.
                     if kind == 6 {
                         let r = self.cursor.row.saturating_add(1);
-                        let c = self.cursor.col.saturating_add(1);
+                        let c = self.cursor_col().saturating_add(1);
                         self.pending_response
                             .extend_from_slice(format!("\x1b[?{r};{c}R").as_bytes());
                     }
@@ -3287,8 +3648,10 @@ impl Perform for State {
                     match kind {
                         5 => self.pending_response.extend_from_slice(b"\x1b[0n"),
                         6 => {
+                            // At a pending wrap xterm reports the last
+                            // column, never one past it.
                             let r = self.cursor.row.saturating_add(1);
-                            let c = self.cursor.col.saturating_add(1);
+                            let c = self.cursor_col().saturating_add(1);
                             self.pending_response
                                 .extend_from_slice(format!("\x1b[{r};{c}R").as_bytes());
                         }
@@ -3304,7 +3667,40 @@ impl Perform for State {
                 );
             }
         }
-        self.clamp_cursor();
+        // A sequence that moves the cursor or edits at it ends a pending
+        // wrap (xterm's ResetWrap); SGR, modes, reports, DECSC/DECRC and
+        // the scrolls leave it. Clamping after *every* CSI drew the
+        // character after "text to the last column, then a colour" over
+        // that column instead of wrapping, one column away from where
+        // the shell believes the cursor is.
+        let ends_wrap = matches!(
+            action,
+            'A' | 'B'
+                | 'e'
+                | 'C'
+                | 'a'
+                | 'D'
+                | 'E'
+                | 'F'
+                | 'G'
+                | '`'
+                | 'H'
+                | 'f'
+                | 'J'
+                | 'K'
+                | 'L'
+                | 'M'
+                | 'P'
+                | 'X'
+                | '@'
+                | 'd'
+                | 'r'
+        );
+        if ends_wrap {
+            self.clamp_cursor();
+        } else {
+            self.clamp_keep_wrap();
+        }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
@@ -3327,7 +3723,10 @@ impl Perform for State {
         match byte {
             b'7' => self.save_cursor(),
             b'8' => self.restore_cursor(),
-            b'D' => self.newline(),
+            b'D' => {
+                self.cursor.col = self.cursor_col();
+                self.newline();
+            }
             b'E' => {
                 self.newline();
                 self.cursor.col = 0;
@@ -3335,6 +3734,7 @@ impl Perform for State {
             b'M' => {
                 // RI — reverse index. Scroll the region down when at the
                 // top of the region; otherwise just move the cursor up.
+                self.cursor.col = self.cursor_col();
                 if self.cursor.row == self.scroll_top {
                     self.grid
                         .scroll_down_region(self.scroll_top, self.scroll_bottom, 1);
@@ -3354,6 +3754,12 @@ impl Perform for State {
                 self.kitty_kbd_main.clear();
                 self.kitty_kbd_alt.clear();
                 self.cursor_style = self.default_cursor_style;
+                // DECSTBM too: a region left behind by a program that
+                // died would otherwise outlive the reset, and every dump
+                // starts with RIS and only re-sends a region that isn't
+                // the full screen, so a replica kept the stale one.
+                self.scroll_top = 0;
+                self.scroll_bottom = self.rows.saturating_sub(1);
             }
             _ => {}
         }
@@ -3539,6 +3945,10 @@ impl Perform for State {
     fn put(&mut self, _: u8) {}
     fn unhook(&mut self) {}
 }
+
+#[cfg(test)]
+#[path = "term_xterm_tests.rs"]
+mod xterm_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4157,8 +4567,10 @@ mod tests {
         t.resize(3, 6);
         assert_eq!(row_text(&t, 0), "abcdef");
         assert_eq!(row_text(&t, 1), "ghijkl");
-        // Exactly past a full row: pending-wrap on that row, like xterm.
-        assert_eq!(t.cursor(), (1, 6));
+        // Exactly past a full row: pending-wrap on that row, like xterm,
+        // with the cursor drawn on the last column.
+        assert_eq!(t.cursor(), (1, 5));
+        assert!(t.pending_wrap());
         t.feed(b"m");
         assert_eq!(row_text(&t, 2), "m");
     }
@@ -5119,5 +5531,72 @@ mod tests {
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].action, b't');
         assert_eq!(imgs[0].payload, b"BBB");
+    }
+
+    /// The parser's cost on the two paths typing and output take: bulk
+    /// coloured output (a build log, `ls --color`) in MB/s, and one
+    /// echoed keystroke at a coloured prompt per feed, the way a shell
+    /// echoes as you type. Plus `dump_state` of a full screen with 2 000
+    /// rows of history, what every attach and resync costs. Best of five.
+    /// `cargo test -p ply-term --release feed_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing; run by hand"]
+    fn feed_cost() {
+        let best = |f: &mut dyn FnMut()| {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                f();
+                best = best.min(t.elapsed());
+            }
+            best
+        };
+        // ~8 MiB of 100-column lines, each with a few SGR runs.
+        let mut bulk = Vec::new();
+        let mut i = 0u32;
+        while bulk.len() < 8 << 20 {
+            bulk.extend_from_slice(
+                format!(
+                    "\x1b[32m{i:>8}\x1b[0m \x1b[1;34msrc/module_{i}.rs\x1b[0m: compiling \
+                     some ordinary output text that fills the line {i}\r\n"
+                )
+                .as_bytes(),
+            );
+            i += 1;
+        }
+        let bulk_t = best(&mut || {
+            let mut t = Term::new(50, 200);
+            t.feed(&bulk);
+        });
+        let mbps = bulk.len() as f64 / (1 << 20) as f64 / bulk_t.as_secs_f64();
+        // 20 000 keystroke echoes: one char, a colour change and an
+        // erase-to-end the way zsh-syntax-highlighting repaints.
+        let keys: Vec<Vec<u8>> = (0..20_000u32)
+            .map(|k| {
+                format!("\x1b[32m{}\x1b[0m\x1b[K", (b'a' + (k % 26) as u8) as char).into_bytes()
+            })
+            .collect();
+        let echo_t = best(&mut || {
+            let mut t = Term::new(50, 200);
+            t.feed(b"\x1b[1;35m~/src/project\x1b[0m main \x1b[33m%\x1b[0m ");
+            for (n, k) in keys.iter().enumerate() {
+                if n % 150 == 0 {
+                    t.feed(b"\r\n% ");
+                }
+                t.feed(k);
+            }
+        });
+        let per_key = echo_t / keys.len() as u32;
+        let mut full = Term::new(50, 200);
+        full.feed(&bulk[..bulk.len().min(4 << 20)]);
+        let dump_t = best(&mut || {
+            let _ = full.dump_state();
+        });
+        println!(
+            "feed_cost: bulk {:.1} MB/s ({} bytes in {bulk_t:?}), keystroke echo {per_key:?} \
+             per feed, dump_state (2000 history rows + 50x200) {dump_t:?}",
+            mbps,
+            bulk.len()
+        );
     }
 }

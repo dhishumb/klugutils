@@ -597,6 +597,26 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 send(&writer, &reply).await?;
             }
 
+            ClientMsg::InspectPane {
+                pane,
+                session: in_session,
+            } => {
+                let reply = match crate::mux::inspect_pane(&mux, pane, in_session.as_deref()).await
+                {
+                    Ok(r) => ServerMsg::PaneState(r),
+                    Err(e) => ServerMsg::Error(e.to_string()),
+                };
+                send(&writer, &reply).await?;
+            }
+
+            ClientMsg::ReplicaState {
+                req,
+                pane: _,
+                lines,
+            } => {
+                crate::mux::replica_answered(req, lines);
+            }
+
             ClientMsg::Store(op) => {
                 let storage = mux.lock().await.storage();
                 // Off the runtime: an export takes a moment, and `unlock`
@@ -1118,6 +1138,14 @@ async fn pump_events(
             }
             Ok(SessionEvent::Raise) => {
                 if send(&writer, &ServerMsg::Raise).await.is_err() {
+                    break;
+                }
+            }
+            Ok(SessionEvent::InspectReplica { pane, req }) => {
+                if send(&writer, &ServerMsg::InspectReplica { req, pane })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }

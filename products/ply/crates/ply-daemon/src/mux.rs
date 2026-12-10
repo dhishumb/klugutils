@@ -100,6 +100,14 @@ pub enum SessionEvent {
         pane: PaneId,
         what: crate::notices::Happened,
     },
+    /// `ply inspect` asks each window for its replica of `pane`. Sent on
+    /// the pane's own event handle with its term locked, right after the
+    /// daemon read that term, so every window sees it after exactly the
+    /// output the daemon's answer reflects.
+    InspectReplica {
+        pane: PaneId,
+        req: u64,
+    },
 }
 
 /// A pane's screen as `Term::dump_state` renders it, with the size it was
@@ -135,6 +143,30 @@ fn send_event(events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>, e
 }
 
 type ChildSlot = Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>;
+
+/// After the daemon's term parsed something: the client's parser answers
+/// queries and renders images; ours just keeps state, so drop those side
+/// channels, and take what the program wants the user told. However many
+/// bells, one: it is the same "come and look".
+fn drain_side_channels(t: &mut ply_term::Term) -> (Vec<ply_term::Notice>, bool) {
+    let _ = t.take_responses();
+    let _ = t.drain_kitty_images();
+    let notices = t.take_notices();
+    let bell = t.take_bells() > 0;
+    (notices, bell)
+}
+
+fn publish_notices(
+    events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>,
+    id: PaneId,
+    notices: Vec<ply_term::Notice>,
+    bell: bool,
+) {
+    let bell = bell.then_some(crate::notices::Happened::Bell);
+    for what in notices.into_iter().map(Into::into).chain(bell) {
+        send_event(events, SessionEvent::Notice { pane: id, what });
+    }
+}
 
 /// The PTY reader: a blocking thread (portable-pty is sync) that feeds the
 /// daemon-side terminal and publishes `Output`. When the PTY closes it
@@ -187,15 +219,7 @@ fn start_reader(
                             Err(poisoned) => poisoned.into_inner(),
                         };
                         t.feed(&chunk);
-                        // The client's parser answers queries
-                        // and renders images; ours just keeps
-                        // state, so drop those side channels.
-                        let _ = t.take_responses();
-                        let _ = t.drain_kitty_images();
-                        let notices = t.take_notices();
-                        // However many in this chunk, one bell: it is
-                        // the same "come and look".
-                        let bell = t.take_bells() > 0;
+                        let (notices, bell) = drain_side_channels(&mut t);
                         let seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
                         send_event(
                             &events,
@@ -205,10 +229,7 @@ fn start_reader(
                                 bytes: chunk,
                             },
                         );
-                        let bell = bell.then_some(crate::notices::Happened::Bell);
-                        for what in notices.into_iter().map(Into::into).chain(bell) {
-                            send_event(&events, SessionEvent::Notice { pane: id, what });
-                        }
+                        publish_notices(&events, id, notices, bell);
                     }
                     Err(_) => break,
                 }
@@ -631,6 +652,47 @@ impl Pane {
             .and_then(|c| c.process_id())
             .map_or(0, |p| p as i32);
         Some((fd, pid))
+    }
+
+    /// Release a synchronized update (DEC 2026) the program has held past
+    /// the timeout. The reader only parses when bytes arrive, so a
+    /// program that sent BSU and then stalled left the daemon's term
+    /// holding the frame: dumps for an attach or resync showed the screen
+    /// without it, and an `OSC 133 D` inside it never became a notice.
+    /// Windows flush their own replicas on their idle tick; this is the
+    /// daemon's. No output event: no new bytes, and the replicas release
+    /// the same bytes themselves.
+    pub fn flush_expired_sync(&self) -> bool {
+        let Ok(mut t) = self.term.lock() else {
+            return false;
+        };
+        if !t.flush_expired_sync() {
+            return false;
+        }
+        let (notices, bell) = drain_side_channels(&mut t);
+        publish_notices(&self.events, self.id, notices, bell);
+        true
+    }
+
+    /// `ply inspect`: the daemon's term state for this pane, and the
+    /// question to every window put in the pane's output stream at the
+    /// same point (the term stays locked across both, as the reader's
+    /// feed-and-publish does). Returns the lines and the sequence they
+    /// reflect. Reads only.
+    pub fn inspect_and_ask(&self, req: u64) -> Option<(Vec<(String, String)>, u64)> {
+        let t = self.term.lock().ok()?;
+        let lines = t.inspect();
+        let seq = self.seq.load(Ordering::Acquire);
+        send_event(
+            &self.events,
+            SessionEvent::InspectReplica { pane: self.id, req },
+        );
+        Some((lines, seq))
+    }
+
+    /// The pane's screen sequence (`seq`): changes on every feed.
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
     }
 
     /// A clean re-render of the screen, with the size it was rendered for
@@ -2473,8 +2535,25 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
     replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last: Vec<u8> = Vec::new();
     let mut last_revs: HashMap<PaneId, u64> = HashMap::new();
+    // Held synchronized updates past their timeout (`Pane::
+    // flush_expired_sync`). Cheap: one try per pane, and a pane holding
+    // nothing costs a lock and a comparison.
+    let mut sync_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = sync_tick.tick() => {
+                let panes: Vec<Arc<Pane>> = {
+                    let s = session.lock().await;
+                    if s.deleted {
+                        return;
+                    }
+                    s.panes.values().cloned().collect()
+                };
+                for p in panes {
+                    p.flush_expired_sync();
+                }
+            }
             _ = layout_tick.tick() => {
                 let (name, snap, history) = {
                     let s = session.lock().await;
@@ -3689,6 +3768,110 @@ fn check_pane(
         }
     }
     Ok(())
+}
+
+/// How long `ply inspect` waits for the windows' replicas. A window
+/// answers from its event loop at once; one that doesn't (asleep, gone,
+/// resyncing after a lag) is reported as missing rather than waited for.
+const INSPECT_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+type ReplicaLines = Vec<(String, String)>;
+
+/// `ply inspect` requests waiting on windows' `ReplicaState`, by request.
+fn replica_waiters()
+-> &'static std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<ReplicaLines>>> {
+    static W: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<ReplicaLines>>>,
+    > = std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+/// A window's `ReplicaState`: hand it to the `inspect_pane` waiting on
+/// `req`, if it still is.
+pub fn replica_answered(req: u64, lines: ReplicaLines) {
+    if let Ok(w) = replica_waiters().lock()
+        && let Some(tx) = w.get(&req)
+    {
+        let _ = tx.send(lines);
+    }
+}
+
+/// `ClientMsg::InspectPane`: the daemon's term state for a pane and each
+/// attached window's replica of it (`Term::inspect`). Nothing is changed:
+/// the term is only read, and the windows are only asked.
+pub async fn inspect_pane(
+    mux: &Arc<Mutex<Mux>>,
+    pane: Option<PaneId>,
+    session: Option<&str>,
+) -> Result<ply_protocol::PaneStateReport> {
+    let sessions = mux.lock().await.snapshot_handles();
+    let candidates: Vec<&(String, Arc<Mutex<Session>>)> = sessions
+        .iter()
+        .filter(|(n, _)| session.is_none_or(|want| want == n))
+        .collect();
+    if candidates.is_empty() {
+        match session {
+            Some(want) => anyhow::bail!("no running session named {want}"),
+            None => anyhow::bail!("no session is running"),
+        }
+    }
+    if pane.is_none() && candidates.len() > 1 {
+        let mut names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        anyhow::bail!(
+            "{} sessions are running ({}): name one with --session, or give a pane id \
+             (`ply ls --json` lists them)",
+            names.len(),
+            names.join(", ")
+        );
+    }
+    let mut found = None;
+    for (name, sess) in candidates {
+        let s = sess.lock().await;
+        let id = pane.unwrap_or_else(|| s.focused());
+        if let Some(p) = s.panes.get(&id) {
+            found = Some((name.clone(), p.clone(), s.client_sizes.len()));
+            break;
+        }
+    }
+    let Some((name, p, windows)) = found else {
+        anyhow::bail!("no such pane: {}", pane.map_or(0, |p| p.0));
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let req = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Ok(mut w) = replica_waiters().lock() {
+        w.insert(req, tx);
+    }
+    let asked = p.inspect_and_ask(req);
+    let mut replicas = Vec::new();
+    if asked.is_some() && windows > 0 {
+        let deadline = tokio::time::Instant::now() + INSPECT_WAIT;
+        while replicas.len() < windows {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(lines)) => replicas.push(ply_protocol::ReplicaReport {
+                    window: replicas.len() as u32 + 1,
+                    lines,
+                }),
+                _ => break,
+            }
+        }
+    }
+    if let Ok(mut w) = replica_waiters().lock() {
+        w.remove(&req);
+    }
+    let Some((daemon, seq)) = asked else {
+        anyhow::bail!("pane {}: its screen can't be read", p.id.0);
+    };
+    Ok(ply_protocol::PaneStateReport {
+        pane: p.id,
+        session: name,
+        daemon,
+        replicas,
+        windows: windows as u32,
+        output_moved: p.seq() != seq,
+    })
 }
 
 /// Live panes per session, for `StopDaemon` to refuse on. Sessions only

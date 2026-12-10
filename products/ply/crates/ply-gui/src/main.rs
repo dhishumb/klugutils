@@ -14,6 +14,8 @@ mod heal;
 mod help;
 mod image_pipeline;
 mod input_map;
+mod inspect;
+mod key_probe;
 mod keymap;
 mod locked;
 mod macos;
@@ -104,6 +106,7 @@ fn main() -> Result<()> {
         Some("run") => cli::run(&args[2..]),
         Some("close-pane") => cli::close_pane(&args[2..]),
         Some("focus-pane") => cli::focus_pane(&args[2..]),
+        Some("inspect") => cli::inspect(&args[2..]),
         Some("daemon") => cli::daemon(&args[2..]),
         Some("store") => cli::store(&args[2..]),
         Some("window") => heal::window(&args[2..]),
@@ -351,6 +354,9 @@ fn print_help() {
     );
     println!(
         "    ply window heal [--reopen] [session]  a window at the wrong size or deaf to keys: set it right from another terminal, ssh or a console (every window without a session); --reopen closes it and prints the `ply attach` that reopens it. Never touches plyd: shells keep running. A window older than this command closes on heal"
+    );
+    println!(
+        "    ply inspect [<pane id>] [--session S]  a pane's terminal state from plyd and each window: cursor, wrap, modes, kitty keys, the cursor and prompt rows' cells; differences flagged (no pane id: the focused pane of S or of the only session). Reads only"
     );
     println!("    ply checkpoints           list checkpoints");
     println!(

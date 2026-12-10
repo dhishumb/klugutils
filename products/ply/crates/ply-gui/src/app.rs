@@ -169,6 +169,10 @@ pub enum UserEvent {
     /// `restart now`'s check that the plyd it would start can read the
     /// state key: its line, or why not. Nothing has been stopped yet.
     RestartChecked(Result<String, String>),
+    /// The palette's `inspect`, answered on a connection of its own (plyd
+    /// asks this window for its replica over the main one meanwhile): the
+    /// report and its count of differences, or why not.
+    Inspected(Result<(String, usize), String>),
     /// The daemon hung up and the client is reconnecting (a daemon
     /// upgrade, most often).
     Reconnecting,
@@ -911,6 +915,12 @@ struct State {
     /// The which-key sheet's clock; its content comes from the keymap
     /// and the current mode each frame.
     which_key: WhichKey,
+    /// `[keys] option_space = "escape"`: Option+Space sends `ESC SP`
+    /// instead of a plain space (`KeyEncoding::alt_space_escape`).
+    option_space_escape: bool,
+    /// `probe keys`: the next keys are described in the notice band
+    /// instead of being sent (`crate::key_probe`).
+    key_probe: Option<crate::key_probe::KeyProbe>,
     /// ⌘ is down and nothing has been pressed with it yet — the top
     /// level of the sheet is pending. Cleared by the first key, so the
     /// release of ⌘ after `⌘p` does not close the panes level.
@@ -1427,6 +1437,8 @@ impl ApplicationHandler<UserEvent> for App {
             titlebar: self.config.window.titlebar,
             last_input_at: None,
             which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
+            option_space_escape: self.config.keys.option_space_escape,
+            key_probe: None,
             super_solo: false,
             tab_flash: TabFlash::new(crate::tabflash::FLASH_TTL),
             sidebar: None,
@@ -1994,6 +2006,36 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 state.window.request_redraw();
             }
+            UserEvent::Server(ServerMsg::InspectReplica { req, pane }) => {
+                // `ply inspect`: this window's replica of the pane, read
+                // and nothing else. The lines hold the cursor and prompt
+                // rows, so they go to plyd only, never to the log.
+                let lines = state
+                    .panes
+                    .get(&pane)
+                    .map(|t| t.inspect())
+                    .unwrap_or_default();
+                let _ = state
+                    .commands
+                    .send(ClientMsg::ReplicaState { req, pane, lines });
+            }
+            UserEvent::Inspected(result) => {
+                let text = match result {
+                    Ok((report, diffs)) => {
+                        state.copy_text_to_clipboard(report);
+                        match diffs {
+                            0 => "pane state copied to the clipboard: plyd and the window agree"
+                                .to_string(),
+                            n => format!(
+                                "pane state copied to the clipboard: {n} difference(s) between plyd and a window"
+                            ),
+                        }
+                    }
+                    Err(e) => format!("inspect: {e}"),
+                };
+                state.notice = Some((text, Some(Instant::now() + NOTICE_TTL * 2)));
+                state.window.request_redraw();
+            }
             UserEvent::Server(_) | UserEvent::DaemonBuild { .. } => {}
             UserEvent::Reconnecting => {
                 // Usually a daemon upgrade: the same plyd answers again
@@ -2519,6 +2561,18 @@ impl ApplicationHandler<UserEvent> for App {
                 want(now + crate::locked::POLL, &mut wake);
             } else {
                 want(due, &mut wake);
+            }
+        }
+        if let Some(probe) = &state.key_probe {
+            if now >= probe.deadline() {
+                state.key_probe = None;
+                state.notice = Some((
+                    "key probe ended (no key for a while)".into(),
+                    Some(now + NOTICE_TTL),
+                ));
+                state.window.request_redraw();
+            } else {
+                want(probe.deadline(), &mut wake);
             }
         }
         if let Some((_, Some(gone))) = state.notice {
@@ -3791,6 +3845,31 @@ impl State {
             // then comes up locked, and every window says so and can
             // `unlock` (nothing saved is lost or written over meanwhile).
             Action::RestartAnyway => return self.restart_now(),
+            Action::InspectPane => {
+                let Some(pane) = self.focused_pane else {
+                    return Some("no pane to inspect".into());
+                };
+                // Off this thread, on its own connection: plyd asks this
+                // window for its replica over the main one, which the
+                // event loop must be free to answer.
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let r = crate::cli::inspect_report(Some(pane), None)
+                        .map(|r| crate::inspect::format_report(&r))
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = proxy.send_event(UserEvent::Inspected(r));
+                });
+                self.notice = Some((
+                    "inspecting the pane…".into(),
+                    Some(Instant::now() + NOTICE_TTL),
+                ));
+            }
+            Action::ProbeKeys => {
+                let probe = crate::key_probe::KeyProbe::new(Instant::now());
+                self.notice = Some((probe.band(), Some(probe.deadline())));
+                self.key_probe = Some(probe);
+                self.window.request_redraw();
+            }
             Action::Notify(on) => {
                 // This window at once; plyd reads the file within seconds
                 // (and every other window when its watcher fires).
@@ -4748,6 +4827,10 @@ impl State {
         // releasing ⌘ afterwards should not close the sheet.
         self.super_solo = false;
         self.last_key_at = Some(Instant::now());
+        if self.key_probe.is_some() {
+            self.probe_key(&event);
+            return;
+        }
         if self.which_key.pinned()
             && matches!(self.mode, Mode::Terminal)
             && self.key_mode.is_none()
@@ -4792,6 +4875,63 @@ impl State {
         // A query that arrived mid-palette, mid-chord or under another
         // question gets its prompt once the user is back at the terminal.
         self.maybe_open_clipboard_prompt();
+    }
+
+    /// `probe keys`: say what this key would do — a Ply binding, or the
+    /// bytes the focused pane would get, in its encoding — and send
+    /// nothing. Esc ends the probe; so do `MAX_KEYS` keys. Not logged.
+    fn probe_key(&mut self, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key as WKey, NamedKey};
+        let now = Instant::now();
+        if matches!(event.logical_key, WKey::Named(NamedKey::Escape)) && self.mods.is_empty() {
+            self.key_probe = None;
+            self.notice = Some(("key probe ended".into(), Some(now + NOTICE_TTL)));
+            self.window.request_redraw();
+            return;
+        }
+        let enc = self.focused_key_encoding();
+        let logical = crate::input_map::logical_key(event, self.mods);
+        // What `handle_key_inner` would do with it in the terminal: the
+        // copy / paste chords and the keymap first, then the encoder.
+        let binding = if is_copy_chord(event, self.mods) {
+            Some("copy".to_string())
+        } else if is_paste_chord(event, self.mods) {
+            Some("paste".to_string())
+        } else {
+            KeyChord::from_event(event, self.mods).and_then(|chord| {
+                self.keymap
+                    .lookup(self.key_mode.as_deref(), &chord)
+                    .map(|acts| {
+                        acts.iter()
+                            .map(|a| a.label())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+            })
+        };
+        let outcome = match binding {
+            Some(label) => crate::key_probe::Outcome::Binding(label),
+            None => match crate::input_map::translate_logical(&logical, self.mods, enc) {
+                Some(bytes) => crate::key_probe::Outcome::Bytes(bytes),
+                None => crate::key_probe::Outcome::Nothing,
+            },
+        };
+        let line = crate::key_probe::line(&logical, self.mods, &outcome, enc);
+        let Some(probe) = self.key_probe.as_mut() else {
+            return;
+        };
+        let done = probe.record(now, line);
+        let band = probe.band();
+        if done {
+            self.key_probe = None;
+            self.notice = Some((
+                format!("{band}   (probe ended)"),
+                Some(now + NOTICE_TTL * 3),
+            ));
+        } else {
+            self.notice = Some((band, Some(probe.deadline())));
+        }
+        self.window.request_redraw();
     }
 
     /// Reply to an OSC 52 query: the clipboard if `allow`, otherwise an
@@ -5937,8 +6077,12 @@ impl State {
             .map(|t| KeyEncoding {
                 app_cursor: t.app_cursor(),
                 kitty_flags: t.kitty_keyboard_flags(),
+                alt_space_escape: self.option_space_escape,
             })
-            .unwrap_or_default()
+            .unwrap_or(KeyEncoding {
+                alt_space_escape: self.option_space_escape,
+                ..KeyEncoding::default()
+            })
     }
 
     /// DEC 1004 focus reporting: `CSI I` on focus in, `CSI O` on focus
@@ -6382,6 +6526,7 @@ impl State {
         self.keymap = Keymap::from_config(&cfg.keys);
         self.which_key
             .set_delay(Duration::from_millis(cfg.keys.which_key_delay_ms));
+        self.option_space_escape = cfg.keys.option_space_escape;
         if let Some(m) = &self.key_mode
             && !self.keymap.has_mode(m)
         {

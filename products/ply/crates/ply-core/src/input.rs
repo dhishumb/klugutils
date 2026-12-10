@@ -44,6 +44,11 @@ pub struct KeyEncoding {
     /// Kitty keyboard protocol flags currently in effect for the pane.
     /// Only bit 0 (disambiguate) is honoured today.
     pub kitty_flags: u8,
+    /// `[keys] option_space = "escape"`: Option+Space keeps the legacy
+    /// `ESC SP`. Off (the default), it is a plain space unless the
+    /// program asked for the kitty protocol. Not pane state: the GUI
+    /// fills it from the config.
+    pub alt_space_escape: bool,
 }
 
 impl KeyEncoding {
@@ -52,6 +57,89 @@ impl KeyEncoding {
     fn disambiguate(self) -> bool {
         self.kitty_flags & Self::KITTY_DISAMBIGUATE != 0
     }
+
+    /// The encoding in words, for the key probe: `legacy`, `legacy,
+    /// application cursor keys`, `kitty flags 1`, and the Option+Space
+    /// setting when it changes anything.
+    pub fn describe(self) -> String {
+        let mut s = if self.kitty_flags != 0 {
+            format!("kitty flags {}", self.kitty_flags)
+        } else {
+            "legacy".to_string()
+        };
+        if self.app_cursor && !self.disambiguate() {
+            s.push_str(", application cursor keys");
+        }
+        if self.alt_space_escape && !self.disambiguate() {
+            s.push_str(", option_space = escape");
+        }
+        s
+    }
+}
+
+/// Bytes as a person reads them: `ESC [ 3 2 ; 3 u` comes out as
+/// `CSI 32;3u`, a lone `ESC` as `ESC`, control bytes by name (`NUL`,
+/// `CR`, `^A`), a space as `SP`, printable text as itself, anything
+/// else as hex. What the key probe shows for each key.
+pub fn escape_bytes(bytes: &[u8]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // `ESC [` is CSI; the parameters and final byte stay together.
+        if b == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            let end = (j + 1).min(bytes.len());
+            out.push(format!(
+                "CSI {}",
+                String::from_utf8_lossy(&bytes[i + 2..end])
+            ));
+            i = end;
+            continue;
+        }
+        if b == 0x1b && bytes.get(i + 1) == Some(&b'O') && i + 2 < bytes.len() {
+            out.push(format!("SS3 {}", bytes[i + 2] as char));
+            i += 3;
+            continue;
+        }
+        let word = match b {
+            0x00 => "NUL".to_string(),
+            0x08 => "BS".to_string(),
+            0x09 => "TAB".to_string(),
+            0x0a => "LF".to_string(),
+            0x0d => "CR".to_string(),
+            0x1b => "ESC".to_string(),
+            0x20 => "SP".to_string(),
+            0x7f => "DEL".to_string(),
+            0x01..=0x1f => format!("^{}", (b + 0x40) as char),
+            0x21..=0x7e => (b as char).to_string(),
+            _ => {
+                // A UTF-8 character typed with Option (`å`): show it, and
+                // its bytes, since those are what the shell receives.
+                let len = match b {
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf7 => 4,
+                    _ => 1,
+                };
+                let end = (i + len).min(bytes.len());
+                let hex: Vec<String> = bytes[i..end].iter().map(|x| format!("{x:02x}")).collect();
+                let word = match std::str::from_utf8(&bytes[i..end]) {
+                    Ok(s) if len > 1 => format!("{s} ({})", hex.join(" ")),
+                    _ => format!("0x{}", hex.join(" 0x")),
+                };
+                out.push(word);
+                i = end;
+                continue;
+            }
+        };
+        out.push(word);
+        i += 1;
+    }
+    out.join(" ")
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +239,16 @@ pub fn key_to_bytes(key: &Key, mods: Mods, enc: KeyEncoding) -> Vec<u8> {
     let disambiguate = enc.disambiguate();
 
     match key {
+        // Option+Space (and Option+Shift+Space) with no Ctrl and no
+        // kitty protocol: a plain space. `ESC SP` is what xterm sends,
+        // but no shell binds it to anything that inserts — zsh's emacs
+        // keymap runs expand-history and the space is gone — and with
+        // a window manager whose leader is Option, Option is often still
+        // down when Space is typed. A program that wants the key asks
+        // for the kitty protocol and gets `CSI 32;3u` below.
+        Key::Char(' ') if mods.alt && !mods.ctrl && !disambiguate && !enc.alt_space_escape => {
+            out.push(b' ');
+        }
         Key::Char(c) => {
             if disambiguate && (mods.ctrl || mods.alt) {
                 // Kitty: the *unshifted* codepoint plus the modifier
@@ -411,14 +509,17 @@ mod tests {
     const LEGACY: KeyEncoding = KeyEncoding {
         app_cursor: false,
         kitty_flags: 0,
+        alt_space_escape: false,
     };
     const APP_CURSOR: KeyEncoding = KeyEncoding {
         app_cursor: true,
         kitty_flags: 0,
+        alt_space_escape: false,
     };
     const KITTY1: KeyEncoding = KeyEncoding {
         app_cursor: false,
         kitty_flags: KeyEncoding::KITTY_DISAMBIGUATE,
+        alt_space_escape: false,
     };
     const CTRL: Mods = Mods {
         ctrl: true,
@@ -529,9 +630,92 @@ mod tests {
         let enc = KeyEncoding {
             app_cursor: true,
             kitty_flags: 1,
+            alt_space_escape: false,
         };
         assert_eq!(k(Key::Up, Mods::default(), enc), b"\x1b[A");
         assert_eq!(k(Key::Up, CTRL, enc), b"\x1b[1;5A");
+    }
+
+    const ALT_SHIFT: Mods = Mods {
+        ctrl: false,
+        alt: true,
+        shift: true,
+    };
+    const CTRL_ALT: Mods = Mods {
+        ctrl: true,
+        alt: true,
+        shift: false,
+    };
+    const ESC_SPACE: KeyEncoding = KeyEncoding {
+        app_cursor: false,
+        kitty_flags: 0,
+        alt_space_escape: true,
+    };
+
+    /// Space with every modifier, legacy encoding. xterm sends `ESC SP`
+    /// for Alt+Space; Ply sends a plain space unless `option_space =
+    /// "escape"`, because zsh's emacs keymap binds `ESC SP` to
+    /// expand-history (nothing is inserted) and a window manager whose
+    /// leader is Option leaves Option down while Space is typed. Ctrl
+    /// combinations are xterm's: Ctrl+Space is NUL, Ctrl+Alt+Space
+    /// `ESC NUL`.
+    #[test]
+    fn space_with_each_modifier_legacy() {
+        assert_eq!(k(Key::Char(' '), Mods::default(), LEGACY), b" ");
+        assert_eq!(k(Key::Char(' '), SHIFT, LEGACY), b" ");
+        assert_eq!(k(Key::Char(' '), CTRL, LEGACY), b"\0");
+        assert_eq!(k(Key::Char(' '), CTRL_SHIFT, LEGACY), b"\0");
+        assert_eq!(k(Key::Char(' '), ALT, LEGACY), b" ");
+        assert_eq!(k(Key::Char(' '), ALT_SHIFT, LEGACY), b" ");
+        assert_eq!(k(Key::Char(' '), CTRL_ALT, LEGACY), b"\x1b\0");
+        // The setting restores xterm's `ESC SP`; nothing else changes.
+        assert_eq!(k(Key::Char(' '), ALT, ESC_SPACE), b"\x1b ");
+        assert_eq!(k(Key::Char(' '), ALT_SHIFT, ESC_SPACE), b"\x1b ");
+        assert_eq!(k(Key::Char(' '), Mods::default(), ESC_SPACE), b" ");
+        assert_eq!(k(Key::Char(' '), CTRL, ESC_SPACE), b"\0");
+        // Other Option combinations keep their ESC prefix either way.
+        assert_eq!(k(Key::Char('b'), ALT, LEGACY), b"\x1bb");
+        assert_eq!(k(Key::Char('.'), ALT, LEGACY), b"\x1b.");
+    }
+
+    /// With the kitty protocol on, a modified Space is `CSI 32 ; m u`
+    /// whatever `option_space` says: the program asked for every key.
+    #[test]
+    fn space_with_each_modifier_kitty() {
+        assert_eq!(k(Key::Char(' '), Mods::default(), KITTY1), b" ");
+        assert_eq!(k(Key::Char(' '), SHIFT, KITTY1), b" ");
+        assert_eq!(k(Key::Char(' '), ALT, KITTY1), b"\x1b[32;3u");
+        assert_eq!(k(Key::Char(' '), ALT_SHIFT, KITTY1), b"\x1b[32;4u");
+        assert_eq!(k(Key::Char(' '), CTRL, KITTY1), b"\x1b[32;5u");
+        assert_eq!(k(Key::Char(' '), CTRL_ALT, KITTY1), b"\x1b[32;7u");
+        let kitty_esc = KeyEncoding {
+            alt_space_escape: true,
+            ..KITTY1
+        };
+        assert_eq!(k(Key::Char(' '), ALT, kitty_esc), b"\x1b[32;3u");
+    }
+
+    #[test]
+    fn escaped_bytes_read_as_a_person_would() {
+        assert_eq!(escape_bytes(b"\x1b "), "ESC SP");
+        assert_eq!(escape_bytes(b"\0"), "NUL");
+        assert_eq!(escape_bytes(b"\x1b[32;3u"), "CSI 32;3u");
+        assert_eq!(escape_bytes(b"\x1bOA"), "SS3 A");
+        assert_eq!(escape_bytes(b"\x1b\x1b"), "ESC ESC");
+        assert_eq!(escape_bytes(b"\x03"), "^C");
+        assert_eq!(escape_bytes(b"\r"), "CR");
+        assert_eq!(escape_bytes(b"\x7f"), "DEL");
+        assert_eq!(escape_bytes(b"rm"), "r m");
+        assert_eq!(escape_bytes("å".as_bytes()), "å (c3 a5)");
+        assert_eq!(escape_bytes(&[0xff]), "0xff");
+    }
+
+    #[test]
+    fn encoding_in_words() {
+        assert_eq!(LEGACY.describe(), "legacy");
+        assert_eq!(APP_CURSOR.describe(), "legacy, application cursor keys");
+        assert_eq!(KITTY1.describe(), "kitty flags 1");
+        assert_eq!(ESC_SPACE.describe(), "legacy, option_space = escape");
     }
 
     #[test]

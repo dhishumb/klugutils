@@ -273,6 +273,7 @@ extends = "ply"
 [keys]
 preset = "mine"            # "ply" (default), "zellij", a name in ~/.ply/keymaps/, or a path
 which_key_delay_ms = 300   # pause before the which-key sheet opens; 0 = at once
+option_space = "space"     # Option+Space types a space; "escape" sends xterm's ESC SP
 "cmd+d" = "split down"     # …or just override single chords here
 [keys.modes.pane]          # per-mode overrides work the same way
 "z" = ["zoom", "normal"]   # a list runs in order; "normal" leaves the mode
