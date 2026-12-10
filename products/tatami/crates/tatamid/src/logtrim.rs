@@ -101,8 +101,9 @@ fn kept_a_day(line: &[u8]) -> bool {
 
 /// The starts of the info lines that record what happened to the desk:
 /// a change of monitors, the session going and coming back, a profile or
-/// desk saved or restored, the layout asserted again.
-const DESK_RECORD: [&[u8]; 9] = [
+/// desk saved or restored, the layout asserted again, a new window given
+/// a workspace of its own or declined one, a window left unmanaged.
+const DESK_RECORD: [&[u8]; 11] = [
     b"screens:",
     b"desk ",
     b"desk:",
@@ -112,6 +113,8 @@ const DESK_RECORD: [&[u8]; 9] = [
     b"profile:",
     b"saved profile",
     b"restor",
+    b"own workspace:",
+    b"not managed:",
 ];
 
 /// `2026-11-05T17:48:08` from the start of a line, past any colour codes
@@ -213,7 +216,10 @@ mod tests {
                     2026-11-05T03:00:04.000000Z  INFO saved profile work (12 windows)\n\
                     2026-11-05T03:00:05.000000Z  INFO restoring 12 windows from profile work\n\
                     2026-11-05T03:00:06.000000Z  INFO profile auto/x saved automatically\n\
-                    \x1b[2m2026-11-05T03:00:07.000000Z\x1b[0m \x1b[32m INFO\x1b[0m restore: gave up waiting for windows app=com.a\n";
+                    \x1b[2m2026-11-05T03:00:07.000000Z\x1b[0m \x1b[32m INFO\x1b[0m restore: gave up waiting for windows app=com.a\n\
+                    2026-11-05T03:00:07.100000Z  INFO own workspace: given app=com.google.Chrome subrole=AXStandardWindow size=1200x800 workspace=chrome how=made\n\
+                    2026-11-05T03:00:07.200000Z  INFO own workspace: declined app=com.a subrole=AXDialog size=400x200 reason=it floats\n\
+                    2026-11-05T03:00:07.300000Z  INFO not managed: the window is above the normal window layer app=com.microsoft.teams2 subrole=AXStandardWindow size=360x110\n";
         let dropped = "2026-11-05T03:00:08.000000Z  INFO tile is out of its slot; laying its workspace out again\n\
                        2026-11-05T03:00:09.000000Z  INFO a key mentions screens: here\n";
         let new = "2026-11-05T15:30:00.000000Z  INFO new\n";

@@ -286,6 +286,9 @@ pub struct OverlayRow {
     pub desc: String,
     /// A row that opens another level, drawn in the second accent.
     pub prefix: bool,
+    /// A row to read past (an empty workspace in the overview), drawn
+    /// dim; wins over `prefix`.
+    pub dim: bool,
     /// Run when the row is clicked (as `PlatformEvent::Command`); empty =
     /// not clickable.
     pub command: Vec<String>,

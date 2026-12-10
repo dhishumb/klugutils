@@ -32,11 +32,14 @@ accordion_padding = 30       # how much of each hidden accordion window peeks ou
 # it empty.
 [workspaces]
 model = "per-monitor"        # each monitor its own workspaces; "shared" = AeroSpace's one pool
-names = []                   # names for workspaces tatami makes itself, in order; then the lowest free number
+names = []                   # names for workspaces a spread makes, in order; then the lowest free number
 persistent = []              # names kept when empty even if tatami made them
 # Each program in its own workspace: a new window opens on a workspace of
-# its own (the lowest free number) on the monitor it opened on, and you
-# are taken there. alt+shift+m and a workspace's name moves the window in
+# its own named after its app (chrome, then chrome-2 for the next) on the
+# monitor it opened on, and you are taken there; an empty workspace you
+# already called chrome takes it instead, on whichever monitor it is.
+# Notifications and windows kept on top are left alone. alt+shift+m and
+# a workspace's name moves the window in
 # beside another (it tiles there as a split); alt+w then an arrow carries
 # the workspace shown to the monitor that way. A workspace left empty
 # goes, unless you made or named it or it is the monitor's last. "tile"

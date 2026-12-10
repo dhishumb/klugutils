@@ -423,6 +423,7 @@ fn sample_sheet() -> OverlayContent {
         rows: rows
             .iter()
             .map(|&(k, d, p)| OverlayRow {
+                dim: false,
                 key: k.into(),
                 desc: d.into(),
                 prefix: p,

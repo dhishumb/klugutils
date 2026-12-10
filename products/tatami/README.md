@@ -19,9 +19,10 @@ What it does differently from AeroSpace:
   `web` (made by the first), quietly, or just `app_workspaces = ["zoom",
   "chrome"]`; `tatami rule add zoom` writes one, and `ctrl+p` in
   `alt+o` pins the highlighted window's app. Each program opens on a
-  workspace of its own (`alt+shift+m` moves it in beside another, where
-  it tiles; a workspace left empty goes), on the laptop's screen alone
-  named after its app; `new_window = "tile"` tiles new windows into the
+  workspace of its own named after it (`chrome`, `chrome-2`; an empty
+  `chrome` you made is used), and notifications are left alone
+  (`alt+shift+m` moves a window in beside another, where it tiles; a
+  workspace left empty goes); `new_window = "tile"` tiles new windows into the
   visible workspace instead. AeroSpace's shared pool is one config line
   away.
 - **plyterm-style keys.** The chord you press is the prefix. One-press
@@ -170,7 +171,7 @@ accordion_padding = 30
 
 [workspaces]
 model = "per-monitor"          # one workspace per monitor to start with; or "shared" (AeroSpace semantics)
-names = []                     # what tatami calls workspaces it makes itself; else the lowest free number
+names = []                     # what a spread calls the workspaces it makes; else the lowest free number
 persistent = []                # kept when empty, like one you made or named
 new_window = "own-workspace"   # each program in its own workspace; "tile" joins the visible one
 app_workspaces = []            # ["zoom", "chrome"]: each app's windows on a workspace of its name

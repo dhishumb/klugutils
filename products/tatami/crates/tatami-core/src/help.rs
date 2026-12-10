@@ -573,7 +573,11 @@ fn own_workspace(km: &Keymap<Action>) -> Vec<(String, String)> {
     vec![
         (
             "new_window".into(),
-            "a new program opens on a workspace of its own".into(),
+            "a new program opens on a workspace named after it".into(),
+        ),
+        (
+            "chrome-2".into(),
+            "its next window gets one too; an empty chrome is used".into(),
         ),
         (
             "empty".into(),
@@ -741,6 +745,7 @@ fn sheet_rows(h: &Help) -> Vec<OverlayRow> {
         let heading = heading_of(r);
         if at != Some(heading) {
             rows.push(OverlayRow {
+                dim: false,
                 key: String::new(),
                 desc: format!("  {heading}"),
                 prefix: true,
@@ -749,6 +754,7 @@ fn sheet_rows(h: &Help) -> Vec<OverlayRow> {
             at = Some(heading);
         }
         rows.push(OverlayRow {
+            dim: false,
             key: String::new(),
             desc: format!("   {:<w$}  {}", shown(&r.keys), shown(&r.what)),
             prefix: false,
@@ -773,6 +779,7 @@ pub fn content(help: &Help, short: &Help, query: &str) -> OverlayContent {
     let mut rows = sheet_rows(src);
     if rows.is_empty() {
         rows.push(OverlayRow {
+            dim: false,
             key: String::new(),
             desc: "no key matches; Backspace edits, Esc clears".into(),
             prefix: false,
@@ -941,6 +948,7 @@ mod tests {
             keys,
             [
                 "new_window",
+                "chrome-2",
                 "empty",
                 "new_window = \"tile\"",
                 "tatami rule add <app>",
@@ -951,7 +959,7 @@ mod tests {
         );
         let f = h.filter("own");
         assert!(
-            f.rows().iter().filter(|r| r.group == OWN_WORKSPACE).count() >= 6,
+            f.rows().iter().filter(|r| r.group == OWN_WORKSPACE).count() >= 7,
             "typing own lists it all"
         );
         for (_, what) in &rows {

@@ -76,6 +76,9 @@ struct FakeWindow {
     behaviour: Behaviour,
     /// Its app hid it, or put it away without closing it.
     hidden: bool,
+    /// The window server keeps it above the normal layer (a
+    /// notification, a palette, a window kept on top).
+    above: bool,
     /// A size still to apply, and when (`Behaviour::size_after`).
     pending_size: Option<(Size, std::time::Instant)>,
 }
@@ -253,6 +256,7 @@ impl FakePlatform {
             info,
             behaviour: Behaviour::default(),
             hidden: false,
+            above: false,
             pending_size: None,
         });
         handle
@@ -405,6 +409,37 @@ impl FakePlatform {
         h
     }
 
+    /// A notification of the app's own: a standard window to
+    /// Accessibility, small, kept above the normal layer by the window
+    /// server (Teams' and Chrome's own toasts).
+    pub fn add_toast(&self, pid: i32, frame: Rect) -> WindowHandle {
+        let mut st = self.st.borrow_mut();
+        st.next_handle = st.next_handle.max(1) + 1;
+        let handle = WindowHandle(st.next_handle);
+        let info = WindowInfo {
+            handle,
+            pid,
+            title: "New message".into(),
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            frame,
+            minimized: false,
+            fullscreen: false,
+            shape: Shape::document(),
+        };
+        if st.observed.contains(&pid) {
+            st.events.push(PlatformEvent::WindowCreated(info.clone()));
+        }
+        st.windows.push(FakeWindow {
+            info,
+            behaviour: Behaviour::default(),
+            hidden: false,
+            above: true,
+            pending_size: None,
+        });
+        handle
+    }
+
     /// The frame the app accepted.
     pub fn frame(&self, w: WindowHandle) -> Option<Rect> {
         self.st
@@ -482,7 +517,7 @@ impl Platform for FakePlatform {
                     pid: w.info.pid,
                     frame: Some(f),
                     on_screen: !w.hidden && !w.info.minimized && !behind,
-                    normal: true,
+                    normal: !w.above,
                 }
             })
             .collect()

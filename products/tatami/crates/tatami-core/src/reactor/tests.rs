@@ -4359,7 +4359,7 @@ fn overview_is_an_outline_with_the_current_monitor_expanded() {
         .collect();
     assert!(
         text.contains("▸|  1  Display m1  (1)\n")
-            && text.contains("|    1 *  (1 window)\n")
+            && text.contains("|    1 *  a\n")
             && text.contains("▾|  2  Display m2 ◆\n")
             && text.contains("|    2 *\n"),
         "{text}"
@@ -4853,7 +4853,12 @@ fn overview_monitor_setting_overrides_the_main_display() {
 fn by_default_each_new_window_gets_its_own_workspace_and_is_shown() {
     let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let mut t = start(f, cfg_own(), None);
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "alone on workspace 1");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "alone on its workspace");
+    assert_eq!(
+        ws_name_of(&t, h[0]),
+        "a",
+        "the monitor's first workspace, empty, took the app's name"
+    );
     let pid = t.fake().add_app("com.code", "Code");
     let b = t
         .fake()
@@ -4863,35 +4868,42 @@ fn by_default_each_new_window_gets_its_own_workspace_and_is_shown() {
     let vis = t.r.model.visible_on(m1).unwrap();
     assert_eq!(
         t.r.model.name_of(vis),
-        Some("2"),
-        "the new window opened workspace 2 and we are on it"
+        Some("code"),
+        "the new window opened a workspace named after its app and we are on it"
     );
     assert_eq!(t.r.wins[t.r.by_handle[&b]].ws, vis);
     assert_eq!(t.frame(b), r(0.0, 0.0, W, H), "it fills the screen");
-    // A third window takes 3; moving it onto 2 tiles the two there.
+    // A further window of the app: one of its own, `code-2`; moving it
+    // onto `code` tiles the two there.
     let c = t
         .fake()
         .add_window(pid, "main.rs", r(10.0, 10.0, 300.0, 300.0));
     t.settle();
     assert_eq!(
         t.r.model.name_of(t.r.model.visible_on(m1).unwrap()),
-        Some("3")
+        Some("code-2")
     );
-    t.ok("move-node-to-workspace 2 --focus-follows-window");
+    t.ok("move-node-to-workspace code --focus-follows-window");
     assert_eq!(
         t.r.model.name_of(t.r.model.visible_on(m1).unwrap()),
-        Some("2")
+        Some("code")
     );
-    assert_eq!(t.frame(b).w + t.frame(c).w, W, "b and c share workspace 2");
-    // Workspace 3 is empty and hidden: gone, so the next window reuses it.
-    assert!(t.r.model.find("3").is_none());
+    assert_eq!(t.frame(b).w + t.frame(c).w, W, "b and c share code");
+    // code-2 is empty and hidden: gone, so the next window reuses the name.
+    assert!(t.r.model.find("code-2").is_none());
     let d = t.fake().add_window(pid, "x.rs", r(0.0, 0.0, 100.0, 100.0));
     t.settle();
-    assert_eq!(t.r.model.name_of(t.r.wins[t.r.by_handle[&d]].ws), Some("3"));
+    assert_eq!(
+        t.r.model.name_of(t.r.wins[t.r.by_handle[&d]].ws),
+        Some("code-2")
+    );
 }
 
 #[test]
-fn own_workspace_policy_falls_back_to_tiling_when_all_names_are_taken() {
+fn own_workspaces_are_not_limited_by_the_names_list() {
+    // `[workspaces] names` names what a spread makes; a program's own
+    // workspace is named after the program, so the list running out no
+    // longer sends a window into the visible workspace.
     let (f, _h) = fake_with(vec![mon("m1", 0.0)], &[]);
     let mut c = cfg_own();
     c.workspaces.names = vec!["1".into(), "2".into()];
@@ -4903,15 +4915,10 @@ fn own_workspace_policy_falls_back_to_tiling_when_all_names_are_taken() {
     t.settle();
     let cw = t.fake().add_window(pid, "c", r(0.0, 0.0, 100.0, 100.0));
     t.settle();
-    let m1 = t.mon_id("m1");
-    assert_eq!(t.r.model.name_of(t.r.wins[t.r.by_handle[&a]].ws), Some("1"));
-    assert_eq!(t.r.model.name_of(t.r.wins[t.r.by_handle[&b]].ws), Some("2"));
-    assert_eq!(
-        t.r.wins[t.r.by_handle[&cw]].ws,
-        t.r.model.visible_on(m1).unwrap(),
-        "c tiles into the visible one"
-    );
-    assert_eq!(t.frame(b).w + t.frame(cw).w, W);
+    assert_eq!(ws_name_of(&t, a), "code");
+    assert_eq!(ws_name_of(&t, b), "code-2");
+    assert_eq!(ws_name_of(&t, cw), "code-3");
+    assert_eq!(t.frame(cw), r(0.0, 0.0, W, H));
 }
 
 #[test]
@@ -5014,13 +5021,15 @@ fn a_float_carried_to_another_monitor_changes_workspace() {
 fn resting_on_a_hidden_window_in_the_overview_peeks_at_its_workspace() {
     // The list names a window on a hidden workspace; the room shows it
     // after the highlight rests there a moment, outlined, and shows what
-    // it did before once the overview closes without picking it.
+    // it did before once the overview closes without picking it. (The
+    // apps' names are not the titles' letters: their workspaces are
+    // named after them, and a search finds a workspace by name first.)
     let (f, h) = fake_with(
         vec![mon("m1", 0.0), mon("m2", W)],
         &[
             win("com.a", "a", 0.0),
-            win("com.b", "bravo", W),
-            win("com.c", "charlie", W + 10.0),
+            win("com.x", "bravo", W),
+            win("com.y", "charlie", W + 10.0),
         ],
     );
     let mut t = start(f, cfg_own(), None);
@@ -5206,8 +5215,8 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
         "m1's one workspace: {d:?}"
     );
     assert!(
-        d.iter().any(|x| x == "    2 *  (1 window)"),
-        "m2's, with its count: {d:?}"
+        d.iter().any(|x| x == "    2 *  b"),
+        "m2's, with its program: {d:?}"
     );
     assert!(!d.iter().any(|x| x.contains("close the window")), "{d:?}");
     let shifted = RawKeyEvent::Down {
@@ -5240,11 +5249,23 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     t.ok("overview");
     let d = descs(&t.r.overview_content());
     assert!(
-        d.iter().any(|x| x == "  ▶ 1 *"),
+        d.iter().any(|x| x == "  ▶ 1 *  (empty)"),
         "the empty shown one, highlighted (no window is focused): {d:?}"
     );
     assert!(d.iter().any(|x| x == "    web"), "{d:?}");
     assert!(d.iter().any(|x| x == "      a"), "a under web: {d:?}");
+    let at = |s: &str| d.iter().position(|x| x.contains(s)).unwrap();
+    assert!(
+        at("web") < at("1 *  (empty)"),
+        "the empty one is listed after the one with a window: {d:?}"
+    );
+    let empty =
+        t.r.overview_content()
+            .rows
+            .into_iter()
+            .find(|r| r.desc.contains("(empty)"))
+            .unwrap();
+    assert!(empty.dim, "and drawn dim");
 }
 
 #[test]
@@ -6826,11 +6847,11 @@ fn the_overview_shows_named_workspaces_on_two_monitors() {
         text.contains(&"▸|  1  Built-in Retina Display  (1)".to_string()),
         "{text:#?}"
     );
+    assert!(text.contains(&"|    mail *  Mail".to_string()), "{text:#?}");
     assert!(
-        text.contains(&"|    mail *  (1 window)".to_string()),
+        text.contains(&"|    notes  (empty)".to_string()),
         "{text:#?}"
     );
-    assert!(text.contains(&"|    notes".to_string()), "{text:#?}");
     assert!(
         text.contains(&"▾|  2  DELL U2720Q ◆".to_string()),
         "{text:#?}"
@@ -8271,38 +8292,38 @@ fn by_default_a_program_opens_on_a_workspace_of_its_own_and_moves_in_as_a_split(
     // Launched: a workspace of its own on the monitor it opened on,
     // shown, focused, the whole screen.
     let b = t.open("com.b", "b", 100.0);
-    assert_eq!(ws_name_of(&t, b), "2");
-    assert_eq!(t.visible_name("m1"), "2");
+    assert_eq!(ws_name_of(&t, b), "b");
+    assert_eq!(t.visible_name("m1"), "b");
     assert_eq!(t.focused(), Some(b));
     assert_eq!(t.frame(b), r(0.0, 0.0, W, H));
     assert!(is_parked(&t.frame(h[0]), &[FULL]), "a's workspace hidden");
     // A further window of the running app: one of its own too (what
     // own-workspace has always done).
     let b2 = t.open("com.b", "b2", 100.0);
-    assert_eq!(ws_name_of(&t, b2), "3");
-    // Moved in beside b (alt+shift+m, 2): tiled there as a split, shown,
+    assert_eq!(ws_name_of(&t, b2), "b-2");
+    // Moved in beside b (alt+shift+m, b): tiled there as a split, shown,
     // and the workspace it left is gone.
-    t.ok("move-node-to-workspace 2");
+    t.ok("move-node-to-workspace b");
     assert_eq!(
         t.visible_name("m1"),
-        "2",
+        "b",
         "the window's new workspace shows"
     );
-    assert!(t.r.model.find("3").is_none(), "the emptied one is gone");
+    assert!(t.r.model.find("b-2").is_none(), "the emptied one is gone");
     assert_eq!(t.tiles_in(t.ws_of(b)), [b, b2]);
     assert_eq!(t.focused(), Some(b2));
     assert_eq!(t.frame(b), r(0.0, 0.0, 500.0, H));
     assert_eq!(t.frame(b2), r(500.0, 0.0, 500.0, H));
-    // b moved in beside a: 2 still has b2, so it stays and shows.
+    // b moved in beside a: b still has b2, so it stays and shows.
     t.focus(b);
-    t.ok("move-node-to-workspace 1");
-    assert_eq!(t.visible_name("m1"), "2");
+    t.ok("move-node-to-workspace a");
+    assert_eq!(t.visible_name("m1"), "b");
     assert_eq!(t.tiles_in(t.ws_of(h[0])), [h[0], b]);
-    // b2 after it: 2 empties, 1 shows with all three, 2 is gone.
+    // b2 after it: b empties, a shows with all three, b is gone.
     t.focus(b2);
-    t.ok("move-node-to-workspace 1");
-    assert_eq!(t.visible_name("m1"), "1");
-    assert!(t.r.model.find("2").is_none());
+    t.ok("move-node-to-workspace a");
+    assert_eq!(t.visible_name("m1"), "a");
+    assert!(t.r.model.find("b").is_none());
     assert_eq!(t.tiles_in(t.ws_of(h[0])).len(), 3);
     assert_eq!(t.focused(), Some(b2));
     assert_in_slots(&mut t);
@@ -8317,7 +8338,7 @@ fn a_rule_wins_over_a_program_s_own_workspace() {
     t.focus(h[0]);
     let z = open_app(&mut t, "us.zoom.xos", "zoom.us", "meeting");
     assert_eq!(ws_name_of(&t, z), "zoom", "the rule's workspace");
-    assert_eq!(t.visible_name("m1"), "1", "a rule does not take you there");
+    assert_eq!(t.visible_name("m1"), "a", "a rule does not take you there");
     let z2 = open_app(&mut t, "us.zoom.xos", "zoom.us", "chat");
     assert_eq!(t.ws_of(z2), t.ws_of(z), "its next window joins it");
     // Emptied, the rule's workspace stays for the app's next window.
@@ -8333,13 +8354,13 @@ fn closing_a_workspace_s_last_window_lets_it_go_but_never_the_monitor_s_last() {
     let mut t = start(f, cfg_default(), None);
     t.focus(h[0]);
     let b = t.open("com.b", "b", 100.0);
-    assert_eq!(t.visible_name("m1"), "2");
+    assert_eq!(t.visible_name("m1"), "b");
     let log = log_of(|| {
         t.fake().remove_window(b);
         t.settle();
     });
-    assert_eq!(t.visible_name("m1"), "1", "back to the one shown before");
-    assert!(t.r.model.find("2").is_none());
+    assert_eq!(t.visible_name("m1"), "a", "back to the one shown before");
+    assert!(t.r.model.find("b").is_none());
     assert_eq!(t.focused(), Some(h[0]));
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
     assert!(
@@ -8349,7 +8370,7 @@ fn closing_a_workspace_s_last_window_lets_it_go_but_never_the_monitor_s_last() {
     // The monitor's only workspace stays, empty.
     t.fake().remove_window(h[0]);
     t.settle();
-    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.visible_name("m1"), "a");
     // A workspace made or named by hand stays too, and so does a
     // `persistent` one: emptied, still shown.
     let c = t.open("com.c", "c", 100.0);
@@ -8373,24 +8394,24 @@ fn emptied_workspaces_do_not_flap_through_a_lock_or_a_dock() {
     let mut t = start(f, cfg_default(), None);
     t.focus(h[0]);
     let b = t.open("com.b", "b", 100.0);
-    assert_eq!(t.visible_name("m1"), "3");
+    assert_eq!(t.visible_name("m1"), "b");
     t.ok("workspace-new notes");
-    t.ok("workspace 3");
+    t.ok("workspace b");
     // Closed while the screen is locked: nothing switches until the
     // session is back, and then nothing switches either (the put back
     // shows what was shown); it goes when it is left.
     session(&mut t, S::Locked);
     t.fake().remove_window(b);
     t.settle();
-    assert_eq!(t.visible_name("m1"), "3", "no switch while away");
+    assert_eq!(t.visible_name("m1"), "b", "no switch while away");
     session(&mut t, S::Unlocked);
     t.elapse(super::SESSION_SETTLE);
     t.settle();
     t.elapse(super::REASSERT_AFTER);
     t.settle();
-    assert_eq!(t.visible_name("m1"), "3");
-    t.ok("workspace 1");
-    assert!(t.r.model.find("3").is_none(), "gone once left");
+    assert_eq!(t.visible_name("m1"), "b");
+    t.ok("workspace a");
+    assert!(t.r.model.find("b").is_none(), "gone once left");
     // Undocked and docked with an empty kept workspace about: it stays,
     // and nothing flaps.
     t.elapse(super::DESK_FILE_AFTER);
@@ -8399,7 +8420,7 @@ fn emptied_workspaces_do_not_flap_through_a_lock_or_a_dock() {
     t.elapse(super::REASSERT_AFTER);
     t.settle();
     assert!(t.r.model.find("notes").is_some(), "kept, empty");
-    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.visible_name("m1"), "a");
     assert_in_slots(&mut t);
 }
 
@@ -8454,20 +8475,312 @@ fn a_restore_with_empty_workspaces_keeps_them_while_their_windows_are_awaited() 
 
 #[test]
 fn a_window_moved_out_of_its_own_workspace_is_followed_there_not_to_the_one_before() {
-    // Shown before was 1; the window went into 2. Showing 1 would leave
+    // Shown before was a; the window went into b. Showing a would leave
     // the window just moved out of sight.
     let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let mut t = start(f, cfg_default(), None);
     t.focus(h[0]);
     let b = t.open("com.b", "b", 100.0);
     let c = t.open("com.c", "c", 100.0);
-    assert_eq!(ws_name_of(&t, b), "2");
-    assert_eq!(ws_name_of(&t, c), "3");
-    t.ok("workspace 1");
-    t.ok("workspace 3");
-    t.ok("move-node-to-workspace 2");
-    assert_eq!(t.visible_name("m1"), "2");
+    assert_eq!(ws_name_of(&t, b), "b");
+    assert_eq!(ws_name_of(&t, c), "c");
+    t.ok("workspace a");
+    t.ok("workspace c");
+    t.ok("move-node-to-workspace b");
+    assert_eq!(t.visible_name("m1"), "b");
     assert_eq!(t.tiles_in(t.ws_of(b)), [b, c]);
     assert_eq!(t.focused(), Some(c));
-    assert!(t.r.model.find("3").is_none());
+    assert!(t.r.model.find("c").is_none());
+}
+
+// ---- own workspaces: names, notifications, what is left behind -----------
+
+/// Own workspaces on, the user on `a` (focused) of a one-monitor desk.
+fn own_desk() -> (T, Vec<WindowHandle>) {
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_default(), None);
+    t.focus(h[0]);
+    (t, h)
+}
+
+#[test]
+fn an_own_workspace_is_named_after_its_app_and_says_so_in_the_log() {
+    // "the workspaces created just dont say the program name": they were
+    // `5`, `3`, `4`.
+    let (mut t, h) = own_desk();
+    assert_eq!(ws_name_of(&t, h[0]), "a", "a start names the first too");
+    let log = log_of(|| {
+        let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+        assert_eq!(ws_name_of(&t, page), "chrome");
+        assert_eq!(t.visible_name("m1"), "chrome", "shown");
+        assert_eq!(t.focused(), Some(page));
+    });
+    assert!(
+        log.contains("own workspace: given")
+            && log.contains("app=com.google.Chrome")
+            && log.contains("subrole=AXStandardWindow")
+            && log.contains("size=300x300")
+            && log.contains("workspace=chrome"),
+        "{log}"
+    );
+    assert!(!log.contains("page"), "never the title: {log}");
+    // Another app whose name ends the same way: `chrome-2`.
+    let other = open_app(&mut t, "com.example.chrome", "Other Chrome", "x");
+    assert_eq!(ws_name_of(&t, other), "chrome-2");
+    assert_eq!(t.visible_name("m1"), "chrome-2");
+}
+
+#[test]
+fn a_second_window_of_a_running_app_gets_a_workspace_of_its_own_too() {
+    // Decided: a window each, as 2.0.0 and one window each do (the user
+    // asked for "one workspace for each open window"); joining the app's
+    // workspace would also have parked a notification out of sight.
+    let (mut t, _h) = own_desk();
+    let one = open_app(&mut t, "com.google.Chrome", "Google Chrome", "one");
+    let two = open_app(&mut t, "com.google.Chrome", "Google Chrome", "two");
+    assert_eq!(ws_name_of(&t, one), "chrome");
+    assert_eq!(ws_name_of(&t, two), "chrome-2");
+    assert_eq!(t.visible_name("m1"), "chrome-2");
+    assert_eq!(t.frame(two), r(0.0, 0.0, W, H));
+    // The first window closed: `chrome` goes (hidden, empty), and the
+    // next window takes the name back.
+    t.fake().remove_window(one);
+    t.settle();
+    assert!(t.r.model.find("chrome").is_none());
+    let three = open_app(&mut t, "com.google.Chrome", "Google Chrome", "three");
+    assert_eq!(ws_name_of(&t, three), "chrome");
+}
+
+#[test]
+fn an_empty_workspace_you_made_with_the_app_s_name_takes_its_window_and_stays() {
+    // "the names on the screenshot are the ones i created at work": an
+    // empty `chrome` sat beside the `5` Chrome went to.
+    let (mut t, h) = own_desk();
+    t.ok("workspace-new chrome");
+    t.ok("workspace a");
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    let chrome = t.r.model.find("chrome").unwrap();
+    assert_eq!(t.ws_of(page), chrome, "into the one you made");
+    assert!(t.r.model.find("chrome-2").is_none());
+    assert_eq!(t.visible_name("m1"), "chrome");
+    assert!(t.r.model.is_kept(chrome), "still yours");
+    // Emptied, it stays: you made it.
+    t.fake().remove_window(page);
+    t.settle();
+    assert_eq!(t.r.model.find("chrome"), Some(chrome));
+    t.ok("workspace a");
+    assert_eq!(
+        t.r.model.find("chrome"),
+        Some(chrome),
+        "hidden and empty too"
+    );
+    assert_eq!(t.focused(), Some(h[0]));
+    // A workspace of that name with a window in it is not empty: the
+    // next Chrome window gets `chrome-2`.
+    let one = open_app(&mut t, "com.google.Chrome", "Google Chrome", "one");
+    assert_eq!(t.ws_of(one), chrome);
+    let two = open_app(&mut t, "com.google.Chrome", "Google Chrome", "two");
+    assert_eq!(ws_name_of(&t, two), "chrome-2");
+}
+
+#[test]
+fn an_empty_workspace_of_the_app_s_name_on_another_monitor_is_used_and_shown_there() {
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", W + 100.0)],
+    );
+    let mut t = start(f, cfg_default(), None);
+    // `chrome` made on m2 and left hidden there; the user works on m1.
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.focus(h[1]);
+    t.ok("workspace-new chrome");
+    t.ok("workspace c");
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    let chrome = t.r.model.find("chrome").unwrap();
+    assert_eq!(t.r.ws_monitor(chrome), t.mon_id("m2"));
+    // Chrome opens on m1: into `chrome` on m2, shown there, focused, like
+    // a rule that follows its windows; m1 keeps what it showed.
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    assert_eq!(t.ws_of(page), chrome);
+    assert_eq!(t.visible_name("m2"), "chrome");
+    assert_eq!(t.visible_name("m1"), "a");
+    assert_eq!(t.focused(), Some(page));
+    assert_eq!(t.frame(page), r(W, 0.0, W, H), "laid out on m2");
+}
+
+#[test]
+fn a_notification_gets_no_workspace_no_tile_and_switches_nothing() {
+    // "i think notifications are becoming a workspace": a toast says it
+    // is a standard window; the window server keeps it above the normal
+    // layer, and that is what tells it from a document.
+    let (mut t, h) = own_desk();
+    let teams = open_app(&mut t, "com.microsoft.teams2", "Microsoft Teams", "chat");
+    assert_eq!(ws_name_of(&t, teams), "teams");
+    t.ok("workspace a");
+    t.focus(h[0]);
+    let workspaces = t.r.model.all().len();
+    let pid = t.r.wins[t.r.by_handle[&teams]].w.pid;
+    let spot = r(680.0, 40.0, 300.0, 90.0);
+    let log = log_of(|| {
+        let toast = t.fake().add_toast(pid, spot);
+        t.settle();
+        assert!(!t.r.by_handle.contains_key(&toast), "not managed");
+        assert_eq!(t.frame(toast), spot, "left where its app put it");
+        // Dismissed: nothing to undo.
+        t.fake().remove_window(toast);
+        t.settle();
+    });
+    assert_eq!(t.visible_name("m1"), "a", "nothing switched");
+    assert_eq!(t.r.model.all().len(), workspaces, "no workspace made");
+    assert_eq!(t.focused(), Some(h[0]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps the screen");
+    assert!(
+        log.contains("not managed: the window is above the normal window layer")
+            && log.contains("app=com.microsoft.teams2")
+            && log.contains("size=300x90"),
+        "{log}"
+    );
+    assert!(!log.contains("New message"), "never the title: {log}");
+    // Seen again by a scan, it is said once.
+    let toast = t.fake().add_toast(pid, spot);
+    t.settle();
+    let again = log_of(|| t.ok("enable"));
+    assert!(!t.r.by_handle.contains_key(&toast));
+    assert!(!again.contains("not managed"), "{again}");
+}
+
+#[test]
+fn with_new_window_tile_a_notification_is_not_tiled_either() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let toast = t.fake().add_toast(pid, r(680.0, 40.0, 300.0, 90.0));
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&toast));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a is not split");
+    // An ordinary window still tiles into the visible workspace, which
+    // keeps its number: no workspace of its own under `tile`.
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(ws_name_of(&t, b), "1");
+    assert_eq!(t.r.model.all().len(), 1);
+    assert_eq!(t.frame(b).w + t.frame(h[0]).w, W);
+}
+
+#[test]
+fn the_last_window_of_an_own_workspace_going_leaves_nothing_on_screen() {
+    // "when i dismiss them they leave a border": the overview's outline
+    // stayed around a window that was gone, and the list still named it.
+    let (mut t, h) = own_desk();
+    // `a` shares its workspace, so its outline is not b's full screen.
+    let c = t.open("com.c", "c", 100.0);
+    t.ok("move-node-to-workspace a --focus-follows-window");
+    assert_eq!(t.tiles_in(t.ws_of(h[0])), [h[0], c]);
+    t.focus(h[0]);
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(t.visible_name("m1"), "b");
+    t.ok("overview");
+    let bid = t.r.by_handle[&b];
+    assert_eq!(
+        t.r.overview_items.get(t.r.overview_sel),
+        Some(&OverviewItem::Window(bid)),
+        "the highlight on b"
+    );
+    let b_frame = t.frame(b);
+    assert_eq!(
+        t.calls()
+            .into_iter()
+            .rfind(|c| matches!(c, FakeCall::Mark(_))),
+        Some(FakeCall::Mark(Some(b_frame))),
+        "b outlined"
+    );
+    t.fake().remove_window(b);
+    t.settle();
+    assert!(t.r.model.find("b").is_none(), "its workspace is gone");
+    assert_eq!(t.visible_name("m1"), "a", "the one shown before");
+    assert_eq!(t.focused(), Some(h[0]), "focus on a live window");
+    assert!(t.r.overview, "the overview stays up");
+    assert!(
+        !t.r.overview_items.contains(&OverviewItem::Window(bid)),
+        "and no longer lists b"
+    );
+    let mark = t
+        .calls()
+        .into_iter()
+        .rfind(|c| matches!(c, FakeCall::Mark(_)));
+    assert_ne!(mark, None, "the outline was drawn again");
+    assert_ne!(
+        mark,
+        Some(FakeCall::Mark(Some(b_frame))),
+        "not around where b was"
+    );
+}
+
+#[test]
+fn a_window_its_app_puts_away_gives_back_the_screen_and_the_focus() {
+    // A notification or Teams' main window put away rather than closed:
+    // the window server still lists it, off screen. Its workspace stayed
+    // shown, empty, with the focus on a window nobody could see.
+    let (mut t, h) = own_desk();
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(t.visible_name("m1"), "b");
+    assert_eq!(t.focused(), Some(b));
+    t.fake().set_hidden(b, true);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.visible_name("m1"), "a", "back to the one shown before");
+    assert_eq!(t.focused(), Some(h[0]));
+    assert!(
+        t.r.model.find("b").is_some(),
+        "b's workspace waits, hidden, for it"
+    );
+    // Shown again and reached for: back on its workspace.
+    t.fake().set_hidden(b, false);
+    t.focus(b);
+    assert_eq!(t.visible_name("m1"), "b");
+    assert_eq!(t.frame(b), r(0.0, 0.0, W, H));
+    // Minimised, the same: the screen and the focus go back, and the
+    // Dock bringing it back (macOS focuses it) shows its workspace again.
+    t.event(PlatformEvent::WindowMinimized(b, true));
+    assert_eq!(t.visible_name("m1"), "a");
+    assert_eq!(t.focused(), Some(h[0]));
+    t.event(PlatformEvent::WindowMinimized(b, false));
+    t.focus(b);
+    assert_eq!(t.visible_name("m1"), "b");
+    assert_eq!(t.focused(), Some(b));
+    assert_eq!(t.frame(b), r(0.0, 0.0, W, H));
+}
+
+#[test]
+fn a_restore_s_slot_wins_and_leaves_no_workspace_named_for_the_window() {
+    // A start with a saved layout: each window goes to its slot. The
+    // shown workspace is not renamed for it and nothing named after its
+    // app is left behind.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create work");
+    let saved = t.r.snapshot();
+    let (f, _) = fake_with(vec![mon("m1", 0.0)], &[]);
+    let mut t = start(f, cfg_default(), Some(saved));
+    assert!(t.r.restore.is_some(), "both slots wait");
+    let a = open_app(&mut t, "com.a", "a", "a");
+    let b = open_app(&mut t, "com.b", "b", "b");
+    assert_eq!(ws_name_of(&t, a), "1");
+    assert_eq!(ws_name_of(&t, b), "work");
+    let mut names: Vec<String> =
+        t.r.model
+            .all()
+            .into_iter()
+            .map(|w| t.r.model.name_of(w).unwrap().to_string())
+            .collect();
+    names.sort();
+    assert_eq!(names, ["1", "work"]);
 }

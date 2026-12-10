@@ -386,6 +386,16 @@ pub struct Reactor<P: Platform> {
     /// Unknown windows whose app was asked and did not give us a window
     /// to manage (a panel, a popover, a rule's `ignore`): not asked again.
     passed_over: Vec<WindowHandle>,
+    /// Windows left to their apps because the window server keeps them
+    /// above the normal layer (`adopt`): said in the log once each.
+    left_alone: Vec<WindowHandle>,
+    /// The window server's list, read once per step for `adopt`'s layer
+    /// question (a start adopts every window at once); dropped in
+    /// `finish`.
+    live_cache: Option<Vec<LiveWindow>>,
+    /// A window came or went while the overview was up: its list and
+    /// its outline are redrawn in `finish`.
+    overview_stale: bool,
     /// Our last raise: the app's pid, the window, and when. Activating an
     /// app for one window makes macOS report the app's previous key window
     /// first, and when that one is parked on a hidden workspace, taking
@@ -762,6 +772,9 @@ impl<P: Platform> Reactor<P> {
             raise_echo: Vec::new(),
             unknown_seen: Vec::new(),
             passed_over: Vec::new(),
+            left_alone: Vec::new(),
+            live_cache: None,
+            overview_stale: false,
             last_raise: None,
             txs: Vec::new(),
             restore: None,
@@ -857,6 +870,7 @@ impl<P: Platform> Reactor<P> {
         };
         // Nobody is subscribed yet; the first `drain` sets the status.
         r.out.clear();
+        r.live_cache = None;
         r.dirty = spread > 0;
         r
     }
@@ -1365,6 +1379,7 @@ impl<P: Platform> Reactor<P> {
             rows: rows
                 .into_iter()
                 .map(|(key, desc)| OverlayRow {
+                    dim: false,
                     key,
                     desc,
                     prefix: false,
@@ -1511,6 +1526,7 @@ impl<P: Platform> Reactor<P> {
 
     /// Apply deferred overlay/status/mode changes and hand back outcomes.
     fn finish(&mut self) -> Vec<Outcome> {
+        self.live_cache = None;
         // Only a close the user asked for puts a window here: the one
         // call whose `NoWindow` means what it says.
         while let Some(id) = self.gone.pop() {
@@ -1519,6 +1535,7 @@ impl<P: Platform> Reactor<P> {
                 self.forget_window(id);
             }
         }
+        self.overview_refresh();
         if let Some(ch) = self.overlay_pending.take() {
             self.apply_overlay(ch);
         }
@@ -2289,6 +2306,50 @@ impl<P: Platform> Reactor<P> {
         self.overview_rebuild(exact);
     }
 
+    /// A window came or went while the overview was up: the list is
+    /// built again and drawn, and so is the outline on the desk. Before,
+    /// a window that went (a notification dismissed, a window closed
+    /// with `q`) stayed listed and outlined on screen until a key, the
+    /// outline a border around nothing. The highlight stays on its line
+    /// while that is listed, else goes to the focused one; a window
+    /// being moved that went ends the move.
+    fn overview_refresh(&mut self) {
+        if !std::mem::take(&mut self.overview_stale) || !self.overview {
+            return;
+        }
+        if let Some(w) = self.overview_moving
+            && !self.wins.contains_key(w)
+        {
+            self.overview_moving = None;
+            self.overview_query = None;
+            if self.overview_move_asked.take().is_some() {
+                // Asked for by its key, the sheet was only the question.
+                self.overview = false;
+                let ch = self.keys.enter_mode(None, self.now);
+                self.set_overlay(ch);
+                return;
+            }
+        }
+        let keep = self
+            .overview_items
+            .get(self.overview_sel)
+            .copied()
+            .filter(|i| match *i {
+                OverviewItem::Window(w) => self.wins.contains_key(w),
+                OverviewItem::Workspace(ws) => self.workspaces.contains_key(ws),
+                OverviewItem::Monitor(m) => self.monitors.contains_key(m),
+                _ => true,
+            });
+        self.overview_items = self.overview_rows().1;
+        let at = keep.and_then(|k| self.overview_items.iter().position(|&i| i == k));
+        self.overview_sel = at.unwrap_or_else(|| self.overview_focused_index());
+        self.set_overlay(OverlayChange::Show(Level::Top));
+        if at.is_none() {
+            // A new line under the highlight: it peeks as a moved one does.
+            self.overview_peek_at = Some(self.now + PEEK_AFTER);
+        }
+    }
+
     fn overview_redraw(&mut self) {
         self.set_overlay(OverlayChange::Show(Level::Top));
         self.overview_peek_at = Some(self.now + PEEK_AFTER);
@@ -2625,6 +2686,7 @@ impl<P: Platform> Reactor<P> {
             }
             .into(),
             rows: vec![OverlayRow {
+                dim: false,
                 key: String::new(),
                 desc: p.hint.clone(),
                 prefix: true,
@@ -2647,6 +2709,7 @@ impl<P: Platform> Reactor<P> {
         let q = typed.to_lowercase();
         let from = self.wins.get(w).map(|m| m.ws);
         let line = |desc: String, prefix: bool| OverlayRow {
+            dim: false,
             key: String::new(),
             desc,
             prefix,
@@ -2732,6 +2795,7 @@ impl<P: Platform> Reactor<P> {
         let mut items: Vec<OverviewItem> = Vec::new();
         let mut letters = 0usize;
         let line = |key: &str, desc: String, command: Vec<String>, prefix: bool| OverlayRow {
+            dim: false,
             key: key.into(),
             desc,
             prefix,
@@ -2784,7 +2848,16 @@ impl<P: Platform> Reactor<P> {
             ));
             let visible = self.model.visible_on(id);
             let mut any_on_monitor = false;
-            for ws in self.model.workspaces_on(id) {
+            // Workspaces with windows first, the empty ones after them,
+            // each kind in the model's order: the empty ones (a name made
+            // at another desk, one waiting for its app) are not what you
+            // look through the list for.
+            let (full, empty): (Vec<WorkspaceId>, Vec<WorkspaceId>) = self
+                .model
+                .workspaces_on(id)
+                .into_iter()
+                .partition(|&ws| !self.ws_windows(ws).is_empty());
+            for ws in full.into_iter().chain(empty) {
                 let Some(name) = self.model.name_of(ws) else {
                     continue;
                 };
@@ -2796,24 +2869,29 @@ impl<P: Platform> Reactor<P> {
                     .is_some_and(|q| !q.is_empty() && name.to_lowercase().contains(q));
                 let pickable = !searching || named;
                 let mark = if visible == Some(ws) { " *" } else { "" };
-                let windows = if open || n == 0 {
+                // A collapsed monitor lists no windows, so its workspace
+                // lines say which programs are on them (`Google Chrome ×2,
+                // Plyterm`); an open one lists the windows below.
+                let windows = if n == 0 {
+                    "  (empty)".to_string()
+                } else if open {
                     String::new()
-                } else if n == 1 {
-                    "  (1 window)".to_string()
                 } else {
-                    format!("  ({n} windows)")
+                    format!("  {}", self.ws_programs(ws))
                 };
                 let sel = if pickable && items.len() == self.overview_sel {
                     "▶ "
                 } else {
                     "  "
                 };
-                let mut ws_rows = vec![line(
+                let mut head = line(
                     "",
                     format!("  {sel}{name}{mark}{windows}"),
                     vec!["workspace".into(), name.to_string()],
                     true,
-                )];
+                );
+                head.dim = n == 0;
+                let mut ws_rows = vec![head];
                 if pickable {
                     items.push(OverviewItem::Workspace(ws));
                 }
@@ -2881,6 +2959,7 @@ impl<P: Platform> Reactor<P> {
         }
         if self.overview_help && !searching {
             let line = |key: &str, desc: &str| OverlayRow {
+                dim: false,
                 key: key.into(),
                 desc: desc.into(),
                 prefix: true,
@@ -2900,6 +2979,7 @@ impl<P: Platform> Reactor<P> {
             if let Some(width) = width {
                 if !rows.is_empty() {
                     rows.push(OverlayRow {
+                        dim: false,
                         key: String::new(),
                         desc: String::new(),
                         prefix: true,
@@ -2907,6 +2987,7 @@ impl<P: Platform> Reactor<P> {
                     });
                 }
                 rows.push(OverlayRow {
+                    dim: false,
                     key: "▾".into(),
                     desc: format!("  keys  ({})", keys.len()),
                     prefix: true,
@@ -2927,6 +3008,7 @@ impl<P: Platform> Reactor<P> {
                         command.push(m.clone());
                     }
                     rows.push(OverlayRow {
+                        dim: false,
                         key: String::new(),
                         desc: format!("{sel}{words:<width$}  {desc}"),
                         prefix: false,
@@ -3071,6 +3153,7 @@ impl<P: Platform> Reactor<P> {
             .which_key(level)
             .into_iter()
             .map(|e| OverlayRow {
+                dim: false,
                 key: e.key,
                 desc: e.desc,
                 prefix: e.prefix,
@@ -3298,8 +3381,8 @@ impl<P: Platform> Reactor<P> {
         self.model.visible_on(m)
     }
 
-    /// The names tatami gives the workspaces it makes on its own (a
-    /// spread, `own-workspace`): `[workspaces] names`, else `1`…`9`. Names
+    /// The names tatami gives the workspaces a spread makes (`own-workspace`
+    /// names its own after the app): `[workspaces] names`, else `1`…`9`. Names
     /// are unique across the desk, so a name in use on another monitor is
     /// not free for this one.
     fn auto_names(&self) -> Vec<String> {
@@ -3310,24 +3393,140 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
-    /// The first of `auto_names` that is free on `m` (no window, not made
-    /// or named by hand, not on another monitor), made when no workspace
-    /// has the name yet; `None` when all are taken.
-    fn own_workspace(&mut self, m: MonitorId) -> Option<WorkspaceId> {
-        for name in self.auto_names() {
-            match self.model.find(&name) {
-                Some(ws)
-                    if self.ws_monitor(ws) == m
-                        && !self.model.is_kept(ws)
-                        && self.ws_windows(ws).is_empty() =>
-                {
-                    return Some(ws);
-                }
-                Some(_) => continue,
-                None => return self.create_ws(m, &name),
+    /// A workspace of its own for a window of `app` that opened on `m`
+    /// (`new_window = "own-workspace"`), named after the app as one
+    /// window each names them (`app_ws_base`: `chrome`, then `chrome-2`),
+    /// so the overview says what is where. In order:
+    /// - an empty workspace called exactly the app's name, made by hand
+    ///   or not, is the window's (the `chrome` you made before Chrome was
+    ///   open). For a window that just appeared it is taken wherever it
+    ///   is; one a scan finds (a start) takes it only on its own monitor;
+    /// - the workspace shown on `m` when it holds nothing and Tatami made
+    ///   it (a monitor's first, never used) is renamed for the app rather
+    ///   than left behind empty, as the numbered scheme reused it;
+    /// - else a new one, hidden and not kept: it goes when it is left
+    ///   empty.
+    ///
+    /// Returns it and how it was found, for the log. `moving`: windows
+    /// being placed, which still name the workspace they sit on.
+    fn own_workspace(
+        &mut self,
+        m: MonitorId,
+        app: &str,
+        fresh: bool,
+        moving: &[WindowId],
+    ) -> Option<(WorkspaceId, &'static str)> {
+        let base = app_ws_base(app);
+        if let Some(ws) = self.model.find(&base)
+            && self.ws_empty(ws, moving)
+            && (fresh || self.ws_monitor(ws) == m)
+        {
+            let how = if self.ws_monitor(ws) == m {
+                "an empty workspace of the app's name"
+            } else {
+                "an empty workspace of the app's name on another monitor"
+            };
+            return Some((ws, how));
+        }
+        let name = std::iter::once(base.clone())
+            .chain((2u32..).map(|i| format!("{base}-{i}")))
+            .find(|n| self.model.find(n).is_none())?;
+        if let Some(shown) = self.visible_ws(m)
+            && self.ws_free(shown, moving)
+            && !self
+                .protected_names()
+                .iter()
+                .any(|n| n == self.ws_name(shown))
+            && self.rename_auto(shown, &name)
+        {
+            return Some((shown, "the empty workspace shown, renamed"));
+        }
+        match self.new_ws(m, &name, false) {
+            Ok(ws) => Some((ws, "made")),
+            Err(e) => {
+                tracing::warn!(workspace = %name, "own workspace: {e}");
+                None
             }
         }
-        None
+    }
+
+    /// Whether the window server keeps `h` on the normal window layer,
+    /// where documents are: `Some(false)` for one above it, `None` when
+    /// it does not list the window (not ordered in yet) or cannot say
+    /// (X11 answers with an empty list). The list is read once a step.
+    fn on_normal_layer(&mut self, h: WindowHandle) -> Option<bool> {
+        if self.live_cache.is_none() {
+            self.live_cache = Some(self.p.live_windows());
+        }
+        self.live_cache
+            .as_ref()?
+            .iter()
+            .find(|l| l.handle == h)
+            .map(|l| l.normal)
+    }
+
+    /// The programs on `ws` for its overview line, in the order of its
+    /// windows, a count after a name with more than one window:
+    /// `Google Chrome ×2, Plyterm`. The sheet cuts a line too long.
+    fn ws_programs(&self, ws: WorkspaceId) -> String {
+        let mut apps: Vec<(&str, usize)> = Vec::new();
+        for id in self.ws_windows(ws) {
+            let name = self.wins[id].w.app_name.as_str();
+            match apps.iter_mut().find(|a| a.0 == name) {
+                Some(a) => a.1 += 1,
+                None => apps.push((name, 1)),
+            }
+        }
+        apps.iter()
+            .map(|&(a, n)| {
+                let a = if a.is_empty() { "?" } else { a };
+                if n > 1 {
+                    format!("{a} ×{n}")
+                } else {
+                    a.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// `ws` holds nothing at all: no window (in any state), no tile, no
+    /// float, no placeholder a restore is waiting to fill. Unlike
+    /// `ws_free`, one made or named by hand can be empty too.
+    fn ws_empty(&self, ws: WorkspaceId, moving: &[WindowId]) -> bool {
+        let Some(w) = self.workspaces.get(ws) else {
+            return false;
+        };
+        self.tree.children(w.root).is_empty()
+            && w.floating.is_empty()
+            && !self.restore.as_ref().is_some_and(|s| s.holds(ws))
+            && !self
+                .wins
+                .iter()
+                .any(|(id, m)| m.ws == ws && !moving.contains(&id))
+    }
+
+    /// Give a workspace Tatami made a new name it chose, still not kept
+    /// (unlike a rename by hand). Whether it took.
+    fn rename_auto(&mut self, ws: WorkspaceId, to: &str) -> bool {
+        let from = self.ws_name(ws).to_string();
+        if self.model.rename(ws, to).is_err() {
+            return false;
+        }
+        if let Some(w) = self.workspaces.get_mut(ws) {
+            w.name = to.to_string();
+        }
+        self.status_dirty = true;
+        self.dirty = true;
+        if self.model.is_visible(ws) {
+            let monitor = self.mon_uuid(self.ws_monitor(ws));
+            self.emit(IpcEvent::WorkspaceChanged {
+                monitor,
+                workspace: to.to_string(),
+                prev: Some(from),
+            });
+        }
+        true
     }
 
     /// `[workspaces] one_window_each` applies: `always`, or `laptop` while
@@ -4418,6 +4617,25 @@ impl<P: Platform> Reactor<P> {
                 .any(|(id, m)| m.ws == ws && !moving.contains(&id))
     }
 
+    /// `ws` has nothing to show: like `ws_free`, except that a window
+    /// out of sight (minimised, or hidden or put away by its app) does
+    /// not count. Such a window still names the workspace, which `gc`
+    /// therefore keeps for its return. One minimised by Tatami because it
+    /// would not hide (`shelved`) is shown with its workspace and counts.
+    fn ws_vacant(&self, ws: WorkspaceId) -> bool {
+        let Some(w) = self.workspaces.get(ws) else {
+            return false;
+        };
+        !self.model.is_kept(ws)
+            && self.tree.children(w.root).is_empty()
+            && w.floating.is_empty()
+            && !self.restore.as_ref().is_some_and(|s| s.holds(ws))
+            && self
+                .wins
+                .values()
+                .all(|m| m.ws != ws || (m.w.away() && !m.shelved))
+    }
+
     /// How many of `auto_names` are free on `m` (`ws_free`) or not taken
     /// by any workspace yet.
     fn free_names(&self, m: MonitorId, moving: &[WindowId]) -> usize {
@@ -4505,9 +4723,12 @@ impl<P: Platform> Reactor<P> {
                 }
             }
             let mut show = None;
+            let moving: Vec<WindowId> = groups.iter().flat_map(|g| g.1.clone()).collect();
             for (_, ids) in groups {
+                let app = self.wins[ids[0]].w.app_name.clone();
                 let Some(ws) = self
-                    .own_workspace(m)
+                    .own_workspace(m, &app, false, &moving)
+                    .map(|(ws, _)| ws)
                     .or_else(|| self.visible_ws(m).filter(|&v| !self.model.is_kept(v)))
                 else {
                     // Nowhere free: back where each came from.
@@ -4705,6 +4926,8 @@ impl<P: Platform> Reactor<P> {
             return;
         }
         self.pick_up_missed(&live);
+        self.left_alone
+            .retain(|h| live.iter().any(|l| l.handle == *h));
         let ours: Vec<(WindowId, WindowHandle)> =
             self.wins.iter().map(|(id, m)| (id, m.w.handle)).collect();
         let listed = |h: WindowHandle| live.iter().any(|l| l.handle == h);
@@ -5277,6 +5500,27 @@ impl<P: Platform> Reactor<P> {
         let Some((kind, rule_ws, on_word, follow)) = self.classify(&info, &app) else {
             return;
         };
+        // A window the window server keeps above the normal layer is not
+        // a document: a notification (Teams' and Chrome's own toasts call
+        // themselves standard windows), a palette, a window kept on top.
+        // Tiled it filled a tile, and given a workspace of its own it took
+        // the screen and left an empty one behind when dismissed. It is
+        // left where its app put it, above everything, unmanaged. A
+        // window the list does not have yet says nothing (silence is no
+        // evidence) and is managed as before.
+        if kind != WindowKind::NativeFullscreen && self.on_normal_layer(info.handle) == Some(false)
+        {
+            if !self.left_alone.contains(&info.handle) {
+                self.left_alone.push(info.handle);
+                tracing::info!(
+                    app = %app.bundle_id.as_deref().unwrap_or(&app.name),
+                    subrole = %info.subrole,
+                    size = %format!("{:.0}x{:.0}", info.frame.w, info.frame.h),
+                    "not managed: the window is above the normal window layer (a notification, a palette, a window kept on top); left to its app, no tile and no workspace"
+                );
+            }
+            return;
+        }
         let m = self.monitor_for_rect(&info.frame);
         // A rule's workspace takes the window, wherever it is, quietly:
         // nothing is switched to it unless the rule says `follow`. A
@@ -5298,19 +5542,60 @@ impl<P: Platform> Reactor<P> {
             && rule_ws.is_none()
             && !info.minimized
             && self.one_each_on;
-        let own = !each
-            && kind == WindowKind::Tiled
-            && rule_ws.is_none()
-            && self.cfg.workspaces.new_window == tatami_config::NewWindow::OwnWorkspace;
+        let own_mode = self.cfg.workspaces.new_window == tatami_config::NewWindow::OwnWorkspace;
+        let own = !each && kind == WindowKind::Tiled && rule_ws.is_none() && own_mode;
         let mine = if each {
             self.app_workspace(m, &app.name)
         } else {
             None
         };
-        let ws = match rule_ws.or(mine) {
+        // Said once per window while own workspaces are on: given one
+        // (where and how) or declined one (why), so the log answers "why
+        // did that get a workspace". App, subrole and size, never the
+        // title.
+        let say = |given: Option<(&str, &str)>, why: &str| {
+            let (app, subrole) = (app.bundle_id.as_deref().unwrap_or(&app.name), &info.subrole);
+            let size = format!("{:.0}x{:.0}", info.frame.w, info.frame.h);
+            match given {
+                Some((ws, how)) => {
+                    tracing::info!(%app, %subrole, %size, workspace = %ws, how, "own workspace: given")
+                }
+                None => {
+                    tracing::info!(%app, %subrole, %size, reason = why, "own workspace: declined")
+                }
+            }
+        };
+        if own_mode && !own {
+            say(
+                None,
+                if rule_ws.is_some() {
+                    "a rule's workspace"
+                } else if each {
+                    "one window each names it"
+                } else if kind == WindowKind::NativeFullscreen {
+                    "in native full screen"
+                } else {
+                    "it floats (a dialog or a rule's float)"
+                },
+            );
+        }
+        // A window in a restore's slot needs no workspace of its own, so
+        // own placement waits for the slot below; until then the window
+        // sits on the shown workspace. A minimised window or one in
+        // native full screen never meets the slot here and is placed now.
+        let away = info.minimized || kind == WindowKind::NativeFullscreen;
+        let mut own_ws = None;
+        if own
+            && away
+            && let Some((o, how)) = self.own_workspace(m, &app.name, fresh, &[])
+        {
+            say(Some((self.ws_name(o), how)), "");
+            own_ws = Some(o);
+        }
+        let ws = match rule_ws.or(mine).or(own_ws) {
             Some(ws) => ws,
-            None => match (own.then(|| self.own_workspace(m)).flatten())
-                .or_else(|| self.visible_ws(m))
+            None => match self
+                .visible_ws(m)
                 .or_else(|| self.visible_ws(self.focused_monitor))
             {
                 Some(ws) => ws,
@@ -5340,6 +5625,7 @@ impl<P: Platform> Reactor<P> {
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
+        self.overview_stale = true;
         if info.minimized || kind == WindowKind::NativeFullscreen {
             return;
         }
@@ -5351,8 +5637,24 @@ impl<P: Platform> Reactor<P> {
             if mine.is_some() {
                 self.gc();
             }
+            if own {
+                say(None, "a restore's saved slot");
+            }
             return;
         }
+        let ws = if own {
+            match self.own_workspace(m, &app.name, fresh, &[id]) {
+                Some((o, how)) => {
+                    say(Some((self.ws_name(o), how)), "");
+                    self.wins[id].ws = o;
+                    own_ws = Some(o);
+                    o
+                }
+                None => ws,
+            }
+        } else {
+            ws
+        };
         // A floating window a rule sent to another monitor's workspace
         // goes with it, at the same place on that monitor.
         if kind == WindowKind::Floating
@@ -5363,9 +5665,16 @@ impl<P: Platform> Reactor<P> {
         }
         self.attach(id, ws, fresh);
         // A fresh window on its own workspace: show it, like the app
-        // intended when it opened the window.
-        if fresh && (own || mine.is_some()) && self.enabled && !self.model.is_visible(ws) {
-            let sw = self.model.switch(m, ws);
+        // intended when it opened the window. An empty workspace of the
+        // app's name on another monitor is shown there, as a rule that
+        // follows its windows shows its workspace: the window went to the
+        // place you made for the app, and you go with it.
+        if fresh
+            && (own_ws.is_some() || mine.is_some())
+            && self.enabled
+            && !self.model.is_visible(ws)
+        {
+            let sw = self.model.switch(self.ws_monitor(ws), ws);
             self.apply_switch(sw, false);
         }
         // A rule that follows its windows shows the rule's workspace, on
@@ -5516,26 +5825,33 @@ impl<P: Platform> Reactor<P> {
             self.prev_focused = None;
         }
         if self.focused == Some(id) {
-            self.focused = None;
-            // macOS usually announces the successor first; if it hasn't,
-            // hand focus to the tree neighbour. X11 announces nothing,
-            // and a float (a dialog, a launcher's panel) has no tree
-            // neighbour: the window focused before it takes the keyboard
-            // back, as it would under dwm.
-            let next = next.filter(|_| self.model.is_visible(ws)).or_else(|| {
-                (!self.p.hands_focus_on())
-                    .then(|| self.successor(ws))
-                    .flatten()
-            });
-            match next {
-                Some(n) => self.focus_window(n),
-                None => self.broadcast_focus(),
-            }
+            self.hand_focus_on(ws, next);
         }
         self.relayout(ws);
         self.dirty = true;
+        self.overview_stale = true;
         self.leave_emptied(ws, was_focused, None);
         self.gc();
+    }
+
+    /// The focused window of `ws` went (closed, hidden by its app,
+    /// minimised): focus is no longer on it. macOS usually announces the
+    /// successor first; if it hasn't, hand focus to the tree neighbour
+    /// `next`. X11 announces nothing, and a float (a dialog, a launcher's
+    /// panel) has no tree neighbour: the window focused before it takes
+    /// the keyboard back, as it would under dwm. With nobody to take it,
+    /// nothing is focused, and that is said.
+    fn hand_focus_on(&mut self, ws: WorkspaceId, next: Option<WindowId>) {
+        self.focused = None;
+        let next = next.filter(|_| self.model.is_visible(ws)).or_else(|| {
+            (!self.p.hands_focus_on())
+                .then(|| self.successor(ws))
+                .flatten()
+        });
+        match next {
+            Some(n) => self.focus_window(n),
+            None => self.broadcast_focus(),
+        }
     }
 
     /// Names no empty workspace is deleted for: `persistent`, and every
@@ -5577,7 +5893,7 @@ impl<P: Platform> Reactor<P> {
         if !self.enabled
             || !self.workspaces.contains_key(ws)
             || !self.model.is_visible(ws)
-            || !self.ws_free(ws, &[])
+            || !self.ws_vacant(ws)
             || self.session_held()
             || self.restore.is_some()
             || self.reassert_at.is_some()
@@ -5636,9 +5952,21 @@ impl<P: Platform> Reactor<P> {
             return;
         }
         let ws = self.wins[id].ws;
+        self.overview_stale = true;
         if on {
-            self.detach(id);
+            // Out of sight is gone from the screen: focus does not stay
+            // on it, and a workspace it leaves with nothing in view gives
+            // way as a closed window's does (it stays, hidden, for the
+            // window's return). Teams' close button and a notification an
+            // app puts away rather than closes left the workspace made
+            // for them shown, empty, with the focus on nothing visible.
+            let was_focused = self.focused == Some(id);
+            let next = self.detach(id);
+            if was_focused {
+                self.hand_focus_on(ws, next);
+            }
             self.relayout(ws);
+            self.leave_emptied(ws, was_focused, None);
         } else if !self.try_restore_slot(id) {
             let ws = if self.workspaces.contains_key(ws) {
                 ws

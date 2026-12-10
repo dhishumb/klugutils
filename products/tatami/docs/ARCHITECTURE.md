@@ -213,7 +213,13 @@ passes to the app rather than vanish. `KeyState` applies `mode`,
 (float System Settings, Calculator, Archive Utility, Installer, Digital
 Color Meter); the first match wins, so a user rule replaces the
 built-in. `ignore` drops the window. Subrole must be `AXStandardWindow`
-(or `AXDialog` if a rule matched). Native fullscreen is left alone
+(or `AXDialog` if a rule matched). Then `adopt` asks the window
+server's list (`live_windows`, read once a step, `live_cache`) for the
+window's layer: one listed above the normal layer (an app's own
+notification calling itself a standard window, a palette, a window kept
+on top) is not managed at all (`left_alone`, said once); one not listed
+yet is managed (silence is no evidence). X11 lists nothing, so this
+never fires there. Native fullscreen is left alone
 until it exits (`check_native_fullscreen` reads `AXFullScreen` from the
 window's own element: on its own Space it is missing from the app's
 `AXWindows`; asked on any frame event that covers a whole monitor,
@@ -499,8 +505,11 @@ ever merges: a workspace moves between monitors whole.
   (`rename`), and deleted when empty (`workspace_delete` refuses one
   with windows, a restore's slot or a monitor's only workspace).
   A shown workspace that loses its last window (closed:
-  `forget_window`; moved away: `move_node`) gives way in
-  `leave_emptied`: its monitor shows the move's target when on the
+  `forget_window`; moved away: `move_node`; minimised or put away by
+  its app: `set_away`, which also hands the focus on, `hand_focus_on`)
+  gives way in `leave_emptied` (`ws_vacant`: windows out of sight do
+  not count, and still hold the workspace against `gc` for their
+  return): its monitor shows the move's target when on the
   same monitor, else `back_and_forth`, else the first with windows, and
   `gc` drops it. It stays when kept, `persistent`, the workspace of a
   rule or an `app_workspaces` entry (`protected_names`, also honoured
@@ -517,7 +526,8 @@ ever merges: a workspace moves between monitors whole.
 
 A workspace made or named by hand is kept (`Entry::kept`, saved as
 `keep`): never garbage-collected, never split by a spread, never the
-target of one, never filled by `own-workspace`, and its windows stay in
+target of one, never filled by `own-workspace` unless it is empty and
+called exactly the app's name (`own_workspace`), and its windows stay in
 it through a restore that has no slot for them. Every connected monitor
 shows a workspace; one that gives its own away gets a hidden one living
 there, else the first free configured name, else the lowest free number
@@ -739,9 +749,18 @@ monitors present through the same monitor mapping. A desk with no file
 (not in `desks`) is also given `spread_unsaved_desk`: with
 `new_window = "own-workspace"`, on a monitor not just spread whose
 workspaces do not already hold one app each, every tiled window is detached and the apps (by bundle
-id, in order of first appearance) are re-attached one per lowest empty
-workspace, the focused window's workspace shown; `"tile"` keeps the
-fold.
+id, in order of first appearance) are re-attached one per workspace
+named after the app (`own_workspace`), the focused window's workspace
+shown; `"tile"` keeps the fold.
+
+`own_workspace` places a window under `own-workspace` once a restore's
+slot has not taken it (`adopt` asks `try_restore_slot` first): an empty
+workspace called the app's name (`app_ws_base`), wherever it is for a
+new window and on its own monitor for one a scan finds; else the shown
+workspace renamed (`rename_auto`, still unkept) when it is free and
+unprotected; else a new unkept one, `base`, `base-2`, …. A new window's
+workspace is shown on its own monitor. `[workspaces] names` names only
+what a spread makes (`auto_names`).
 
 `new_window` defaults to `own-workspace` from 2.0.0. `Config::parse`
 treats the 1.14.0 starter's line (`new_window = "tile"` with its

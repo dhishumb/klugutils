@@ -264,17 +264,32 @@ This is the default (from 2.0.0), and the one place it is all said.
 
 - **What it does.** A new window opens on a workspace of its own on the
   monitor it opened on, and you are taken there, so it fills the
-  screen. Its workspace is the lowest free number (`2`, `3`, … or the
-  next of `[workspaces] names`); a workspace you made or named is never
-  taken. A further window of a program already running gets one of its
-  own too. Dialogs and floating windows stay on the workspace in
-  front. With every number up to `9` taken, a new window tiles into
-  the visible workspace.
+  screen. Its workspace is named after the program (`chrome` for
+  Google Chrome, `code` for Visual Studio Code, `teams` for Microsoft
+  Teams), so `alt+o` says what is where. A further window of a program
+  already running gets one of its own too (`chrome-2`, `chrome-3`), and
+  so does another program of the same name. Dialogs and floating
+  windows stay on the workspace in front.
+- **A workspace you made for it.** An empty workspace already called
+  the program's name (`chrome`, made with `alt+shift+n`, or one brought
+  from another desk) takes the window instead of a new `chrome-2`, and
+  stays when it empties, as anything you made does. When it is on
+  another monitor the window goes there and that monitor shows it,
+  as a rule with `follow` does. The workspace shown when it holds
+  nothing and Tatami made it (a monitor's first, never used) takes the
+  program's name rather than staying behind empty.
+- **Notifications are left alone.** A window the window server keeps
+  above ordinary windows (a notification an app draws itself, a
+  palette, a window kept on top) gets no workspace and no tile: it
+  stays where its app put it. The log says so (`not managed: …`), and
+  says for every new window whether it got a workspace of its own and
+  why not (`own workspace: given` / `declined`), kept a day.
 - **Tiling is a move.** `alt+shift+m` and a workspace's name moves the
   focused window in beside the windows there (or `⇧Enter` on it in
   `alt+o`): it tiles as a split, and you go with it.
-- **Empty workspaces go.** When a workspace's last window closes or
-  moves away, its monitor shows another (where the window went, else
+- **Empty workspaces go.** When a workspace's last window closes,
+  moves away, is minimised or is put away by its app (Teams' close
+  button), its monitor shows another (where the window went, else
   the one shown before, else one with windows) and the empty one is
   gone. It stays when you made or named it, when it is in
   `persistent`, when a rule or `app_workspaces` sends windows there,
@@ -755,15 +770,18 @@ outline: one header per monitor, left to right (the monitor you're on
 marked `◆`), and under each its workspaces by name, the one it shows
 starred. The monitor you're on opens expanded (`▾`): under each
 workspace, one line per window with a letter (`~` marks a floating
-one). The others are collapsed (`▸`): their workspaces with a window
-count each. The sheet is a list, not a legend: `?` adds the keys under
-it, and again hides them.
+one). The others are collapsed (`▸`): their workspaces with the
+programs on each (`Google Chrome ×2, Plyterm`). Workspaces with
+windows come first; an empty one is listed after them, dimmed and
+marked `(empty)`. The list follows windows as they come and go while
+it is up, and so does the outline. The sheet is a list, not a legend:
+`?` adds the keys under it, and again hides them.
 
 ```
 desk                                    ?  keys  ·  Esc  close
 ▸    1  Built-in Retina Display  (1)
-       mail *  (1 window)
-       notes
+       mail *  Mail
+       notes  (empty)
 
 ▾    2  DELL U2720Q ◆
        code *

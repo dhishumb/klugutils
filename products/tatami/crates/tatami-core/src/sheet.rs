@@ -150,7 +150,9 @@ pub fn compose(
             out.push(Style::Dim, sep);
             let desc = truncate(&row.desc, c.max_desc.unwrap_or(DESC_MAX));
             out.push(
-                if row.prefix {
+                if row.dim {
+                    Style::Dim
+                } else if row.prefix {
                     Style::Prefix
                 } else {
                     Style::Desc
@@ -191,6 +193,7 @@ mod tests {
 
     fn row(key: &str, desc: &str, prefix: bool) -> OverlayRow {
         OverlayRow {
+            dim: false,
             key: key.into(),
             desc: desc.into(),
             prefix,
@@ -229,6 +232,26 @@ mod tests {
         assert_eq!(lines[1], format!("  h → focus left{pad}r → +resize"));
         assert_eq!(lines[2], "tab → workspace back and forth");
         assert!(runs.contains(&(Style::Prefix, "+resize".into())));
+    }
+
+    #[test]
+    fn a_dim_row_is_drawn_dim_even_as_a_prefix() {
+        let mut empty = row("", "notes  (empty)", true);
+        empty.dim = true;
+        let c = OverlayContent {
+            title: "desk".into(),
+            exit_hint: String::new(),
+            rows: vec![row("", "web  Google Chrome", true), empty],
+            columns: Some(1),
+            max_desc: Some(60),
+            list: true,
+            info: None,
+        };
+        let (runs, _) = compose(&c, 72, 10);
+        // Runs of one style merge (the dim gap before the text included).
+        let style_of = |text: &str| runs.iter().find(|(_, s)| s.contains(text)).map(|r| r.0);
+        assert_eq!(style_of("notes  (empty)"), Some(Style::Dim));
+        assert_eq!(style_of("web  Google Chrome"), Some(Style::Prefix));
     }
 
     #[test]
