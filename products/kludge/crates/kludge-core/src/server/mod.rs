@@ -251,12 +251,32 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::DebugSetClose { set } => {
             debug_set_close(&services.debug_sets, registry, &set, SET_APPEARS)
         }
+        ClientMsg::DebugSetJoin { set } => debug_set_holders(&services.debug_sets, registry, &set),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded / DebugSetRelaunch / DebugSetClose)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded / DebugSetRelaunch / DebugSetClose / DebugSetJoin)"
                     .into(),
         },
     }
+}
+
+/// `ClientMsg::DebugSetJoin` (8.15, E-1): the sessions holding set `set`,
+/// split by whether a client is attached; no wait (a launcher asks about
+/// a set it opened long ago) and nothing handed.
+fn debug_set_holders(
+    board: &kludge_tab_editor::DebugSetBoard,
+    registry: &Registry,
+    set: &str,
+) -> ServerMsg {
+    let (mut detached, mut attached) = (Vec::new(), Vec::new());
+    for id in board.holders(set) {
+        match registry.get(id) {
+            Some(h) if h.attached() => attached.push(id),
+            Some(_) => detached.push(id),
+            None => {}
+        }
+    }
+    ServerMsg::DebugSetHolders { detached, attached }
 }
 
 /// Wait up to `wait` for a session to publish set `set` (a launcher may

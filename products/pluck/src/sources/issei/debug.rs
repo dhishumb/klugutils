@@ -77,6 +77,18 @@
 //! which goes). A terminal editor (`Editor::in_pane`) is opened where
 //! Kludge would be (`editor_args`); a GUI editor gets no pane, the tab
 //! holds Issei alone.
+//!
+//! A Debug of a target that runs goes to it; when its left pane was
+//! closed by hand (`left_closed`) it is put back first (`reopen_left`,
+//! then focused): Kludge 8.15.0 as `kludge debug --set <set> --join`
+//! (`join_args`: it attaches to the session holding the set, which kept
+//! its debuggers when its client left), a terminal editor with its own
+//! argv. A kept Kludge pane whose new launch never reached a debugger
+//! (refused at pre-flight, or failed first) is told each debugged app
+//! ended (`Tail::tell_kept`, `Job::debugged` when Issei planned nothing).
+//! A tab appended at the end of `debug` is said once ("opened a new
+//! debug tab for <name>"), and the footers' tab number counts a tab
+//! whose panes Ply is still closing as gone (`tab_after_closing`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -117,6 +129,9 @@ pub const ISSEI_SIZE: &str = "35%";
 /// How long after Ply opened it a Kludge pane that is gone counts as
 /// Kludge having exited at once (3.48.0): said, with how to see why.
 pub const KLUDGE_EARLY: Duration = Duration::from_secs(10);
+/// How long after a left pane is put back beside a running launch
+/// (E-1(a)) it must still run, else it exited at once and that is said.
+pub const REOPEN_CHECK: Duration = Duration::from_millis(1500);
 /// How often the worker reads what Issei appended.
 const TAIL: Duration = Duration::from_millis(150);
 /// How often it asks `ply ls` whether the Issei pane is still there.
@@ -379,6 +394,10 @@ pub struct Job {
     /// Ply is `ply::TAB_TITLE` or later (3.48.0): a new debug tab is
     /// named `debug: <name>` (`--tab-title`), not `Tab N`.
     pub tab_named: bool,
+    /// The apps this Debug debugs (their ids, Kludge's adapters only):
+    /// the apps a kept Kludge pane is told ended when this run never
+    /// reached a debugger and Issei planned nothing (`Tail::tell_kept`).
+    pub debugged: Vec<String>,
 }
 
 /// What happens once the debugged apps settle (3.47.0, module docs):
@@ -1166,6 +1185,12 @@ impl Tail<'_> {
         {
             return;
         }
+        self.send_ended(r, app, reason);
+    }
+
+    /// `kludge debug --set <set> --ended <app> --reason -`, the reason on
+    /// stdin; Kludge's answer logged (the app, never the reason).
+    fn send_ended(&mut self, r: &dyn Runner, app: &str, reason: &str) {
         let args = ended_args(&self.job.name, app);
         let input = ended_reason(reason);
         let (code, got) = r.run_in(&args, Some(input.as_bytes()), ENDED_TIMEOUT, None);
@@ -1186,6 +1211,42 @@ impl Tail<'_> {
                 "issei: {title}: Kludge not told {app} ended (exit {})",
                 c.map_or("-".into(), |c| c.to_string())
             ),
+        }
+    }
+
+    /// I-1: the launch is over and the Kludge pane kept from the set's
+    /// last run was never told this one (no debugger listened: Issei
+    /// refused it at pre-flight, or it failed first). Each debugged app -
+    /// the ones Issei planned, else the ones this Debug asked for - is
+    /// told it ended with this run's reason (its own `fail`, else the
+    /// launch's), so the pane does not show the last run as current.
+    fn tell_kept(&mut self) {
+        let Some(r) = self.ended_r else { return };
+        // Taken when Kludge was told the new run (`relaunch`).
+        let Some(re) = self.reuse.take() else { return };
+        let apps: Vec<String> = match &self.heard.wanted {
+            Some(w) if !w.is_empty() => w.clone(),
+            _ => self.job.debugged.clone(),
+        };
+        let general = if self.fails.is_empty() {
+            "this launch ended before its debugger listened".to_string()
+        } else {
+            launch_failed(&self.fails)
+        };
+        say!(
+            "issei: {}: Kludge pane {} kept from the last run; telling its set this launch ended",
+            self.title(),
+            re.kludge
+        );
+        for app in apps {
+            let reason = self
+                .fails
+                .iter()
+                .find(|f| f.app.as_deref() == Some(app.as_str()))
+                .map_or_else(|| general.clone(), |f| f.reason.clone());
+            if self.ended.insert(app.clone()) {
+                self.send_ended(r, &app, &reason);
+            }
         }
     }
 
@@ -1688,6 +1749,7 @@ impl Tail<'_> {
             (self.said)(Said::Over);
             // Kludge stops waiting for apps that will not come back.
             self.tell_rest();
+            self.tell_kept();
         }
         if !self.fails.is_empty() {
             let fails = std::mem::take(&mut self.fails);
@@ -1832,6 +1894,12 @@ pub fn run_routed(
         }
         (None, None) => ply::run_given(ply, log, &tab_args(job), &job.env, "the debug tab"),
     };
+    // E-1(b): no tab of the target to go into (its last pane went with
+    // the stop) while the debug session has others: the new tab is
+    // appended at the end, which is said once.
+    let appended = reuse.is_none()
+        && kept_tab.is_none()
+        && listed.as_ref().is_some_and(|all| debug_tabs(all) > 0);
     let mut started = match opened {
         Ok(s) => s,
         Err(e) => {
@@ -1847,7 +1915,7 @@ pub fn run_routed(
     // be its session's last pane. Then any other Kludge pane of the set
     // (3.48.0): one not reused (an older Kludge, or not running Kludge)
     // goes before the new one opens.
-    let mut closed = false;
+    let mut closed: Vec<u64> = Vec::new();
     if let Ok(all) = ply::list(ply, log) {
         let mut paired = Vec::new();
         for (p, kludge) in leftovers_with_kludge(&all, &job.name, started.pane) {
@@ -1858,18 +1926,19 @@ pub fn run_routed(
                     );
                     paired.push(k);
                     ply::close(ply, log, SESSION, k, &ktitle, true);
+                    closed.push(k);
                 }
                 None => say!(
                     "issei: {title}: pane {p} has this tab's name but no launch in it; closing it"
                 ),
             }
             ply::close(ply, log, SESSION, p, &title, true);
-            closed = true;
+            closed.push(p);
         }
         for k in stray_kludges(&all, &job.name, started.pane, &paired) {
             say!("issei: {title}: Kludge pane {k} of this set is no one's; closing it");
             ply::close(ply, log, SESSION, k, &ktitle, true);
-            closed = true;
+            closed.push(k);
         }
         // Gone into the old tab: its old left pane (a Kludge that cannot
         // be told the new run, one not running, or the other route's)
@@ -1883,14 +1952,23 @@ pub fn run_routed(
     }
     // One tab number for every footer of the run: where the tab is now
     // that the old ones are closed (closing a tab shifts the later ones).
-    if closed
+    // G-1: a listing that still holds a closed pane (Ply not done closing
+    // it yet) is counted as it will be: each tab before ours left with
+    // nothing but closed panes goes. Else Kludge, opened later, named
+    // another tab than this footer.
+    if !closed.is_empty()
         && let Ok(all) = ply::list(ply, log)
         && let ply::PaneState::Running { tab } | ply::PaneState::Held { tab } =
             ply::pane_state(&all, &started.session, started.pane, &title)
     {
-        started.tab = tab;
+        started.tab = tab_after_closing(&all, &started.session, tab, &closed);
     }
     said(Said::Started(started.clone()));
+    if appended {
+        let line = format!("opened a new debug tab for {}", job.name);
+        say!("issei: {title}: {line}");
+        said(Said::Line(line));
+    }
     if let Route::Editor(ed) = route {
         said(Said::Route(ed.editor.name()));
     }
@@ -1977,6 +2055,166 @@ pub fn found(sessions: &[ply::Session], name: &str) -> Found {
         left.get_or_insert(p.id);
     }
     left.map_or(Found::None, Found::Leftover)
+}
+
+/// How many tabs live session `debug` has (E-1(b): a new one is appended
+/// after them).
+pub fn debug_tabs(sessions: &[ply::Session]) -> usize {
+    sessions
+        .iter()
+        .filter(|s| s.live && s.name == SESSION)
+        .map(|s| s.tabs.len())
+        .sum()
+}
+
+/// Tab `tab` of `session` once the panes `closed` are gone (G-1): every
+/// tab before it whose panes are all in `closed` goes, shifting it left.
+/// A listing taken after Ply finished closing has no such tab, and `tab`
+/// is kept as it is.
+pub fn tab_after_closing(
+    sessions: &[ply::Session],
+    session: &str,
+    tab: u32,
+    closed: &[u64],
+) -> u32 {
+    let gone = sessions
+        .iter()
+        .filter(|s| s.live && s.name == session)
+        .flat_map(|s| &s.tabs)
+        .filter(|t| {
+            t.index < tab && !t.panes.is_empty() && t.panes.iter().all(|p| closed.contains(&p.id))
+        })
+        .count() as u32;
+    tab.saturating_sub(gone)
+}
+
+/// Whether the tab holding Issei pane `issei` has no left pane of `name`
+/// (`kludge: <name>`, `editor: <name>`): it was closed by hand while the
+/// run goes on (E-1(a)). False when the pane is not listed.
+pub fn left_closed(sessions: &[ply::Session], name: &str, issei: u64) -> bool {
+    let lefts = [kludge_title(name), editor_title(name)];
+    sessions
+        .iter()
+        .filter(|s| s.live && s.name == SESSION)
+        .flat_map(|s| &s.tabs)
+        .find(|t| t.panes.iter().any(|p| p.id == issei))
+        .is_some_and(|t| !t.panes.iter().any(|p| lefts.contains(&p.name)))
+}
+
+/// `ply run debug --split left --size 65% --at <Issei pane> … -- kludge
+/// debug --set <set> --join` (E-1(a), Kludge 8.15.0): the Kludge pane of
+/// a running set put back after it was closed by hand. `--join` attaches
+/// to the set's session (its debuggers and breakpoints as they are), or
+/// opens the set when no session holds it.
+pub fn join_args(job: &Job, pane: u64) -> Vec<String> {
+    let mut a = left_args(job, pane, &kludge_title(&job.name));
+    a.push(job.kludge.to_string_lossy().into_owned());
+    a.extend([
+        "debug".into(),
+        "--set".into(),
+        set_name(&job.name),
+        "--join".into(),
+    ]);
+    a
+}
+
+/// What E-1(a) put back beside a running launch: the pane and its
+/// title (focused), and the footer's line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reopened {
+    pub pane: Option<(u64, String)>,
+    pub line: Option<String>,
+}
+
+/// The running launch in Issei pane `pane` lost its left pane (closed by
+/// hand, `left_closed`): put it back on `route`, left of Issei, 65 %.
+/// Kludge: `join_args` (Kludge 8.15.0; an older one cannot join a
+/// session and is said so). A terminal editor: `editor_args` in the
+/// project's root. A GUI editor: no pane (it never had one). `check`:
+/// how long after Ply opened it the pane must still run, else it exited
+/// at once (Kludge refused the join) and that is said instead.
+pub fn reopen_left(
+    ply: &dyn Runner,
+    log: &str,
+    job: &Job,
+    pane: u64,
+    route: &Route,
+    check: Duration,
+) -> Reopened {
+    let title = tab_title(&job.name);
+    let (args, ltitle, what) = match route {
+        Route::Kludge if !job.kludge_new => {
+            say!("issei: {title}: its Kludge pane was closed; this Kludge cannot join its session");
+            return Reopened {
+                pane: None,
+                line: Some(format!(
+                    "{}: closed; Kludge 8.15 or later puts it back (this one: kludge --list, then kludge --attach <id> in a terminal)",
+                    kludge_title(&job.name)
+                )),
+            };
+        }
+        Route::Kludge => (join_args(job, pane), kludge_title(&job.name), "Kludge"),
+        Route::Editor(ed) if ed.editor.in_pane() => {
+            let argv = ed.editor.open_argv(&job.cwd);
+            (
+                editor_args(job, pane, &argv),
+                editor_title(&job.name),
+                "the editor",
+            )
+        }
+        Route::Editor(_) => {
+            return Reopened {
+                pane: None,
+                line: None,
+            };
+        }
+    };
+    let st = match ply::run_given(ply, log, &args, &job.env, "the left pane again") {
+        Ok(st) => st,
+        Err(e) => {
+            say!("issei: {title}: {what} not put back: {e}");
+            return Reopened {
+                pane: None,
+                line: Some(format!("{ltitle}: not put back: {e}")),
+            };
+        }
+    };
+    say!(
+        "issei: {title}: its left pane was closed; {what} put back left of Issei (pane {})",
+        st.pane
+    );
+    if !check.is_zero() {
+        std::thread::sleep(check);
+    }
+    let gone = ply::list(ply, log).is_ok_and(|all| {
+        !matches!(
+            ply::pane_state(&all, &st.session, st.pane, &ltitle),
+            ply::PaneState::Running { .. }
+        )
+    });
+    if gone {
+        let by_hand = format!(
+            "cd {} && {}",
+            crate::terminal::shell_quote(&job.cwd.to_string_lossy()),
+            crate::terminal::shell_line(
+                &args[args.iter().position(|a| a == "--").map_or(0, |i| i + 1)..]
+            )
+        );
+        say!("issei: {title}: {what} put back exited at once");
+        return Reopened {
+            pane: None,
+            line: Some(format!(
+                "{ltitle}: exited at once; to see why, run in a terminal: {by_hand}"
+            )),
+        };
+    }
+    Reopened {
+        pane: Some((st.pane, ltitle.clone())),
+        line: Some(format!(
+            "{ltitle}: put back left of Issei (tab {})",
+            st.tab + 1
+        )),
+    }
 }
 
 /// The panes to close once the launch's tab is open (`opened`, `ply
@@ -2487,7 +2725,13 @@ impl super::IsseiSource {
             return DebugGo::Wait;
         }
         let apps = self.debug_apps_of(n);
-        let Some(flags) = debug_flags(&apps, &self.debug_on(n, &apps)) else {
+        let on = self.debug_on(n, &apps);
+        let debugged_ids: Vec<String> = apps
+            .iter()
+            .filter(|a| on.contains(&a.id) && a.adapter.is_some())
+            .map(|a| a.id.clone())
+            .collect();
+        let Some(flags) = debug_flags(&apps, &on) else {
             self.status
                 .push("nothing to debug: Space marks an app debug".into());
             return DebugGo::Wait;
@@ -2589,6 +2833,7 @@ impl super::IsseiSource {
             by_hand,
             kludge_new,
             tab_named: matches!(self.ply_probe.version(), Some(Some(v)) if v >= ply::TAB_TITLE),
+            debugged: debugged_ids,
         };
         self.prod_ok = None;
         self.armed.clear();
@@ -2610,6 +2855,39 @@ impl super::IsseiSource {
                 });
                 wake();
             };
+            // The route, once (`editor::decide`): before the launch, or to
+            // put a running launch's closed left pane back (E-1(a)).
+            let decide_route = || {
+                let get = |key: &str| {
+                    super::call(&*issei_r, &editor::settings_args(key), super::LIST_TIMEOUT)
+                };
+                match editor::decide(&over, &get) {
+                    Decided::Kludge(why) => {
+                        say!("issei: {title}: Kludge opens beside Issei ({why})");
+                        Route::Kludge
+                    }
+                    Decided::Editor(ed) => {
+                        say!(
+                            "issei: {title}: no Kludge: Issei's editor is {}; the owner attaches from it",
+                            if ed.command.is_empty() {
+                                "not set (debug_editor is editor)".to_string()
+                            } else {
+                                ed.command.clone()
+                            }
+                        );
+                        let path = path.clone();
+                        Route::Editor(Box::new(EditorJob {
+                            editor: ed,
+                            issei: issei_r.clone(),
+                            single,
+                            roots,
+                            open: std::sync::Arc::new(move |argv: &[String], root: &Path| {
+                                editor::spawn(argv, root, &path)
+                            }),
+                        }))
+                    }
+                }
+            };
             // A tab of this launch already there: go to it (two would
             // fight over the same ports). One whose launch ended (a shell
             // in its slot) is not it: a new launch starts, and the worker
@@ -2619,13 +2897,27 @@ impl super::IsseiSource {
                     Found::Running(pane) => {
                         crate::outside::remove(&job.events);
                         say!("issei: {title}: running already (pane {pane}); going to it");
-                        let got = ply::focus(&*ply, TOOL.log, SESSION, pane, &title);
+                        // E-1(a): its left pane closed by hand: put back
+                        // and focused (Issei when there is none).
+                        let back = if left_closed(&all, &name, pane) {
+                            reopen_left(&*ply, TOOL.log, &job, pane, &decide_route(), REOPEN_CHECK)
+                        } else {
+                            Reopened {
+                                pane: None,
+                                line: None,
+                            }
+                        };
+                        let (at, at_title) = back.pane.clone().unwrap_or((pane, title.clone()));
+                        let got = ply::focus(&*ply, TOOL.log, SESSION, at, &at_title);
                         send(Payload::Focused {
                             session: SESSION.into(),
-                            pane,
-                            title: title.clone(),
+                            pane: at,
+                            title: at_title,
                             got,
                         });
+                        if let Some(line) = back.line {
+                            send(Payload::Status(line));
+                        }
                         return;
                     }
                     Found::Leftover(pane) => {
@@ -2636,36 +2928,7 @@ impl super::IsseiSource {
                     Found::None => {}
                 }
             }
-            // The route, once, before the launch (`editor::decide`).
-            let get = |key: &str| {
-                super::call(&*issei_r, &editor::settings_args(key), super::LIST_TIMEOUT)
-            };
-            let route = match editor::decide(&over, &get) {
-                Decided::Kludge(why) => {
-                    say!("issei: {title}: Kludge opens beside Issei ({why})");
-                    Route::Kludge
-                }
-                Decided::Editor(ed) => {
-                    say!(
-                        "issei: {title}: no Kludge: Issei's editor is {}; the owner attaches from it",
-                        if ed.command.is_empty() {
-                            "not set (debug_editor is editor)".to_string()
-                        } else {
-                            ed.command.clone()
-                        }
-                    );
-                    let path = path.clone();
-                    Route::Editor(Box::new(EditorJob {
-                        editor: ed,
-                        issei: issei_r.clone(),
-                        single,
-                        roots,
-                        open: std::sync::Arc::new(move |argv: &[String], root: &Path| {
-                            editor::spawn(argv, root, &path)
-                        }),
-                    }))
-                }
-            };
+            let route = decide_route();
             let ended: Option<&dyn Runner> = kludge_new.then_some(&*kludge_r);
             run_routed(
                 &*ply,
@@ -2844,6 +3107,7 @@ mod tests {
                     .into(),
             kludge_new: false,
             tab_named: false,
+            debugged: vec!["api".into()],
         }
     }
 
@@ -3862,6 +4126,244 @@ mod tests {
             }))
         );
         assert_eq!(ended_only(r.kludge).len(), 1, "told api's run ended");
+    }
+
+    /// I-1: a kept Kludge pane is told this launch ended when no debugger
+    /// listened, so it never shows the last run as current. Refused at
+    /// pre-flight (a `fail` with no app, nothing planned): each app this
+    /// Debug asked for, the refusal as the reason. An app planned that
+    /// failed first: its own reason. Never `--relaunch`, never a second
+    /// Kludge pane; an older Kludge (nothing kept) is told nothing.
+    #[test]
+    fn a_launch_that_never_listened_tells_the_kept_kludge_pane() {
+        let before = || debug_ls(vec![vec![pane(5, KLUDGE_PANE, "kludge")]]);
+        let after = || {
+            debug_ls(vec![vec![
+                pane(5, KLUDGE_PANE, "kludge"),
+                pane(1, ISSEI_PANE, "issei"),
+            ]])
+        };
+        let refused = "{\"type\":\"fail\",\"reason\":\"port 5678 is in use by pid 4242\"}\n{\"type\":\"down\"}\n";
+        let r = rerun("refused", before(), after(), refused, true, Vec::new());
+        assert_eq!(kludge_panes(&r), 0);
+        assert!(!r.kludge.iter().any(|(a, _)| a[3] == "--relaunch"));
+        let ended = ended_only(r.kludge);
+        assert_eq!(
+            ended,
+            [(
+                ended_args("demo-shop", "api"),
+                "the launch failed: port 5678 is in use by pid 4242\n".to_string()
+            )]
+        );
+        let failed = "{\"type\":\"planned\",\"apps\":[{\"app\":\"api\",\"mode\":\"debug\",\"adapter\":\"debugpy\"},{\"app\":\"web\",\"mode\":\"debug\",\"adapter\":\"node\"}]}\n\
+             {\"type\":\"fail\",\"app\":\"api\",\"reason\":\"no venv at .venv\"}\n\
+             {\"type\":\"down\"}\n";
+        let r = rerun("failed-first", before(), after(), failed, true, Vec::new());
+        let ended = ended_only(r.kludge);
+        assert_eq!(
+            ended,
+            [
+                (ended_args("demo-shop", "api"), "no venv at .venv\n".into()),
+                (
+                    ended_args("demo-shop", "web"),
+                    "the launch failed: api: no venv at .venv\n".into()
+                ),
+            ]
+        );
+        let r = rerun("refused-old", before(), after(), refused, false, Vec::new());
+        assert!(r.kludge.is_empty(), "{:?}", r.kludge);
+    }
+
+    /// E-1(a): a running launch whose left pane was closed by hand is
+    /// found (`left_closed`) and the pane put back: Kludge with
+    /// `--join` (it attaches to the set's session), a terminal editor
+    /// with its own argv, a GUI editor nothing; the new pane is what gets
+    /// focused. A Kludge that exits at once (the join refused) is said
+    /// with the command to run by hand; an older Kludge is said, nothing
+    /// run.
+    #[test]
+    fn a_closed_left_pane_of_a_running_launch_is_put_back() {
+        let alone = debug_ls(vec![vec![pane(7, ISSEI_PANE, "issei")]]);
+        let all = ply::sessions(&alone.to_string()).unwrap();
+        assert!(left_closed(&all, "demo-shop", 7));
+        assert!(!left_closed(&all, "demo-shop", 8), "not listed");
+        for left in [KLUDGE_PANE, "editor: demo-shop"] {
+            let both = debug_ls(vec![vec![pane(5, left, "x"), pane(7, ISSEI_PANE, "issei")]]);
+            let all = ply::sessions(&both.to_string()).unwrap();
+            assert!(!left_closed(&all, "demo-shop", 7), "{left}");
+        }
+        // The fake's `run` answers pane 1, session demo, tab 1.
+        let back = |left: &str, process: &str| {
+            let p = ply::tests::FakePly::new("ply 3.5.0\n", &alone.to_string());
+            let listed = serde_json::json!([{"name": "demo", "live": true, "tabs": [
+                {"index": 1, "panes": [pane(1, left, process)]},
+            ]}]);
+            *p.ls_after_run.lock().unwrap() = Some(listed.to_string());
+            p
+        };
+        let j = Job {
+            kludge_new: true,
+            ..job()
+        };
+        let p = back(KLUDGE_PANE, "kludge");
+        let got = reopen_left(&p, "test", &j, 7, &Route::Kludge, Duration::ZERO);
+        assert_eq!(
+            got,
+            Reopened {
+                pane: Some((1, KLUDGE_PANE.into())),
+                line: Some("kludge: demo-shop: put back left of Issei (tab 2)".into()),
+            }
+        );
+        let runs: Vec<Vec<String>> = p.calls().into_iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs, [join_args(&j, 7)]);
+        let dash = runs[0].iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            runs[0][..9],
+            [
+                "run",
+                "debug",
+                "--split",
+                "left",
+                "--size",
+                "65%",
+                "--at",
+                "7",
+                "--at-title"
+            ]
+        );
+        assert_eq!(
+            runs[0][dash + 1..],
+            ["/x/kludge", "debug", "--set", "demo-shop", "--join"]
+        );
+        // Kludge gone at once: said, with the command.
+        let p = back("someone else", "zsh");
+        let got = reopen_left(&p, "test", &j, 7, &Route::Kludge, Duration::ZERO);
+        assert_eq!(got.pane, None);
+        assert_eq!(
+            got.line.as_deref(),
+            Some(
+                "kludge: demo-shop: exited at once; to see why, run in a terminal: cd /Users/me/src/demo-shop && /x/kludge debug --set demo-shop --join"
+            )
+        );
+        // An older Kludge: nothing run, said.
+        let p = back(KLUDGE_PANE, "kludge");
+        let got = reopen_left(&p, "test", &job(), 7, &Route::Kludge, Duration::ZERO);
+        assert_eq!(got.pane, None);
+        assert!(
+            got.line
+                .unwrap()
+                .contains("Kludge 8.15 or later puts it back")
+        );
+        assert!(!p.calls().iter().any(|c| c[0] == "run"));
+        // A terminal editor: its pane again, its argv.
+        let p = back("editor: demo-shop", "hx");
+        let route = editor_route("hx", true);
+        let got = reopen_left(&p, "test", &j, 7, &route, Duration::ZERO);
+        assert_eq!(got.pane, Some((1, "editor: demo-shop".into())));
+        let run = p.calls().into_iter().find(|c| c[0] == "run").unwrap();
+        let dash = run.iter().position(|a| a == "--").unwrap();
+        assert_eq!(run[dash + 1..], ["hx", "/Users/me/src/demo-shop"]);
+        // A GUI editor: no pane, nothing said.
+        let p = back("x", "x");
+        let got = reopen_left(
+            &p,
+            "test",
+            &j,
+            7,
+            &editor_route("code", false),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            got,
+            Reopened {
+                pane: None,
+                line: None
+            }
+        );
+        assert!(p.calls().is_empty() || !p.calls().iter().any(|c| c[0] == "run"));
+    }
+
+    /// G-1: a listing taken while Ply is still closing an old tab's
+    /// panes counts that tab as gone, so the footers name one tab; a
+    /// listing without them keeps the tab; a tab with a pane left stays.
+    #[test]
+    fn the_tab_number_counts_a_tab_whose_panes_are_closing() {
+        let ls = debug_ls(vec![
+            vec![pane(5, KLUDGE_PANE, "kludge")],
+            vec![pane(1, ISSEI_PANE, "issei")],
+        ]);
+        let all = ply::sessions(&ls.to_string()).unwrap();
+        assert_eq!(tab_after_closing(&all, SESSION, 1, &[5]), 0);
+        assert_eq!(tab_after_closing(&all, SESSION, 1, &[]), 1);
+        let kept = debug_ls(vec![
+            vec![pane(5, KLUDGE_PANE, "kludge"), pane(6, "other", "zsh")],
+            vec![pane(1, ISSEI_PANE, "issei")],
+        ]);
+        let all = ply::sessions(&kept.to_string()).unwrap();
+        assert_eq!(tab_after_closing(&all, SESSION, 1, &[5]), 1);
+        assert_eq!(debug_tabs(&all), 2);
+        assert_eq!(debug_tabs(&[]), 0);
+    }
+
+    /// E-1(b) and G-1 through the worker: the target's tab went with
+    /// the stop (Kludge closed by hand, then Issei), so the new tab is
+    /// appended - said once - and a stray old Kludge pane's tab, still
+    /// listed while it closes, does not make the footer name tab 2.
+    #[test]
+    fn an_appended_tab_is_said_once_and_named_as_it_will_be() {
+        let other = debug_ls(vec![vec![pane(3, "debug: other", "issei")]]);
+        let after = debug_ls(vec![
+            vec![pane(3, "debug: other", "issei")],
+            vec![pane(1, ISSEI_PANE, "issei")],
+        ]);
+        let r = rerun("appended", other, after, READY_AGAIN, true, Vec::new());
+        let said: Vec<&Said> = r
+            .said
+            .iter()
+            .filter(|s| matches!(s, Said::Line(l) if l.starts_with("opened a new debug tab")))
+            .collect();
+        assert_eq!(
+            said,
+            [&Said::Line("opened a new debug tab for demo-shop".into())]
+        );
+        // The first Debug in an empty debug session says nothing of it.
+        let r = rerun(
+            "first",
+            serde_json::json!([]),
+            debug_ls(vec![vec![pane(1, ISSEI_PANE, "issei")]]),
+            READY_AGAIN,
+            true,
+            Vec::new(),
+        );
+        assert!(
+            !r.said
+                .iter()
+                .any(|s| matches!(s, Said::Line(l) if l.starts_with("opened a new")))
+        );
+        // Old Kludge 8.14 (nothing reused): its stray pane's tab is
+        // closed; Ply still lists it - the footer names tab 1, as
+        // Kludge's will.
+        let before = debug_ls(vec![vec![pane(5, KLUDGE_PANE, "kludge")]]);
+        // The fake's `run` answers session `demo`: the same two tabs are
+        // listed there too, as Ply would list the run's own session.
+        let mut lagging = debug_ls(vec![
+            vec![pane(5, KLUDGE_PANE, "kludge")],
+            vec![pane(1, ISSEI_PANE, "issei")],
+        ]);
+        let mut demo = lagging[0].clone();
+        demo["name"] = "demo".into();
+        lagging.as_array_mut().unwrap().push(demo);
+        let r = rerun("lag", before, lagging, READY_AGAIN, false, Vec::new());
+        assert!(
+            r.seq.contains(&"ply close-pane 5".to_string()),
+            "{:?}",
+            r.seq
+        );
+        let started = r.said.iter().find_map(|s| match s {
+            Said::Started(st) => Some(st.tab),
+            _ => None,
+        });
+        assert_eq!(started, Some(0), "{:?}", r.said);
     }
 
     /// The run ended by itself: its Issei pane kept (held by `ply`)
@@ -5068,6 +5570,7 @@ mod tests {
                 by_hand: by_hand(&root, &issei_ev),
                 kludge_new: true,
                 tab_named: true,
+                debugged: Vec::new(),
             }
         };
         let ls = || -> serde_json::Value {
@@ -5303,6 +5806,62 @@ mod tests {
                 ),
                 &v,
             );
+            // E-1(a): a left pane closed by hand while its run goes on is
+            // put back left of the running Issei pane and focused: Kludge
+            // (`--join`; the stand-in waits, so it stays), then the
+            // terminal editor.
+            for (target, left, route) in [
+                (&shop, "kludge: shop", k),
+                (&"ed".to_string(), "editor: ed", r_ed),
+            ] {
+                let v = ls();
+                let lp = running(&v, left).unwrap();
+                let ip = running(&v, &tab_title(target)).unwrap();
+                let (code, _) = ply.run(
+                    &ply::close_args(SESSION, lp["id"].as_u64().unwrap(), left, true),
+                    Duration::from_secs(10),
+                    None,
+                );
+                assert_eq!(code, Some(0));
+                let v = wait("the left pane closed", &|v| panes_named(v, left).is_empty());
+                let all = ply::sessions(&v.to_string()).unwrap();
+                let Found::Running(p) = found(&all, target) else {
+                    panic!("{target} runs: {v:#}")
+                };
+                assert_eq!(Some(p), ip["id"].as_u64());
+                assert!(left_closed(&all, target, p), "{v:#}");
+                step(
+                    &format!("E-1a-closed {left}"),
+                    "closed by hand while running",
+                    &v,
+                );
+                let mut j = job_for(target, target, 5799);
+                j.cwd = dir.join(if target == "ed" { "ed" } else { "shop" });
+                let back = reopen_left(&ply, "live", &j, p, route, REOPEN_CHECK);
+                let (np, nt) = back.pane.clone().expect("put back");
+                assert_eq!(nt, left);
+                let got = ply::focus(&ply, "live", SESSION, np, &nt);
+                assert!(got.is_ok(), "{got:?}");
+                let v = wait("the left pane back", &|v| running(v, left).is_some());
+                let again = running(&v, left).unwrap();
+                assert_eq!(again["id"].as_u64(), Some(np));
+                assert_eq!(again["tab"], ip["tab"], "beside Issei: {v:#}");
+                assert_eq!(panes_named(&v, &tab_title(target)).len(), 1);
+                assert!(!left_closed(
+                    &ply::sessions(&v.to_string()).unwrap(),
+                    target,
+                    p
+                ));
+                step(
+                    &format!("E-1a {left}"),
+                    &format!(
+                        "put back and focused: {:?}; focus {:?}",
+                        back.line,
+                        got.map(|s| s.pane)
+                    ),
+                    &v,
+                );
+            }
             // 5: every `--new` went to the one session.
             assert_eq!(sessions_named_debug(&v), 1);
             for n in [&pshop, &shop, "web", "ed", "gui"] {

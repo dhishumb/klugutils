@@ -4026,3 +4026,44 @@ fn a_profile_across_two_projects_reports_each_app_s_own_cwd() {
     wait_exit(&mut child, deadline, "SIGTERM");
     wait_file_for(&events, "down", deadline);
 }
+
+/// F-1 (6.0.0): `settings get editor-is-a-terminal-app --json` is the
+/// effective value, `auto` while it is decided from the command; a set
+/// value wins; `auto` unsets. Pluck reads exactly this.
+#[test]
+fn the_terminal_setting_is_decided_from_the_editor_until_set() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path())
+            .env_remove("VISUAL")
+            .env_remove("EDITOR");
+        c
+    };
+    let get = || {
+        let out = issei()
+            .args(["settings", "get", "editor-is-a-terminal-app", "--json"])
+            .assert()
+            .success();
+        let v = json_of(&out);
+        (
+            v["value"].as_str().unwrap_or("?").to_string(),
+            v["auto"].as_bool(),
+        )
+    };
+    let set = |k: &str, v: &str| {
+        issei().args(["settings", "set", k, v]).assert().success();
+    };
+    set("editor-command", "nvim");
+    assert_eq!(get(), ("true".into(), Some(true)));
+    set("editor-command", "code");
+    assert_eq!(get(), ("false".into(), Some(true)));
+    set("editor-command", "some-new-editor");
+    assert_eq!(get(), ("true".into(), Some(true)), "unknown: terminal");
+    set("editor-is-a-terminal-app", "false");
+    assert_eq!(get(), ("false".into(), Some(false)));
+    set("editor-command", "nvim");
+    assert_eq!(get(), ("false".into(), Some(false)), "a set false wins");
+    set("editor-is-a-terminal-app", "auto");
+    assert_eq!(get(), ("true".into(), Some(true)));
+}

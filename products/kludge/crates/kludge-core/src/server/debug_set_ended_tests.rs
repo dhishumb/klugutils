@@ -211,6 +211,94 @@ fn answer(stream: std::net::TcpStream) {
     }
 }
 
+/// K5 and E-1 through a live server: A's client leaves while A is
+/// attached to a running program - the program's connection stays open,
+/// no second connection is made; `--join` names A as detached; a client
+/// back (`--attach`) finds `1 api [attached]` at once on the same
+/// connection; the app's end then closes it, whoever is attached.
+#[test]
+fn a_client_leaving_keeps_the_debugger_and_join_finds_the_session() {
+    let services = test_services();
+    let registry = Arc::new(Registry::new());
+    let dir = std::fs::canonicalize(crate::search::test_dir("dset-join")).unwrap();
+    let root = dir.join("api");
+    std::fs::create_dir_all(&root).unwrap();
+    let board = services.debug_sets.clone();
+    let program = Program::start();
+    let holders = |set: &str| match handle_control(
+        ClientMsg::DebugSetJoin { set: set.into() },
+        &services,
+        &registry,
+    ) {
+        ServerMsg::DebugSetHolders { detached, attached } => (detached, attached),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(holders("demo"), (vec![], vec![]), "nobody holds it yet");
+    let mut a = Live::start(&services, &registry, &dir);
+    let id = a.id;
+    a.send(ClientMsg::OpenTab {
+        name: "editor".into(),
+        targets: vec![format!(
+            "{}{}",
+            kludge_tab_api::TARGET_DEBUG_SET,
+            open_target("demo", "api", &root, program.port)
+        )],
+    });
+    wait(
+        "attached",
+        || a.text().contains("1 api [attached]"),
+        || a.text(),
+    );
+    assert_eq!(holders("demo"), (vec![], vec![id]));
+
+    a.leave();
+    wait(
+        "the session detached",
+        || registry.get(id).is_some_and(|h| !h.attached()),
+        String::new,
+    );
+    assert_eq!(holders("demo"), (vec![id], vec![]));
+    // Give the detached session many loops: it must not let go.
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(program.closed.load(Ordering::SeqCst), 0, "K5: kept");
+    }
+    assert!(board.holds("demo"));
+
+    let back = Live::resume(&services, &registry, &dir, id);
+    wait(
+        "the client back sees it attached",
+        || back.text().contains("1 api [attached]"),
+        || back.text(),
+    );
+    assert_eq!(
+        program.accepted.load(Ordering::SeqCst),
+        1,
+        "the same connection"
+    );
+    assert_eq!(program.closed.load(Ordering::SeqCst), 0);
+
+    // The app ends while no client is attached: the connection closes.
+    back.leave();
+    wait(
+        "detached again",
+        || registry.get(id).is_some_and(|h| !h.attached()),
+        String::new,
+    );
+    match debug_set_ended(&board, "demo", "api", None, Duration::from_secs(60)) {
+        ServerMsg::DebugSetEnded { sessions } => assert_eq!(sessions, vec![id]),
+        other => panic!("{other:?}"),
+    }
+    wait(
+        "the ended run's connection closed while detached",
+        || program.closed.load(Ordering::SeqCst) == 1,
+        String::new,
+    );
+    handle_control(ClientMsg::EndSession { id }, &services, &registry);
+    wait("unpublished", || !board.holds("demo"), String::new);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn open_target(set: &str, app: &str, root: &std::path::Path, port: u16) -> String {
     let open = kludge_tab_editor::debug_set::DebugSetOpen {
         name: set.into(),

@@ -391,10 +391,10 @@ tab crates don't have to learn the whole app shell to compile.
   out, so raw mode's vim buffer is the hosts'.
 - **`Tab::client_detached()` / `Tab::client_attached()`** (8.15) — the
   session's last client went away / one is back (`App::tick_attach`,
-  on every built tab; `client_attached` before `activated`). Let go of
-  what is held outside for the user while nobody watches (the editor's
-  debug set disconnects its debuggers, then attaches again). Default
-  no-op.
+  on every built tab; `client_attached` before `activated`). Default
+  no-op. Not for a debugger: a client may come back (`--attach`), so a
+  debug set keeps its connections (K5; the editor only notes the detach
+  in its trace).
 - **`Tab::shed_caches()`** — drop render-only caches that rebuild on
   the next draw. The shell calls it once a session has been detached for
   `[editor] detached_shed_minutes` (`App::tick_attach`). Default no-op;

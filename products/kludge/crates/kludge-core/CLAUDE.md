@@ -291,9 +291,20 @@ wording names the protocol, or only that it refused); `main` wraps
 `run_main` and prints any `Mismatch` in the error's chain
 (`mismatch_of`) as `kludge: <line>`, exit 1. **Detach**: `App::tick_attach`
 calls `Tab::client_detached` on the first detached tick and
-`Tab::client_attached` on reattach. Tests:
-`debug_cmd::tests::{relaunch_and_close_parse,
+`Tab::client_attached` on reattach; a debug set keeps its debuggers
+attached through both (K5: the editor only notes the detach).
+**`--join`** (E-1): `SetCmd::Join(SetArgs)`, `JOIN_USAGE`; with a server
+running `client::debug_set_holders` (`ClientMsg::DebugSetJoin` ->
+`server::debug_set_holders`: `DebugSetBoard::holders` split by
+`SessionHandle::attached`), then `join_choice` (pure): a detached holder
+-> `client::run(ClientMode::Attach(id))`; only attached ones -> one line,
+exit 1; none, or no server -> the `--set` open path. Tests:
+`debug_cmd::tests::{relaunch_and_close_parse, join_parses_and_chooses,
 a_protocol_mismatch_is_one_plain_line}`,
+`server::debug_set_ended_tests::a_client_leaving_keeps_the_debugger_and_join_finds_the_session`
+(a client leaves: the program's connection stays open, `--join` names the
+session detached, `Live::resume` finds `1 api [attached]` on the same
+connection, the app's end while detached closes it),
 `server::debug_set_ended_tests::relaunch_attaches_on_the_new_port_and_close_ends_the_session`
 (a live session attached to a real socket answering as debugpy: ended ->
 EOF, relaunch onto a new port -> attached there, close -> EOF, `Quit 0`,

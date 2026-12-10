@@ -243,8 +243,93 @@ pub struct EditorConfig {
     pub args: Vec<String>,
     /// Open the editor on the project after a debug launch.
     pub open_on_debug: bool,
-    /// A terminal editor: suspend the TUI while it runs.
-    pub terminal: bool,
+    /// A terminal editor: suspend the TUI while it runs. `None` (6.0.0):
+    /// not set, decided from the command by [`terminal_by_name`]; a set
+    /// `true` / `false` always wins ([`Config::editor_is_terminal`]).
+    /// Stored as `terminal_app`: the old `terminal` bool was written from
+    /// the editor Issei first started with, never chosen, so an editor
+    /// set later (`nvim` after `code`) kept `false`; it is not read.
+    #[serde(rename = "terminal_app")]
+    pub terminal: Option<bool>,
+}
+
+/// Editors that open a window of their own and return (or can be told to
+/// wait with `--wait`): run detached, never in a terminal pane.
+const GUI_EDITORS: &[&str] = &[
+    "code",
+    "code-insiders",
+    "codium",
+    "vscodium",
+    "cursor",
+    "windsurf",
+    "zed",
+    "zeditor",
+    "subl",
+    "sublime_text",
+    "mate",
+    "bbedit",
+    "gvim",
+    "mvim",
+    "gedit",
+    "kate",
+    "xed",
+    "idea",
+    "pycharm",
+    "charm",
+    "webstorm",
+    "goland",
+    "clion",
+    "rider",
+    "rustrover",
+    "phpstorm",
+    "rubymine",
+    "datagrip",
+    "fleet",
+    "studio",
+    "open",
+];
+
+/// Editors that draw in the terminal they run in.
+const TERMINAL_EDITORS: &[&str] = &[
+    "kludge", "kl", "nvim", "vim", "vi", "view", "hx", "helix", "kak", "nano", "micro", "ne",
+    "joe", "mg", "ed", "ex",
+];
+
+/// Whether an editor command draws in a terminal, decided from its
+/// program (6.0.0; the one rule, Pluck reads its answer): a known GUI
+/// editor (`code`, `cursor`, `zed`, `subl`, a JetBrains launcher, `open
+/// -a ...`) is not; a known terminal editor (`nvim`, `hx`, `kludge`,
+/// `emacs -nw`, `emacsclient -t`) is; anything else is taken for one,
+/// because a terminal editor started detached is useless while a GUI
+/// launcher in a terminal pane just opens its window and returns.
+/// `command` may carry its own arguments (`emacs -nw`); `args` are the
+/// *editor args*.
+pub fn terminal_by_name(command: &str, args: &[String]) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let Some(first) = words.first() else {
+        return true;
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let base = base
+        .strip_suffix(".sh")
+        .or_else(|| base.strip_suffix(".app"))
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+    let mut flags = words[1..]
+        .iter()
+        .copied()
+        .chain(args.iter().map(String::as_str));
+    match base.as_str() {
+        // `emacs` may be either (a terminal-only build, or one with a
+        // window system): only a frame asked for says GUI; `-nw` / `-t`
+        // and a plain one are terminal, as anything unknown.
+        "emacs" | "emacsclient" => {
+            !flags.any(|a| matches!(a, "-c" | "--create-frame" | "--display" | "-d"))
+        }
+        b if GUI_EDITORS.contains(&b) => false,
+        b if TERMINAL_EDITORS.contains(&b) => true,
+        _ => true,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -323,7 +408,7 @@ impl Default for EditorConfig {
             command,
             args,
             open_on_debug: false,
-            terminal: !gui,
+            terminal: None,
         }
     }
 }
@@ -425,6 +510,20 @@ impl Config {
             .find(|v| !v.is_empty())
     }
 
+    /// Whether the editor draws in a terminal (6.0.0): the *editor is a
+    /// terminal app* setting when it is set, else [`terminal_by_name`]
+    /// of the editor Issei runs ([`Config::editor_program`] and the
+    /// *editor args*). What the TUI does with the editor, and what
+    /// `issei settings get editor-is-a-terminal-app` says (Pluck's
+    /// question).
+    pub fn editor_is_terminal(&self) -> bool {
+        if let Some(set) = self.editor.terminal {
+            return set;
+        }
+        let program = self.editor_program().unwrap_or_default();
+        terminal_by_name(&program, &self.editor.args)
+    }
+
     /// The argv that opens the editor on a project folder (`o`, and a
     /// debug run with *open editor on debug*): the *editor args* with
     /// `{root}` the folder and `{files}` / `{file}` the folder too unless
@@ -444,7 +543,7 @@ impl Config {
         let mut argv = vec![program];
         for a in args {
             match a.as_str() {
-                "--wait" | "-w" if !self.editor.terminal => {}
+                "--wait" | "-w" if !self.editor_is_terminal() => {}
                 "{files}" | "{file}" => {
                     if !names_root {
                         argv.push(folder.clone());
@@ -502,7 +601,7 @@ mod tests {
 
         let mut cfg = loaded.clone();
         cfg.editor.command = "nvim".into();
-        cfg.editor.terminal = true;
+        cfg.editor.terminal = Some(true);
         cfg.timeouts.ready_secs = 5;
         cfg.save(&db).unwrap();
         // A stale / partial row still loads (missing fields default).
@@ -510,7 +609,7 @@ mod tests {
             .unwrap();
         let again = Config::load(&db).unwrap();
         assert_eq!(again.editor.command, "nvim");
-        assert!(again.editor.terminal);
+        assert_eq!(again.editor.terminal, Some(true));
         assert_eq!(again.timeouts.ready_secs, 5);
         assert_eq!(again.ports.node_debug_base, 9300);
         assert_eq!(again.ports.python_debug_base, 5678);
@@ -532,6 +631,89 @@ mod tests {
             cfg.launch_path_value().unwrap(),
             format!("{home}/.local/bin:/opt/homebrew/bin:~weird:/usr/bin")
         );
+    }
+
+    #[test]
+    fn a_terminal_editor_is_known_by_its_name_and_anything_unknown_is_one() {
+        let no: &[String] = &[];
+        for gui in [
+            "code",
+            "/usr/local/bin/code",
+            "code-insiders",
+            "cursor",
+            "windsurf",
+            "codium",
+            "zed",
+            "subl",
+            "idea",
+            "pycharm",
+            "open -a Visual Studio Code",
+            "open",
+        ] {
+            assert!(!terminal_by_name(gui, no), "{gui} is a GUI editor");
+        }
+        for term in [
+            "kludge",
+            "kl",
+            "nvim",
+            "/opt/homebrew/bin/nvim",
+            "vim",
+            "vi",
+            "hx",
+            "helix",
+            "kak",
+            "nano",
+            "micro",
+            "ne",
+            "joe",
+            "emacs -nw",
+            "emacsclient -t",
+            "my-own-editor",
+            "",
+        ] {
+            assert!(terminal_by_name(term, no), "{term} draws in a terminal");
+        }
+        // The flag may come in the *editor args* instead.
+        assert!(terminal_by_name("emacsclient", &["-t".into()]));
+        assert!(!terminal_by_name("emacsclient", &["-c".into()]));
+        assert!(!terminal_by_name("emacsclient -c", no));
+    }
+
+    #[test]
+    fn an_explicit_terminal_setting_wins_and_unset_follows_the_command() {
+        let mut cfg = Config::default();
+        cfg.editor.args = Vec::new();
+        cfg.editor.command = "nvim".into();
+        assert_eq!(cfg.editor.terminal, None);
+        assert!(cfg.editor_is_terminal());
+        cfg.editor.command = "code".into();
+        assert!(!cfg.editor_is_terminal());
+        cfg.editor.terminal = Some(true);
+        assert!(cfg.editor_is_terminal());
+        cfg.editor.command = "nvim".into();
+        cfg.editor.terminal = Some(false);
+        assert!(!cfg.editor_is_terminal());
+    }
+
+    #[test]
+    fn the_old_terminal_flag_is_not_read_so_a_store_from_before_6_decides_by_name() {
+        // 5.x saved `terminal: false` from `code` at first start; the
+        // editor set later is nvim. That stale `false` is not a choice.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.settings_set(
+            "editor",
+            r#"{"command":"nvim","args":["{files}"],"open_on_debug":true,"terminal":false}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&db).unwrap();
+        assert_eq!(cfg.editor.terminal, None);
+        assert!(cfg.editor_is_terminal());
+        // A choice made from 6.0.0 on is kept.
+        let mut set = cfg.clone();
+        set.editor.terminal = Some(false);
+        set.save(&db).unwrap();
+        assert_eq!(Config::load(&db).unwrap().editor.terminal, Some(false));
     }
 
     #[test]

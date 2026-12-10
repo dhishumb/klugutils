@@ -513,6 +513,19 @@ impl DebugSetBoard {
         Ok(ids)
     }
 
+    /// The sessions that have set `set` open, ascending (8.15, `--join`).
+    pub fn holders(&self, set: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .lock()
+            .open
+            .iter()
+            .filter(|(_, (name, _))| name == set)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Whether any session has set `set` open.
     pub fn holds(&self, set: &str) -> bool {
         self.lock().open.values().any(|(name, _)| name == set)
@@ -545,8 +558,10 @@ pub(crate) struct DebugSetState {
     last_stop: Option<Instant>,
     /// Tests: the time instead of `Instant::now()`.
     pub(crate) clock: Option<Instant>,
-    /// No client is attached (8.15): every debugger let go, nothing
-    /// attaches until one is back (`Tab::client_attached`).
+    /// Its launcher closed the set (`--close`, 8.15): every debugger let
+    /// go and nothing attaches again. A client leaving does not park a
+    /// set: its connections stay, as in 8.14, so a client back finds it
+    /// attached (K5).
     pub(crate) parked: bool,
 }
 
@@ -1567,12 +1582,11 @@ impl EditorTab {
         }
     }
 
-    /// Let every debugger of the open set go (8.15): its connection
-    /// disconnected and closed, so no port stays held for a run nobody
-    /// watches. An app that was attached, attaching or waiting waits
-    /// again, and nothing attaches while `parked` (until
-    /// [`Self::debug_set_unpark`]). `why` is the console's and the status
-    /// line's.
+    /// Let every debugger of the open set go (8.15, `--close`): its
+    /// connection disconnected and closed, so no port stays held for a
+    /// set its launcher closed. An app that was attached, attaching or waiting waits
+    /// again, and nothing attaches while `parked` (a `--relaunch` clears
+    /// it). `why` is the console's and the status line's.
     pub(crate) fn debug_set_park(&mut self, why: &str) {
         let now = self.debug_now();
         let Some(set) = self.debug_set.as_mut() else {
@@ -1598,25 +1612,6 @@ impl EditorTab {
             t.log_note(&line);
         }
         self.set_status(format!("debug set: {line}"), StatusKind::Info);
-    }
-
-    /// A client is back after [`Self::debug_set_park`]: the waiting apps
-    /// attach on the next poll.
-    pub(crate) fn debug_set_unpark(&mut self) {
-        let now = self.debug_now();
-        let Some(set) = self.debug_set.as_mut().filter(|s| s.parked) else {
-            return;
-        };
-        set.parked = false;
-        for app in set.apps.iter_mut() {
-            if let Link::Waiting { at } = &mut app.link {
-                *at = now;
-            }
-        }
-        self.set_status(
-            "debug set: a client is back - attaching again".into(),
-            StatusKind::Info,
-        );
     }
 
     /// The launcher started these apps again (8.15, `kludge debug --set

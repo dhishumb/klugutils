@@ -16,7 +16,10 @@
 //! editor-args               {root} / {files}; --wait / -w dropped for a GUI
 //! open-editor-on-debug      open a GUI editor at each project's root once
 //! editor-is-a-terminal-app  3.48.0: opened left of Issei in the debug tab
-//!                           (before: never started by Pluck)
+//!                           (before: never started by Pluck); Issei 6.0.0
+//!                           decides it from the command until it is set
+//!                           (`auto` in its JSON), an older Issei's stored
+//!                           `false` is not trusted (`terminal_by_name`)
 //! ```
 //!
 //! Config `debug_editor` (`kludge`, the default; `auto`; `editor`)
@@ -49,9 +52,85 @@ pub const KEY_ARGS: &str = "editor-args";
 pub const KEY_OPEN: &str = "open-editor-on-debug";
 pub const KEY_TERMINAL: &str = "editor-is-a-terminal-app";
 
-/// The editors Issei takes for GUI ones when nothing says (its
-/// `EditorConfig::default`): everything else is a terminal app.
-const GUI: [&str; 5] = ["code", "cursor", "windsurf", "codium", "zed"];
+/// Issei 6.0.0 decides `editor-is-a-terminal-app` itself (its
+/// `config::terminal_by_name`, the one rule) and says so with `auto` in
+/// the setting's JSON; Pluck takes its value as it is. This copy of the
+/// rule is only for an older Issei, whose stored value was written from
+/// the editor it first started with and never chosen: there a stored
+/// `true` wins and anything else is decided here (3.48.0, F-1).
+const GUI_EDITORS: &[&str] = &[
+    "code",
+    "code-insiders",
+    "codium",
+    "vscodium",
+    "cursor",
+    "windsurf",
+    "zed",
+    "zeditor",
+    "subl",
+    "sublime_text",
+    "mate",
+    "bbedit",
+    "gvim",
+    "mvim",
+    "gedit",
+    "kate",
+    "xed",
+    "idea",
+    "pycharm",
+    "charm",
+    "webstorm",
+    "goland",
+    "clion",
+    "rider",
+    "rustrover",
+    "phpstorm",
+    "rubymine",
+    "datagrip",
+    "fleet",
+    "studio",
+    "open",
+];
+
+/// Whether `command` (with the *editor args*) draws in a terminal, by
+/// Issei 6.0.0's rule (the fallback for an older Issei): a known GUI
+/// editor is not, `emacs` / `emacsclient` only with `-c` (a frame), and
+/// anything else is: a terminal editor opened detached is useless, a GUI
+/// launcher in a pane opens its window and returns, and its pane (run
+/// without `--keep`) leaves the tab.
+pub fn terminal_by_name(command: &str, args: &[String]) -> bool {
+    let words = split(command);
+    let Some(first) = words.first() else {
+        return true;
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let base = base
+        .strip_suffix(".sh")
+        .or_else(|| base.strip_suffix(".app"))
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+    let mut flags = words[1..].iter().chain(args.iter()).map(String::as_str);
+    match base.as_str() {
+        "emacs" | "emacsclient" => {
+            !flags.any(|a| matches!(a, "-c" | "--create-frame" | "--display" | "-d"))
+        }
+        b => !GUI_EDITORS.contains(&b),
+    }
+}
+
+/// `editor-is-a-terminal-app`'s JSON: its value and, from Issei 6.0.0,
+/// `auto` (decided from the command, not set); `None` from an older one.
+pub fn terminal_setting(json: &str) -> Result<(bool, Option<bool>), String> {
+    #[derive(Deserialize)]
+    struct One {
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        auto: Option<bool>,
+    }
+    let o: One = serde_json::from_str(json.trim()).map_err(|e| e.to_string())?;
+    Ok((bool_of(&o.value), o.auto))
+}
 
 /// Where the row's details are: the end of every editor-route footer.
 pub const DETAILS: &str = "(details: Enter on its row under Running in Ply)";
@@ -208,7 +287,7 @@ impl Editor {
     /// It goes in the debug tab, left of Issei where Kludge would be
     /// (3.48.0, the user's rule: "Kludge or any terminal editor: the Ply
     /// terminal"): a terminal app (Issei's `editor-is-a-terminal-app`,
-    /// else Issei's own GUI list) that is an editor and not Kludge. Not
+    /// else [`terminal_by_name`]) that is an editor and not Kludge. Not
     /// gated on `open-editor-on-debug`: the tab holds the editor.
     pub fn in_pane(&self) -> bool {
         self.terminal && !self.command.is_empty() && !is_kludge(&self.command)
@@ -270,7 +349,9 @@ pub enum Decided {
 /// No editor, a failed call, or Kludge as the editor is the Kludge route,
 /// exactly as before; anything else is the editor route, its args, open
 /// and terminal settings read then (a failed read of one: no args, not
-/// opened, terminal unless it is a GUI editor Issei knows).
+/// opened, [`terminal_by_name`]). The terminal flag is Issei's when it
+/// says `auto` (6.0.0: an explicit true / false or its own decision);
+/// from an older Issei a stored `true` wins, else [`terminal_by_name`].
 pub fn decide(over: &str, get: &dyn Fn(&str) -> Result<String, String>) -> Decided {
     if over == "kludge" {
         return Decided::Kludge("Pluck's debug_editor is kludge".into());
@@ -303,10 +384,14 @@ pub fn decide(over: &str, get: &dyn Fn(&str) -> Result<String, String>) -> Decid
     let read = |k: &str| get(k).and_then(|t| setting_value(&t)).ok();
     let args = read(KEY_ARGS).map(|a| split(&a)).unwrap_or_default();
     let open = read(KEY_OPEN).is_some_and(|v| bool_of(&v));
-    let terminal = read(KEY_TERMINAL).map_or_else(
-        || !GUI.contains(&program(&command).as_str()),
-        |v| bool_of(&v),
-    );
+    let by_name = || terminal_by_name(&command, &args);
+    let terminal = match get(KEY_TERMINAL).and_then(|t| terminal_setting(&t)) {
+        // Issei 6.0.0: its answer, set by the owner or decided by name.
+        Ok((v, Some(_))) => v,
+        // An older Issei: a stored `false` was never chosen.
+        Ok((v, None)) => v || by_name(),
+        Err(_) => by_name(),
+    };
     Decided::Editor(Editor {
         command,
         args,
@@ -689,6 +774,56 @@ mod tests {
             panic!()
         };
         assert_eq!(ed.name(), "your editor");
+    }
+
+    /// F-1: a terminal editor gets the pane though an older Issei stored
+    /// `false` (written from its first editor); Issei 6.0.0's answer
+    /// (with `auto`) is taken as it is, an explicit `false` included.
+    #[test]
+    fn a_terminal_editor_is_one_unless_issei_6_says_otherwise() {
+        let terminal = |cmd: &str, setting: Option<serde_json::Value>| {
+            let cmd = cmd.to_string();
+            let g = move |k: &str| -> Result<String, String> {
+                match k {
+                    KEY_COMMAND => {
+                        Ok(serde_json::json!({"secret": false, "value": cmd}).to_string())
+                    }
+                    KEY_TERMINAL => setting
+                        .clone()
+                        .map(|v| v.to_string())
+                        .ok_or_else(|| "issei: no setting".to_string()),
+                    _ => Err("x".into()),
+                }
+            };
+            match decide("auto", &g) {
+                Decided::Editor(ed) => ed.terminal,
+                Decided::Kludge(why) => panic!("{why}"),
+            }
+        };
+        let old = |v: &str| Some(serde_json::json!({"secret": false, "value": v}));
+        let new = |v: &str, auto: bool| {
+            Some(serde_json::json!({"secret": false, "value": v, "auto": auto}))
+        };
+        // Older Issei: its stored `false` is not a choice.
+        assert!(terminal("nvim", old("false")), "the rehearsal's case");
+        assert!(terminal("hx", old("false")));
+        assert!(terminal("my-editor", old("false")), "unknown: terminal");
+        assert!(!terminal("code", old("false")));
+        assert!(terminal("code", old("true")), "a stored true wins");
+        // No answer at all: the rule.
+        assert!(terminal("nvim", None) && !terminal("subl", None));
+        assert!(terminal("emacs -nw", None) && !terminal("emacsclient -c", None));
+        // Issei 6.0.0: as it says.
+        assert!(
+            !terminal("nvim", new("false", false)),
+            "an explicit false wins"
+        );
+        assert!(
+            terminal("code", new("true", false)),
+            "an explicit true wins"
+        );
+        assert!(terminal("nvim", new("true", true)));
+        assert!(!terminal("code", new("false", true)));
     }
 
     #[test]

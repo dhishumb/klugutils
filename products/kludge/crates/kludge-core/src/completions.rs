@@ -638,6 +638,7 @@ fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
             "--reason",
             "--relaunch",
             "--close",
+            "--join",
         ]
         .map(String::from)
         .to_vec()
@@ -1118,6 +1119,7 @@ mod tests {
             "--reason",
             "--relaunch",
             "--close",
+            "--join",
         ];
         let mut first = vec!["vscode"];
         first.extend(all);

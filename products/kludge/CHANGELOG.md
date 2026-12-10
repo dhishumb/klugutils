@@ -41,6 +41,12 @@ remembered debug set reads unchanged.
   server, session or window): exit 1 when no session holds the set, 2
   on a usage error, 3 when the running server is another version
   (`--ended` too).
+- **A closed debug pane can be put back.** `kludge debug --set <name>
+  --join` (with the same `--app` / `--entry` words as `--set`, or none)
+  attaches this terminal to the session holding the set when no
+  terminal has it, its debuggers and breakpoints as they are; when no
+  session holds it, it opens the set as `--set` does. A session holding
+  it in another terminal is named, exit 1.
 
 ### Fixed
 
@@ -49,11 +55,14 @@ remembered debug set reads unchanged.
   for as long as a detached session lived, so debugpy's adapter kept
   the port (`--listen 127.0.0.1:5678`) and the next run could not
   listen on it. Kludge now disconnects and closes the connection when
-  the program's debugger says it ended, on `--ended`, on `--close`,
-  when the session's last client goes away (the session stays detached
-  with no socket and attaches again when a client is back) and when the
-  session ends. (The session manager kept the last session alive, and
-  an ended session's socket was never shut.)
+  the program's debugger says it ended, on `--ended`, on `--close` and
+  when the session ends - a detached session too. (The session manager
+  kept the last session alive, and an ended session's socket was never
+  shut.) A client leaving while the program runs lets nothing go: the
+  session stays attached, as in 8.14, so `kludge --attach <id>` or a new
+  pane on the set is attached at once with its breakpoints. (A
+  rehearsal build disconnected there, and debugpy's adapter then exits:
+  nothing listened, and a client back waited for the rest of the run.)
 - **A set name used again with another root opens the new entry.** It
   showed the old root's remembered file, and `F9` there answered
   `breakpoint kept: ... is under no app`; the remembered workspace of

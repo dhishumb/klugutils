@@ -1180,11 +1180,17 @@ holds `SetNote::{Ended, Relaunch(Vec<DebugAppArg>), Close}`
 dropped (`debug_set_drop_session`: taken from wherever it lives,
 `terminate()`d, events dropped, epoch bumped), enabled and attached
 now (a closed port waits and retries); same spec and attached: left
-alone; the row saved. `Close` and `Tab::client_detached` (the
-session's last client left) go through `debug_set_park`: every
+alone; the row saved. `Close` goes through `debug_set_park`: every
 session dropped (so every socket closed), live links back to
 `Waiting`, `parked` set - `poll_debug_set` attaches nothing while
-parked; `client_attached` unparks (`at` = now). `debug_set_ended` (the
+parked (a `--relaunch` clears it). **A client leaving parks nothing
+(K5)**: `Tab::client_detached` only notes `no client attached; the
+debuggers stay attached until the app ends` in the trace. 8.15.0 first
+parked there, and debugpy's adapter exits on a `disconnect`, so nothing
+listened any more and a client back (`kludge --attach`, a pane on the
+set) sat at `waiting` for the rest of the run. A detached session still
+polls its tabs (`App::run` -> `poll_async`), so the program's end frees
+the port with or without a client. `debug_set_ended` (the
 adapter's `terminated` / `exited` / a drop) also terminates the old
 session, so a program that ended never keeps its port held. **K2**: a
 set name reused with another root - `debug_set_open` drops each app's
@@ -1196,7 +1202,8 @@ into `dap: running`. Tests: `debug_set_close_tests` (a child of
 `debug_set_roots_tests`; `DapFake::closed()` counts the connections
 kludge closed): `terminated_disconnects_and_closes_the_socket`,
 `ended_disconnects_and_closes_the_socket`,
-`detach_and_session_end_close_the_socket_and_a_client_back_reattaches`,
+`a_client_leaving_keeps_the_connection_and_a_client_back_stops_at_the_breakpoint`,
+`the_app_ending_while_no_client_is_attached_closes_the_socket`,
 `close_lets_every_debugger_go`,
 `relaunch_after_ended_attaches_on_the_new_port`,
 `relaunch_waits_until_the_port_listens`,

@@ -921,13 +921,22 @@ pub fn token_json(t: &crate::work::oauth::Obtained, host: &str, now: i64) -> Val
 /// the kind, and the value as it may be shown (a secret masked).
 pub fn setting_json(f: &crate::tui::views::settings::Field, cfg: &crate::config::Config) -> Value {
     use crate::tui::views::settings as tab;
-    json!({
-        "key": tab::key_of(f.label),
+    let key = tab::key_of(f.label);
+    let mut j = json!({
+        "key": key,
         "label": f.label,
         "kind": f.kind.as_str(),
         "secret": tab::is_secret(f),
         "value": tab::shown(f, cfg),
-    })
+    });
+    // 6.0.0: the terminal flag's value is the effective one; `auto` says
+    // it was decided from the command (never set). Its presence is how
+    // Pluck knows this Issei decides (an older one shows a stored bool
+    // it wrote from its first editor, which Pluck must not trust).
+    if key == tab::TERMINAL_KEY {
+        j["auto"] = Value::Bool(cfg.editor.terminal.is_none());
+    }
+    j
 }
 
 /// What `issei token test` found, step by step; `error` is the step

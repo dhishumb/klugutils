@@ -2466,17 +2466,18 @@ impl Tab for EditorTab {
         }
     }
 
-    /// The pane went away (8.15): a debug set's debuggers let go, so no
-    /// program's port stays held while nobody watches.
+    /// The pane went away. A debug set keeps every connection (K5: 8.15.0
+    /// first let them go here, and debugpy's adapter then exits and no
+    /// longer listens, so a client back could never attach again). What
+    /// frees the program's port is its end (`terminated` / `exited`,
+    /// `--ended`), `--close` and the session's end, all of which a
+    /// detached session still processes; this only notes the detach.
     fn client_detached(&mut self) {
-        if self.debug_set.is_some() {
-            self.debug_set_park("no client attached; they attach again when one is back");
+        if self.debug_set.is_some()
+            && let Some(t) = self.dap_trace()
+        {
+            t.log_note("no client attached; the debuggers stay attached until the app ends");
         }
-    }
-
-    /// A client is back: the parked set attaches again.
-    fn client_attached(&mut self) {
-        self.debug_set_unpark();
     }
 
     /// Live: the leader, line numbers, fold gutter and the reading-aid

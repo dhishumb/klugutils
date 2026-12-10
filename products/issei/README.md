@@ -663,7 +663,15 @@ When your own `launch.json` already has an attach config on that port,
 issei names it instead (`VS Code: run "Attach api"`). Then *Run and
 Debug* → that config → F5. *Open editor on debug* (Settings) opens the
 editor once per project, on its folder, when its debugged apps listen
-(VS Code: `code <folder>`; a terminal editor waits for `o`). `B` on
+(VS Code: `code <folder>`; a terminal editor waits for `o`). Whether
+the editor is a terminal one is *editor is a terminal app*: left unset
+it follows the *editor command* (`code`, `cursor`, `windsurf`,
+`codium`, `zed`, `subl`, the JetBrains launchers and `open` are GUI
+editors; `nvim`, `vim`, `hx`, `kak`, `nano`, `micro`, `kludge`, `emacs`
+without `-c` and anything else are terminal ones); set it `true` or
+`false` and that wins, `auto` unsets it (`issei settings set
+editor-is-a-terminal-app auto`). Pluck reads the same answer to choose
+between a pane and a detached GUI editor. `B` on
 an app row of the project-first layout debugs it waiting for you to
 attach first (`--debug-wait`), so an early breakpoint is not run past.
 debugpy takes one client: a second editor attaching is told the app is

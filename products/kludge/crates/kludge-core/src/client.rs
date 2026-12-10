@@ -345,6 +345,18 @@ pub fn debug_set_close(set: &str) -> color_eyre::Result<Vec<u32>> {
     }
 }
 
+/// The sessions holding debug set `set` (8.15, `kludge debug --set <s>
+/// --join`): `(detached, attached)`. Connects only, never starts a
+/// server.
+pub fn debug_set_holders(set: &str) -> color_eyre::Result<(Vec<u32>, Vec<u32>)> {
+    match control(ClientMsg::DebugSetJoin {
+        set: set.to_string(),
+    })? {
+        ServerMsg::DebugSetHolders { detached, attached } => Ok((detached, attached)),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Save provider `name`'s entry through the running server (8.4):
 /// `(replaced, bytes)`. `Err` carries the server's reason.
 #[cfg(feature = "tab-http")]
@@ -815,6 +827,7 @@ fn paint_loop(
                 | ServerMsg::DebugSetEnded { .. }
                 | ServerMsg::DebugSetRelaunched { .. }
                 | ServerMsg::DebugSetClosed { .. }
+                | ServerMsg::DebugSetHolders { .. }
                 | ServerMsg::NoteAdded { .. } => {}
             }
             if !more_waiting(reader) {

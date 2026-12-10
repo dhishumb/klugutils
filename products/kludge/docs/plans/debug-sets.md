@@ -206,10 +206,20 @@ set (the server waits up to 2 s for the set to appear, as for
   past its use, so debugpy's adapter (which holds `--listen`'s port
   while a client is connected) lets it go: the connection is
   disconnected and closed when the program's adapter says `terminated`
-  / `exited`, on `--ended`, on `--close`, when the last client of the
-  session detaches (the pane went away: the session stays, detached,
-  holding no socket; its apps attach again when a client is back), and
-  when the session ends.
+  / `exited`, on `--ended`, on `--close`, and when the session ends. A
+  detached session (its pane gone) still hears all of these. A client
+  leaving lets nothing go: the session stays attached to the running
+  apps, as in 8.14, so a client back (`kludge --attach <id>`, a new pane
+  on the set) finds them attached with their breakpoints (K5).
+- **Putting a closed pane back.** `kludge debug --set <name> --join
+  [--app ...] [--entry ...]` attaches this terminal to the session that
+  holds the set when no client has it (`kludge --attach <id>`'s path: its
+  debuggers and breakpoints as they are). A session holding it with a
+  client: one line naming it, exit 1. No session holds it, or no server
+  runs: it opens the set exactly as `--set` with the same words does. So
+  a launcher whose Kludge pane was closed runs `--join` in the new pane
+  and never needs the session id. An older Kludge does not know
+  `--join` (exit 2 `unknown flag`).
 - **A set name reused with another root** drops the app's remembered
   workspace when it holds a buffer or an explorer outside the new root,
   and the old root's entry; a `--entry` given in this call is always

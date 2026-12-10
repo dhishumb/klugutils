@@ -548,7 +548,8 @@ impl WireFrontend {
                 | ClientMsg::HttpFlowsAdopt
                 | ClientMsg::DebugSetEnded { .. }
                 | ClientMsg::DebugSetRelaunch { .. }
-                | ClientMsg::DebugSetClose { .. },
+                | ClientMsg::DebugSetClose { .. }
+                | ClientMsg::DebugSetJoin { .. },
             ) => None,
         }
     }

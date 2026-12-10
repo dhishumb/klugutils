@@ -82,6 +82,10 @@ pub fn key_of(label: &str) -> String {
         .join("-")
 }
 
+/// The *editor is a terminal app* setting's key (Pluck reads it; its
+/// JSON carries `auto`, `cli_out::setting_json`).
+pub const TERMINAL_KEY: &str = "editor-is-a-terminal-app";
+
 /// The field a CLI key names: its [`key_of`] form or its label as the
 /// Settings tab shows it, case and separators aside.
 pub fn field(key: &str) -> Option<&'static Field> {
@@ -175,10 +179,15 @@ pub const FIELDS: &[Field] = &[
     Field {
         label: "editor is a terminal app",
         kind: Kind::Bool,
-        help: "true: issei suspends to open it on debug; false: it is spawned detached",
-        get: |c| c.editor.terminal.to_string(),
+        help: "true: it draws in a terminal (issei suspends for it; Pluck opens it in a pane); false: a GUI editor, spawned detached. Unset (auto): known GUI editors (code, cursor, zed, subl, ...) false, anything else true; set auto to unset",
+        // The effective value (6.0.0): the set one, else decided from the
+        // command (`config::terminal_by_name`); Pluck reads this.
+        get: |c| c.editor_is_terminal().to_string(),
         set: |c, v| {
-            c.editor.terminal = bool_of(v);
+            c.editor.terminal = match v.trim() {
+                "" | "auto" | "unset" | "default" => None,
+                v => Some(bool_of(v)),
+            };
             Ok(())
         },
     },
@@ -961,5 +970,22 @@ mod tests {
         assert!(!is_secret(env));
         let s = shown(env, &cfg);
         assert!(s.contains("MODE=dev") && !s.contains("hidden"), "{s}");
+    }
+
+    /// F-1: what Pluck reads is the effective value; `auto` unsets.
+    #[test]
+    fn the_terminal_field_shows_the_effective_value_and_auto_unsets() {
+        let f = field("editor-is-a-terminal-app").unwrap();
+        let mut cfg = Config::default();
+        cfg.editor.command = "nvim".into();
+        assert_eq!(shown(f, &cfg), "true", "nvim, never set");
+        cfg.editor.command = "code".into();
+        assert_eq!(shown(f, &cfg), "false", "code, never set");
+        (f.set)(&mut cfg, "true").unwrap();
+        assert_eq!(cfg.editor.terminal, Some(true));
+        assert_eq!(shown(f, &cfg), "true", "set wins over code");
+        (f.set)(&mut cfg, "auto").unwrap();
+        assert_eq!(cfg.editor.terminal, None);
+        assert_eq!(shown(f, &cfg), "false");
     }
 }

@@ -105,6 +105,7 @@ pub(crate) fn areas() -> Vec<Area> {
             l.extend(usage_lines(crate::debug_cmd::ENDED_USAGE));
             l.extend(usage_lines(crate::debug_cmd::RELAUNCH_USAGE));
             l.extend(usage_lines(crate::debug_cmd::CLOSE_USAGE));
+            l.extend(usage_lines(crate::debug_cmd::JOIN_USAGE));
             l
         }),
         area("kg", "the code index", synopses(crate::kg_cmd::VERBS)),

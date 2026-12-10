@@ -119,7 +119,7 @@ fn rig(apps: Vec<AppLaunch>, command: &str, args: &[&str], terminal: bool) -> Ri
     let mut w = Workspace::with_db(db).unwrap();
     w.cfg.editor.command = command.into();
     w.cfg.editor.args = args.iter().map(|s| s.to_string()).collect();
-    w.cfg.editor.terminal = terminal;
+    w.cfg.editor.terminal = Some(terminal);
     w.cfg.editor.open_on_debug = true;
     w.run = Some(RunState::new("t".into(), EnvName::Local, Mode::Debug, 100));
     w.last_plan = Some(LaunchPlan {

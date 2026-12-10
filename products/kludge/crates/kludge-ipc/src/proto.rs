@@ -686,6 +686,13 @@ pub enum ClientMsg {
     DebugSetClose {
         set: String,
     },
+    /// Which sessions hold a debug set (control connection only;
+    /// protocol 27, 8.15): `kludge debug --set <set> --join`, a launcher
+    /// putting a closed pane back on a set whose session lives on
+    /// detached. [`ServerMsg::DebugSetHolders`]; nothing is handed.
+    DebugSetJoin {
+        set: String,
+    },
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -791,6 +798,12 @@ pub enum ServerMsg {
     DebugSetRelaunched { sessions: Vec<SessionId> },
     /// Reply to [`ClientMsg::DebugSetClose`]: the sessions ended.
     DebugSetClosed { sessions: Vec<SessionId> },
+    /// Reply to [`ClientMsg::DebugSetJoin`]: the sessions holding the set
+    /// with no client (`--attach` takes one) and those with one.
+    DebugSetHolders {
+        detached: Vec<SessionId>,
+        attached: Vec<SessionId>,
+    },
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -983,6 +996,9 @@ impl std::fmt::Debug for ClientMsg {
                 .field("set", set)
                 .field("open", &Len(open.len()))
                 .finish(),
+            ClientMsg::DebugSetJoin { set } => {
+                f.debug_struct("DebugSetJoin").field("set", set).finish()
+            }
             ClientMsg::DebugSetClose { set } => {
                 f.debug_struct("DebugSetClose").field("set", set).finish()
             }
@@ -1083,6 +1099,11 @@ impl std::fmt::Debug for ServerMsg {
             ServerMsg::DebugSetClosed { sessions } => f
                 .debug_struct("DebugSetClosed")
                 .field("sessions", sessions)
+                .finish(),
+            ServerMsg::DebugSetHolders { detached, attached } => f
+                .debug_struct("DebugSetHolders")
+                .field("detached", detached)
+                .field("attached", attached)
                 .finish(),
         }
     }

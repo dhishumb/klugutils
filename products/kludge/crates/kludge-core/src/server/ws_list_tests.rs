@@ -30,6 +30,35 @@ const ROWS: u16 = 30;
 
 impl Live {
     pub(super) fn start(services: &Arc<Services>, registry: &Arc<Registry>, cwd: &Path) -> Self {
+        let mut live = Self::connect(services, registry, cwd, Attach::New);
+        live.send(ClientMsg::OpenTab {
+            name: "editor".into(),
+            targets: Vec::new(),
+        });
+        live
+    }
+
+    /// A client attached to session `id`, which has none (`--attach`).
+    pub(super) fn resume(
+        services: &Arc<Services>,
+        registry: &Arc<Registry>,
+        cwd: &Path,
+        id: SessionId,
+    ) -> Self {
+        Self::connect(services, registry, cwd, Attach::Resume(id))
+    }
+
+    /// The client goes away as a closed terminal does; its session lives on.
+    pub(super) fn leave(self) {
+        let _ = self.c.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn connect(
+        services: &Arc<Services>,
+        registry: &Arc<Registry>,
+        cwd: &Path,
+        attach: Attach,
+    ) -> Self {
         let (server_end, mut c) = UnixStream::pair().expect("socketpair");
         let (svc, reg) = (services.clone(), registry.clone());
         let t = std::thread::spawn(move || {
@@ -42,7 +71,7 @@ impl Live {
                 binary_version: "test".into(),
                 cwd: cwd.to_path_buf(),
                 shell: "sh".into(),
-                attach: Attach::New,
+                attach,
             },
         )
         .unwrap();
@@ -85,17 +114,12 @@ impl Live {
                 }
             }
         });
-        let mut live = Self {
+        Self {
             c,
             id: session_id,
             screen,
             quit,
-        };
-        live.send(ClientMsg::OpenTab {
-            name: "editor".into(),
-            targets: Vec::new(),
-        });
-        live
+        }
     }
 
     pub(super) fn send(&mut self, msg: ClientMsg) {

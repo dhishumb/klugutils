@@ -289,6 +289,10 @@ mod tests {
             ServerMsg::DebugSetClosed {
                 sessions: vec![4, 7],
             },
+            ServerMsg::DebugSetHolders {
+                detached: vec![4],
+                attached: vec![7],
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -425,6 +429,7 @@ mod tests {
                 open: "{\"name\":\"demo\",\"apps\":[]}".into(),
             },
             ClientMsg::DebugSetClose { set: "demo".into() },
+            ClientMsg::DebugSetJoin { set: "demo".into() },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();

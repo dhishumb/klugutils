@@ -248,7 +248,7 @@ pub(crate) fn open_editor(ws: &Shared) -> KeyOutcome<Msg> {
         ws.borrow_mut().notice(store_env::NO_EDITOR);
         return KeyOutcome::Consumed;
     };
-    let terminal = w.cfg.editor.terminal;
+    let terminal = w.cfg.editor_is_terminal();
     drop(w);
     if terminal {
         let job: SuspendJob<Msg> = Box::new(move || Msg::EditorDone {
@@ -305,7 +305,7 @@ pub(crate) fn open_on_debug_ready(
         w.notice(store_env::NO_EDITOR);
         return;
     };
-    if w.cfg.editor.terminal {
+    if w.cfg.editor_is_terminal() {
         w.notice(format!(
             "{} is ready to debug — press o to open {}",
             root.display(),

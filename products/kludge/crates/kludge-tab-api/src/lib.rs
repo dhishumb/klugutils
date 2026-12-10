@@ -606,9 +606,9 @@ pub trait Tab {
     fn shed_caches(&mut self) {}
 
     /// The session's last client went away (its terminal or pane
-    /// closed; the session stays, detached). Let go of what is held
-    /// outside the process for a watcher (8.15: a debug set disconnects
-    /// its debuggers). Default: no-op.
+    /// closed; the session stays, detached). A client may come back
+    /// (`--attach`), so keep what a returning client needs (a debug
+    /// set keeps its connections). Default: no-op.
     fn client_detached(&mut self) {}
 
     /// A client attached again after [`Tab::client_detached`]; called

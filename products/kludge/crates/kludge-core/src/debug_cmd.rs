@@ -34,6 +34,9 @@ pub(crate) const RELAUNCH_USAGE: &str = "kludge debug --set <name> --relaunch --
 /// `kludge debug --set ... --close`'s usage (8.15).
 pub(crate) const CLOSE_USAGE: &str = "kludge debug --set <name> --close";
 
+/// `kludge debug --set ... --join`'s usage (8.15).
+pub(crate) const JOIN_USAGE: &str = "kludge debug --set <name> --join [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]...";
+
 /// The most of stdin `--reason -` reads; the reason itself is cut to
 /// `debug_set::REASON_MAX` after.
 const REASON_READ_MAX: u64 = 64 * 1024;
@@ -86,7 +89,12 @@ fn print_help() {
          \x20                           until the port listens). Exits as --ended.\n\
          kludge debug --set <name> --close\n\
          \x20                           End every session that has the set open (debuggers\n\
-         \x20                           disconnected first; their clients exit). Exits as --ended."
+         \x20                           disconnected first; their clients exit). Exits as --ended.\n\
+         kludge debug --set <name> --join [--app ...]... [--entry ...]...\n\
+         \x20                           This terminal attaches to the session holding the set when\n\
+         \x20                           no client has it (its debuggers and breakpoints as they\n\
+         \x20                           are); no session holds it: opens it as --set does. One\n\
+         \x20                           attached elsewhere: exit 1, named."
     );
 }
 
@@ -101,6 +109,7 @@ fn is_set_flag(a: &str) -> bool {
         "--reason",
         "--relaunch",
         "--close",
+        "--join",
     ]
     .iter()
     .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
@@ -140,6 +149,9 @@ pub(crate) enum SetCmd {
     Relaunch(SetArgs),
     /// `--close` (8.15): end every session holding the set.
     Close { set: String },
+    /// `--join` (8.15, E-1): attach this terminal to the detached session
+    /// holding the set; none holds it: open it as `Open` would.
+    Join(SetArgs),
 }
 
 /// The words after `kludge debug` (`--set <name> --app ...` or `--set
@@ -157,6 +169,7 @@ pub(crate) fn parse_set(
     let mut reason: Option<String> = None;
     let mut relaunch = false;
     let mut close = false;
+    let mut join = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (flag, inline) = match a.split_once('=') {
@@ -194,6 +207,7 @@ pub(crate) fn parse_set(
             }
             "--relaunch" if inline.is_none() => relaunch = true,
             "--close" if inline.is_none() => close = true,
+            "--join" if inline.is_none() => join = true,
             f if f.starts_with('-') && f != "-" => {
                 return Err(format!("unknown flag `{f}` - {SET_USAGE}"));
             }
@@ -202,6 +216,8 @@ pub(crate) fn parse_set(
     }
     let usage = if close {
         CLOSE_USAGE
+    } else if join {
+        JOIN_USAGE
     } else if relaunch {
         RELAUNCH_USAGE
     } else if ended.is_some() {
@@ -217,15 +233,21 @@ pub(crate) fn parse_set(
     if name.contains('/') {
         return Err(format!("set name `{name}` cannot hold `/`"));
     }
-    if [close, relaunch, ended.is_some()]
+    if [close, relaunch, ended.is_some(), join]
         .iter()
         .filter(|b| **b)
         .count()
         > 1
     {
         return Err(format!(
-            "--close, --relaunch and --ended go alone - {}",
-            if close { CLOSE_USAGE } else { RELAUNCH_USAGE }
+            "--close, --relaunch, --ended and --join go alone - {}",
+            if close {
+                CLOSE_USAGE
+            } else if join {
+                JOIN_USAGE
+            } else {
+                RELAUNCH_USAGE
+            }
         ));
     }
     if close {
@@ -289,6 +311,8 @@ pub(crate) fn parse_set(
     let args = SetArgs { name, apps };
     Ok(if relaunch {
         SetCmd::Relaunch(args)
+    } else if join {
+        SetCmd::Join(args)
     } else {
         SetCmd::Open(args)
     })
@@ -405,6 +429,31 @@ fn run_set(args: &[String]) -> color_eyre::Result<()> {
         Ok(SetCmd::Ended { set, app, reason }) => return run_ended(&set, &app, reason),
         Ok(SetCmd::Relaunch(s)) => return run_relaunch(&s),
         Ok(SetCmd::Close { set }) => return run_close(&set),
+        Ok(SetCmd::Join(s)) => {
+            // A server answers: the set's detached session, else open.
+            if crate::server::server_running() {
+                let holders = match crate::client::debug_set_holders(&s.name) {
+                    Ok(h) => h,
+                    Err(e) => return control_failed(&e),
+                };
+                match join_choice(&holders.0, &holders.1) {
+                    Joined::Attach(id) => {
+                        return crate::exit_with(crate::client::run(
+                            crate::client::ClientMode::Attach(id),
+                        ));
+                    }
+                    Joined::Elsewhere(id) => {
+                        eprintln!(
+                            "kludge: debug: debug set `{}` is open in session {id}, which another client has (kludge --attach {id} once it leaves)",
+                            s.name
+                        );
+                        return crate::cli_out::exit(crate::cli_out::EXIT_FAILED);
+                    }
+                    Joined::Open => {}
+                }
+            }
+            s
+        }
         Err(why) => {
             eprintln!("kludge: debug: {why}");
             return crate::cli_out::exit(crate::cli_out::EXIT_USAGE);
@@ -429,6 +478,26 @@ fn run_set(args: &[String]) -> color_eyre::Result<()> {
         "editor".into(),
         vec![set_target(&set)],
     )))
+}
+
+/// What `--join` does with the sessions holding the set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Joined {
+    /// The first one no client has: `--attach` it.
+    Attach(u32),
+    /// Only ones another client has: refused, naming the first.
+    Elsewhere(u32),
+    /// None: open the set as `--set` does.
+    Open,
+}
+
+/// `--join`'s choice over the holders `(detached, attached)` (pure).
+pub(crate) fn join_choice(detached: &[u32], attached: &[u32]) -> Joined {
+    match (detached.first(), attached.first()) {
+        (Some(id), _) => Joined::Attach(*id),
+        (None, Some(id)) => Joined::Elsewhere(*id),
+        (None, None) => Joined::Open,
+    }
 }
 
 /// `--reason`'s text: given, or read from stdin (`-`; a terminal is
@@ -777,11 +846,11 @@ mod tests {
         );
         assert_eq!(
             e(&["--set", "d", "--close", "--relaunch", "--app", "a=s:1:node"]),
-            format!("--close, --relaunch and --ended go alone - {CLOSE_USAGE}")
+            format!("--close, --relaunch, --ended and --join go alone - {CLOSE_USAGE}")
         );
         assert_eq!(
             e(&["--set", "d", "--relaunch", "--ended", "a"]),
-            format!("--close, --relaunch and --ended go alone - {RELAUNCH_USAGE}")
+            format!("--close, --relaunch, --ended and --join go alone - {RELAUNCH_USAGE}")
         );
         assert_eq!(
             e(&[
@@ -800,6 +869,42 @@ mod tests {
             format!("unknown flag `--close` - {SET_USAGE}")
         );
         assert!(is_set_flag("--relaunch") && is_set_flag("--close"));
+    }
+
+    /// E-1 (8.15): `--join` parses with or without apps, goes alone, and
+    /// picks a detached holder, refuses an attached one, else opens.
+    #[test]
+    fn join_parses_and_chooses() {
+        let p = |v: &[&str]| parse_set(&s(v), Path::new("/home/u/w"), &any_dir);
+        let SetCmd::Join(set) = p(&["--set", "demo", "--join"]).unwrap() else {
+            panic!("not a join")
+        };
+        assert_eq!((set.name.as_str(), set.apps.len()), ("demo", 0));
+        let SetCmd::Join(set) = p(&[
+            "--join",
+            "--set",
+            "demo",
+            "--app",
+            "api=svc:5701:debugpy",
+            "--entry",
+            "api=/x/app.py",
+        ])
+        .unwrap() else {
+            panic!("not a join")
+        };
+        assert_eq!(set.apps[0].entry.as_deref(), Some("/x/app.py"));
+        assert_eq!(
+            p(&["--set", "d", "--join", "--close"]).unwrap_err(),
+            format!("--close, --relaunch, --ended and --join go alone - {CLOSE_USAGE}")
+        );
+        assert_eq!(
+            p(&["--set", "d", "--join", "--ended", "a"]).unwrap_err(),
+            format!("--close, --relaunch, --ended and --join go alone - {JOIN_USAGE}")
+        );
+        assert!(is_set_flag("--join"));
+        assert_eq!(join_choice(&[5, 9], &[3]), Joined::Attach(5));
+        assert_eq!(join_choice(&[], &[3, 4]), Joined::Elsewhere(3));
+        assert_eq!(join_choice(&[], &[]), Joined::Open);
     }
 
     /// K4: a server's mismatch refusal is one plain line naming both

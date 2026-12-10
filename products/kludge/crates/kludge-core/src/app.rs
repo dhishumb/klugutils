@@ -1257,8 +1257,8 @@ impl App {
             // hears `activated` (Git re-reads a status that may have
             // moved while nobody watched).
             if self.detached_since.take().is_some() {
-                // 8.15: every built tab hears it first (a debug set
-                // attaches its apps again).
+                // 8.15: every built tab hears it first (a debug set has
+                // kept its debuggers attached meanwhile, K5).
                 for tab in self.built_mut() {
                     tab.client_attached();
                 }
@@ -1271,8 +1271,9 @@ impl App {
         }
         if self.detached_since.is_none() {
             // 8.15: the last client went (its pane closed): every built
-            // tab lets go of what it holds outside (a debug set
-            // disconnects its debuggers, so no port stays held).
+            // tab hears it. A debug set keeps its debuggers (K5): the
+            // session still polls while detached, so the program's end
+            // frees its port.
             for tab in self.built_mut() {
                 tab.client_detached();
             }

@@ -61,42 +61,75 @@ fn ended_disconnects_and_closes_the_socket() {
     assert_eq!(link(&fx.tab, 0), Link::Ended(Some("exited 0".into())));
 }
 
-/// The last client detaches (its pane closed): every debugger lets go and
-/// nothing attaches while detached, whatever the clock says; a client
-/// back attaches again. Then the session ends (the tab dropped): its
-/// connection closes too.
+/// K5: the last client leaves while the app runs (its pane closed): the
+/// connection stays - no `disconnect`, nothing closed, the link still
+/// attached, however long the session sits detached. A client back finds
+/// it attached with its breakpoint, and a hit stops there. Then the
+/// session ends (the tab dropped): its connection closes.
 #[test]
-fn detach_and_session_end_close_the_socket_and_a_client_back_reattaches() {
+fn a_client_leaving_keeps_the_connection_and_a_client_back_stops_at_the_breakpoint() {
     let api = DapFake::start();
-    let (mut fx, _board) = attached("d1-detach", &api);
-    fx.tab.client_detached();
-    wait_closed(&mut fx.tab, &api, 1);
-    assert!(fx.tab.debug_set.as_ref().unwrap().parked);
+    let mut fx = fixture("k5-detach");
+    let dir = fx.dir.clone();
+    let server = dir.join("api/server.py");
+    fs::write(&server, "a = 1\nb = 2\nc = 3\n").unwrap();
+    fx.tab.toggle_breakpoint(&server, 2);
+    open_set(&mut fx.tab, "demo", vec![arg(&dir, "api", api.port)]);
+    attach_all(&mut fx.tab, &[&api]);
+    assert_eq!(api.last_bps(&server), Some(vec![2]));
     let attaches = api.count("attach");
+
+    fx.tab.client_detached();
     fx.tab.debug_set.as_mut().unwrap().clock = Some(Instant::now() + Duration::from_secs(3600));
     for _ in 0..40 {
         fx.tab.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(api.count("attach"), attaches, "no attach while detached");
-    assert!(!api.connected());
+    assert_eq!(
+        api.count("disconnect"),
+        0,
+        "a client leaving disconnects nothing"
+    );
+    assert_eq!(api.closed(), 0);
+    assert!(api.connected(), "the peer's socket is still open");
+    assert_eq!(link(&fx.tab, 0), Link::Attached);
+    assert!(!fx.tab.debug_set.as_ref().unwrap().parked);
 
+    // A client back: nothing to attach again; the breakpoint holds.
     fx.tab.client_attached();
-    wait(&mut fx.tab, "attached again", |t| {
-        link(t, 0) == Link::Attached
+    fx.tab.poll();
+    assert_eq!(api.count("attach"), attaches, "no second attach");
+    assert_eq!(api.last_bps(&server), Some(vec![2]));
+    api.stop(&server, 2);
+    wait(&mut fx.tab, "stopped at the breakpoint", |t| {
+        header(t) == "1 api [stopped]" && active_path_row(t) == Some((server.clone(), 1))
     });
-    assert_eq!(api.count("attach"), attaches + 1);
 
     // The session ends: the tab and every handle go.
-    let dir = fx.dir.clone();
     let tab = std::mem::replace(&mut fx.tab, tab_over(&fx.rt, fx.kv.clone(), &dir));
     drop(tab);
     let deadline = Instant::now() + Duration::from_secs(60);
-    while api.closed() < 2 {
+    while api.closed() < 1 {
         assert!(Instant::now() < deadline, "the session's end left it open");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!api.connected());
+}
+
+/// D1 kept with K5: the app ends while no client is attached. The
+/// detached session still hears `terminated`, says `disconnect` and
+/// closes the socket, so the peer reads EOF and nothing holds the port.
+#[test]
+fn the_app_ending_while_no_client_is_attached_closes_the_socket() {
+    let api = DapFake::start();
+    let (mut fx, _board) = attached("k5-ended-detached", &api);
+    fx.tab.client_detached();
+    assert!(api.connected());
+    api.terminated();
+    wait_closed(&mut fx.tab, &api, 1);
+    assert_eq!(api.count("disconnect"), 1);
+    assert!(!api.connected());
+    assert!(matches!(link(&fx.tab, 0), Link::Waiting { .. }));
 }
 
 /// `--close`: every debugger lets go (the server then ends the session).
