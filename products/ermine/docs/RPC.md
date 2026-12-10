@@ -80,9 +80,9 @@ pane unless they are given a `pane`.
 | `tab.current` | | `tab` |
 | `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window). `private` (since 2.2, feature `private-tabs`) opens a private tab, here or with `window` in a new window, and `url` may then be left out (`url.default_page`); before 2.2 it applied only with `window` and was ignored without. Under `window.single`, `window: "new"` opens a tab (the answer is still `null`) |
 | `tab.close` | tab, `force?` | `{closed}`; every pane of the tab closes |
-| `tab.focus` | tab | `tab` (and raises its window) |
-| `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value, in the page's own JavaScript world: its globals, not Ermine's, which live in an isolated world); a thrown error is `-32603`, a discarded pane `-32602` |
-| `page.text` / `page.html` / `page.selection` | tab, `pane?` | string, from `pane` or the tab's focused pane |
+| `tab.focus` | tab, or `name` | `tab` (and raises its window). `name` (since 3.13) picks a tab by its name (`tab-rename`): the exact name, else the one name equal to it in any case, starting with it or containing it, in that order, in the active window and then the others; names that match equally well are `-32602` (the message lists them), none `-32003` |
+| `js.eval` | `code`, tab, `pane?`, `timeout_ms?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value, in the page's own JavaScript world: its globals, not Ermine's, which live in an isolated world); a thrown error is `-32603`, a discarded pane `-32602`. Since 3.13 a page that has not answered after `timeout_ms` (default 15000, 100 to 600000) is `-32603` with `data: {timeout: true}` and a message that says whether the page engine is not responding |
+| `page.text` / `page.html` / `page.selection` | tab, `pane?`, `timeout_ms?` | string, from `pane` or the tab's focused pane; `timeout_ms` as for `js.eval` |
 | `pane.list` | `tab?` (or `index?`) | `[pane]` of that tab (default the current one), in layout order: masters, then the stack |
 | `pane.open` | `url?` (default `url.default_page`), `tab?` (or `index?`), `position?` (`stack` or `master`; default `panes.new_position`) | `pane`; it becomes its tab's focused pane, and the current tab stays current |
 | `pane.close` | `pane`, `force?` | `{closed}`; the last pane closes its tab (refused for a pinned tab without `force`) |
@@ -184,7 +184,7 @@ After `events.subscribe` the browser sends notifications
 ```
 ermine-cli :open -t https://example.com     # run a command line
 ermine-cli https://example.com              # open like a second `ermine URL` would
-ermine-cli tabs | current | open URL [-b] | close [N|id:ID] | focus N|id:ID
+ermine-cli tabs | current | open URL [-b] | close [N|id:ID] | focus N|id:ID|name:LABEL
 ermine-cli panes [N|id:ID] | pane-open [URL] [-t N|id:ID] [-m] | pane-close ID [-f]
 ermine-cli pane-focus ID | pane-move ID N|id:ID|new   # ID: a pane id from `panes`
 ermine-cli bookmarks [FOLDER]               # folder, url, title per line
@@ -196,5 +196,10 @@ ermine-cli call METHOD '{"json": "params"}' # raw
 ermine-cli version | socket
 ```
 
-`--json` prints raw results; `-s PATH` picks a socket. Exit status 0, 1 when the browser
-reported an error, 2 for usage or connection errors.
+`--json` prints raw results; `-s PATH` picks a socket; `--timeout SECS` (since 3.13)
+bounds the wait for the answer (`0`: none): by default `eval`, `text`, `html` and
+`selection` wait 20 s (and ask the browser for `timeout_ms` a second shorter, so its error,
+which says why, comes first), `ask`, `events` and `call` for ever, the rest 60 s. Exit
+status 0, 1 when the browser reported an error (a page that did not answer in time
+included), 2 for usage or connection errors and when Ermine itself did not answer in
+time. `focus name:LABEL` (since 3.13) is `tab.focus` with `name`.

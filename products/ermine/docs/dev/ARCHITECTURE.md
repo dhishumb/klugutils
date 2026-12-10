@@ -215,10 +215,48 @@ which becomes `UserEvent::CefWork`. A delay of 0 pumps now; otherwise
 (`next_wakeup`: key-parser timeouts, `:later` commands, the quit deadline, downloads
 cleanup, autosave, the tab bar). Like CEF's reference pump, the shell keeps a 30 Hz
 heartbeat (`CEF_HEARTBEAT`) for one second (`CEF_ACTIVE_WINDOW`) after the last request,
-because CEF does not report leftover work; an idle browser then costs no CPU. A pump that
-itself ran longer than a heartbeat restarts that second (`after_pump`): otherwise a long
-pump (CEF parsing a 20 MB DevTools message) outlived the window and CEF, with work still
-queued, never asked for another.
+because CEF does not report leftover work. A pump that itself ran longer than a heartbeat
+restarts that second (`after_pump`): otherwise a long pump (CEF parsing a 20 MB DevTools
+message) outlived the window and CEF, with work still queued, never asked for another.
+
+Since 3.13 the delay CEF asked for is also kept as it was asked (`cef_deadline`): the
+heartbeat may end before it, and a pump is due then anyway. Nothing depends on CEF asking
+any more: the **pump watch** (`ermine_core::pumpwatch` decides, `shell/watch.rs` acts) has
+a timer of its own in `next_wakeup` (every second while work waits on the engine or a
+probe is out, every 5 s otherwise; work sent brings it within a second) that
+
+- pumps when nothing pumped for a second while the shell has work waiting on the engine,
+  a probe is out or a rescue runs, and when nothing pumped for 30 s in any case (a
+  **safety pump**). Not every second at idle: such a pump runs Chromium's delayed tasks,
+  which ask for a pump and start the 1 s heartbeat, five times the idle CPU of 3.12
+  (`docs/PERFORMANCE.md`, 3.13.0);
+- **probes** the engine (a task posted to Chromium's IO thread that posts one back to the
+  UI thread) when work the shell sent waits without progress for 2 s (a DevTools call in
+  `pending_js`, a navigation with no loading state, address or title yet), when a forced
+  pump turned out to have work (the engine's events came after it), every minute anyway,
+  and at once after a system wake (`mac.rs`: NSWorkspace did-wake, screens-did-wake,
+  session-active, screen unlocked; Linux has the safety pump only). Run in a pump CEF asked
+  for: the pump is fine. Run only in a forced pump 0.9 s or more later: the pump was
+  **stranded**, and the 30 Hz heartbeat is restarted (a **rescue**) and kept up 10 s while
+  work waits. Not run within 3 s: the **engine is stalled**; 20 s: the statusbar says
+  `:restart` reopens Ermine with its tabs;
+- writes each finding as one `ERROR` line (kept a day by `logtrim`) with what waits, the
+  last pump, the pump and request counters, and the probes, and shows it in the statusbar;
+- fails DevTools calls unanswered after 30 s (at most 500 wait), and writes the
+  crash-recovery session (below).
+
+`hang.rs` watches the main thread itself from a thread of its own: an event loop not back
+for 15 s is logged, inside Chromium's pump or out of it. After the loop ends, a Chromium
+whose shutdown takes over 20 s no longer keeps the process alive (`guard_shutdown`), and
+`:restart`'s new process waits for the old one to end. The fault-injection test
+(`tests/stall.py`, `docs/dev/TESTING.md`) drops CEF's requests on purpose.
+
+The **crash-recovery session** `_crash` is compared with the tabs every 5 s and written
+when their URLs, names, pins or panes changed (titles do not count); `quit` deletes it, so
+it exists at the next start only after an exit that was not a quit (killed, crashed, the
+machine went down), and `open_initial_tab` restores it then (after a `:session-load`
+argument, before `_autosave`). It is written from the shell's own tab list and needs
+nothing of CEF.
 
 ## Keys
 

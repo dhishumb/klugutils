@@ -24,6 +24,7 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `xO` | `cmd-set-text :open -b -r {url:pretty}` |
 | `xt` | `config-cycle tabs.show always never` |
 | `xb` | `config-cycle panes.borders` |
+| `xx` | `window-top-toggle` **Ermine** |
 | `wo` | `cmd-set-text -s :open -w` |
 | `wO` | `cmd-set-text :open -w {url:pretty}` |
 | `/` | `cmd-set-text /` |
@@ -155,6 +156,7 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `cd` | `download-clear` |
 | `gf` | `view-source` |
 | `gt` | `cmd-set-text -s :tab-select` |
+| `gn` | `cmd-set-text :tab-select name:` |
 | `<Ctrl-Tab>` | `tab-focus last` |
 | `<Ctrl-Shift-Tab>` | `nop` |
 | `<Ctrl-^>` | `tab-focus last` |

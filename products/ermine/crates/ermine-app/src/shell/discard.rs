@@ -267,6 +267,14 @@ impl Shell {
                     return;
                 };
                 match result {
+                    // No answer at all (a hung renderer, a stalled engine): the page
+                    // may hold work; it is asked again later.
+                    Err(e) if e.starts_with(watch::UNANSWERED) => {
+                        tracing::debug!(pane = pane_id, "discard probe: {e}");
+                        if let Some(pane) = s.tabs[t].get_mut(p) {
+                            pane.busy_until = Some(Instant::now() + BUSY_AGAIN);
+                        }
+                    }
                     Ok(serde_json::Value::String(why)) if !why.is_empty() => {
                         tracing::debug!(pane = pane_id, why, "not discarding a busy pane");
                         if let Some(pane) = s.tabs[t].get_mut(p) {

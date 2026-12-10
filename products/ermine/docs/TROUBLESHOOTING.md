@@ -115,9 +115,32 @@ Run `:adblock-update` once; the lists are downloaded, not shipped. Check
 starts helper processes from the bundle, and a half-replaced bundle breaks the running
 browser. `ERMINE_FORCE=1` replaces it anyway.
 
+## Pages stop loading, or "The page engine is not responding"
+
+Ermine's tab bar and commands are its own, and pages are Chromium's; Chromium runs only
+when Ermine pumps it. Since 3.13 a watch keeps it pumped and checks it: if pages stop
+loading while the tab bar still answers, the statusbar says "The page engine has not
+answered for ...; trying to wake it", and, if that does not help within 20 seconds, "The
+page engine is not responding. :restart reopens Ermine with your tabs". `:restart` works
+then too: the old process ends (at most about 25 seconds) and the new one opens the same
+tabs. `ermine-cli eval` and the other page reads give up after 20 seconds with an error
+that says so, instead of waiting for ever. Every such finding is an `ERROR` line in the
+log (`ermine://log?level=error`, or `~/.ermine/ermine.log`), kept a day, starting with
+`pump watch:` (what was waiting, the last pump, the counters) or `main thread:` (Ermine's
+own loop did not come back for 15 seconds). Please keep those lines when you report it.
+
+A single page that stops answering (a script in a loop) is Chromium's "page
+unresponsive": the statusbar asks "Tab N is not responding (title). End it and reload the
+page?"; `y` ends that page's process and reloads it, `n` or `<Escape>` waits (Chromium asks
+again if it stays stuck). A page that fails to load at all is logged as an `ERROR` line
+too (`load failed in tab N: ...`, the address without its query).
+
 ## Crashes
 
 A page whose renderer crashes is reloaded, with a message in the statusbar. If Ermine
+itself ends without quitting (killed, crashed, the machine went down), the next start
+opens the tabs it had (since 3.13; the statusbar says so): Ermine keeps them, every few
+seconds while they change, in an internal session that a clean quit deletes. If Ermine
 itself crashes, the reasons are in `~/.ermine/ermine.log` (or the terminal with `-f`) and
 `~/.ermine/cache/cef/cef.log`; the system keeps a crash report too: on macOS in
 `~/Library/Logs/DiagnosticReports/` (files starting with `ermine`), on Linux with systemd

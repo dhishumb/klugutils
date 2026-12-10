@@ -42,6 +42,60 @@ pub fn parse_tab_pane(s: &str) -> Option<(i64, usize)> {
     (pane >= 1).then_some((tab.parse().ok()?, pane))
 }
 
+/// The prefix that makes a tab argument a tab name (`tab-select name:work`,
+/// `ermine-cli focus name:work`).
+pub const NAME_PREFIX: &str = "name:";
+
+/// Which tab a typed name picks (`tab-rename`'s names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameMatch {
+    /// The tab at this index.
+    One(usize),
+    /// Several tabs' names match it equally well: their indexes.
+    Several(Vec<usize>),
+    /// No tab's name matches.
+    None,
+}
+
+/// The tab named `needle` among `names` (each tab's name, in tab order): the tab whose
+/// name is exactly `needle`, else the one whose name is `needle` in any case, else the
+/// one whose name starts with it (any case), else the one whose name contains it. At each
+/// step a single tab wins; several stop the search (`Several`), since a later step would
+/// only pick among more. An empty needle matches nothing.
+pub fn match_name(names: &[Option<&str>], needle: &str) -> NameMatch {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return NameMatch::None;
+    }
+    let lower = needle.to_lowercase();
+    let named = || {
+        names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.map(|n| (i, n, n.to_lowercase())))
+    };
+    // Each step tests (the name, the name in lower case).
+    type Step<'s> = &'s dyn Fn(&str, &str) -> bool;
+    let steps: [Step; 4] = [
+        &|n, _| n == needle,
+        &|_, l| l == lower,
+        &|_, l| l.starts_with(&lower),
+        &|_, l| l.contains(&lower),
+    ];
+    for step in steps {
+        let hits: Vec<usize> = named()
+            .filter(|(_, n, l)| step(n, l))
+            .map(|(i, ..)| i)
+            .collect();
+        match hits.len() {
+            0 => continue,
+            1 => return NameMatch::One(hits[0]),
+            _ => return NameMatch::Several(hits),
+        }
+    }
+    NameMatch::None
+}
+
 /// Smallest and largest master share. dwm uses 0.05..0.95; 0.1..0.9 keeps a column wide
 /// enough to read a page in, and matches 0.23's `tabs.tile.ratio` clamp.
 pub const MIN_RATIO: f32 = 0.1;
@@ -744,6 +798,35 @@ pub fn merge<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_names_match_exact_then_case_then_prefix_then_substring() {
+        let names = [
+            Some("work"),
+            None,
+            Some("Mail"),
+            Some("Worklog"),
+            Some("news"),
+            Some("work"),
+        ];
+        // Exact, but two tabs share it.
+        assert_eq!(match_name(&names, "work"), NameMatch::Several(vec![0, 5]));
+        assert_eq!(match_name(&names[..5], "work"), NameMatch::One(0));
+        // Any case.
+        assert_eq!(match_name(&names, "mail"), NameMatch::One(2));
+        assert_eq!(match_name(&names, "WORKLOG"), NameMatch::One(3));
+        // A prefix that one name has; "w" starts three.
+        assert_eq!(match_name(&names, "workl"), NameMatch::One(3));
+        assert_eq!(match_name(&names, "ne"), NameMatch::One(4));
+        assert_eq!(match_name(&names, "w"), NameMatch::Several(vec![0, 3, 5]));
+        // A substring.
+        assert_eq!(match_name(&names, "ail"), NameMatch::One(2));
+        assert_eq!(match_name(&names, "or"), NameMatch::Several(vec![0, 3, 5]));
+        // Nothing, and nothing for an empty needle or for unnamed tabs.
+        assert_eq!(match_name(&names, "zzz"), NameMatch::None);
+        assert_eq!(match_name(&names, "  "), NameMatch::None);
+        assert_eq!(match_name(&[None, None], "x"), NameMatch::None);
+    }
 
     /// A tab with panes `0..n` (as payloads) in dwm order.
     fn tab(n: u32, masters: usize, ratio: f32) -> Tab<u32> {

@@ -224,7 +224,6 @@ pub const NEW_TABS: &[&str] = &[
     "content.local_storage",
     "content.mute",
     "colors.webpage.bg",
-    "window.hide_decoration",
 ];
 
 /// When a change of `name` takes effect, for the settings that do not apply at once.

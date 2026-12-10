@@ -286,9 +286,24 @@ Tabs work as in qutebrowser: `J`/`K`, `d`, `u`, `gm`, `T`, and the `<Meta-t>` gr
 (`n` new, `x` close, `h`/`l` previous/next, `r` rename, `H`/`L` move, `1`–`9`). Panes count
 inside their tab: `:tab-select 2.3` focuses the third pane of tab 2, and the `:tab-select`
 completion (`gt`) lists each tab's panes under it. `ermine://tabs` shows the same list as
-links. `tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar; `xt` hides
-and shows it, and `tabs.show = "switching"` hides it except for a moment after a tab
-switch. `window.fullscreen = true` opens every window fullscreen (`:fullscreen` toggles).
+links.
+
+A tab you named (`:tab-rename work`, `<Meta-t>r`) is found by its name: `gn` opens
+`:tab-select name:` with the named tabs listed first, and `:tab-select name:wo` picks the
+tab named exactly `wo`, else the one named so in any case, else the one name that starts
+with or contains it (`work`); two names that fit equally well get an error that lists
+them. A plain `:tab-select work` and `:tab-focus work` try the names the same way before
+titles and addresses. From a script: `ermine-cli focus name:work`, or RPC `tab.focus`
+with `name`.
+
+`tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar; `xt` hides and
+shows it, and `tabs.show = "switching"` hides it except for a moment after a tab switch.
+`xx` (`:window-top-toggle`) hides the title bar and the tab bar together and brings both
+back, for this run only (the tab bar comes back as `tabs.show` was): for a tiling window
+manager, which tiles the window as before, since it stays a normal window rather than
+going fullscreen. `window.hide_decoration = true` hides the title bar for good, and since
+3.13 applies to open windows when you set it. `window.fullscreen = true` opens every
+window fullscreen (`:fullscreen` toggles).
 `xb` toggles `panes.borders`: with `false` a tab's panes sit edge to edge,
 with no gaps and no focus border.
 
@@ -498,7 +513,9 @@ See [Forgetting sites](CONFIG.md#forgetting-sites).
 
 With `auto_save.session = true` Ermine saves `_autosave` every `auto_save.interval`
 milliseconds and at quit, and restores it at the next start. `:restart` keeps the tabs
-across a restart. A restored session loads each window's current tab only; the others
+across a restart. Whatever `auto_save.session` says, an Ermine that ended without quitting
+(killed, crashed, the machine went down) opens its tabs again at the next start (since
+3.13): it keeps them in an internal session while it runs, which a clean quit deletes. A restored session loads each window's current tab only; the others
 load when you select them (see [Memory](#memory)).
 
 ## Downloads

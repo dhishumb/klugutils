@@ -17,6 +17,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             // qutebrowser users bind themselves).
             ("xt", "config-cycle tabs.show always never"),
             ("xb", "config-cycle panes.borders"),
+            // Ermine's (3.13): the title bar and the tab bar together, for this run.
+            ("xx", "window-top-toggle"),
             ("wo", "cmd-set-text -s :open -w"),
             ("wO", "cmd-set-text :open -w {url:pretty}"),
             ("/", "cmd-set-text /"),
@@ -158,6 +160,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("cd", "download-clear"),
             ("gf", "view-source"),
             ("gt", "cmd-set-text -s :tab-select"),
+            // Ermine's (3.13): switch by tab name; the completion lists named tabs first.
+            ("gn", "cmd-set-text :tab-select name:"),
             ("<Ctrl-Tab>", "tab-focus last"),
             ("<Ctrl-Shift-Tab>", "nop"),
             ("<Ctrl-^>", "tab-focus last"),
@@ -809,10 +813,15 @@ mod tests {
                 find(&all, "normal", "xb"),
                 Some("config-cycle panes.borders")
             );
+            assert_eq!(find(&all, "normal", "xx"), Some("window-top-toggle"));
+            assert_eq!(
+                find(&all, "normal", "gn"),
+                Some("cmd-set-text :tab-select name:")
+            );
             assert_eq!(find(&all, "normal", "x"), None);
             // No other normal-mode binding is a prefix of them or starts with them, so
             // neither waits for a longer binding nor shadows one; no other mode binds them.
-            for keys in ["xt", "xb"] {
+            for keys in ["xt", "xb", "xx", "gn"] {
                 let seq = KeySequence::parse(keys).unwrap();
                 for (mode, k, cmd) in &all {
                     let other = KeySequence::parse(k).unwrap();

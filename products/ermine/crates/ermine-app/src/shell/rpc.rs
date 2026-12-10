@@ -11,6 +11,9 @@ use ermine_rpc::{
 };
 use serde_json::{Map, Value as Json, json};
 
+/// How long `js.eval` and `page.*` wait for the page by default (`timeout_ms`).
+const PAGE_TIMEOUT_MS: u64 = 15_000;
+
 #[derive(Default)]
 pub struct RpcConn {
     subscribed: bool,
@@ -667,6 +670,26 @@ impl Shell {
         Ok(self.current)
     }
 
+    /// The tab named `name` in the active window, else in another, which becomes active.
+    fn rpc_tab_by_name(&mut self, name: &str) -> Result<Option<usize>, RpcError> {
+        let invalid = |e: String| RpcError::new(ERR_INVALID_PARAMS, e);
+        if let Some(t) = self.tab_by_name(name).map_err(invalid)? {
+            return Ok(Some(t));
+        }
+        let browser = self.others.iter().find_map(|o| {
+            let names: Vec<Option<&str>> = o.tabs.iter().map(|t| t.name()).collect();
+            match ermine_core::panes::match_name(&names, name) {
+                ermine_core::panes::NameMatch::One(t) => Some(o.tabs[t].focused_pane().id),
+                _ => None,
+            }
+        });
+        let Some(browser) = browser else {
+            return Ok(None);
+        };
+        self.activate_browser_window(browser);
+        Ok(self.locate(browser).map(|(t, _)| t))
+    }
+
     /// The tab of a `tab.*` request: `id`, `index` or the current tab.
     fn rpc_tab_index(&mut self, p: &Map<String, Json>) -> Result<usize, RpcError> {
         self.rpc_tab_param(p, "id")
@@ -736,6 +759,10 @@ impl Shell {
     }
 
     fn rpc_raise_window(&mut self) {
+        // A test's invisible windows stay unshown (`ERMINE_TEST_INVISIBLE`).
+        if crate::test_invisible() {
+            return;
+        }
         if let Some(w) = self.window.clone() {
             w.focus_window();
             // X11: an explicit request to show Ermine (`ermine URL`) is a new appearance:
@@ -963,7 +990,20 @@ impl Shell {
                 Ok(json!({"closed": closed}))
             }
             "tab.focus" => {
-                let idx = self.rpc_tab_index(&p)?;
+                // `name` (since 3.13): the tab with that name (`tab-rename`), exact, any
+                // case, the start or a part of one; several equally good is an error.
+                let idx = match str_of(&p, "name") {
+                    Some(name) => match self.rpc_tab_by_name(&name)? {
+                        Some(t) => t,
+                        None => {
+                            return Err(RpcError::new(
+                                ERR_NO_SUCH_TAB,
+                                format!("no tab named '{name}'"),
+                            ));
+                        }
+                    },
+                    None => self.rpc_tab_index(&p)?,
+                };
                 self.switch_to(idx);
                 self.rpc_raise_window();
                 Ok(self.rpc_tab(idx))
@@ -979,9 +1019,35 @@ impl Shell {
                     }
                     _ => "window.getSelection ? String(window.getSelection()) : ''".to_string(),
                 };
-                let r = responder.take();
+                // Answered by the page or, after `timeout_ms` (default 15 s), by the
+                // timer with an error that says so: a stalled engine never leaves a client
+                // waiting for ever (since 3.13).
+                let wait = Duration::from_millis(
+                    p.get("timeout_ms")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(PAGE_TIMEOUT_MS)
+                        .clamp(100, 600_000),
+                );
+                let r = Rc::new(RefCell::new(responder.take()));
+                let timer = r.clone();
+                self.call_after(wait, move |s| {
+                    if let Some(r) = timer.borrow_mut().take() {
+                        let why = s.watch_why_unanswered();
+                        tracing::warn!("rpc: page call unanswered after {wait:?}");
+                        r.err(
+                            RpcError::new(
+                                ERR_INTERNAL,
+                                format!(
+                                    "no answer from the page in {} ms ({why})",
+                                    wait.as_millis()
+                                ),
+                            )
+                            .with_data(json!({"timeout": true})),
+                        );
+                    }
+                });
                 let answer = move |_: &mut Shell, result: Result<Json, String>| {
-                    if let Some(r) = r {
+                    if let Some(r) = r.borrow_mut().take() {
                         match result {
                             Ok(v) => r.ok(v),
                             Err(e) => r.err(RpcError::new(ERR_INTERNAL, e)),

@@ -355,6 +355,26 @@ by more): every caret move 0.6 to 1.0 ms to the next frame on both; the held `j`
 scrolled 7 times by up to 735 px, 1.7.1 34 times, mostly one line (21 to 26 px); key to frame
 1 to 3 ms on both, no key lost.
 
+## The pump watch (3.13.0)
+
+3.13.0 pumps Chromium without being asked (`docs/dev/ARCHITECTURE.md`, "Pump scheduling").
+Measured against 3.12.0 with `--ab --rounds 3 --only session --idle-secs 60`, both release
+bundles built with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true` (so `ERMINE_TEST_KEY`
+works) and run with `ERMINE_TEST_INVISIBLE=1` (no window on screen; 3.12.0 patched with the
+same knob for the run) and `content.safety.lists = []`:
+
+| Watch | idle CPU 10 tabs, main / all | idle CEF pumps | 3.12.0 in the same run |
+|---|---|---|---|
+| a safety pump every second, whatever waits | 0.70 / 0.93% | 10.0/s | 0.13 / 0.28%, 1.95/s |
+| every second only while work waits, else every 30 s; 1 s timer | 0.23 / 0.42% | 1.75/s | 0.13 / 0.27%, 1.91/s (load 19 to 25 in the last round) |
+| the same, timer every 5 s while nothing waits (shipped) | **0.17 / 0.27%** | **2.64/s** | 0.15 / 0.25%, 2.01/s |
+
+A pump at idle runs Chromium's delayed tasks, which CEF never reports with a delay (the
+log's breakdown, `ermine_perf`: "CEF asked N times (0 with a delay)"); they post work, CEF
+asks for a pump, and the 1 s heartbeat runs about 30 pumps. A safety pump every second
+therefore kept the heartbeat going about half the time. The rest of the session rows
+(memory, threads, new tab, heavy page, busy tabs) moved within the runs' noise.
+
 ## Not done yet
 
 - No key row is over its target any more. A new tab is: 33.7 ms (1.5.0) and 34.1 ms

@@ -270,12 +270,17 @@ impl Shell {
         let Ok(exe) = std::env::current_exe() else {
             return self.error("restart: cannot find the executable".into());
         };
-        // `sh` waits for the profile lock to go (main.rs retries for a few seconds too).
-        // `--force` because `_restart` is internal; a first `:session-load` replaces the
-        // start page (`open_initial_tab`); `--delete` leaves no stale `_restart` behind.
+        // `sh` waits for this process to end (at most 30 s: the quit deadline is 3 s and
+        // the shutdown guard ends a Chromium that does not shut down after 20 s more,
+        // `hang.rs`), so the new one finds the profile free even when the engine was
+        // stalled. `--force` because `_restart` is internal; a first `:session-load`
+        // replaces the start page (`open_initial_tab`); `--delete` leaves no stale
+        // `_restart` behind.
         let script = format!(
-            "sleep 1; exec {} ':session-load --force --temp --delete _restart'",
-            shell_quote(&exe.display().to_string())
+            "i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; \
+             exec {} ':session-load --force --temp --delete _restart'",
+            shell_quote(&exe.display().to_string()),
+            pid = std::process::id(),
         );
         let mut cmd = std::process::Command::new("sh");
         crate::process::restore_umask(&mut cmd);
@@ -355,6 +360,73 @@ impl Shell {
         if let Some(b) = &self.tabs[idx].panes()[pane].browser {
             b.reload();
         }
+    }
+
+    /// A tab's renderer stopped answering (CEF's `on_render_process_unresponsive`): logged
+    /// at a kept level, and the user is asked whether to end it (Chromium's "Page
+    /// unresponsive" choice): yes ends the renderer, and the crash reload brings the tab
+    /// back; no (or Escape) waits, and Chromium asks again if it stays unresponsive.
+    pub(super) fn renderer_unresponsive(&mut self, browser: i32, cb: UnresponsiveProcessCallback) {
+        let (place, title) = match self.locate(browser) {
+            Some((t, p)) => (
+                format!("Tab {}", t + 1),
+                self.tabs[t].panes()[p].title.clone(),
+            ),
+            None => ("A hidden page".to_string(), String::new()),
+        };
+        tracing::error!("renderer for browser {browser} ({place}) is not responding");
+        let fresh = self.unresponsive.insert(browser, cb).is_none();
+        if !fresh {
+            return;
+        }
+        let title = if title.is_empty() {
+            String::new()
+        } else {
+            format!(" ({title})")
+        };
+        self.ask_yesno(
+            unresponsive_title(&place, &title),
+            false,
+            Box::new(move |s, end| {
+                let Some(cb) = s.unresponsive.remove(&browser) else {
+                    return; // it answered meanwhile
+                };
+                if end {
+                    tracing::error!("renderer for browser {browser}: ended by the user");
+                    cb.terminate();
+                } else {
+                    tracing::info!("renderer for browser {browser}: waiting");
+                    cb.wait();
+                }
+            }),
+        );
+    }
+
+    /// The renderer answers again: the question goes away.
+    pub(super) fn renderer_responsive(&mut self, browser: i32) {
+        if self.unresponsive.remove(&browser).is_none() {
+            return;
+        }
+        let place = self
+            .locate(browser)
+            .map_or("A hidden page".to_string(), |(t, _)| {
+                format!("Tab {}", t + 1)
+            });
+        tracing::error!("renderer for browser {browser} ({place}) is responding again");
+        let prefix = unresponsive_head(&place);
+        self.prompts.retain(|p| !p.title.starts_with(&prefix));
+        if self
+            .active_prompt
+            .as_ref()
+            .is_some_and(|p| p.title.starts_with(&prefix))
+        {
+            let _ = self
+                .core
+                .modeman
+                .leave(KeyMode::Yesno, "renderer responsive", true);
+            self.process_mode_events();
+        }
+        self.info(format!("{place} is responding again"));
     }
 
     /// `auto_save.session` with `auto_save.interval`: write `_autosave` when the open
@@ -454,6 +526,19 @@ fn key_text(info: &ermine_core::keys::KeyInfo) -> String {
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// The question for an unresponsive renderer in `place` (`title`: ` (page title)` or
+/// empty); every such question for `place` starts with `unresponsive_head(place)`.
+fn unresponsive_title(place: &str, title: &str) -> String {
+    format!(
+        "{}{title}. End it and reload the page? (no: wait)",
+        unresponsive_head(place)
+    )
+}
+
+fn unresponsive_head(place: &str) -> String {
+    format!("{place} is not responding")
 }
 
 fn shell_quote(s: &str) -> String {

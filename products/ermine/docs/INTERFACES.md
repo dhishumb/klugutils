@@ -172,7 +172,16 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   filled only into a frame of the login's exact origin;
 - `tab-select TAB.PANE` (`2.3`: the third pane of tab 2) focuses that pane and its tab,
   as the tab completion and `ermine://tabs` list them; a substring focuses the first pane
-  whose title or URL contains it.
+  whose title or URL contains it. Since 3.13 `tab-select name:LABEL` picks a tab by its
+  name (`tab-rename`) only: the exact name, else the one name that equals it in any
+  case, starts with it or contains it (in that order; names that match equally well are
+  an error that lists them); a plain argument tries the names that way before titles
+  and URLs, and `tab-focus` takes a name (with or without `name:`) where it takes no
+  index. `gn` opens `:tab-select name:`, whose completion lists named tabs first;
+- `window-top-toggle` (since 3.13; `xx`) hides the title bar and the tab bar of every
+  window together and shows them again, for the running Ermine only (`tabs.show` as a
+  `:set -t` value, put back as it was); since 3.13 `window.hide_decoration` applies to
+  open windows when it changes.
 
 Sessions live in the store since 2.0, each kept as the TOML document a session file holds;
 a `sessions/<name>.toml` in that format is taken in. They keep panes: a tab with more than one pane (or a named
@@ -231,8 +240,11 @@ list.
 `ermine-cli`: the subcommands in its `--help` (`:COMMAND`, `URL...`, `tabs`, `current`,
 `panes`, `pane-open`, `pane-close`, `pane-focus`, `pane-move`, `bookmarks`,
 `open`, `close`, `focus`, `eval`, `text`, `html`, `selection`, `get`, `set`, `message`,
-`ask`, `events`, `call`, `version`, `socket`), `-s/--socket`, `--json` (the raw result)
-and the exit status (0, 1 the browser reported an error, 2 usage or connection error).
+`ask`, `events`, `call`, `version`, `socket`; since 3.13 `focus` also takes a tab's name
+as name:LABEL), `-s/--socket`, `--json` (the raw result), `--timeout` SECS (since 3.13; by default `eval`, `text`,
+`html` and `selection` wait 20 s, `ask`, `events` and `call` for ever, the rest 60 s)
+and the exit status (0, 1 the browser reported an error, a page that did not answer in
+time included, 2 usage or connection error, or Ermine not answering in time).
 The human-readable output is for people; scripts use `--json`.
 
 ## Command line and environment
@@ -369,7 +381,11 @@ on Linux since 3.6.0; `ERMINE_TEST_BACKGROUND` implies it),
 default), `ERMINE_TEST_SERP_DUMP` (a directory where each reading of `search.results`'
 hidden page also saves its DOM as `serp-<id>.html`, to make extractor fixtures from real
 pages; debug builds only), `ERMINE_TEST_SERP_SIZE` (`WxH`, that hidden page's size instead
-of the window's, to see the page a user's window size gets; debug builds only) (test
+of the window's, to see the page a user's window size gets; debug builds only),
+`ERMINE_TEST_DROP_CEF_WORK` (milliseconds after Chromium is ready from which CEF's pump
+requests are dropped, the stall test's fault; debug builds only), `ERMINE_TEST_NO_RESCUE`
+(`1`: the pump watch only probes and reports, no safety pumps; debug builds only),
+`ERMINE_TEST_INVISIBLE` (`1`: windows are created and never shown) (test
 knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), `ERMINE_STARTUP_TIMEOUT` (Linux: seconds the

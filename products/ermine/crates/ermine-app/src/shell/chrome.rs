@@ -257,6 +257,53 @@ impl Shell {
 
     /// Run `f` once per window, each swapped in as the active one (`with_window`), the
     /// active window last. Windows are named by id, so `f` may not keep indexes across.
+    /// Whether windows have a title bar and frame: `window.hide_decoration` (applied to
+    /// open windows since 3.13, `sync_decorations`) and `window-top-toggle`.
+    pub(super) fn decorated(&self) -> bool {
+        !self.core.config.get_bool("window.hide_decoration") && self.top_hidden.is_none()
+    }
+
+    /// The active window's title bar as `decorated` says. The window stays a normal,
+    /// resizable one (winit keeps `Resizable` in the borderless style mask on macOS and
+    /// sets only the Motif decoration hint on X11), so a tiling window manager keeps
+    /// tiling it; it does not go fullscreen.
+    pub(super) fn sync_decorations(&mut self) {
+        let want = self.decorated();
+        if let Some(w) = &self.window
+            && w.is_decorated() != want
+        {
+            w.set_decorations(want);
+        }
+    }
+
+    /// `window-top-toggle` (`xx`): the title bar and the tab bar of every window go
+    /// together, for this run (`tabs.show` as a `:set -t` override); toggled back, both
+    /// come back and `tabs.show` is what it was, temporary override or not.
+    pub(super) fn window_top_toggle(&mut self) {
+        match self.top_hidden.take() {
+            None => {
+                let before = self.core.config.temp_value("tabs.show").cloned();
+                if let Err(e) =
+                    self.core
+                        .config
+                        .set("tabs.show", Value::Str("never".into()), None, Scope::Temp)
+                {
+                    return self.error(e.to_string());
+                }
+                self.top_hidden = Some(before);
+            }
+            Some(before) => {
+                self.core.config.unset("tabs.show", None, Scope::Temp);
+                if let Some(v) = before
+                    && let Err(e) = self.core.config.set("tabs.show", v, None, Scope::Temp)
+                {
+                    self.error(e.to_string());
+                }
+            }
+        }
+        self.after_config_change(true);
+    }
+
     pub(super) fn for_each_window(&mut self, mut f: impl FnMut(&mut Shell)) {
         let ids: Vec<WindowId> = self
             .others

@@ -2019,7 +2019,6 @@ Hide the window decoration.
 
 - Type: `Bool`
 - Default: `false`
-- Applies in new tabs
 
 ### window.title_format
 

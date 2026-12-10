@@ -23,6 +23,7 @@ mod early;
 mod entra;
 mod fetch;
 mod greasemonkey;
+mod hang;
 mod hardening;
 mod history;
 mod keymap;
@@ -65,6 +66,10 @@ pub enum UserEvent {
     Quit,
     /// Run deferred shell work queued from a re-entrant CEF callback.
     Wake,
+    /// The system woke from sleep, its screens woke or the session was unlocked (macOS):
+    /// pump Chromium now (`shell/watch.rs`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    SystemWoke(&'static str),
     /// The history worker finished reading the completion table.
     HistoryLoaded(Vec<history::Entry>),
     /// A prompt raised from any thread (CEF's IO thread for HTTP auth).
@@ -597,12 +602,42 @@ fn wait_for_profile_unlock() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut waited = false;
     while lock.symlink_metadata().is_ok() && std::time::Instant::now() < deadline {
+        // `host-pid`: a lock whose process is gone (killed, or ended by the shutdown
+        // guard) is stale, and Chromium takes it over.
+        if lock_owner_gone(&lock) {
+            break;
+        }
         if !waited {
             eprintln!("ermine: waiting for the previous instance to release the profile...");
             waited = true;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+/// Chromium's `SingletonLock` points at `host-pid`: true when that process is not alive.
+fn lock_owner_gone(lock: &std::path::Path) -> bool {
+    let Ok(target) = std::fs::read_link(lock) else {
+        return false;
+    };
+    let target = target.to_string_lossy();
+    let Some(pid) = target
+        .rsplit_once('-')
+        .and_then(|(_, p)| p.parse::<libc::pid_t>().ok())
+    else {
+        return false;
+    };
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// `ERMINE_TEST_INVISIBLE=1` (tests): windows are created and never shown, so a test
+/// drives a real engine with no window on screen (the stall and soak tests); RPC does not
+/// raise them. Not a hidden start: the instance behaves as a shown one otherwise.
+pub fn test_invisible() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ERMINE_TEST_INVISIBLE").is_some_and(|v| v == "1"))
 }
 
 fn main() {
@@ -848,9 +883,15 @@ fn main() {
     #[cfg(target_os = "linux")]
     quit_on_signals();
     shell::install(shell::Shell::new());
+    // The main thread's own watchdog (`hang.rs`): says so in the log when the loop does
+    // not come back, inside Chromium's pump or out of it.
+    hang::watch();
     event_loop
         .run_app(&mut shell::App)
         .expect("event loop failed");
+    // A Chromium that does not finish shutting down (a stalled engine) must not keep the
+    // profile locked: `:restart`'s new process waits for this one to end.
+    hang::guard_shutdown();
 
     // Drop the shell (tabs, egui, the window) before CEF goes away and before thread-local
     // destruction: dropping it during TLS teardown panics inside winit/objc2 destructors.

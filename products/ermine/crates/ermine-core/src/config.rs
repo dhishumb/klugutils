@@ -494,6 +494,11 @@ impl Config {
             .or_else(|| self.file.get(name))
     }
 
+    /// The temporary override (`:set -t`) of `name`, if any.
+    pub fn temp_value(&self, name: &str) -> Option<&Value> {
+        self.temp.get(name)
+    }
+
     /// The effective global value (temp, then `:set`, then config.toml, then default).
     pub fn get(&self, name: &str) -> Value {
         self.temp
