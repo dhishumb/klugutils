@@ -68,7 +68,8 @@ A focused text field keeps Shift+arrows for selecting text; the plain arrows sti
 | `J` `K` | next, previous tab |
 | `<Meta-1>` … `<Meta-8>`, `<Meta-9>` | tab 1 to 8, the last tab |
 | `g0` `g$` | first, last tab |
-| `T` `gt` | pick a tab by number, by title or URL |
+| `T` `gt` | pick a tab by number, by name, title or URL |
+| `gn` | pick a tab by its name (`:tab-rename`); the list shows named tabs first |
 | `<Ctrl-^>` | the tab you were on before |
 | `:tab-focus stack-prev`, `stack-next` | back and forth through the tabs you visited |
 | `d` `u` | close the tab, undo the close |
@@ -91,6 +92,7 @@ A focused text field keeps Shift+arrows for selecting text; the plain arrows sti
 | `<Meta-p>M` then a digit, `:tab-merge 2` | pull tab 2's panes into this tab |
 | `:tab-select 2.3` | focus pane 3 of tab 2 |
 | `xt` `xb` | hide or show the tab bar, the pane borders |
+| `xx` | hide or show the title bar and the tab bar together (this run only) |
 
 ## Selecting text (caret mode)
 

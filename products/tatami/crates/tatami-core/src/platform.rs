@@ -178,6 +178,15 @@ pub enum SessionEvent {
     ScreensSleep,
     /// `NSWorkspaceScreensDidWakeNotification`.
     ScreensWake,
+    /// `com.apple.screensaver.didstart`.
+    SaverStarted,
+    /// `com.apple.screensaver.didstop`.
+    SaverStopped,
+    /// `NSWorkspaceSessionDidResignActiveNotification`: another user's
+    /// session took the screen (fast user switching).
+    SwitchedOut,
+    /// `NSWorkspaceSessionDidBecomeActiveNotification`.
+    SwitchedIn,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -473,9 +482,10 @@ pub trait Platform {
         tatami_keymap::keycode::mac::keyname_from_keycode(keycode)
     }
     /// Whether the screen is locked now, asked of the system rather than
-    /// learned from a notification; `None` when it cannot say. Only a
-    /// check that a missed unlock has not left the reactor holding for
-    /// good (`Reactor::session_poll`). X11: `None`.
+    /// learned from a notification; `None` when it cannot say. Asked on
+    /// every app scan (`Reactor::session_poll`), so it must be cheap: a
+    /// lock or unlock whose notification never came is taken from its
+    /// change. X11: `None`.
     fn screen_locked(&self) -> Option<bool> {
         None
     }

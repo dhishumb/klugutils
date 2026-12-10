@@ -22,7 +22,8 @@
 //! ([`fingerprint`]), saved logins without their passwords ([`passwords`]) and what the
 //! log may say about a URL ([`redact`]) and how long it keeps a line ([`logtrim`]), and the
 //! search results read off a page loaded out of sight ([`serp`]) and the start without a
-//! window that serves them ([`hidden`]).
+//! window that serves them ([`hidden`]), and the watch that keeps Chromium's message pump
+//! going and says when the engine stands still ([`pumpwatch`]).
 //! The browser (`crates/ermine-app`) owns all I/O and turns the values and events
 //! returned here into CEF calls.
 //!
@@ -57,6 +58,7 @@ pub mod ondemand;
 pub mod panes;
 pub mod passwords;
 pub mod permissions;
+pub mod pumpwatch;
 pub mod redact;
 pub mod removed;
 pub mod retention;

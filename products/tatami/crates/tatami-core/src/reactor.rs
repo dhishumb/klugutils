@@ -140,6 +140,18 @@ const SESSION_SETTLE: Duration = Duration::from_secs(5);
 /// good. Not at once: the lock notification can come before the system
 /// says locked.
 const LOCK_CHECK_AFTER: Duration = Duration::from_secs(10);
+/// After a change of desk or a session settling, the layout is asserted
+/// once more this long later, every give-up forgotten (`reassert`):
+/// macOS moves the windows of a monitor that came or went, and apps
+/// answer a display change by moving their own windows, for a second or
+/// two after the change itself. A layout written before they were done
+/// was left overlapping, with nothing asking again.
+const REASSERT_AFTER: Duration = Duration::from_secs(3);
+/// Parking attempts in a row (each one a rescan's three writes) a window
+/// may refuse before it is minimised instead (`shelve`): it sat in front
+/// of the workspace shown, asked every three seconds for good. It comes
+/// back when its workspace is shown, so nothing is lost.
+const HIDE_TRIES: u8 = 4;
 /// A desk left sooner than this since it appeared is not filed unless it
 /// has a file already: a dock whose HDMI lead goes in a moment after the
 /// dock itself, or a monitor that blinks, is not a desk anyone arranged.
@@ -262,6 +274,17 @@ struct Managed {
     /// desktop's Space (`app_fullscreen`): it keeps its leaf, and no
     /// frame is written to it until it stops covering the monitor.
     app_full: bool,
+    /// `app_full` was taken up in calm: not while the session was held
+    /// and not while a change of desk was being asserted. Only such a
+    /// hold survives `reassert`; one taken up while macOS was moving
+    /// windows about is as likely its doing as the app's.
+    app_full_calm: bool,
+    /// Parking attempts in a row it refused (`HIDE_TRIES`); the warning
+    /// is said on the first, and the count when it ends.
+    hide_tries: u8,
+    /// Minimised by us because it would not hide (`shelve`): shown
+    /// again with its workspace.
+    shelved: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -278,11 +301,15 @@ struct Away {
     locked: bool,
     asleep: bool,
     screens_asleep: bool,
+    /// The screen saver is running.
+    saver: bool,
+    /// Another user's session has the screen (fast user switching).
+    switched: bool,
 }
 
 impl Away {
     fn any(self) -> bool {
-        self.locked || self.asleep || self.screens_asleep
+        self.locked || self.asleep || self.screens_asleep || self.saver || self.switched
     }
 }
 
@@ -432,6 +459,12 @@ pub struct Reactor<P: Platform> {
     /// A screen change came while away or settling: held, and the screens
     /// are read once when it settles.
     screens_held: bool,
+    /// What `Platform::screen_locked` said on the last app scan: a lock
+    /// or unlock is also taken from its change (`session_poll`).
+    polled_locked: Option<bool>,
+    /// When the layout is asserted once more after a change of desk or
+    /// a session settling (`REASSERT_AFTER`).
+    reassert_at: Option<Instant>,
     /// Windows a call just said no longer exist (`NoWindow`); forgotten
     /// in `finish`, after the pass that found them.
     gone: Vec<WindowId>,
@@ -764,6 +797,8 @@ impl<P: Platform> Reactor<P> {
             before_away: None,
             settle_until: None,
             screens_held: false,
+            polled_locked: None,
+            reassert_at: None,
             gone: Vec::new(),
             overview_keep: None,
             overview_help: false,
@@ -796,7 +831,18 @@ impl<P: Platform> Reactor<P> {
             r.note_focused(id);
         }
         let was_each = saved.as_ref().is_some_and(|s| s.one_window_each);
-        if !saved.is_some_and(|s| r.restore_inner(s, launch, false, false)) {
+        if !saved.is_some_and(|s| {
+            r.restore_inner(
+                s,
+                if launch {
+                    restore::Await::Launch
+                } else {
+                    restore::Await::Nothing
+                },
+                false,
+                false,
+            )
+        }) {
             r.relayout_all();
         }
         // One window each, turned on by this start (the last session ran
@@ -1207,6 +1253,11 @@ impl<P: Platform> Reactor<P> {
             self.settle_until = None;
             self.session_settled();
         }
+        // Held, it waits: the settle asserts the layout itself.
+        if !self.session_held() && self.reassert_at.is_some_and(|t| t <= now) {
+            self.reassert_at = None;
+            self.reassert("once more, after the apps moved their windows");
+        }
         self.expire_stubborn();
         if self.overview_peek_at.is_some_and(|t| t <= now) {
             self.overview_peek_at = None;
@@ -1359,6 +1410,7 @@ impl<P: Platform> Reactor<P> {
             info,
             self.screens_at,
             self.settle_until.filter(|_| !self.away.any()),
+            self.reassert_at.filter(|_| !self.session_held()),
             self.wins.values().filter_map(|m| m.stubborn_until).min(),
             Some(self.next_app_scan),
         ]
@@ -3767,9 +3819,16 @@ impl<P: Platform> Reactor<P> {
                 self.away.screens_asleep = false;
                 self.away.asleep = false;
             }
+            S::SaverStarted => self.away.saver = true,
+            S::SaverStopped => self.away.saver = false,
+            S::SwitchedOut => self.away.switched = true,
+            S::SwitchedIn => self.away.switched = false,
             S::Unlocked => self.away = Away::default(),
         }
-        let back = matches!(ev, S::Unlocked | S::Wake | S::ScreensWake);
+        let back = matches!(
+            ev,
+            S::Unlocked | S::Wake | S::ScreensWake | S::SaverStopped | S::SwitchedIn
+        );
         if self.away.any() && !was.any() {
             self.away_since = Some(self.now);
             // Gone again while settling: what was shown before the first
@@ -3826,12 +3885,36 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
-    /// On the app scan while away for `LOCK_CHECK_AFTER`: a wake or an
-    /// unlock whose notification was missed must not hold screens and
-    /// focus for good. The clock does not run while the Mac sleeps, so a
-    /// sleep this old on it is one that ended (or never began); a lock is
-    /// asked of the system.
+    /// On every app scan. The lock is asked of the system, so a lock or
+    /// unlock is noticed whether or not its notification came: 1.14.0's
+    /// notifications never reached a daemon at work, and a whole unlock
+    /// ran unheld (focus events switched workspaces, a window was taken
+    /// for its app's full screen). Only a change is acted on, and only
+    /// one the notifications did not already report: around a real lock
+    /// the system's flag can lag the notification by a moment either
+    /// way. While away for `LOCK_CHECK_AFTER`, a wake or an unlock whose
+    /// notification was missed must not hold screens and focus for good:
+    /// the clock does not run while the Mac sleeps, so a sleep this old
+    /// on it is one that ended (or never began).
     fn session_poll(&mut self) {
+        use crate::platform::SessionEvent as S;
+        let locked = self.p.screen_locked();
+        let before = std::mem::replace(&mut self.polled_locked, locked);
+        match locked {
+            Some(true) if before != Some(true) && !self.away.locked => {
+                tracing::warn!(
+                    "session: the system says locked though no lock was reported; taking it as locked"
+                );
+                self.on_session(S::Locked);
+            }
+            Some(false) if before == Some(true) && self.away.locked => {
+                tracing::warn!(
+                    "session: the system says unlocked though no unlock was reported; taking it as unlocked"
+                );
+                self.on_session(S::Unlocked);
+            }
+            _ => {}
+        }
         if self
             .away_since
             .is_none_or(|t| self.now.duration_since(t) < LOCK_CHECK_AFTER)
@@ -3840,13 +3923,13 @@ impl<P: Platform> Reactor<P> {
         }
         if self.away.asleep {
             tracing::warn!("session: awake though no wake was reported; taking it as awake");
-            self.on_session(crate::platform::SessionEvent::Wake);
+            self.on_session(S::Wake);
         }
-        if self.away.locked && self.p.screen_locked() == Some(false) {
+        if self.away.locked && locked == Some(false) {
             tracing::warn!(
                 "session: the system says unlocked though no unlock was reported; taking it as unlocked"
             );
-            self.on_session(crate::platform::SessionEvent::Unlocked);
+            self.on_session(S::Unlocked);
         }
     }
 
@@ -3884,6 +3967,75 @@ impl<P: Platform> Reactor<P> {
             self.apply_screens(screens);
         }
         self.put_back(before);
+        // What was learned while the session was away (a minimum from a
+        // write the app could not answer, a window taken for its app's
+        // full screen while macOS moved it) is not believed; and once
+        // more later, when the apps have moved their windows.
+        self.reassert("the session is back");
+        self.reassert_at = Some(self.now + REASSERT_AFTER);
+    }
+
+    /// Lay every workspace out again from what the window server says,
+    /// with every give-up forgotten: a minimum learned (`stubborn`), a
+    /// slot given up on (`missed`, `relay`), a hide given up on, and a
+    /// hold for an app's own full screen unless it was taken up in calm
+    /// and the window still covers its own monitor. A window its app
+    /// then puts back over its monitor is held again on that event. Run
+    /// when the session settles and after a change of desk, and once
+    /// more `REASSERT_AFTER` later: windows left overlapping after an
+    /// unlock or a dock had nothing that would ever ask again.
+    fn reassert(&mut self, why: &str) {
+        if !self.enabled {
+            return;
+        }
+        let live = self.p.live_windows();
+        let mut freed = 0usize;
+        let mut kept = 0usize;
+        let mut forgot = 0usize;
+        let ids: Vec<WindowId> = self.wins.keys().collect();
+        for id in ids {
+            let busy = self.txs.iter().any(|t| t.win == id) || self.drag.is_some_and(|d| d.0 == id);
+            let h = self.wins[id].w.handle;
+            let at = live
+                .iter()
+                .find(|l| l.handle == h && l.on_screen)
+                .and_then(|l| l.frame);
+            let ws = self.wins[id].ws;
+            let whole = self.monitors.get(self.ws_monitor(ws)).map(|m| m.info.frame);
+            let shown = self.model.is_visible(ws);
+            let m = &mut self.wins[id];
+            if !busy && let Some(at) = at {
+                m.w.frame = at;
+                m.w.expected = None;
+            }
+            if m.app_full {
+                let covers = whole.is_some_and(|w| m.w.frame.approx_eq(&w, MATCH_EPS));
+                if m.app_full_calm && covers && shown {
+                    kept += 1;
+                } else {
+                    tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, calm = m.app_full_calm, covers, "no longer taking the window for its app's full screen; tiling it again");
+                    m.app_full = false;
+                    freed += 1;
+                }
+            }
+            if m.stubborn_until.is_some() || m.w.stubborn.is_some() {
+                forgot += 1;
+            }
+            m.stubborn_until = None;
+            m.w.stubborn = None;
+            m.last_refused = None;
+            m.missed = 0;
+            m.relay = false;
+            m.hide_tries = 0;
+        }
+        self.relayout_all();
+        tracing::info!(
+            freed_from_full_screen = freed,
+            kept_full_screen = kept,
+            minimums_forgotten = forgot,
+            shown = %self.shown_text(&self.shown_now()),
+            "layout: laid out again with every give-up forgotten ({why})"
+        );
     }
 
     /// Show again what each monitor showed before the session went away,
@@ -4061,13 +4213,50 @@ impl<P: Platform> Reactor<P> {
         }
         // A desk never saved has nothing for the daemon to hand back; it
         // starts the way the config says a window should.
-        if changing && !self.one_each_on && !self.desks.iter().any(|d| d.id == self.desk_id()) {
-            self.spread_unsaved_desk(&spread_on);
+        let has_file = self.desks.iter().any(|d| d.id == self.desk_id());
+        let mut own = false;
+        if changing && !self.one_each_on && !has_file {
+            own = self.spread_unsaved_desk(&spread_on);
         }
         if let Some(id) = self.focused {
             self.focused_monitor = self.ws_monitor(self.wins[id].ws);
         }
-        self.relayout_all();
+        // Laid out with every give-up forgotten, and once more when the
+        // apps have moved their windows for the new monitors.
+        self.reassert("the monitors changed");
+        self.reassert_at = Some(self.now + REASSERT_AFTER);
+        if changing {
+            // The one line that says what this change of desk did, kept
+            // a day in the log (`logtrim`): the evidence of a dock that
+            // went wrong was gone by the time anyone looked.
+            let mut decided: Vec<String> = Vec::new();
+            if !spread_on.is_empty() {
+                decided.push(format!(
+                    "{} on {} monitor(s)",
+                    if self.one_each_on {
+                        "one window each"
+                    } else {
+                        "spread the folded tiles"
+                    },
+                    spread_on.len()
+                ));
+            }
+            if own {
+                decided.push("each app its own workspace".into());
+            }
+            decided.push(if has_file {
+                "its saved layout is restored next".into()
+            } else {
+                "no saved layout for it".into()
+            });
+            tracing::info!(
+                from = %before,
+                to = %self.desk_id(),
+                monitors = %self.monitors_text(),
+                "desk change decided: {}",
+                decided.join("; ")
+            );
+        }
         // Rare, and the one record of what a desk looked like when a
         // report comes in from another set of monitors.
         let listing: Vec<String> = self
@@ -4268,10 +4457,12 @@ impl<P: Platform> Reactor<P> {
     /// workspaces the rest share the visible one. A monitor whose
     /// workspaces already hold one app each is left alone, and so is one
     /// in `spread` (a fold just put its tiles one per workspace).
-    fn spread_unsaved_desk(&mut self, spread: &[MonitorId]) {
+    /// Returns whether any monitor's windows were regrouped.
+    fn spread_unsaved_desk(&mut self, spread: &[MonitorId]) -> bool {
         if self.cfg.workspaces.new_window != tatami_config::NewWindow::OwnWorkspace {
-            return;
+            return false;
         }
+        let mut moved = false;
         for m in self.order.clone() {
             if spread.contains(&m) {
                 continue;
@@ -4307,6 +4498,7 @@ impl<P: Platform> Reactor<P> {
             if tidy {
                 continue;
             }
+            moved = true;
             for g in &groups {
                 for &id in &g.1 {
                     self.detach(id);
@@ -4339,6 +4531,7 @@ impl<P: Platform> Reactor<P> {
                 self.apply_switch(sw, false);
             }
         }
+        moved
     }
 
     // ---- apps and adoption -------------------------------------------------
@@ -4618,6 +4811,22 @@ impl<P: Platform> Reactor<P> {
         for id in ids {
             let mon = self.ws_monitor(self.wins[id].ws);
             let m = &mut self.wins[id];
+            if m.shelved && m.w.minimized {
+                // Minimised by `shelve`: an app that said yes and left the
+                // window on screen gets it back as a tile of its hidden
+                // workspace, asked to hide as before, never minimised again.
+                if !on(m.w.handle) {
+                    m.off_screen = 0;
+                    continue;
+                }
+                m.off_screen = m.off_screen.saturating_add(1);
+                if m.off_screen >= HIDDEN_AFTER {
+                    m.off_screen = 0;
+                    tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "the window said it was minimised and is still on screen; asking it to hide again");
+                    self.set_away(id, |w| w.minimized = false);
+                }
+                continue;
+            }
             if m.w.minimized || !(m.w.kind.in_tree() || m.w.kind == WindowKind::Floating) {
                 m.off_screen = 0;
                 continue;
@@ -4807,13 +5016,23 @@ impl<P: Platform> Reactor<P> {
     /// drag is a drag. Returns whether `at` was dealt with here: the
     /// tile went into its app's full screen, is still in it, or has
     /// just left it and was laid out again.
+    ///
+    /// Only the monitor its workspace is on counts: macOS moves the
+    /// windows of a monitor that comes or goes, and one it left on the
+    /// whole of another monitor was taken for its app's full screen and
+    /// never written again, over the tiles laid out beneath it. Nor does
+    /// a frame the window had before a write of ours still in flight
+    /// (an event that comes late, from where we moved it from).
     fn app_fullscreen(&mut self, id: WindowId, at: Rect) -> bool {
         let m = &self.wins[id];
         let ws = m.ws;
         if !m.w.kind.in_tree() || m.w.away() || !self.model.is_visible(ws) {
             return false;
         }
-        let covers = self.covers_monitor(&at);
+        let covers = self
+            .monitors
+            .get(self.ws_monitor(ws))
+            .is_some_and(|mon| mon.info.frame.approx_eq(&at, MATCH_EPS));
         if m.app_full {
             let m = &mut self.wins[id];
             m.w.frame = at;
@@ -4827,14 +5046,20 @@ impl<P: Platform> Reactor<P> {
         }
         if !covers
             || m.slot.is_none_or(|s| s.approx_eq(&at, MATCH_EPS))
+            || self
+                .txs
+                .iter()
+                .any(|t| t.win == id && t.before.approx_eq(&at, MATCH_EPS))
             || self.p.mouse_down()
             || self.p.window_fullscreen(m.w.handle) != Some(false)
         {
             return false;
         }
-        tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, ?at, "its app made the window cover its monitor; leaving it there until it stops");
+        let calm = !self.session_held() && self.reassert_at.is_none();
+        tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, ?at, calm, "its app made the window cover its monitor; leaving it there until it stops");
         let m = &mut self.wins[id];
         m.app_full = true;
+        m.app_full_calm = calm;
         m.w.frame = at;
         m.w.expected = None;
         m.relay = false;
@@ -5109,6 +5334,9 @@ impl<P: Platform> Reactor<P> {
             relay: false,
             unfull: 0,
             app_full: false,
+            app_full_calm: false,
+            hide_tries: 0,
+            shelved: false,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
@@ -5306,32 +5534,80 @@ impl<P: Platform> Reactor<P> {
         }
         self.relayout(ws);
         self.dirty = true;
-        self.leave_emptied(ws, was_focused);
+        self.leave_emptied(ws, was_focused, None);
+        self.gc();
     }
 
-    /// One window each: the shown workspace `ws` just lost its last
-    /// window. Its monitor goes back to the workspace shown before it
-    /// (else the first other one with windows), focused when the window
-    /// that went had the focus, and `ws` is forgotten (not kept, now
-    /// hidden). A workspace made or named by hand stays, as always.
-    fn leave_emptied(&mut self, ws: WorkspaceId, was_focused: bool) {
-        if !self.one_each_on || !self.model.is_visible(ws) || !self.ws_free(ws, &[]) {
+    /// Names no empty workspace is deleted for: `persistent`, and every
+    /// workspace a rule or an `app_workspaces` entry sends windows to
+    /// (the app's next window goes there).
+    fn protected_names(&self) -> Vec<String> {
+        let mut v = self.cfg.workspaces.persistent.clone();
+        v.extend(
+            self.cfg
+                .rules_in_effect()
+                .filter_map(|r| r.workspace.clone()),
+        );
+        v.extend(
+            self.cfg
+                .workspaces
+                .app_workspaces
+                .iter()
+                .map(|a| tatami_config::app_workspace_name(a)),
+        );
+        v
+    }
+
+    /// The shown workspace `ws` just lost its last window (closed, or
+    /// moved away): its monitor shows another and `ws` goes (`gc`), so
+    /// a workspace made for one program does not outlive it as an empty
+    /// screen. Shown instead: `prefer` (where a moved window went, on the
+    /// same monitor), else the workspace shown before it, else the first
+    /// other one with windows; focused when the window that went had the
+    /// focus. `ws` stays when it is made or named by hand (`kept`), has
+    /// a `protected_names` name, holds a restore's placeholder, is the
+    /// only workspace on its monitor, or there is nothing else to show;
+    /// and nothing is switched while the session is held, a restore is
+    /// under way or a change of desk is being asserted: windows come and
+    /// go then without anyone asking, and the screen must not flap.
+    /// Nothing is renumbered: the others keep their names, and switching
+    /// to the gone one by name (`tatami workspace 3`) makes it afresh,
+    /// empty.
+    fn leave_emptied(&mut self, ws: WorkspaceId, was_focused: bool, prefer: Option<WorkspaceId>) {
+        if !self.enabled
+            || !self.workspaces.contains_key(ws)
+            || !self.model.is_visible(ws)
+            || !self.ws_free(ws, &[])
+            || self.session_held()
+            || self.restore.is_some()
+            || self.reassert_at.is_some()
+            || self.protected_names().iter().any(|n| n == self.ws_name(ws))
+        {
             return;
         }
         let m = self.ws_monitor(ws);
-        let to = self.model.back_and_forth(m).or_else(|| {
-            self.model
-                .workspaces_on(m)
-                .into_iter()
-                .find(|&o| o != ws && !self.ws_windows(o).is_empty())
-        });
+        let others: Vec<WorkspaceId> = self
+            .model
+            .workspaces_on(m)
+            .into_iter()
+            .filter(|&o| o != ws)
+            .collect();
+        let to = prefer
+            .filter(|p| others.contains(p))
+            .or_else(|| self.model.back_and_forth(m).filter(|b| others.contains(b)))
+            .or_else(|| {
+                others
+                    .iter()
+                    .copied()
+                    .find(|&o| !self.ws_windows(o).is_empty())
+            });
         let Some(to) = to else {
             return;
         };
         tracing::info!(
             from = %self.ws_name(ws),
             to = %self.ws_name(to),
-            "one window each: last window gone, back to the one before"
+            "workspace: its last window went; showing another and letting it go"
         );
         let sw = self.model.switch(m, to);
         self.apply_switch(sw, was_focused || self.focused.is_none());
@@ -5341,6 +5617,10 @@ impl<P: Platform> Reactor<P> {
         let Some(id) = self.by_handle.get(&h).copied() else {
             return;
         };
+        if !on {
+            // Brought back from the Dock by hand: no longer ours to show.
+            self.wins[id].shelved = false;
+        }
         self.set_away(id, |w| w.minimized = on);
     }
 
@@ -5678,6 +5958,7 @@ impl<P: Platform> Reactor<P> {
     }
 
     fn gc(&mut self) {
+        let keep = self.protected_names();
         let (tree, wss, wins) = (&self.tree, &self.workspaces, &self.wins);
         let dead = self.model.gc(
             |id| {
@@ -5687,7 +5968,7 @@ impl<P: Platform> Reactor<P> {
                         && !wins.values().any(|m| m.ws == id)
                 })
             },
-            &self.cfg.workspaces.persistent,
+            &keep,
         );
         for d in dead {
             if let Some(w) = self.workspaces.remove(d) {
@@ -5710,16 +5991,32 @@ impl<P: Platform> Reactor<P> {
         if !self.enabled {
             return;
         }
+        if !self.workspaces.contains_key(ws) || !self.monitors.contains_key(self.ws_monitor(ws)) {
+            return;
+        }
+        if !self.model.is_visible(ws) {
+            self.park_ws(ws);
+            return;
+        }
+        // Minimised because it would not hide: shown with its workspace.
+        // Coming back it rejoins the layout, which lays this out again.
+        let shelved: Vec<WindowId> = self
+            .wins
+            .iter()
+            .filter(|(_, m)| m.shelved && m.ws == ws)
+            .map(|(id, _)| id)
+            .collect();
+        if !shelved.is_empty() {
+            for id in shelved {
+                self.unshelve(id);
+            }
+        }
         let Some(w) = self.workspaces.get(ws) else {
             return;
         };
         let Some(mon) = self.monitors.get(self.ws_monitor(ws)) else {
             return;
         };
-        if !self.model.is_visible(ws) {
-            self.park_ws(ws);
-            return;
-        }
         let (root, focus_leaf, fs) = (w.root, w.focused, w.fullscreen);
         let (area, whole) = (mon.info.visible, mon.info.frame);
         let mut out = std::mem::take(&mut self.scratch);
@@ -5822,7 +6119,13 @@ impl<P: Platform> Reactor<P> {
     /// but one the app dropped must not stand as done (`expected` would
     /// skip every later write of the same slot).
     fn request_frame(&mut self, id: WindowId, rect: Rect) -> bool {
+        let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
         let m = &mut self.wins[id];
+        if m.hide_tries > 0 && !parking::is_parked(&rect, &mons) {
+            // Its workspace is shown: the refusal to hide is over.
+            tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, tries = m.hide_tries, "window that would not hide is shown with its workspace again");
+            m.hide_tries = 0;
+        }
         let cur = m.w.expected.unwrap_or(m.w.frame);
         if satisfied(&m.w, &cur, &rect, SKIP_EPS) {
             return false;
@@ -5831,7 +6134,6 @@ impl<P: Platform> Reactor<P> {
         m.w.expected = Some(rect);
         // Hiding a window or showing it again is always retried: one that
         // stays put covers the workspace switched to, or leaves a hole in it.
-        let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
         let parking = parking::is_parked(&rect, &mons) || parking::is_parked(&cur, &mons);
         let m = &mut self.wins[id];
         // A declared minimum is enforced by the platform itself, so its
@@ -5944,6 +6246,7 @@ impl<P: Platform> Reactor<P> {
         let now = self.now;
         let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
         let mut regrow: Vec<WorkspaceId> = Vec::new();
+        let mut shelve: Vec<WindowId> = Vec::new();
         let mut i = 0;
         while i < self.txs.len() {
             let tx = self.txs[i];
@@ -5975,12 +6278,17 @@ impl<P: Platform> Reactor<P> {
                 && (actual.y - tx.target.y).abs() <= MATCH_EPS
                 && (actual.w - tx.before.w).abs() <= MATCH_EPS
                 && (actual.h - tx.before.h).abs() <= MATCH_EPS;
+            let hid = parking::is_parked(&tx.target, &mons) && parking::is_parked(&actual, &mons);
+            if hid && m.hide_tries > 0 {
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, tries = m.hide_tries, "window hid after refusing to");
+                m.hide_tries = 0;
+            }
             if satisfied(&m.w, &actual, &tx.target, MATCH_EPS) {
                 m.w.frame = actual;
                 m.w.expected = None;
                 m.missed = 0;
                 self.txs.swap_remove(i);
-            } else if parking::is_parked(&tx.target, &mons) && parking::is_parked(&actual, &mons) {
+            } else if hid {
                 // A parking write asks for the window's own size off the
                 // edge of its monitor, and macOS clamps a window taller
                 // than that screen (a laptop after undocking) to fit. That
@@ -6047,14 +6355,24 @@ impl<P: Platform> Reactor<P> {
                 i += 1;
             } else if parking::is_parked(&tx.target, &mons) {
                 // Three writes and still on screen. Nothing about its size
-                // is learned from a parking write; the next layout of its
-                // workspace, or its next move, asks again.
-                tracing::warn!(
-                    app = %m.w.app_label(),
-                    window = ?m.w.handle,
-                    got = ?actual,
-                    "window will not hide"
-                );
+                // is learned from a parking write; the sweep asks again on
+                // every rescan. Said once per window until it hides or is
+                // shown (the count is said then), and past `HIDE_TRIES`
+                // it is minimised instead (`shelve`).
+                m.hide_tries = m.hide_tries.saturating_add(1);
+                if m.hide_tries == 1 {
+                    tracing::warn!(
+                        app = %m.w.app_label(),
+                        window = ?m.w.handle,
+                        got = ?actual,
+                        "window will not hide; asking again on every rescan"
+                    );
+                } else {
+                    tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, tries = m.hide_tries, "window still will not hide");
+                }
+                if m.hide_tries >= HIDE_TRIES && !m.shelved {
+                    shelve.push(tx.win);
+                }
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);
@@ -6120,6 +6438,62 @@ impl<P: Platform> Reactor<P> {
         for ws in regrow {
             self.relayout(ws);
         }
+        for id in shelve {
+            self.shelve(id);
+        }
+    }
+
+    /// A window that would not hide `HIDE_TRIES` times in a row is
+    /// minimised instead: in front of the workspace shown it covered
+    /// tiles for as long as its app refused, asked every rescan. Floating
+    /// it onto the shown workspace would have kept it in front; minimised
+    /// it is out of the way, still in the Dock, still on its own
+    /// workspace, and shown again with it (`unshelve`). Its slot closes
+    /// up meanwhile, as any minimised window's does. Its app may refuse
+    /// this too: then it stays and is asked to hide as before.
+    fn shelve(&mut self, id: WindowId) {
+        let Some(m) = self.wins.get_mut(id) else {
+            return;
+        };
+        if self.model.is_visible(m.ws) || m.w.away() {
+            return;
+        }
+        m.shelved = true;
+        let (h, tries) = (m.w.handle, m.hide_tries);
+        match self.p.set_minimized(h, true) {
+            Ok(()) => {
+                let m = &self.wins[id];
+                tracing::info!(app = %m.w.app_label(), window = ?h, tries, "window would not hide; minimised it until its workspace is shown");
+                // Taken as minimised now, not on the echo: an app that
+                // says yes and does nothing would otherwise be asked to
+                // hide for good. Its frame is checked by the sweep.
+                self.set_away(id, |w| w.minimized = true);
+            }
+            Err(e) => {
+                let m = &self.wins[id];
+                tracing::info!(app = %m.w.app_label(), window = ?h, tries, "window would not hide and cannot be minimised ({e}); asking it to hide again");
+            }
+        }
+    }
+
+    /// Shown again with its workspace: a window `shelve` minimised.
+    fn unshelve(&mut self, id: WindowId) {
+        let m = &mut self.wins[id];
+        m.shelved = false;
+        m.hide_tries = 0;
+        if !m.w.minimized {
+            return;
+        }
+        let h = m.w.handle;
+        match self.p.set_minimized(h, false) {
+            Ok(()) => {
+                tracing::info!(app = %self.wins[id].w.app_label(), window = ?h, "its workspace is shown; un-minimised the window that would not hide");
+                self.set_away(id, |w| w.minimized = false);
+            }
+            Err(e) => {
+                tracing::debug!(window = ?h, "un-minimise failed: {e}");
+            }
+        }
     }
 
     fn on_window_frame(&mut self, h: WindowHandle, r: Rect) {
@@ -6132,6 +6506,14 @@ impl<P: Platform> Reactor<P> {
         {
             m.w.frame = r;
             m.w.expected = None;
+            if m.hide_tries > 0 {
+                let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
+                let m = &mut self.wins[id];
+                if parking::is_parked(&r, &mons) {
+                    tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, tries = m.hide_tries, "window hid after refusing to");
+                    m.hide_tries = 0;
+                }
+            }
             self.txs.retain(|t| t.win != id);
             return;
         }
@@ -6285,6 +6667,13 @@ impl<P: Platform> Reactor<P> {
             let ws = self.wins[id].ws;
             let hidden = !self.model.is_visible(ws);
             let m = &mut self.wins[id];
+            if m.shelved && m.w.minimized {
+                // Minimised in place of a hide (`shelve`): un-minimised as
+                // a parked window is un-parked.
+                m.shelved = false;
+                let _ = self.p.set_minimized(m.w.handle, false);
+                continue;
+            }
             if m.w.minimized || !(m.w.kind.in_tree() || m.w.kind == WindowKind::Floating) {
                 continue;
             }

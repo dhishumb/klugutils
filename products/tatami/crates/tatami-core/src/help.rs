@@ -232,6 +232,9 @@ fn assemble(km: &Keymap<Action>, leader: &str, short: bool) -> Help {
         for (keys, what) in crate::reactor::OVERVIEW_KEYS {
             h.product(&list, keys, what);
         }
+        for (keys, what) in own_workspace(km) {
+            h.product(OWN_WORKSPACE, &keys, &what);
+        }
         for (cmd, what) in RULES {
             h.product("rules", &format!("tatami {cmd}"), what);
         }
@@ -515,6 +518,86 @@ fn digit(n: &str) -> Option<u8> {
     }
 }
 
+/// The heading of the one place that says how "each program in its own
+/// workspace" (`new_window = "own-workspace"`, the default) works:
+/// typing `own` on the sheet lists it.
+const OWN_WORKSPACE: &str = "each program in its own workspace";
+
+/// The rows under [`OWN_WORKSPACE`]: what it does, how to turn it off,
+/// how to pin an app, and the keys of this keymap that move a window to
+/// another workspace and a workspace to another monitor (`tatami …`
+/// when no key does).
+fn own_workspace(km: &Keymap<Action>) -> Vec<(String, String)> {
+    let window = km
+        .direct()
+        .iter()
+        .find(|(_, a)| matches!(a, [Action::MoveNodeToWorkspaceCreate { .. }, ..]))
+        .map_or_else(
+            || "tatami move-node-to-workspace <name>".to_string(),
+            |(c, _)| c.to_string(),
+        );
+    let to_monitor = km
+        .modes()
+        .iter()
+        .find_map(|m| {
+            let map = km.mode(m)?;
+            let path = km.mode_path(m);
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, a)| {
+                    matches!(
+                        a.first(),
+                        Some(Action::MoveWorkspaceToMonitor {
+                            target: MonitorTarget::Dir(_),
+                            ..
+                        })
+                    )
+                })
+                .map(|(c, _)| mode_key(c))
+                .collect();
+            if path.is_empty() || keys.is_empty() {
+                return None;
+            }
+            let path: Vec<String> = path.iter().map(ToString::to_string).collect();
+            let arrows = ["left", "right", "up", "down"]
+                .iter()
+                .all(|k| keys.iter().any(|x| x == k));
+            let keys = if arrows {
+                "arrows".to_string()
+            } else {
+                keys.join("/")
+            };
+            Some(format!("{} then {keys}", path.join(" ")))
+        })
+        .unwrap_or_else(|| "tatami move-workspace-to-monitor <dir>".to_string());
+    vec![
+        (
+            "new_window".into(),
+            "a new program opens on a workspace of its own".into(),
+        ),
+        (
+            "empty".into(),
+            "it goes, unless you made or named it".into(),
+        ),
+        (
+            "new_window = \"tile\"".into(),
+            "turn it off: new windows join the one shown".into(),
+        ),
+        (
+            "tatami rule add <app>".into(),
+            "pin an app to a workspace named after it".into(),
+        ),
+        (
+            window,
+            "move the window in beside others, as a split".into(),
+        ),
+        (
+            to_monitor,
+            "move the workspace to the monitor that way".into(),
+        ),
+    ]
+}
+
 /// `tatami rule …`: where new windows of an app open.
 const RULES: [(&str, &str); 3] = [
     (
@@ -708,7 +791,9 @@ pub fn content(help: &Help, short: &Help, query: &str) -> OverlayContent {
     } else {
         (
             "keys".to_string(),
-            "type to filter, a mode's name for its keys  ·  Esc  close",
+            // `own` lists [`OWN_WORKSPACE`]: the short sheet has no row
+            // to spare (it fits 31), so the pointer is here.
+            "type to filter, a mode's name, or own (a workspace per program)  ·  Esc  close",
         )
     };
     OverlayContent {
@@ -836,6 +921,45 @@ mod tests {
     }
 
     #[test]
+    fn typing_own_lists_how_each_program_gets_its_own_workspace() {
+        // One place says what it does, how to turn it off, how to pin an
+        // app, and the keys that move windows and workspaces.
+        let c = content(&help(), &short_help(), "");
+        assert!(
+            c.exit_hint.contains("own (a workspace per program)"),
+            "the short sheet points to it"
+        );
+        let h = help();
+        let rows: Vec<(String, String)> = h
+            .rows()
+            .iter()
+            .filter(|r| r.group == OWN_WORKSPACE)
+            .map(|r| (r.keys.clone(), r.what.clone()))
+            .collect();
+        let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "new_window",
+                "empty",
+                "new_window = \"tile\"",
+                "tatami rule add <app>",
+                "alt+shift+m",
+                "alt+w then arrows",
+            ],
+            "{rows:?}"
+        );
+        let f = h.filter("own");
+        assert!(
+            f.rows().iter().filter(|r| r.group == OWN_WORKSPACE).count() >= 6,
+            "typing own lists it all"
+        );
+        for (_, what) in &rows {
+            assert!(what.chars().count() <= DESC_MAX, "{what}");
+        }
+    }
+
+    #[test]
     fn one_action_per_row() {
         let h = help();
         let row = |k: &str| {
@@ -869,7 +993,13 @@ mod tests {
             let rows: Vec<&Row> = h
                 .rows()
                 .into_iter()
-                .filter(|r| r.section == Section::Product && keys_of(r).contains(&k))
+                // The own-workspace section repeats two keys where they
+                // belong to its story; listed once elsewhere.
+                .filter(|r| {
+                    r.section == Section::Product
+                        && r.group != OWN_WORKSPACE
+                        && keys_of(r).contains(&k)
+                })
                 .collect();
             assert_eq!(rows.len(), 1, "{k}: {rows:?}");
             n += 1;

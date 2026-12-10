@@ -145,6 +145,13 @@ pub fn builtin_commands() -> CommandRegistry {
         .maxsplit(0),
     );
     // Ermine-only end.
+    // Ermine-only: the window's top without the title bar and the tab bar (`xx`), for
+    // tiling window managers and small screens; `window.hide_decoration` is the setting.
+    r.register(CommandSpec::new(
+        "window-top-toggle",
+        "Hide the title bar and the tab bar of every window together, or show them again as they were; for this run only (window.hide_decoration and tabs.show are the settings).",
+    ));
+    // Ermine-only end.
     // Ermine-only: the searchable bindings list (`<Space>?`, `F1`).
     r.register(
         CommandSpec::new(
@@ -1349,7 +1356,7 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("tab-select", "Select tab by index or url/title best match.")
-            .arg(ArgSpec::optional("index", "The [win_id/]index of the tab to focus. Or a substring in which case the closest match will be focused."))
+            .arg(ArgSpec::optional("index", "The [win_id/]index of the tab to focus. Or a substring in which case the closest match will be focused. Ermine: `name:LABEL` picks a tab by its name (tab-rename) only; a plain substring tries tab names before titles and URLs."))
             .maxsplit(0)
             .count(),
     );

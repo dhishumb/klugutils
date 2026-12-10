@@ -258,33 +258,71 @@ mode means shift and `=`.
 
 ## Working with tiles
 
-**Out of the box tatami tiles like dwm.** A workspace is a master
-window with the rest stacked beside it. A new window goes to the top of
-the stack and the master stays yours: `alt+shift+h` on a stack window
-makes it the master, `alt+←`/`→` move the split.
+### Each program in its own workspace
 
-Two other shapes are a config edit away, under `[layout]` and
-`[workspaces]`:
+This is the default (after 1.14), and the one place it is all said.
+
+- **What it does.** A new window opens on a workspace of its own on the
+  monitor it opened on, and you are taken there, so it fills the
+  screen. Its workspace is the lowest free number (`2`, `3`, … or the
+  next of `[workspaces] names`); a workspace you made or named is never
+  taken. A further window of a program already running gets one of its
+  own too. Dialogs and floating windows stay on the workspace in
+  front. With every number up to `9` taken, a new window tiles into
+  the visible workspace.
+- **Tiling is a move.** `alt+shift+m` and a workspace's name moves the
+  focused window in beside the windows there (or `⇧Enter` on it in
+  `alt+o`): it tiles as a split, and you go with it.
+- **Empty workspaces go.** When a workspace's last window closes or
+  moves away, its monitor shows another (where the window went, else
+  the one shown before, else one with windows) and the empty one is
+  gone. It stays when you made or named it, when it is in
+  `persistent`, when a rule or `app_workspaces` sends windows there,
+  when it is the monitor's only workspace, or when there is nothing
+  else to show. Nothing is renumbered: the others keep their names, and
+  `tatami workspace 3` makes `3` afresh if it is gone. While the screen
+  is locked or asleep, a desk is being restored, or the monitors have
+  just changed, nothing is switched for an emptied workspace (windows
+  come and go then without anyone asking); it goes once you leave it.
+- **A workspace to another monitor.** `alt+w` then an arrow carries
+  the workspace shown here to the monitor that way.
+- **Pin a program.** `tatami rule add zoom` (or `ctrl+p` on a window in
+  `alt+o`) sends every window of the app to one workspace named after
+  it (`zoom`), its later windows tiling in beside the first; a rule
+  wins over its own workspace. `tatami rule list` shows the rules,
+  `tatami rule remove zoom` takes one out (more under [Workspaces and
+  monitors](#workspaces-and-monitors)).
+- **Turn it off.** In `config.toml`:
+
+  ```toml
+  [workspaces]
+  new_window = "tile"          # a new window joins the visible workspace, as dwm and i3 do
+  ```
+
+  A `config.toml` written by 1.14 or before has
+  `new_window = "tile"` with the comment `# a new window joins the
+  visible workspace; "own-workspace" gives it one of its own`. That
+  line, unedited, was the default of the day rather than a choice, so
+  it is taken as today's default and the log says so (`config: …
+  taken as the default`). To keep tiling, write the line again without
+  that comment.
+
+`alt+/` and then `own` lists the same on the key help; `alt+o` is the
+map of it all.
+
+### Tiling within a workspace
+
+**A workspace tiles like dwm.** A master window with the rest stacked
+beside it. A window moved in goes to the top of the stack and the
+master stays yours: `alt+shift+h` on a stack window makes it the
+master, `alt+←`/`→` move the split.
+
+Another shape is a config edit away, under `[layout]`:
 
 ```toml
 [layout]
 default = "h_tiles"          # i3: equal columns, a new window beside the focused one
 ```
-
-```toml
-[workspaces]
-new_window = "own-workspace" # a new window gets a workspace of its own
-```
-
-With `own-workspace` a new window takes the lowest of `1`…`9` that no
-workspace is called and has nothing in it, which tatami switches to, so
-it fills the screen (a workspace you made or named is never taken). Ten
-VS Code windows land on `1`…`9` and the tenth tiles into the visible one.
-Tiling is then a deliberate act: move a window into another's workspace
-(`⇧Enter` on it in `alt+o`, then the workspace's name) and the two share
-that screen. A workspace tatami made this way is forgotten when you
-leave it empty, so its number is free again. `alt+o` is the map of it
-all.
 
 **On the laptop alone, one window each.** While the laptop's own screen
 is the only monitor, a row of tiles is too cramped to be useful, so
@@ -310,7 +348,7 @@ back: the workspaces stay as they are until you move things.
 one_window_each = "laptop"   # default; "always" on every monitor, "never" for the old way
 ```
 
-With `never`, `new_window` decides as before.
+With `never`, `new_window` decides as on any monitor.
 
 In the i3 shape, `alt+v` first makes the next window open below instead
 (`alt+b`: beside, when the container is a column); the split takes
@@ -419,7 +457,9 @@ tatami rename-monitor "Desk right" ""       # its own name back
 A workspace you made or named stays, empty or not, until you delete it
 (`kept` in the listing). One tatami made on its own (a monitor's first
 before you name it, a spread, `own-workspace`, a `tatami workspace
-<new name>` from a script) is forgotten once it is empty and not shown.
+<new name>` from a script) is forgotten once it is empty: shown, its
+monitor shows another as soon as its last window goes (see [Each
+program in its own workspace](#each-program-in-its-own-workspace)).
 
 **Switch.** By name, on the overview (`alt+o`, see [Seeing what is
 where](#seeing-what-is-where)) or in Pluck's Windows list: there are no
@@ -1041,7 +1081,7 @@ kept anyway):
 [workspaces]
 names = ["main", "side"]
 persistent = ["scratch"]
-new_window = "own-workspace" # default "tile": a new window joins the visible workspace
+new_window = "tile"          # default "own-workspace": each program in its own workspace
 one_window_each = "always"   # default "laptop": a workspace per new window, named after its app, while the laptop screen is alone; "never"
 ```
 

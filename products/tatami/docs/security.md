@@ -37,7 +37,12 @@ Only the last hour of it exists (`tatamid/src/logtrim.rs`): kept longer,
 even a log without titles is a diary of which apps were used when.
 Warning, error and panic lines stay a day, so a failure overnight, or a
 window that refused its frame during a meeting, still leaves a trace; a
-panic is logged as a stamped error line first for that reason.
+panic is logged as a stamped error line first for that reason. The
+info lines that say what happened to the desk at a lock, an unlock, a
+dock or a restore (`session:`, `screens:`, `desk`, `layout:`, `profile`,
+`restor…`) stay a day too: monitors, workspaces and counts, and for a restore the apps it
+launched or gave up on; they are what explains a desk found wrong the
+next morning.
 
 Counts, ids, kinds, bundle ids, frames, workspace names and errors.
 Never a window title (it can be a document name, a URL or a mail

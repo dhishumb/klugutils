@@ -74,6 +74,22 @@ define_class!(
             crate::shell::reopened();
         }
 
+        /// The Mac woke from sleep, its screens woke, or the session became active or was
+        /// unlocked: pump Chromium at once (`shell/watch.rs`) rather than wait for it to
+        /// ask, which after a long sleep it may not.
+        #[unsafe(method(ermineWoke:))]
+        unsafe fn woke(&self, note: &AnyObject) {
+            let name: Option<Retained<NSString>> = unsafe { msg_send![note, name] };
+            let why = match name.map(|n| n.to_string()).as_deref() {
+                Some("NSWorkspaceDidWakeNotification") => "the Mac woke from sleep",
+                Some("NSWorkspaceScreensDidWakeNotification") => "the screens woke",
+                Some("NSWorkspaceSessionDidBecomeActiveNotification") => "the session became active",
+                Some("com.apple.screenIsUnlocked") => "the screen was unlocked",
+                _ => "the system woke",
+            };
+            crate::send(crate::UserEvent::SystemWoke(why));
+        }
+
         /// Cocoa's default `terminate:` calls `exit()` without unwinding the run loop, which
         /// Chromium cannot tolerate. Route quit requests (Cmd-Q, dock menu, logout) through our
         /// own orderly shutdown instead.
@@ -129,6 +145,34 @@ pub fn install_application() {
         let _: () = msg_send![center, addObserver: &*app,
             selector: sel!(ermineWillFinishLaunching:),
             name: NSApplicationWillFinishLaunchingNotification,
+            object: std::ptr::null::<AnyObject>()];
+    }
+    observe_wake(&app);
+}
+
+/// Wake, screens wake, session active (NSWorkspace's centre) and screen unlocked (the
+/// distributed centre) call `ermineWoke:`. The names are the constants' own values.
+fn observe_wake(app: &ErmineApplication) {
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let center: *mut AnyObject = msg_send![workspace, notificationCenter];
+        for name in [
+            "NSWorkspaceDidWakeNotification",
+            "NSWorkspaceScreensDidWakeNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+        ] {
+            let name = NSString::from_str(name);
+            let _: () = msg_send![center, addObserver: app,
+                selector: sel!(ermineWoke:),
+                name: &*name,
+                object: std::ptr::null::<AnyObject>()];
+        }
+        let distributed: *mut AnyObject =
+            msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
+        let name = NSString::from_str("com.apple.screenIsUnlocked");
+        let _: () = msg_send![distributed, addObserver: app,
+            selector: sel!(ermineWoke:),
+            name: &*name,
             object: std::ptr::null::<AnyObject>()];
     }
 }

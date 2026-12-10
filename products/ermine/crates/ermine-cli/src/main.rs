@@ -11,6 +11,7 @@ use ermine_rpc::{Client, ClientError, Message};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::exit;
+use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -34,7 +35,9 @@ usage: ermine-cli [-s SOCKET] [--json] <what> ...
                              open a tab (-b: in the background; --private: a private
                              tab, which needs no URL)
   close [INDEX|id:ID]        close the current tab (or the given one)
-  focus INDEX|id:ID          focus a tab
+  focus INDEX|id:ID|name:LABEL
+                             focus a tab (name: its name, exact or the one it
+                             starts with or contains)
   eval JS                    evaluate JavaScript in the current pane, print the value
   text | html | selection    dump the current page
   get SETTING [URL]          print a setting (the value for URL with per-site overrides)
@@ -48,19 +51,32 @@ usage: ermine-cli [-s SOCKET] [--json] <what> ...
 
   -s, --socket PATH          socket (default: $ERMINE_RPC_SOCKET or the one for $ERMINE_DIR)
   --json                     print raw JSON results
+  --timeout SECS             wait at most SECS for an answer (0: no limit); default 20
+                             for eval/text/html/selection, 60 for the rest, none for
+                             ask, events and call
   -V, --version              print the client version
 
-Exit status: 0 on success, 1 when the browser reported an error, 2 on usage or connection
-errors.";
+Exit status: 0 on success, 1 when the browser reported an error (a page that did not
+answer in time included), 2 on usage or connection errors and when Ermine itself did not
+answer in time.";
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut socket: Option<PathBuf> = None;
     let mut raw = false;
+    let mut timeout: Option<u64> = None;
     while let Some(a) = args.first() {
         match a.as_str() {
             "--json" => {
                 raw = true;
+                args.remove(0);
+            }
+            "--timeout" => {
+                args.remove(0);
+                match args.first().map(|t| t.parse::<u64>()) {
+                    Some(Ok(t)) => timeout = Some(t),
+                    _ => usage_error("--timeout needs a number of seconds"),
+                }
                 args.remove(0);
             }
             "-s" | "--socket" => {
@@ -100,9 +116,25 @@ fn main() {
             exit(2);
         }
     };
-    let result = dispatch(&mut client, &what, &args[1..], raw);
+    let wait = timeout.unwrap_or_else(|| default_timeout(&what));
+    if wait > 0 {
+        let _ = client.set_timeout(Some(Duration::from_secs(wait)));
+    }
+    let result = dispatch(&mut client, &what, &args[1..], raw, wait);
     match result {
         Ok(()) => {}
+        Err(ClientError::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            eprintln!("ermine-cli: no answer from Ermine in {wait} s");
+            eprintln!(
+                "ermine-cli: if it stays like this, `ermine-cli :restart` reopens it with its tabs"
+            );
+            exit(2);
+        }
         Err(ClientError::Rpc(e)) => {
             eprintln!("ermine-cli: {}", e.message);
             if let Some(data) = &e.data {
@@ -118,6 +150,27 @@ fn main() {
             eprintln!("ermine-cli: {e}");
             exit(2);
         }
+    }
+}
+
+/// How long a request waits for its answer without `--timeout` (0: for ever): page reads
+/// wait on the page (the browser gives up after 15 s and says why), the questions and the
+/// event stream on a person or on events.
+fn default_timeout(sub: &str) -> u64 {
+    match sub {
+        "eval" | "text" | "html" | "selection" => 20,
+        "ask" | "events" | "call" => 0,
+        _ => 60,
+    }
+}
+
+/// The `timeout_ms` a page read asks the browser for: a second less than the client
+/// waits, so the browser's error (which says why) arrives first.
+fn page_timeout(wait: u64) -> Value {
+    if wait == 0 {
+        json!(600_000)
+    } else {
+        json!((wait * 1000).saturating_sub(1000).max(100))
     }
 }
 
@@ -224,6 +277,7 @@ fn dispatch(
     what: &str,
     rest: &[String],
     raw: bool,
+    wait: u64,
 ) -> Result<(), ClientError> {
     match what {
         _ if what.starts_with(':') => {
@@ -376,9 +430,15 @@ fn dispatch(
         }
         "focus" => {
             let Some(spec) = rest.first() else {
-                usage_error("focus needs a tab index or id:ID");
+                usage_error("focus needs a tab index, id:ID or name:LABEL");
             };
-            let v = client.call("tab.focus", tab_param(spec))?;
+            // `name:` only here: the other tab methods take no name.
+            let params = match spec.strip_prefix("name:") {
+                Some("") => usage_error("name: needs a tab name"),
+                Some(name) => json!({"name": name}),
+                None => tab_param(spec),
+            };
+            let v = client.call("tab.focus", params)?;
             if raw {
                 print(raw, &v);
             }
@@ -388,11 +448,17 @@ fn dispatch(
             if code.is_empty() {
                 usage_error("eval needs JavaScript");
             }
-            let v = client.call("js.eval", json!({"code": code}))?;
+            let v = client.call(
+                "js.eval",
+                json!({"code": code, "timeout_ms": page_timeout(wait)}),
+            )?;
             print(raw, &v);
         }
         "text" | "html" | "selection" => {
-            let v = client.call(&format!("page.{what}"), json!({}))?;
+            let v = client.call(
+                &format!("page.{what}"),
+                json!({"timeout_ms": page_timeout(wait)}),
+            )?;
             print(raw, &v);
         }
         "get" => {

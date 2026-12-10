@@ -226,10 +226,26 @@ pub enum Attach {
 pub enum NewWindow {
     /// Its own (lowest empty) workspace on its monitor, alone, so it fills
     /// the screen; tiling is a deliberate move into another workspace.
-    OwnWorkspace,
-    /// Into the visible workspace, as dwm and i3 do.
+    /// The default after 1.14: each program in its own workspace.
     #[default]
+    OwnWorkspace,
+    /// Into the visible workspace, as dwm and i3 do (the default up to
+    /// 1.14).
     Tile,
+}
+
+/// The `new_window` line every starter config up to 1.14.0 was written
+/// with, word for word: a file that still has it never chose `tile`, it
+/// took the default of the day, and gets today's (`Config::parse`).
+const OLD_STARTER_NEW_WINDOW: &str = "new_window = \"tile\" # a new window joins the visible workspace; \"own-workspace\" gives it one of its own";
+
+/// `text` has the old starter's `new_window` line, unedited (spacing
+/// before the comment aside).
+fn has_old_starter_new_window(text: &str) -> bool {
+    text.lines().any(|l| {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        words.join(" ") == OLD_STARTER_NEW_WINDOW
+    })
 }
 
 /// When every new tiled window gets a workspace of its own, named after
@@ -270,7 +286,7 @@ pub struct Workspaces {
     pub names: Vec<String>,
     /// Kept when empty, as a workspace you made or named is.
     pub persistent: Vec<String>,
-    /// `tile` (default) or `own-workspace`, when `one_window_each` is
+    /// `own-workspace` (default) or `tile`, when `one_window_each` is
     /// not in force.
     pub new_window: NewWindow,
     /// `laptop` (default), `always` or `never`: see [`OneWindowEach`].
@@ -501,6 +517,21 @@ impl Config {
             message: e.to_string(),
         })?;
         let mut warnings = Vec::new();
+        // The old starter's line, never edited, was the default of the
+        // day and not a choice: today's default holds, and the log says
+        // so on every load. A `tile` written any other way is a choice
+        // and is kept.
+        if cfg.workspaces.new_window == NewWindow::Tile && has_old_starter_new_window(text) {
+            cfg.workspaces.new_window = NewWindow::OwnWorkspace;
+            warnings.push(format!(
+                "{}: `new_window = \"tile\"` is the line every starter config up to 1.14 was \
+                 written with, unedited: taken as the default, which is now \"own-workspace\" \
+                 (each program in its own workspace). To keep tiling new windows into the \
+                 visible workspace, write the line again without its old comment: \
+                 new_window = \"tile\"",
+                path.display()
+            ));
+        }
         cfg.rules.retain(|r| {
             let problem = match (r.has_matcher(), r.has_effect()) {
                 (false, _) => "matches nothing (needs app, app_id, app_name_regex or title_regex)",
@@ -796,7 +827,7 @@ mod tests {
         );
         assert_eq!(cfg.layout.default, Layout::HMaster);
         assert_eq!(cfg.layout.attach, Attach::Stack);
-        assert_eq!(cfg.workspaces.new_window, NewWindow::Tile);
+        assert_eq!(cfg.workspaces.new_window, NewWindow::OwnWorkspace);
         assert_eq!(cfg.workspaces.one_window_each, OneWindowEach::Laptop);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
         assert!(
@@ -823,6 +854,35 @@ mod tests {
             cfg.profiles.auto_every(),
             None,
             "nothing kept, nothing saved"
+        );
+    }
+
+    #[test]
+    fn the_old_starter_s_new_window_line_is_the_default_and_a_chosen_tile_is_kept() {
+        // A config written from the 1.14 starter and never edited took
+        // the default of the day; it gets today's, and is told.
+        let old = "[workspaces]\nnew_window = \"tile\"          # a new window joins the visible workspace; \"own-workspace\" gives it one of its own\n";
+        let cfg = parse(old);
+        assert_eq!(cfg.workspaces.new_window, NewWindow::OwnWorkspace);
+        assert_eq!(cfg.warnings.len(), 1, "{:?}", cfg.warnings);
+        assert!(
+            cfg.warnings[0].contains("own-workspace"),
+            "{:?}",
+            cfg.warnings
+        );
+        // Written any other way, `tile` is a choice.
+        for chosen in [
+            "[workspaces]\nnew_window = \"tile\"\n",
+            "[workspaces]\nnew_window = \"tile\"   # mine\n",
+        ] {
+            let cfg = parse(chosen);
+            assert_eq!(cfg.workspaces.new_window, NewWindow::Tile, "{chosen}");
+            assert!(cfg.warnings.is_empty());
+        }
+        // No line at all (a config from before the option): the default.
+        assert_eq!(
+            parse("[workspaces]\n").workspaces.new_window,
+            NewWindow::OwnWorkspace
         );
     }
 

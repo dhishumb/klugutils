@@ -34,7 +34,15 @@ accordion_padding = 30       # how much of each hidden accordion window peeks ou
 model = "per-monitor"        # each monitor its own workspaces; "shared" = AeroSpace's one pool
 names = []                   # names for workspaces tatami makes itself, in order; then the lowest free number
 persistent = []              # names kept when empty even if tatami made them
-new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own
+# Each program in its own workspace: a new window opens on a workspace of
+# its own (the lowest free number) on the monitor it opened on, and you
+# are taken there. alt+shift+m and a workspace's name moves the window in
+# beside another (it tiles there as a split); alt+w then an arrow carries
+# the workspace shown to the monitor that way. A workspace left empty
+# goes, unless you made or named it or it is the monitor's last. "tile"
+# puts a new window into the visible workspace instead. A rule wins:
+# `tatami rule add <app>` (or app_workspaces below) pins an app to one.
+new_window = "own-workspace"
 # While the laptop's own screen is the only monitor, every new tiled window
 # opens on a workspace of its own named after its app (chrome, chrome-2)
 # and you are taken there; its last window closing takes you back. Dialogs

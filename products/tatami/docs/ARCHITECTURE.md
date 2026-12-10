@@ -160,7 +160,7 @@ tatamid (all of the above)    tatami (protocol, config)
   `tatami/src/service.rs`.
 - **tatamid**: wiring: run loop, `step()`, autosave, IPC, signals,
   config watcher, profiles and desks, the log's trim
-  (`logtrim`: an hour, warnings and errors a day). **tatami**: the CLI, `service`,
+  (`logtrim`: an hour; warnings, errors and the desk's session, desk, layout and restore lines a day). **tatami**: the CLI, `service`,
   `doctor`.
 
 ## The reactor
@@ -437,7 +437,12 @@ monitor's full frame on the desktop's Space, `AXFullScreen` false) is
 `sweep_misplaced` when a visible tile's frame covers a monitor, its
 slot is elsewhere (a slot of ours can be a whole monitor with no menu
 bar and no gaps), no button is held, and the window says it is not in
-native fullscreen. It keeps its leaf and slot; `relayout` writes it
+native fullscreen. The monitor must be the one its workspace is on (a
+tile macOS shoves onto another monitor at a dock is not its app's full
+screen), and a frame equal to an in-flight write's `before` is that
+write's stale echo, not a full screen. `app_full_calm` records whether
+it was taken up in calm (no session hold, no reassert pending). It
+keeps its leaf and slot; `relayout` writes it
 nothing while it is on the whole monitor (only back from parking does
 it get the monitor's frame again), so the other tiles keep their
 slots. A frame off the monitor clears it and lays the workspace out at
@@ -493,6 +498,17 @@ ever merges: a workspace moves between monitors whole.
   monitor; more are made by hand (`workspace-new`, `create`), named
   (`rename`), and deleted when empty (`workspace_delete` refuses one
   with windows, a restore's slot or a monitor's only workspace).
+  A shown workspace that loses its last window (closed:
+  `forget_window`; moved away: `move_node`) gives way in
+  `leave_emptied`: its monitor shows the move's target when on the
+  same monitor, else `back_and_forth`, else the first with windows, and
+  `gc` drops it. It stays when kept, `persistent`, the workspace of a
+  rule or an `app_workspaces` entry (`protected_names`, also honoured
+  by `gc`), holding a placeholder, alone on its monitor, or with
+  nothing to show instead; and nothing gives way while the session is
+  held, a restore runs or a reassert is pending, so a lock, a dock, a
+  restore or a hot swap never flaps workspaces. Names are not reused
+  or renumbered.
   `workspace next/prev` walk the monitor's workspaces only.
 - `Shared` (AeroSpace): one pool. Switching to a workspace visible
   on another monitor focuses that monitor instead of stealing it; a
@@ -548,8 +564,14 @@ workspaces back; a profile restore does.
 
 **Lock, sleep and wake** (macOS). The platform reports
 `PlatformEvent::Session`: the screen locked and unlocked
-(`com.apple.screenIsLocked` / `…Unlocked` on the distributed center),
-the Mac and its displays sleeping and waking (NSWorkspace). The reactor
+(`com.apple.screenIsLocked` / `…Unlocked`) and the screen saver
+starting and stopping (`com.apple.screensaver.didstart` / `didstop`),
+on the distributed center through `CFNotificationCenter` with
+`DeliverImmediately`, so they arrive while Tatami, an accessory app, is
+not active (a suspended delivery would hold them until it is; that this
+is what lost unlocks in the field is inferred, not proven); the Mac and
+its displays sleeping and waking, and the session switched out and in
+(fast user switching), from NSWorkspace. The reactor
 keeps one flag per source (`Away`); the first one set notes what each
 monitor shows, the monitor set and the focused window (`BeforeAway`).
 While a flag is set, and `SESSION_SETTLE` (5 s) after the last clears
@@ -572,7 +594,31 @@ hold for good: a key with actions ends the hold before it runs
 (which stops while the Mac sleeps) is taken as over, and a lock that
 old is checked on each app scan with `Platform::screen_locked` (`CGSessionCopyCurrentDictionary`'s
 `CGSSessionScreenIsLocked`); an unlock or wake never preceded by a going
-away settles all the same. X11 sends no session events.
+away settles all the same. Detection does not rest on the
+notifications: every app scan (`APP_SCAN_EVERY`, 3 s) `session_poll`
+asks `Platform::screen_locked` once, and a change from the last answer
+that no event reported is taken as the event (`Locked` / `Unlocked`,
+logged at WARN `session: the system says …`). X11 sends no session
+events.
+
+**Reassert** (`reassert`). After a session settles, after a change of
+monitors (`apply_screens`) and after a desk restore, and once more
+`REASSERT_AFTER` (3 s) later (apps move their own windows as the
+session returns), every give-up is forgotten and the desk laid out
+again: frames are read from `live_windows`, `app_full` holds are
+dropped unless taken up in calm and still on their own monitor's whole
+frame on a shown workspace, and `stubborn`, `missed`, `relay` and the
+hide count are cleared. The INFO `layout: laid out again …` line says
+how many holds were freed and kept.
+
+**A window that will not hide.** A parking write that never lands
+counts `hide_tries`; the first give-up is a WARN (`window will not
+hide`), later ones debug, and the end of the episode is an INFO with
+the count. At `HIDE_TRIES` (4) on a hidden workspace the window is
+*shelved*: minimised (INFO), and un-minimised when its workspace is
+shown (`relayout` → `unshelve`). A shelved window that says it is
+minimised and stays on screen for `HIDDEN_AFTER` sweeps is asked to
+hide again, and not minimised a second time.
 
 **Rules** place a new window (`adopt` → `classify` → `rule_for`):
 the user's `[[rules]]` first, then `[workspaces] app_workspaces` (each
@@ -658,8 +704,13 @@ and, when it differs, emits `Outcome::DeskChanged { from, saved, to,
 spread }` with the snapshot taken *before* the vanished monitor's
 workspaces were folded in; the daemon files it under `from`, and
 restores `desks/<to>` if it exists through `restore_desk(saved,
-spread)`, a restore session that launches nothing and drops unmatched
-slots at once.
+spread)`, a restore session that launches nothing. It rescans every
+app first (as a profile restore does), so windows the platform has not
+announced yet are matched now, and a slot whose app is running keeps
+its placeholder for `restore.timeout_s` (`Await::Running`); slots of
+apps not running are dropped at once. One INFO line says the desk
+change's decision (`desk change decided: …`), one the restore
+(`desk restored: …`), one its end.
 
 Fewer monitors (`[desks] fewer_monitors = "spread"`, the default):
 `sync_screens` reports each monitor that took in a workspace with tiles
@@ -691,6 +742,12 @@ workspaces do not already hold one app each, every tiled window is detached and 
 id, in order of first appearance) are re-attached one per lowest empty
 workspace, the focused window's workspace shown; `"tile"` keeps the
 fold.
+
+`new_window` defaults to `own-workspace` after 1.14. `Config::parse`
+treats the 1.14 starter's line (`new_window = "tile"` with its
+original comment, whitespace aside) as the default rather than a
+choice, and adds a config warning saying so; any other `tile` is
+kept.
 
 A restore (start-up, or `profile restore`) is a session:
 

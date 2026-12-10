@@ -385,6 +385,9 @@ fn in_a_master_layout_a_new_window_becomes_the_master() {
         c.gaps.inner = 0;
         c.gaps.outer = Outer::all(0);
         c.layout.attach = attach;
+        // Tiled into the visible workspace (each program in its own
+        // workspace, the default, would give it one of its own).
+        c.workspaces.new_window = tatami_config::NewWindow::Tile;
         let mut t = start(f, c, None);
         assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H), "a is the master");
         t.focus(h[0]);
@@ -4715,6 +4718,8 @@ fn a_parked_sibling_window_surfacing_after_our_raise_does_not_switch_workspaces(
             win("com.chrome", "a", 0.0),
             win("com.chrome", "b", 1000.0),
             win("com.other", "c", 300.0),
+            // m2's 2 keeps a window: emptied, it would give way to 5.
+            win("com.other", "d", 1300.0),
         ],
     );
     t.focus(h[1]);
@@ -5228,6 +5233,9 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     assert!(!t.r.overview);
     t.ok("workspace-new web");
     t.ok("workspace 1");
+    // `persistent`: emptied, "1" stays shown (else web would show in its
+    // place and "1" would go: `leave_emptied`).
+    t.r.cfg.workspaces.persistent = vec!["1".into()];
     t.ok("move-node-to-workspace web");
     t.ok("overview");
     let d = descs(&t.r.overview_content());
@@ -7811,4 +7819,655 @@ fn the_overview_with_five_single_window_workspaces() {
     println!("{}", text.join("\n"));
     // A header, then per workspace its line and its window's.
     assert_eq!(rows.len(), 1 + 5 * 2, "{text:#?}");
+}
+
+// ---- no window left overlapping: lock, unlock and dock with or without
+// their notifications (1.14.0 at work: none came) ---------------------------
+
+/// Every tile of a shown workspace in its slot (not held for its app's
+/// full screen), every tile of a hidden one parked.
+fn assert_in_slots(t: &mut T) {
+    let mons: Vec<Rect> = t.r.monitors.values().map(|m| m.info.frame).collect();
+    let tiles: Vec<(WindowHandle, bool, Option<Rect>, bool)> =
+        t.r.wins
+            .values()
+            .filter(|m| m.leaf.is_some() && !m.w.away())
+            .map(|m| (m.w.handle, t.r.model.is_visible(m.ws), m.slot, m.app_full))
+            .collect();
+    for (h, shown, slot, full) in tiles {
+        let at = t.frame(h);
+        if shown {
+            assert!(!full, "{h:?} held for its app's full screen at {at:?}");
+            assert_eq!(Some(at), slot, "{h:?} out of its slot");
+        } else {
+            assert!(is_parked(&at, &mons), "{h:?} hidden but at {at:?}");
+        }
+    }
+}
+
+#[test]
+fn a_lock_seen_only_by_the_poll_holds_and_puts_back_what_was_shown() {
+    // No lock notification at all: the system's word, asked on the app
+    // scan, is enough.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.google.Chrome", "page", 0.0),
+            win("com.microsoft.teams2", "chat", 400.0),
+            win("com.bruno", "api", W),
+        ],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create teams");
+    t.fake().raise(h[0]).unwrap();
+    t.pump();
+    t.settle();
+    t.fake().set_screen_locked(Some(false));
+    t.elapse(super::APP_SCAN_EVERY);
+    let log = log_of(|| {
+        t.fake().set_screen_locked(Some(true));
+        t.elapse(super::APP_SCAN_EVERY);
+        assert!(t.r.away.locked, "taken as locked");
+        assert!(t.r.session_held());
+        t.replug(Vec::new());
+        t.fake().raise(h[1]).unwrap();
+        t.pump();
+        t.settle();
+        assert_eq!(t.visible_name("m1"), "1", "no switch while locked");
+        t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+        t.fake().set_screen_locked(Some(false));
+        t.elapse(super::APP_SCAN_EVERY);
+        assert!(!t.r.away.any(), "taken as unlocked");
+        t.focus(h[1]);
+        assert_eq!(t.visible_name("m1"), "1", "no switch while settling");
+        t.elapse(super::SESSION_SETTLE);
+        t.settle();
+        t.elapse(super::REASSERT_AFTER);
+        t.settle();
+    });
+    assert!(!t.r.session_held());
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.focused(), Some(h[0]), "Chrome has the focus back");
+    assert_in_slots(&mut t);
+    for line in [
+        "session: the system says locked though no lock was reported",
+        "session: the system says unlocked though no unlock was reported",
+        "session: put back what was shown before",
+        "layout: laid out again with every give-up forgotten (the session is back)",
+        "layout: laid out again with every give-up forgotten (once more",
+    ] {
+        assert!(log.contains(line), "{line:?} not in:\n{log}");
+    }
+}
+
+#[test]
+fn an_unlock_seen_only_by_the_poll_is_taken_at_the_next_scan() {
+    use crate::platform::SessionEvent as S;
+    let (mut t, _) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    t.fake().set_screen_locked(Some(true));
+    session(&mut t, S::Locked);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(t.r.away.locked);
+    // Unlocked a moment later, and its notification never comes: not
+    // held until `LOCK_CHECK_AFTER`, taken at the next scan.
+    t.fake().set_screen_locked(Some(false));
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(!t.r.away.any(), "taken as unlocked at once");
+    // The notification late, after the poll: nothing more.
+    session(&mut t, S::Unlocked);
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!t.r.session_held());
+    // A flag that lags the notifications either way is not a lock.
+    session(&mut t, S::Locked);
+    session(&mut t, S::Unlocked);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(!t.r.away.any(), "the flag still says unlocked: no change");
+    t.fake().set_screen_locked(Some(true));
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(t.r.away.locked, "the system says locked: it is");
+    t.fake().set_screen_locked(None);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(t.r.away.locked, "a system that cannot say changes nothing");
+}
+
+#[test]
+fn the_screen_saver_and_a_switch_of_user_hold_like_a_lock() {
+    use crate::platform::SessionEvent as S;
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create b");
+    t.focus(h[0]);
+    for (go, back) in [
+        (S::SaverStarted, S::SaverStopped),
+        (S::SwitchedOut, S::SwitchedIn),
+    ] {
+        session(&mut t, go);
+        assert!(t.r.session_held(), "{go:?}");
+        t.fake().raise(h[1]).unwrap();
+        t.pump();
+        t.settle();
+        assert_eq!(t.visible_name("m1"), "1", "no switch while away");
+        session(&mut t, back);
+        assert!(!t.r.away.any());
+        t.elapse(super::SESSION_SETTLE);
+        t.settle();
+        assert!(!t.r.session_held());
+        assert_eq!(t.visible_name("m1"), "1");
+        assert_in_slots(&mut t);
+    }
+}
+
+#[test]
+fn a_window_moved_over_another_monitor_is_not_taken_for_its_app_s_full_screen() {
+    // At a dock macOS moves windows about; one it left on the whole of
+    // another monitor was taken for its app's full screen and never
+    // written again, over the tiles beneath it.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", W),
+            win("com.d", "d", W + 400.0),
+        ],
+    );
+    t.calls();
+    // c's workspace is on m2; macOS puts it over the whole of m1.
+    t.fake().app_set_frame(h[2], r(0.0, 0.0, W, H));
+    t.settle();
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(!app_full(&t, h[2]));
+    assert_in_slots(&mut t);
+}
+
+#[test]
+fn focus_and_screen_churn_with_no_session_event_ends_with_every_window_in_its_slot() {
+    // The report from work: no session event reached the reactor, focus
+    // events switched workspaces in, a window was taken for its app's
+    // full screen, and windows were left overlapping until a profile was
+    // loaded by hand.
+    let (f, h) = fake_with(
+        vec![laptop("lap", 0.0), mon("ext", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", W),
+            win("com.d", "d", W + 400.0),
+        ],
+    );
+    let mut c = cfg();
+    c.desks.fewer_monitors = tatami_config::FewerMonitors::Keep;
+    let mut t = start(f, c, None);
+    t.focus(h[3]);
+    t.ok("move-node-to-workspace --create mail");
+    t.focus(h[0]);
+    // Undocked and docked again, with macOS moving windows about and
+    // apps raising their own on the way.
+    t.fake().set_screens(vec![laptop("lap", 0.0)]);
+    t.pump();
+    t.fake().app_set_frame(h[2], r(0.0, 0.0, W, H));
+    t.pump();
+    t.elapse(super::SCREENS_SETTLE);
+    t.settle();
+    t.focus(h[3]);
+    t.fake()
+        .set_screens(vec![laptop("lap", 0.0), mon("ext", W)]);
+    t.pump();
+    t.elapse(super::SCREENS_SETTLE);
+    t.settle();
+    // While the change is still being asserted, macOS puts a over the
+    // whole laptop and b over the whole of the other monitor.
+    t.focus(h[0]);
+    t.fake().app_set_frame(h[0], r(0.0, 0.0, W, H));
+    t.settle();
+    assert!(
+        app_full(&t, h[0]),
+        "taken for now, while the change is asserted"
+    );
+    t.fake().app_set_frame(h[1], r(W, 0.0, W, H));
+    t.settle();
+    t.elapse(super::REASSERT_AFTER);
+    t.settle();
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_in_slots(&mut t);
+    assert!(
+        t.r.wins.values().all(|m| !m.app_full),
+        "nothing held for an app's full screen"
+    );
+}
+
+#[test]
+fn an_app_s_own_full_screen_taken_up_in_calm_survives_a_lock() {
+    use crate::platform::SessionEvent as S;
+    let (mut t, h) = ply_and_b();
+    enter_app_full_screen(&mut t, h[0]);
+    assert!(app_full(&t, h[0]));
+    t.calls();
+    session(&mut t, S::Locked);
+    session(&mut t, S::Unlocked);
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    t.elapse(super::REASSERT_AFTER);
+    t.settle();
+    assert!(app_full(&t, h[0]), "still Ply's own full screen");
+    assert_eq!(set_frames(&t.calls(), h[0]), vec![], "never written");
+    assert_eq!(t.frame(h[0]), FULL);
+}
+
+#[test]
+fn a_full_screen_hold_taken_up_while_settling_is_asked_again() {
+    // Taken up while macOS moved windows about, the hold is not believed:
+    // the window is laid out in its slot, and held again only if its app
+    // puts it back over the monitor.
+    use crate::platform::SessionEvent as S;
+    let (mut t, h) = ply_and_b();
+    session(&mut t, S::Locked);
+    session(&mut t, S::Unlocked);
+    t.fake().app_set_frame(h[0], FULL);
+    t.settle();
+    assert!(app_full(&t, h[0]), "held for now");
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    assert!(!app_full(&t, h[0]), "not believed");
+    assert_in_slots(&mut t);
+    // Its app puts it back, in calm: held again.
+    t.elapse(super::REASSERT_AFTER);
+    t.settle();
+    enter_app_full_screen(&mut t, h[0]);
+    assert!(app_full(&t, h[0]));
+}
+
+#[test]
+fn a_window_that_will_not_hide_is_said_once_then_minimised_and_shown_with_its_workspace() {
+    // At the dock Bruno would not hide: "window will not hide" every
+    // three seconds, in front of the workspace shown, for good.
+    let (mut t, h) = two_and_one();
+    let ws5 = t.ws_of(h[2]);
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            ignore_frames: true,
+            ..Default::default()
+        },
+    );
+    t.calls();
+    let log = log_of(|| {
+        t.ok("workspace 1");
+        for _ in 0..super::HIDE_TRIES + 1 {
+            t.elapse(super::APP_SCAN_EVERY);
+            t.settle();
+        }
+    });
+    assert_eq!(
+        log.matches("window will not hide").count(),
+        1,
+        "said once:\n{log}"
+    );
+    assert!(
+        log.contains("minimised it until its workspace is shown"),
+        "{log}"
+    );
+    assert!(t.calls().contains(&FakeCall::SetMinimized(h[2], true)));
+    assert!(t.r.wins[t.r.by_handle[&h[2]]].w.minimized);
+    assert_eq!(t.ws_of(h[2]), ws5, "still on its own workspace");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+    // No more writes to it while it is minimised.
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(set_frames(&t.calls(), h[2]), vec![]);
+    // Its workspace shown: back, a tile there.
+    let log = log_of(|| t.ok("workspace 5"));
+    assert!(t.calls().contains(&FakeCall::SetMinimized(h[2], false)));
+    assert!(!t.r.wins[t.r.by_handle[&h[2]]].w.minimized);
+    assert_eq!(t.tiles_in(ws5), [h[2]]);
+    assert!(
+        log.contains("un-minimised the window that would not hide"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_hide_refused_for_a_while_is_counted_when_it_ends() {
+    let (mut t, h) = two_and_one();
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            drop_writes: 3,
+            ..Default::default()
+        },
+    );
+    let log = log_of(|| {
+        t.ok("workspace 1");
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    });
+    assert_eq!(log.matches("window will not hide").count(), 1, "{log}");
+    assert!(log.contains("window hid after refusing to"), "{log}");
+    assert!(log.contains("tries=1"), "{log}");
+    assert!(!t.r.wins[t.r.by_handle[&h[2]]].w.minimized);
+    assert_in_slots(&mut t);
+}
+
+#[test]
+fn docking_a_laptop_in_one_window_each_restores_the_saved_desk_window_for_window() {
+    // A laptop alone, one window each, docked into a desk saved earlier:
+    // every saved window ends on its saved monitor and workspace, a
+    // window shown with no create event included (the restore asks every
+    // app first), and one whose app is running but whose window comes a
+    // little later (its slot waits for it, as a profile's does).
+    let mons = || vec![laptop("lap", 0.0), mon("e1", W), mon("e2", 2.0 * W)];
+    let (f, h) = fake_with(
+        mons(),
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", W + 100.0),
+            win("com.c", "c", W + 500.0),
+            win("com.d", "d", 2.0 * W + 100.0),
+            win("com.f", "f", 2.0 * W + 500.0),
+        ],
+    );
+    let mut t = start(f, cfg_laptop(), None);
+    t.focus(h[2]);
+    t.ok("move-node-to-workspace --create mail");
+    t.focus(h[0]);
+    let saved = t.r.snapshot();
+    let want: Vec<(String, String)> = h
+        .iter()
+        .map(|&w| {
+            let ws = t.ws_of(w);
+            (
+                t.r.mon_uuid(t.r.ws_monitor(ws)),
+                t.r.ws_name(ws).to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(want[2], ("e1".to_string(), "mail".to_string()));
+    t.r.set_desks(vec![saved.desk_info()]);
+    t.elapse(super::DESK_FILE_AFTER);
+    t.replug(vec![laptop("lap", 0.0)]);
+    assert!(t.r.one_each_on);
+    // On the laptop: d is closed, and f's app shows its window again
+    // without telling anyone.
+    let pid_d = t.r.wins[t.r.by_handle[&h[3]]].w.pid;
+    let pid_f = t.r.wins[t.r.by_handle[&h[4]]].w.pid;
+    t.fake().remove_window(h[3]);
+    t.fake().remove_window(h[4]);
+    t.settle();
+    let f2 = t
+        .fake()
+        .add_window(pid_f, "f", r(100.0, 100.0, 300.0, 300.0));
+    t.fake().take_events();
+    // Docked.
+    t.out.clear();
+    t.replug(mons());
+    assert_eq!(t.desk_change_spread(), Some(false));
+    let out = t.r.restore_desk(saved, false, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(
+        t.r.by_handle.contains_key(&f2),
+        "the unannounced window is found by the restore itself"
+    );
+    assert_eq!(t.r.ws_name(t.ws_of(f2)), want[4].1);
+    // d's window comes ten seconds later.
+    t.elapse(Duration::from_secs(10));
+    let d2 = t
+        .fake()
+        .add_window(pid_d, "d", r(100.0, 100.0, 300.0, 300.0));
+    t.settle();
+    t.elapse(super::REASSERT_AFTER);
+    t.settle();
+    let now: Vec<WindowHandle> = vec![h[0], h[1], h[2], d2, f2];
+    for (i, &w) in now.iter().enumerate() {
+        let ws = t.ws_of(w);
+        let got = (
+            t.r.mon_uuid(t.r.ws_monitor(ws)),
+            t.r.ws_name(ws).to_string(),
+        );
+        assert_eq!(got, want[i], "window {i}");
+    }
+    assert!(!t.r.one_each_on);
+    assert_eq!(t.visible_name("lap"), want[0].1);
+    assert_eq!(t.visible_name("e1"), want[1].1);
+    assert_eq!(t.visible_name("e2"), want[3].1);
+    assert!(
+        !t.calls().iter().any(|c| matches!(c, FakeCall::Launch(_))),
+        "a desk launches nothing"
+    );
+    assert_in_slots(&mut t);
+}
+
+// ---- each program in its own workspace (the default after 1.14), and
+// workspaces left empty go ----------------------------------------------------
+
+/// The shipped defaults (each program in its own workspace), with no
+/// gaps and plain tiles so frames are easy to name.
+fn cfg_default() -> Config {
+    let mut c = Config::default();
+    c.gaps.inner = 0;
+    c.gaps.outer = Outer::all(0);
+    c.layout.default = Layout::HTiles;
+    c
+}
+
+#[test]
+fn by_default_a_program_opens_on_a_workspace_of_its_own_and_moves_in_as_a_split() {
+    assert_eq!(
+        Config::default().workspaces.new_window,
+        tatami_config::NewWindow::OwnWorkspace
+    );
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_default(), None);
+    t.focus(h[0]);
+    // Launched: a workspace of its own on the monitor it opened on,
+    // shown, focused, the whole screen.
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(ws_name_of(&t, b), "2");
+    assert_eq!(t.visible_name("m1"), "2");
+    assert_eq!(t.focused(), Some(b));
+    assert_eq!(t.frame(b), r(0.0, 0.0, W, H));
+    assert!(is_parked(&t.frame(h[0]), &[FULL]), "a's workspace hidden");
+    // A further window of the running app: one of its own too (what
+    // own-workspace has always done).
+    let b2 = t.open("com.b", "b2", 100.0);
+    assert_eq!(ws_name_of(&t, b2), "3");
+    // Moved in beside b (alt+shift+m, 2): tiled there as a split, shown,
+    // and the workspace it left is gone.
+    t.ok("move-node-to-workspace 2");
+    assert_eq!(
+        t.visible_name("m1"),
+        "2",
+        "the window's new workspace shows"
+    );
+    assert!(t.r.model.find("3").is_none(), "the emptied one is gone");
+    assert_eq!(t.tiles_in(t.ws_of(b)), [b, b2]);
+    assert_eq!(t.focused(), Some(b2));
+    assert_eq!(t.frame(b), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(b2), r(500.0, 0.0, 500.0, H));
+    // b moved in beside a: 2 still has b2, so it stays and shows.
+    t.focus(b);
+    t.ok("move-node-to-workspace 1");
+    assert_eq!(t.visible_name("m1"), "2");
+    assert_eq!(t.tiles_in(t.ws_of(h[0])), [h[0], b]);
+    // b2 after it: 2 empties, 1 shows with all three, 2 is gone.
+    t.focus(b2);
+    t.ok("move-node-to-workspace 1");
+    assert_eq!(t.visible_name("m1"), "1");
+    assert!(t.r.model.find("2").is_none());
+    assert_eq!(t.tiles_in(t.ws_of(h[0])).len(), 3);
+    assert_eq!(t.focused(), Some(b2));
+    assert_in_slots(&mut t);
+}
+
+#[test]
+fn a_rule_wins_over_a_program_s_own_workspace() {
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut c = cfg_default();
+    c.workspaces.app_workspaces = vec!["zoom".into()];
+    let mut t = start(f, c, None);
+    t.focus(h[0]);
+    let z = open_app(&mut t, "us.zoom.xos", "zoom.us", "meeting");
+    assert_eq!(ws_name_of(&t, z), "zoom", "the rule's workspace");
+    assert_eq!(t.visible_name("m1"), "1", "a rule does not take you there");
+    let z2 = open_app(&mut t, "us.zoom.xos", "zoom.us", "chat");
+    assert_eq!(t.ws_of(z2), t.ws_of(z), "its next window joins it");
+    // Emptied, the rule's workspace stays for the app's next window.
+    t.fake().remove_window(z);
+    t.fake().remove_window(z2);
+    t.settle();
+    assert!(t.r.model.find("zoom").is_some());
+}
+
+#[test]
+fn closing_a_workspace_s_last_window_lets_it_go_but_never_the_monitor_s_last() {
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_default(), None);
+    t.focus(h[0]);
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(t.visible_name("m1"), "2");
+    let log = log_of(|| {
+        t.fake().remove_window(b);
+        t.settle();
+    });
+    assert_eq!(t.visible_name("m1"), "1", "back to the one shown before");
+    assert!(t.r.model.find("2").is_none());
+    assert_eq!(t.focused(), Some(h[0]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert!(
+        log.contains("workspace: its last window went; showing another and letting it go"),
+        "{log}"
+    );
+    // The monitor's only workspace stays, empty.
+    t.fake().remove_window(h[0]);
+    t.settle();
+    assert_eq!(t.visible_name("m1"), "1");
+    // A workspace made or named by hand stays too, and so does a
+    // `persistent` one: emptied, still shown.
+    let c = t.open("com.c", "c", 100.0);
+    t.ok("move-node-to-workspace --create --focus-follows-window notes");
+    assert_eq!(t.visible_name("m1"), "notes");
+    t.fake().remove_window(c);
+    t.settle();
+    assert_eq!(t.visible_name("m1"), "notes");
+    // The keys that switch by name make a gone workspace afresh.
+    t.ok("workspace 2");
+    assert_eq!(t.visible_name("m1"), "2");
+}
+
+#[test]
+fn emptied_workspaces_do_not_flap_through_a_lock_or_a_dock() {
+    use crate::platform::SessionEvent as S;
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", W + 100.0)],
+    );
+    let mut t = start(f, cfg_default(), None);
+    t.focus(h[0]);
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(t.visible_name("m1"), "3");
+    t.ok("workspace-new notes");
+    t.ok("workspace 3");
+    // Closed while the screen is locked: nothing switches until the
+    // session is back, and then nothing switches either (the put back
+    // shows what was shown); it goes when it is left.
+    session(&mut t, S::Locked);
+    t.fake().remove_window(b);
+    t.settle();
+    assert_eq!(t.visible_name("m1"), "3", "no switch while away");
+    session(&mut t, S::Unlocked);
+    t.elapse(super::SESSION_SETTLE);
+    t.settle();
+    t.elapse(super::REASSERT_AFTER);
+    t.settle();
+    assert_eq!(t.visible_name("m1"), "3");
+    t.ok("workspace 1");
+    assert!(t.r.model.find("3").is_none(), "gone once left");
+    // Undocked and docked with an empty kept workspace about: it stays,
+    // and nothing flaps.
+    t.elapse(super::DESK_FILE_AFTER);
+    t.replug(vec![mon("m1", 0.0)]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    t.elapse(super::REASSERT_AFTER);
+    t.settle();
+    assert!(t.r.model.find("notes").is_some(), "kept, empty");
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_in_slots(&mut t);
+}
+
+#[test]
+fn a_restore_with_empty_workspaces_keeps_them_while_their_windows_are_awaited() {
+    // A saved layout with an empty workspace made by hand, and one whose
+    // window has not come yet: neither goes while the restore waits, and
+    // a window closed meanwhile switches nothing.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.mail", "inbox", 300.0)],
+    );
+    let mut t = start(f, cfg_default(), None);
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create mail");
+    t.ok("workspace-new notes");
+    t.ok("workspace 1");
+    let saved = t.r.snapshot();
+    // The mail window closes; its app keeps running.
+    t.fake().remove_window(h[1]);
+    t.settle();
+    t.calls();
+    let out = t.r.restore(saved, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.r.restore.is_some(), "mail's window awaited");
+    let mail =
+        t.r.model
+            .find("mail")
+            .expect("the awaited window's workspace");
+    assert!(t.r.model.find("notes").is_some(), "the empty one kept");
+    t.ok("workspace mail");
+    t.ok("workspace 1");
+    assert_eq!(t.r.model.find("mail"), Some(mail), "a placeholder holds it");
+    // A window closed while the restore runs switches nothing.
+    let b = t.open("com.b", "b", 100.0);
+    let shown = t.visible_name("m1");
+    t.fake().remove_window(b);
+    t.settle();
+    assert_eq!(t.visible_name("m1"), shown);
+    // The inbox comes back: into its slot.
+    let pid =
+        t.r.apps
+            .iter()
+            .find_map(|(&p, a)| (a.info.bundle_id.as_deref() == Some("com.mail")).then_some(p));
+    let inbox = t
+        .fake()
+        .add_window(pid.unwrap(), "inbox", r(100.0, 100.0, 300.0, 300.0));
+    t.settle();
+    assert_eq!(t.ws_of(inbox), mail);
+}
+
+#[test]
+fn a_window_moved_out_of_its_own_workspace_is_followed_there_not_to_the_one_before() {
+    // Shown before was 1; the window went into 2. Showing 1 would leave
+    // the window just moved out of sight.
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_default(), None);
+    t.focus(h[0]);
+    let b = t.open("com.b", "b", 100.0);
+    let c = t.open("com.c", "c", 100.0);
+    assert_eq!(ws_name_of(&t, b), "2");
+    assert_eq!(ws_name_of(&t, c), "3");
+    t.ok("workspace 1");
+    t.ok("workspace 3");
+    t.ok("move-node-to-workspace 2");
+    assert_eq!(t.visible_name("m1"), "2");
+    assert_eq!(t.tiles_in(t.ws_of(b)), [b, c]);
+    assert_eq!(t.focused(), Some(c));
+    assert!(t.r.model.find("3").is_none());
 }

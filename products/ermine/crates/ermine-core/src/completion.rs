@@ -34,6 +34,8 @@ pub struct TabEntry {
     pub panes: Vec<(String, String)>,
     /// Index into `panes` of the focused pane.
     pub focused: usize,
+    /// The tab's own name (`tab-rename`), if it has one.
+    pub name: Option<String>,
 }
 
 /// Live data the completion draws from.
@@ -294,6 +296,12 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
             .unwrap_or_default(),
         ("bind", 1) => vec![commands(s)],
         ("help", 0) => vec![help_pages(), commands(s)],
+        // `tab-select name:` (`gn`): tabs by their names, named ones first, no panes; what
+        // is typed after `name:` filters them.
+        ("tab-select", 0) if partial.starts_with(crate::panes::NAME_PREFIX) => {
+            let typed = partial[crate::panes::NAME_PREFIX.len()..].to_string();
+            return (prefix, typed, tab_names(s));
+        }
         ("tab-select", 0) => vec![tabs(s, true)],
         ("tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s, false)],
         ("open" | "tab-clone", 0) => vec![urls(s), quickmarks(s), bookmarks(s), history(s)],
@@ -453,6 +461,37 @@ fn tabs(s: &Sources, panes: bool) -> Category {
         name: "Tabs".into(),
         items,
     }
+}
+
+/// The tabs for `tab-select name:`: the named ones (inserting `name:NAME`), then the
+/// others (inserting their index), each tab once.
+fn tab_names(s: &Sources) -> Vec<Category> {
+    let (mut named, mut other) = (Vec::new(), Vec::new());
+    for (i, tab) in s.tabs.iter().enumerate() {
+        match &tab.name {
+            Some(name) => named.push(Item {
+                text: format!("{}{name}", crate::panes::NAME_PREFIX),
+                desc: format!(
+                    "{} · {}",
+                    i + 1,
+                    tab.panes.get(tab.focused).map_or("", |p| &p.0)
+                ),
+                extra: tab.url.clone(),
+            }),
+            None => other.push(Item {
+                text: (i + 1).to_string(),
+                desc: tab.title.clone(),
+                extra: tab.url.clone(),
+            }),
+        }
+    }
+    [("Named tabs", named), ("Other tabs", other)]
+        .into_iter()
+        .map(|(name, items)| Category {
+            name: name.into(),
+            items,
+        })
+        .collect()
 }
 
 fn urls(s: &Sources) -> Category {
@@ -800,7 +839,50 @@ mod tests {
             url: url.into(),
             panes: vec![(title.into(), url.into())],
             focused: 0,
+            name: None,
         }
+    }
+
+    #[test]
+    fn tab_select_by_name_lists_named_tabs_first() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let named = |name: &str, title: &str, url: &str| TabEntry {
+            name: Some(name.into()),
+            title: name.into(),
+            ..single(title, url)
+        };
+        let tabs = vec![
+            single("Example Domain", "https://example.com/"),
+            named("work", "Jira", "https://jira.example/"),
+            single("Rust", "https://rust-lang.org/"),
+            named("my mail", "Inbox", "https://mail.example/"),
+        ];
+        let c = Completion::for_text("tab-select name:", &sources(&reg, &cfg, &tabs));
+        let rows: Vec<(&str, &str)> = c
+            .categories
+            .iter()
+            .flat_map(|c| c.items.iter().map(|i| (i.text.as_str(), i.desc.as_str())))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("name:work", "2 · Jira"),
+                ("name:my mail", "4 · Inbox"),
+                ("1", "Example Domain"),
+                ("3", "Rust"),
+            ]
+        );
+        assert_eq!(c.categories[0].name, "Named tabs");
+        // What follows `name:` filters; choosing a name inserts it (quoted with a space).
+        let mut c = Completion::for_text("tab-select name:my", &sources(&reg, &cfg, &tabs));
+        assert_eq!(c.len(), 1);
+        c.focus(Focus::Next);
+        assert_eq!(c.text(), "tab-select \"name:my mail\"");
+        // A title of an unnamed tab still finds it, by index.
+        let mut c = Completion::for_text("tab-select name:rust", &sources(&reg, &cfg, &tabs));
+        c.focus(Focus::Next);
+        assert_eq!(c.text(), "tab-select 3");
     }
 
     #[test]
@@ -817,6 +899,7 @@ mod tests {
                     ("Docs".into(), "https://docs.rs/".into()),
                 ],
                 focused: 1,
+                name: None,
             },
         ];
         let c = Completion::for_text("tab-select ", &sources(&reg, &cfg, &tabs));

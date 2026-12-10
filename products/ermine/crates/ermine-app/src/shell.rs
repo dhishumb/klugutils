@@ -54,6 +54,7 @@ mod serp;
 mod spawn;
 mod urlmarks;
 mod viewer;
+mod watch;
 mod windows;
 mod world;
 use ermine_core::panes::{Layout, NewPosition, Removed};
@@ -106,6 +107,12 @@ struct Stats {
     redraws: u32,
     /// CEF events handled (each one syncs the chrome).
     events: u32,
+    /// Pumps the pump watch forced; pumps at a deadline CEF gave (past the heartbeat).
+    forced: u32,
+    deadline: u32,
+    /// CEF's pump requests, and those with a delay.
+    requests: u32,
+    delayed: u32,
     since: Instant,
 }
 
@@ -115,6 +122,10 @@ impl Default for Stats {
             pumps: 0,
             redraws: 0,
             events: 0,
+            forced: 0,
+            deadline: 0,
+            requests: 0,
+            delayed: 0,
             since: Instant::now(),
         }
     }
@@ -128,13 +139,18 @@ impl Stats {
             let (output, input) = egui();
             tracing::debug!(
                 target: "ermine_perf",
-                "last {:.1}s: {} cef pumps, {} redraws, {} browser events, egui asked {} + {}",
+                "last {:.1}s: {} cef pumps, {} redraws, {} browser events, egui asked {} + {}; \
+                 pumps forced {}, at CEF's deadline {}; CEF asked {} times ({} with a delay)",
                 elapsed.as_secs_f32(),
                 self.pumps,
                 self.redraws,
                 self.events,
                 output,
-                input
+                input,
+                self.forced,
+                self.deadline,
+                self.requests,
+                self.delayed,
             );
             *self = Self::default();
         }
@@ -161,6 +177,13 @@ pub enum BrowserEvent {
     Loading {
         id: i32,
         is_loading: bool,
+    },
+    /// A main-frame load failed (CEF's `on_load_error`, not `ERR_ABORTED`).
+    LoadError {
+        id: i32,
+        code: i32,
+        text: String,
+        url: String,
     },
     /// Something worth showing in the statusbar (auth events, diagnostics).
     Message(String),
@@ -191,6 +214,7 @@ impl BrowserEvent {
             | BrowserEvent::Url { id, .. }
             | BrowserEvent::Loading { id, .. }
             | BrowserEvent::JsResult { id, .. }
+            | BrowserEvent::LoadError { id, .. }
             | BrowserEvent::Find { id, .. } => Some(*id),
             BrowserEvent::Message(_) => None,
         }
@@ -264,14 +288,20 @@ fn drain_deferred() {
 }
 
 /// Run CEF's pending work with no shell borrow held, so callbacks may use the shell.
-fn pump() {
-    tracing::trace!("pump");
+/// `forced`: the pump watch's own pump (a safety pump, a rescue's heartbeat), not one CEF
+/// asked for (`watch.rs`).
+fn pump(forced: bool) {
+    tracing::trace!(forced, "pump");
     let started = Instant::now();
+    watch::set_pump_forced(forced);
+    crate::hang::pump_started();
     do_message_loop_work();
+    crate::hang::pump_ended();
+    watch::set_pump_forced(false);
     let took = started.elapsed();
     #[cfg(target_os = "linux")]
     glib_pump::iterate();
-    with_shell(|s| s.after_pump(took));
+    with_shell(|s| s.after_pump(took, forced));
     drain_deferred();
 }
 
@@ -280,14 +310,14 @@ fn after(event_loop: &ActiveEventLoop) {
     with_shell(|s| s.push_page_theme());
     // Windows asked for by commands are created here, where the event loop is at hand.
     let pending = with_shell(|s| s.take_pending_windows()).unwrap_or_default();
-    // `window.hide_decoration`: no title bar or frame (new windows).
-    let decorated =
-        !with_shell(|s| s.core.config.get_bool("window.hide_decoration")).unwrap_or(false);
+    // `window.hide_decoration` or `window-top-toggle`: no title bar or frame.
+    let decorated = with_shell(|s| s.decorated()).unwrap_or(true);
     let fullscreen = with_shell(|s| s.core.config.get_bool("window.fullscreen")).unwrap_or(false);
     for p in pending {
         let mut attrs = Window::default_attributes()
             .with_title("Ermine")
             .with_decorations(decorated)
+            .with_visible(!crate::test_invisible())
             .with_active(!crate::test_background())
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
             .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
@@ -310,19 +340,42 @@ fn after(event_loop: &ActiveEventLoop) {
             Err(e) => tracing::error!("creating a window failed: {e}"),
         }
     }
-    let (exit, pump_now, next) = with_shell(|s| {
-        let pump_now = s.next_cef_work.is_some_and(|t| t <= Instant::now());
-        (s.should_exit, pump_now, s.next_cef_work)
+    crate::hang::beat();
+    // A pump is due for the heartbeat, for CEF's own deadline, or for the pump watch (a
+    // safety pump). It is forced when CEF did not ask for it (`watch.rs`).
+    let (exit, pump_now, forced, next) = with_shell(|s| {
+        let now = Instant::now();
+        s.watch_tick(now);
+        let beat = s.next_cef_work.is_some_and(|t| t <= now);
+        let due = s.cef_deadline_due(now);
+        let asked = due || (beat && !s.watch.heartbeat_forced);
+        let safety = std::mem::take(&mut s.watch.pump_now);
+        if due && !beat {
+            s.stats.deadline += 1;
+        } else if !asked && (beat || safety) {
+            s.stats.forced += 1;
+        }
+        (
+            s.should_exit,
+            beat || asked || safety,
+            !asked,
+            s.next_cef_work,
+        )
     })
-    .unwrap_or((true, false, None));
+    .unwrap_or((true, false, false, None));
     if exit {
         event_loop.exit();
         return;
     }
     if pump_now {
-        pump();
+        pump(forced);
     }
-    let next = with_shell(|s| s.next_wakeup()).flatten().or(next);
+    let next = with_shell(|s| {
+        s.watch_after_loop();
+        s.next_wakeup()
+    })
+    .flatten()
+    .or(next);
     match next {
         Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
         None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -348,7 +401,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let pump_now = with_shell(|s| s.user_event(event)).unwrap_or(false);
         if pump_now {
-            pump();
+            pump(false);
         }
         drain_deferred();
         after(event_loop);
@@ -628,6 +681,15 @@ struct PendingPopup {
 /// What `eval_js_result` calls with the value of the expression.
 type JsCallback = Box<dyn FnOnce(&mut Shell, Result<serde_json::Value, String>)>;
 
+/// A DevTools call waiting for its answer (`Shell::pending_js`): the browser it went to
+/// (failed when it closes: `fail_pending_js`), when it was sent (failed after
+/// `watch::JS_TIMEOUT`), and who waits.
+struct PendingJs {
+    browser: i32,
+    since: Instant,
+    callback: JsCallback,
+}
+
 /// CEF callback objects are thread-safe by contract (`cont`/`cancel` may be called from any
 /// thread) but hold raw pointers; this lets a prompt raised on CEF's IO thread carry its
 /// callback to the main thread.
@@ -809,6 +871,15 @@ pub struct Shell {
     cef_ready: bool,
     next_cef_work: Option<Instant>,
     cef_active_until: Instant,
+    /// The pump watch: safety pumps, engine probes, stall reports, the crash-recovery
+    /// session (`watch.rs`).
+    watch: watch::PumpWatch,
+    /// Renderers CEF reported unresponsive, by browser id, with the callback that waits or
+    /// ends them (`renderer_unresponsive`).
+    unresponsive: HashMap<i32, UnresponsiveProcessCallback>,
+    /// `window-top-toggle` hid the title bar and the tab bar: the `tabs.show` override
+    /// (`:set -t`) it replaced, to put back.
+    top_hidden: Option<Option<Value>>,
     stats: Stats,
     pub state: ui::ChromeState,
     quitting: bool,
@@ -908,7 +979,7 @@ pub struct Shell {
     word_hinter: Option<(String, WordHinter)>,
     /// DevTools calls waiting for their result, by message id, with the browser they went
     /// to (failed when it closes: `fail_pending_js`).
-    pending_js: HashMap<i32, (i32, JsCallback)>,
+    pending_js: HashMap<i32, PendingJs>,
     next_js_id: i32,
     /// Ermine's world asked for in a document, with the calls that wait for it
     /// (`world.rs`).
@@ -981,6 +1052,9 @@ impl Shell {
             cef_ready: false,
             next_cef_work: None,
             cef_active_until: Instant::now(),
+            watch: Default::default(),
+            unresponsive: HashMap::new(),
+            top_hidden: None,
             stats: Stats::default(),
             state: ui::ChromeState::default(),
             quitting: false,
@@ -1060,10 +1134,11 @@ impl Shell {
 
     // --- event loop plumbing -------------------------------------------------------------
 
-    /// After a CEF pump that took `took`.
-    fn after_pump(&mut self, took: Duration) {
+    /// After a CEF pump that took `took` (`forced`: the pump watch's own).
+    fn after_pump(&mut self, took: Duration, forced: bool) {
         self.next_cef_work = None;
         self.stats.pumps += 1;
+        self.watch_pumped(forced);
         self.report_stats();
         // A pump that ran for longer than a heartbeat found work, and CEF does not ask
         // again for work it already has queued: without this, a pump busy past the active
@@ -1107,6 +1182,7 @@ impl Shell {
             self.retention_deadline(),
             self.safety_deadline(),
             self.hidden_deadline(),
+            self.watch_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1174,6 +1250,14 @@ impl Shell {
         let mut pump_now = false;
         match event {
             UserEvent::CefWork { delay_ms } => {
+                // Counted by the pump watch; dropped by its test knob.
+                if !self.watch_request(delay_ms) {
+                    return false;
+                }
+                self.stats.requests += 1;
+                if delay_ms > 0 {
+                    self.stats.delayed += 1;
+                }
                 self.cef_active_until = Instant::now() + CEF_ACTIVE_WINDOW;
                 if delay_ms <= 0 {
                     pump_now = true;
@@ -1183,6 +1267,14 @@ impl Shell {
             }
             UserEvent::CefReady => {
                 self.cef_ready = true;
+                if let Some(after) = watch::drop_cef_work_after() {
+                    tracing::warn!(
+                        target: crate::NOTICE,
+                        "ERMINE_TEST_DROP_CEF_WORK: CEF's pump requests are dropped from {} ms on",
+                        after.as_millis()
+                    );
+                    self.watch.drop_from = Some(Instant::now() + after);
+                }
                 crate::startup::reached(crate::startup::Stage::CefReady);
                 discard::watch_memory_pressure();
                 // The sandbox verdict once the first renderer runs (`hardening.rs`).
@@ -1221,6 +1313,7 @@ impl Shell {
             }
             UserEvent::Quit => self.quit(),
             UserEvent::Wake => {}
+            UserEvent::SystemWoke(why) => self.system_woke(why),
             UserEvent::Prompt(prompt) => self.ask(prompt),
             UserEvent::Call(call) => (call.0)(self),
             UserEvent::HistoryLoaded(entries) => {
@@ -1250,6 +1343,15 @@ impl Shell {
     /// A CEF browser event, with the owning window swapped in.
     fn browser_event(&mut self, ev: BrowserEvent) {
         self.stats.events += 1;
+        let ends_navigation = matches!(
+            ev,
+            BrowserEvent::Url { .. }
+                | BrowserEvent::Loading { .. }
+                | BrowserEvent::Title { .. }
+                | BrowserEvent::Closed { .. }
+                | BrowserEvent::LoadError { .. }
+        );
+        self.watch_progress(ev.browser_id(), ends_navigation);
         tracing::trace!(target: "ermine_perf", "browser event {}", {
             // The kind only: a title, a URL or a DevTools answer (what a page's form held)
             // stays out of the log.
@@ -1362,6 +1464,23 @@ impl Shell {
                             self.process_mode_events();
                         }
                     }
+                    BrowserEvent::LoadError {
+                        id,
+                        code,
+                        text,
+                        url,
+                    } => {
+                        // Kept a day (errors), the address without its path or query.
+                        let place = self
+                            .locate(id)
+                            .map_or("a hidden page".to_string(), |(t, _)| {
+                                format!("tab {}", t + 1)
+                            });
+                        tracing::error!(
+                            "load failed in {place}: {text} ({code}) for {}",
+                            ermine_core::redact::url(&url)
+                        );
+                    }
                     BrowserEvent::Message(m) => {
                         tracing::info!("{m}");
                         self.state.message = Some(m);
@@ -1409,8 +1528,8 @@ impl Shell {
             ermine_core::hidden::first_window(self.hidden.is_hidden(), crate::test_background());
         let attrs = Window::default_attributes()
             .with_title("Ermine")
-            .with_decorations(!self.core.config.get_bool("window.hide_decoration"))
-            .with_visible(plan.visible)
+            .with_decorations(self.decorated())
+            .with_visible(plan.visible && !crate::test_invisible())
             .with_active(plan.active)
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
             .with_fullscreen(
@@ -1670,6 +1789,28 @@ impl Shell {
             self.run_command_line(&cmd[1..], None);
             restored = !self.tabs.is_empty();
         }
+        // The previous run ended without quitting (killed, crashed, the machine went
+        // down): its tabs come back from the crash-recovery session (`watch.rs`), whatever
+        // else this start was asked to open, which opens after them. Not after `:restart`
+        // or an upgrade (their session came first) and never after a clean quit, which
+        // leaves no such session.
+        let crashed = (!restored).then(|| self.crash_waiting()).flatten();
+        let restored = restored
+            || crashed.as_ref().is_some_and(|s| {
+                let n = s.tabs.len() + s.windows.iter().map(|w| w.tabs.len()).sum::<usize>();
+                let ok = self.load_session_tabs(s, true);
+                if ok {
+                    tracing::error!(
+                        tabs = n,
+                        "the last run did not quit cleanly; its tabs were restored"
+                    );
+                    self.core.config_warnings.push(format!(
+                        "Ermine did not quit cleanly last time; its {n} tab{} are back",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+                ok
+            });
         // auto_save.session: restore what was open when Ermine last quit. A promoted
         // hidden start restores it whatever it is then asked to open, which opens after it
         // as in a running Ermine.
@@ -1797,6 +1938,7 @@ impl Shell {
             return None;
         };
         let id = browser.identifier();
+        self.watch_navigation(id);
         let is_private = private.is_some();
         tracing::info!(id, url, visible, private = is_private, elapsed = ?self.started.elapsed(), "pane opened");
         let mut pane = self.wrap_pane(browser, url, visible);
@@ -2497,6 +2639,9 @@ impl Shell {
     fn navigate(&mut self, url: &str) {
         if let Some(frame) = self.frame() {
             frame.load_url(Some(&CefString::from(url)));
+            if let Some(id) = self.current_id() {
+                self.watch_navigation(id);
+            }
         }
     }
 
@@ -2652,7 +2797,22 @@ impl Shell {
         if host.send_dev_tools_message(Some(&bytes)) == 0 {
             return callback(self, Err("DevTools rejected the message".into()));
         }
-        self.pending_js.insert(id, (tab_id, Box::new(callback)));
+        self.add_pending_js(id, tab_id, Box::new(callback));
+    }
+
+    /// Wait for the answer to DevTools message `id` sent to browser `browser`: at most
+    /// `watch::JS_TIMEOUT`, among at most `watch::JS_MAX_PENDING`.
+    fn add_pending_js(&mut self, id: i32, browser: i32, callback: JsCallback) {
+        self.bound_pending_js();
+        self.watch_soon();
+        self.pending_js.insert(
+            id,
+            PendingJs {
+                browser,
+                since: Instant::now(),
+                callback,
+            },
+        );
     }
 
     /// Fail the DevTools calls still waiting on browser `id`, which closed: its observer is
@@ -2661,19 +2821,19 @@ impl Shell {
         let mut ids: Vec<i32> = self
             .pending_js
             .iter()
-            .filter(|(_, (browser, _))| *browser == id)
+            .filter(|(_, p)| p.browser == id)
             .map(|(&m, _)| m)
             .collect();
         ids.sort_unstable();
         for m in ids {
-            if let Some((_, callback)) = self.pending_js.remove(&m) {
-                callback(self, Err("the pane closed".into()));
+            if let Some(p) = self.pending_js.remove(&m) {
+                (p.callback)(self, Err("the pane closed".into()));
             }
         }
     }
 
     fn js_result(&mut self, _browser: i32, message_id: i32, success: bool, result: &str) {
-        let Some((_, callback)) = self.pending_js.remove(&message_id) else {
+        let Some(PendingJs { callback, .. }) = self.pending_js.remove(&message_id) else {
             return;
         };
         let parsed: Result<serde_json::Value, String> =
@@ -2829,6 +2989,8 @@ impl Shell {
         // shutdown); on a busy machine they get no CPU unless boosted.
         crate::qos::quitting();
         self.quit_deadline = Some(Instant::now() + Duration::from_secs(3));
+        // A clean quit leaves no crash-recovery session (written by the pump watch).
+        self.crash_clear();
         self.rpc_emit("quit", serde_json::json!({}));
         crate::rpc::shutdown();
         crate::cookies::prune();
@@ -4123,6 +4285,7 @@ impl Shell {
                 self.cmd_insert_text(&text);
             }
             "focus-input" => self.cmd_focus_input(),
+            "window-top-toggle" => self.window_top_toggle(),
             "link-select" => self.cmd_link_select(args.pos(0), count.unwrap_or(1)),
             "link-follow" => self.cmd_link_follow(),
             "frame-focus" => self.cmd_frame_focus(args.pos(0), count.unwrap_or(1)),
@@ -4216,8 +4379,38 @@ impl Shell {
             "stack-next" | "stack-prev" => self.tab_focus_stack(index == "stack-next"),
             _ => match index.parse::<i64>() {
                 Ok(i) => self.tab_focus_index(i),
-                Err(_) => self.error(format!("Invalid tab index: {index}")),
+                // Since 3.13 a tab's name too (`tab-rename`), with or without `name:`.
+                Err(_) => {
+                    let name = index
+                        .strip_prefix(ermine_core::panes::NAME_PREFIX)
+                        .unwrap_or(&index);
+                    match self.tab_by_name(name) {
+                        Ok(Some(t)) => self.switch_to(t),
+                        Ok(None) => self.error(format!("Invalid tab index: {index}")),
+                        Err(e) => self.error(e),
+                    }
+                }
             },
+        }
+    }
+
+    /// The tab named `needle` (`ermine_core::panes::match_name`: exact, any case, the
+    /// start, then a part of a name): `Ok(None)` when no name matches, an error naming
+    /// the candidates when several match equally well.
+    fn tab_by_name(&self, needle: &str) -> Result<Option<usize>, String> {
+        use ermine_core::panes::{NameMatch, match_name};
+        let names: Vec<Option<&str>> = self.tabs.iter().map(|t| t.name()).collect();
+        match match_name(&names, needle) {
+            NameMatch::One(t) => Ok(Some(t)),
+            NameMatch::None => Ok(None),
+            NameMatch::Several(ts) => Err(format!(
+                "Several tabs are named like '{}': {}",
+                needle.trim(),
+                ts.iter()
+                    .map(|&t| format!("{} ({})", names[t].unwrap_or_default(), t + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
         }
     }
 
@@ -4232,8 +4425,9 @@ impl Shell {
     }
 
     /// `tab-select`: an index, `TAB.PANE` (a tab and one of its panes, as the completion
-    /// lists them), or a substring of a pane's title or URL: the first pane that matches is
-    /// focused, with its tab.
+    /// lists them), `name:LABEL` (a tab's name only), or else a tab's name (exact, any
+    /// case, the start, a part; one tab only) and then a substring of a pane's title or
+    /// URL: the first pane that matches is focused, with its tab.
     fn tab_select(&mut self, index: Option<&str>, count: Option<usize>) {
         if let Some(c) = count {
             return self.tab_focus_index(c as i64);
@@ -4255,6 +4449,18 @@ impl Shell {
                 return self.error(format!("Tab {tab} has no pane {pane}!"));
             }
             return self.select_pane(t, pane - 1);
+        }
+        if let Some(name) = needle.strip_prefix(ermine_core::panes::NAME_PREFIX) {
+            return match self.tab_by_name(name) {
+                Ok(Some(t)) => self.switch_to(t),
+                Ok(None) => self.error(format!("No tab named '{}'!", name.trim())),
+                Err(e) => self.error(e),
+            };
+        }
+        // A name picks its tab before titles and addresses are searched; names that
+        // match equally well leave it to them.
+        if let Ok(Some(t)) = self.tab_by_name(needle) {
+            return self.switch_to(t);
         }
         let needle = needle.to_lowercase();
         let found = self.tabs.iter().enumerate().find_map(|(t, tab)| {
@@ -4794,6 +5000,7 @@ impl Shell {
                 let p = t.focused_pane();
                 TabEntry {
                     title: t.name().unwrap_or(&p.title).to_string(),
+                    name: t.name().map(str::to_string),
                     url: p.url.clone(),
                     panes: t
                         .panes()
@@ -5199,6 +5406,7 @@ impl Shell {
         // their layout.
         self.for_each_window(|s| {
             s.update_tabbar();
+            s.sync_decorations();
             s.relayout();
             s.sync_chrome();
             s.request_redraw();
@@ -6032,6 +6240,31 @@ wrap_load_handler! {
                 call_on_main(move |s| s.retention_frame(id, &url));
             }
         }
+
+        /// A main-frame load failed: logged at a level the log keeps a day (the pump
+        /// watch counts it as the engine answering the navigation). `ERR_ABORTED` is a
+        /// navigation replaced by another, a download or a blocked request: not logged.
+        fn on_load_error(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            let id = browser_id(browser);
+            let code = error_code.get_raw();
+            let main = frame.is_some_and(|f| f.is_main() != 0);
+            if !main || code == -3 {
+                return;
+            }
+            send(UserEvent::Browser(BrowserEvent::LoadError {
+                id,
+                code,
+                text: cef_str(error_text),
+                url: cef_str(failed_url),
+            }));
+        }
     }
 }
 
@@ -6187,6 +6420,29 @@ wrap_request_handler! {
             tracing::debug!(url, background, gesture, "open url from tab");
             shell_call(move |s| s.popup_requested(opener, url, background, gesture));
             1
+        }
+
+        /// A tab's renderer stopped answering (Chromium's hang timer, about 15 s): the
+        /// user chooses between waiting and ending it (`renderer_unresponsive`).
+        fn on_render_process_unresponsive(
+            &self,
+            browser: Option<&mut Browser>,
+            callback: Option<&mut UnresponsiveProcessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let id = browser_id(browser);
+            let Some(cb) = callback else { return 0 };
+            let cb = cb.clone();
+            shell_call(move |s| {
+                s.with_browser_window(Some(id), |s| s.renderer_unresponsive(id, cb));
+            });
+            1
+        }
+
+        fn on_render_process_responsive(&self, browser: Option<&mut Browser>) {
+            let id = browser_id(browser);
+            shell_call(move |s| {
+                s.with_browser_window(Some(id), |s| s.renderer_responsive(id));
+            });
         }
 
         /// A tab's renderer died (crash, kill, OOM): reload it and tell the user.

@@ -301,7 +301,7 @@ impl Shell {
             return;
         }
         let callback: JsCallback = Box::new(move |s: &mut Shell, r| s.serp_read(id, r));
-        self.pending_js.insert(message, (browser_id, callback));
+        self.add_pending_js(message, browser_id, callback);
     }
 
     /// A reading of search `id`'s page came back.

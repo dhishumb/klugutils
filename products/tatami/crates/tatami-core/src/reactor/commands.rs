@@ -792,6 +792,10 @@ impl<P: Platform> Reactor<P> {
                 None => self.focus_ws(from),
             }
         }
+        // Left empty and still shown: the window's new workspace shows
+        // in its place when it is on the same monitor (the window and
+        // the eyes stay together), and the emptied one goes.
+        self.leave_emptied(from, was_focused && !follow, (fm == tm).then_some(to));
         self.dirty = true;
         self.gc();
         ok()

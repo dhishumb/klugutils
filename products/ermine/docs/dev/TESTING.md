@@ -158,6 +158,39 @@ tar --exclude ./target --exclude ./bundle -cf - . | ssh megabox 'mkdir -p ~/ermi
 ssh megabox 'cd ~/ermine && cargo xtask bundle && SMOKE_DISPLAY=:98 tests/smoke.sh'
 ```
 
+## The stall test and the soak: `tests/stall.py`, `tests/soak.py`
+
+Since 3.13 (the pump watch, `docs/dev/ARCHITECTURE.md` "Pump scheduling"). Both start the
+debug bundle with a scratch `ERMINE_DIR` under `target/`, a scratch store key
+(`ERMINE_TEST_KEY`), Chromium's mock keychain (`ERMINE_TEST_BACKGROUND=1`) and no window
+on screen (`ERMINE_TEST_INVISIBLE=1`: windows are created and never shown, and RPC does
+not raise them), against `tools/testpages/serve.py` on 127.0.0.1, drive it with the
+bundled `ermine-cli`, end it with `:quit`, and fail if any process of the scratch
+directory is left (`pgrep -f DIR`).
+
+```sh
+cargo xtask bundle
+python3 -I tests/stall.py            # inject control crash restart misc; about 2 minutes
+python3 -I tests/soak.py --minutes 15 --tabs 8 --every 45
+```
+
+`stall.py` cases: `inject` drops every pump request CEF makes from 2 s after Chromium is
+ready (`ERMINE_TEST_DROP_CEF_WORK=2000`, debug builds), as a lost request would, and needs
+a page opened then to load within 10 s, `eval` to answer, and the watch's kept `ERROR`
+line ("Chromium had work waiting ... and asked for no pump") in the log. `control` is the
+same fault with `ERMINE_TEST_NO_RESCUE=1` (the watch probes and reports but neither
+pumps nor rescues): the page must not load, `eval` must fail with the timeout error in
+bounded time, and the log must say the engine is not answering; it shows that `inject`
+passes because of the watch. `crash` kills a run with two named tabs (SIGKILL) after the
+crash-recovery session was written and needs the next start to restore both tabs and
+their names, then the name lookups (`tab.focus` `name`, `:tab-select name:`, `ermine-cli
+focus name:`), and after a clean quit a start that restores nothing. `restart` is
+`:restart` during the control's stall: the old process must end and a new one come up
+with the tabs. `misc`: `window-top-toggle` and `tabs.show`, `window.hide_decoration` at
+runtime, a failed load's log line. `soak.py` keeps `--tabs` idle tabs and every `--every`
+seconds opens a page that must load within 10 s and answer `eval` within 20 s, then
+prints the watch's log lines and the main process's CPU time.
+
 ## Fuzzing
 
 `fuzz/` holds cargo-fuzz (libFuzzer) targets for the parsers that read what a user may
