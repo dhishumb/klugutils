@@ -32,7 +32,7 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, 0)
              ON CONFLICT(name) DO UPDATE SET env = excluded.env, mode = excluded.mode,
                                             apps_json = excluded.apps_json, is_default = 0",
-            params![name, p.env.as_str(), p.mode.to_string(), apps, now()],
+            params![name, p.env_name(), p.mode.to_string(), apps, now()],
         )?;
         p.id = self
             .conn
@@ -93,6 +93,43 @@ impl Db {
             } else {
                 set_apps(conn, p.id, &apps)?;
             }
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    /// The app `from` of project `slug` was folded into `into`: the
+    /// default profile made for `from` goes; every other profile names
+    /// `into` where it named `from`, once, at the first place either
+    /// was. Returns how many profiles changed.
+    pub(crate) fn fold_in_profiles(
+        conn: &rusqlite::Connection,
+        slug: &str,
+        from: &str,
+        into: &str,
+    ) -> anyhow::Result<usize> {
+        let mut changed = 0;
+        for p in all_profiles(conn)? {
+            if !p.apps.iter().any(|(s, a)| s == slug && a == from) {
+                continue;
+            }
+            if p.default && p.apps.len() == 1 {
+                conn.execute("DELETE FROM profiles WHERE id = ?1", [p.id])?;
+                changed += 1;
+                continue;
+            }
+            let mut apps: Vec<(String, String)> = Vec::new();
+            for (s, a) in p.apps {
+                let pair = if s == slug && a == from {
+                    (s, into.to_string())
+                } else {
+                    (s, a)
+                };
+                if !apps.contains(&pair) {
+                    apps.push(pair);
+                }
+            }
+            set_apps(conn, p.id, &apps)?;
             changed += 1;
         }
         Ok(changed)
@@ -180,18 +217,23 @@ fn set_apps(
 
 fn profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     let apps: String = r.get(4)?;
-    Ok(Profile {
+    let mut p = Profile {
         id: Some(r.get(0)?),
         name: r.get(1)?,
-        env: r
-            .get::<_, String>(2)?
-            .parse::<EnvName>()
-            .unwrap_or(EnvName::Local),
+        env: EnvName::Local,
+        db_env: None,
         mode: r.get::<_, String>(3)?.parse::<Mode>().unwrap_or(Mode::Run),
         apps: serde_json::from_str(&apps).unwrap_or_default(),
         created_at: r.get(5)?,
         default: r.get(6)?,
-    })
+    };
+    // The env by its real name (6.0.0): one of the four, or a store
+    // environment's (`xq1`).
+    let env: String = r.get(2)?;
+    if !env.trim().is_empty() {
+        p.set_env_name(env.trim());
+    }
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -206,6 +248,7 @@ mod tests {
             id: None,
             name: " checkout ".into(),
             env: EnvName::Qa,
+            db_env: None,
             mode: Mode::Debug,
             apps: vec![("pay".into(), "api".into()), ("web".into(), "web".into())],
             created_at: String::new(),
@@ -331,6 +374,7 @@ mod tests {
             id: None,
             name: "web".into(),
             env: EnvName::Qa,
+            db_env: None,
             mode: Mode::Debug,
             apps: vec![("shop".into(), "api".into())],
             created_at: String::new(),
@@ -339,7 +383,8 @@ mod tests {
         .unwrap();
         db.conn()
             .execute_batch(&format!(
-                "{} ALTER TABLE profiles DROP COLUMN is_default; {} PRAGMA user_version = 10;",
+                "{} {} ALTER TABLE profiles DROP COLUMN is_default; {} PRAGMA user_version = 10;",
+                super::super::tests::UNDO_V16,
                 super::super::tests::UNDO_V15,
                 super::super::tests::UNDO_V12
             ))

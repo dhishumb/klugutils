@@ -626,9 +626,24 @@ fn tab_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
 
 /// After `kludge debug`: `vscode` (then a directory: the file fallback) or
 /// the set flags; `--set` the remembered sets, `--app` the remembered apps
-/// of the set on the line.
+/// of the set on the line, `--entry` / `--ended` their names (8.15),
+/// `--reason` `-`.
 fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
-    let flags = || ["--set", "--app"].map(String::from).to_vec();
+    let flags = || ["--set", "--app", "--entry", "--ended", "--reason"].map(String::from).to_vec();
+    let set_apps = || {
+        let set = rest.iter().enumerate().find_map(|(i, w)| match w.split_once('=') {
+            Some(("--set", v)) => Some(v.to_string()),
+            _ if w == "--set" => rest.get(i + 1).cloned(),
+            _ => None,
+        });
+        set.map(|s| n.debug_set_apps(&s)).unwrap_or_default()
+    };
+    let names = || {
+        set_apps()
+            .into_iter()
+            .filter_map(|a| a.split_once('=').map(|(name, _)| name.to_string()))
+            .collect::<Vec<_>>()
+    };
     match rest.first().map(String::as_str) {
         None => {
             let mut v = vec!["vscode".to_string()];
@@ -638,14 +653,10 @@ fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
         Some("vscode") => Vec::new(),
         Some(_) => match rest.last().map(String::as_str) {
             Some("--set") => n.debug_sets(),
-            Some("--app") => {
-                let set = rest.iter().enumerate().find_map(|(i, w)| match w.split_once('=') {
-                    Some(("--set", v)) => Some(v.to_string()),
-                    _ if w == "--set" => rest.get(i + 1).cloned(),
-                    _ => None,
-                });
-                set.map(|s| n.debug_set_apps(&s)).unwrap_or_default()
-            }
+            Some("--app") => set_apps(),
+            Some("--entry") => names().into_iter().map(|a| format!("{a}=")).collect(),
+            Some("--ended") => names(),
+            Some("--reason") => vec!["-".to_string()],
             _ => flags(),
         },
     }
@@ -1087,7 +1098,13 @@ mod tests {
             )
             .unwrap();
         let n = Names::over(store.clone(), store);
-        assert_eq!(candidates(&n, false, &w("debug ")), ["vscode", "--set", "--app"]);
+        let all = ["--set", "--app", "--entry", "--ended", "--reason"];
+        let mut first = vec!["vscode"];
+        first.extend(all);
+        assert_eq!(candidates(&n, false, &w("debug ")), first);
+        assert_eq!(candidates(&n, false, &w("debug --set demo --ended ")), ["api"]);
+        assert_eq!(candidates(&n, false, &w("debug --set demo --entry ")), ["api="]);
+        assert_eq!(candidates(&n, false, &w("debug --set demo --ended api --reason ")), ["-"]);
         assert_eq!(candidates(&n, false, &w("debug --set ")), ["demo"]);
         assert_eq!(
             candidates(&n, false, &w("debug --set demo --app ")),
@@ -1097,7 +1114,7 @@ mod tests {
             candidates(&n, false, &w("debug --set=demo --app ")),
             ["api=/srv/api:5678:debugpy"]
         );
-        assert_eq!(candidates(&n, false, &w("debug --set demo -")), ["--set", "--app"]);
+        assert_eq!(candidates(&n, false, &w("debug --set demo -")), all);
         assert!(candidates(&n, false, &w("debug vscode ")).is_empty());
     }
 

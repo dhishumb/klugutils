@@ -58,6 +58,7 @@ mod why;
 mod ws_list;
 pub use ws_list::OpenWorkspaces;
 use daily::{prep, same_line};
+pub use debug_set::DebugSetBoard;
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use lsp_ui::{PickItem, PickOutcome, Picker};
 use preview::MdPreview;
@@ -437,6 +438,11 @@ pub struct EditorTab {
     /// The open debug set (`kludge debug --set`): one workspace and one
     /// debugger per app (`debug_set.rs`).
     debug_set: Option<debug_set::DebugSetState>,
+    /// The server's note of each session's open set and the launcher's
+    /// `--ended` notes (none in standalone mode and most tests).
+    debug_board: Option<Arc<debug_set::DebugSetBoard>>,
+    /// What this view last published there (`None`: nothing yet).
+    debug_board_published: Option<Option<(String, Vec<String>)>>,
 }
 
 /// What one `:set` argument did to the decoration options.
@@ -904,6 +910,8 @@ impl EditorTab {
             use_trash: true,
             textwidth: config.editor.textwidth,
             debug_set: None,
+            debug_board: None,
+            debug_board_published: None,
             notes: note_links::NoteLinks::new(config.editor.note_links),
         };
         tab.refresh_breakpoint_markers();
@@ -2403,6 +2411,8 @@ impl Tab for EditorTab {
         self.drain_dap_events();
         // A debug set's apps, front or not (a stop switches workspaces).
         let set = self.poll_debug_set();
+        // The server's note of the open set; the launcher's `--ended`.
+        let set = self.poll_debug_board() | set;
         let run = self.drain_run_events();
         let evals = self.poll_dap_evals() | self.poll_dap_vars();
         let output = self.sync_dap_output();
@@ -2527,8 +2537,21 @@ impl Tab for EditorTab {
             if header > 0 {
                 self.render_buffer_bar(frame, v[0]);
             }
-            render_explorer(self, frame, v[1], v[1]);
-            self.render_empty(frame, right_of_explorer(v[1]));
+            // A debug set shows its debug panel with no buffer open too
+            // (8.15): the waiting state is the debug view, not a gray page.
+            let panel = self.debug_set.is_some() && self.dap_panel_open && self.dap.is_some();
+            if panel {
+                self.dap_body_rows = v[1].height;
+                let rows = self.dap_panel_rows().min(v[1].height.saturating_sub(4));
+                let m =
+                    Layout::vertical([Constraint::Fill(1), Constraint::Length(rows)]).split(v[1]);
+                render_explorer(self, frame, m[0], m[1]);
+                self.render_empty(frame, right_of_explorer(m[0]));
+                self.render_dap_panel(frame, right_of_explorer(m[1]));
+            } else {
+                render_explorer(self, frame, v[1], v[1]);
+                self.render_empty(frame, right_of_explorer(v[1]));
+            }
             self.render_status(frame, v[2]);
             // F5 works with no buffer open (a `.vscode/launch.json`
             // program needs none), so its pickers draw here too.
@@ -3430,7 +3453,11 @@ impl EditorTab {
         if self.rename_prompt.is_some() {
             return &help::RENAME;
         }
-        if self.dap_panel_open && self.dap.is_some() && self.layout.is_some() {
+        // A debug set draws its panel with no buffer open too.
+        if self.dap_panel_open
+            && self.dap.is_some()
+            && (self.layout.is_some() || self.debug_set.is_some())
+        {
             match self.dap_pane_focus {
                 DapPaneFocus::Output if self.dap_repl.is_some() => return &help::DAP_REPL,
                 DapPaneFocus::Output => return &help::DAP_OUTPUT,
@@ -3935,6 +3962,37 @@ impl EditorTab {
             .border_style(Style::default().fg(Color::DarkGray));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        // A debug set: where its front app is, and what to do (8.15).
+        if let Some(set) = self.debug_set.as_ref() {
+            let app = &set.apps[set.front];
+            let mut lines = vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!("debug set {}: {}", set.name, app.cfg.app),
+                    Style::default().fg(Color::Gray),
+                )),
+            ];
+            if let Some(note) = self.debug_set_front_note() {
+                lines.push(Line::from(Span::styled(
+                    note,
+                    Style::default().fg(match app.link {
+                        debug_set::Link::Ended(_) | debug_set::Link::Failed(_) => Color::LightRed,
+                        _ => Color::Gray,
+                    }),
+                )));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                format!("no file open: {}", debug_set::OPEN_A_FILE),
+                Style::default().fg(Color::DarkGray),
+            )));
+            frame.render_widget(
+                Paragraph::new(lines).wrap(Wrap { trim: false }),
+                centered(inner, 80, 80),
+            );
+            return;
+        }
 
         let lines = vec![
             Line::raw(""),
@@ -6446,7 +6504,12 @@ impl EditorTab {
         frame.render_widget(block, area);
 
         if self.dap_stack.is_empty() {
+            let note = self.debug_set_front_note();
             let hint = match &self.dap_state {
+                // A debug set's front app: waiting / ended (8.15).
+                DapState::Idle | DapState::Initializing if note.is_some() => {
+                    note.as_deref().unwrap_or_default()
+                }
                 DapState::Stopped { .. } => "fetching stack...",
                 DapState::Running => "running",
                 DapState::Initializing if self.dap_attaching() => "attaching...",

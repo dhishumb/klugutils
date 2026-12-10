@@ -64,10 +64,20 @@ pub struct LaunchView {
     /// The project the cursor last followed from the sidebar.
     followed: Option<String>,
     cursor: usize,
-    env: EnvName,
+    /// The env by its real name (6.0.0): one of the checked projects'
+    /// (`local`, `dit`, `xq1`, `prod` for a gitops project; the four
+    /// envs otherwise).
+    env: String,
     mode: Mode,
     checked: Option<(LaunchPlan, Vec<preflight::Finding>)>,
 }
+
+/// What each part of the picker is, one line above the pre-flight.
+pub const LEGEND: &str =
+    "env, mode · profiles you saved (p) · apps: Space checks, 1 2 3 = start order";
+
+/// The widest an app id is shown in a row before it is cut with `…`.
+const ID_MAX: usize = 24;
 
 impl LaunchView {
     pub fn new(ws: Shared, tx: UiSender<Msg>) -> Self {
@@ -81,10 +91,45 @@ impl LaunchView {
             seeded: false,
             followed: None,
             cursor: 0,
-            env: EnvName::Local,
+            env: "local".to_string(),
             mode: Mode::Run,
             checked: None,
         }
+    }
+
+    /// The projects the env applies to: those with a checked app, else
+    /// the one the sidebar is on, else every project.
+    fn env_projects(&self) -> Vec<Project> {
+        let ws = self.ws.borrow();
+        let checked: Vec<Project> = ws
+            .projects
+            .iter()
+            .filter(|p| self.selected.iter().any(|(s, _)| *s == p.slug))
+            .cloned()
+            .collect();
+        if !checked.is_empty() {
+            return checked;
+        }
+        match ws.project() {
+            Some(p) => vec![p.clone()],
+            None => ws.projects.clone(),
+        }
+    }
+
+    /// The env names Space cycles: the env projects' real ones, in the
+    /// one env order.
+    fn env_names(&self) -> Vec<String> {
+        let projects = self.env_projects();
+        let refs: Vec<&Project> = projects.iter().collect();
+        let ws = self.ws.borrow();
+        crate::projenv::launch_env_names(&ws.db, &ws.cfg, &refs)
+    }
+
+    /// What the plan gets for the env: the four-env name and the store
+    /// env (`--db-env`) when it is none of theirs.
+    fn env_choice(&self, projects: &[&Project]) -> (EnvName, Option<String>) {
+        let ws = self.ws.borrow();
+        crate::projenv::env_choice(&ws.db, &ws.cfg, projects, &self.env)
     }
 
     /// Env, mode, the profiles, then every project with its apps, top
@@ -105,7 +150,18 @@ impl LaunchView {
     fn sync(&mut self) {
         if !self.profiles_loaded {
             self.profiles_loaded = true;
-            self.profiles = self.ws.borrow().db.list_profiles().unwrap_or_default();
+            // The user's own profiles (saved, or a default one they
+            // changed): the one-app defaults made for every app are not
+            // listed (6.0.0; `issei launch --profile` still takes them).
+            self.profiles = self
+                .ws
+                .borrow()
+                .db
+                .list_profiles()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| !p.default)
+                .collect();
         }
         let ws = self.ws.borrow();
         let Some(p) = ws.project() else {
@@ -164,11 +220,11 @@ impl LaunchView {
         match row {
             Row::Env => {
                 drop(ws);
-                let i = EnvName::ALL
-                    .iter()
-                    .position(|e| *e == self.env)
-                    .unwrap_or(0);
-                self.env = EnvName::ALL[(i + 1) % EnvName::ALL.len()];
+                let names = self.env_names();
+                self.env = match names.iter().position(|e| *e == self.env) {
+                    Some(i) => names[(i + 1) % names.len()].clone(),
+                    None => names.first().cloned().unwrap_or_else(|| "local".into()),
+                };
                 self.checked = None;
             }
             Row::Mode => {
@@ -226,7 +282,15 @@ impl LaunchView {
                 missing.push(format!("{slug}/{app}"));
             }
         }
-        self.env = p.env;
+        // Its env by the name its projects give it (a profile stored as
+        // `dev` shows as a gitops project's `dit`).
+        let projects: Vec<&Project> = ws
+            .projects
+            .iter()
+            .filter(|pr| p.apps.iter().any(|(s, _)| *s == pr.slug))
+            .collect();
+        self.env =
+            crate::projenv::env_label(&ws.db, &ws.cfg, &projects, p.env, p.db_env.as_deref());
         self.mode = p.mode;
         self.checked = None;
         self.loaded = Some(p.name.clone());
@@ -235,7 +299,7 @@ impl LaunchView {
                 "profile {}: {} app(s), {} {} — Enter pre-flights, then starts",
                 p.name,
                 self.selected.len(),
-                p.env,
+                self.env,
                 p.mode
             ));
         } else {
@@ -272,12 +336,15 @@ impl LaunchView {
         let mut profile = Profile {
             id: None,
             name: name.trim().to_string(),
-            env: self.env,
+            env: EnvName::Local,
+            db_env: None,
             mode: self.mode,
             apps,
             created_at: String::new(),
             default: false,
         };
+        // Stored by its real name (6.0.0): it comes back as `xq1`.
+        profile.set_env_name(&self.env);
         let mut ws = self.ws.borrow_mut();
         match ws.db.save_profile(&mut profile) {
             Ok(()) => {
@@ -285,7 +352,7 @@ impl LaunchView {
                     "profile {} saved: {} app(s), {} {}",
                     profile.name,
                     profile.apps.len(),
-                    profile.env,
+                    profile.env_name(),
                     profile.mode
                 ));
                 self.loaded = Some(profile.name);
@@ -334,6 +401,10 @@ impl LaunchView {
         // A loaded profile, unchanged, starts in its order, each app
         // once the one before it is up; a hand-checked set all at once.
         let order = self.loaded.is_some().then(|| self.order());
+        // The env by its real name: a gitops project's `xq1` is its
+        // store env (`--db-env`), as the project-first page does.
+        let refs: Vec<&Project> = selection.iter().map(|(p, _)| p).collect();
+        let (env, db_env) = self.env_choice(&refs);
         let mut ws = self.ws.borrow_mut();
         if selection.is_empty() {
             ws.error("no apps selected (Space checks one, or a whole project)");
@@ -346,17 +417,10 @@ impl LaunchView {
             .collect();
         let opts = plan::Opts {
             order,
+            db_env,
             ..plan::Opts::default()
         };
-        match plan::build_many_opts(
-            &ws.db,
-            &cfg,
-            &sel,
-            self.env,
-            self.mode,
-            &opts,
-            &ports::is_free,
-        ) {
+        match plan::build_many_opts(&ws.db, &cfg, &sel, env, self.mode, &opts, &ports::is_free) {
             Ok(plan) => {
                 let findings = preflight::check(&plan, &ports::is_free);
                 let errors = findings
@@ -386,6 +450,8 @@ impl LaunchView {
     /// editor is set up before a debug run; the run rewrites them.
     fn write_launch_json(&mut self) {
         let selection = self.selection();
+        let refs: Vec<&Project> = selection.iter().map(|(p, _)| p).collect();
+        let (env, db_env) = self.env_choice(&refs);
         let mut ws = self.ws.borrow_mut();
         let sel: Vec<(&Project, Vec<String>)> = selection
             .iter()
@@ -411,15 +477,20 @@ impl LaunchView {
             sel.iter().map(|(p, ids)| (*p, ids.as_slice())).collect();
         let n: usize = sel.iter().map(|(_, ids)| ids.len()).sum();
         let cfg = ws.cfg.clone();
-        let result = plan::build_many(&ws.db, &cfg, &sel, self.env, Mode::Debug, &ports::is_free)
-            .and_then(|plan| {
-                crate::debug::launch_json::write(
-                    &plan,
-                    &HashMap::new(),
-                    ws.db.root(),
-                    cfg.rust_launch_fallback,
-                )
-            });
+        let opts = plan::Opts {
+            db_env,
+            ..plan::Opts::default()
+        };
+        let result =
+            plan::build_many_opts(&ws.db, &cfg, &sel, env, Mode::Debug, &opts, &ports::is_free)
+                .and_then(|plan| {
+                    crate::debug::launch_json::write(
+                        &plan,
+                        &HashMap::new(),
+                        ws.db.root(),
+                        cfg.rust_launch_fallback,
+                    )
+                });
         match result {
             Ok(path) => ws.notice(format!(
                 "wrote {n} entr{} to {}",
@@ -531,6 +602,22 @@ impl View<Msg> for LaunchView {
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
                 .areas(area);
+        drop(ws);
+        let env_names = self.env_names();
+        let ws = self.ws.borrow();
+        // The app id column: as wide as the longest shown, cut at
+        // ID_MAX with `…`, then a gap before every other column.
+        let id_w = ws
+            .projects
+            .iter()
+            .flat_map(|p| p.apps.iter())
+            .map(|a| crate::tui::text::width(&a.app_id).min(ID_MAX))
+            .max()
+            .unwrap_or(0);
+        // Start-order numbers only when the set really starts in order
+        // (a loaded profile, unchanged); a hand-checked set starts all
+        // at once.
+        let ordered = self.loaded.is_some();
         let items: Vec<ListItem> = self
             .rows()
             .iter()
@@ -538,11 +625,11 @@ impl View<Msg> for LaunchView {
                 Row::Env => ListItem::new(Line::from(vec![
                     Span::styled("env   ", Style::default().fg(theme.muted)),
                     Span::styled(
-                        self.env.to_string(),
+                        self.env.clone(),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        "   Space cycles local → dev → qa → prod",
+                        format!("   Space cycles {}", env_names.join(" → ")),
                         Style::default().fg(theme.muted),
                     ),
                 ])),
@@ -573,8 +660,8 @@ impl View<Msg> for LaunchView {
                         ),
                         Span::styled(
                             format!(
-                                "{:<6}{:<6}{} app(s)",
-                                p.env.to_string(),
+                                "  {:<6} {:<6} {} app(s)",
+                                p.env_name(),
                                 p.mode.to_string(),
                                 p.apps.len()
                             ),
@@ -613,11 +700,14 @@ impl View<Msg> for LaunchView {
                     let a = &p.apps[ai];
                     let at = self.position(p, ai);
                     let on = at.is_some();
+                    let id = crate::tui::text::truncate(&a.app_id, ID_MAX);
+                    let pad = id_w.saturating_sub(crate::tui::text::width(&id));
                     ListItem::new(Line::from(vec![
-                        // The set's order, where the checkbox is ticked.
+                        // The set's start order, only when it starts in
+                        // order.
                         Span::styled(
                             match at {
-                                Some(i) if i < 99 => format!("{:>2}", i + 1),
+                                Some(i) if ordered && i < 99 => format!("{:>2}", i + 1),
                                 _ => "  ".to_string(),
                             },
                             Style::default().fg(theme.muted),
@@ -627,11 +717,11 @@ impl View<Msg> for LaunchView {
                             Style::default().fg(if on { theme.ok } else { theme.muted }),
                         ),
                         Span::styled(
-                            format!("{:<16}", a.app_id),
+                            format!("{id}{}  ", " ".repeat(pad)),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!("{:<8}{:<8}", a.kind.to_string(), a.role.to_string()),
+                            format!("{:<7} {:<8} ", a.kind.to_string(), a.role.to_string()),
                             Style::default().fg(theme.muted),
                         ),
                         Span::raw(match (&a.port_key, a.default_port) {
@@ -666,7 +756,10 @@ impl View<Msg> for LaunchView {
             &mut st,
         );
 
-        let mut lines = Vec::new();
+        let mut lines = vec![
+            Line::from(Span::styled(LEGEND, Style::default().fg(theme.muted))),
+            Line::from(""),
+        ];
         if self.mode == Mode::Debug {
             let roots: Vec<String> = ws
                 .projects
@@ -711,10 +804,18 @@ impl View<Msg> for LaunchView {
                     ),
                     Style::default().add_modifier(Modifier::BOLD),
                 )));
-                let id_w = plan.apps.iter().map(|a| a.app_id.len()).max().unwrap_or(0) + 2;
+                let id_w = plan
+                    .apps
+                    .iter()
+                    .map(|a| crate::tui::text::width(&a.app_id).min(ID_MAX))
+                    .max()
+                    .unwrap_or(0)
+                    + 2;
                 for a in &plan.apps {
+                    let id = crate::tui::text::truncate(&a.app_id, ID_MAX);
+                    let pad = id_w.saturating_sub(crate::tui::text::width(&id));
                     lines.push(Line::from(vec![
-                        Span::styled(format!("  {:<id_w$}", a.app_id), Style::default()),
+                        Span::styled(format!("  {id}{}", " ".repeat(pad)), Style::default()),
                         Span::styled(
                             format!(
                                 "{}{} ",
@@ -733,16 +834,26 @@ impl View<Msg> for LaunchView {
                         Style::default().fg(theme.ok),
                     )));
                 }
+                let fw = findings
+                    .iter()
+                    .map(|x| {
+                        crate::tui::text::width(x.app_id.as_deref().unwrap_or_default()).min(ID_MAX)
+                    })
+                    .max()
+                    .unwrap_or(0);
                 for x in findings {
                     let (tag, color) = match x.level {
                         preflight::Level::Error => ("error", theme.error),
                         preflight::Level::Warn => ("warn ", theme.warn),
                         preflight::Level::Info => ("info ", theme.muted),
                     };
+                    let id =
+                        crate::tui::text::truncate(x.app_id.as_deref().unwrap_or_default(), ID_MAX);
+                    let pad = fw.saturating_sub(crate::tui::text::width(&id));
                     lines.push(Line::from(vec![
                         Span::styled(format!("{tag} "), Style::default().fg(color)),
                         Span::styled(
-                            format!("{:<12}", x.app_id.clone().unwrap_or_default()),
+                            format!("{id}{}  ", " ".repeat(pad)),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(x.text.clone()),

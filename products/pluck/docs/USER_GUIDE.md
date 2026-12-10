@@ -2031,6 +2031,36 @@ older one the footer names what needs updating (`Debug needs Kludge
   last pane when Issei ends, or brings it back with a saved session) is
   not running: a new launch starts, and that pane is closed once the new
   tab is open, so one tab is left (3.47.0).
+- **The reason stays on screen** (3.48.0). Issei's pane is opened with
+  Ply's `--keep`: when Issei ends (a refusal, an app that died at
+  start) its pane stays with Issei's last lines, the reason last, under
+  `[issei exited 1 — press any key to close]`. The next Debug of that
+  project closes the old tab whole (that kept pane and the Kludge beside
+  it) once its new tab is open, so tabs do not pile up.
+- **Your project's own envs** (3.48.0, Issei 6.0.0). Left and Right on a
+  Run row cycle the project's own environments in Issei's order (`local
+  → dit → xq1 → prod` for a gitops project), and Run and Debug launch
+  with that name (`issei launch <project> --env xq1`). A profile cycles
+  the envs its projects share. An older Issei, which does not list them,
+  keeps `local → dev → qa → prod`.
+- **Kludge opens where you debug** (3.48.0, Kludge 8.15.0). When Issei
+  says which file a debugged app starts in, Kludge is given it
+  (`--entry <app>=<file>`) and opens it. When an app fails after Kludge
+  opened, Kludge is told which app and why (`kludge debug --set <name>
+  --ended <app> --reason -`, the reason on its stdin), and at the end of
+  the launch every other app it attached to is told the launch ended
+  (naming what failed), so its tabs stop waiting. An older Kludge gets
+  the same arguments as before.
+- **One program, debugged once** (3.48.0). Issei 6.0.0 keeps a
+  launch.json configuration that debugs an app's own program as that
+  app's debug setup. When a list still holds both (a store not yet
+  folded), Debug of the project debugs the program once: the second app
+  is left out of the launch (`--apps`) and the footer says which (`api-
+  debug runs the same program as api; debugging it once, api-debug left
+  out`). Two apps are the same program when they start the same file, or
+  sit in one folder and run the same command or module or use the same
+  port. A profile that holds both is not started: `take one out of the
+  profile in Issei`.
 - **Kludge or your editor** (3.47.0). A debugger takes one client: if
   Kludge attaches first, VS Code's attach fails ("already being
   debugged"). So before each launch Pluck asks Issei which editor is

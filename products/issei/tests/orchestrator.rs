@@ -77,6 +77,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         mode: Mode::Run,
         debug_wait: false,
         secret_keys: Vec::new(),
+        entry: None,
     }
 }
 
@@ -122,6 +123,7 @@ fn plan(mut apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
         mode,
         apps,
         ordered: false,
+        db_env: None,
     }
 }
 
@@ -730,6 +732,7 @@ async fn debug_ready_comes_once_each_debugger_listens() {
                     cwd,
                     launch_json,
                     config,
+                    ..
                 } if app_id == id => Some((
                     *adapter,
                     *port,

@@ -163,17 +163,30 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
             ));
         }
     }
+    // 6.0.0: certain failures, refused before anything starts (the
+    // second would die with "address in use" and take the set down).
     for (port, apps) in by_port {
         if apps.len() > 1 {
             out.push(Finding {
-                level: Level::Warn,
+                level: Level::Error,
                 app_id: None,
                 text: format!(
-                    "port {port} is used by more than one selected app: {}",
+                    "port {port} would be bound by more than one selected app ({}): only one can listen on it; start one of them",
                     apps.join(", ")
                 ),
             });
         }
+    }
+    for (program, apps) in same_programs(plan) {
+        out.push(Finding {
+            level: Level::Error,
+            app_id: None,
+            text: format!(
+                "{} run the same program ({}): one program is one app; start one of them (issei app fold folds a launch.json twin into its app)",
+                apps.join(" and "),
+                program.display()
+            ),
+        });
     }
     out.sort_by(|a, b| b.level.cmp(&a.level).then(a.app_id.cmp(&b.app_id)));
     follow_missing_secrets(&mut out);
@@ -203,6 +216,25 @@ fn follow_missing_secrets(out: &mut Vec<Finding>) {
             out.insert(at + 1, f);
         }
     }
+}
+
+/// Apps of the plan whose commands start the same program file
+/// ([`crate::runnables::entry_file`]: the same script or module file),
+/// grouped by it, in plan order; each group has two or more.
+fn same_programs(plan: &LaunchPlan) -> Vec<(std::path::PathBuf, Vec<String>)> {
+    let mut groups: Vec<(std::path::PathBuf, Vec<String>)> = Vec::new();
+    for a in &plan.apps {
+        let Some(file) = crate::runnables::entry_file(&a.cwd, &a.argv) else {
+            continue;
+        };
+        let file = file.canonicalize().unwrap_or(file);
+        match groups.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, ids)) => ids.push(a.app_id.clone()),
+            None => groups.push((file, vec![a.app_id.clone()])),
+        }
+    }
+    groups.retain(|(_, ids)| ids.len() > 1);
+    groups
 }
 
 pub fn has_errors(findings: &[Finding]) -> bool {
@@ -271,6 +303,7 @@ mod tests {
             mode: Mode::Run,
             debug_wait: false,
             secret_keys: Vec::new(),
+            entry: None,
         }
     }
 
@@ -283,6 +316,7 @@ mod tests {
             mode: Mode::Run,
             apps,
             ordered: false,
+            db_env: None,
         }
     }
 
@@ -295,7 +329,8 @@ mod tests {
         let f = check(&p, &busy);
         let texts: Vec<&str> = f.iter().map(|x| x.text.as_str()).collect();
         assert!(
-            texts.iter().any(|t| t.contains("used by more than one")),
+            f.iter().any(|x| x.level == Level::Error
+                && x.text.contains("bound by more than one selected app")),
             "{texts:?}"
         );
         assert!(
@@ -315,5 +350,45 @@ mod tests {
         let mut no_port = app("c", 0, &["sh"]);
         no_port.ready = ReadyCheck::Tcp(0);
         assert!(has_errors(&check(&plan(vec![no_port]), &|_| true)));
+    }
+
+    #[test]
+    fn two_apps_running_the_same_program_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("svc")).unwrap();
+        std::fs::write(root.join("svc/server.py"), "").unwrap();
+        std::fs::write(root.join("svc/other.py"), "").unwrap();
+        // The folder app in svc/, and a launch.json twin at the root
+        // naming the same file through its own debugpy.
+        let mut a = app("adaptcli", 8500, &["python", "server.py"]);
+        a.cwd = root.join("svc");
+        let mut b = app(
+            "debug-server-py",
+            8501,
+            &[
+                "python",
+                "-m",
+                "debugpy",
+                "--listen",
+                "127.0.0.1:5678",
+                "svc/server.py",
+            ],
+        );
+        b.cwd = root.clone();
+        let f = check(&plan(vec![a.clone(), b]), &|_| true);
+        let same: Vec<&Finding> = f
+            .iter()
+            .filter(|x| x.text.contains("run the same program"))
+            .collect();
+        assert_eq!(same.len(), 1, "{f:?}");
+        assert_eq!(same[0].level, Level::Error);
+        assert!(same[0].text.contains("svc/server.py"), "{}", same[0].text);
+        assert!(same[0].text.contains("issei app fold"), "{}", same[0].text);
+        // Another file is another program.
+        let mut c = app("migrate", 8502, &["python", "other.py"]);
+        c.cwd = root.join("svc");
+        let f = check(&plan(vec![a, c]), &|_| true);
+        assert!(!f.iter().any(|x| x.text.contains("same program")), "{f:?}");
     }
 }

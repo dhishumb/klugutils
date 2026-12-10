@@ -677,12 +677,12 @@ fn the_apps_step_lists_the_vscode_configs_and_stores_the_checked_ones() {
     let text = picture("onboard-1-apps-vscode", &mut v, 120, 24);
     assert!(text.contains("found in .vscode/launch.json"), "{text}");
     assert!(!text.contains("issei: "), "issei's own entries: {text}");
-    // A detected app sits in the root: its config starts unchecked; the
-    // others that can run are checked; the rest say why not.
-    assert!(
-        line_with(&text, "Widget web").contains("[ ] Widget web"),
-        "{text}"
-    );
+    // Widget web runs the root app's program: it is that app's debug
+    // setup (6.0.0), checked = taken; the others that can run are
+    // checked; the rest say why not.
+    let web = line_with(&text, "Widget web");
+    assert!(web.contains("[x] Widget web"), "{text}");
+    assert!(web.contains("debug setup of widget-web"), "{web}");
     let gadget = line_with(&text, "Gadget worker");
     assert!(gadget.contains("[x] Gadget worker"), "{text}");
     assert!(
@@ -701,7 +701,7 @@ fn the_apps_step_lists_the_vscode_configs_and_stores_the_checked_ones() {
         "{text}"
     );
 
-    // Space on the first config checks it; on Sprocket tool unchecks
+    // Space on the first config unchecks it (not taken); on Sprocket tool unchecks
     // it; on a config that cannot run does nothing. `v` flips a role.
     v.on_key(code(KeyCode::Down)); // Widget web
     v.on_key(key(' '));
@@ -723,7 +723,7 @@ fn the_apps_step_lists_the_vscode_configs_and_stores_the_checked_ones() {
     v.on_key(code(KeyCode::Down)); // stays on the last row
     let text = picture("onboard-1-apps-vscode-toggled", &mut v, 120, 24);
     assert!(
-        line_with(&text, "Widget web").contains("[x] Widget web"),
+        line_with(&text, "Widget web").contains("[ ] Widget web"),
         "{text}"
     );
     assert!(
@@ -755,12 +755,15 @@ fn the_apps_step_lists_the_vscode_configs_and_stores_the_checked_ones() {
     let ws = w.ws.borrow();
     let notice = ws.notice.clone().unwrap_or_default();
     assert!(
-        notice.contains("2 VS Code launch config(s) as apps"),
+        notice.contains("1 VS Code launch config(s) as apps"),
         "{notice}"
     );
     let p = ws.db.get_project("vscode-mono").unwrap().unwrap();
     let ids: Vec<&str> = p.apps.iter().map(|a| a.app_id.as_str()).collect();
-    assert_eq!(ids, vec!["widget-web", "widget-web-2", "gadget-worker"]);
+    // One program is one app: Widget web never makes `widget-web-2`.
+    assert_eq!(ids, vec!["widget-web", "gadget-worker"]);
+    let web = p.apps.iter().find(|a| a.app_id == "widget-web").unwrap();
+    assert_eq!(web.debug_from, None, "unchecked: its setup not taken");
     let g = p.apps.iter().find(|a| a.app_id == "gadget-worker").unwrap();
     assert_eq!(g.name, "Gadget worker");
     assert_eq!(g.dir, PathBuf::from("worker"));
@@ -768,9 +771,6 @@ fn the_apps_step_lists_the_vscode_configs_and_stores_the_checked_ones() {
     assert_eq!(g.debug_kind, issei::model::DebugKind::Debugpy);
     assert_eq!(g.default_port, Some(8211));
     assert_eq!(g.role, issei::model::AppRole::Service);
-    let w2 = p.apps.iter().find(|a| a.app_id == "widget-web-2").unwrap();
-    assert_eq!(w2.run, vec!["node", "src/index.js"]);
-    assert_eq!(w2.debug_kind, issei::model::DebugKind::Node);
     // Its env: local has the values, the other envs the keys, blank.
     use issei::model::EnvName;
     let gid = g.id.unwrap();

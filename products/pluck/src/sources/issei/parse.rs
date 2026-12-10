@@ -164,6 +164,29 @@ pub struct Project {
     pub root: String,
     #[serde(default)]
     pub apps: Vec<App>,
+    /// Issei 6.0.0: the project's own env names in its order (`local`,
+    /// `dit`, `xq1`, `prod` for a gitops project); empty from an older
+    /// Issei, which takes only `ENVS`.
+    #[serde(default)]
+    pub envs: Vec<String>,
+}
+
+impl Project {
+    /// The envs a Run row of this project cycles through and launches
+    /// with: its own (Issei 6.0.0), else `ENVS`.
+    pub fn env_names(&self) -> Vec<String> {
+        let mut own: Vec<String> = Vec::new();
+        for e in self.envs.iter().map(|e| e.trim()) {
+            if !e.is_empty() && !own.iter().any(|o| o == e) {
+                own.push(e.to_string());
+            }
+        }
+        if own.is_empty() {
+            ENVS.iter().map(|e| e.to_string()).collect()
+        } else {
+            own
+        }
+    }
 }
 
 /// One app of a project.

@@ -224,7 +224,15 @@ entries delete`; codec tests `control_messages_round_trip`,
 (`excluded_dirs`, `excluded_files`, `too_large`, `binary`, `secret`,
 `generated`) and `files_same_content` (8.3, what an index run kept out
 and did not re-embed; codec tests `welcome_carries_client_settings`,
-`the_protocol_is_24`) to 24. An older server meets a 7.4 client at the handshake: `Hello`'s
+`the_protocol_is_24`) to 24; `HttpProviderSave` (8.4) to 25;
+`HttpFlowsAdopt` (8.9) to 26; `ClientMsg::DebugSetEnded { set, app,
+reason }` -> `ServerMsg::DebugSetEnded { sessions }` / `Refused` (8.15,
+`kludge debug --set <s> --ended <app> [--reason -]`: a launcher tells
+the session holding a debug set that an app ended; control-only; the
+`Debug` shows the reason's length, never its text - codec tests
+`control_messages_round_trip`,
+`a_debug_set_ended_debug_shows_the_reason_length_only`,
+`the_protocol_is_27`) to 27. An older server meets a 7.4 client at the handshake: `Hello`'s
 protocol differs, so it refuses before `Welcome` with the stale-daemon
 message (`kludge server restart`) - the new `OpenTab` never reaches it.
 

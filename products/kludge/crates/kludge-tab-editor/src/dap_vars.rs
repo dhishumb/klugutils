@@ -514,7 +514,16 @@ impl EditorTab {
         // Placeholder for the empty case: the layout keeps the column, so
         // the panel has a stable shape across steps.
         if self.dap_var_rows.is_empty() {
+            // A debug set's front app not attached: the variables come at
+            // its first stop (8.15).
+            let set_note = self
+                .debug_set_front_note()
+                .is_some()
+                .then_some("(at the first stop - F9 sets a breakpoint)");
             let hint = match &self.dap_state {
+                DapState::Idle | DapState::Initializing if set_note.is_some() => {
+                    set_note.unwrap_or_default()
+                }
                 DapState::Stopped { .. } => "fetching variables...",
                 DapState::Running => "running - F5 to continue, F10 to step",
                 DapState::Initializing if self.dap_attaching() => "attaching...",

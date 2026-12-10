@@ -233,11 +233,42 @@ else `kludge: debug: no debug set `x` (there are: a, b)` (`none`), exit
 (`kludge_tab_api::TARGET_DEBUG_SET` + `DebugSetOpen`; protocol 22) and
 `exit_with` - the session's code; a failure to start is 1 (an `Err`).
 The editor does the rest (`kludge-tab-editor` `debug_set.rs`).
-Completions: `debug_words` (`vscode`, `--set`, `--app`; `--set` the
-remembered sets, `--app` the set on the line's apps as
-`app=root:port:adapter`). Tests: `debug_cmd::tests`,
+Completions: `debug_words` (`vscode`, `--set`, `--app`, `--entry`,
+`--ended`, `--reason`; `--set` the remembered sets, `--app` the set on
+the line's apps as `app=root:port:adapter`, `--entry` `<app>=`,
+`--ended` the apps, `--reason` `-`). Tests: `debug_cmd::tests`,
 `completions::tests::debug_completes_sets_and_apps`,
-`app_debug_set_tests`. The Settings tab (`kludge-tab-settings`, registered in
+`app_debug_set_tests`.
+
+**8.15: `--entry <app>=<file>` and `--ended <app> [--reason <text> |
+-]`.** `parse_set` returns `SetCmd::{Open(SetArgs), Ended { set, app,
+reason: ReasonArg }}`; `--entry` rides `DebugAppArg::entry` (absolute,
+else joined to that app's root, canonical when it exists; an app no
+`--app` names, a second entry for one app, `--entry` / `--app` with
+`--ended`, `--reason` without it: exit 2). `run_ended`: the reason
+first (`reason_text`: `-` reads stdin through `take(REASON_READ_MAX)`,
+a terminal refused; `debug_set::clean_reason` - one ASCII line, 300
+chars), then `server::server_running()` (no server: exit 1, never one
+started), then `client::debug_set_ended` (`client::control`: connects,
+never spawns) -> `ClientMsg::DebugSetEnded` (protocol 27) ->
+`server::debug_set_ended(board, set, app, reason, SET_APPEARS)`: waits
+up to 2 s (50 ms steps) for a session to publish the set (a launcher
+may speak right after asking for it), then
+`DebugSetBoard::deliver` - `ServerMsg::DebugSetEnded { sessions }` or
+`Refused` (`no running session has debug set `x` open` / `debug set `x`
+has no app `y` (its apps: ...)`); the log line names the set, the app
+and the reason's length only. `Services::debug_sets:
+Arc<kludge_tab_editor::DebugSetBoard>` (one per server, the
+`OpenWorkspaces` shape): each session's Editor publishes `(set, apps)`
+from `poll` (`set_debug_board` in `tab_slots`) and takes its notes
+there; `server::session` removes the session's row when it ends. Tests:
+`debug_cmd::tests::{entry_files_ride_with_their_app, entry_usage_errors,
+ended_parses_with_its_reason, the_reason_comes_from_stdin_or_argv}`,
+`server::debug_set_ended_tests::ended_reaches_the_session_with_the_set_and_only_it`
+(two live sessions of an in-process server over socket pairs, the
+`ws_list_tests` harness: the word sent before the set is published still
+lands, only on A's screen; unknown app / set refused; A's end
+unpublishes). The Settings tab (`kludge-tab-settings`, registered in
 `App::new_session` behind `tab-settings`) gets `DocSchema { validate:
 config_hub::validate, default_text: config_hub::default_text }`,
 saves through its own `ConfigStore` over `Services::kv` and posts

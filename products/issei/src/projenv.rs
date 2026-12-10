@@ -1104,6 +1104,110 @@ pub fn resolve(
     })
 }
 
+/// A project's real env names, in the one env order: a store project's
+/// environments ([`env_names`]), any other project's the four envs. What
+/// every picker cycles, what `issei list --json` gives as `envs` and what
+/// `issei launch --env` takes (6.0.0).
+pub fn project_env_names(db: &Db, cfg: &Config, p: &Project) -> Vec<String> {
+    if crate::storeenv::from_store(db, p)
+        && let Some(id) = p.id
+        && let Ok(names) = env_names(db, cfg, id)
+        && !names.is_empty()
+    {
+        return names;
+    }
+    order_envs(
+        &cfg.gitops.env_order,
+        EnvName::ALL.iter().map(|e| e.to_string()),
+    )
+}
+
+/// The env names a launch of `projects` together can use: every store
+/// project's environments, else the four envs', in the one env order.
+pub fn launch_env_names(db: &Db, cfg: &Config, projects: &[&Project]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for p in projects {
+        if crate::storeenv::from_store(db, p) {
+            for n in project_env_names(db, cfg, p) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        names = EnvName::ALL.iter().map(|e| e.to_string()).collect();
+    }
+    order_envs(&cfg.gitops.env_order, names)
+}
+
+/// What a launch in the env named `env` passes to the plan for
+/// `projects`: the four-env name and, when the name is a store
+/// environment none of the four maps to, that environment (`--db-env`).
+/// With a store project among them (the first decides): a name one of
+/// the four maps to is that one (`local`, `dit` = its dev env, its qa /
+/// prod settings' envs); else a name of one of its environments is that
+/// environment (`xq1`); else one of the four envs' own names keeps its
+/// meaning from before 6.0.0 (`dev` → the dev env). Other projects'
+/// names are the four envs.
+pub fn env_choice(
+    db: &Db,
+    cfg: &Config,
+    projects: &[&Project],
+    env: &str,
+) -> (EnvName, Option<String>) {
+    let env = env.trim();
+    let store = projects.iter().find(|p| crate::storeenv::from_store(db, p));
+    if let Some(p) = store
+        && let Some(id) = p.id
+        && let Ok(Some(o)) = db.onboarding(id)
+    {
+        let layout = layout_for(cfg, &o);
+        for e in EnvName::ALL {
+            if launch_env_name(&layout, e, &p.slug).is_ok_and(|n| n == env) {
+                return (e, None);
+            }
+        }
+        let theirs = env_names(db, cfg, id).unwrap_or_default();
+        if theirs.iter().any(|n| n == env) {
+            return (EnvName::Dev, Some(env.to_string()));
+        }
+        if let Ok(e) = env.parse::<EnvName>() {
+            return (e, None);
+        }
+        return (EnvName::Dev, Some(env.to_string()));
+    }
+    match env.parse::<EnvName>() {
+        Ok(e) => (e, None),
+        Err(_) => (EnvName::Local, None),
+    }
+}
+
+/// The env name a stored `(env, db_env)` (a profile's) shows as for
+/// `projects`: `db_env` when set, else what the first store project
+/// calls `env`, else `env`'s own name.
+pub fn env_label(
+    db: &Db,
+    cfg: &Config,
+    projects: &[&Project],
+    env: EnvName,
+    db_env: Option<&str>,
+) -> String {
+    if let Some(d) = db_env {
+        return d.to_string();
+    }
+    for p in projects {
+        if crate::storeenv::from_store(db, p)
+            && let Some(id) = p.id
+            && let Ok(Some(o)) = db.onboarding(id)
+            && let Ok(n) = launch_env_name(&layout_for(cfg, &o), env, &p.slug)
+        {
+            return n;
+        }
+    }
+    env.to_string()
+}
+
 /// The store environment a launch in `env` uses: local → `local`, dev
 /// → the dev environment, qa / prod → the *gitops: qa env* / *prod env*
 /// settings.
@@ -1496,13 +1600,20 @@ pub fn vscode_lines(v: &[crate::detect::vscode::Summary]) -> Vec<String> {
             Some(r) => format!("     -  {} ({}): {r}", s.name, s.type_),
             None => format!(
                 "    [{}] {} ({}) in {}: {}{}",
-                if s.onboarded { "x" } else { " " },
+                if s.onboarded || s.debug_of.is_some() {
+                    "x"
+                } else {
+                    " "
+                },
                 s.name,
                 s.type_,
                 s.dir,
                 s.command,
-                match (&s.app_id, s.onboarded) {
-                    (Some(id), true) => format!("  → app {id}"),
+                match (&s.app_id, s.onboarded, &s.debug_of) {
+                    (_, _, Some(app)) => {
+                        format!("  → {app}'s debug setup (the same program: one app)")
+                    }
+                    (Some(id), true, None) => format!("  → app {id}"),
                     _ => String::new(),
                 }
             ),

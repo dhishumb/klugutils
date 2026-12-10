@@ -388,6 +388,11 @@ pub struct Services {
     /// (`<leader> w l`'s `(session N)`): published by the Editor, removed
     /// by the server when the session ends (`server::session`).
     pub open_workspaces: Arc<kludge_tab_editor::OpenWorkspaces>,
+    /// Which debug set each session's Editor has open, and the launcher's
+    /// `kludge debug --set <s> --ended <app>` notes waiting for it (8.15):
+    /// published and drained by the Editor, removed by the server when the
+    /// session ends (`server::session`).
+    pub debug_sets: Arc<kludge_tab_editor::DebugSetBoard>,
     /// The chat conversation, shared by every session on this server.
     ///
     /// One transcript, one set of agent sessions, one set of in-flight
@@ -613,6 +618,9 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
             );
             // `<leader> w l`: the server's note of each session's workspace.
             editor.set_open_workspaces(s.open_workspaces.clone());
+            // `kludge debug --set <s> --ended <app>`: the set this session
+            // has open, and the launcher's notes for it.
+            editor.set_debug_board(s.debug_sets.clone());
             // `<leader> t c`: a one-shot agent over the shared registry
             // (the Ask modal's path - never the chat lock).
             editor.set_agent(Arc::new(crate::agent_oneshot::RegistryAgent {
@@ -938,6 +946,7 @@ impl Services {
             sysmon,
             docs,
             open_workspaces: Arc::new(kludge_tab_editor::OpenWorkspaces::default()),
+            debug_sets: Arc::new(kludge_tab_editor::DebugSetBoard::default()),
             chat,
             agents_registry,
             tab_help: Mutex::new(HashMap::new()),

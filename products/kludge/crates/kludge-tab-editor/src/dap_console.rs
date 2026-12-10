@@ -568,6 +568,11 @@ impl EditorTab {
             DapState::Idle if self.dap_run_title.is_some() => {
                 format!("debug | {}", self.dap_run_title.as_deref().unwrap_or_default())
             }
+            // A debug set's front app, not attached: where it is (8.15) -
+            // also while a retry connects, so the title does not flicker.
+            DapState::Idle | DapState::Initializing if self.debug_set_front_note().is_some() => {
+                format!("debug | {}", self.debug_set_front_note().unwrap_or_default())
+            }
             DapState::Idle => "debug | idle".to_string(),
             DapState::Initializing if self.dap_attaching() => "debug | attaching...".to_string(),
             DapState::Initializing => "debug | initializing".to_string(),
@@ -615,6 +620,13 @@ impl EditorTab {
         match &self.dap_state {
             DapState::Idle if self.dap_run_title.is_some() => {
                 self.dap_run_title.clone().unwrap_or_default()
+            }
+            DapState::Idle | DapState::Initializing if self.debug_set_front_note().is_some() => {
+                self.debug_set
+                    .as_ref()
+                    .map(|set| set.apps[set.front].word(&DapState::Idle))
+                    .unwrap_or("idle")
+                    .into()
             }
             DapState::Idle => "idle".into(),
             DapState::Initializing if self.dap_attaching() => "attaching...".into(),

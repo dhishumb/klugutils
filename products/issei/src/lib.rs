@@ -29,6 +29,7 @@ pub mod detect;
 pub mod envfile;
 pub mod envops;
 pub mod fake;
+pub mod fold;
 pub mod gitops;
 pub mod launch;
 pub mod lint;

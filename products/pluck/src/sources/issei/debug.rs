@@ -87,6 +87,15 @@ use crate::sources::cli::Runner;
 pub const ISSEI_DEBUG: (u32, u32, u32) = (3, 0, 0);
 /// The first Kludge with `kludge debug --set`.
 pub const KLUDGE_DEBUG: (u32, u32, u32) = (8, 0, 0);
+/// The first Kludge whose `debug --set` takes `--entry <app>=<file>` (the
+/// file opened for the front app) and `--ended <app> --reason -` (a
+/// running set told its app is down, and why; 3.48.0).
+pub const KLUDGE_ENTRY: (u32, u32, u32) = (8, 15, 0);
+/// How long `kludge debug --set … --ended` may take (it only hands a line
+/// to a running session).
+const ENDED_TIMEOUT: Duration = Duration::from_secs(5);
+/// A reason handed to Kludge is one line of at most this many characters.
+const ENDED_MAX: usize = 300;
 /// The Ply session debug tabs open in.
 pub const SESSION: &str = "debug";
 /// The left pane's share of the tab (Kludge).
@@ -174,6 +183,143 @@ pub fn debug_flags(apps: &[DebugApp], on: &BTreeSet<String>) -> Option<Vec<Strin
     })
 }
 
+/// What an app's debug command (else its run command) starts, for
+/// `twins`: `file:<path>` (a script or JS file, relative to the project
+/// root: the app's `dir` joined, `{root}/` and `{app_dir}/` read) or
+/// `module:<name>` (a `-m` that is not debugpy). debugpy's own options
+/// (`--listen <addr>`, `--wait-for-client`, `--log-to <dir>`, `--configure-
+/// <k> <v>`) and node's `--inspect…` are skipped. None: nothing plain.
+pub fn entry_of(app: &parse::App) -> Option<String> {
+    let argv = if app.debug.is_empty() {
+        &app.run
+    } else {
+        &app.debug
+    };
+    let file = |t: &str| {
+        [".py", ".js", ".mjs", ".cjs", ".ts", ".mts"]
+            .iter()
+            .any(|e| t.ends_with(e))
+    };
+    let mut it = argv.iter().map(|s| s.trim()).peekable();
+    while let Some(t) = it.next() {
+        match t {
+            "-m" => {
+                let m = it.next()?;
+                if m == "debugpy" {
+                    continue;
+                }
+                return Some(format!("module:{m}"));
+            }
+            "-c" => return None,
+            "--listen" | "--log-to" | "--connect" => {
+                it.next();
+            }
+            t if t.starts_with("--configure-") => {
+                it.next();
+            }
+            t if t.starts_with('-') || (t.contains('=') && !t.contains('/')) => {}
+            t if file(t) => {
+                let path = if let Some(r) = t.strip_prefix("{root}/") {
+                    r.to_string()
+                } else {
+                    let rest = t
+                        .strip_prefix("{app_dir}/")
+                        .or_else(|| t.strip_prefix("./"))
+                        .unwrap_or(t);
+                    if rest.starts_with('/') {
+                        rest.to_string()
+                    } else {
+                        let dir = norm_dir(&app.dir);
+                        if dir.is_empty() {
+                            rest.to_string()
+                        } else {
+                            format!("{dir}/{rest}")
+                        }
+                    }
+                };
+                return Some(format!("file:{}", norm_dir(&path)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `./a/./b/` and `a/b` alike; `.` and empty are the root (empty).
+fn norm_dir(d: &str) -> String {
+    d.split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Debuggable apps of one project that run one program (3.48.0): "a
+/// launch.json configuration that debugs an existing app is that app's
+/// debug setup, not a second app". Issei 6.0.0 folds such a config into
+/// its app, so its list has one; an older store may still list two, and
+/// two would fight over one port (the second dies on `address in use`
+/// and takes the launch down). Two apps are twins when they start the
+/// same file (`entry_of`, relative to the root), or sit in the same
+/// folder and run the same command, start the same module, or use the
+/// same port in `env`. `apps`: (the id the chooser shows, the app), in
+/// the project's order; the first of a pair is kept. Pairs (kept, left
+/// out).
+pub fn twins(apps: &[(String, &parse::App)], env: &str) -> Vec<(String, String)> {
+    let debuggable = |a: &parse::App| adapter(a.debug_kind.as_deref()).is_some();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (i, (id_b, b)) in apps.iter().enumerate() {
+        if !debuggable(b) || out.iter().any(|(_, o)| o == id_b) {
+            continue;
+        }
+        for (id_a, a) in &apps[..i] {
+            if !debuggable(a) || out.iter().any(|(_, o)| o == id_a) {
+                continue;
+            }
+            let same_dir = norm_dir(&a.dir) == norm_dir(&b.dir);
+            let (ea, eb) = (entry_of(a), entry_of(b));
+            let same_file =
+                ea.is_some() && ea == eb && ea.as_deref().is_some_and(|e| e.starts_with("file:"));
+            let same_module = same_dir && ea.is_some() && ea == eb;
+            let same_run = same_dir && !a.run.is_empty() && a.run == b.run;
+            let port = a.port(env);
+            let same_port = same_dir && port != "-" && port == b.port(env);
+            if same_file || same_module || same_run || same_port {
+                out.push((id_a.clone(), id_b.clone()));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The footer line for a project's twin left out of a debug launch.
+pub fn twins_left_out(name: &str, twins: &[(String, String)]) -> String {
+    let each: Vec<String> = twins
+        .iter()
+        .map(|(k, o)| format!("{o} runs the same program as {k}"))
+        .collect();
+    let out: Vec<&str> = twins.iter().map(|(_, o)| o.as_str()).collect();
+    format!(
+        "{}: {}; debugging it once, {} left out (Issei 6 keeps one app per program)",
+        tab_title(name),
+        each.join("; "),
+        out.join(", ")
+    )
+}
+
+/// What a profile with twins says: it is not started (its apps are its
+/// own; Pluck does not pick among them).
+pub fn twins_refused(row: &str, twins: &[(String, String)]) -> String {
+    let each: Vec<String> = twins
+        .iter()
+        .map(|(k, o)| format!("{o} runs the same program as {k}"))
+        .collect();
+    format!(
+        "debug: {row}: not started: {}; take one out of the profile in Issei",
+        each.join("; ")
+    )
+}
+
 /// A debug launch for the worker.
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -192,6 +338,9 @@ pub struct Job {
     /// launch …`, no `--events`, no `env` in front; no secret is in it):
     /// what the owner is told when the launch ended without saying why.
     pub by_hand: String,
+    /// Kludge is `KLUDGE_ENTRY` or later (3.48.0): `--entry` goes with
+    /// `--app`, and a running set is told an app ended (`--ended`).
+    pub kludge_new: bool,
 }
 
 /// What happens once the debugged apps settle (3.47.0, module docs):
@@ -223,6 +372,9 @@ pub fn tab_args(job: &Job) -> Vec<String> {
     .collect();
     a.push(job.cwd.to_string_lossy().into_owned());
     a.extend(["--title".into(), tab_title(&job.name)]);
+    // 3.48.0: the pane stays when Issei ends, its last lines (the reason)
+    // on screen; `ply ls` then names `ply` as its process (`is_launch`).
+    a.push("--keep".into());
     if ply::no_window() {
         a.push("--no-window".into());
     }
@@ -255,6 +407,9 @@ pub struct Ready {
     pub cwd: String,
     pub port: u16,
     pub adapter: String,
+    /// Issei 6.0.0's optional `entry`: the absolute path of the file the
+    /// debugged program starts in (Kludge 8.15.0 opens it, `--entry`).
+    pub entry: Option<String>,
 }
 
 impl Ready {
@@ -299,7 +454,49 @@ pub fn kludge_args(job: &Job, pane: u64, ready: &[Ready]) -> Vec<String> {
     for r in ready {
         a.extend(["--app".into(), r.spec()]);
     }
+    if job.kludge_new {
+        for r in ready {
+            if let Some(e) = r.entry.as_ref().filter(|e| !e.trim().is_empty()) {
+                a.extend(["--entry".into(), format!("{}={e}", set_name(&r.app))]);
+            }
+        }
+    }
     a
+}
+
+/// `kludge debug --set <set> --ended <app> --reason -` (Kludge 8.15.0):
+/// a running set told `app` is down; the reason goes on its stdin
+/// (`ended_reason`), never in argv.
+pub fn ended_args(name: &str, app: &str) -> Vec<String> {
+    [
+        "debug",
+        "--set",
+        &set_name(name),
+        "--ended",
+        &set_name(app),
+        "--reason",
+        "-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// The reason as Kludge is handed it: its first non-empty line, ANSI
+/// gone, cut to `ENDED_MAX` characters, a newline after it.
+pub fn ended_reason(reason: &str) -> String {
+    let clean = crate::sources::cli::strip_ansi(reason);
+    let line = clean
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut out: String = line.chars().take(ENDED_MAX).collect();
+    if line.chars().count() > ENDED_MAX {
+        out.push_str("...");
+    }
+    out.push('\n');
+    out
 }
 
 /// One event line, as far as Pluck reads it.
@@ -436,6 +633,9 @@ pub fn event(line: &str) -> Option<Event> {
         cwd: Option<String>,
         #[serde(default)]
         reason: Option<String>,
+        /// Issei 6.0.0's `debug_ready.entry`.
+        #[serde(default)]
+        entry: Option<String>,
         /// Issei 4.2.0's `fail.tail`; read loosely, so a `tail` of
         /// another shape never loses the `fail` itself.
         #[serde(default)]
@@ -468,6 +668,7 @@ pub fn event(line: &str) -> Option<Event> {
                     cwd: r.cwd.unwrap_or_default(),
                     port,
                     adapter: r.adapter.unwrap_or_default(),
+                    entry: r.entry.filter(|e| !e.trim().is_empty()),
                 }),
                 None => Event::NoPort(app),
             }
@@ -736,9 +937,87 @@ struct Tail<'a> {
     hushed: bool,
     /// The last read, after the launch ended.
     ending: bool,
+    /// Kludge 8.15.0 (3.48.0): what tells a running set an app ended
+    /// (`ended_args`); None for an older Kludge.
+    ended_r: Option<&'a dyn Runner>,
+    /// Ply opened the Kludge pane.
+    kludge_open: bool,
+    /// The apps Kludge was told ended, once each.
+    ended: BTreeSet<String>,
 }
 
 impl Tail<'_> {
+    /// Tell the Kludge pane's set that `app` is down, and why (3.48.0):
+    /// once per app, only for an app Kludge attached to, only once its
+    /// pane is open, only with Kludge 8.15.0. The reason on stdin, never
+    /// in argv; the log names the app and Kludge's answer, not the reason.
+    fn tell_ended(&mut self, app: &str, reason: &str) {
+        let Some(r) = self.ended_r else { return };
+        if !self.kludge_open
+            || !self.heard.ready.contains_key(app)
+            || !self.ended.insert(app.to_string())
+        {
+            return;
+        }
+        let args = ended_args(&self.job.name, app);
+        let input = ended_reason(reason);
+        let (code, got) = r.run_in(&args, Some(input.as_bytes()), ENDED_TIMEOUT, None);
+        let title = self.title();
+        match (code, got) {
+            (Some(0), Ok(_)) => say!("issei: {title}: Kludge told {app} ended"),
+            (Some(1), _) => say!(
+                "issei: {title}: Kludge not told {app} ended: no Kludge session has set {} open",
+                set_name(&self.job.name)
+            ),
+            (c, Err(f)) => say!(
+                "issei: {title}: Kludge not told {app} ended (exit {}): {}",
+                c.map_or("-".into(), |c| c.to_string()),
+                crate::sources::cli::log_line(&f.to_string())
+            ),
+            (c, Ok(_)) => say!(
+                "issei: {title}: Kludge not told {app} ended (exit {})",
+                c.map_or("-".into(), |c| c.to_string())
+            ),
+        }
+    }
+
+    /// Each `fail` heard so far for an app Kludge has, handed to it.
+    fn tell_fails(&mut self) {
+        let fails: Vec<(String, String)> = self
+            .fails
+            .iter()
+            .filter_map(|f| f.app.clone().map(|a| (a, f.reason.clone())))
+            .collect();
+        for (app, reason) in fails {
+            self.tell_ended(&app, &reason);
+        }
+    }
+
+    /// The launch is over: every app Kludge has and was not told about
+    /// is told now, its own `fail` if it had one, else that the launch
+    /// ended (naming what failed, when something did).
+    fn tell_rest(&mut self) {
+        if !self.kludge_open || self.ended_r.is_none() {
+            return;
+        }
+        self.tell_fails();
+        let others = if self.fails.is_empty() {
+            "the launch ended".to_string()
+        } else {
+            let each: Vec<String> = self.fails.iter().map(AppFail::why).collect();
+            format!("the launch ended: {}", each.join("; "))
+        };
+        let rest: Vec<String> = self
+            .heard
+            .ready_list()
+            .into_iter()
+            .map(|r| r.app)
+            .filter(|a| !self.ended.contains(a))
+            .collect();
+        for app in rest {
+            self.tell_ended(&app, &others);
+        }
+    }
     fn title(&self) -> String {
         tab_title(&self.job.name)
     }
@@ -750,6 +1029,15 @@ impl Tail<'_> {
             if self.heard.news(&ev) {
                 self.news = Instant::now();
             }
+            // A `fail` once Kludge is beside it: its set is told (3.48.0).
+            let told = match &ev {
+                Event::LaunchFail(AppFail {
+                    app: Some(a),
+                    reason,
+                    ..
+                }) => Some((a.clone(), reason.clone())),
+                _ => None,
+            };
             match &ev {
                 Event::Down => self.down = true,
                 Event::LaunchFail(f) => {
@@ -766,6 +1054,9 @@ impl Tail<'_> {
             }
             if let Some(l) = self.heard.take(&self.job.name, ev) {
                 (self.said)(Said::Line(l));
+            }
+            if let Some((app, reason)) = told {
+                self.tell_ended(&app, &reason);
             }
             // Not once the launch is gone: Kludge beside no pane.
             if self.heard.settled() && !self.ending {
@@ -914,7 +1205,12 @@ impl Tail<'_> {
         }
         let args = kludge_args(self.job, self.pane, &ready);
         match ply::run_given(self.ply, self.log, &args, &self.job.env, "Kludge beside it") {
-            Ok(k) => (self.said)(Said::Kludge(k)),
+            Ok(k) => {
+                self.kludge_open = true;
+                (self.said)(Said::Kludge(k));
+                // An app that failed in the same read, before Kludge went.
+                self.tell_fails();
+            }
             Err(e) => self.failed(
                 format!("Kludge not opened: Ply did not open it: {e}"),
                 Vec::new(),
@@ -996,6 +1292,8 @@ impl Tail<'_> {
         }
         if how != End::Longest {
             (self.said)(Said::Over);
+            // Kludge stops waiting for apps that will not come back.
+            self.tell_rest();
         }
         if !self.fails.is_empty() {
             let fails = std::mem::take(&mut self.fails);
@@ -1039,16 +1337,20 @@ pub fn run(
     quiet: Duration,
     said: &dyn Fn(Said),
 ) {
-    run_routed(ply, log, job, &Route::Kludge, alive, quiet, said);
+    run_routed(ply, log, job, &Route::Kludge, None, alive, quiet, said);
 }
 
 /// [`run`] on `route` (3.47.0): on the editor route, `Said::Route` once
-/// the tab is open, and `Said::Attach` where Kludge would open.
+/// the tab is open, and `Said::Attach` where Kludge would open. `ended`
+/// (3.48.0, Kludge 8.15.0): Kludge, to tell its open set which apps
+/// ended and why (`Tail::tell_ended`); None: it is not told.
+#[allow(clippy::too_many_arguments)]
 pub fn run_routed(
     ply: &dyn Runner,
     log: &str,
     job: &Job,
     route: &Route,
+    ended: Option<&dyn Runner>,
     alive: Duration,
     quiet: Duration,
     said: &dyn Fn(Said),
@@ -1072,8 +1374,19 @@ pub fn run_routed(
     // shell under this name. Closed after, never before: a leftover may
     // be its session's last pane.
     if let Ok(all) = ply::list(ply, log) {
-        for p in leftovers(&all, &title, started.pane) {
-            say!("issei: {title}: pane {p} has this tab's name but no launch in it; closing it");
+        let ktitle = kludge_title(&job.name);
+        for (p, kludge) in leftovers_with_kludge(&all, &job.name, started.pane) {
+            match kludge {
+                Some(k) => {
+                    say!(
+                        "issei: {title}: pane {p} has this tab's name but no launch in it; closing it and Kludge beside it (pane {k})"
+                    );
+                    ply::close(ply, log, SESSION, k, &ktitle, true);
+                }
+                None => say!(
+                    "issei: {title}: pane {p} has this tab's name but no launch in it; closing it"
+                ),
+            }
             ply::close(ply, log, SESSION, p, &title, true);
         }
     }
@@ -1095,6 +1408,9 @@ pub fn run_routed(
         told: false,
         hushed: false,
         ending: false,
+        ended_r: ended.filter(|_| job.kludge_new && matches!(route, Route::Kludge)),
+        kludge_open: false,
+        ended: BTreeSet::new(),
     };
     let (mut at, mut partial) = (0u64, String::new());
     let since = Instant::now();
@@ -1167,6 +1483,46 @@ pub fn leftovers(sessions: &[ply::Session], title: &str, opened: u64) -> Vec<u64
         .filter(|p| p.id != opened && !is_launch(p))
         .map(|p| p.id)
         .collect()
+}
+
+/// `leftovers` of `name`'s debug tab (`opened` the new one), each with
+/// the Kludge pane in its tab (`kludge: <name>`, 3.48.0), when there is
+/// one: the old tab goes whole, so a new Debug replaces it. Issei's pane
+/// is kept (`--keep`) once Issei ends, so the old tab still has both; a
+/// Kludge left there would hold the same debug set as the new one. A
+/// tab's Kludge goes with the first leftover of that tab only; a Kludge
+/// pane in a tab with no leftover (the running launch's) is never named.
+pub fn leftovers_with_kludge(
+    sessions: &[ply::Session],
+    name: &str,
+    opened: u64,
+) -> Vec<(u64, Option<u64>)> {
+    let title = tab_title(name);
+    let ktitle = kludge_title(name);
+    let gone = leftovers(sessions, &title, opened);
+    let mut out = Vec::new();
+    let mut paired: Vec<u64> = Vec::new();
+    for s in sessions.iter().filter(|s| s.live && s.name == SESSION) {
+        for t in &s.tabs {
+            let mut kludge = t
+                .panes
+                .iter()
+                .find(|p| p.name == ktitle && p.id != opened)
+                .map(|p| p.id);
+            // The new tab's own panes are never closed.
+            if t.panes.iter().any(|p| p.id == opened) {
+                kludge = None;
+            }
+            for p in t.panes.iter().filter(|p| gone.contains(&p.id)) {
+                let k = kludge.take().filter(|k| !paired.contains(k));
+                if let Some(k) = k {
+                    paired.push(k);
+                }
+                out.push((p.id, k));
+            }
+        }
+    }
+    out
 }
 
 /// The debug tab already running for `name` in `ply ls` (its Issei pane).
@@ -1282,21 +1638,24 @@ impl super::IsseiSource {
             adapter(self.app(slug, app).and_then(|a| a.debug_kind.as_deref()))
         };
         match &self.nodes[n].item {
-            Item::RunProject { slug } => self
-                .projects
-                .iter()
-                .find(|p| &p.slug == slug)
-                .map(|p| {
-                    p.apps
-                        .iter()
-                        .filter(|a| a.enabled)
-                        .map(|a| DebugApp {
-                            id: a.id.clone(),
-                            adapter: kind(slug, &a.id),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            Item::RunProject { slug } => {
+                // A twin is not offered: it runs a program already here.
+                let out: Vec<String> = self.twins_of(n).into_iter().map(|(_, o)| o).collect();
+                self.projects
+                    .iter()
+                    .find(|p| &p.slug == slug)
+                    .map(|p| {
+                        p.apps
+                            .iter()
+                            .filter(|a| a.enabled && !out.contains(&a.id))
+                            .map(|a| DebugApp {
+                                id: a.id.clone(),
+                                adapter: kind(slug, &a.id),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
             Item::RunProfile { members, .. } => {
                 let one = members
                     .iter()
@@ -1306,6 +1665,63 @@ impl super::IsseiSource {
                     .map(|(p, a)| DebugApp {
                         id: if one { a.clone() } else { format!("{p}/{a}") },
                         adapter: kind(p, a),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The twins in Run row `n` (3.48.0, `twins`): pairs (kept, left
+    /// out) of debuggable apps that run one program, ids as the chooser
+    /// has them; a profile's are found within each of its projects.
+    pub(super) fn twins_of(&self, n: usize) -> Vec<(String, String)> {
+        let env = self.row_env(n);
+        let found = |slug: &str, ids: &[(String, String)]| -> Vec<(String, String)> {
+            let apps: Vec<(String, &parse::App)> = ids
+                .iter()
+                .filter_map(|(shown, id)| self.app(slug, id).map(|a| (shown.clone(), a)))
+                .collect();
+            twins(&apps, &env)
+        };
+        match &self.nodes[n].item {
+            Item::RunProject { slug } => {
+                let ids: Vec<(String, String)> = self
+                    .projects
+                    .iter()
+                    .find(|p| &p.slug == slug)
+                    .map(|p| {
+                        p.apps
+                            .iter()
+                            .filter(|a| a.enabled)
+                            .map(|a| (a.id.clone(), a.id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                found(slug, &ids)
+            }
+            Item::RunProfile { members, .. } => {
+                let one = members
+                    .iter()
+                    .all(|(p, _)| Some(p) == members.first().map(|m| &m.0));
+                let mut slugs: Vec<&String> = Vec::new();
+                for (p, _) in members {
+                    if !slugs.contains(&p) {
+                        slugs.push(p);
+                    }
+                }
+                slugs
+                    .into_iter()
+                    .flat_map(|slug| {
+                        let ids: Vec<(String, String)> = members
+                            .iter()
+                            .filter(|(p, _)| p == slug)
+                            .map(|(p, a)| {
+                                let shown = if one { a.clone() } else { format!("{p}/{a}") };
+                                (shown, a.clone())
+                            })
+                            .collect();
+                        found(slug, &ids)
                     })
                     .collect()
             }
@@ -1397,6 +1813,11 @@ impl super::IsseiSource {
         } else {
             self.armed.clear();
         }
+        let twins = self.twins_of(n);
+        if !twins.is_empty() && !matches!(self.nodes[n].item, Item::RunProject { .. }) {
+            self.status.push(twins_refused(&self.nodes[n].text, &twins));
+            return DebugGo::Wait;
+        }
         let apps = self.debug_apps_of(n);
         if apps.is_empty() {
             self.status
@@ -1445,12 +1866,20 @@ impl super::IsseiSource {
             self.status.push(why);
             return DebugGo::Wait;
         }
-        let (Some(ply), Some((kludge, _))) = (self.ply.clone(), self.kludge.clone()) else {
+        let (Some(ply), Some((kludge, kludge_r))) = (self.ply.clone(), self.kludge.clone()) else {
             return DebugGo::Wait;
         };
+        let kludge_new = matches!(*self.lock_kv(), Some(Some(v)) if v >= KLUDGE_ENTRY);
         let Some(launch) = self.launch_item(n, false) else {
             return DebugGo::Wait;
         };
+        // A program twice in the row (3.48.0, `twins_of`): a profile is
+        // refused, a project's twin is left out of the launch.
+        let twins = self.twins_of(n);
+        if !twins.is_empty() && !matches!(self.nodes[n].item, Item::RunProject { .. }) {
+            self.status.push(twins_refused(&self.nodes[n].text, &twins));
+            return DebugGo::Wait;
+        }
         let apps = self.debug_apps_of(n);
         let Some(flags) = debug_flags(&apps, &self.debug_on(n, &apps)) else {
             self.status
@@ -1479,6 +1908,19 @@ impl super::IsseiSource {
             }
             _ => return DebugGo::Wait,
         };
+        if !twins.is_empty() {
+            // Only the apps kept: `--mode debug` would start a twin too.
+            a.push("--apps".into());
+            a.push(
+                apps.iter()
+                    .map(|x| x.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            let line = twins_left_out(&name, &twins);
+            say!("issei: {line}");
+            self.status.push(line);
+        }
         a.extend(flags);
         let key = super::row_key(&launch).unwrap_or_default();
         if let Some(p) = self.policy_once.remove(&key)
@@ -1538,6 +1980,7 @@ impl super::IsseiSource {
             env,
             events,
             by_hand,
+            kludge_new,
         };
         self.prod_ok = None;
         self.armed.clear();
@@ -1615,45 +2058,55 @@ impl super::IsseiSource {
                     }))
                 }
             };
-            run_routed(&*ply, TOOL.log, &job, &route, alive, quiet, &|said| {
-                send(match said {
-                    Said::Started(st) => Payload::PlyStarted {
-                        title: title.clone(),
-                        track: true,
-                        got: Ok(ply::Went {
-                            started: st,
-                            instead: None,
-                        }),
-                    },
-                    Said::Kludge(st) => Payload::Status(format!(
-                        "{}: attached, left of Issei (Ply {} · tab {})",
-                        kludge_title(&name),
-                        st.session,
-                        st.tab + 1
-                    )),
-                    Said::Line(l) => Payload::Status(l),
-                    Said::Route(editor) => Payload::DebugNote {
-                        title: title.clone(),
-                        note: Note::Route(editor),
-                    },
-                    Said::Attach(a) => Payload::DebugNote {
-                        title: title.clone(),
-                        note: Note::Attach(a),
-                    },
-                    Said::Over => Payload::DebugNote {
-                        title: title.clone(),
-                        note: Note::Over,
-                    },
-                    Said::Note(n) => Payload::DebugNote {
-                        title: title.clone(),
-                        note: Note::Says(n),
-                    },
-                    Said::Failed { why, fails, over } => Payload::DebugNote {
-                        title: title.clone(),
-                        note: Note::Failed { why, fails, over },
-                    },
-                })
-            });
+            let ended: Option<&dyn Runner> = kludge_new.then_some(&*kludge_r);
+            run_routed(
+                &*ply,
+                TOOL.log,
+                &job,
+                &route,
+                ended,
+                alive,
+                quiet,
+                &|said| {
+                    send(match said {
+                        Said::Started(st) => Payload::PlyStarted {
+                            title: title.clone(),
+                            track: true,
+                            got: Ok(ply::Went {
+                                started: st,
+                                instead: None,
+                            }),
+                        },
+                        Said::Kludge(st) => Payload::Status(format!(
+                            "{}: attached, left of Issei (Ply {} · tab {})",
+                            kludge_title(&name),
+                            st.session,
+                            st.tab + 1
+                        )),
+                        Said::Line(l) => Payload::Status(l),
+                        Said::Route(editor) => Payload::DebugNote {
+                            title: title.clone(),
+                            note: Note::Route(editor),
+                        },
+                        Said::Attach(a) => Payload::DebugNote {
+                            title: title.clone(),
+                            note: Note::Attach(a),
+                        },
+                        Said::Over => Payload::DebugNote {
+                            title: title.clone(),
+                            note: Note::Over,
+                        },
+                        Said::Note(n) => Payload::DebugNote {
+                            title: title.clone(),
+                            note: Note::Says(n),
+                        },
+                        Said::Failed { why, fails, over } => Payload::DebugNote {
+                            title: title.clone(),
+                            note: Note::Failed { why, fails, over },
+                        },
+                    })
+                },
+            );
         });
         DebugGo::Started
     }
@@ -1752,6 +2205,7 @@ mod tests {
             cwd: "/a:b/api".into(),
             port: 5678,
             adapter: "debugpy".into(),
+            entry: None,
         };
         assert_eq!(r.spec(), "shop-api=/a:b/api:5678:debugpy");
     }
@@ -1780,6 +2234,7 @@ mod tests {
             by_hand:
                 "cd /Users/me/src/demo-shop && /x/issei launch demo-shop --env local --mode debug"
                     .into(),
+            kludge_new: false,
         }
     }
 
@@ -1913,6 +2368,7 @@ mod tests {
             cwd: "/a:b/web".into(),
             port: 9229,
             adapter: "node".into(),
+            entry: None,
         };
         let k = kludge_args(&j, 7, &[r]);
         let tail = k.iter().position(|x| x == "--").unwrap();
@@ -2440,6 +2896,464 @@ mod tests {
             running(&all, "other"),
             None,
             "a title, not a name, is not it"
+        );
+    }
+
+    // ───────── 3.48.0 ─────────
+
+    /// The Issei pane is kept (`--keep`, before `--json`), so its last
+    /// lines stay on screen when Issei ends.
+    #[test]
+    fn the_issei_pane_is_kept_when_issei_ends() {
+        let a = tab_args(&job());
+        let dash = a.iter().position(|x| x == "--").unwrap();
+        assert_eq!(a[10..dash], ["--keep", "--json"]);
+        assert_eq!(a.iter().filter(|x| *x == "--keep").count(), 1);
+    }
+
+    /// Issei 6.0.0's `debug_ready.entry` is read; Kludge 8.15.0 gets it as
+    /// `--entry <app>=<file>`, an older Kludge never does.
+    #[test]
+    fn the_entry_file_goes_to_kludge_only_when_it_takes_it() {
+        let line = r#"{"type":"debug_ready","app":"shop/api","adapter":"debugpy","port":5678,"cwd":"/r/api","entry":"/r/api/src/server.py"}"#;
+        let Some(Event::Ready(r)) = event(line) else {
+            panic!("a ready app")
+        };
+        assert_eq!(r.entry.as_deref(), Some("/r/api/src/server.py"));
+        let none = r#"{"type":"debug_ready","app":"web","adapter":"node","port":9229,"cwd":"/r/web","entry":""}"#;
+        let Some(Event::Ready(w)) = event(none) else {
+            panic!("a ready app")
+        };
+        assert_eq!(w.entry, None, "an empty entry is none");
+        let old = kludge_args(&job(), 7, &[r.clone(), w.clone()]);
+        assert!(!old.contains(&"--entry".to_string()), "{old:?}");
+        let j = Job {
+            kludge_new: true,
+            ..job()
+        };
+        let new = kludge_args(&j, 7, &[r, w]);
+        let dash = new.iter().position(|x| x == "--").unwrap();
+        assert_eq!(
+            new[dash + 1..],
+            [
+                "/x/kludge",
+                "debug",
+                "--set",
+                "demo-shop",
+                "--app",
+                "shop-api=/r/api:5678:debugpy",
+                "--app",
+                "web=/r/web:9229:node",
+                "--entry",
+                "shop-api=/r/api/src/server.py"
+            ]
+        );
+    }
+
+    /// The reason goes on stdin: one line, ANSI gone, cut.
+    #[test]
+    fn the_ended_call_carries_the_reason_on_stdin_only() {
+        assert_eq!(
+            ended_args("demo shop", "shop/api"),
+            [
+                "debug",
+                "--set",
+                "demo-shop",
+                "--ended",
+                "shop-api",
+                "--reason",
+                "-"
+            ]
+        );
+        assert_eq!(
+            ended_reason("\n\x1b[31mexited 1\x1b[0m: address in use\nmore"),
+            "exited 1: address in use\n"
+        );
+        let long = ended_reason(&"x".repeat(400));
+        assert_eq!(long.chars().count(), ENDED_MAX + 4);
+        assert!(long.ends_with("...\n"));
+    }
+
+    /// Kludge's `debug --set … --ended` as a fake: records each call
+    /// with its stdin; exit 0.
+    #[derive(Default)]
+    struct EndedKludge {
+        calls: std::sync::Mutex<Vec<(Vec<String>, String)>>,
+    }
+
+    impl Runner for EndedKludge {
+        fn run(
+            &self,
+            args: &[String],
+            timeout: Duration,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> (
+            Option<i32>,
+            Result<crate::command::Output, crate::command::Failure>,
+        ) {
+            self.run_in(args, None, timeout, cancel)
+        }
+
+        fn run_in(
+            &self,
+            args: &[String],
+            input: Option<&[u8]>,
+            _timeout: Duration,
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> (
+            Option<i32>,
+            Result<crate::command::Output, crate::command::Failure>,
+        ) {
+            self.calls.lock().unwrap().push((
+                args.to_vec(),
+                String::from_utf8_lossy(input.unwrap_or_default()).into_owned(),
+            ));
+            (
+                Some(0),
+                Ok(crate::command::Output {
+                    text: String::new(),
+                    truncated: false,
+                    stderr: String::new(),
+                }),
+            )
+        }
+    }
+
+    /// The worker run to its end on `lines` (written before it starts,
+    /// `ls` listing the running tab), Kludge `new` or not: what it said
+    /// and each `--ended` call Kludge got.
+    fn run_ended(tag: &str, lines: &str, new: bool) -> (Vec<Said>, Vec<(Vec<String>, String)>) {
+        let dir = std::env::temp_dir().join(format!(
+            "pluck-test-debug-ended-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::outside::private_dir(&dir).unwrap();
+        let events = crate::outside::write_private(&dir, "issei-events", "jsonl", lines).unwrap();
+        let ls = include_str!("../testdata/ply-3.5-spec-ls-debug.json");
+        let ply = ply::tests::FakePly::new("ply 3.5.0\n", ls);
+        let kludge = EndedKludge::default();
+        let j = Job {
+            events,
+            kludge_new: new,
+            ..job()
+        };
+        let said = std::sync::Mutex::new(Vec::new());
+        run_routed(
+            &ply,
+            "test",
+            &j,
+            &Route::Kludge,
+            Some(&kludge),
+            Duration::from_secs(60),
+            QUIET,
+            &|s| said.lock().unwrap().push(s),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            said.into_inner().unwrap(),
+            kludge.calls.into_inner().unwrap(),
+        )
+    }
+
+    const TWO_READY_ONE_FAILS: &str = "{\"type\":\"planned\",\"apps\":[{\"app\":\"api\",\"mode\":\"debug\",\"adapter\":\"debugpy\"},{\"app\":\"web\",\"mode\":\"debug\",\"adapter\":\"node\"}]}\n\
+         {\"type\":\"debug_ready\",\"app\":\"api\",\"adapter\":\"debugpy\",\"port\":5678,\"cwd\":\"/r/api\",\"entry\":\"/r/api/main.py\"}\n\
+         {\"type\":\"debug_ready\",\"app\":\"web\",\"adapter\":\"node\",\"port\":9229,\"cwd\":\"/r/web\"}\n\
+         {\"type\":\"fail\",\"app\":\"api\",\"reason\":\"exited with code 1: OSError: [Errno 48] Address already in use\",\"tail\":[\"Traceback\"]}\n\
+         {\"type\":\"down\"}\n";
+
+    /// A `fail` after Kludge opened is handed to its set for that app;
+    /// at `down` every other app Kludge has is told the launch ended,
+    /// naming what failed. The reason never in argv; once per app.
+    #[test]
+    fn a_fail_after_kludge_opened_is_handed_to_kludge_with_its_reason() {
+        let (said, calls) = run_ended("new", TWO_READY_ONE_FAILS, true);
+        assert!(
+            said.iter().any(|s| matches!(s, Said::Kludge(_))),
+            "{said:?}"
+        );
+        assert_eq!(
+            calls,
+            [
+                (
+                    ended_args("demo-shop", "api"),
+                    "exited with code 1: OSError: [Errno 48] Address already in use\n".to_string()
+                ),
+                (
+                    ended_args("demo-shop", "web"),
+                    "the launch ended: api: exited with code 1: OSError: [Errno 48] Address already in use\n"
+                        .to_string()
+                ),
+            ]
+        );
+        for (args, _) in &calls {
+            assert!(
+                !args.iter().any(|a| a.contains("Address")),
+                "no reason in argv: {args:?}"
+            );
+        }
+        // The footer and row still say it, as before.
+        assert!(
+            matches!(said.last(), Some(Said::Failed { why, .. }) if why.contains("Address already in use")),
+            "{said:?}"
+        );
+        // A clean end: each app told the launch ended.
+        let clean = TWO_READY_ONE_FAILS.replace(
+            "{\"type\":\"fail\",\"app\":\"api\",\"reason\":\"exited with code 1: OSError: [Errno 48] Address already in use\",\"tail\":[\"Traceback\"]}\n",
+            "",
+        );
+        let (_, calls) = run_ended("clean", &clean, true);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(a, i)| (a[4].as_str(), i.as_str()))
+                .collect::<Vec<_>>(),
+            [("api", "the launch ended\n"), ("web", "the launch ended\n")]
+        );
+        // An older Kludge is never asked.
+        let (said, calls) = run_ended("old", TWO_READY_ONE_FAILS, false);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(said.iter().any(|s| matches!(s, Said::Kludge(_))));
+    }
+
+    /// A `fail` before Kludge opened (nothing ready) tells Kludge
+    /// nothing: there is no pane to tell.
+    #[test]
+    fn nothing_is_handed_to_kludge_before_its_pane_opened() {
+        let (said, calls) = run_ended(
+            "early",
+            "{\"type\":\"planned\",\"apps\":[{\"app\":\"api\",\"mode\":\"debug\",\"adapter\":\"debugpy\"}]}\n\
+             {\"type\":\"fail\",\"app\":\"api\",\"reason\":\"pre-flight: no debugpy\"}\n{\"type\":\"down\"}\n",
+            true,
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(!said.iter().any(|s| matches!(s, Said::Kludge(_))));
+    }
+
+    /// A kept Issei pane (`ply` holds it after Issei ended) is a
+    /// leftover, and the Kludge beside it goes with it: a new Debug
+    /// replaces the old tab whole. Never the new tab's panes, never a
+    /// running launch's Kludge.
+    #[test]
+    fn a_kept_pane_and_its_kludge_are_closed_for_a_new_debug() {
+        let pane = |id: u64, name: &str, process: &str, idle: bool| serde_json::json!({"id": id, "name": name, "process": process, "idle": idle});
+        let (t, k) = ("debug: demo-shop", "kludge: demo-shop");
+        let ls = serde_json::json!([{
+            "name": "debug", "live": true,
+            "tabs": [
+                {"index": 0, "panes": [pane(5, k, "kludge", false), pane(4, t, "ply", false)]},
+                {"index": 1, "panes": [pane(9, t, "issei", false)]},
+                {"index": 2, "panes": [pane(30, t, "ply", false)]},
+                {"index": 3, "panes": [pane(40, "debug: other", "ply", false), pane(41, "kludge: other", "kludge", false)]},
+            ]
+        }]);
+        let all = ply::sessions(&ls.to_string()).unwrap();
+        assert_eq!(found(&all, "demo-shop"), Found::Running(9));
+        // The new tab is pane 9's (just opened): the old tab with Kludge
+        // goes whole, the kept pane alone in tab 2 goes, `other` stays.
+        assert_eq!(
+            leftovers_with_kludge(&all, "demo-shop", 9),
+            [(4, Some(5)), (30, None)]
+        );
+        // Only a kept pane: a leftover, not a running launch.
+        let kept = serde_json::json!([{"name": "debug", "live": true, "tabs": [
+            {"index": 0, "panes": [pane(5, k, "kludge", false), pane(4, t, "ply", false)]}
+        ]}]);
+        assert_eq!(
+            found(&ply::sessions(&kept.to_string()).unwrap(), "demo-shop"),
+            Found::Leftover(4)
+        );
+        // A running launch with Kludge beside it: nothing is named.
+        let running = serde_json::json!([{"name": "debug", "live": true, "tabs": [
+            {"index": 0, "panes": [pane(5, k, "kludge", false), pane(4, t, "issei", false)]}
+        ]}]);
+        assert_eq!(
+            leftovers_with_kludge(
+                &ply::sessions(&running.to_string()).unwrap(),
+                "demo-shop",
+                9
+            ),
+            Vec::<(u64, Option<u64>)>::new()
+        );
+    }
+
+    /// The worker closes the old tab's Kludge, then its kept Issei pane,
+    /// through checked `close-pane`s, after the new tab is open.
+    #[test]
+    fn the_worker_closes_the_old_tab_whole_after_the_new_one_opened() {
+        let pane = |id: u64, name: &str, process: &str| serde_json::json!({"id": id, "name": name, "process": process, "idle": false});
+        let ls = serde_json::json!([{"name": "debug", "live": true, "tabs": [
+            {"index": 0, "panes": [pane(5, "kludge: demo-shop", "kludge"), pane(4, "debug: demo-shop", "ply")]},
+            {"index": 1, "panes": [pane(1, "debug: demo-shop", "issei")]},
+        ]}]);
+        let dir =
+            std::env::temp_dir().join(format!("pluck-test-debug-oldtab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::outside::private_dir(&dir).unwrap();
+        let events =
+            crate::outside::write_private(&dir, "issei-events", "jsonl", "{\"type\":\"down\"}\n")
+                .unwrap();
+        let p = ply::tests::FakePly::new("ply 3.5.0\n", &ls.to_string());
+        let j = Job { events, ..job() };
+        run(&p, "test", &j, Duration::from_secs(60), QUIET, &|_| {});
+        let _ = std::fs::remove_dir_all(&dir);
+        let closes: Vec<Vec<String>> = p
+            .calls()
+            .into_iter()
+            .filter(|c| c[0] == "close-pane")
+            .collect();
+        assert_eq!(
+            closes,
+            [
+                ply::close_args("debug", 5, "kludge: demo-shop", true),
+                ply::close_args("debug", 4, "debug: demo-shop", true),
+            ]
+        );
+    }
+
+    fn app(json: serde_json::Value) -> parse::App {
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// What an app starts: debugpy's options skipped (also a config's own
+    /// doubled `-m debugpy --listen`), a file joined to its folder.
+    #[test]
+    fn an_apps_entry_is_its_file_or_module_past_debugpy() {
+        let e = |dir: &str, debug: &[&str]| {
+            entry_of(&app(
+                serde_json::json!({"id": "a", "dir": dir, "debug": debug}),
+            ))
+        };
+        assert_eq!(
+            e(
+                "svc",
+                &[
+                    "python",
+                    "-m",
+                    "debugpy",
+                    "--listen",
+                    "127.0.0.1:{debug_port}",
+                    "main.py"
+                ]
+            )
+            .as_deref(),
+            Some("file:svc/main.py")
+        );
+        assert_eq!(
+            e(
+                ".",
+                &[
+                    "python",
+                    "-m",
+                    "debugpy",
+                    "--listen",
+                    "127.0.0.1:{debug_port}",
+                    "-m",
+                    "debugpy",
+                    "--listen",
+                    "5678",
+                    "--wait-for-client",
+                    "{root}/svc/./main.py"
+                ]
+            )
+            .as_deref(),
+            Some("file:svc/main.py"),
+            "a launch.json config that wrapped debugpy itself"
+        );
+        assert_eq!(
+            e(
+                "svc",
+                &[
+                    "python", "-m", "debugpy", "--listen", "x", "-m", "uvicorn", "app:app"
+                ]
+            )
+            .as_deref(),
+            Some("module:uvicorn")
+        );
+        assert_eq!(
+            e(
+                ".",
+                &[
+                    "node",
+                    "--inspect=127.0.0.1:{debug_port}",
+                    "./web/server.js"
+                ]
+            )
+            .as_deref(),
+            Some("file:web/server.js")
+        );
+        assert_eq!(
+            e(
+                "svc",
+                &[
+                    "python",
+                    "-m",
+                    "debugpy",
+                    "--listen",
+                    "x",
+                    "-c",
+                    "from a import b; b()"
+                ]
+            ),
+            None
+        );
+        // No debug command: the run command.
+        let a = app(
+            serde_json::json!({"id": "a", "dir": "x", "run": ["uv", "run", "python", "app.py"]}),
+        );
+        assert_eq!(entry_of(&a).as_deref(), Some("file:x/app.py"));
+    }
+
+    /// The user's case before Issei 6.0.0 folds it: a folder app and the
+    /// launch.json config that debugs the same server.
+    #[test]
+    fn a_launch_config_debugging_an_apps_program_is_its_twin() {
+        let server = app(serde_json::json!({
+            "id": "adaptcli", "dir": "adaptcli", "debug_kind": "debugpy",
+            "run": ["uv", "run", "python", "server.py"],
+            "debug": ["python", "-m", "debugpy", "--listen", "127.0.0.1:{debug_port}", "server.py"],
+            "ports": {"local": 8500}
+        }));
+        let config = app(serde_json::json!({
+            "id": "debug-server-py", "dir": ".", "debug_kind": "debugpy",
+            "run": ["python", "{root}/adaptcli/server.py"],
+            "debug": ["python", "-m", "debugpy", "--listen", "127.0.0.1:{debug_port}", "{root}/adaptcli/server.py"],
+            "ports": {"local": null}
+        }));
+        let other = app(serde_json::json!({
+            "id": "worker", "dir": "worker", "debug_kind": "debugpy",
+            "run": ["uv", "run", "python", "server.py"],
+            "ports": {"local": 8500}
+        }));
+        let apps = vec![
+            ("adaptcli".to_string(), &server),
+            ("debug-server-py".to_string(), &config),
+            ("worker".to_string(), &other),
+        ];
+        assert_eq!(
+            twins(&apps, "local"),
+            [("adaptcli".to_string(), "debug-server-py".to_string())],
+            "another folder's server.py on the same port is another program"
+        );
+        // Same folder, same port, different files: one port, so twins.
+        let a = app(
+            serde_json::json!({"id": "a", "dir": "s", "debug_kind": "debugpy", "run": ["python", "a.py"], "ports": {"xq1": 8000}}),
+        );
+        let b = app(
+            serde_json::json!({"id": "b", "dir": "./s", "debug_kind": "debugpy", "run": ["python", "b.py"], "ports": {"xq1": 8000}}),
+        );
+        let pair = vec![("a".to_string(), &a), ("b".to_string(), &b)];
+        assert_eq!(twins(&pair, "xq1"), [("a".to_string(), "b".to_string())]);
+        assert!(twins(&pair, "local").is_empty(), "no port known in local");
+        // An app with no debugger is never a twin.
+        let c = app(
+            serde_json::json!({"id": "c", "dir": "s", "debug_kind": "none", "run": ["python", "a.py"]}),
+        );
+        let pair = vec![("a".to_string(), &a), ("c".to_string(), &c)];
+        assert!(twins(&pair, "local").is_empty());
+        assert_eq!(
+            twins_left_out("shop", &[("a".into(), "b".into())]),
+            "debug: shop: b runs the same program as a; debugging it once, b left out (Issei 6 keeps one app per program)"
         );
     }
 }

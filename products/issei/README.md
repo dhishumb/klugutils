@@ -115,11 +115,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v5.0.0             # optional: pin to the latest tagged release
+git checkout v6.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v5.0.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v6.0.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -161,7 +161,7 @@ fields.
 |---|---|
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, editable in place, every key × `local` and each environment, secrets masked, `- needs value` where a secret has none, where each value came from; `r` reads gitops again (your edits kept), `t` takes gitops's value for one marked `gitops differs`. Mass edit, one environment at a time: `E` opens the one under the cursor in your editor (the *editor command* setting, as for debugging): `KEY=value` lines, each secret with no value an empty `KEY=` under `# missing secret`, a filled secret `********` while masked (keep it to keep the value); save and close applies only what you changed (a line taken out removes its value), one line says what; `I` merges a file into it, `S` sets one key in one environment across apps. The columns follow *gitops: env order* (`local, dit, xq1`, the rest, `prod`) |
-| **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the run profiles (one per app made for you, and yours: `Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project; the number beside a check is its place in the start order); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
+| **3 run** | a one-line legend, then env and mode on top (`Space` cycles them: the env through the checked projects' real envs, `local → dit → xq1 → prod` for a gitops project, and that env is what the launch uses; mode run / debug / test), your run profiles (`Space` or Enter loads one, `p` saves the checked set as one with its env by name, `d` deletes the one under the cursor; the one-app profiles issei makes are not listed here), then every project's apps (`Space` checks one or a whole project; a loaded profile numbers its apps in their start order, and a set you checked by hand, which starts all at once, has no numbers; a long app id ends in `…`); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
 | **4 story** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
 | **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **6 lint** | hygiene findings across every project; Enter jumps to the cell |
@@ -228,6 +228,9 @@ issei app set payments api --env-policy issei-wins   # that app's policy from no
 issei app set payments api --venv ../.venv           # the Python venv its commands run in (off | auto = look for one)
 issei app set payments api --run 'python server.py' --debug ''   # its run command; an empty debug = derive one from run
 issei app set payments worker --role service        # it keeps running (a task: runs to its end, waited for in a profile)
+issei app fold --all --dry-run                   # launch.json twins of an app (the same program) a store from before 6.0.0 has; without --dry-run: folded, a copy kept first
+issei app fold payments --from debug-api --into api   # fold one by hand (app ids): its debug setup to api, its profiles rewritten
+issei launch widget-api --env xq1 --mode debug   # a gitops project's real env name (issei list --json: envs)
 issei profile save checkout payments billing web --env qa --mode debug
 issei launch --profile checkout                  # the saved set, in its order; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
@@ -276,8 +279,20 @@ usage error) and then `down` as the last line; the exit code is as
 before, and only a refusal before the file can be made (its folder is
 not there) is not in it. `debug_ready` comes once a debugged app's debugger is listening
 (`app`, `adapter`, `port`, `pid`, `root`, `cwd`, `launch_json`, `config`
-= the launch.json entry to pick); `profile list --json` marks the
-profiles issei made with `"default": true`. Data goes to stdout, messages to stderr; exit 0 is
+= the launch.json entry to pick; 6.0.0: `entry`, the file the program
+starts from, when issei can find it: its script, or its module's file,
+`src/` layouts included); `profile list --json` marks the
+profiles issei made with `"default": true`, and its `env` is the env's
+real name (6.0.0: `xq1`, not `dev`). `list --json` gives each project
+its `envs` (6.0.0): the env names a launch takes, in the order the TUI
+cycles them (`local, dit, xq1, prod` for a gitops project, `local, dev,
+qa, prod` for any other), and each app its `debug_from` (the launch
+config its debug setup came from, else `null`). `launch --env NAME`
+takes one of those names (or `local` / `dev` / `qa` / `prod`, as
+before); `--db-env NAME` still picks any store env by name and wins over
+`--env`. The last line a failed launch prints is why: `issei: <app>
+failed, so the launch stopped: <reason>` (or `pre-flight failed: <app>:
+<reason>`). Data goes to stdout, messages to stderr; exit 0 is
 success, 1 the thing failed (not found, lint errors, an app that died),
 2 a usage error (an unknown verb or flag says `unrecognized`). `env
 set` reads the value from stdin and refuses a terminal, so a secret is
@@ -320,7 +335,15 @@ project's own VS Code debug configs. Each one issei can run (`python` /
 already sits in its folder; Space ticks it, `v` makes it a service or a
 task. A ticked one becomes an app of its own (named after the config;
 its `env` goes into the app's local env, its `envFile` is its env file,
-a `--port N` or a `PORT` in its env its port). The ones it cannot run
+a `--port N` or a `PORT` in its env its port). **One program is one
+app** (6.0.0): a config that runs the program of a detected app (the
+same file, module or script, named from the root or from the app's
+folder, or a service on the same port in that folder) is shown as
+`debug setup of <app>` and becomes that app's debug command (its
+`args`, and its `env` over the local values), not a second app. A
+config that runs `-m debugpy` itself (`--listen 5678 --wait-for-client
+server.py`) is read as the program it starts: issei adds its own
+debugpy, once. The ones it cannot run
 say why, dimmed (attach only, needs the open file, asks for input, a
 type not handled yet). issei's own attach entries are not listed, and
 compounds and `tasks.json` are not read. These files are only read:

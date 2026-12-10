@@ -83,6 +83,10 @@ pub struct AppLaunch {
     /// named like one): their values are masked wherever the app's own
     /// output is shown back (a failure's tail).
     pub secret_keys: Vec<String>,
+    /// In debug mode, the file the program starts in (absolute), when
+    /// its command names one that is there: `debug_ready`'s `entry`, what
+    /// Kludge opens first (6.0.0).
+    pub entry: Option<PathBuf>,
 }
 
 impl AppLaunch {
@@ -131,6 +135,10 @@ pub struct LaunchPlan {
     /// Start the apps one at a time in plan order, each once the one
     /// before it is up (a service) or done (a task): a run profile.
     pub ordered: bool,
+    /// The store env the launch uses, by its real name (`--db-env`, or
+    /// a gitops project's `xq1` chosen as `--env`), when not one of
+    /// the four; [`LaunchPlan::env_label`] is what labels show.
+    pub db_env: Option<String>,
 }
 
 impl LaunchPlan {
@@ -158,6 +166,12 @@ impl LaunchPlan {
         } else {
             names.join(" + ")
         }
+    }
+
+    /// The env's name for the attach entries (`issei: api (xq1)`): the
+    /// store env by its real name, else the launch's env.
+    pub fn env_name(&self) -> String {
+        self.db_env.clone().unwrap_or_else(|| self.env.to_string())
     }
 
     /// Whether any app runs in debug mode.
@@ -331,6 +345,7 @@ pub fn build_many_opts(
         mode,
         apps: Vec::new(),
         ordered: opts.order.is_some(),
+        db_env: opts.db_env.clone(),
     };
 
     // Service ports first, so debug ports avoid them.
@@ -455,7 +470,6 @@ fn build_app(
     // speaks; a debug command derived from a Python run command is
     // debugpy's.
     let mut debug_kind = app.debug_kind;
-    let mut derived = false;
     let (pre, mut argv) = match mode {
         Mode::Run => (None, app.run.clone()),
         Mode::Test => (None, app.test.clone()),
@@ -465,7 +479,6 @@ fn build_app(
                 match debugcmd::derive_debugpy(&app.run) {
                     Some(d) => {
                         debug_kind = DebugKind::Debugpy;
-                        derived = true;
                         (pre, d)
                     }
                     // Never a debug run without the debugger.
@@ -644,7 +657,9 @@ fn build_app(
         if has {
             debugcmd::drop_uv_prefix(&mut argv);
         } else {
-            if derived && debugcmd::is_uv_run(&argv) && !debugcmd::uv_with_debugpy(&argv) {
+            // A `uv run` can fetch debugpy for the run: derived or not
+            // (6.0.0: a stored `uv run` debug command too).
+            if debugcmd::is_uv_run(&argv) && !debugcmd::uv_with_debugpy(&argv) {
                 let at = if argv.get(2).is_some_and(|t| t == "--no-sync") {
                     3
                 } else {
@@ -661,8 +676,11 @@ fn build_app(
                     "debugpy is not in {where_}: uv fetches it for the run (needs index access); to have it there: uv add --dev debugpy"
                 ));
             } else if venv.is_some() {
-                warnings.push(format!(
-                    "debugpy is not in {where_}: `python -m debugpy` will fail; uv add --dev debugpy (or pip install debugpy into it)"
+                // 6.0.0: certain to fail, so refused before anything
+                // starts (it was a warning).
+                errors.push(format!(
+                    "{}/{}: debugpy is not in {where_} and this command cannot fetch it, so `python -m debugpy` would fail at once; uv add --dev debugpy (or pip install debugpy into that venv), then debug again",
+                    project.slug, app.app_id
                 ));
             }
         }
@@ -706,6 +724,16 @@ fn build_app(
         .map(|(k, v)| (k, expand(&v)))
         .collect();
     let debug_program = app.debug_program.as_ref().map(|p| PathBuf::from(expand(p)));
+    // The file a debugger's editor opens first (`debug_ready`'s
+    // `entry`), when the command names one that is there.
+    let entry = (mode == Mode::Debug)
+        .then(|| {
+            debug_program
+                .clone()
+                .filter(|p| p.is_file())
+                .or_else(|| crate::runnables::entry_file(&cwd, &argv))
+        })
+        .flatten();
 
     let ready = match (role, port) {
         (AppRole::Service, Some(p)) => ReadyCheck::Tcp(p),
@@ -747,6 +775,7 @@ fn build_app(
         mode,
         debug_wait: debug_wait && matches!(debug_kind, DebugKind::Debugpy | DebugKind::Node),
         secret_keys,
+        entry,
     })
 }
 

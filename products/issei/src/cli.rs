@@ -163,8 +163,13 @@ pub enum Command {
         /// `--mode` override).
         #[arg(long, short = 'p')]
         profile: Option<String>,
-        #[arg(long)]
-        env: Option<crate::model::EnvName>,
+        /// The env, by a project's real env name (`issei list --json`'s
+        /// `envs`: `local`, `dit`, `xq1`, `prod` for a gitops project)
+        /// or one of the four envs' names (`local`, `dev`, `qa`, `prod`:
+        /// dev = a gitops project's dev env, qa / prod = the settings'
+        /// envs). Default: the profile's, else local.
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
         #[arg(long)]
         mode: Option<crate::model::Mode>,
         /// Comma-separated app ids (default: every enabled app); one
@@ -539,8 +544,11 @@ pub enum ProfileCmd {
         name: String,
         #[arg(required = true)]
         slugs: Vec<String>,
-        #[arg(long, default_value = "local")]
-        env: crate::model::EnvName,
+        /// One of the projects' env names (`issei list --json`'s
+        /// `envs`: `local`, `dit`, `xq1`, … for a gitops project; the
+        /// four envs otherwise).
+        #[arg(long, default_value = "local", value_name = "NAME")]
+        env: String,
         #[arg(long, default_value = "run")]
         mode: crate::model::Mode,
         /// Comma-separated app ids (default: every enabled app); one
@@ -2000,12 +2008,98 @@ pub enum AppCmd {
         #[arg(long)]
         json: bool,
     },
+    /// One program is one app: fold each app made from a VS Code launch
+    /// configuration that runs the same program as an app found in the
+    /// project's folder into that app (it becomes the app's debug
+    /// setup). A store from before 6.0.0 is folded once on its first
+    /// open; this does it again, e.g. for a folder that was not there.
+    /// The store is copied first (`issei.db.pre-<version>`).
+    Fold {
+        /// The project; every project with `--all`.
+        slug: Option<String>,
+        #[arg(long, conflicts_with = "slug")]
+        all: bool,
+        /// List what would be folded; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// By hand, for a twin the rule does not see: the app that goes
+        /// (its debug setup moves to `--into`).
+        #[arg(long, requires = "into", requires = "slug")]
+        from: Option<String>,
+        /// By hand: the app that stays.
+        #[arg(long, requires = "from")]
+        into: Option<String>,
+        /// `[{"project","from","into","config","takes_debug"}]` and
+        /// `applied`.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
     use crate::model::EnvPolicy;
     let db = Db::open_default()?;
     match cmd {
+        AppCmd::Fold {
+            slug,
+            all,
+            dry_run,
+            from,
+            into,
+            json,
+        } => {
+            if slug.is_none() && !all {
+                cli_out::usage("issei app fold <slug> | --all [--dry-run] [--json]");
+            }
+            let folds = match (&slug, &from, &into) {
+                (Some(s), Some(f), Some(i)) => {
+                    let p = db
+                        .get_project(s)?
+                        .ok_or_else(|| anyhow::anyhow!("no project `{s}`"))?;
+                    vec![crate::fold::by_hand(&p, f, i)?]
+                }
+                _ => {
+                    if let Some(s) = &slug
+                        && db.get_project(s)?.is_none()
+                    {
+                        anyhow::bail!("no project `{s}`");
+                    }
+                    crate::fold::run(&db, slug.as_deref(), true)?
+                }
+            };
+            let mut backup = None;
+            if !dry_run && !folds.is_empty() {
+                backup = db.keep_copy()?;
+                for p in db.list_projects()? {
+                    let mine: Vec<_> = folds
+                        .iter()
+                        .filter(|f| f.project == p.slug)
+                        .cloned()
+                        .collect();
+                    crate::fold::apply(&db, &p, &mine)?;
+                }
+            }
+            if json {
+                cli_out::print_json(&serde_json::json!({
+                    "applied": !dry_run && !folds.is_empty(),
+                    "backup": backup,
+                    "folds": folds,
+                }));
+            } else if folds.is_empty() {
+                println!(
+                    "{}: nothing to fold (no launch configuration stored as an app runs an app's program)",
+                    slug.as_deref().unwrap_or("every project")
+                );
+            } else {
+                for f in &folds {
+                    println!("{}", f.line(dry_run));
+                }
+                if let Some(b) = backup {
+                    println!("the store as it was is kept at {}", b.display());
+                }
+            }
+            Ok(())
+        }
         AppCmd::Set {
             slug,
             app,
@@ -2486,7 +2580,7 @@ fn launch_selection(
 struct LaunchArgs {
     slugs: Vec<String>,
     profile: Option<String>,
-    env: Option<crate::model::EnvName>,
+    env: Option<String>,
     mode: Option<crate::model::Mode>,
     apps: Vec<String>,
     force: bool,
@@ -2734,9 +2828,6 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         ),
         None => None,
     };
-    let env = env
-        .or(profile.as_ref().map(|p| p.env))
-        .unwrap_or(crate::model::EnvName::Local);
     // With `--debug-apps` the rest run; else the flag, the profile's, run.
     let mode = if debug_apps.is_empty() {
         mode.or(profile.as_ref().map(|p| p.mode))
@@ -2749,6 +2840,22 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         .iter()
         .map(|(p, ids)| (p, ids.as_slice()))
         .collect();
+    // The env by its real name (6.0.0): `--env`, else the profile's,
+    // else local; a gitops project's `xq1` is its store env (as
+    // `--db-env xq1`), the four envs' names keep their meaning.
+    let refs: Vec<&crate::model::Project> = projects.iter().map(|(p, _)| p).collect();
+    let env_name = match env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(e) => match checked_env_name(&db, &cfg, &refs, e) {
+            Ok(n) => n,
+            Err(why) => sink.refuse_usage(label, &format!("--env: {why:#}")),
+        },
+        None => profile
+            .as_ref()
+            .map(|p| p.env_name())
+            .unwrap_or_else(|| "local".to_string()),
+    };
+    let (env, env_db) = crate::projenv::env_choice(&db, &cfg, &refs, &env_name);
+    let db_env = db_env.or(env_db);
     let opts = plan::Opts {
         policy: env_policy,
         debug_apps: debug_apps.clone(),
@@ -2815,7 +2922,20 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         sink.down();
     }
     if errors {
-        anyhow::bail!("pre-flight failed");
+        // The last line a kept pane shows says why (6.0.0).
+        let errs: Vec<&preflight::Finding> = findings
+            .iter()
+            .filter(|f| f.level == preflight::Level::Error)
+            .collect();
+        let first = errs[0];
+        let more = match errs.len() {
+            1 => String::new(),
+            n => format!(" (and {} more above)", n - 1),
+        };
+        match &first.app_id {
+            Some(app) => anyhow::bail!("pre-flight failed: {app}: {}{more}", first.text),
+            None => anyhow::bail!("pre-flight failed: {}{more}", first.text),
+        }
     }
     if warned {
         anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
@@ -2840,6 +2960,9 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         sup.launch(plan, cfg);
         let mut failed = false;
+        // The first failure: said again as the very last line, after the
+        // teardown's, so a pane kept open on the exit shows why (6.0.0).
+        let mut why: Option<(String, String)> = None;
         let mut stopping = false;
         loop {
             tokio::select! {
@@ -2880,7 +3003,10 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
                         sup.stop();
                     }
                     match &ev {
-                        RunEvent::Failed { .. } => failed = true,
+                        RunEvent::Failed { app_id, reason } => {
+                            failed = true;
+                            why.get_or_insert_with(|| (app_id.clone(), reason.clone()));
+                        }
                         RunEvent::AllReady => {
                             if mode == Mode::Test {
                                 sup.stop();
@@ -2898,6 +3024,9 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         // channel close first, the reader still sees an end.
         sink.refused(label, "the launch's supervisor stopped before its teardown");
         if failed {
+            if let Some((app, reason)) = &why {
+                eprintln!("issei: {app} failed, so the launch stopped: {reason}");
+            }
             std::process::exit(1);
         }
         Ok(())
@@ -2945,6 +3074,31 @@ fn tui_main(layout: Option<crate::config::Layout>) -> anyhow::Result<()> {
     crate::tui::host::run_tui(layout)
 }
 
+/// `name` when it is one of the env names a launch of `projects` can
+/// use ([`crate::projenv::launch_env_names`]); else the refusal naming
+/// them.
+fn checked_env_name(
+    db: &Db,
+    cfg: &Config,
+    projects: &[&crate::model::Project],
+    name: &str,
+) -> anyhow::Result<String> {
+    let name = name.trim();
+    let names = crate::projenv::launch_env_names(db, cfg, projects);
+    // The four envs' names keep their meaning for every project.
+    if names.iter().any(|n| n == name) || name.parse::<crate::model::EnvName>().is_ok() {
+        return Ok(name.to_string());
+    }
+    let whose = match projects {
+        [p] => p.slug.clone(),
+        _ => "these projects".to_string(),
+    };
+    anyhow::bail!(
+        "no env `{name}` for {whose} (its envs: {})",
+        names.join(", ")
+    )
+}
+
 fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     match cmd {
@@ -2964,7 +3118,7 @@ fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
                 println!(
                     "{:<16} {:<6} {:<6} {}",
                     p.name,
-                    p.env,
+                    p.env_name(),
                     p.mode,
                     apps.join(" ")
                 );
@@ -2997,21 +3151,26 @@ fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
                 };
                 pairs.extend(ids.into_iter().map(|id| (p.slug.clone(), id)));
             }
+            let cfg = Config::load(&db)?;
+            let refs: Vec<&crate::model::Project> = projects.iter().map(|(p, _)| p).collect();
+            let env = checked_env_name(&db, &cfg, &refs, &env)?;
             let mut profile = crate::model::Profile {
                 id: None,
                 name,
-                env,
+                env: crate::model::EnvName::Local,
+                db_env: None,
                 mode,
                 apps: pairs,
                 created_at: String::new(),
                 default: false,
             };
+            profile.set_env_name(&env);
             db.save_profile(&mut profile)?;
             println!(
                 "{}: {} app(s), {} {}",
                 profile.name,
                 profile.apps.len(),
-                profile.env,
+                profile.env_name(),
                 profile.mode
             );
             Ok(())

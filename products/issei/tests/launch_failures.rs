@@ -352,7 +352,10 @@ fn every_refusal_ends_the_events_with_fail_then_down() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(stderr_line(&out), "pre-flight failed");
+    assert_eq!(
+        stderr_line(&out),
+        "pre-flight failed: svc: `definitely-not-a-program-xyz` not found"
+    );
     ends_with_fail_then_down(
         &read_events(&ev),
         "svc",

@@ -14,10 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{
-    launch::LaunchPlan,
-    model::{DebugKind, EnvName},
-};
+use crate::{launch::LaunchPlan, model::DebugKind};
 
 /// The prefix every issei-owned entry name carries.
 pub const PREFIX: &str = "issei: ";
@@ -28,8 +25,9 @@ pub const PREFIX: &str = "issei: ";
 pub const OLD_PREFIX: &str = "pr: ";
 
 /// The name of an app's attach configuration (the `config` of a
-/// `debug_ready` event).
-pub fn config_name(app_id: &str, env: EnvName) -> String {
+/// `debug_ready` event); `env` by its real name ([`LaunchPlan::env_name`]:
+/// `xq1`, not the `dev` it is launched as).
+pub fn config_name(app_id: &str, env: impl std::fmt::Display) -> String {
     format!("{PREFIX}{app_id} ({env})")
 }
 
@@ -53,7 +51,7 @@ pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallba
         } else {
             format!("${{workspaceFolder}}/{}", rel.display())
         };
-        let n = config_name(&a.app_id, plan.env);
+        let n = config_name(&a.app_id, plan.env_name());
         let cfg = match a.debug_kind {
             DebugKind::Node => {
                 let Some(port) = a.debug_port else { continue };
@@ -99,7 +97,7 @@ pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallba
                     configs.push(json!({
                         "type": "lldb",
                         "request": "launch",
-                        "name": format!("{PREFIX}{} launch ({})", a.app_id, plan.env),
+                        "name": format!("{PREFIX}{} launch ({})", a.app_id, plan.env_name()),
                         "program": program,
                         "cwd": cwd,
                         "env": env,
@@ -123,7 +121,7 @@ pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallba
     let mut out = json!({ "version": "0.2.0", "configurations": configs });
     if names.len() > 1 {
         out["compounds"] = json!([{
-            "name": format!("{PREFIX}all ({})", plan.env),
+            "name": format!("{PREFIX}all ({})", plan.env_name()),
             "configurations": names,
         }]);
     }
@@ -198,6 +196,7 @@ pub fn write(
             mode: plan.mode,
             apps,
             ordered: plan.ordered,
+            db_env: plan.db_env.clone(),
         };
         let generated = render(&sub, pids, rust_launch_fallback);
         let dir = root.join(".vscode");
@@ -318,6 +317,7 @@ pub fn jsonc_to_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::EnvName;
     use crate::{
         launch::{AppLaunch, ReadyCheck},
         model::{AppKind, AppRole, Mode},
@@ -354,6 +354,7 @@ mod tests {
             mode: Mode::Debug,
             debug_wait: false,
             secret_keys: Vec::new(),
+            entry: None,
         }
     }
 
@@ -371,6 +372,7 @@ mod tests {
                 app("e2e", "e2e", DebugKind::None, None),
             ],
             ordered: false,
+            db_env: None,
         }
     }
 
@@ -400,6 +402,14 @@ mod tests {
                 .iter()
                 .any(|c| c["request"] == "launch" && c["env"]["PORT"] == "1")
         );
+        // 6.0.0: a store env is named by its real name, not the `dev`
+        // it is launched as.
+        let mut xq1 = plan();
+        xq1.env = EnvName::Dev;
+        xq1.db_env = Some("xq1".into());
+        let v = render(&xq1, &pids, false);
+        assert_eq!(v["configurations"][1]["name"], "issei: worker (xq1)");
+        assert_eq!(v["compounds"][0]["name"], "issei: all (xq1)");
     }
 
     #[test]

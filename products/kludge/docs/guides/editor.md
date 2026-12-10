@@ -574,6 +574,23 @@ Python with `python -m debugpy --listen 5678 app.py` and Node with
 `node --inspect=9229 app.js`. The top row lists the apps, such as
 `1 api [attached]  2 web [stopped]  3 worker [off]`.
 
+`--entry api=app.py` (once per app; absolute, or relative to the app's
+root) opens the front app on that file, coloured as `:e` opens it, so
+`F9` sets a breakpoint at once. Without one the set opens on the
+explorer at the app's root, with the debug panel below and a line
+saying what to do: open a file with `l` / `Enter` or `:e <path>`, then
+`F9` (`<leader> d b`). An app still starting shows `[waiting]` and the
+panel reads `waiting for api to listen on 127.0.0.1:5678`.
+
+## When an app ends
+
+The program that started the apps can say one ended:
+`kludge debug --set name --ended api --reason -` reads the reason on
+stdin and hands it to the session that has the set open (exit 1 when
+none has). The header reads `1 api [ended: <reason>]`, the panel and
+the status line give the whole reason, and that app is not attached
+again by itself; after a new launch, `<leader> d d` twice attaches it.
+
 ## Work in a debug set
 
 `<leader> w 1` to `9` switch to the Nth app, and `<leader> w n` /

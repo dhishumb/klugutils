@@ -1128,15 +1128,60 @@ normal Here row.
 
 **The header**: while a set is open the buffer bar's row starts with `1
 api [attached]  2 web [stopped]  3 worker [off]` (`debug_set_header`;
-words `attached` / `stopped` / `off` / `waiting` / `failed`, the front
+words `attached` / `stopped` / `off` / `waiting` / `failed` / `ended`
+(8.15, with the reason: `[ended: <reason>]`), the front
 black on LightCyan, the others coloured by state), then `│` and the
 buffers; with no buffer open the empty state keeps that one row for it.
 ASCII only; glyph screen `editor:debug-set-header`
 (`show_sample_debug_set`).
 
+**What a set opens on (8.15).** `debug_set_open` opens the debug panel
+(`dap_panel_open = true`) and calls `debug_set_open_entry` (also after
+each `debug_set_switch`): a workspace showing a buffer keeps it
+(`Shown`); else the front app's `DebugApp::entry` (`--entry`, an
+absolute path; serde-default, skipped when `None`, so an 8.14 row reads
+unchanged; `merge_open` keeps a remembered one for the same root) goes
+through `open_or_focus` - the `:e` path, `open_buffer` -> `prep_buffer`,
+so the same grammar and theme - and the keys move to it (`Opened`, status
+`debug set <s>: <file> open - F9 (<leader> d b) sets a breakpoint on the
+cursor line; <leader> w 1..N switches apps`); a file not there is
+`Missing` (`... entry file <f> not found - <OPEN_A_FILE>`), none
+`Unknown` (`debug set <s>: <OPEN_A_FILE>`); without a file
+`explorer_takes_empty` gives the explorer the keys. With no buffer and a
+set open, `render` splits the area right of the explorer into the empty
+state and the debug panel (`render_dap_panel`), and `render_empty` draws
+`debug set <s>: <app>`, the front's `AppDbg::note()` (`waiting for api
+to listen on 127.0.0.1:<port>` / `api ended: <reason>` / `api: <why>` /
+`api: debugger off - <leader> d d attaches`) and `no file open:
+<OPEN_A_FILE>` - never `no buffer open`. The panel's title, the Stack
+and Variables placeholders say the same note while the front is Idle or
+retrying (`debug_set_front_note`), so the title does not flicker
+between `attaching...` and `waiting` on each retry.
+
+**Ended (8.15).** `Link::Ended(Option<String>)`: the launcher's word
+(`kludge debug --set <s> --ended <app> [--reason -]`) reaches the
+session through `DebugSetBoard` (one per server, kludge-core
+`Services::debug_sets`, handed over by `set_debug_board`): `poll` ->
+`poll_debug_board` publishes `(set name, app names)` under
+`SessionCtx::session_id` when it changed (`debug_board_published`) and
+takes the session's `EndedNote`s, each through `debug_set_app_ended`:
+`epoch` bumped, events / `stop_rx` dropped, `also_stopped` cleared, the
+session terminated (front: `dap_session`, `dap_state = Idle`,
+`dap_panel_clear_session`; background: its slot), the console note
+`<app> ended: <reason>` / `<app> ended (its launcher says so)`, status
+(Error) `debug set: <that> - <leader> d d twice attaches again after a
+new launch`. `poll_debug_set` only attaches `Waiting` apps, so an ended
+app is never retried; `<leader> d d` turns it off, the second attaches.
+The header word is `ended` (LightRed), the label `1 api [ended: <reason
+cut to HEADER_REASON 32>]`; `clean_reason` (pub) is the one rule: one
+line, ASCII (arrows / dashes / quotes / ellipsis by code point, anything
+else `?`), at most `REASON_MAX` (300) with `...`. Board errors: `no
+running session has debug set `x` open`, `debug set `x` has no app `y`
+(its apps: ...)`; its lock survives poisoning and holds no I/O.
+
 **Remembered**: KV `editor/debug_sets` (`DEBUG_SETS_TREE`), key = the
 name, `DebugSetRow { v: 1, name, apps: [{app, root, port, adapter,
-enabled}], front }`, saved on open, a switch, `d d`, and checkpoint
+enabled, entry?}], front }`, saved on open, a switch, `d d`, and checkpoint
 (`debug_set_save`). `load_set` / `set_names` are the CLI's and the
 completions' readers. Two sessions each with a set share nothing (the
 managers are each session's siblings).
@@ -1151,7 +1196,17 @@ stopped at one line and `<leader> d g`),
 `a_nested_root_wins_alone_over_a_shorter_one`,
 `three_apps_two_tied_route_each_file`,
 `reattach_resends_to_both_tied_apps`,
-`run_to_cursor_goes_to_the_front_app_only`; `debug_set_tests` (Python
+`run_to_cursor_goes_to_the_front_app_only`; `debug_set_ended_tests`
+(8.15, a child of `debug_set_roots_tests`, the same Rust fakes):
+`an_entry_file_opens_coloured_with_the_panel_waiting` (spans equal to a
+plain `:e` of the file), `a_missing_entry_file_is_named_and_the_set_still_opens`,
+`with_no_entry_the_explorer_the_panel_and_the_hint_show`,
+`waiting_attached_then_ended_with_its_reason_and_no_retry` (the clock
+two hours on, the port listening: no attach; `d d` twice attaches),
+`the_board_tells_only_the_session_with_the_set`; `debug_set::tests::
+{an_entry_is_given_or_remembered_for_the_same_root,
+a_reason_is_one_ascii_line, the_board_delivers_to_the_sessions_holding_the_set}`;
+`debug_set_tests` (Python
 fake programs listening on 127.0.0.1 with a control port; `skipped: no
 python3` without one):
 `a_set_attaches_both_routes_breakpoints_and_follows_stops`,

@@ -135,3 +135,29 @@ and node, a set spanning sessions.
 - Glyph guard: `editor:debug-set-header` (a set of three, states mixed).
 - Two live clients rule: two sessions each with its own set do not share
   debuggers (DapManager stays per session).
+
+## 8.15.0: the entry file and "the app ended" (2026-12-09)
+
+A contract with Pluck (its debug route over Issei); the old argv stays
+valid.
+
+- `kludge debug --set <name> --app <app>=<root>:<port>:<adapter>...
+  [--entry <app>=<file>]...`: `--entry` repeatable, the file absolute
+  or relative to that app's root; an `--entry` for an app no `--app`
+  names is exit 2, one line. A missing file is not an error: the set
+  opens and the status line names it. The front app opens its entry
+  file in the editor (the `:e` path, so its grammar's colours), the
+  debug panel up in its waiting state. No entry: the explorer at the
+  root with the keys, the panel, and one line naming `l` / `Enter` /
+  `:e <path>` and `F9` (`<leader> d b`).
+- `kludge debug --set <name> --ended <app> [--reason <text> | --reason
+  -]`: hands the reason to the RUNNING session that has the set open
+  (`-` reads stdin, 64 KiB read, one ASCII line of at most 300 kept).
+  Never starts a server, a session or a window. Exit 0 delivered, 1 no
+  running session has the set open (or no such app; one stderr line), 2
+  usage. `ClientMsg::DebugSetEnded` over the control connection,
+  protocol 27; the server waits up to 2 s for the set to appear.
+- Per app the header, the panel and the status line tell the states
+  apart: `[waiting]` (`waiting for api to listen on 127.0.0.1:5678`),
+  `[attached]`, `[ended: <reason>]` / `[failed]`. Once ended, the
+  reattach retry stops for that app until `<leader> d d` twice.

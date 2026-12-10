@@ -100,6 +100,7 @@ fn launch(slug: &str, id: &str, root: &Path, kind: DebugKind, port: u16) -> AppL
         mode: Mode::Debug,
         debug_wait: false,
         secret_keys: Vec::new(),
+        entry: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn rig(apps: Vec<AppLaunch>, command: &str, args: &[&str], terminal: bool) -> Ri
         mode: Mode::Debug,
         apps: apps.clone(),
         ordered: false,
+        db_env: None,
     });
     let ws = w.shared();
     let bus: EventBus<Msg> = EventBus::new();
@@ -167,6 +169,7 @@ fn ready(r: &mut Rig, a: &AppLaunch, pid: u32) {
         cwd: a.cwd.clone(),
         launch_json: None,
         config: format!("issei: {} (local)", a.app_id),
+        entry: None,
     }));
 }
 

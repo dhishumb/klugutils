@@ -364,7 +364,10 @@ fn two_hundred_projects_filter_as_you_type_without_blocking() {
 
 /// vscode-mono with its folder app's run command set to `folder_run`
 /// and the `Widget web` launch config (`node src/index.js` at the root)
-/// imported as an app.
+/// imported as an app, as a store from before 6.0.0 has it (6.0.0's
+/// onboarding makes a config running an app's program that app's debug
+/// setup instead, and its first open folds such twins: this is the
+/// shape the page still has to show when a twin is left).
 fn vscode_project(db: &Db, path: &Path, folder_run: &[&str]) {
     let repo = path.join("vscode-mono");
     copy_dir(&fixture("vscode-mono"), &repo);
@@ -374,6 +377,7 @@ fn vscode_project(db: &Db, path: &Path, folder_run: &[&str]) {
         a.debug = Vec::new();
     }
     for c in &mut draft.vscode {
+        c.debugs = None;
         c.checked = c.name == "Widget web";
     }
     issei::onboard::onboard(db, draft).unwrap();
@@ -551,7 +555,19 @@ fn a_merged_row_says_enter_runs_the_folder_s_port_and_b_the_config_s() {
 
 #[test]
 fn a_launch_config_that_cannot_be_told_apart_is_its_own_labelled_row() {
-    let (_d, ws) = store_with(|db, path| vscode_project(db, path, &["npm", "run", "dev"]));
+    let (_d, ws) = store_with(|db, path| {
+        vscode_project(db, path, &["npm", "run", "dev"]);
+        // Another port too: a service on the config's port in the same
+        // folder is the same program (6.0.0).
+        let p = db.get_project("vscode-mono").unwrap().unwrap();
+        for mut a in p.apps {
+            if a.name != "Widget web" {
+                a.default_port = Some(3001);
+                db.update_app(&a).unwrap();
+            }
+        }
+    });
+    ws.borrow_mut().reload().unwrap();
     let bus: EventBus<Msg> = EventBus::new();
     let (_v, s) = page_over(&ws, &bus);
     let rows: Vec<&str> = s.lines().filter(|l| l.contains("· stopped")).collect();
@@ -651,6 +667,7 @@ fn the_page_and_the_profiles_screen_list_envs_local_dit_xq1_prod() {
             id: None,
             name: "api only".into(),
             env: EnvName::Dev,
+            db_env: None,
             mode: Mode::Run,
             apps: Vec::new(),
             created_at: String::new(),
@@ -737,6 +754,7 @@ fn a_profile_across_two_projects_starts_from_the_profiles_screen_and_stops_from_
             id: None,
             name: "aaa both".into(),
             env: EnvName::Local,
+            db_env: None,
             mode: Mode::Run,
             apps: vec![
                 ("alpha".into(), "svc".into()),

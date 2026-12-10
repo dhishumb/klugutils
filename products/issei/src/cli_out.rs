@@ -46,14 +46,17 @@ pub fn usage(msg: &str) -> ! {
 /// A project with its apps; each app's port per env (the port key's
 /// value there, else the default port).
 pub fn project_json(db: &Db, p: &Project) -> Value {
-    let setting = crate::config::Config::load(db)
-        .map(|c| c.env_policy_value())
-        .unwrap_or(crate::model::EnvPolicy::Replace);
+    let cfg = crate::config::Config::load(db).unwrap_or_default();
+    let setting = cfg.env_policy_value();
     json!({
         "slug": p.slug,
         "name": p.name,
         "root": p.root,
         "added_at": p.added_at,
+        // 6.0.0: the project's real env names in the one env order (a
+        // gitops project's store environments, else the four envs);
+        // `issei launch --env` takes each.
+        "envs": crate::projenv::project_env_names(db, &cfg, p),
         "apps": p.apps.iter().map(|a| app_json(db, a, setting)).collect::<Vec<_>>(),
     })
 }
@@ -99,13 +102,15 @@ fn app_json(db: &Db, a: &App, setting: crate::model::EnvPolicy) -> Value {
         "env_policy_effective": a.env_policy.unwrap_or(setting).to_string(),
         "venv": a.venv.to_string(),
         "venv_activate": a.venv_activate,
+        // 6.0.0: the launch configuration whose debug setup it took.
+        "debug_from": a.debug_from,
     })
 }
 
 pub fn profile_json(p: &Profile) -> Value {
     json!({
         "name": p.name,
-        "env": p.env.as_str(),
+        "env": p.env_name(),
         "mode": p.mode.to_string(),
         "apps": p.apps.iter().map(|(s, a)| json!({"project": s, "app": a})).collect::<Vec<_>>(),
         "created_at": p.created_at,
@@ -486,17 +491,25 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
             cwd,
             launch_json,
             config,
-        } => json!({
-            "type": "debug_ready",
-            "app": app_id,
-            "adapter": adapter.to_string(),
-            "port": port,
-            "pid": pid,
-            "root": root,
-            "cwd": cwd,
-            "launch_json": launch_json,
-            "config": config,
-        }),
+            entry,
+        } => {
+            let mut v = json!({
+                "type": "debug_ready",
+                "app": app_id,
+                "adapter": adapter.to_string(),
+                "port": port,
+                "pid": pid,
+                "root": root,
+                "cwd": cwd,
+                "launch_json": launch_json,
+                "config": config,
+            });
+            // 6.0.0: the program's entry file, only when known.
+            if let Some(e) = entry {
+                v["entry"] = json!(e);
+            }
+            v
+        }
         RunEvent::DebugFailed {
             app_id,
             adapter,
@@ -653,6 +666,7 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             config,
             root,
             cwd,
+            entry: _,
         } => {
             // Then, for an editor you attach from: the project's own
             // attach config on that port, and one to paste (5.0.0).
@@ -773,6 +787,7 @@ mod tests {
                 cwd: "/r/web".into(),
                 launch_json: Some("/r/.vscode/launch.json".into()),
                 config: "issei: web (local)".into(),
+                entry: None,
             },
             RunEvent::DebugFailed {
                 app_id: "web".into(),
@@ -822,6 +837,24 @@ mod tests {
                    "port": 5678, "pid": 7, "root": "/r", "cwd": "/r/web",
                    "launch_json": "/r/.vscode/launch.json",
                    "config": "issei: web (local)"})
+        );
+        // 6.0.0: `entry` only when the program's file is known.
+        let with_entry = RunEvent::DebugReady {
+            app_id: "web".into(),
+            adapter: crate::model::DebugKind::Debugpy,
+            port: Some(5678),
+            pid: 7,
+            root: "/r".into(),
+            cwd: "/r/web".into(),
+            launch_json: None,
+            config: "issei: web (local)".into(),
+            entry: Some("/r/web/server.py".into()),
+        };
+        assert_eq!(run_event_json(&with_entry)["entry"], "/r/web/server.py");
+        assert_eq!(
+            run_event_json(&with_entry).as_object().unwrap().len(),
+            run_event_json(&evs[10]).as_object().unwrap().len() + 1,
+            "one field added, none renamed"
         );
         assert_eq!(
             run_event_text(&evs[10], false),

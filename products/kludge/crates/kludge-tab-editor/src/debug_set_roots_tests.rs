@@ -270,6 +270,7 @@ fn at(dir: &Path, app: &str, folder: &str, port: u16) -> DebugAppArg {
         root: dir.join(folder).display().to_string(),
         port,
         adapter: AppAdapter::Debugpy,
+        entry: None,
     }
 }
 
@@ -593,3 +594,6 @@ fn run_to_cursor_goes_to_the_front_app_only() {
         b.bps_for(&server)
     );
 }
+
+#[path = "debug_set_ended_tests.rs"]
+mod ended_tests;

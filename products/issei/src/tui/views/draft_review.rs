@@ -627,7 +627,15 @@ impl DraftReview {
                 Span::styled(col(&c.type_, 8), muted),
                 Span::styled(col(&c.role.to_string(), 8), muted),
                 Span::raw(dir),
-                Span::raw(crate::model::shell_join(&c.run)),
+                // One program is one app: this config is a detected
+                // app's debug setup, not an app of its own.
+                match &c.debugs {
+                    Some(app) => Span::styled(
+                        format!("debug setup of {app} (runs the same program)"),
+                        Style::default().fg(theme.accent),
+                    ),
+                    None => Span::raw(crate::model::shell_join(&c.run)),
+                },
             ])),
         }
     }
@@ -922,6 +930,10 @@ fn summary(r: &projenv::Report) -> String {
     let taken = r.vscode.iter().filter(|v| v.onboarded).count();
     if taken > 0 {
         parts.push(format!("{taken} VS Code launch config(s) as apps"));
+    }
+    let setups = r.vscode.iter().filter(|v| v.debug_of.is_some()).count();
+    if setups > 0 {
+        parts.push(format!("{setups} as an app's debug setup"));
     }
     parts.join(" · ")
 }

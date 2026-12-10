@@ -196,6 +196,12 @@ pub struct App {
     /// `pyvenv.cfg`.
     #[serde(default)]
     pub venv_activate: bool,
+    /// The VS Code launch configuration (by name) whose debug setup this
+    /// app took when it was folded in (6.0.0: one program is one app; a
+    /// config that debugs an app's program is that app's debug setup,
+    /// not a second app). `None` = its own debug command.
+    #[serde(default)]
+    pub debug_from: Option<String>,
 }
 
 /// How an app's Python venv is chosen: by looking (the default: `.venv`,
@@ -267,6 +273,7 @@ impl App {
             env_policy: None,
             venv: VenvSetting::Auto,
             venv_activate: false,
+            debug_from: None,
         }
     }
 }
@@ -643,6 +650,11 @@ pub struct Profile {
     pub id: Option<i64>,
     pub name: String,
     pub env: EnvName,
+    /// The store environment it starts in when that is none of the four
+    /// envs' (a gitops project's `xq1`); stored in the `env` column by
+    /// its real name (6.0.0). `None` = `env`.
+    #[serde(default)]
+    pub db_env: Option<String>,
     pub mode: Mode,
     /// `(project slug, app id)`, in launch order.
     pub apps: Vec<(String, String)>,
@@ -653,4 +665,30 @@ pub struct Profile {
     /// user's (`false`).
     #[serde(default)]
     pub default: bool,
+}
+
+impl Profile {
+    /// The env as stored and shown: the store environment's real name,
+    /// else the four envs' name.
+    pub fn env_name(&self) -> String {
+        self.db_env
+            .clone()
+            .unwrap_or_else(|| self.env.as_str().to_string())
+    }
+
+    /// Set the env from a real name: one of the four envs is that env;
+    /// any other is a store environment (`db_env`), launched as dev with
+    /// it, as `issei launch --env <name>` does.
+    pub fn set_env_name(&mut self, name: &str) {
+        match name.parse::<EnvName>() {
+            Ok(e) => {
+                self.env = e;
+                self.db_env = None;
+            }
+            Err(_) => {
+                self.env = EnvName::Dev;
+                self.db_env = Some(name.to_string());
+            }
+        }
+    }
 }

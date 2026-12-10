@@ -379,6 +379,7 @@ pub fn check(root: &Path) -> anyhow::Result<Check> {
     let db = Db {
         conn,
         root: root.to_path_buf(),
+        key: None,
     };
     c.schema = db.schema_version()?;
     let counts = table_counts(&db.conn)?;

@@ -780,7 +780,7 @@ impl Db {
 mod tests {
     use super::super::{
         SCHEMA_VERSION, key, open_encrypted, table_counts, tests::UNDO_V12, tests::UNDO_V15,
-        upgrade,
+        tests::UNDO_V16, upgrade,
     };
     use super::*;
     use crate::{config::Config, detect, model::EnvName};
@@ -805,7 +805,9 @@ mod tests {
         db.settings_set("probe", "\"kept\"").unwrap();
         // Back to v11: what v12 added gone, the version lowered.
         db.conn()
-            .execute_batch(&format!("{UNDO_V15} {UNDO_V12} PRAGMA user_version = 11;"))
+            .execute_batch(&format!(
+                "{UNDO_V16} {UNDO_V15} {UNDO_V12} PRAGMA user_version = 11;"
+            ))
             .unwrap();
         let want = table_counts(db.conn()).unwrap();
         drop(db);
@@ -888,7 +890,7 @@ mod tests {
         // Back to v12: the new columns gone.
         db.conn()
             .execute_batch(&format!(
-                "{UNDO_V15} {} {} PRAGMA user_version = 12;",
+                "{UNDO_V16} {UNDO_V15} {} {} PRAGMA user_version = 12;",
                 super::super::tests::UNDO_V14,
                 super::super::tests::UNDO_V13
             ))
@@ -950,7 +952,7 @@ mod tests {
         // 4.1's shape: PORT stored secret by the old rule; back to v14.
         db.set_project_secret(pid, "PORT", true).unwrap();
         db.conn()
-            .execute_batch(&format!("{UNDO_V15} PRAGMA user_version = 14;"))
+            .execute_batch(&format!("{UNDO_V16} {UNDO_V15} PRAGMA user_version = 14;"))
             .unwrap();
         let before = rows_of(&db, pid);
         drop(db);
@@ -959,7 +961,7 @@ mod tests {
         assert!(c.ok && c.would_migrate_schema, "{c:?}");
         assert_eq!((c.schema, c.schema_wanted), (14, SCHEMA_VERSION));
         let db = Db::open(&root).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 15);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let k = key::load(&root).unwrap().unwrap();
         let copy = open_encrypted(&upgrade::backup_path(&root), &k).unwrap();
         let v: i32 = copy
@@ -1058,7 +1060,7 @@ mod tests {
         // Back to v13, 3.8.0's shape, plus the two cases it could hold.
         db.conn()
             .execute_batch(&format!(
-                "{UNDO_V15} {} PRAGMA user_version = 13;
+                "{UNDO_V16} {UNDO_V15} {} PRAGMA user_version = 13;
                  INSERT INTO project_env_vars
                    (project_id, env, key, value, secret, origin, position, updated_at)
                    VALUES ({a}, '*', 'DB_HOST', 'fake-shadowed', 1, 'dotenv', 9, 'then');

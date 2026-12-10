@@ -59,13 +59,14 @@ fn app_from_row(r: &Row<'_>) -> rusqlite::Result<App> {
             .parse()
             .unwrap_or_default(),
         venv_activate: r.get::<_, i64>("venv_activate")? != 0,
+        debug_from: r.get("debug_from")?,
     })
 }
 
 const APP_COLS: &str =
     "id, app_id, name, dir, kind, role, enabled, sample, env_target, port_key, default_port,
     run_json, test_json, debug_json, debug_pre_json, debug_kind, debug_program, required_json,
-    env_policy, venv, venv_activate";
+    env_policy, venv, venv_activate, debug_from";
 
 impl Db {
     /// A slug for `root` that no stored project uses: the directory name,
@@ -136,7 +137,7 @@ impl Db {
             "UPDATE apps SET name=?2, dir=?3, kind=?4, role=?5, enabled=?6, sample=?7, env_target=?8,
              port_key=?9, default_port=?10, run_json=?11, test_json=?12, debug_json=?13,
              debug_pre_json=?14, debug_kind=?15, debug_program=?16, required_json=?17,
-             env_policy=?18, venv=?19, venv_activate=?20
+             env_policy=?18, venv=?19, venv_activate=?20, debug_from=?21
              WHERE id = ?1",
             params![
                 id,
@@ -159,6 +160,7 @@ impl Db {
                 a.env_policy.map(|p| p.to_string()),
                 venv_text(&a.venv),
                 a.venv_activate as i64,
+                a.debug_from,
             ],
         )?;
         Ok(())
@@ -181,6 +183,42 @@ impl Db {
             Db::prune_profiles(&tx, |s, a| !(s == slug && a == app))?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Fold the app `from` of project `slug` into `into` (one program,
+    /// one app: `crate::fold`): `into` as given is stored, it gets every
+    /// env value it lacks from `from` (a blank one of its own filled by
+    /// `from`'s), every profile that named `from` names `into` (once, at
+    /// the first place either was; `from`'s own default profile goes),
+    /// and `from` goes. The caller holds the transaction.
+    pub fn fold_app(&self, slug: &str, from: &App, into: &App) -> anyhow::Result<()> {
+        let from_id = from.id.context("fold_app: the folded app has no id")?;
+        let into_id = into.id.context("fold_app: the app kept has no id")?;
+        self.update_app(into)?;
+        self.conn.execute(
+            "UPDATE env_vars AS t
+                SET value = (SELECT f.value FROM env_vars f
+                             WHERE f.app_id = ?1 AND f.env = t.env AND f.key = t.key),
+                    secret = max(t.secret, (SELECT f.secret FROM env_vars f
+                             WHERE f.app_id = ?1 AND f.env = t.env AND f.key = t.key)),
+                    updated_at = ?3
+              WHERE t.app_id = ?2 AND t.value = ''
+                AND EXISTS (SELECT 1 FROM env_vars f
+                            WHERE f.app_id = ?1 AND f.env = t.env AND f.key = t.key
+                              AND f.value <> '')",
+            params![from_id, into_id, now()],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO env_vars
+                (app_id, env, key, value, position, comment, secret, required, updated_at)
+             SELECT ?2, env, key, value, position + 10000, comment, secret, required, updated_at
+               FROM env_vars WHERE app_id = ?1",
+            params![from_id, into_id],
+        )?;
+        Db::fold_in_profiles(&self.conn, slug, &from.app_id, &into.app_id)?;
+        self.conn
+            .execute("DELETE FROM apps WHERE id = ?1", [from_id])?;
         Ok(())
     }
 
@@ -312,8 +350,8 @@ fn insert_app(
     conn.execute(
         "INSERT INTO apps (project_id, app_id, name, dir, kind, role, enabled, sample, env_target,
             port_key, default_port, run_json, test_json, debug_json, debug_pre_json, debug_kind,
-            debug_program, required_json, position, env_policy, venv, venv_activate)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            debug_program, required_json, position, env_policy, venv, venv_activate, debug_from)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             project_id,
             a.app_id,
@@ -337,6 +375,7 @@ fn insert_app(
             a.env_policy.map(|p| p.to_string()),
             venv_text(&a.venv),
             a.venv_activate as i64,
+            a.debug_from,
         ],
     )
     .with_context(|| format!("insert app {}", a.app_id))?;

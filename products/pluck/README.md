@@ -259,13 +259,17 @@ short-lived clients that talk to it over a private Unix socket
   copies the real value; values go to Issei on stdin, never on a command
   line), **Run** (3.24.0: a row per saved profile and per project, the
   env on the row as its tag; `Left` and `Right` change it, `local → dev
-  → qa → prod`, remembered per row; `Enter` runs it, `Ctrl+t` tests it,
+  → qa → prod` (3.48.0, Issei 6.0.0: the project's own envs, `local →
+  dit → xq1 → prod`), remembered per row; `Enter` runs it, `Ctrl+t` tests it,
   `Shift+Enter` debugs it (3.25.0, Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0: a
   tab in the Ply session `debug`, Issei on the right, Kludge on the left
   attached to each app's debugger; a chooser picks which apps, `Space`
   debug or run; 3.47.0: when Issei's editor is not Kludge, VS Code say,
   no Kludge opens and Pluck says where to attach from that editor,
-  opening it at the project when Issei's *open editor on debug* is on):
+  opening it at the project when Issei's *open editor on debug* is on;
+  3.48.0: Issei's pane is kept when Issei ends, its reason on screen,
+  Kludge 8.15.0 opens the app's entry file and is told when an app
+  ended and why, and a program listed twice is debugged once):
   with Ply 2.7.0, `Enter` asks **where should this
   run?** (with Ply 3.3.0, first a new pane next to each Ply pane
   already in the project, the default one in a window open; then a new

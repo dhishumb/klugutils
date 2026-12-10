@@ -4845,6 +4845,7 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
             "/Users/me",
             "--title",
             "debug: demo-shop",
+            "--keep",
             "--json"
         ]
     );
@@ -6741,4 +6742,190 @@ fn the_editor_route_with_none_ready_says_nothing_to_attach_to() {
     issei_writes(&events, "{\"type\":\"down\"}\n");
     file_goes(&events);
     let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+// ───────── 3.48.0: the project's own envs, the twin guard (Issei 6.0.0) ─────────
+
+const LIST_ENVS: &str = include_str!("../testdata/issei-6.0-spec-list-envs.json");
+const PROFILES_ENVS: &str = include_str!("../testdata/issei-6.0-spec-profile-list-envs.json");
+
+/// Issei 6.0.0, Kludge `kludge`, Ply 3.5.0, `LIST_ENVS` and its profiles,
+/// Run loaded and every version read.
+fn envs_source(
+    kludge: &'static str,
+    tag: &str,
+) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
+    let (mut k, f, p) = with_ply("issei 6.0.0\n", "ply 3.5.0\n", PLY_LS);
+    *f.list.lock().unwrap() = Some(LIST_ENVS);
+    *f.profiles.lock().unwrap() = Some(PROFILES_ENVS);
+    k.kludge = Some((PathBuf::from("/x/kludge"), Arc::new(KludgeVersion(kludge))));
+    *k.kludge_version.lock().unwrap() = None;
+    k.debug_alive = Duration::from_secs(60);
+    k.events_dir = Some(scratch_events(tag));
+    settle(&mut k, &[2], |k| {
+        !loading(k, &[2]) && k.debug_gate() != Err(debug::CHECKING.to_string())
+    });
+    (k, f, p)
+}
+
+fn env_tag(r: &Row) -> String {
+    tag_of(r).split(" · ").next().unwrap_or("").to_string()
+}
+
+#[test]
+fn a_projects_own_envs_are_cycled_and_launched_with() {
+    let (mut k, _f, _p) = envs_source("kludge 8.15.0", "envs");
+    let r = run_row(&mut k, "adapt");
+    assert_eq!(env_tag(&r), "local");
+    let id = id_of(&r);
+    assert_eq!(k.cycle_env(id, false).as_deref(), Some("adapt: dit"));
+    assert_eq!(k.cycle_env(id, false).as_deref(), Some("adapt: xq1"));
+    assert_eq!(
+        k.cycle_env(id, false).as_deref(),
+        Some("adapt: prod (Enter asks twice)")
+    );
+    assert_eq!(k.cycle_env(id, false).as_deref(), Some("adapt: local"));
+    assert_eq!(
+        k.cycle_env(id, true).as_deref(),
+        Some("adapt: prod (Enter asks twice)")
+    );
+    assert_eq!(k.cycle_env(id, true).as_deref(), Some("adapt: xq1"));
+    // Run (Enter) launches in the env on the row, by its real name.
+    let n = node_of_row(&run_row(&mut k, "adapt"));
+    let item = k.launch_item(n, false).unwrap();
+    assert_eq!(
+        k.launch_args(&item).unwrap(),
+        ["launch", "adapt", "--env", "xq1", "--mode", "run"]
+    );
+    // A project Issei gives no `envs` for: the four, as before.
+    let p = run_row(&mut k, "plain");
+    let pid = id_of(&p);
+    assert_eq!(k.cycle_env(pid, false).as_deref(), Some("plain: dev"));
+    assert_eq!(k.cycle_env(pid, false).as_deref(), Some("plain: qa"));
+    // A name that is not one of plain's (kept by hand): local.
+    k.envs.insert("issei:plain".into(), "xq1".into());
+    assert_eq!(env_tag(&run_row(&mut k, "plain")), "local");
+    // A profile saved on `xq1` parses, starts on it and launches as saved.
+    let pr = run_row(&mut k, "adapt-xq1");
+    assert_eq!(env_tag(&pr), "xq1");
+    let n = node_of_row(&pr);
+    let own = k.launch_item(n, false).unwrap();
+    assert_eq!(
+        k.launch_args(&own).unwrap(),
+        ["launch", "--profile", "adapt-xq1"]
+    );
+    assert_eq!(
+        k.cycle_env(id_of(&pr), false).as_deref(),
+        Some("adapt-xq1: prod (Enter asks twice)")
+    );
+}
+
+#[test]
+fn profiles_with_any_env_name_parse() {
+    let all = parse::profiles(PROFILES_ENVS).unwrap();
+    assert_eq!(
+        all.iter().map(|p| p.env.as_str()).collect::<Vec<_>>(),
+        ["xq1", "dit"]
+    );
+    let list = parse::projects(LIST_ENVS).unwrap();
+    assert_eq!(list[0].env_names(), ["local", "dit", "xq1", "prod"]);
+    assert_eq!(list[1].env_names(), ["local", "dev", "qa", "prod"]);
+}
+
+/// Debug of a project whose list still has the launch.json config as a
+/// second app (a store Issei 6.0.0 did not fold): debugged once, the
+/// twin left out of the launch (`--apps`), said in the log; the env on
+/// the row goes to Issei by its real name. A profile holding both is
+/// refused, nothing started.
+#[test]
+fn a_program_listed_twice_is_debugged_once() {
+    let (mut k, f, p) = envs_source("kludge 8.15.0", "twin");
+    let r = run_row(&mut k, "adapt");
+    k.cycle_env(id_of(&r), false); // dit
+    k.cycle_env(id_of(&r), false); // xq1
+    let r = run_row(&mut k, "adapt");
+    // One app left: no chooser, the launch at once.
+    assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Started);
+    let (tab, events) = debug_tab(&p);
+    let dash = tab.iter().position(|a| a == "--").unwrap();
+    assert!(tab[..dash].contains(&"--keep".to_string()), "{tab:?}");
+    assert_eq!(
+        tab[dash + 1..],
+        [
+            "/x/issei",
+            "launch",
+            "adapt",
+            "--env",
+            "xq1",
+            "--apps",
+            "adaptcli",
+            "--mode",
+            "debug",
+            "--events",
+            events.to_str().unwrap()
+        ]
+    );
+    let said = crate::brand::said();
+    assert!(
+        said.contains("debug: adapt: debug-server-py runs the same program as adaptcli; debugging it once, debug-server-py left out"),
+        "{said}"
+    );
+    issei_writes(&events, "{\"type\":\"down\"}\n");
+    file_goes(&events);
+    // The profile with both: refused, nothing run.
+    let before = (calls(&f).len(), ply_runs(&p).len());
+    let pr = run_row(&mut k, "adapt-both");
+    assert_eq!(k.debug(node_of_row(&pr), &waker()), DebugGo::Wait);
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some(
+            "debug: adapt-both: not started: debug-server-py runs the same program as adaptcli; take one out of the profile in Issei"
+        )
+    );
+    assert_eq!((calls(&f).len(), ply_runs(&p).len()), before);
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// Kludge 8.15.0 gets the entry file Issei sends; an older one the same
+/// argv as before.
+#[test]
+fn the_entry_file_reaches_kludge_8_15_only() {
+    for (kludge, want_entry) in [("kludge 8.15.0", true), ("kludge 8.14.0", false)] {
+        let (mut k, _f, p) = envs_source(kludge, "entry");
+        let r = run_row(&mut k, "plain");
+        assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Started);
+        let (_, events) = debug_tab(&p);
+        issei_writes(
+            &events,
+            "{\"type\":\"planned\",\"apps\":[{\"app\":\"web\",\"mode\":\"debug\",\"adapter\":\"node\"}]}\n\
+             {\"type\":\"debug_ready\",\"app\":\"web\",\"adapter\":\"node\",\"port\":9229,\"cwd\":\"/Users/me/src/plain\",\"entry\":\"/Users/me/src/plain/server.js\"}\n",
+        );
+        let t = Instant::now();
+        let kl = loop {
+            if let Some(c) = ply_runs(&p)
+                .into_iter()
+                .find(|c| c.contains(&"left".into()))
+            {
+                break c;
+            }
+            assert!(t.elapsed() < Duration::from_secs(2), "Kludge never opened");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let dash = kl.iter().position(|a| a == "--").unwrap();
+        let mut want = vec![
+            "/x/kludge",
+            "debug",
+            "--set",
+            "plain",
+            "--app",
+            "web=/Users/me/src/plain:9229:node",
+        ];
+        if want_entry {
+            want.extend(["--entry", "web=/Users/me/src/plain/server.js"]);
+        }
+        assert_eq!(kl[dash + 1..], want, "{kludge}");
+        issei_writes(&events, "{\"type\":\"down\"}\n");
+        file_goes(&events);
+        let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+    }
 }

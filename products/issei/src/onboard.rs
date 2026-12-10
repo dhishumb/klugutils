@@ -38,6 +38,34 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
     // with the values of their `env`.
     let chosen = detect::vscode::chosen(&draft.vscode);
     let mut apps = draft.apps;
+    // One program is one app (6.0.0): a config that runs a detected
+    // app's program is that app's debug setup (the first per app; a
+    // later one only adds what the app lacks), its `env` that app's.
+    let mut setup_notes = Vec::new();
+    let mut setup_env: Vec<(String, detect::vscode::EnvPairs)> = Vec::new();
+    for (app_id, c) in detect::vscode::debug_setups(&draft.vscode) {
+        let Some(a) = apps.iter_mut().find(|a| a.app_id == app_id) else {
+            continue;
+        };
+        let from = c.to_app();
+        if a.debug_from.is_none() {
+            crate::fold::apply_debug_setup(a, &from, &draft.root);
+            setup_notes.push(format!(
+                "{app_id}: launch.json \"{}\" debugs the same program, so it is {app_id}'s debug setup, not an app of its own",
+                c.name
+            ));
+        } else {
+            crate::fold::keep_settings(a, &from);
+            setup_notes.push(format!(
+                "{app_id}: launch.json \"{}\" runs the same program too; {app_id} keeps \"{}\" as its debug setup",
+                c.name,
+                a.debug_from.as_deref().unwrap_or_default()
+            ));
+        }
+        if !c.env.0.is_empty() {
+            setup_env.push((app_id, c.env.clone()));
+        }
+    }
     apps.extend(chosen.iter().map(|(a, _)| a.clone()));
     let mut project = Project {
         id: None,
@@ -55,6 +83,7 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
         imported: Vec::new(),
         notes: draft.notes,
     };
+    report.notes.extend(setup_notes);
     for app in &project.apps {
         report.env_rows += seed_envs(db, &project.root, app)?;
         // A filled-in env file already there (its `.env`, else its
@@ -102,6 +131,11 @@ pub fn onboard(db: &Db, draft: Draft) -> anyhow::Result<(Project, OnboardReport)
             && !env.0.is_empty()
         {
             report.env_rows += config_env(db, id, &app.app_id, env, &mut report.notes)?;
+        }
+        if let Some(id) = app.id {
+            for (_, env) in setup_env.iter().filter(|(a, _)| *a == app.app_id) {
+                report.env_rows += config_env(db, id, &app.app_id, env, &mut report.notes)?;
+            }
         }
     }
     Ok((project, report))

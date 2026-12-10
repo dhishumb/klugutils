@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## v3.48.0 — 2026-12-09
+
+### Fixed
+
+- **Debug says why, and keeps saying it.** On a work project with one web app and a `.vscode/launch.json` configuration debugging that same server, Shift+Enter on the Issei Run row left a Ply tab with only Kludge in it, two tabs `[waiting]` and `attaching again when it listens`, and nothing on screen saying why: Issei had exited (both "apps" ran the same server, the second died on the port) and its pane went with its reason. Now Issei's pane runs under Ply's `--keep`, so its last lines, the reason last, stay on screen; Kludge 8.15.0 is told, app by app, that an app ended and why (`kludge debug --set <name> --ended <app> --reason -`, the reason on stdin, never in argv), so its tab stops waiting; at the end of the launch every other app Kludge attached to is told the launch ended, naming what failed. The footer, the row and the log say it as before. The next Debug of that project closes the old tab whole (the kept pane and the Kludge beside it) once its new tab is open.
+- **One program is debugged once.** Issei 6.0.0 keeps a launch.json configuration that debugs an app's program as that app's debug setup. A list that still holds both (a store not folded yet) no longer starts the server twice: Debug of the project keeps the first, leaves the other out of the launch (`issei launch <project> --apps <kept> ...`) and says so (`debug: adapt: debug-server-py runs the same program as adaptcli; debugging it once, debug-server-py left out (Issei 6 keeps one app per program)`). Two debuggable apps are one program when they start the same file, or sit in one folder and run the same command or module or use the same port in the row's env. A profile holding both is not started: `debug: <profile>: not started: ... take one out of the profile in Issei`.
+
+### Added
+
+- **Run and Debug use your project's own environments.** Issei 6.0.0 lists each project's envs in its order (`envs`: `local`, `dit`, `xq1`, `prod` for a gitops project). Left and Right on a Run row cycle those, and Run and Debug launch with the name shown (`issei launch adapt --env xq1`); a profile saved on `xq1` starts there and cycles the envs its projects share. `xq1` could not be reached before, and `qa` (which such a project does not have) failed. With an older Issei the row cycles `local → dev → qa → prod` as before.
+- **Kludge opens the file you debug.** When Issei 6.0.0 says which file a debugged app starts in (`debug_ready`'s `entry`), Kludge 8.15.0 is given it (`--entry <app>=<file>`) and opens it. An older Kludge gets the same arguments as before.
+
+*Upgrading:* nothing to run. The new parts need Issei 6.0.0 (envs, entry) and Kludge 8.15.0 (entry, `--ended`); with older ones Debug works as in 3.47.0, plus the kept pane and the twin guard.
+
 ## v3.47.0 — 2026-12-08
 
 ### Fixed

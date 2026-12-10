@@ -3497,12 +3497,15 @@ fn onboard_vscode_chooses_launch_configs() {
     let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
     assert!(
         text.contains(
-            "VS Code launch configs: 5 found in .vscode/launch.json, 3 onboarded as apps"
+            "VS Code launch configs: 5 found in .vscode/launch.json, 2 onboarded as apps"
         ),
         "{text}"
     );
+    // One program is one app (6.0.0): it runs widget-web's program.
     assert!(
-        text.contains("[x] Widget web (node) in .: node src/index.js  → app widget-web-2"),
+        text.contains(
+            "[x] Widget web (node) in .: node src/index.js  → widget-web's debug setup (the same program: one app)"
+        ),
         "{text}"
     );
     assert!(
@@ -3511,22 +3514,22 @@ fn onboard_vscode_chooses_launch_configs() {
     );
     assert_eq!(
         apps_of("every"),
-        vec![
-            "widget-web",
-            "widget-web-2",
-            "gadget-worker",
-            "sprocket-tool"
-        ]
+        vec!["widget-web", "gadget-worker", "sprocket-tool"]
     );
+    {
+        let db = issei::db::Db::open(home.path()).unwrap();
+        let p = db.get_project("every").unwrap().unwrap();
+        let web = p.apps.iter().find(|a| a.app_id == "widget-web").unwrap();
+        assert_eq!(web.debug_from.as_deref(), Some("Widget web"));
+        assert_eq!(web.debug_kind, issei::model::DebugKind::Node);
+        assert_eq!(web.run, ["npm", "run", "dev"], "its own run command kept");
+    }
     let repo = vscode_fixture(&tmp, "nothing");
     onboard(&repo, &["--vscode", "none"]).success();
     assert_eq!(apps_of("nothing"), vec!["widget-web"]);
     let repo = vscode_fixture(&tmp, "named");
     onboard(&repo, &["--vscode", "sprocket tool, Widget web"]).success();
-    assert_eq!(
-        apps_of("named"),
-        vec!["widget-web", "widget-web-2", "sprocket-tool"]
-    );
+    assert_eq!(apps_of("named"), vec!["widget-web", "sprocket-tool"]);
 
     // A name not there, or one that cannot run: a usage error, nothing
     // stored.
@@ -3748,8 +3751,13 @@ fn the_debug_chain_contract_events_and_list_fields_hold() {
     );
     let ready = of(&seen, "debug_ready");
     assert_eq!(ready.len(), 1, "{seen:?}");
+    // 6.0.0: `entry` (the program's file) is added only when known.
+    let mut ready_keys = keys_of(ready[0]);
+    if ready_keys.remove("entry") {
+        assert!(ready[0]["entry"].is_string(), "{}", ready[0]);
+    }
     assert_eq!(
-        keys_of(ready[0]),
+        ready_keys,
         key_set(&[
             "type",
             "app",

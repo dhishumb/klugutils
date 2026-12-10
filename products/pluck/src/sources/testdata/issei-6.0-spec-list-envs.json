@@ -1,0 +1,72 @@
+[
+  {
+    "_fixture": "Issei 6.0.0's `list --json` as its contract has it (each project's own env names, `envs`), not a live read. `adapt` still lists the launch.json config that debugs its server as a second app (a store Issei 6.0.0 has not folded): Pluck debugs that program once.",
+    "slug": "adapt",
+    "name": "adapt",
+    "root": "/Users/me/src/adapt",
+    "envs": ["local", "dit", "xq1", "prod"],
+    "apps": [
+      {
+        "id": "adaptcli",
+        "name": "adaptcli",
+        "dir": "adaptcli",
+        "kind": "python",
+        "role": "service",
+        "enabled": true,
+        "env_target": "adaptcli/.env",
+        "port_key": "PORT",
+        "ports": {"local": 8500, "dit": 8500, "xq1": 8500, "prod": 8500},
+        "run": ["uv", "run", "python", "server.py"],
+        "test": [],
+        "debug": ["python", "-m", "debugpy", "--listen", "127.0.0.1:{debug_port}", "server.py"],
+        "debug_pre": [],
+        "debug_kind": "debugpy",
+        "debug_program": null,
+        "required_keys": []
+      },
+      {
+        "id": "debug-server-py",
+        "name": "debug-server-py",
+        "dir": ".",
+        "kind": "python",
+        "role": "task",
+        "enabled": true,
+        "env_target": ".env",
+        "port_key": null,
+        "ports": {},
+        "run": ["python", "{root}/adaptcli/server.py"],
+        "test": [],
+        "debug": ["python", "-m", "debugpy", "--listen", "127.0.0.1:{debug_port}", "{root}/adaptcli/server.py"],
+        "debug_pre": [],
+        "debug_kind": "debugpy",
+        "debug_program": null,
+        "required_keys": []
+      }
+    ]
+  },
+  {
+    "slug": "plain",
+    "name": "plain",
+    "root": "/Users/me/src/plain",
+    "apps": [
+      {
+        "id": "web",
+        "name": "web",
+        "dir": ".",
+        "kind": "node",
+        "role": "service",
+        "enabled": true,
+        "env_target": ".env",
+        "port_key": "PORT",
+        "ports": {"local": 3000},
+        "run": ["npm", "start"],
+        "test": [],
+        "debug": ["node", "--inspect=127.0.0.1:{debug_port}", "server.js"],
+        "debug_pre": [],
+        "debug_kind": "node",
+        "debug_program": null,
+        "required_keys": []
+      }
+    ]
+  }
+]

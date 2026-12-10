@@ -999,12 +999,12 @@ pub(crate) const DEBUG_SETS: HelpTable = HelpTable {
         (
             "<leader> d d",
             "debugger off / on",
-            "In a debug set: this app's debugger off (disconnected; the app keeps running, its breakpoints are kept) / on (attached again). The header lists every app: 1 api [attached]  2 web [stopped]  3 worker [off]",
+            "In a debug set: this app's debugger off (disconnected; the app keeps running, its breakpoints are kept) / on (attached again). The header lists every app: 1 api [attached]  2 web [stopped]  3 worker [off]; [waiting] until the app listens, [ended: <reason>] once its launcher says it ended - then nothing attaches by itself, and d d twice attaches again after a new launch",
         ),
         (
             "<leader> d g",
             "other stop",
-            "Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself",
+            "Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint",
         ),
     ],
 };

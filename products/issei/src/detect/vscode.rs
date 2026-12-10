@@ -13,6 +13,13 @@
 //! `${workspaceFolder}` becomes the `{root}` placeholder (plus the
 //! folder, for an app folder's file), so the stored command follows the
 //! checkout like every other; `${env:X}` is left as it is.
+//!
+//! One program is one app (6.0.0): a config that runs the same program
+//! as a detected app ([`crate::runnables::same_program`]) is marked as
+//! that app's debug setup ([`mark_debug_setups`]) and stored on it
+//! (`crate::fold`), not as a second app. A config that runs debugpy
+//! itself (`"module": "debugpy"`) is read as the program it debugs, so
+//! issei's own wrapper is not doubled.
 
 use std::{
     fmt,
@@ -77,8 +84,17 @@ pub struct Candidate {
     pub port: Option<u16>,
     /// Why it cannot be chosen; `None` = it can.
     pub reason: Option<String>,
-    /// Chosen: stored as an app at onboarding.
+    /// Chosen: stored as an app at onboarding, or (with `debugs`) taken
+    /// as that app's debug setup.
     pub checked: bool,
+    /// The detected app (by id) that runs the same program
+    /// ([`crate::runnables::same_program`]): the config is that app's
+    /// debug setup, not an app of its own (6.0.0).
+    pub debugs: Option<String>,
+    /// The run and debug commands an issei before 6.0.0 made of it, when
+    /// they differ (a config that runs debugpy itself): how an app
+    /// stored then is still known as this config's.
+    pub legacy: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl Candidate {
@@ -112,12 +128,42 @@ impl Candidate {
             file: self.file.display().to_string(),
             dir: self.dir.display().to_string(),
             command: shell_join(&self.run),
-            app_id: self.selectable().then(|| self.app_id.clone()),
-            onboarded: self.checked && self.selectable() && !library,
+            app_id: (self.selectable() && self.debugs.is_none()).then(|| self.app_id.clone()),
+            onboarded: self.checked && self.selectable() && self.debugs.is_none() && !library,
             reason: self.reason.clone(),
             env_keys: self.env.keys(),
+            debug_of: (self.checked && self.selectable() && !library)
+                .then(|| self.debugs.clone())
+                .flatten(),
         }
     }
+}
+
+/// Mark each config that runs the same program as one of the detected
+/// `apps` as that app's debug setup ([`Candidate::debugs`], checked):
+/// one program is one app. Run on a fresh scan, before anything is
+/// stored.
+pub fn mark_debug_setups(cands: &mut [Candidate], apps: &[App]) {
+    for c in cands.iter_mut().filter(|c| c.selectable()) {
+        let as_app = c.to_app();
+        if let Some(a) = apps
+            .iter()
+            .find(|a| crate::runnables::same_program(a, &as_app))
+        {
+            c.debugs = Some(a.app_id.clone());
+            c.checked = true;
+        }
+    }
+}
+
+/// The chosen configs that are a detected app's debug setup: `(app id,
+/// config)`, the first one per app first.
+pub fn debug_setups(cands: &[Candidate]) -> Vec<(String, &Candidate)> {
+    cands
+        .iter()
+        .filter(|c| c.checked && c.selectable())
+        .filter_map(|c| c.debugs.clone().map(|a| (a, c)))
+        .collect()
 }
 
 /// A candidate as reports and `--json` show it.
@@ -133,13 +179,17 @@ pub struct Summary {
     pub onboarded: bool,
     pub reason: Option<String>,
     pub env_keys: Vec<String>,
+    /// The app this config is the debug setup of (6.0.0), when chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug_of: Option<String>,
 }
 
-/// The chosen candidates as apps, with the env values each brings.
+/// The chosen candidates that become apps (not a detected app's debug
+/// setup), with the env values each brings.
 pub fn chosen(cands: &[Candidate]) -> Vec<(App, EnvPairs)> {
     cands
         .iter()
-        .filter(|c| c.checked && c.selectable())
+        .filter(|c| c.checked && c.selectable() && c.debugs.is_none())
         .map(|c| (c.to_app(), c.env.clone()))
         .collect()
 }
@@ -377,6 +427,8 @@ fn candidate(cfg: &Value, file: &Path, ctx: &Ctx) -> Option<Candidate> {
         port: None,
         reason: None,
         checked: false,
+        debugs: None,
+        legacy: None,
     };
     if let Err(reason) = fill(cfg, &mut c, ctx) {
         c.reason = Some(reason);
@@ -385,6 +437,7 @@ fn candidate(cfg: &Value, file: &Path, ctx: &Ctx) -> Option<Candidate> {
         c.debug_pre.clear();
         c.debug_program = None;
         c.env = EnvPairs::default();
+        c.legacy = None;
     }
     Some(c)
 }
@@ -418,9 +471,14 @@ fn fill(cfg: &Value, c: &mut Candidate, ctx: &Ctx) -> Result<(), String> {
     }
     // Relative to the app's folder where that reads better (never the
     // program itself: a relative argv[0] is ambiguous to exec).
-    for argv in [&mut c.run, &mut c.debug] {
+    let dir = c.dir.clone();
+    let legacy = c.legacy.as_mut().map(|(r, d)| [r, d]);
+    for argv in [&mut c.run, &mut c.debug]
+        .into_iter()
+        .chain(legacy.into_iter().flatten())
+    {
         for t in argv.iter_mut().skip(1) {
-            *t = shorten(t, &c.dir);
+            *t = shorten(t, &dir);
         }
     }
     // env and envFile.
@@ -496,22 +554,61 @@ fn python(cfg: &Value, c: &mut Candidate, ctx: &Ctx, args: &[String]) -> Result<
     } else {
         return Err("no program or module to run".into());
     };
-    let mut run = vec![py.clone()];
-    run.extend(py_args.iter().cloned());
-    run.extend(target.iter().cloned());
-    run.extend(args.iter().cloned());
-    let mut debug = vec![py];
-    debug.extend(py_args);
-    debug.extend(
-        ["-m", "debugpy", "--listen", "127.0.0.1:{debug_port}"]
-            .iter()
-            .map(|s| s.to_string()),
-    );
-    debug.extend(target);
-    debug.extend(args.iter().cloned());
+    let build = |target: &[String], args: &[String]| -> (Vec<String>, Vec<String>) {
+        let mut run = vec![py.clone()];
+        run.extend(py_args.iter().cloned());
+        run.extend(target.iter().cloned());
+        run.extend(args.iter().cloned());
+        let mut debug = vec![py.clone()];
+        debug.extend(py_args.iter().cloned());
+        debug.extend(
+            ["-m", "debugpy", "--listen", "127.0.0.1:{debug_port}"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        debug.extend(target.iter().cloned());
+        debug.extend(args.iter().cloned());
+        (run, debug)
+    };
+    // A config that runs debugpy itself (`"module": "debugpy"`, `args:
+    // ["--listen", "5678", "--wait-for-client", "-m", "app"]`): what it
+    // debugs is the program, and issei's own debugpy wrapper is the one
+    // the debug command gets (6.0.0; before, the wrapper was doubled).
+    if target.len() == 2 && target[0] == "-m" && target[1] == "debugpy" {
+        let (inner, rest) = unwrap_debugpy(args)?;
+        let (run, debug) = build(&inner, &rest);
+        c.legacy = Some(build(&target, args));
+        c.run = run;
+        c.debug = debug;
+        return Ok(());
+    }
+    let (run, debug) = build(&target, args);
     c.run = run;
     c.debug = debug;
     Ok(())
+}
+
+/// The args of `python -m debugpy <args>` split into what it runs
+/// (`-m mod`, `-c code` or a file) and that program's own args; its
+/// own flags (`--listen`, `--wait-for-client`, `--log-to`, …) dropped.
+pub(crate) fn unwrap_debugpy(args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" | "--connect" | "--log-to" | "--adapter-access-token" => i += 2,
+            "--pid" => return Err("debugpy attaches to a running process: nothing to run".into()),
+            f if f.starts_with("--configure-") => i += 2,
+            f if f.starts_with("--") => i += 1,
+            "-m" | "-c" => {
+                let Some(what) = args.get(i + 1) else {
+                    return Err(format!("debugpy {} names nothing", args[i]));
+                };
+                return Ok((vec![args[i].clone(), what.clone()], args[i + 2..].to_vec()));
+            }
+            _ => return Ok((vec![args[i].clone()], args[i + 1..].to_vec())),
+        }
+    }
+    Err("runs debugpy with nothing to debug".into())
 }
 
 fn node(cfg: &Value, c: &mut Candidate, ctx: &Ctx, args: &[String]) -> Result<(), String> {
@@ -1147,6 +1244,89 @@ mod tests {
         assert_eq!(
             by(&c, "Outside").reason.as_deref(),
             Some("runs in a folder outside the project")
+        );
+    }
+
+    #[test]
+    fn a_config_that_runs_debugpy_itself_is_read_as_its_program() {
+        let (_t, root) = project(&[
+            ("svc/server.py", ""),
+            (
+                ".vscode/launch.json",
+                r#"{ "configurations": [
+                    { "name": "debug-server-py", "type": "debugpy", "request": "launch",
+                      "module": "debugpy",
+                      "args": ["--listen", "5678", "--wait-for-client", "svc/server.py", "--port", "8500"] },
+                    { "name": "attach-by-pid", "type": "debugpy", "request": "launch",
+                      "module": "debugpy", "args": ["--listen", "5678", "--pid", "42"] }
+                ] }"#,
+            ),
+        ]);
+        let (c, _) = read(&root, &[]);
+        let d = by(&c, "debug-server-py");
+        assert_eq!(d.run, s(&["python", "svc/server.py", "--port", "8500"]));
+        assert_eq!(
+            d.debug,
+            s(&[
+                "python",
+                "-m",
+                "debugpy",
+                "--listen",
+                "127.0.0.1:{debug_port}",
+                "svc/server.py",
+                "--port",
+                "8500"
+            ]),
+            "one debugpy: issei's"
+        );
+        assert_eq!(d.port, Some(8500));
+        // What 5.0 stored, so a store from then still knows the app.
+        let (run, debug) = d.legacy.clone().unwrap();
+        assert_eq!(run[..3], s(&["python", "-m", "debugpy"]));
+        assert_eq!(debug.iter().filter(|t| *t == "debugpy").count(), 2);
+        assert!(
+            by(&c, "attach-by-pid")
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("attaches")
+        );
+    }
+
+    #[test]
+    fn a_config_that_runs_a_detected_apps_program_is_its_debug_setup() {
+        let (_t, root) = project(&[
+            ("svc/server.py", ""),
+            (
+                ".vscode/launch.json",
+                r#"{ "configurations": [
+                    { "name": "debug-server-py", "type": "debugpy", "request": "launch",
+                      "program": "${workspaceFolder}/svc/server.py" },
+                    { "name": "migrate", "type": "debugpy", "request": "launch",
+                      "program": "${workspaceFolder}/svc/migrate.py" }
+                ] }"#,
+            ),
+        ]);
+        let mut web = App::new("adaptcli", "svc", AppKind::Python);
+        web.run = s(&["uv", "run", "python", "server.py"]);
+        let apps = [web];
+        let (mut c, _) = read(&root, &apps);
+        mark_debug_setups(&mut c, &apps);
+        let d = by(&c, "debug-server-py");
+        assert_eq!(d.debugs.as_deref(), Some("adaptcli"));
+        assert!(d.checked);
+        assert!(by(&c, "migrate").debugs.is_none(), "another program");
+        // Not an app: only the other config would be one.
+        let as_apps: Vec<String> = chosen(&c).iter().map(|(a, _)| a.name.clone()).collect();
+        assert!(
+            !as_apps.contains(&"debug-server-py".to_string()),
+            "{as_apps:?}"
+        );
+        assert_eq!(debug_setups(&c).len(), 1);
+        let sum = d.summary(false);
+        assert_eq!(
+            (sum.onboarded, sum.debug_of.as_deref()),
+            (false, Some("adaptcli"))
         );
     }
 

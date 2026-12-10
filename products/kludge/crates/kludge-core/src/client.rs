@@ -301,6 +301,25 @@ pub fn http_flows_adopt() -> color_eyre::Result<kludge_tab_http::flows::AdoptRep
     }
 }
 
+/// Tell the session(s) with debug set `set` open that its app `app` ended
+/// (8.15, `kludge debug --set <s> --ended <app>`): the session ids told.
+/// Connects only, never starts a server. `Err` carries the server's
+/// reason (no session has the set open, no such app).
+pub fn debug_set_ended(
+    set: &str,
+    app: &str,
+    reason: Option<String>,
+) -> color_eyre::Result<Vec<u32>> {
+    match control(ClientMsg::DebugSetEnded {
+        set: set.to_string(),
+        app: app.to_string(),
+        reason,
+    })? {
+        ServerMsg::DebugSetEnded { sessions } => Ok(sessions),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Save provider `name`'s entry through the running server (8.4):
 /// `(replaced, bytes)`. `Err` carries the server's reason.
 #[cfg(feature = "tab-http")]
@@ -768,6 +787,7 @@ fn paint_loop(
                 | ServerMsg::HttpEntryDeleted { .. }
                 | ServerMsg::HttpProviderSaved { .. }
                 | ServerMsg::HttpFlowsAdopted(_)
+                | ServerMsg::DebugSetEnded { .. }
                 | ServerMsg::NoteAdded { .. } => {}
             }
             if !more_waiting(reader) {

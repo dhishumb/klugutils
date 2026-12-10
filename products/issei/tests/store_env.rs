@@ -2332,3 +2332,143 @@ fn issei_env_relax_lists_applies_and_never_prints_a_value() {
     assert_eq!(out.get_output().status.code(), Some(2));
     assert_eq!(snapshot(&repo), before, "the project folder is untouched");
 }
+
+/// The classic run tab (3) cycles a gitops project's real envs, says
+/// them, launches with the one shown, and a profile keeps it by name.
+#[test]
+fn the_classic_picker_cycles_the_real_envs_and_launches_with_the_one_shown() {
+    use issei::tui::views::launch::LaunchView;
+    let w = world();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(w.ws.clone(), bus.sender());
+    let text = masked_frame(&mut v, 160, 24);
+    assert!(
+        text.contains("env   local   Space cycles local → dit → xq1 → pac → prod"),
+        "{text}"
+    );
+    // g: the env row; Space twice: xq1.
+    v.on_key(key('g'));
+    v.on_key(key(' '));
+    v.on_key(key(' '));
+    let text = masked_frame(&mut v, 160, 24);
+    assert!(text.contains("env   xq1 "), "{text}");
+    // Enter on the app (on the env row it is the next env).
+    v.on_key(key('G'));
+    v.on_key(code(KeyCode::Enter));
+    let plan = v
+        .checked_plan()
+        .unwrap_or_else(|| panic!("{:?}", w.ws.borrow().notice));
+    let a = &plan.apps[0];
+    assert!(
+        a.env_text.contains("WIDGET_HOST=widget.xq1.example.test\n"),
+        "xq1's values, not dev's"
+    );
+    assert!(a.env_source.as_deref().unwrap_or_default().contains("xq1"));
+    // p saves the set with the env by its name; loading it brings it back.
+    assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
+    v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("on-xq1".into())));
+    let p = w.ws.borrow().db.get_profile("on-xq1").unwrap().unwrap();
+    assert_eq!(p.env_name(), "xq1");
+    let text = masked_frame(&mut v, 160, 24);
+    assert!(text.contains("on-xq1"), "{text}");
+    assert!(text.contains("xq1    run    1 app(s)"), "{text}");
+    // Back to local by hand (xq1 → pac → prod → local), then the
+    // profile's row: xq1 again.
+    v.on_key(key('g'));
+    v.on_key(key(' '));
+    v.on_key(key(' '));
+    v.on_key(key(' '));
+    let text = masked_frame(&mut v, 160, 24);
+    assert!(text.contains("env   local "), "{text}");
+    v.on_key(key('j'));
+    v.on_key(key('j'));
+    v.on_key(key(' '));
+    let text = masked_frame(&mut v, 160, 24);
+    assert!(text.contains("env   xq1 "), "{text}");
+    w.untouched();
+}
+
+/// `list --json` gives each project its `envs`; `launch --env` takes a
+/// real name and refuses one the project does not have; `profile save
+/// --env xq1` stores it by name.
+#[test]
+fn the_cli_takes_and_lists_the_real_env_names() {
+    let w = world();
+    // The app runs a program that is not there: pre-flight stops before
+    // anything starts, after saying which env each app gets.
+    {
+        let ws = w.ws.borrow();
+        let mut app = w.project().apps[0].clone();
+        app.run = vec!["definitely-not-a-program-xyz".into()];
+        ws.db.update_app(&app).unwrap();
+    }
+    let home = w.ws.borrow().db.root().to_path_buf();
+    let issei = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+            .args(args)
+            .env("ISSEI_HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let out = issei(&["list", "--json"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let p = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == "widget-api")
+        .unwrap();
+    assert_eq!(
+        p["envs"],
+        serde_json::json!(["local", "dit", "xq1", "pac", "prod"])
+    );
+    assert!(p["apps"][0].get("debug_from").is_some(), "{p}");
+
+    let out = issei(&["launch", "widget-api", "--env", "xq1", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "preflight" && e["text"].as_str().unwrap_or("").contains("xq1")),
+        "{events:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.trim_end()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("pre-flight failed: web: `definitely-not-a-program-xyz` not found"),
+        "the last line is why: {err}"
+    );
+
+    let out = issei(&["launch", "widget-api", "--env", "nope"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--env: no env `nope` for widget-api (its envs: local, dit, xq1, pac, prod)"),
+        "{err}"
+    );
+
+    let out = issei(&["profile", "save", "x", "widget-api", "--env", "xq1"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = issei(&["profile", "list", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let x = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "x")
+        .unwrap();
+    assert_eq!(x["env"], "xq1");
+    w.untouched();
+}

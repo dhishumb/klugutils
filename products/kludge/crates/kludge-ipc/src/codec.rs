@@ -282,6 +282,9 @@ mod tests {
                 kept: 1,
                 paths: vec!["Shop API/items/List items".into()],
             }),
+            ServerMsg::DebugSetEnded {
+                sessions: vec![4, 7],
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -403,6 +406,16 @@ mod tests {
                 body: "{\"input\":{}}".into(),
             },
             ClientMsg::HttpFlowsAdopt,
+            ClientMsg::DebugSetEnded {
+                set: "ap134618-adapt-tool".into(),
+                app: "adaptcli".into(),
+                reason: Some("adaptcli: exited 1: address already in use".into()),
+            },
+            ClientMsg::DebugSetEnded {
+                set: "demo".into(),
+                app: "api".into(),
+                reason: None,
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -758,10 +771,27 @@ mod tests {
     /// per-reason counts and `files_same_content` (8.3) are 24;
     /// `HttpProviderSave` / `HttpProviderSaved` (8.4, `kludge http
     /// providers save`) are 25; `HttpFlowsAdopt` / `HttpFlowsAdopted` (8.9,
-    /// `kludge http flows adopt`) are 26.
+    /// `kludge http flows adopt`) are 26; `DebugSetEnded` both ways (8.15,
+    /// `kludge debug --set <s> --ended <app>`) is 27.
     #[test]
-    fn the_protocol_is_26() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 26);
+    fn the_protocol_is_27() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 27);
+    }
+
+    /// A launcher's reason may quote the app's output: the hand-off's
+    /// `Debug` names the set and the app, and the reason's length only.
+    #[test]
+    fn a_debug_set_ended_debug_shows_the_reason_length_only() {
+        let shown = format!(
+            "{:?}",
+            ClientMsg::DebugSetEnded {
+                set: "demo".into(),
+                app: "api".into(),
+                reason: Some("api: DB_PASSWORD=hunter2 refused".into()),
+            }
+        );
+        assert!(shown.contains("demo") && shown.contains("api"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     /// A provider body can hold a credential: the save's `Debug` names

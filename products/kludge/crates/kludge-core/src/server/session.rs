@@ -294,6 +294,7 @@ pub fn spawn_session(
     {
         let handle_for_thread = handle.clone();
         let open_workspaces = services.open_workspaces.clone();
+        let debug_sets = services.debug_sets.clone();
         std::thread::Builder::new()
             .name(format!("kludge-session-{id}"))
             .spawn(move || {
@@ -326,6 +327,8 @@ pub fn spawn_session(
                 // Every end - a quit, an error, a panic - forgets the
                 // workspace this session had in front.
                 open_workspaces.remove(id);
+                // ... and the debug set it had open, with any note for it.
+                debug_sets.remove(id);
                 // Tell the client to exit, then drop out of the registry.
                 {
                     let mut guard = handle_for_thread.out.lock().unwrap_or_else(|e| e.into_inner());
@@ -542,7 +545,8 @@ impl WireFrontend {
                 | ClientMsg::HttpUrlImport(_)
                 | ClientMsg::HttpEntryDelete { .. }
                 | ClientMsg::HttpProviderSave { .. }
-                | ClientMsg::HttpFlowsAdopt,
+                | ClientMsg::HttpFlowsAdopt
+                | ClientMsg::DebugSetEnded { .. },
             ) => None,
         }
     }

@@ -300,6 +300,7 @@ pub(crate) fn arg(dir: &Path, app: &str, port: u16) -> DebugAppArg {
         root: dir.join(app).display().to_string(),
         port,
         adapter: AppAdapter::Debugpy,
+        entry: None,
     }
 }
 

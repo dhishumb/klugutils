@@ -93,6 +93,7 @@ fn store(home: &Path, repo: &Path, port: u16) {
         id: None,
         name: "aaa svc".into(),
         env: EnvName::Local,
+        db_env: None,
         mode: Mode::Run,
         apps: vec![("p".into(), "svc".into())],
         created_at: String::new(),

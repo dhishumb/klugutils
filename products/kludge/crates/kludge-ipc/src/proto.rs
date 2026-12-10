@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -656,6 +656,19 @@ pub enum ClientMsg {
     /// and flows. A store backup first; [`ServerMsg::HttpFlowsAdopted`] or
     /// `Refused { reason }` (the backup failed: nothing changed).
     HttpFlowsAdopt,
+    /// An app of a debug set ended (control connection only; protocol
+    /// 27, 8.15): `kludge debug --set <set> --ended <app> [--reason ...]`,
+    /// a launcher (Pluck) saying the program a set attaches to is gone,
+    /// and why. Handed to every session with that set open, which marks
+    /// the app `ended` and stops attaching again. [`ServerMsg::DebugSetEnded`]
+    /// (the sessions told) or `Refused { reason }` (no session has the set
+    /// open, or it has no such app: nothing handed). Its `Debug` shows the
+    /// reason's length only.
+    DebugSetEnded {
+        set: String,
+        app: String,
+        reason: Option<String>,
+    },
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -755,6 +768,8 @@ pub enum ServerMsg {
     },
     /// Reply to [`ClientMsg::HttpFlowsAdopt`].
     HttpFlowsAdopted(FlowsAdopted),
+    /// Reply to [`ClientMsg::DebugSetEnded`]: the sessions told.
+    DebugSetEnded { sessions: Vec<SessionId> },
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -936,6 +951,12 @@ impl std::fmt::Debug for ClientMsg {
                 .field("body", &Len(body.len()))
                 .finish(),
             ClientMsg::HttpFlowsAdopt => f.write_str("HttpFlowsAdopt"),
+            ClientMsg::DebugSetEnded { set, app, reason } => f
+                .debug_struct("DebugSetEnded")
+                .field("set", set)
+                .field("app", app)
+                .field("reason", &reason.as_ref().map(|r| Len(r.len())))
+                .finish(),
         }
     }
 }
@@ -1022,6 +1043,10 @@ impl std::fmt::Debug for ServerMsg {
                 .field("bytes", bytes)
                 .finish(),
             ServerMsg::HttpFlowsAdopted(a) => f.debug_tuple("HttpFlowsAdopted").field(a).finish(),
+            ServerMsg::DebugSetEnded { sessions } => f
+                .debug_struct("DebugSetEnded")
+                .field("sessions", sessions)
+                .finish(),
         }
     }
 }

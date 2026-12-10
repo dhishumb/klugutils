@@ -22,7 +22,15 @@ use serde::Serialize;
 
 /// `kludge debug --set`'s usage, named in its errors.
 pub(crate) const SET_USAGE: &str =
-    "kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]...";
+    "kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]...";
+
+/// `kludge debug --set ... --ended`'s usage (8.15), named in its errors.
+pub(crate) const ENDED_USAGE: &str =
+    "kludge debug --set <name> --ended <app> [--reason <text> | --reason -]";
+
+/// The most of stdin `--reason -` reads; the reason itself is cut to
+/// `debug_set::REASON_MAX` after.
+const REASON_READ_MAX: u64 = 64 * 1024;
 
 /// Run `kludge debug <args>`.
 pub fn run(args: &[String]) -> color_eyre::Result<()> {
@@ -57,13 +65,21 @@ fn print_help() {
          \x20                           workspace and one attached debugger per app (<adapter>:\n\
          \x20                           debugpy, node; the app already listens on 127.0.0.1:<port>).\n\
          \x20                           No --app: the set's remembered apps. A stop switches to\n\
-         \x20                           its app; <leader> w N switches, <leader> d d turns one off."
+         \x20                           its app; <leader> w N switches, <leader> d d turns one off.\n\
+         \x20                           --entry <app>=<file>: the file the app starts in (absolute\n\
+         \x20                           or under its root), opened in the Editor.\n\
+         kludge debug --set <name> --ended <app> [--reason <text> | --reason -]\n\
+         \x20                           Tell the running session that has the set open that <app>\n\
+         \x20                           ended (and why; - reads the reason from stdin): it stops\n\
+         \x20                           attaching to it. Exit 0 told, 1 no session has the set\n\
+         \x20                           open, 2 usage. Never starts a server or a session."
     );
 }
 
-/// `--set` / `--app` (also `--set=x`): the debug-set form.
+/// `--set` / `--app` / `--entry` / `--ended` / `--reason` (also
+/// `--set=x`): the debug-set forms.
 fn is_set_flag(a: &str) -> bool {
-    ["--set", "--app"]
+    ["--set", "--app", "--entry", "--ended", "--reason"]
         .iter()
         .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
 }
@@ -75,16 +91,43 @@ pub(crate) struct SetArgs {
     pub apps: Vec<DebugAppArg>,
 }
 
-/// The words after `kludge debug` (`--set <name> --app ...`), roots
-/// resolved against `cwd` and checked by `is_dir` / `canonical`. An error
-/// is the line after `kludge: debug: ` (exit 2).
+/// Where `--ended`'s reason comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReasonArg {
+    /// No `--reason`.
+    None,
+    /// `--reason <text>`.
+    Text(String),
+    /// `--reason -`: stdin.
+    Stdin,
+}
+
+/// The two forms of `kludge debug --set`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetCmd {
+    /// Open the set (8.0; `--entry` 8.15).
+    Open(SetArgs),
+    /// `--ended <app>` (8.15): tell the session that has the set open.
+    Ended {
+        set: String,
+        app: String,
+        reason: ReasonArg,
+    },
+}
+
+/// The words after `kludge debug` (`--set <name> --app ...` or `--set
+/// <name> --ended <app> ...`), roots resolved against `cwd` and checked by
+/// `canonical`. An error is the line after `kludge: debug: ` (exit 2).
 pub(crate) fn parse_set(
     args: &[String],
     cwd: &Path,
     canonical: &dyn Fn(&Path) -> Option<PathBuf>,
-) -> Result<SetArgs, String> {
+) -> Result<SetCmd, String> {
     let mut name: Option<String> = None;
     let mut specs: Vec<String> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    let mut ended: Option<String> = None;
+    let mut reason: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (flag, inline) = match a.split_once('=') {
@@ -103,17 +146,60 @@ pub(crate) fn parse_set(
             "--app" => specs.push(value().ok_or_else(|| {
                 format!("--app needs <app>=<root>:<port>:<adapter> - {SET_USAGE}")
             })?),
-            f if f.starts_with('-') => return Err(format!("unknown flag `{f}` - {SET_USAGE}")),
+            "--entry" => entries
+                .push(value().ok_or_else(|| format!("--entry needs <app>=<file> - {SET_USAGE}"))?),
+            "--ended" => {
+                let v = value().ok_or_else(|| format!("--ended needs an app - {ENDED_USAGE}"))?;
+                if ended.is_some() {
+                    return Err("--ended given twice".into());
+                }
+                ended = Some(v);
+            }
+            "--reason" => {
+                let v =
+                    value().ok_or_else(|| format!("--reason needs a text or - - {ENDED_USAGE}"))?;
+                if reason.is_some() {
+                    return Err("--reason given twice".into());
+                }
+                reason = Some(v);
+            }
+            f if f.starts_with('-') && f != "-" => {
+                return Err(format!("unknown flag `{f}` - {SET_USAGE}"));
+            }
             other => return Err(format!("unexpected `{other}` - {SET_USAGE}")),
         }
     }
-    let name = name.ok_or_else(|| format!("--set <name> is needed - {SET_USAGE}"))?;
+    let usage = if ended.is_some() {
+        ENDED_USAGE
+    } else {
+        SET_USAGE
+    };
+    let name = name.ok_or_else(|| format!("--set <name> is needed - {usage}"))?;
     let name = name.trim().to_string();
     if name.is_empty() {
-        return Err(format!("--set needs a name - {SET_USAGE}"));
+        return Err(format!("--set needs a name - {usage}"));
     }
     if name.contains('/') {
         return Err(format!("set name `{name}` cannot hold `/`"));
+    }
+    if let Some(app) = ended {
+        if !specs.is_empty() || !entries.is_empty() {
+            return Err(format!("--ended takes no --app or --entry - {ENDED_USAGE}"));
+        }
+        let app = app_name(&app)?;
+        let reason = match reason.as_deref() {
+            None => ReasonArg::None,
+            Some("-") => ReasonArg::Stdin,
+            Some(t) => ReasonArg::Text(t.to_string()),
+        };
+        return Ok(SetCmd::Ended {
+            set: name,
+            app,
+            reason,
+        });
+    }
+    if reason.is_some() {
+        return Err(format!("--reason goes with --ended - {ENDED_USAGE}"));
     }
     let mut apps: Vec<DebugAppArg> = Vec::new();
     for spec in &specs {
@@ -123,7 +209,57 @@ pub(crate) fn parse_set(
         }
         apps.push(app);
     }
-    Ok(SetArgs { name, apps })
+    for spec in &entries {
+        let (app, file) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("--entry `{spec}`: expected <app>=<file>"))?;
+        let app = app_name(app)?;
+        let file = file.trim();
+        if file.is_empty() {
+            return Err(format!("--entry `{spec}`: no file"));
+        }
+        let Some(target) = apps.iter_mut().find(|a| a.app == app) else {
+            return Err(format!(
+                "--entry for `{app}`, which no --app names - {SET_USAGE}"
+            ));
+        };
+        if target.entry.is_some() {
+            return Err(format!("--entry for `{app}` given twice"));
+        }
+        target.entry = Some(entry_path(&target.root, file));
+    }
+    Ok(SetCmd::Open(SetArgs { name, apps }))
+}
+
+/// An app name: `[A-Za-z0-9_-]+`, lowercased.
+fn app_name(app: &str) -> Result<String, String> {
+    let app = app.trim();
+    if app.is_empty()
+        || !app
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "app name `{app}`: letters, digits, `_` and `-` only"
+        ));
+    }
+    Ok(app.to_ascii_lowercase())
+}
+
+/// `--entry`'s file: absolute as given, else under the app's root;
+/// canonical when it is there (a missing file is no error: the set opens
+/// without it and says so).
+fn entry_path(root: &str, file: &str) -> String {
+    let given = Path::new(file);
+    let joined = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        Path::new(root).join(given)
+    };
+    std::fs::canonicalize(&joined)
+        .unwrap_or(joined)
+        .display()
+        .to_string()
 }
 
 /// One `--app <app>=<root>:<port>:<adapter>`, parsed from the right: the
@@ -138,17 +274,7 @@ pub(crate) fn parse_app(
     let (app, rest) = spec.split_once('=').ok_or_else(shape)?;
     let (rest, adapter) = rest.rsplit_once(':').ok_or_else(shape)?;
     let (root, port) = rest.rsplit_once(':').ok_or_else(shape)?;
-    let app = app.trim();
-    if app.is_empty()
-        || !app
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(format!(
-            "app name `{app}`: letters, digits, `_` and `-` only"
-        ));
-    }
-    let app = app.to_ascii_lowercase();
+    let app = app_name(app)?;
     let adapter = AppAdapter::parse(adapter)
         .ok_or_else(|| format!("app `{app}`: adapter `{adapter}` - one of debugpy, node"))?;
     let port = port
@@ -172,6 +298,7 @@ pub(crate) fn parse_app(
         root: root.display().to_string(),
         port,
         adapter,
+        entry: None,
     })
 }
 
@@ -211,7 +338,8 @@ pub(crate) fn set_target(set: &SetArgs) -> String {
 fn run_set(args: &[String]) -> color_eyre::Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let set = match parse_set(args, &cwd, &canonical_dir) {
-        Ok(s) => s,
+        Ok(SetCmd::Open(s)) => s,
+        Ok(SetCmd::Ended { set, app, reason }) => return run_ended(&set, &app, reason),
         Err(why) => {
             eprintln!("kludge: debug: {why}");
             return crate::cli_out::exit(crate::cli_out::EXIT_USAGE);
@@ -236,6 +364,67 @@ fn run_set(args: &[String]) -> color_eyre::Result<()> {
         "editor".into(),
         vec![set_target(&set)],
     )))
+}
+
+/// `--reason`'s text: given, or read from stdin (`-`; a terminal is
+/// refused, never waited on), then one ASCII line cut to
+/// `debug_set::REASON_MAX`. `Err` is the usage line (exit 2).
+pub(crate) fn reason_text(
+    reason: ReasonArg,
+    stdin_tty: bool,
+    read: &mut dyn std::io::Read,
+) -> Result<Option<String>, String> {
+    let raw = match reason {
+        ReasonArg::None => return Ok(None),
+        ReasonArg::Text(t) => t,
+        ReasonArg::Stdin if stdin_tty => {
+            return Err("--reason - reads the reason from stdin, which is a terminal".into());
+        }
+        ReasonArg::Stdin => {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(read, REASON_READ_MAX), &mut bytes)
+                .map_err(|e| format!("--reason -: stdin: {e}"))?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    };
+    Ok(kludge_tab_editor::debug_set::clean_reason(&raw))
+}
+
+/// `kludge debug --set <s> --ended <app> [--reason ...]` (8.15): hand it
+/// to the running session that has the set open. Exit 0 told, 1 no
+/// server / no session has the set / no such app (one stderr line), 2
+/// usage. Never starts a server or a session.
+fn run_ended(set: &str, app: &str, reason: ReasonArg) -> color_eyre::Result<()> {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let reason = match reason_text(reason, tty, &mut stdin.lock()) {
+        Ok(r) => r,
+        Err(why) => {
+            eprintln!("kludge: debug: {why}");
+            return crate::cli_out::exit(crate::cli_out::EXIT_USAGE);
+        }
+    };
+    if !crate::server::server_running() {
+        eprintln!(
+            "kludge: debug: no running session has debug set `{set}` open (no kludge server)"
+        );
+        return crate::cli_out::exit(crate::cli_out::EXIT_FAILED);
+    }
+    match crate::client::debug_set_ended(set, app, reason) {
+        Ok(sessions) => {
+            let ids: Vec<String> = sessions.iter().map(u32::to_string).collect();
+            println!(
+                "debug set {set}: {app} ended - told session {}",
+                ids.join(", ")
+            );
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("kludge: debug: {e}");
+            crate::cli_out::exit(crate::cli_out::EXIT_FAILED)
+        }
+    }
 }
 
 /// One `[[launch]]` entry as printed: the document's field order, maps
@@ -334,7 +523,176 @@ mod tests {
     }
 
     fn parse(v: &[&str]) -> Result<SetArgs, String> {
-        parse_set(&s(v), Path::new("/home/u/w"), &any_dir)
+        match parse_set(&s(v), Path::new("/home/u/w"), &any_dir)? {
+            SetCmd::Open(set) => Ok(set),
+            other => panic!("not an open: {other:?}"),
+        }
+    }
+
+    /// `--entry` (8.15) rides with its app: absolute as given, relative
+    /// under the app's root; an 8.14 argv parses as before and its target
+    /// carries no `entry` key.
+    #[test]
+    fn entry_files_ride_with_their_app() {
+        let old = parse(&["--set", "demo", "--app", "api=/r/api:5678:debugpy"]).unwrap();
+        assert_eq!(old.apps[0].entry, None);
+        assert!(!set_target(&old).contains("entry"), "{}", set_target(&old));
+        let set = parse(&[
+            "--set",
+            "demo",
+            "--app",
+            "api=/r/api:5678:debugpy",
+            "--app",
+            "web=/r/web:9229:node",
+            "--entry",
+            "API=src/main.py",
+            "--entry=web=/abs/web/index.js",
+        ])
+        .unwrap();
+        assert_eq!(set.apps[0].entry.as_deref(), Some("/c/r/api/src/main.py"));
+        assert_eq!(set.apps[1].entry.as_deref(), Some("/abs/web/index.js"));
+        let t = set_target(&set);
+        assert!(t.contains("\"entry\":\"/c/r/api/src/main.py\""), "{t}");
+        // The order of --entry and --app does not matter.
+        let late = parse(&[
+            "--set",
+            "demo",
+            "--entry",
+            "api=a.py",
+            "--app",
+            "api=/r/api:1:debugpy",
+        ])
+        .unwrap();
+        assert_eq!(late.apps[0].entry.as_deref(), Some("/c/r/api/a.py"));
+    }
+
+    /// A bad `--entry` is one line, exit 2: an app no `--app` names (also
+    /// with no `--app` at all), twice, no file, no `=`.
+    #[test]
+    fn entry_usage_errors() {
+        let e = |v: &[&str]| parse(v).unwrap_err();
+        let app = ["--set", "x", "--app", "a=/r:1:node"];
+        let with = |more: &[&'static str]| {
+            let mut v = app.to_vec();
+            v.extend_from_slice(more);
+            e(&v)
+        };
+        assert_eq!(
+            with(&["--entry", "b=f.py"]),
+            format!("--entry for `b`, which no --app names - {SET_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "x", "--entry", "a=f.py"]),
+            format!("--entry for `a`, which no --app names - {SET_USAGE}")
+        );
+        assert_eq!(
+            with(&["--entry", "a=f.py", "--entry", "a=g.py"]),
+            "--entry for `a` given twice"
+        );
+        assert_eq!(with(&["--entry", "a="]), "--entry `a=`: no file");
+        assert_eq!(
+            with(&["--entry", "f.py"]),
+            "--entry `f.py`: expected <app>=<file>"
+        );
+        assert_eq!(
+            with(&["--entry"]),
+            format!("--entry needs <app>=<file> - {SET_USAGE}")
+        );
+        for line in [with(&["--entry", "b=f.py"]), with(&["--entry", "a="])] {
+            assert!(!line.contains('\n'), "{line}");
+        }
+    }
+
+    /// `--ended <app>` with or without a reason; `-` is stdin.
+    #[test]
+    fn ended_parses_with_its_reason() {
+        let p = |v: &[&str]| parse_set(&s(v), Path::new("/"), &no_dir);
+        assert_eq!(
+            p(&["--set", "demo", "--ended", "API"]).unwrap(),
+            SetCmd::Ended {
+                set: "demo".into(),
+                app: "api".into(),
+                reason: ReasonArg::None,
+            }
+        );
+        assert_eq!(
+            p(&["--set=demo", "--ended=api", "--reason", "-"]).unwrap(),
+            SetCmd::Ended {
+                set: "demo".into(),
+                app: "api".into(),
+                reason: ReasonArg::Stdin,
+            }
+        );
+        assert_eq!(
+            p(&["--ended", "api", "--reason", "exited 1", "--set", "demo"]).unwrap(),
+            SetCmd::Ended {
+                set: "demo".into(),
+                app: "api".into(),
+                reason: ReasonArg::Text("exited 1".into()),
+            }
+        );
+        let e = |v: &[&str]| p(v).unwrap_err();
+        assert_eq!(
+            e(&["--ended", "api"]),
+            format!("--set <name> is needed - {ENDED_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--ended"]),
+            format!("--ended needs an app - {ENDED_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--ended", "a", "--ended", "b"]),
+            "--ended given twice"
+        );
+        assert_eq!(
+            e(&["--set", "d", "--ended", "a.b"]),
+            "app name `a.b`: letters, digits, `_` and `-` only"
+        );
+        assert_eq!(
+            e(&["--set", "d", "--ended", "a", "--app", "a=/r:1:node"]),
+            format!("--ended takes no --app or --entry - {ENDED_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--reason", "x"]),
+            format!("--reason goes with --ended - {ENDED_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--ended", "a", "--reason"]),
+            format!("--reason needs a text or - - {ENDED_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--ended", "a", "-"]),
+            format!("unexpected `-` - {SET_USAGE}")
+        );
+    }
+
+    /// `--reason -` reads stdin (never a terminal), one ASCII line, cut.
+    #[test]
+    fn the_reason_comes_from_stdin_or_argv() {
+        let mut none: &[u8] = b"";
+        assert_eq!(reason_text(ReasonArg::None, true, &mut none), Ok(None));
+        let mut piped: &[u8] = b"api: exited 1\nTraceback ...\n";
+        assert_eq!(
+            reason_text(ReasonArg::Stdin, false, &mut piped),
+            Ok(Some("api: exited 1 Traceback ...".into()))
+        );
+        let mut never: &[u8] = b"not read";
+        assert_eq!(
+            reason_text(ReasonArg::Stdin, true, &mut never),
+            Err("--reason - reads the reason from stdin, which is a terminal".into())
+        );
+        let mut empty: &[u8] = b" \n";
+        assert_eq!(reason_text(ReasonArg::Stdin, false, &mut empty), Ok(None));
+        let big = "y".repeat(200_000);
+        let mut long: &[u8] = big.as_bytes();
+        let got = reason_text(ReasonArg::Stdin, false, &mut long)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.len(), kludge_tab_editor::debug_set::REASON_MAX);
+        assert_eq!(
+            reason_text(ReasonArg::Text("port\u{2192}5678".into()), false, &mut none),
+            Ok(Some("port->5678".into()))
+        );
     }
 
     /// Parsed from the right: a root may hold `:`; a relative root joins
@@ -428,6 +786,7 @@ mod tests {
     #[test]
     fn the_set_flags_are_recognised() {
         assert!(is_set_flag("--set") && is_set_flag("--set=x") && is_set_flag("--app"));
+        assert!(is_set_flag("--ended") && is_set_flag("--entry=a=b") && is_set_flag("--reason"));
         assert!(!is_set_flag("vscode") && !is_set_flag("--settle"));
     }
 

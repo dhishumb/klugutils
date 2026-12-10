@@ -3631,24 +3631,70 @@ impl IsseiSource {
         self.node_of(id).is_some_and(|n| n.item.run_row())
     }
 
-    /// The env on Run row `n`: the one Left and Right set, else `local`
-    /// (a profile: its own).
+    /// The envs Run row `n` cycles through and launches with (3.48.0):
+    /// its project's own names from `list --json` (Issei 6.0.0, `envs`:
+    /// `local`, `dit`, `xq1`, `prod`), in Issei's order; a profile's,
+    /// those its projects share (in its first project's order); else, an
+    /// older Issei, `ENVS`.
+    fn row_envs(&self, n: usize) -> Vec<String> {
+        let fixed = || ENVS.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let of = |slug: &str| {
+            self.projects
+                .iter()
+                .find(|p| p.slug == slug)
+                .filter(|p| !p.envs.is_empty())
+                .map(Project::env_names)
+        };
+        match &self.nodes[n].item {
+            Item::RunProject { slug } => of(slug).unwrap_or_else(fixed),
+            Item::RunProfile { members, .. } => {
+                let mut slugs: Vec<&str> = Vec::new();
+                for (p, _) in members {
+                    if !slugs.contains(&p.as_str()) {
+                        slugs.push(p);
+                    }
+                }
+                let lists: Option<Vec<Vec<String>>> = slugs.iter().map(|s| of(s)).collect();
+                match lists {
+                    Some(lists) if !lists.is_empty() => {
+                        let shared: Vec<String> = lists[0]
+                            .iter()
+                            .filter(|e| lists.iter().all(|l| l.contains(e)))
+                            .cloned()
+                            .collect();
+                        if shared.is_empty() { fixed() } else { shared }
+                    }
+                    _ => fixed(),
+                }
+            }
+            _ => fixed(),
+        }
+    }
+
+    /// The env on Run row `n`: the one Left and Right set (when it is
+    /// still one of `row_envs`), else `local` (a profile: its own; a
+    /// project without `local`: its first).
     fn row_env(&self, n: usize) -> String {
         let item = &self.nodes[n].item;
+        let names = self.row_envs(n);
         let own = match item {
             Item::RunProfile { env, .. } if !env.is_empty() => env.clone(),
-            _ => "local".to_string(),
+            _ if names.iter().any(|e| e == "local") => "local".to_string(),
+            _ => names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "local".to_string()),
         };
         row_key(item)
             .and_then(|k| self.envs.get(&k))
-            .filter(|e| ENVS.contains(&e.as_str()))
+            .filter(|e| names.contains(e))
             .cloned()
             .unwrap_or(own)
     }
 
     /// Left (`back`) or Right on a Run row: the env before or after the
-    /// one on it, kept in config `run_envs`. The footer line; None when
-    /// `id` is no Run row.
+    /// one on it among `row_envs`, kept in config `run_envs`. The footer
+    /// line; None when `id` is no Run row.
     pub fn cycle_env(&mut self, id: u64, back: bool) -> Option<String> {
         let n = self.node_index(id)?;
         if !self.nodes[n].item.run_row() {
@@ -3656,11 +3702,14 @@ impl IsseiSource {
         }
         let key = row_key(&self.nodes[n].item)?;
         let now = self.row_env(n);
-        let next = match ENVS.iter().position(|e| *e == now) {
-            Some(i) if back => ENVS[(i + ENVS.len() - 1) % ENVS.len()],
-            Some(i) => ENVS[(i + 1) % ENVS.len()],
-            None => ENVS[0],
+        let names = self.row_envs(n);
+        let len = names.len().max(1);
+        let next = match names.iter().position(|e| *e == now) {
+            Some(i) if back => names[(i + len - 1) % len].clone(),
+            Some(i) => names[(i + 1) % len].clone(),
+            None => names.first().cloned().unwrap_or_else(|| "local".into()),
         };
+        let next = next.as_str();
         // A prod press waiting is for the env it was made on.
         self.armed.clear();
         self.prod_ok = None;

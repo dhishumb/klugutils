@@ -475,8 +475,8 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `:dapc / :dapn / :dapi / :dapo` - Continue (or launch), step over, step into, step out - for when a function key does not get through (:dcont :dn :di :do too)
 - `:daps / :dapb` - Stop debugging / toggle the breakpoint on the cursor line (:ds :db too)
 ### Editor - debug sets (kludge debug --set)
-- `<leader> d d` - In a debug set: this app's debugger off (disconnected; the app keeps running, its breakpoints are kept) / on (attached again). The header lists every app: 1 api [attached]  2 web [stopped]  3 worker [off]
-- `<leader> d g` - Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself
+- `<leader> d d` - In a debug set: this app's debugger off (disconnected; the app keeps running, its breakpoints are kept) / on (attached again). The header lists every app: 1 api [attached]  2 web [stopped]  3 worker [off]; [waiting] until the app listens, [ended: <reason>] once its launcher says it ended - then nothing attaches by itself, and d d twice attaches again after a new launch
+- `<leader> d g` - Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint
 ### Editor - no buffer open
 - `:e <path>` - Open a file (created on :w when missing)
 - `:enew` - A new unnamed buffer (:w <path> saves it)

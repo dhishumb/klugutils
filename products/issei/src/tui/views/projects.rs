@@ -220,17 +220,7 @@ impl ProjectsView {
 
     /// The env names a project's page offers, in the one env order.
     fn env_names(ws: &Workspace, p: &Project) -> Vec<String> {
-        if storeenv::from_store(&ws.db, p)
-            && let Some(id) = p.id
-            && let Ok(names) = projenv::env_names(&ws.db, &ws.cfg, id)
-            && !names.is_empty()
-        {
-            return names;
-        }
-        projenv::order_envs(
-            &ws.cfg.gitops.env_order,
-            EnvName::ALL.iter().map(|e| e.to_string()),
-        )
+        projenv::project_env_names(&ws.db, &ws.cfg, p)
     }
 
     /// The env the page of `p` runs in.
@@ -1003,19 +993,10 @@ fn state_text(a: &AppRun) -> (&'static str, String, ratatui::style::Color) {
 /// map to local / its dev / qa / prod env, any other stored name is that
 /// store env (`--db-env`); other projects' names are the four envs.
 pub(crate) fn env_choice(ws: &Workspace, p: &Project, env: &str) -> (EnvName, Option<String>) {
-    if storeenv::from_store(&ws.db, p)
-        && let Some(id) = p.id
-        && let Ok(Some(o)) = ws.db.onboarding(id)
-    {
-        let layout = projenv::layout_for(&ws.cfg, &o);
-        for e in EnvName::ALL {
-            if projenv::launch_env_name(&layout, e, &p.slug).is_ok_and(|n| n == env) {
-                return (e, None);
-            }
-        }
-        return (EnvName::Dev, Some(env.to_string()));
+    if !storeenv::from_store(&ws.db, p) {
+        return (env.parse().unwrap_or(EnvName::Local), None);
     }
-    (env.parse().unwrap_or(EnvName::Local), None)
+    projenv::env_choice(&ws.db, &ws.cfg, &[p], env)
 }
 
 /// Build and pre-flight the plan for `sel` (`(slug, app ids)`), exactly

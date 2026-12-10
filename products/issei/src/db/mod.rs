@@ -39,7 +39,10 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 15;
+pub const SCHEMA_VERSION: i32 = 16;
+
+/// The schema whose migration folds a store's twin apps (`crate::fold`).
+const FOLD_SCHEMA: i32 = 16;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -375,6 +378,14 @@ CREATE TABLE project_key_marks (
     PRIMARY KEY(project_id, key)
 );
 "#,
+    // v16: one program is one app. The launch configuration (by name)
+    // whose debug setup an app took when a config that runs its program
+    // was folded into it, instead of being an app of its own. The fold
+    // of a store's existing twins runs right after this, in Rust
+    // (`crate::fold`, it reads each project's launch configs).
+    r#"
+ALTER TABLE apps ADD COLUMN debug_from TEXT;
+"#,
 ];
 
 /// Where the store lives: `$ISSEI_HOME`, else `~/.klugutils/data/issei`
@@ -418,6 +429,9 @@ pub fn unmigrated_line_in(env: &dyn klug_paths::Env) -> Option<String> {
 pub struct Db {
     conn: Connection,
     root: PathBuf,
+    /// The key it was opened with, for a copy kept before a change
+    /// ([`Db::keep_copy`]); never shown, never written but into that copy.
+    key: Option<key::Key>,
 }
 
 impl std::fmt::Debug for Db {
@@ -592,6 +606,7 @@ fn migrate_plaintext(root: &Path, path: &Path, k: &key::Key) -> anyhow::Result<(
     let plain = Db {
         conn: plain,
         root: root.to_path_buf(),
+        key: None,
     };
     let held = plain.holders()?;
     if !held.is_empty() {
@@ -726,9 +741,10 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let db = Self {
+        let mut db = Self {
             conn,
             root: root.to_path_buf(),
+            key: None,
         };
         // A schema change is a migration too: the store as it was
         // first, encrypted under the same key, the last two kept.
@@ -743,13 +759,42 @@ impl Db {
             ));
         }
         db.migrate()?;
+        // v16: one program is one app. The twins a store from before it
+        // holds (a launch config that runs an app's program, stored as
+        // a second app) are folded once, right after the schema moved
+        // (the copy from before is kept above). A folder that is not
+        // there folds nothing; `issei app fold` does it later.
+        if have > 0 && have < FOLD_SCHEMA {
+            match crate::fold::run(&db, None, false) {
+                Ok(folds) => {
+                    for f in &folds {
+                        announce(&format!("store: {}", f.line(false)));
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    "store: the launch configs that are an app's debug setup were not folded: {e:#} (issei app fold --all does it)"
+                ),
+            }
+        }
         if rollback.exists() {
             tracing::warn!(
                 "the plaintext copy from before the migration is still here ({}); issei doctor deletes it once this issei opens the store",
                 rollback.display()
             );
         }
+        db.key = Some(k);
         Ok(db)
+    }
+
+    /// Keep a copy of the store as it is now (`issei.db.pre-<version>`,
+    /// encrypted under its key, the last two kept) before a change a
+    /// command makes on purpose (`issei app fold`). `None` when this
+    /// version's copy is already there (it is never written over).
+    pub fn keep_copy(&self) -> anyhow::Result<Option<PathBuf>> {
+        let Some(k) = &self.key else {
+            anyhow::bail!("the store's key is not at hand for a copy");
+        };
+        upgrade::keep_copy(&self.root, &self.conn, k)
     }
 
     /// Open at [`store_root`].
@@ -890,6 +935,9 @@ pub(crate) mod tests {
 
     /// What v15 added, dropped (winding a store back to v14).
     pub(crate) const UNDO_V15: &str = "DROP TABLE project_key_marks;";
+
+    /// What v16 added, dropped (winding a store back to v15).
+    pub(crate) const UNDO_V16: &str = "ALTER TABLE apps DROP COLUMN debug_from;";
 
     #[test]
     fn now_is_rfc3339_utc_to_the_second() {
@@ -1116,7 +1164,7 @@ pub(crate) mod tests {
             .execute_batch(&format!(
                 "ALTER TABLE apps DROP COLUMN env_policy; ALTER TABLE apps DROP COLUMN venv;
                  ALTER TABLE apps DROP COLUMN venv_activate;
-                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V15} {UNDO_V12} PRAGMA user_version = 8;"
+                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V16} {UNDO_V15} {UNDO_V12} PRAGMA user_version = 8;"
             ))
             .unwrap();
         let want = table_counts(db.conn()).unwrap();

@@ -1,0 +1,21 @@
+[
+  {
+    "name": "adapt-xq1",
+    "env": "xq1",
+    "mode": "run",
+    "apps": [{"project": "adapt", "app": "adaptcli"}],
+    "created_at": "2026-12-09T00:00:00Z",
+    "default": false
+  },
+  {
+    "name": "adapt-both",
+    "env": "dit",
+    "mode": "run",
+    "apps": [
+      {"project": "adapt", "app": "adaptcli"},
+      {"project": "adapt", "app": "debug-server-py"}
+    ],
+    "created_at": "2026-12-09T00:00:00Z",
+    "default": false
+  }
+]

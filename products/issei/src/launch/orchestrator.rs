@@ -100,6 +100,9 @@ pub enum RunEvent {
         launch_json: Option<PathBuf>,
         /// That entry's name.
         config: String,
+        /// The file the program starts in, when known (6.0.0): what an
+        /// editor opens first.
+        entry: Option<PathBuf>,
     },
     /// The debugger did not listen within the ready timeout, or the app
     /// exited first; a `Failed` with the same reason (and the teardown)
@@ -528,7 +531,8 @@ fn debug_ready(r: &Running, a: &AppLaunch) -> RunEvent {
             .launch_json
             .contains(&a.root)
             .then(|| a.root.join(".vscode/launch.json")),
-        config: crate::debug::launch_json::config_name(&a.app_id, r.plan.env),
+        config: crate::debug::launch_json::config_name(&a.app_id, r.plan.env_name()),
+        entry: a.entry.clone(),
     }
 }
 

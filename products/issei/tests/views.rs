@@ -1188,6 +1188,14 @@ mod layout {
         let n = rust_apps.len();
         v.on_key(key('k'));
         v.on_key(key(' '));
+        // A set checked by hand starts all at once: no order numbers.
+        let text = frame(&mut v, 120, 24);
+        assert!(text.contains("  [x] web"), "{text}");
+        assert!(!text.contains(" 1[x] "), "{text}");
+        // p saves the order it was checked in; the saved profile is
+        // loaded and starts in that order, so now it is numbered.
+        assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
+        v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("ord".into())));
         let text = frame(&mut v, 120, 24);
         assert!(
             text.contains(&format!("{:>2}[x] web", n + 1)),
@@ -1195,9 +1203,6 @@ mod layout {
             n + 1
         );
         assert!(text.contains(" 1[x] "), "{text}");
-        // p saves that order.
-        assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
-        v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("ord".into())));
         let p = ws.borrow().db.get_profile("ord").unwrap().unwrap();
         let mut want: Vec<(String, String)> = rust_apps
             .iter()
@@ -1614,19 +1619,79 @@ fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
 }
 
 #[test]
-fn an_onboarded_app_has_its_default_profile_in_the_picker() {
+fn the_pickers_profiles_are_yours_not_the_one_app_defaults() {
     use issei::tui::views::launch::LaunchView;
     let (_d, ws) = workspace();
+    // The store still makes one per app (`launch --profile web`, Pluck
+    // and the profiles screen use it) ...
     let p = ws.borrow().db.get_profile("web").unwrap().unwrap();
     assert!(p.default);
     assert_eq!(p.apps, vec![("node-single".to_string(), "web".to_string())]);
+    // ... but the classic picker lists only the ones you saved (6.0.0):
+    // one row per app was a second copy of the app list.
     let bus: EventBus<Msg> = EventBus::new();
     let mut v = LaunchView::new(ws.clone(), bus.sender());
     let text = frame(&mut v, 120, 30);
+    assert!(!text.contains("app(s)"), "{text}");
+    assert!(text.contains("[x] web"), "{text}");
+}
+
+/// A long app id ends in `…` with a gap after it, in the rows and in
+/// the pre-flight findings; the legend is one line at the top.
+#[test]
+fn the_pickers_columns_have_gaps_and_long_ids_an_ellipsis() {
+    use issei::{
+        model::{App, AppKind, AppRole, Project},
+        tui::views::launch::{LEGEND, LaunchView},
+    };
+    let (_d, ws) = workspace();
+    let other = tempfile::tempdir().unwrap();
+    {
+        let w = ws.borrow();
+        let mut a = App::new("an-app-id-far-longer-than-any-column", ".", AppKind::Custom);
+        a.role = AppRole::Service;
+        a.default_port = Some(3999);
+        a.run = vec!["definitely-not-a-program-xyz".into()];
+        let mut p = Project {
+            id: None,
+            slug: "long".into(),
+            name: "long".into(),
+            root: other.path().to_path_buf(),
+            apps: vec![a],
+            added_at: String::new(),
+        };
+        w.db.insert_project(&mut p).unwrap();
+    }
+    ws.borrow_mut().reload().unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 160, 30);
+    assert!(text.contains(LEGEND), "{text}");
+    let row = text
+        .lines()
+        .find(|l| l.contains("an-app-id-far-longer"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(row.contains("an-app-id-far-longer-th…  custom "), "{row}");
+    assert!(!row.contains("columncustom"), "{row}");
+    // The short id lines up with it, with the same gap.
+    let web = text.lines().find(|l| l.contains("[x] web ")).unwrap();
     assert!(
-        text.contains("web             local run   1 app(s)"),
-        "{text}"
+        web.contains(&format!("web{}  node ", " ".repeat(21))),
+        "{web}"
     );
+    // Pre-flight: the findings cut the id the same way. Space on the
+    // `long` project row checks its app.
+    v.on_key(key('g'));
+    v.on_key(key('j'));
+    v.on_key(key('j'));
+    v.on_key(key(' '));
+    v.on_key(code(KeyCode::Enter));
+    let text = frame(&mut v, 160, 30);
+    let finding = text
+        .lines()
+        .find(|l| l.contains("error ") && l.contains("an-app-id"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(finding.contains("long/an-app-id-far-long…  "), "{finding}");
 }
 
 #[test]
@@ -1657,7 +1722,7 @@ fn run_picker_saves_loads_and_deletes_profiles() {
     assert_eq!(p.env, EnvName::Local);
     let text = frame(&mut v, 120, 30);
     assert!(text.contains("— profile dev"), "{text}");
-    assert!(text.contains("local run   1 app(s)"), "{text}");
+    assert!(text.contains("local  run    1 app(s)"), "{text}");
     // Change the env, save again under the same name: replaced.
     v.on_key(key('g'));
     v.on_key(key(' '));

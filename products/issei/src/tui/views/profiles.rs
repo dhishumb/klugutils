@@ -185,6 +185,10 @@ impl ProfilesView {
 
     /// The profile's stored env as its store projects name it.
     fn stored_env_name(ws: &Workspace, p: &Profile) -> String {
+        // Stored by its real name (6.0.0).
+        if let Some(d) = &p.db_env {
+            return d.clone();
+        }
         for pr in Self::projects_of(ws, p) {
             if storeenv::from_store(&ws.db, pr)
                 && let Some(id) = pr.id
@@ -432,6 +436,7 @@ impl ProfilesView {
                     id: None,
                     name: name.clone(),
                     env: EnvName::Local,
+                    db_env: None,
                     mode: Mode::Run,
                     apps: picked.iter().filter_map(|i| all.get(*i).cloned()).collect(),
                     created_at: String::new(),

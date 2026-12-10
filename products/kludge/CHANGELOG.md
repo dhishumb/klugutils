@@ -6,6 +6,41 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.15.0] — 2026-12-09
+
+Upgrading: `./klug update` installs it, then `kludge server restart`:
+the wire protocol is 27 (a new control message), so a running 8.14
+server refuses the new client until it restarts. No storage change: a
+remembered debug set reads unchanged.
+
+### Added
+
+- **A debug set opens on the app's file.** `kludge debug --set <name>
+  --app ... --entry api=app.py` (once per app; absolute, or relative to
+  the app's root) opens the front app on that file with its colours, so
+  `F9` sets a breakpoint at once. A file that is not there is named on
+  the status line and the set opens anyway. An `--entry` for an app no
+  `--app` names is a usage error (exit 2).
+- **"The app ended" reaches the debugger.** `kludge debug --set <name>
+  --ended <app> [--reason <text> | --reason -]` tells the running
+  session that has the set open that an app ended, with the reason
+  (`-` reads it from stdin; one line, at most 300 characters). It never
+  starts a server or opens a window: exit 0 delivered, 1 when no running
+  session has the set open (or it has no such app), 2 on a usage error.
+  The header reads `1 api [ended: <reason>]`, the debug panel and the
+  status line give the whole reason, and that app is no longer attached
+  again by itself; `<leader> d d` twice attaches it after a new launch.
+
+### Changed
+
+- **A debug set never opens on the gray "no buffer open" page.** With
+  no file to show it opens on the explorer at the app's root (with the
+  keys), the debug panel below in its waiting state, and one line
+  naming the keys: `l` / `Enter` or `:e <path>` to open a file, then
+  `F9` (`<leader> d b`). The panel's title says where the app is
+  (`waiting for api to listen on 127.0.0.1:5678`) instead of flickering
+  between `idle` and `attaching...` on each retry.
+
 ## [8.14.0] — 2026-12-08
 
 Upgrading: nothing to do; `./klug update` installs it. No protocol or

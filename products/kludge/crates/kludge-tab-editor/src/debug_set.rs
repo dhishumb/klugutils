@@ -90,6 +90,10 @@ pub struct DebugApp {
     pub adapter: AppAdapter,
     #[serde(default = "enabled_default")]
     pub enabled: bool,
+    /// The file the app starts in (8.15, `--entry`): opened when the
+    /// app's workspace shows nothing. Absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 fn enabled_default() -> bool {
@@ -107,13 +111,18 @@ pub struct DebugSetRow {
     pub front: String,
 }
 
-/// One `--app <app>=<root>:<port>:<adapter>`.
+/// One `--app <app>=<root>:<port>:<adapter>` (and its `--entry`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugAppArg {
     pub app: String,
     pub root: String,
     pub port: u16,
     pub adapter: AppAdapter,
+    /// `--entry <app>=<file>` (8.15): the file the app starts in,
+    /// absolute; `None` when the launcher knows none. Left out of the JSON
+    /// when `None`, so the target reads as an 8.14 one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// What `kludge debug --set` hands the editor (the JSON after
@@ -160,14 +169,21 @@ pub fn merge_open(
     } else {
         open.apps
             .iter()
-            .map(|a| DebugApp {
-                app: a.app.clone(),
-                root: a.root.clone(),
-                port: a.port,
-                adapter: a.adapter,
-                enabled: remembered
-                    .and_then(|r| r.apps.iter().find(|x| x.app == a.app))
-                    .is_none_or(|x| x.enabled),
+            .map(|a| {
+                let before = remembered.and_then(|r| r.apps.iter().find(|x| x.app == a.app));
+                DebugApp {
+                    app: a.app.clone(),
+                    root: a.root.clone(),
+                    port: a.port,
+                    adapter: a.adapter,
+                    enabled: before.is_none_or(|x| x.enabled),
+                    // None given: the one remembered for the same root.
+                    entry: a.entry.clone().or_else(|| {
+                        before
+                            .filter(|x| x.root == a.root)
+                            .and_then(|x| x.entry.clone())
+                    }),
+                }
             })
             .collect()
     };
@@ -263,6 +279,11 @@ pub(crate) enum Link {
     Attached,
     /// Cannot attach (no adapter for it); `<leader> d d` twice retries.
     Failed(String),
+    /// The launcher said the app ended (8.15, `kludge debug --set <s>
+    /// --ended <app> --reason ...`), with its reason when it gave one:
+    /// never retried; `<leader> d d` twice or `<leader> d r` attaches
+    /// again (a new launch of the app).
+    Ended(Option<String>),
 }
 
 /// One app of the open set.
@@ -290,12 +311,186 @@ impl AppDbg {
         match &self.link {
             Link::Off => "off",
             Link::Failed(_) => "failed",
+            Link::Ended(_) => "ended",
             Link::Waiting { .. } | Link::Attaching => "waiting",
             Link::Attached => match state {
                 DapState::Stopped { .. } => "stopped",
                 _ => "attached",
             },
         }
+    }
+
+    /// The header's label: `1 api [attached]`, `1 api [ended: address
+    /// already in use]` (the reason cut to [`HEADER_REASON`] columns).
+    pub(crate) fn label(&self, n: usize, state: &DapState) -> String {
+        let word = self.word(state);
+        match &self.link {
+            Link::Ended(Some(r)) if self.cfg.enabled => {
+                format!("{n} {} [{word}: {}]", self.cfg.app, clip(r, HEADER_REASON))
+            }
+            _ => format!("{n} {} [{word}]", self.cfg.app),
+        }
+    }
+
+    /// Where it is, in words, while its debugger is not attached (the
+    /// empty state, the debug panel's title and placeholders): `None`
+    /// once attached.
+    pub(crate) fn note(&self) -> Option<String> {
+        let app = &self.cfg.app;
+        if !self.cfg.enabled {
+            return Some(format!("{app}: debugger off - <leader> d d attaches"));
+        }
+        match &self.link {
+            Link::Attached => None,
+            Link::Off => Some(format!("{app}: debugger off - <leader> d d attaches")),
+            Link::Waiting { .. } | Link::Attaching => Some(format!(
+                "waiting for {app} to listen on 127.0.0.1:{}",
+                self.cfg.port
+            )),
+            Link::Failed(why) => Some(format!("{app}: {why}")),
+            Link::Ended(Some(r)) => Some(format!("{app} ended: {r}")),
+            Link::Ended(None) => Some(format!("{app} ended")),
+        }
+    }
+}
+
+/// How much of an ended app's reason its header label shows.
+const HEADER_REASON: usize = 32;
+
+/// The longest reason kept (`--reason`): the rest is cut with `...`.
+pub const REASON_MAX: usize = 300;
+
+/// `s` cut to `n` characters, `...` marking the cut.
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+/// A launcher's reason as the editor shows it: one line (line breaks and
+/// other control characters become spaces, runs of spaces one), ASCII
+/// (the arrows and dashes a launcher writes as `->` / `-` / `...`, any
+/// other character `?`: the header is drawn on every row's terminal),
+/// at most [`REASON_MAX`] characters. `None` when nothing is left.
+pub fn clean_reason(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.chars() {
+        // By code point, so this file holds no glyph outside ASCII.
+        let piece: &str = match c as u32 {
+            _ if c.is_ascii_control() || c.is_whitespace() => " ",
+            0x2192 => "->",
+            0x2190 => "<-",
+            0x2026 => "...",
+            0x2013 | 0x2014 | 0x2212 => "-",
+            0x2018 | 0x2019 => "'",
+            0x201c | 0x201d => "\"",
+            _ if c.is_ascii() => {
+                out.push(c);
+                continue;
+            }
+            _ => "?",
+        };
+        if piece == " " && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push_str(piece);
+    }
+    let out = out.trim_end().to_string();
+    (!out.is_empty()).then(|| clip(&out, REASON_MAX))
+}
+
+/// "The app ended" as the launcher hands it to a running set (8.15,
+/// `kludge debug --set <s> --ended <app> [--reason ...]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedNote {
+    pub app: String,
+    pub reason: Option<String>,
+}
+
+/// Which debug set each live session of this server has open, and the
+/// launcher's notes waiting for each (8.15): one per server (kludge-core's
+/// `Services`), shared by every session's editor. The editor publishes
+/// its set from `Tab::poll` and takes its notes there; the server drops a
+/// session's rows when it ends. No I/O under its lock.
+#[derive(Debug, Default)]
+pub struct DebugSetBoard {
+    inner: std::sync::Mutex<Board>,
+}
+
+#[derive(Debug, Default)]
+struct Board {
+    /// Session id -> (set name, its apps).
+    open: std::collections::HashMap<u32, (String, Vec<String>)>,
+    /// Session id -> the notes not taken yet.
+    inbox: std::collections::HashMap<u32, Vec<EndedNote>>,
+}
+
+impl DebugSetBoard {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Board> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Session `session` now has set `set` (with these apps) open, or none.
+    pub fn publish(&self, session: u32, set: Option<(&str, &[String])>) {
+        let mut b = self.lock();
+        match set {
+            Some((name, apps)) => {
+                b.open.insert(session, (name.to_string(), apps.to_vec()));
+            }
+            None => {
+                b.open.remove(&session);
+                b.inbox.remove(&session);
+            }
+        }
+    }
+
+    /// Session `session` ended: forget it.
+    pub fn remove(&self, session: u32) {
+        let mut b = self.lock();
+        b.open.remove(&session);
+        b.inbox.remove(&session);
+    }
+
+    /// Hand `note` to every session that has set `set` open: their ids,
+    /// ascending. `Err` (nothing handed) when none has it open, or its
+    /// apps hold no `note.app`.
+    pub fn deliver(&self, set: &str, note: &EndedNote) -> Result<Vec<u32>, String> {
+        let mut b = self.lock();
+        let mut ids: Vec<u32> = b
+            .open
+            .iter()
+            .filter(|(_, (name, _))| name == set)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        let Some(first) = ids.first() else {
+            return Err(format!("no running session has debug set `{set}` open"));
+        };
+        let apps = b.open[first].1.clone();
+        if !apps.contains(&note.app) {
+            return Err(format!(
+                "debug set `{set}` has no app `{}` (its apps: {})",
+                note.app,
+                apps.join(", ")
+            ));
+        }
+        for id in &ids {
+            b.inbox.entry(*id).or_default().push(note.clone());
+        }
+        Ok(ids)
+    }
+
+    /// Whether any session has set `set` open.
+    pub fn holds(&self, set: &str) -> bool {
+        self.lock().open.values().any(|(name, _)| name == set)
+    }
+
+    /// The notes waiting for session `session` (taken).
+    pub fn take(&self, session: u32) -> Vec<EndedNote> {
+        self.lock().inbox.remove(&session).unwrap_or_default()
     }
 }
 
@@ -418,18 +613,65 @@ impl EditorTab {
         }
         self.debug_set_load_workspace();
         self.dap_panel_reset();
+        // The debug view from the start (8.15): the panel up in its
+        // waiting state, the front app's entry file open when known.
+        self.dap_panel_open = true;
+        let entry = self.debug_set_open_entry();
+        // Nothing to show: the explorer has the keys (`l` / Enter opens).
+        self.explorer_takes_empty();
         for i in enabled {
             self.debug_set_attach(i);
         }
         self.debug_set_save();
-        self.set_status(
-            format!(
-                "debug set {}: {count} app(s) - <leader> w 1..{count} switches, <leader> d d \
-                 turns this one's debugger off / on",
+        let keys = format!("<leader> w 1..{count} switches apps");
+        let msg = match entry {
+            EntryOpened::Opened(name) => format!(
+                "debug set {}: {name} open - F9 (<leader> d b) sets a breakpoint on the cursor \
+                 line; {keys}",
                 open.name
             ),
-            StatusKind::Info,
-        );
+            EntryOpened::Shown => format!(
+                "debug set {}: {count} app(s) - {keys}, <leader> d d turns this one's debugger \
+                 off / on",
+                open.name
+            ),
+            EntryOpened::Missing(file) => format!(
+                "debug set {}: entry file {file} not found - {OPEN_A_FILE}",
+                open.name
+            ),
+            EntryOpened::Unknown => format!("debug set {}: {OPEN_A_FILE}", open.name),
+        };
+        self.set_status(msg, StatusKind::Info);
+    }
+
+    /// The front app's entry file in the editor when its workspace shows
+    /// no buffer: what happened, for the status line.
+    fn debug_set_open_entry(&mut self) -> EntryOpened {
+        if self.layout.is_some() {
+            return EntryOpened::Shown;
+        }
+        let Some(entry) = self
+            .debug_set
+            .as_ref()
+            .and_then(|s| s.apps[s.front].cfg.entry.clone())
+        else {
+            return EntryOpened::Unknown;
+        };
+        let path = PathBuf::from(&entry);
+        if !path.is_file() {
+            return EntryOpened::Missing(entry);
+        }
+        self.open_or_focus(path.clone());
+        if self.layout.is_none() {
+            return EntryOpened::Missing(entry);
+        }
+        // The keys go to the file, not the explorer beside it.
+        self.explorer_focused = false;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(entry);
+        EntryOpened::Opened(name)
     }
 
     /// End the open set: every app's debugger disconnected (the apps keep
@@ -974,6 +1216,7 @@ impl EditorTab {
         self.debug_set = Some(set);
         self.set_status(msg, StatusKind::Info);
         self.debug_set_load_workspace();
+        self.debug_set_open_entry();
         self.dap_panel_reset();
         self.debug_set_replay_stop();
         self.debug_set_save();
@@ -1158,6 +1401,110 @@ impl EditorTab {
             .collect()
     }
 
+    /// The launcher's word that an app of the open set ended (8.15,
+    /// `kludge debug --set <s> --ended <app> [--reason ...]`): its session
+    /// dropped, `ended` (with the reason) on its header label, the status
+    /// line and its console; never attached again by itself, so the
+    /// `attaching again when it listens` line stops with it. `<leader> d
+    /// d` twice or `<leader> d r` attaches again (a new launch).
+    pub(crate) fn debug_set_app_ended(&mut self, note: EndedNote) {
+        let reason = note.reason.as_deref().and_then(clean_reason);
+        let Some(set) = self.debug_set.as_mut() else {
+            return;
+        };
+        let Some(i) = set.apps.iter().position(|a| a.cfg.app == note.app) else {
+            let msg = format!("debug set {}: no app `{}`", set.name, note.app);
+            self.set_status(msg, StatusKind::Error);
+            return;
+        };
+        let front = i == set.front;
+        if set.also_stopped == Some(i) {
+            set.also_stopped = None;
+        }
+        let app = &mut set.apps[i];
+        app.epoch += 1;
+        app.events = None;
+        app.stop_rx = None;
+        app.link = Link::Ended(reason.clone());
+        let name = app.cfg.app.clone();
+        let bg = if front {
+            None
+        } else {
+            app.slot.state = DapState::Idle;
+            Some((
+                app.slot.session.take(),
+                app.slot.dap.as_ref().map(|d| d.trace()),
+            ))
+        };
+        let said = match &reason {
+            Some(r) => format!("{name} ended: {r}"),
+            None => format!("{name} ended (its launcher says so)"),
+        };
+        match bg {
+            Some((session, trace)) => {
+                if let Some(s) = session {
+                    s.terminate();
+                }
+                if let Some(t) = trace {
+                    t.log_note(&said);
+                }
+            }
+            None => {
+                if let Some(s) = self.dap_session.take() {
+                    s.terminate();
+                }
+                self.dap_state = DapState::Idle;
+                self.dap_panel_clear_session();
+                if let Some(t) = self.dap_trace() {
+                    t.log_note(&said);
+                }
+            }
+        }
+        self.set_status(
+            format!("debug set: {said} - <leader> d d twice attaches again after a new launch"),
+            StatusKind::Error,
+        );
+    }
+
+    /// Hand the editor the server's [`DebugSetBoard`].
+    pub fn set_debug_board(&mut self, board: Arc<DebugSetBoard>) {
+        self.debug_board = Some(board);
+        self.debug_board_published = None;
+    }
+
+    /// From `poll`: publish the open set when it changed (one comparison
+    /// when nothing moved) and apply the launcher's notes. True when one
+    /// landed.
+    pub(crate) fn poll_debug_board(&mut self) -> bool {
+        let (Some(board), Some(id)) = (self.debug_board.clone(), self.ctx.session_id()) else {
+            return false;
+        };
+        let now = self.debug_set.as_ref().map(|s| {
+            (
+                s.name.clone(),
+                s.apps.iter().map(|a| a.cfg.app.clone()).collect::<Vec<_>>(),
+            )
+        });
+        if self.debug_board_published.as_ref() != Some(&now) {
+            board.publish(id, now.as_ref().map(|(n, a)| (n.as_str(), a.as_slice())));
+            self.debug_board_published = Some(now);
+        }
+        let notes = board.take(id);
+        let landed = !notes.is_empty();
+        for n in notes {
+            self.debug_set_app_ended(n);
+        }
+        landed
+    }
+
+    /// The front app's state in words while its debugger is not attached
+    /// (`waiting for api to listen on 127.0.0.1:5678`, `api ended: ...`):
+    /// the debug panel's title and placeholders, the empty state.
+    pub(crate) fn debug_set_front_note(&self) -> Option<String> {
+        let set = self.debug_set.as_ref()?;
+        set.apps[set.front].note()
+    }
+
     /// `<leader> w N`: in a set, its Nth app; else the Nth saved
     /// workspace by name (the `<leader> w n / p` order, a set app's row
     /// `<set>/<app>` left out).
@@ -1195,7 +1542,7 @@ impl EditorTab {
                 &app.slot.state
             };
             let word = app.word(state);
-            let label = format!("{} {} [{word}]", i + 1, app.cfg.app);
+            let label = app.label(i + 1, state);
             let style = if i == set.front {
                 Style::default()
                     .fg(Color::Black)
@@ -1205,7 +1552,7 @@ impl EditorTab {
                 Style::default().fg(match word {
                     "stopped" => Color::LightYellow,
                     "attached" => Color::LightGreen,
-                    "failed" => Color::LightRed,
+                    "failed" | "ended" => Color::LightRed,
                     "off" => Color::DarkGray,
                     _ => Color::Gray,
                 })
@@ -1231,6 +1578,7 @@ impl EditorTab {
                 port: 5678,
                 adapter: AppAdapter::Debugpy,
                 enabled,
+                entry: None,
             },
             slot: DapSlot::with(Some(Arc::new(base.sibling()))),
             events: None,
@@ -1264,6 +1612,23 @@ impl EditorTab {
 /// The status line for a set key with no set open.
 const NO_SET: &str = "no debug set open - kludge debug --set <name> opens one";
 
+/// What to do with no entry file known (the status line and the empty
+/// state).
+pub(crate) const OPEN_A_FILE: &str = "open a file (l / Enter in the explorer, or :e <path>), then F9 (<leader> d b) sets a \
+     breakpoint on the cursor line";
+
+/// What [`EditorTab::debug_set_open_entry`] did.
+enum EntryOpened {
+    /// The entry file is open (its name).
+    Opened(String),
+    /// The workspace already shows a buffer: left as it was.
+    Shown,
+    /// The launcher named a file that is not there.
+    Missing(String),
+    /// No entry file known.
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,6 +1639,7 @@ mod tests {
             root: root.into(),
             port,
             adapter: AppAdapter::Debugpy,
+            entry: None,
         }
     }
 
@@ -1288,6 +1654,7 @@ mod tests {
                     port: 1,
                     adapter: AppAdapter::Debugpy,
                     enabled: false,
+                    entry: None,
                 },
                 DebugApp {
                     app: "web".into(),
@@ -1295,6 +1662,7 @@ mod tests {
                     port: 2,
                     adapter: AppAdapter::Node,
                     enabled: true,
+                    entry: Some("/r/web/src/index.js".into()),
                 },
             ],
             front: "web".into(),
@@ -1393,5 +1761,87 @@ mod tests {
             serde_json::from_str(r#"{"app":"a","root":"/r","port":1,"adapter":"debugpy"}"#)
                 .unwrap();
         assert!(old.enabled);
+        assert_eq!(old.entry, None);
+        // No entry: the JSON is an 8.14 one (no `entry` key).
+        let shown = serde_json::to_string(&arg("api", "/r/api", 1)).unwrap();
+        assert!(!shown.contains("entry"), "{shown}");
+    }
+
+    /// `--entry` rides with its app; none given keeps the one remembered
+    /// for the same root, never one remembered for another root.
+    #[test]
+    fn an_entry_is_given_or_remembered_for_the_same_root() {
+        let mut web = arg("web", "/r/web", 2);
+        let open = DebugSetOpen {
+            name: "demo".into(),
+            apps: vec![web.clone()],
+        };
+        let (apps, _) = merge_open(Some(&row()), &open).unwrap();
+        assert_eq!(apps[0].entry.as_deref(), Some("/r/web/src/index.js"));
+        web.root = "/elsewhere/web".into();
+        let moved = DebugSetOpen {
+            name: "demo".into(),
+            apps: vec![web.clone()],
+        };
+        assert_eq!(merge_open(Some(&row()), &moved).unwrap().0[0].entry, None);
+        web.entry = Some("/elsewhere/web/main.js".into());
+        let given = DebugSetOpen {
+            name: "demo".into(),
+            apps: vec![web],
+        };
+        assert_eq!(
+            merge_open(Some(&row()), &given).unwrap().0[0]
+                .entry
+                .as_deref(),
+            Some("/elsewhere/web/main.js")
+        );
+    }
+
+    /// A launcher's reason: one ASCII line, cut at `REASON_MAX`.
+    #[test]
+    fn a_reason_is_one_ascii_line() {
+        assert_eq!(
+            clean_reason("  api: exited 1\n  OSError: [Errno 48] Address already in use\t "),
+            Some("api: exited 1 OSError: [Errno 48] Address already in use".into())
+        );
+        assert_eq!(
+            clean_reason("a \u{2192} b \u{2014} c\u{2026} \u{00e9}"),
+            Some("a -> b - c... ?".into())
+        );
+        assert_eq!(clean_reason(" \n\t "), None);
+        let long = clean_reason(&"x".repeat(1000)).unwrap();
+        assert_eq!(long.len(), REASON_MAX);
+        assert!(long.ends_with("..."));
+    }
+
+    /// The board hands a note to every session with the set open, and only
+    /// for one of its apps; a closed set or a gone session gets nothing.
+    #[test]
+    fn the_board_delivers_to_the_sessions_holding_the_set() {
+        let b = DebugSetBoard::default();
+        let apps = vec!["api".to_string(), "web".to_string()];
+        let note = |app: &str| EndedNote {
+            app: app.into(),
+            reason: Some("boom".into()),
+        };
+        assert_eq!(
+            b.deliver("demo", &note("api")).unwrap_err(),
+            "no running session has debug set `demo` open"
+        );
+        b.publish(4, Some(("demo", &apps)));
+        b.publish(7, Some(("demo", &apps)));
+        b.publish(9, Some(("other", &apps)));
+        assert!(b.holds("demo") && !b.holds("nope"));
+        assert_eq!(
+            b.deliver("demo", &note("worker")).unwrap_err(),
+            "debug set `demo` has no app `worker` (its apps: api, web)"
+        );
+        assert_eq!(b.deliver("demo", &note("api")).unwrap(), vec![4, 7]);
+        assert_eq!(b.take(4), vec![note("api")]);
+        assert!(b.take(4).is_empty(), "taken once");
+        assert!(b.take(9).is_empty(), "another set");
+        b.remove(7);
+        b.publish(4, None);
+        assert!(b.take(7).is_empty() && !b.holds("demo"));
     }
 }

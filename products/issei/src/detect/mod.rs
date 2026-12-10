@@ -135,7 +135,10 @@ pub fn scan(root: &Path, cfg: &Config) -> anyhow::Result<Draft> {
         .apps
         .sort_by(|a, b| a.dir.cmp(&b.dir).then(a.app_id.cmp(&b.app_id)));
     // Read only: nothing is written beside them.
-    let (configs, notes) = vscode::read(&root, &draft.apps);
+    let (mut configs, notes) = vscode::read(&root, &draft.apps);
+    // One program is one app: a config that runs a detected app's
+    // program is that app's debug setup.
+    vscode::mark_debug_setups(&mut configs, &draft.apps);
     draft.vscode = configs;
     draft.notes.extend(notes);
     Ok(draft)

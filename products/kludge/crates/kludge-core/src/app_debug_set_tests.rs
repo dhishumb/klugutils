@@ -30,7 +30,9 @@ fn status_line(app: &mut App) -> String {
                 .map(|x| buf[(x, y)].symbol().to_string())
                 .collect::<String>()
         })
-        .find(|l| l.contains("debug set"))
+        // The status row is the last one naming the set (8.15: the empty
+        // state above it names it too).
+        .rfind(|l| l.contains("debug set"))
         .unwrap_or_default()
 }
 

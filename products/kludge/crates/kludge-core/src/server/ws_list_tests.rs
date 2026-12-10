@@ -17,9 +17,9 @@ use crate::app::Services;
 use crate::app::test_support::test_services;
 
 /// One attached client: its socket, its session and its screen.
-struct Live {
-    c: UnixStream,
-    id: SessionId,
+pub(super) struct Live {
+    pub(super) c: UnixStream,
+    pub(super) id: SessionId,
     screen: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
@@ -27,7 +27,7 @@ const COLS: u16 = 100;
 const ROWS: u16 = 30;
 
 impl Live {
-    fn start(services: &Arc<Services>, registry: &Arc<Registry>, cwd: &Path) -> Self {
+    pub(super) fn start(services: &Arc<Services>, registry: &Arc<Registry>, cwd: &Path) -> Self {
         let (server_end, mut c) = UnixStream::pair().expect("socketpair");
         let (svc, reg) = (services.clone(), registry.clone());
         let t = std::thread::spawn(move || {
@@ -90,31 +90,31 @@ impl Live {
         live
     }
 
-    fn send(&mut self, msg: ClientMsg) {
+    pub(super) fn send(&mut self, msg: ClientMsg) {
         kludge_ipc::write_msg(&mut self.c, &msg).unwrap();
     }
 
-    fn key(&mut self, code: KeyCode) {
+    pub(super) fn key(&mut self, code: KeyCode) {
         self.send(ClientMsg::Input(Event::Key(KeyEvent::new(
             code,
             KeyModifiers::NONE,
         ))));
     }
 
-    fn typed(&mut self, text: &str) {
+    pub(super) fn typed(&mut self, text: &str) {
         for ch in text.chars() {
             self.key(KeyCode::Char(ch));
         }
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         let g = self.screen.lock().unwrap_or_else(|e| e.into_inner());
         g.iter().map(|r| r.concat() + "\n").collect()
     }
 }
 
 /// Wait until `done`; 60 s catches a hang, it is not the assertion.
-fn wait(what: &str, mut done: impl FnMut() -> bool, show: impl Fn() -> String) {
+pub(super) fn wait(what: &str, mut done: impl FnMut() -> bool, show: impl Fn() -> String) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "never saw {what}:\n{}", show());

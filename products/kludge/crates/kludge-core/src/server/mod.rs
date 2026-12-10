@@ -17,6 +17,8 @@
 //! session rather than everybody else's.
 
 mod accept_backoff;
+#[cfg(test)]
+mod debug_set_ended_tests;
 pub mod session;
 #[cfg(test)]
 mod ws_list_tests;
@@ -240,11 +242,52 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         },
         ClientMsg::KgIndex { roots, reset } => kg_index(services, roots, reset),
         ClientMsg::NotesAdd { note } => notes_add(services, note),
+        ClientMsg::DebugSetEnded { set, app, reason } => {
+            debug_set_ended(&services.debug_sets, &set, &app, reason, SET_APPEARS)
+        }
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded)"
                     .into(),
         },
+    }
+}
+
+/// How long `DebugSetEnded` waits for a session to show the set before it
+/// refuses: a launcher may say an app ended a moment after it asked for
+/// the set, before the new session's Editor has published it.
+const SET_APPEARS: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `ClientMsg::DebugSetEnded` (8.15): `kludge debug --set <s> --ended
+/// <app>` against a running server. Handed to every session with the set
+/// open (their Editor takes it on its next poll). No session holding the
+/// set within `wait` is a refusal. The log names the set, the app and the
+/// reason's length, never the reason.
+fn debug_set_ended(
+    board: &kludge_tab_editor::DebugSetBoard,
+    set: &str,
+    app: &str,
+    reason: Option<String>,
+    wait: std::time::Duration,
+) -> ServerMsg {
+    let deadline = std::time::Instant::now() + wait;
+    while !board.holds(set) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let note = kludge_tab_editor::debug_set::EndedNote {
+        app: app.to_lowercase(),
+        reason,
+    };
+    match board.deliver(set, &note) {
+        Ok(sessions) => {
+            eprintln!(
+                "kludge server: debug set `{set}`: `{}` ended (reason: {} bytes) - told session(s) {sessions:?}",
+                note.app,
+                note.reason.as_deref().map_or(0, str::len)
+            );
+            ServerMsg::DebugSetEnded { sessions }
+        }
+        Err(reason) => ServerMsg::Refused { reason },
     }
 }
 

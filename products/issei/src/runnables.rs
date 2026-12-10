@@ -76,10 +76,15 @@ pub fn origins(project: &Project, cands: &[Candidate]) -> Vec<Option<String>> {
             cands
                 .iter()
                 .find(|c| {
+                    let legacy = c.legacy.as_ref().is_some_and(|(run, debug)| {
+                        (!run.is_empty() && *run == a.run)
+                            || (!debug.is_empty() && *debug == a.debug)
+                    });
                     c.name == a.name
                         && norm_dir(&c.dir) == norm_dir(&a.dir)
                         && ((!c.run.is_empty() && c.run == a.run)
-                            || (!c.debug.is_empty() && c.debug == a.debug))
+                            || (!c.debug.is_empty() && c.debug == a.debug)
+                            || legacy)
                 })
                 .map(|c| c.name.clone())
         })
@@ -146,26 +151,63 @@ pub fn rows(project: &Project, origins: Option<&[Option<String>]>) -> Vec<Runnab
 }
 
 /// Whether `folder` (an app found in the folder) and `config` (an app
-/// made from a launch config) run the same program: the same folder,
-/// and an identical run command or the config's program named in the
-/// folder app's run or debug command.
+/// made from a launch config) run the same program: in the same folder
+/// an identical run command; else the program the config runs (its
+/// file, its module, a launcher's target, lldb's program), taken from
+/// the project root, is the one the folder app's run or debug command
+/// names from its own folder (so a config at the root that runs
+/// `${workspaceFolder}/svc/main.py` is the `svc` app running
+/// `main.py`); else both name the same service port and one folder
+/// holds the other.
 pub fn same_program(folder: &App, config: &App) -> bool {
-    if norm_dir(&folder.dir) != norm_dir(&config.dir) {
-        return false;
-    }
-    if !folder.run.is_empty() && folder.run == config.run {
+    let fdir = norm_dir(&folder.dir);
+    let cdir = norm_dir(&config.dir);
+    if fdir == cdir && !folder.run.is_empty() && folder.run == config.run {
         return true;
     }
-    let entries = entries(config);
-    if entries.is_empty() {
-        return false;
+    let entries = entries(config, &cdir);
+    if !entries.is_empty()
+        && folder
+            .run
+            .iter()
+            .chain(folder.debug.iter())
+            .flat_map(|t| rooted_forms(t, &fdir))
+            .any(|f| entries.contains(&f))
+    {
+        return true;
     }
-    folder
-        .run
-        .iter()
-        .chain(folder.debug.iter())
-        .flat_map(|t| forms(t))
-        .any(|f| entries.contains(&f))
+    matches!(
+        (folder.default_port, config.default_port),
+        (Some(a), Some(b)) if a == b
+    ) && folder.kind == config.kind
+        && (cdir.starts_with(&fdir) || fdir.starts_with(&cdir))
+}
+
+/// A form of a command token as the project root sees it: a path
+/// (anything with a `/` or a file's extension) joined onto the folder
+/// it is named from; a bare module name keeps its folder beside it, so
+/// a module only matches one named from the same folder.
+fn rooted(form: &str, dir: &Path) -> String {
+    if form.contains('/') || is_entry_file(form) {
+        normalize(&dir.join(form)).display().to_string()
+    } else {
+        format!("{}::{form}", dir.display())
+    }
+}
+
+/// `.` and `..` folded away, without touching the disk.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Programs a module launch hands the real target to (`-m uvicorn
@@ -184,28 +226,80 @@ const LAUNCHERS: [&str; 8] = [
 /// What a launch config's app runs, in every form a folder app's
 /// command may name it: its program file, its module (and the module's
 /// file), a launcher's target, lldb's program.
-fn entries(app: &App) -> Vec<String> {
-    let argv = &app.run;
+fn entries(app: &App, dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(i) = argv.iter().position(|t| t == "-m")
-        && let Some(module) = argv.get(i + 1)
-    {
-        if LAUNCHERS.contains(&module.as_str()) {
-            if let Some(target) = argv.iter().skip(i + 2).find(|t| !t.starts_with('-')) {
-                out.extend(forms(target));
-            }
-        } else {
-            out.extend(forms(module));
-        }
-    } else if let Some(file) = argv.iter().skip(1).find(|t| is_entry_file(t)) {
-        out.extend(forms(file));
+    if let Some(e) = entry_token(&app.run) {
+        out.extend(rooted_forms(&e, dir));
     }
     if let Some(p) = &app.debug_program {
-        out.extend(forms(p));
+        out.extend(rooted_forms(p, dir));
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// [`forms`] of a token named from `dir`, as the root sees them
+/// ([`rooted`]); a `{root}/…` token is named from the root itself.
+fn rooted_forms(token: &str, dir: &Path) -> Vec<String> {
+    let base = if token.trim().starts_with("{root}/") {
+        Path::new("")
+    } else {
+        dir
+    };
+    forms(token).iter().map(|f| rooted(f, base)).collect()
+}
+
+/// The token of `argv` that names what it runs: `-m <module>` (a
+/// launcher's target for `uvicorn` and the like), `-c "from x import
+/// f; f()"`'s module, else the first file a command runs (`main.py`,
+/// `src/server.js`). A debugpy wrapper (`-m debugpy --listen … <what>`)
+/// is looked through.
+fn entry_token(argv: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < argv.len() {
+        let t = argv[i].as_str();
+        if t == "-m" {
+            let module = argv.get(i + 1)?;
+            if module == "debugpy" {
+                // Its own flags, then what it runs.
+                i += 2;
+                while i < argv.len() {
+                    match argv[i].as_str() {
+                        "--listen" | "--connect" | "--log-to" | "--pid" => i += 2,
+                        f if f.starts_with("--configure-") => i += 2,
+                        f if f.starts_with("--") => i += 1,
+                        _ => break,
+                    }
+                }
+                continue;
+            }
+            if LAUNCHERS.contains(&module.as_str()) {
+                return argv
+                    .iter()
+                    .skip(i + 2)
+                    .find(|t| !t.starts_with('-') && !t.starts_with('{'))
+                    .cloned();
+            }
+            return Some(module.clone());
+        }
+        if t == "-c" {
+            return argv.get(i + 1).and_then(|code| code_module(code));
+        }
+        if i > 0 && is_entry_file(t) {
+            return Some(t.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `from pkg.mod import main; main()` → `pkg.mod`.
+fn code_module(code: &str) -> Option<String> {
+    let rest = code.trim().strip_prefix("from ")?;
+    let (module, _) = rest.split_once(" import ")?;
+    let module = module.trim();
+    (!module.is_empty() && !module.contains(char::is_whitespace)).then(|| module.to_string())
 }
 
 /// `main.py`, `src/server.js`, …: a file a command runs.
@@ -217,10 +311,14 @@ fn is_entry_file(t: &str) -> bool {
 
 /// One command token in the forms it can be compared in: without a
 /// leading `{app_dir}/`, `{root}/` or `./`; a dotted module also as its
-/// file (`app.main` → `app/main.py`, `app/main/__main__.py`); a
-/// `module:attr` (uvicorn's) as the module.
+/// file (`app.main` → `app/main.py`, `app/main/__main__.py`, and the
+/// same under `src/`); a `module:attr` (uvicorn's) as the module;
+/// `from x import f; f()` (a script entry's debug command) as `x`.
 fn forms(token: &str) -> Vec<String> {
     let mut t = token.trim();
+    if let Some(m) = code_module(t) {
+        return forms(&m);
+    }
     for p in ["{app_dir}/", "{root}/", "./"] {
         if let Some(rest) = t.strip_prefix(p) {
             t = rest;
@@ -239,8 +337,42 @@ fn forms(token: &str) -> Vec<String> {
         let path = module.replace('.', "/");
         out.push(format!("{path}.py"));
         out.push(format!("{path}/__main__.py"));
+        out.push(format!("src/{path}.py"));
+        out.push(format!("src/{path}/__main__.py"));
     }
     out
+}
+
+/// The file a debugged app's program starts in, absolute, when it can
+/// be told from its command and is there: the script, the module's file
+/// (`-m app.main`, a launcher's `app.main:app`, a script entry's `from
+/// app.main import run`), looked for in the folder and under `src/`.
+/// What Kludge opens first in a debug set (`debug_ready`'s `entry`).
+pub fn entry_file(cwd: &Path, argv: &[String]) -> Option<PathBuf> {
+    let token = entry_token(argv)?;
+    let token = token
+        .strip_prefix("{app_dir}/")
+        .or_else(|| token.strip_prefix("./"))
+        .unwrap_or(&token)
+        .to_string();
+    let candidates: Vec<PathBuf> = if token.contains('/') || is_entry_file(&token) {
+        vec![PathBuf::from(&token)]
+    } else {
+        let module = token.split_once(':').map(|(m, _)| m).unwrap_or(&token);
+        let path = module.replace('.', "/");
+        vec![
+            PathBuf::from(format!("{path}.py")),
+            PathBuf::from(format!("{path}/__main__.py")),
+            PathBuf::from(format!("{path}/__init__.py")),
+            PathBuf::from(format!("src/{path}.py")),
+            PathBuf::from(format!("src/{path}/__main__.py")),
+            PathBuf::from(format!("src/{path}/__init__.py")),
+        ]
+    };
+    candidates
+        .into_iter()
+        .map(|c| if c.is_absolute() { c } else { cwd.join(c) })
+        .find(|p| p.is_file())
 }
 
 /// A folder relative to the root, `.` and `./x/` and `x` alike.
@@ -401,9 +533,140 @@ mod tests {
             port: None,
             reason: None,
             checked: false,
+            debugs: None,
+            legacy: None,
         };
         // The folder app is named `api`, not `API`: only the config's app
         // matches by name.
         assert_eq!(origins(&p, &[cand]), [None, Some("API".to_string())]);
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_root_config_that_runs_an_app_folders_file_is_that_app() {
+        // The work layout: the app in its own folder, launch.json at the
+        // root naming the app's file from there.
+        let web = folder(
+            "adaptcli",
+            "adaptcli",
+            &["uv", "run", "python", "server.py"],
+        );
+        let cfg = config(
+            "debug-server-py",
+            "debug-server-py",
+            ".",
+            &["python", "adaptcli/server.py"],
+        );
+        assert!(same_program(&web, &cfg));
+        let rooted = config("d", "d", "tools", &["python", "{root}/adaptcli/server.py"]);
+        assert!(
+            same_program(&web, &rooted),
+            "a {{root}} path from any folder"
+        );
+        let other = config("t", "t", ".", &["python", "adaptcli/tools/migrate.py"]);
+        assert!(
+            !same_program(&web, &other),
+            "another file is another program"
+        );
+    }
+
+    #[test]
+    fn a_script_entry_matches_through_its_debug_command() {
+        // `uv run adapt-serve` (a pyproject script): its debug command
+        // names the module the script calls.
+        let mut app = folder("adaptcli", "svc", &["uv", "run", "adapt-serve"]);
+        app.debug = s(&[
+            "python",
+            "-m",
+            "debugpy",
+            "--listen",
+            "127.0.0.1:{debug_port}",
+            "-c",
+            "from adapt.server import main; main()",
+        ]);
+        let file = config("d", "D", "svc", &["python", "src/adapt/server.py"]);
+        assert!(same_program(&app, &file), "the src layout's file");
+        let module = config("m", "M", "svc", &["python", "-m", "adapt.server"]);
+        assert!(same_program(&app, &module), "the module");
+        let wrapped = config(
+            "w",
+            "W",
+            "svc",
+            &[
+                "python",
+                "-m",
+                "debugpy",
+                "--listen",
+                "5678",
+                "--wait-for-client",
+                "-m",
+                "adapt.server",
+            ],
+        );
+        assert!(same_program(&app, &wrapped), "looked through debugpy");
+    }
+
+    #[test]
+    fn the_same_service_port_in_a_folder_and_its_parent_is_one_program() {
+        let mut web = folder("web", "svc", &["uv", "run", "serve"]);
+        web.default_port = Some(8500);
+        let mut cfg = config("c", "C", ".", &["python", "-m", "something.else"]);
+        cfg.default_port = Some(8500);
+        assert!(same_program(&web, &cfg));
+        cfg.default_port = Some(8501);
+        assert!(!same_program(&web, &cfg));
+    }
+
+    #[test]
+    fn the_entry_file_is_the_script_or_the_module_file_that_is_there() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = t.path();
+        std::fs::write(cwd.join("server.py"), "").unwrap();
+        std::fs::create_dir_all(cwd.join("src/adapt")).unwrap();
+        std::fs::write(cwd.join("src/adapt/server.py"), "").unwrap();
+        let debugpy = [
+            "uv",
+            "run",
+            "--no-sync",
+            "python",
+            "-Xfrozen_modules=off",
+            "-m",
+            "debugpy",
+            "--listen",
+            "127.0.0.1:5678",
+        ];
+        let with = |tail: &[&str]| -> Vec<String> {
+            let mut v = s(&debugpy);
+            v.extend(s(tail));
+            v
+        };
+        assert_eq!(
+            entry_file(cwd, &with(&["server.py", "--port", "1"])),
+            Some(cwd.join("server.py"))
+        );
+        assert_eq!(
+            entry_file(cwd, &with(&["-m", "adapt.server"])),
+            Some(cwd.join("src/adapt/server.py"))
+        );
+        assert_eq!(
+            entry_file(cwd, &with(&["-c", "from adapt.server import main; main()"])),
+            Some(cwd.join("src/adapt/server.py"))
+        );
+        assert_eq!(
+            entry_file(
+                cwd,
+                &with(&["-m", "uvicorn", "adapt.server:app", "--port", "1"])
+            ),
+            Some(cwd.join("src/adapt/server.py"))
+        );
+        assert_eq!(
+            entry_file(cwd, &with(&["missing.py"])),
+            None,
+            "only a file that is there"
+        );
+        assert_eq!(entry_file(cwd, &s(&["npm", "run", "dev"])), None);
     }
 }
