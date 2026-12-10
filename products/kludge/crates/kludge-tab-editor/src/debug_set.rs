@@ -420,12 +420,25 @@ pub struct DebugSetBoard {
     inner: std::sync::Mutex<Board>,
 }
 
+/// A launcher's word for a running set, waiting on the board for its
+/// session's editor (taken in `Tab::poll`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetNote {
+    /// `--ended <app>` (8.15).
+    Ended(EndedNote),
+    /// `--relaunch --app ...` (8.15): these apps' new specs, attached now.
+    Relaunch(Vec<DebugAppArg>),
+    /// `--close` (8.15): every debugger disconnected before the server
+    /// ends the session.
+    Close,
+}
+
 #[derive(Debug, Default)]
 struct Board {
     /// Session id -> (set name, its apps).
     open: std::collections::HashMap<u32, (String, Vec<String>)>,
     /// Session id -> the notes not taken yet.
-    inbox: std::collections::HashMap<u32, Vec<EndedNote>>,
+    inbox: std::collections::HashMap<u32, Vec<SetNote>>,
 }
 
 impl DebugSetBoard {
@@ -458,6 +471,24 @@ impl DebugSetBoard {
     /// ascending. `Err` (nothing handed) when none has it open, or its
     /// apps hold no `note.app`.
     pub fn deliver(&self, set: &str, note: &EndedNote) -> Result<Vec<u32>, String> {
+        self.hand(set, &[note.app.as_str()], SetNote::Ended(note.clone()))
+    }
+
+    /// Hand the apps' new specs (`--relaunch`) to every session that has
+    /// set `set` open: their ids. `Err` (nothing handed) when none has
+    /// it, or it has no app of one of those names.
+    pub fn relaunch(&self, set: &str, apps: &[DebugAppArg]) -> Result<Vec<u32>, String> {
+        let names: Vec<&str> = apps.iter().map(|a| a.app.as_str()).collect();
+        self.hand(set, &names, SetNote::Relaunch(apps.to_vec()))
+    }
+
+    /// Tell every session holding set `set` to let its debuggers go
+    /// (`--close`): their ids, `Err` when none has it.
+    pub fn close(&self, set: &str) -> Result<Vec<u32>, String> {
+        self.hand(set, &[], SetNote::Close)
+    }
+
+    fn hand(&self, set: &str, apps_named: &[&str], note: SetNote) -> Result<Vec<u32>, String> {
         let mut b = self.lock();
         let mut ids: Vec<u32> = b
             .open
@@ -470,10 +501,9 @@ impl DebugSetBoard {
             return Err(format!("no running session has debug set `{set}` open"));
         };
         let apps = b.open[first].1.clone();
-        if !apps.contains(&note.app) {
+        if let Some(missing) = apps_named.iter().find(|a| !apps.iter().any(|x| x == *a)) {
             return Err(format!(
-                "debug set `{set}` has no app `{}` (its apps: {})",
-                note.app,
+                "debug set `{set}` has no app `{missing}` (its apps: {})",
                 apps.join(", ")
             ));
         }
@@ -488,8 +518,16 @@ impl DebugSetBoard {
         self.lock().open.values().any(|(name, _)| name == set)
     }
 
+    /// Whether any of `sessions` has a note not taken yet.
+    pub fn untaken(&self, sessions: &[u32]) -> bool {
+        let b = self.lock();
+        sessions
+            .iter()
+            .any(|id| b.inbox.get(id).is_some_and(|n| !n.is_empty()))
+    }
+
     /// The notes waiting for session `session` (taken).
-    pub fn take(&self, session: u32) -> Vec<EndedNote> {
+    pub fn take(&self, session: u32) -> Vec<SetNote> {
         self.lock().inbox.remove(&session).unwrap_or_default()
     }
 }
@@ -507,6 +545,9 @@ pub(crate) struct DebugSetState {
     last_stop: Option<Instant>,
     /// Tests: the time instead of `Instant::now()`.
     pub(crate) clock: Option<Instant>,
+    /// No client is attached (8.15): every debugger let go, nothing
+    /// attaches until one is back (`Tab::client_attached`).
+    pub(crate) parked: bool,
 }
 
 /// An app's event, tagged with the session it came from.
@@ -595,6 +636,7 @@ impl EditorTab {
             also_stopped: None,
             last_stop: None,
             clock: None,
+            parked: false,
         };
         self.swap_dap_slot(&mut set.normal);
         self.swap_dap_slot(&mut set.apps[front].slot);
@@ -607,16 +649,32 @@ impl EditorTab {
             .iter()
             .map(|a| PathBuf::from(&a.cfg.root))
             .collect();
+        // K2 (8.15): a set name reused with another root - the launcher
+        // asked for this file now, and the old root's buffers are not
+        // this run's.
+        let named_entry = open
+            .apps
+            .iter()
+            .find(|a| a.app == set.apps[front].cfg.app)
+            .is_some_and(|a| a.entry.is_some());
+        let rows: Vec<(String, String)> = set
+            .apps
+            .iter()
+            .map(|a| (a.cfg.app.clone(), a.cfg.root.clone()))
+            .collect();
         self.debug_set = Some(set);
         for root in &roots {
             self.queue_index_for(root);
+        }
+        for (app, root) in &rows {
+            self.drop_foreign_workspace(&open.name, app, root);
         }
         self.debug_set_load_workspace();
         self.dap_panel_reset();
         // The debug view from the start (8.15): the panel up in its
         // waiting state, the front app's entry file open when known.
         self.dap_panel_open = true;
-        let entry = self.debug_set_open_entry();
+        let entry = self.debug_set_open_entry(named_entry);
         // Nothing to show: the explorer has the keys (`l` / Enter opens).
         self.explorer_takes_empty();
         for i in enabled {
@@ -645,9 +703,10 @@ impl EditorTab {
     }
 
     /// The front app's entry file in the editor when its workspace shows
-    /// no buffer: what happened, for the status line.
-    fn debug_set_open_entry(&mut self) -> EntryOpened {
-        if self.layout.is_some() {
+    /// no buffer, or always when the launcher named it this time
+    /// (`named`, 8.15 K2): what happened, for the status line.
+    fn debug_set_open_entry(&mut self, named: bool) -> EntryOpened {
+        if self.layout.is_some() && !named {
             return EntryOpened::Shown;
         }
         let Some(entry) = self
@@ -889,6 +948,7 @@ impl EditorTab {
         let due: Vec<usize> = self
             .debug_set
             .as_ref()
+            .filter(|s| !s.parked)
             .map(|s| {
                 s.apps
                     .iter()
@@ -1103,6 +1163,17 @@ impl EditorTab {
         } else {
             app.link = Link::Off;
         }
+        // 8.15 (D1): the old connection says goodbye and closes - an
+        // adapter that sent `terminated` keeps its port while a client
+        // stays connected (debugpy's `--listen`).
+        let old = if front {
+            self.dap_session.take()
+        } else {
+            app.slot.session.take()
+        };
+        if let Some(s) = old {
+            s.terminate();
+        }
         if front {
             if was_attached {
                 // The panel clears and the console says `terminated`, once.
@@ -1216,7 +1287,7 @@ impl EditorTab {
         self.debug_set = Some(set);
         self.set_status(msg, StatusKind::Info);
         self.debug_set_load_workspace();
-        self.debug_set_open_entry();
+        self.debug_set_open_entry(false);
         self.dap_panel_reset();
         self.debug_set_replay_stop();
         self.debug_set_save();
@@ -1466,6 +1537,202 @@ impl EditorTab {
         );
     }
 
+    /// App `i`'s session, taken from wherever it lives (the editor's
+    /// fields for the front app, its slot otherwise), disconnected, its
+    /// queued events dropped; the front's panel cleared.
+    fn debug_set_drop_session(&mut self, i: usize) {
+        let Some(set) = self.debug_set.as_mut() else {
+            return;
+        };
+        let front = i == set.front;
+        if set.also_stopped == Some(i) {
+            set.also_stopped = None;
+        }
+        let app = &mut set.apps[i];
+        app.epoch += 1;
+        app.events = None;
+        app.stop_rx = None;
+        let session = if front {
+            self.dap_session.take()
+        } else {
+            app.slot.state = DapState::Idle;
+            app.slot.session.take()
+        };
+        if let Some(s) = session {
+            s.terminate();
+        }
+        if front {
+            self.dap_state = DapState::Idle;
+            self.dap_panel_clear_session();
+        }
+    }
+
+    /// Let every debugger of the open set go (8.15): its connection
+    /// disconnected and closed, so no port stays held for a run nobody
+    /// watches. An app that was attached, attaching or waiting waits
+    /// again, and nothing attaches while `parked` (until
+    /// [`Self::debug_set_unpark`]). `why` is the console's and the status
+    /// line's.
+    pub(crate) fn debug_set_park(&mut self, why: &str) {
+        let now = self.debug_now();
+        let Some(set) = self.debug_set.as_mut() else {
+            return;
+        };
+        set.parked = true;
+        let n = set.apps.len();
+        for i in 0..n {
+            self.debug_set_drop_session(i);
+            if let Some(app) = self.debug_set.as_mut().map(|s| &mut s.apps[i])
+                && app.cfg.enabled
+                && matches!(
+                    app.link,
+                    Link::Attached | Link::Attaching | Link::Waiting { .. }
+                )
+            {
+                app.link = Link::Waiting { at: now };
+                app.delay = REATTACH_EVERY;
+            }
+        }
+        let line = format!("debuggers disconnected: {why}");
+        if let Some(t) = self.dap_trace() {
+            t.log_note(&line);
+        }
+        self.set_status(format!("debug set: {line}"), StatusKind::Info);
+    }
+
+    /// A client is back after [`Self::debug_set_park`]: the waiting apps
+    /// attach on the next poll.
+    pub(crate) fn debug_set_unpark(&mut self) {
+        let now = self.debug_now();
+        let Some(set) = self.debug_set.as_mut().filter(|s| s.parked) else {
+            return;
+        };
+        set.parked = false;
+        for app in set.apps.iter_mut() {
+            if let Link::Waiting { at } = &mut app.link {
+                *at = now;
+            }
+        }
+        self.set_status(
+            "debug set: a client is back - attaching again".into(),
+            StatusKind::Info,
+        );
+    }
+
+    /// The launcher started these apps again (8.15, `kludge debug --set
+    /// <s> --relaunch --app ...`): each one's spec replaced (root, port,
+    /// adapter; its `--entry`), `ended` / `failed` / `off` cleared, its old
+    /// connection closed and an attach started now - waiting, and retried,
+    /// until the port listens. An app given with the spec it has and
+    /// attached (or attaching) is left alone. A new root drops the
+    /// app's remembered workspace and entry (K2); the front app's entry,
+    /// when given, is shown.
+    pub(crate) fn debug_set_relaunch(&mut self, apps: Vec<DebugAppArg>) {
+        let Some(set) = self.debug_set.as_ref() else {
+            return;
+        };
+        let name = set.name.clone();
+        let mut done: Vec<String> = Vec::new();
+        let mut show_front = false;
+        let mut front_moved = false;
+        for arg in apps {
+            let Some(set) = self.debug_set.as_ref() else {
+                return;
+            };
+            let Some(i) = set.apps.iter().position(|a| a.cfg.app == arg.app) else {
+                self.set_status(
+                    format!("debug set {name}: no app `{}`", arg.app),
+                    StatusKind::Error,
+                );
+                continue;
+            };
+            let front = i == set.front;
+            let cfg = &set.apps[i].cfg;
+            let same = cfg.root == arg.root && cfg.port == arg.port && cfg.adapter == arg.adapter;
+            let live = matches!(set.apps[i].link, Link::Attached | Link::Attaching);
+            let root_moved = cfg.root != arg.root;
+            if same && live && cfg.enabled && arg.entry.is_none() {
+                continue;
+            }
+            self.debug_set_drop_session(i);
+            if root_moved {
+                self.drop_foreign_workspace(&name, &arg.app, &arg.root);
+                front_moved |= front;
+            }
+            let Some(app) = self.debug_set.as_mut().map(|s| &mut s.apps[i]) else {
+                return;
+            };
+            if root_moved {
+                app.cfg.entry = None;
+            }
+            if arg.entry.is_some() {
+                app.cfg.entry = arg.entry.clone();
+                show_front |= front;
+            }
+            app.cfg.root = arg.root;
+            app.cfg.port = arg.port;
+            app.cfg.adapter = arg.adapter;
+            app.cfg.enabled = true;
+            app.delay = REATTACH_EVERY;
+            done.push(app.cfg.app.clone());
+            self.debug_set_attach(i);
+        }
+        if let Some(set) = self.debug_set.as_mut() {
+            set.parked = false;
+        }
+        if front_moved {
+            self.debug_set_load_workspace();
+        }
+        if show_front || front_moved {
+            self.debug_set_open_entry(show_front);
+            self.explorer_takes_empty();
+        }
+        self.debug_set_save();
+        if !done.is_empty() {
+            if let Some(t) = self.dap_trace() {
+                t.log_note(&format!("--- relaunched: {} ---", done.join(", ")));
+            }
+            self.set_status(
+                format!(
+                    "debug set {name}: relaunched {} - attaching when it listens",
+                    done.join(", ")
+                ),
+                StatusKind::Info,
+            );
+        }
+    }
+
+    /// K2 (8.15): the workspace row `<set>/<app>` dropped when it belongs
+    /// to another root (a buffer or the explorer outside `root`; an
+    /// unreadable row too). True when it was.
+    pub(crate) fn drop_foreign_workspace(&mut self, set: &str, app: &str, root: &str) -> bool {
+        let Some(kv) = self.kv.clone() else {
+            return false;
+        };
+        let ws = workspace_name(set, app);
+        let Ok(Some(bytes)) = kv.get(WORKSPACES_TREE, ws.as_bytes()) else {
+            return false;
+        };
+        let root = Path::new(root);
+        let foreign = match serde_json::from_slice::<WorkspaceData>(&bytes) {
+            Ok(d) => {
+                d.buffers.iter().any(|b| !Path::new(b).starts_with(root))
+                    || d.explorer_root
+                        .as_deref()
+                        .is_some_and(|e| !Path::new(e).starts_with(root))
+            }
+            Err(_) => true,
+        };
+        if foreign {
+            let _ = kv.delete(WORKSPACES_TREE, ws.as_bytes());
+            let _ = kv.flush();
+            if self.current_workspace.as_deref() == Some(ws.as_str()) {
+                self.current_workspace = None;
+            }
+        }
+        foreign
+    }
+
     /// Hand the editor the server's [`DebugSetBoard`].
     pub fn set_debug_board(&mut self, board: Arc<DebugSetBoard>) {
         self.debug_board = Some(board);
@@ -1492,7 +1759,11 @@ impl EditorTab {
         let notes = board.take(id);
         let landed = !notes.is_empty();
         for n in notes {
-            self.debug_set_app_ended(n);
+            match n {
+                SetNote::Ended(n) => self.debug_set_app_ended(n),
+                SetNote::Relaunch(apps) => self.debug_set_relaunch(apps),
+                SetNote::Close => self.debug_set_park("its launcher closed the set"),
+            }
         }
         landed
     }
@@ -1603,6 +1874,7 @@ impl EditorTab {
             also_stopped: None,
             last_stop: None,
             clock: None,
+            parked: false,
         };
         set.apps[2].link = Link::Off;
         self.debug_set = Some(set);
@@ -1837,7 +2109,7 @@ mod tests {
             "debug set `demo` has no app `worker` (its apps: api, web)"
         );
         assert_eq!(b.deliver("demo", &note("api")).unwrap(), vec![4, 7]);
-        assert_eq!(b.take(4), vec![note("api")]);
+        assert_eq!(b.take(4), vec![SetNote::Ended(note("api"))]);
         assert!(b.take(4).is_empty(), "taken once");
         assert!(b.take(9).is_empty(), "another set");
         b.remove(7);

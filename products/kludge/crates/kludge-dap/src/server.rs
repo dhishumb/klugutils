@@ -346,7 +346,7 @@ pub fn spawn_reader(
     session_id: usize,
     inbox: mpsc::UnboundedSender<(usize, Option<Message>)>,
     trace: DapTrace,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match read_one(&mut reader).await {
@@ -371,7 +371,7 @@ pub fn spawn_reader(
             }
         }
         let _ = inbox.send((session_id, None));
-    });
+    })
 }
 
 #[cfg(test)]

@@ -629,7 +629,19 @@ fn tab_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
 /// of the set on the line, `--entry` / `--ended` their names (8.15),
 /// `--reason` `-`.
 fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
-    let flags = || ["--set", "--app", "--entry", "--ended", "--reason"].map(String::from).to_vec();
+    let flags = || {
+        [
+            "--set",
+            "--app",
+            "--entry",
+            "--ended",
+            "--reason",
+            "--relaunch",
+            "--close",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
     let set_apps = || {
         let set = rest.iter().enumerate().find_map(|(i, w)| match w.split_once('=') {
             Some(("--set", v)) => Some(v.to_string()),
@@ -1098,7 +1110,15 @@ mod tests {
             )
             .unwrap();
         let n = Names::over(store.clone(), store);
-        let all = ["--set", "--app", "--entry", "--ended", "--reason"];
+        let all = [
+            "--set",
+            "--app",
+            "--entry",
+            "--ended",
+            "--reason",
+            "--relaunch",
+            "--close",
+        ];
         let mut first = vec!["vscode"];
         first.extend(all);
         assert_eq!(candidates(&n, false, &w("debug ")), first);

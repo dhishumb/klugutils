@@ -285,6 +285,10 @@ mod tests {
             ServerMsg::DebugSetEnded {
                 sessions: vec![4, 7],
             },
+            ServerMsg::DebugSetRelaunched { sessions: vec![4] },
+            ServerMsg::DebugSetClosed {
+                sessions: vec![4, 7],
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -416,6 +420,11 @@ mod tests {
                 app: "api".into(),
                 reason: None,
             },
+            ClientMsg::DebugSetRelaunch {
+                set: "demo".into(),
+                open: "{\"name\":\"demo\",\"apps\":[]}".into(),
+            },
+            ClientMsg::DebugSetClose { set: "demo".into() },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -772,7 +781,8 @@ mod tests {
     /// `HttpProviderSave` / `HttpProviderSaved` (8.4, `kludge http
     /// providers save`) are 25; `HttpFlowsAdopt` / `HttpFlowsAdopted` (8.9,
     /// `kludge http flows adopt`) are 26; `DebugSetEnded` both ways (8.15,
-    /// `kludge debug --set <s> --ended <app>`) is 27.
+    /// `kludge debug --set <s> --ended <app>`), and `DebugSetRelaunch` /
+    /// `DebugSetClose` with their replies (8.15, still unreleased) are 27.
     #[test]
     fn the_protocol_is_27() {
         assert_eq!(crate::proto::PROTOCOL_VERSION, 27);

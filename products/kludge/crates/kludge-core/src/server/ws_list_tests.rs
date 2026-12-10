@@ -21,6 +21,8 @@ pub(super) struct Live {
     pub(super) c: UnixStream,
     pub(super) id: SessionId,
     screen: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The code of the `Quit` the server sent this client, once it did.
+    quit: Arc<Mutex<Option<i32>>>,
 }
 
 const COLS: u16 = 100;
@@ -64,8 +66,13 @@ impl Live {
         ]));
         let mut reader = c.try_clone().unwrap();
         let s = screen.clone();
+        let quit = Arc::new(Mutex::new(None));
+        let q = quit.clone();
         std::thread::spawn(move || {
             while let Ok(msg) = kludge_ipc::read_msg::<_, ServerMsg>(&mut reader) {
+                if let ServerMsg::Quit { code } = msg {
+                    *q.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+                }
                 if let ServerMsg::Frame { cells, .. } = msg {
                     let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
                     for (x, y, cell) in cells {
@@ -82,6 +89,7 @@ impl Live {
             c,
             id: session_id,
             screen,
+            quit,
         };
         live.send(ClientMsg::OpenTab {
             name: "editor".into(),
@@ -105,6 +113,11 @@ impl Live {
         for ch in text.chars() {
             self.key(KeyCode::Char(ch));
         }
+    }
+
+    /// The exit code the server's `Quit` carried, once it came.
+    pub(super) fn quit_code(&self) -> Option<i32> {
+        *self.quit.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn text(&self) -> String {

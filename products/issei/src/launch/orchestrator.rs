@@ -1105,6 +1105,51 @@ async fn run_pre(
     }
 }
 
+/// After the apps' groups are gone: debugpy's adapter for a debugged
+/// app's port, which `python -m debugpy --listen` detaches into a
+/// session of its own, outlives the group while an editor stays
+/// connected, keeping the port (the next debug run then moves to
+/// another, and adapters pile up). The app it served is gone, so it
+/// is stopped: SIGTERM, then SIGKILL after a second. Only a process
+/// whose command line is debugpy's `--for-server` adapter with
+/// `--port <that port>` (`ports::debugpy_adapters`).
+async fn stop_debugpy_adapters(plan: &LaunchPlan, emit: &(dyn Fn(RunEvent) + Sync)) {
+    for a in &plan.apps {
+        let (Mode::Debug, DebugKind::Debugpy, Some(port)) = (a.mode, a.debug_kind, a.debug_port)
+        else {
+            continue;
+        };
+        let Ok(pids) = ports::debugpy_adapters(port).await else {
+            continue;
+        };
+        if pids.is_empty() {
+            continue;
+        }
+        for pid in &pids {
+            let _ =
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid as i32), Signal::SIGTERM);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut left = pids.clone();
+        while !left.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            left.retain(|p| child::process_exists(*p));
+        }
+        for pid in &left {
+            let _ =
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid as i32), Signal::SIGKILL);
+        }
+        tracing::info!(app = %a.app_id, port, ?pids, "stopped debugpy's adapter left on the debug port");
+        emit(RunEvent::Output {
+            app_id: a.app_id.clone(),
+            stream: Stream::Stderr,
+            line: format!(
+                "issei: stopped debugpy's adapter still holding port {port} (an editor stayed connected)"
+            ),
+        });
+    }
+}
+
 async fn teardown(
     mut r: Running,
     reason: &str,
@@ -1180,6 +1225,7 @@ async fn teardown(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    stop_debugpy_adapters(&r.plan, emit).await;
     // Restore env files.
     let mut restored = 0;
     let mut errors = Vec::new();

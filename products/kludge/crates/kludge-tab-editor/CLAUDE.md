@@ -1172,6 +1172,37 @@ session terminated (front: `dap_session`, `dap_state = Idle`,
 (Error) `debug set: <that> - <leader> d d twice attaches again after a
 new launch`. `poll_debug_set` only attaches `Waiting` apps, so an ended
 app is never retried; `<leader> d d` turns it off, the second attaches.
+
+**Relaunch, close, parking (8.15 rehearsal fixes).** The board's inbox
+holds `SetNote::{Ended, Relaunch(Vec<DebugAppArg>), Close}`
+(`DebugSetBoard::{deliver, relaunch, close, untaken}`).
+`debug_set_relaunch`: each named app's spec replaced, its session
+dropped (`debug_set_drop_session`: taken from wherever it lives,
+`terminate()`d, events dropped, epoch bumped), enabled and attached
+now (a closed port waits and retries); same spec and attached: left
+alone; the row saved. `Close` and `Tab::client_detached` (the
+session's last client left) go through `debug_set_park`: every
+session dropped (so every socket closed), live links back to
+`Waiting`, `parked` set - `poll_debug_set` attaches nothing while
+parked; `client_attached` unparks (`at` = now). `debug_set_ended` (the
+adapter's `terminated` / `exited` / a drop) also terminates the old
+session, so a program that ended never keeps its port held. **K2**: a
+set name reused with another root - `debug_set_open` drops each app's
+workspace row that holds a buffer or an explorer outside the app's
+root (`drop_foreign_workspace`), and an `--entry` given in this open is
+always shown (`debug_set_open_entry(named)`). A `Continued` event takes
+`stopped at line N` off the buffer status and turns a stop's tab status
+into `dap: running`. Tests: `debug_set_close_tests` (a child of
+`debug_set_roots_tests`; `DapFake::closed()` counts the connections
+kludge closed): `terminated_disconnects_and_closes_the_socket`,
+`ended_disconnects_and_closes_the_socket`,
+`detach_and_session_end_close_the_socket_and_a_client_back_reattaches`,
+`close_lets_every_debugger_go`,
+`relaunch_after_ended_attaches_on_the_new_port`,
+`relaunch_waits_until_the_port_listens`,
+`a_set_name_reused_with_another_root_shows_the_entry`,
+`a_continue_clears_the_stopped_line`; the roots tests' retries run on
+`wait_ticking` (the injected clock moving, never frozen past a retry).
 The header word is `ended` (LightRed), the label `1 api [ended: <reason
 cut to HEADER_REASON 32>]`; `clean_reason` (pub) is the one rule: one
 line, ASCII (arrows / dashes / quotes / ellipsis by code point, anything

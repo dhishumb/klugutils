@@ -490,6 +490,45 @@ fn an_editor_attaches_to_a_debugged_app_as_vs_code_does() {
     assert_stopped(&r["targets"][0], &a, "alpha", line);
     run.stop(deadline);
 
+    // An editor that stays attached when the run stops (Kludge 8.15
+    // before its fix did): debugpy's adapter, detached from the app's
+    // group, would keep the port for it. The run's teardown stops it:
+    // the port is free and the client sees the end of the stream.
+    let mut run = Launch::start(&home, &["alpha"], &[]);
+    let ready = run.ready(deadline);
+    let port = ready[0]["port"].as_u64().unwrap() as u16;
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    for (i, cmd) in ["initialize", "attach", "configurationDone"]
+        .iter()
+        .enumerate()
+    {
+        let body = serde_json::json!({"seq": i + 1, "type": "request", "command": cmd,
+            "arguments": {"adapterID": "debugpy", "justMyCode": false}})
+        .to_string();
+        use std::io::Write;
+        write!(client, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(listening(port as u64), "the adapter serves the held client");
+    run.stop(deadline);
+    assert!(
+        !listening(port as u64),
+        "debug port {port} released with a client still attached"
+    );
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 65536];
+    let eof = loop {
+        use std::io::Read;
+        match client.read(&mut buf) {
+            Ok(0) => break true,
+            Ok(_) => continue,
+            Err(_) => break false,
+        }
+    };
+    assert!(eof, "the held client sees the end of the stream");
+
     assert_eq!(left_in(&base), "", "every process started is gone");
 }
 

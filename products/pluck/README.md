@@ -269,7 +269,9 @@ short-lived clients that talk to it over a private Unix socket
   opening it at the project when Issei's *open editor on debug* is on;
   3.48.0: Issei's pane is kept when Issei ends, its reason on screen,
   Kludge 8.15.0 opens the app's entry file and is told when an app
-  ended and why, and a program listed twice is debugged once):
+  ended and why, a Debug again keeps the project's one Kludge pane and
+  attaches it to the new run, and a program listed twice is debugged
+  once):
   with Ply 2.7.0, `Enter` asks **where should this
   run?** (with Ply 3.3.0, first a new pane next to each Ply pane
   already in the project, the default one in a window open; then a new

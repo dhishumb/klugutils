@@ -232,7 +232,10 @@ the session holding a debug set that an app ended; control-only; the
 `Debug` shows the reason's length, never its text - codec tests
 `control_messages_round_trip`,
 `a_debug_set_ended_debug_shows_the_reason_length_only`,
-`the_protocol_is_27`) to 27. An older server meets a 7.4 client at the handshake: `Hello`'s
+`the_protocol_is_27`) to 27, with `ClientMsg::DebugSetRelaunch { set,
+open }` -> `DebugSetRelaunched { sessions }` and `ClientMsg::DebugSetClose
+{ set }` -> `DebugSetClosed { sessions }` (8.15 too, still unreleased, so
+no bump). An older server meets a 7.4 client at the handshake: `Hello`'s
 protocol differs, so it refuses before `Welcome` with the stale-daemon
 message (`kludge server restart`) - the new `OpenTab` never reaches it.
 

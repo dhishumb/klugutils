@@ -1256,13 +1256,26 @@ impl App {
             // here): the tab in front is brought forward again, so it
             // hears `activated` (Git re-reads a status that may have
             // moved while nobody watched).
-            if self.detached_since.take().is_some()
-                && let Some(tab) = self.tabs.get_mut(self.active).and_then(|s| s.get_mut())
-            {
-                tab.activated();
+            if self.detached_since.take().is_some() {
+                // 8.15: every built tab hears it first (a debug set
+                // attaches its apps again).
+                for tab in self.built_mut() {
+                    tab.client_attached();
+                }
+                if let Some(tab) = self.tabs.get_mut(self.active).and_then(|s| s.get_mut()) {
+                    tab.activated();
+                }
             }
             self.shed_done = false;
             return false;
+        }
+        if self.detached_since.is_none() {
+            // 8.15: the last client went (its pane closed): every built
+            // tab lets go of what it holds outside (a debug set
+            // disconnects its debuggers, so no port stays held).
+            for tab in self.built_mut() {
+                tab.client_detached();
+            }
         }
         let since = *self.detached_since.get_or_insert(now);
         let due = !self.shed_done

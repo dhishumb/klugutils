@@ -27,6 +27,9 @@ struct Shared {
     commands: Vec<String>,
     /// Every `setBreakpoints`: the file and its lines.
     bps: Vec<(PathBuf, Vec<u32>)>,
+    /// Connections kludge closed (the fake read EOF on a connection it
+    /// had not dropped itself) - 8.15, D1.
+    closed: usize,
 }
 
 impl Shared {
@@ -53,8 +56,9 @@ impl Shared {
 }
 
 /// A program listening for a debugger, as `python -m debugpy --listen`
-/// is: DAP on `port`, one connection at a time; a `disconnect` closes
-/// the connection and it listens on.
+/// is: DAP on `port`, one connection at a time; a `disconnect` is
+/// answered and the connection kept until kludge closes it (`closed`
+/// counts those), then it listens on.
 struct DapFake {
     port: u16,
     shared: Arc<Mutex<Shared>>,
@@ -144,10 +148,9 @@ fn serve(shared: &Mutex<Shared>, stream: TcpStream, id: u64) {
                 s.respond(&req, serde_json::json!({"allThreadsContinued": true}));
                 s.event("continued", serde_json::json!({"threadId": 1}));
             }
-            "disconnect" => {
-                s.respond(&req, serde_json::json!({}));
-                break;
-            }
+            // As debugpy: the answer, then the connection stays until the
+            // client closes it (8.15: so a test sees kludge close it).
+            "disconnect" => s.respond(&req, serde_json::json!({})),
             _ => s.respond(&req, serde_json::json!({})),
         }
     }
@@ -155,6 +158,7 @@ fn serve(shared: &Mutex<Shared>, stream: TcpStream, id: u64) {
     if s.conn_id == id
         && let Some(c) = s.conn.take()
     {
+        s.closed += 1;
         let _ = c.shutdown(Shutdown::Both);
     }
 }
@@ -229,6 +233,22 @@ impl DapFake {
         self.lock().listener = Some(bind(port));
     }
 
+    /// The program's process ended: debugpy's adapter sends `terminated`
+    /// and keeps the connection (and its port) until the client closes.
+    fn terminated(&self) {
+        self.lock().event("terminated", serde_json::json!({}));
+    }
+
+    /// Connections kludge closed.
+    fn closed(&self) -> usize {
+        self.lock().closed
+    }
+
+    /// Whether a connection is open now.
+    fn connected(&self) -> bool {
+        self.lock().conn.is_some()
+    }
+
     /// The lines of every `setBreakpoints` for `path`, in order.
     fn bps_for(&self, path: &Path) -> Vec<Vec<u32>> {
         self.lock()
@@ -282,6 +302,32 @@ fn attach_all(tab: &mut EditorTab, fakes: &[&DapFake]) {
     });
     for f in fakes {
         wait(tab, "configured", |_| f.count("configurationDone") == 1);
+    }
+}
+
+/// [`wait`] with the set's clock moving 10 s on per poll, from an hour
+/// ahead. An attach attempt still in flight when the test moved the
+/// clock fails after it and schedules its retry past the clock it saw; a
+/// clock set once and frozen never reaches that retry (8.15: the flake of
+/// `waiting_attached_then_ended_with_its_reason_and_no_retry` under a
+/// loaded parallel run, and the same race here). A moving clock does.
+fn wait_ticking(tab: &mut EditorTab, what: &str, done: impl Fn(&EditorTab) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut clock = Instant::now() + Duration::from_secs(3600);
+    loop {
+        clock += Duration::from_secs(10);
+        tab.debug_set.as_mut().unwrap().clock = Some(clock);
+        tab.poll();
+        if done(tab) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw {what}; status {:?}; header {:?}",
+            status(tab),
+            header(tab)
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -543,8 +589,7 @@ fn reattach_resends_to_both_tied_apps() {
     });
     a.restart_up();
     b.restart_up();
-    fx.tab.debug_set.as_mut().unwrap().clock = Some(Instant::now() + Duration::from_secs(3600));
-    wait(&mut fx.tab, "both reattached and configured", |t| {
+    wait_ticking(&mut fx.tab, "both reattached and configured", |t| {
         link(t, 0) == Link::Attached
             && link(t, 1) == Link::Attached
             && a.count("configurationDone") == 2
@@ -597,3 +642,6 @@ fn run_to_cursor_goes_to_the_front_app_only() {
 
 #[path = "debug_set_ended_tests.rs"]
 mod ended_tests;
+
+#[path = "debug_set_close_tests.rs"]
+mod close_tests;

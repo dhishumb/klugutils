@@ -14,8 +14,9 @@
 //!                           -> the Kludge route, as before
 //!                           anything else -> the editor route
 //! editor-args               {root} / {files}; --wait / -w dropped for a GUI
-//! open-editor-on-debug      open the editor at each project's root once
-//! editor-is-a-terminal-app  a terminal editor is never started by Pluck
+//! open-editor-on-debug      open a GUI editor at each project's root once
+//! editor-is-a-terminal-app  3.48.0: opened left of Issei in the debug tab
+//!                           (before: never started by Pluck)
 //! ```
 //!
 //! Config `debug_editor` (`kludge`, the default; `auto`; `editor`)
@@ -204,6 +205,28 @@ impl Editor {
         self.open && !self.terminal && !self.command.is_empty() && !is_kludge(&self.command)
     }
 
+    /// It goes in the debug tab, left of Issei where Kludge would be
+    /// (3.48.0, the user's rule: "Kludge or any terminal editor: the Ply
+    /// terminal"): a terminal app (Issei's `editor-is-a-terminal-app`,
+    /// else Issei's own GUI list) that is an editor and not Kludge. Not
+    /// gated on `open-editor-on-debug`: the tab holds the editor.
+    pub fn in_pane(&self) -> bool {
+        self.terminal && !self.command.is_empty() && !is_kludge(&self.command)
+    }
+}
+
+/// A terminal editor's pane in the debug tab (3.48.0, `Editor::in_pane`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InPane {
+    /// Opened left of Issei with this argv.
+    Opened(Vec<String>),
+    /// Its pane from the target's last run kept (Issei went beside it).
+    Kept,
+    /// Ply did not open it: why.
+    Failed(String),
+}
+
+impl Editor {
     /// The argv that opens it at `root`, Issei's rule
     /// (`Config::editor_open_argv`): the editor args with `{root}` the
     /// folder, `{files}` / `{file}` the folder too unless `{root}` is
@@ -424,13 +447,15 @@ fn bare(app: &str) -> &str {
 /// The owner's words (module docs): for the `ready` apps, with what
 /// `debug attach-config` said by project (`asked`; an app's project from
 /// `slug_of`), the debugged apps not ready (`missing`, with why), and
-/// the editors opened (`opened`: what each start said).
+/// the editors opened (`opened`: what each start said), and a terminal
+/// editor's pane in the tab (`pane`, 3.48.0).
 pub fn tell(
     job: &EditorJob,
     ready: &[Ready],
     asked: &BTreeMap<String, Asked>,
     missing: &[(String, String)],
     opened: &[(PathBuf, Result<Vec<String>, String>)],
+    pane: Option<&InPane>,
 ) -> Attach {
     let ed = &job.editor;
     let name = ed.name();
@@ -446,12 +471,22 @@ pub fn tell(
         .map(|r| format!("{} 127.0.0.1:{}", r.app, r.port))
         .collect();
     let terminal = ed.terminal && !ed.command.is_empty();
+    let prog = program(&ed.command);
     let said = if terminal {
-        format!(
-            "open {} yourself; debuggers listening on {}{miss} {DETAILS}",
-            program(&ed.command),
-            ports.join(", ")
-        )
+        match pane {
+            Some(InPane::Opened(_)) => format!(
+                "{prog} opened left of Issei; attach from it: debuggers listening on {}{miss} {DETAILS}",
+                ports.join(", ")
+            ),
+            Some(InPane::Kept) => format!(
+                "{prog} kept left of Issei; attach from it: debuggers listening on {}{miss} {DETAILS}",
+                ports.join(", ")
+            ),
+            _ => format!(
+                "open {prog} yourself; debuggers listening on {}{miss} {DETAILS}",
+                ports.join(", ")
+            ),
+        }
     } else {
         format!(
             "{n} debugger{} listening{miss}; attach from {name} {DETAILS}",
@@ -531,11 +566,25 @@ pub fn tell(
         }
     }
     if terminal {
-        d.push_str(&format!(
-            "\n{} is a terminal app (Issei's editor-is-a-terminal-app): Pluck starts none; open \
-             it yourself and attach from it.\n",
-            program(&ed.command)
-        ));
+        d.push_str(&match pane {
+            Some(InPane::Opened(argv)) => format!(
+                "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it \
+                 left of Issei in this tab: {}\n",
+                crate::terminal::shell_line(argv)
+            ),
+            Some(InPane::Kept) => format!(
+                "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): its pane from \
+                 the last run is kept, left of Issei in this tab.\n"
+            ),
+            Some(InPane::Failed(e)) => format!(
+                "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Ply did not open \
+                 it left of Issei ({e}); open it yourself and attach from it.\n"
+            ),
+            None => format!(
+                "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Pluck starts \
+                 none; open it yourself and attach from it.\n"
+            ),
+        });
     }
     for (root, how) in opened {
         match how {

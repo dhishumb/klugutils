@@ -1990,6 +1990,14 @@ and Kludge on the left (65%), attached to each app's debugger. With an
 older one the footer names what needs updating (`Debug needs Kludge
 8.0.0 (this is 7.7.0)`) and nothing runs.
 
+**Where a Debug lands** (3.48.0). With Kludge or any terminal editor,
+everything is in the one Ply session `debug`: one tab per thing you
+debug, named `debug: <project>` or `debug: profile <name>`, the editor on
+the left and Issei's output on the right; Debug again uses that tab
+(made the first time, and the session too). With VS Code or another
+windowed editor, that tab holds Issei's output alone, and the editor
+opens in its own window.
+
 - **Which apps.** A profile, or a project with several apps, first shows
   a chooser: each app with `debug`, `run`, or `run (no debugger)` (its
   `debug_kind` is not debugpy or node). `Space` flips debug and run;
@@ -2028,15 +2036,25 @@ older one the footer names what needs updating (`Debug needs Kludge
   gone to (`ply focus-pane`), never started twice (the ports would
   clash). The tab is also a **Running in Ply** row (`Ctrl+g`, `Ctrl+k`).
   A pane of that name with only a shell in it (Ply keeps the session's
-  last pane when Issei ends, or brings it back with a saved session) is
-  not running: a new launch starts, and that pane is closed once the new
-  tab is open, so one tab is left (3.47.0).
+  last pane when Issei ends) is not running: the new launch goes into
+  its tab (`ply run debug --split right --at <that pane>`) and the pane
+  is closed once the launch is open, so the tab stays and is the only
+  one of its name (3.48.0; before, a new tab opened and the old one
+  closed). A saved session's panes cannot be split beside: there a new
+  tab opens and the shell Ply brings back under the old name is closed.
+- **The tab's name** (3.48.0, Ply 3.23.0). The tab itself is named like
+  its Issei pane (`ply run … --tab-title "debug: <name>"`), so the tab
+  bar shows `debug: shop`, not `Tab 2`. A project and a profile are
+  different tabs even when their names are the same: `debug: shop` and
+  `debug: profile shop` (and different Kludge sets: `shop`,
+  `profile-shop`). An older Ply shows `Tab N`; everything else is the
+  same.
 - **The reason stays on screen** (3.48.0). Issei's pane is opened with
   Ply's `--keep`: when Issei ends (a refusal, an app that died at
   start) its pane stays with Issei's last lines, the reason last, under
   `[issei exited 1 — press any key to close]`. The next Debug of that
-  project closes the old tab whole (that kept pane and the Kludge beside
-  it) once its new tab is open, so tabs do not pile up.
+  project goes into that tab: the kept pane goes, and a Kludge pane
+  that cannot be told the new run (an older Kludge) goes with it.
 - **Your project's own envs** (3.48.0, Issei 6.0.0). Left and Right on a
   Run row cycle the project's own environments in Issei's order (`local
   → dit → xq1 → prod` for a gitops project), and Run and Debug launch
@@ -2051,6 +2069,20 @@ older one the footer names what needs updating (`Debug needs Kludge
   the launch every other app it attached to is told the launch ended
   (naming what failed), so its tabs stop waiting. An older Kludge gets
   the same arguments as before.
+- **One Kludge per project** (3.48.0, Kludge 8.15.0). Stop a debug
+  launch (or let it end) and Debug the project again: the Kludge pane
+  you had stays, with its open files and breakpoints. The new Issei pane
+  opens right of it in the same tab (the old Issei pane, if kept, is
+  closed first) and Kludge attaches to the new run (`kludge debug --set
+  <name> --relaunch ...`). If Kludge no longer holds the project, that
+  pane is replaced by a new one. With no Kludge pane open, a Kludge
+  session left holding the project is ended before a new pane opens
+  (`--close`). With an older Kludge, its old pane is closed and a new
+  one opens. If Kludge's running server is from another version, the
+  footer shows Kludge's line, such as `run: kludge server restart`, and
+  no Kludge pane opens. If Kludge exits as soon as it opens, its pane
+  closes, so the footer says so and gives the command that shows why
+  (`cd <root> && kludge debug --set <name>`).
 - **One program, debugged once** (3.48.0). Issei 6.0.0 keeps a
   launch.json configuration that debugs an app's own program as that
   app's debug setup. When a list still holds both (a store not yet
@@ -2083,9 +2115,17 @@ older one the footer names what needs updating (`Debug needs Kludge
     `Ctrl+c` copies just the configurations to paste. With Issei's
     *open editor on debug* on and a GUI editor, Pluck also opens the
     editor at each debugged project's root, once per project (Issei's
-    *editor args*, with `--wait` left out). A terminal editor (Issei's
-    *editor is a terminal app*) is never started: the footer says `open
-    nvim yourself; debuggers listening on api 127.0.0.1:5678 (...)`.
+    *editor args*, with `--wait` left out), in its own window; the debug
+    tab holds Issei alone. A terminal editor (Issei's *editor is a
+    terminal app*, else anything but `code`, `cursor`, `windsurf`,
+    `codium` and `zed`) goes where Kludge would (3.48.0): left of Issei
+    in the debug tab, 65%, at the project's root (`ply run debug --split
+    left --size 65% --at <issei pane> --title "editor: <name>" -- nvim
+    <root>`), whatever *open editor on debug* says; the footer reads
+    `nvim opened left of Issei; attach from it: debuggers listening on
+    api 127.0.0.1:5678 (...)`. It attaches to nothing itself: attach
+    from it with Issei's configuration (`Enter` on the row). Debug again
+    keeps that pane, as Kludge's is kept.
     With an Issei before 4.2.0 the ports come from its events, without
     configurations to paste. Apps that never became ready are named
     (`1 debugger listening, not ready: web`), and none ready reads

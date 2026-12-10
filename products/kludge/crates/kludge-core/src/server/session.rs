@@ -546,7 +546,9 @@ impl WireFrontend {
                 | ClientMsg::HttpEntryDelete { .. }
                 | ClientMsg::HttpProviderSave { .. }
                 | ClientMsg::HttpFlowsAdopt
-                | ClientMsg::DebugSetEnded { .. },
+                | ClientMsg::DebugSetEnded { .. }
+                | ClientMsg::DebugSetRelaunch { .. }
+                | ClientMsg::DebugSetClose { .. },
             ) => None,
         }
     }

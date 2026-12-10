@@ -164,9 +164,10 @@ fn waiting_attached_then_ended_with_its_reason_and_no_retry() {
     );
     assert!(board.holds("demo"), "published from poll");
 
+    // The program listens: the next retry attaches (the clock moves on
+    // each poll - a frozen one raced a late `ConnectFailed`).
     api.restart_up();
-    let later = Instant::now() + Duration::from_secs(3600);
-    fx.tab.debug_set.as_mut().unwrap().clock = Some(later);
+    wait_ticking(&mut fx.tab, "attached", |t| link(t, 0) == Link::Attached);
     attach_all(&mut fx.tab, &[&api]);
     assert_eq!(header(&fx.tab), "1 api [attached]");
     assert_eq!(fx.tab.debug_set_front_note(), None);
@@ -207,7 +208,8 @@ fn waiting_attached_then_ended_with_its_reason_and_no_retry() {
     // The port listens again and every retry is due: nothing attaches,
     // the state and the line stay.
     api.restart_up();
-    fx.tab.debug_set.as_mut().unwrap().clock = Some(later + Duration::from_secs(7200));
+    fx.tab.debug_set.as_mut().unwrap().clock =
+        Some(Instant::now() + Duration::from_secs(30 * 86_400));
     for _ in 0..50 {
         fx.tab.poll();
         std::thread::sleep(Duration::from_millis(5));

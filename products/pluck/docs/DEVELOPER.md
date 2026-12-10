@@ -1825,7 +1825,31 @@ each:
     to, only after Ply opened its pane: at a `fail` for that app, after
     Kludge opens for a `fail` read before it, and at the end (`down` or
     the tab gone, not `LONGEST`) for every other app (`the launch ended`,
-    or `the launch ended: <app>: <reason>`). The twin guard (`twins`):
+    or `the launch ended: <app>: <reason>`). One Kludge pane per set
+    (the chain rehearsal: stop, then Debug, left two): with Kludge
+    8.15.0 `run_routed` looks (`reusable`) for a `kludge: <name>` pane
+    running Kludge in a tab with no launch of that name (one beside a
+    kept Issei pane first), closes that kept pane, and opens Issei with
+    `split_args` (right of it, 35 %, `--at`/`--at-title`, `--keep`); a
+    refused split falls back to `tab_args`. `Tail::kludge` then runs
+    `relaunch_args` (`--relaunch`, 5 s) instead of a pane: 0 is done
+    (`Said::Kludge` with the kept pane, its tab read again), 3 is
+    `mismatched` (Kludge's line once, footer and log, no pane), anything
+    else closes that pane and goes on as with no pane: `close_set_args`
+    (`--close`; 0 or 1 go on, 3 is `mismatched`), then `kludge_args`.
+    After the new tab opens, `stray_kludges` closes every other Kludge
+    pane of the set (not running Kludge, an older Kludge's, a refused
+    split's) that `leftovers_with_kludge` did not pair, before Kludge
+    opens again. `ended_r` (Kludge 8.15.0, the Kludge route) gates all
+    three calls. K4: a Kludge pane is not kept (no `--keep`: a normal
+    quit must close it), so `watch_kludge` checks the pane it opened at
+    each `ALIVE` `ls` for `KLUDGE_EARLY` (10 s); gone means Kludge
+    exited at once, said with the command to run by hand. Footers: the
+    `Started` tab is read again (`pane_state`) after any close, so
+    `running in Ply` and `attached` name one tab; `short_paths` cuts a
+    long absolute path in a fail footer (`Note::footer`, the event
+    lines) to its last two parts, the hint, detail and log keep it
+    whole. The twin guard (`twins`):
     debuggable apps of one project are one program when they start the
     same file (`entry_of`: the debug argv, else run, past debugpy's own
     options, joined to the app's dir, `{root}/` read) or share a folder

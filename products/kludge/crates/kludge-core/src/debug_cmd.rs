@@ -28,6 +28,12 @@ pub(crate) const SET_USAGE: &str =
 pub(crate) const ENDED_USAGE: &str =
     "kludge debug --set <name> --ended <app> [--reason <text> | --reason -]";
 
+/// `kludge debug --set ... --relaunch`'s usage (8.15).
+pub(crate) const RELAUNCH_USAGE: &str = "kludge debug --set <name> --relaunch --app <app>=<root>:<port>:<adapter>... [--entry <app>=<file>]...";
+
+/// `kludge debug --set ... --close`'s usage (8.15).
+pub(crate) const CLOSE_USAGE: &str = "kludge debug --set <name> --close";
+
 /// The most of stdin `--reason -` reads; the reason itself is cut to
 /// `debug_set::REASON_MAX` after.
 const REASON_READ_MAX: u64 = 64 * 1024;
@@ -72,16 +78,32 @@ fn print_help() {
          \x20                           Tell the running session that has the set open that <app>\n\
          \x20                           ended (and why; - reads the reason from stdin): it stops\n\
          \x20                           attaching to it. Exit 0 told, 1 no session has the set\n\
-         \x20                           open, 2 usage. Never starts a server or a session."
+         \x20                           open, 2 usage, 3 the running server is another version.\n\
+         \x20                           Never starts a server or a session.\n\
+         kludge debug --set <name> --relaunch --app <app>=<root>:<port>:<adapter>... [--entry <app>=<file>]...\n\
+         \x20                           The running session with the set attaches to these apps'\n\
+         \x20                           new runs (ports may differ; ended / failed cleared; waits\n\
+         \x20                           until the port listens). Exits as --ended.\n\
+         kludge debug --set <name> --close\n\
+         \x20                           End every session that has the set open (debuggers\n\
+         \x20                           disconnected first; their clients exit). Exits as --ended."
     );
 }
 
 /// `--set` / `--app` / `--entry` / `--ended` / `--reason` (also
 /// `--set=x`): the debug-set forms.
 fn is_set_flag(a: &str) -> bool {
-    ["--set", "--app", "--entry", "--ended", "--reason"]
-        .iter()
-        .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+    [
+        "--set",
+        "--app",
+        "--entry",
+        "--ended",
+        "--reason",
+        "--relaunch",
+        "--close",
+    ]
+    .iter()
+    .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
 }
 
 /// What `kludge debug --set` asks for.
@@ -113,6 +135,11 @@ pub(crate) enum SetCmd {
         app: String,
         reason: ReasonArg,
     },
+    /// `--relaunch --app ...` (8.15): the session holding the set attaches
+    /// to these apps' new runs.
+    Relaunch(SetArgs),
+    /// `--close` (8.15): end every session holding the set.
+    Close { set: String },
 }
 
 /// The words after `kludge debug` (`--set <name> --app ...` or `--set
@@ -128,6 +155,8 @@ pub(crate) fn parse_set(
     let mut entries: Vec<String> = Vec::new();
     let mut ended: Option<String> = None;
     let mut reason: Option<String> = None;
+    let mut relaunch = false;
+    let mut close = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (flag, inline) = match a.split_once('=') {
@@ -163,13 +192,19 @@ pub(crate) fn parse_set(
                 }
                 reason = Some(v);
             }
+            "--relaunch" if inline.is_none() => relaunch = true,
+            "--close" if inline.is_none() => close = true,
             f if f.starts_with('-') && f != "-" => {
                 return Err(format!("unknown flag `{f}` - {SET_USAGE}"));
             }
             other => return Err(format!("unexpected `{other}` - {SET_USAGE}")),
         }
     }
-    let usage = if ended.is_some() {
+    let usage = if close {
+        CLOSE_USAGE
+    } else if relaunch {
+        RELAUNCH_USAGE
+    } else if ended.is_some() {
         ENDED_USAGE
     } else {
         SET_USAGE
@@ -181,6 +216,28 @@ pub(crate) fn parse_set(
     }
     if name.contains('/') {
         return Err(format!("set name `{name}` cannot hold `/`"));
+    }
+    if [close, relaunch, ended.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count()
+        > 1
+    {
+        return Err(format!(
+            "--close, --relaunch and --ended go alone - {}",
+            if close { CLOSE_USAGE } else { RELAUNCH_USAGE }
+        ));
+    }
+    if close {
+        if !specs.is_empty() || !entries.is_empty() || reason.is_some() {
+            return Err(format!(
+                "--close takes no --app, --entry or --reason - {CLOSE_USAGE}"
+            ));
+        }
+        return Ok(SetCmd::Close { set: name });
+    }
+    if relaunch && specs.is_empty() {
+        return Err(format!("--relaunch needs an --app - {RELAUNCH_USAGE}"));
     }
     if let Some(app) = ended {
         if !specs.is_empty() || !entries.is_empty() {
@@ -201,6 +258,7 @@ pub(crate) fn parse_set(
     if reason.is_some() {
         return Err(format!("--reason goes with --ended - {ENDED_USAGE}"));
     }
+    let usage = if relaunch { RELAUNCH_USAGE } else { SET_USAGE };
     let mut apps: Vec<DebugAppArg> = Vec::new();
     for spec in &specs {
         let app = parse_app(spec, cwd, canonical)?;
@@ -220,7 +278,7 @@ pub(crate) fn parse_set(
         }
         let Some(target) = apps.iter_mut().find(|a| a.app == app) else {
             return Err(format!(
-                "--entry for `{app}`, which no --app names - {SET_USAGE}"
+                "--entry for `{app}`, which no --app names - {usage}"
             ));
         };
         if target.entry.is_some() {
@@ -228,7 +286,12 @@ pub(crate) fn parse_set(
         }
         target.entry = Some(entry_path(&target.root, file));
     }
-    Ok(SetCmd::Open(SetArgs { name, apps }))
+    let args = SetArgs { name, apps };
+    Ok(if relaunch {
+        SetCmd::Relaunch(args)
+    } else {
+        SetCmd::Open(args)
+    })
 }
 
 /// An app name: `[A-Za-z0-9_-]+`, lowercased.
@@ -340,6 +403,8 @@ fn run_set(args: &[String]) -> color_eyre::Result<()> {
     let set = match parse_set(args, &cwd, &canonical_dir) {
         Ok(SetCmd::Open(s)) => s,
         Ok(SetCmd::Ended { set, app, reason }) => return run_ended(&set, &app, reason),
+        Ok(SetCmd::Relaunch(s)) => return run_relaunch(&s),
+        Ok(SetCmd::Close { set }) => return run_close(&set),
         Err(why) => {
             eprintln!("kludge: debug: {why}");
             return crate::cli_out::exit(crate::cli_out::EXIT_USAGE);
@@ -406,25 +471,94 @@ fn run_ended(set: &str, app: &str, reason: ReasonArg) -> color_eyre::Result<()> 
         }
     };
     if !crate::server::server_running() {
-        eprintln!(
-            "kludge: debug: no running session has debug set `{set}` open (no kludge server)"
-        );
-        return crate::cli_out::exit(crate::cli_out::EXIT_FAILED);
+        return no_server(set);
     }
     match crate::client::debug_set_ended(set, app, reason) {
         Ok(sessions) => {
-            let ids: Vec<String> = sessions.iter().map(u32::to_string).collect();
             println!(
                 "debug set {set}: {app} ended - told session {}",
-                ids.join(", ")
+                ids_text(&sessions)
             );
             Ok(())
         }
-        Err(e) => {
+        Err(e) => control_failed(&e),
+    }
+}
+
+/// Exit 3 (8.15, K4): a control call met a server speaking another
+/// protocol - `--ended`, `--relaunch` and `--close` say it apart from "no
+/// session has the set" (1).
+pub(crate) const EXIT_MISMATCH: i32 = 3;
+
+/// A control call's failure: the mismatch line and exit 3, else `kludge:
+/// debug: <why>` and exit 1.
+fn control_failed(e: &color_eyre::Report) -> color_eyre::Result<()> {
+    match crate::client::mismatch_of(e) {
+        Some(m) => {
+            eprintln!("kludge: {m}");
+            crate::cli_out::exit(EXIT_MISMATCH)
+        }
+        None => {
             eprintln!("kludge: debug: {e}");
             crate::cli_out::exit(crate::cli_out::EXIT_FAILED)
         }
     }
+}
+
+/// No server running for a control call: one line, exit 1 (nothing
+/// started).
+fn no_server(set: &str) -> color_eyre::Result<()> {
+    eprintln!("kludge: debug: no running session has debug set `{set}` open (no kludge server)");
+    crate::cli_out::exit(crate::cli_out::EXIT_FAILED)
+}
+
+/// `kludge debug --set <s> --relaunch --app ... [--entry ...]` (8.15):
+/// the apps' new specs to the running session(s) holding the set. Exit 0
+/// `debug set <s>: relaunched in session N`, 1 none holds it / no such app
+/// / no server, 3 a protocol mismatch. Never starts a server or a session.
+fn run_relaunch(set: &SetArgs) -> color_eyre::Result<()> {
+    if !crate::server::server_running() {
+        return no_server(&set.name);
+    }
+    let open = DebugSetOpen {
+        name: set.name.clone(),
+        apps: set.apps.clone(),
+    };
+    let json = serde_json::to_string(&open).map_err(|e| eyre!("debug: {e}"))?;
+    match crate::client::debug_set_relaunch(&set.name, json) {
+        Ok(sessions) => {
+            println!(
+                "debug set {}: relaunched in session {}",
+                set.name,
+                ids_text(&sessions)
+            );
+            Ok(())
+        }
+        Err(e) => control_failed(&e),
+    }
+}
+
+/// `kludge debug --set <s> --close` (8.15): end every session holding the
+/// set, its debuggers disconnected first. Exit 0 `debug set <s>: ended
+/// session N[, M]`, 1 none holds it / no server, 3 a protocol mismatch.
+fn run_close(set: &str) -> color_eyre::Result<()> {
+    if !crate::server::server_running() {
+        return no_server(set);
+    }
+    match crate::client::debug_set_close(set) {
+        Ok(sessions) => {
+            println!("debug set {set}: ended session {}", ids_text(&sessions));
+            Ok(())
+        }
+        Err(e) => control_failed(&e),
+    }
+}
+
+fn ids_text(ids: &[u32]) -> String {
+    ids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One `[[launch]]` entry as printed: the document's field order, maps
@@ -601,6 +735,113 @@ mod tests {
         for line in [with(&["--entry", "b=f.py"]), with(&["--entry", "a="])] {
             assert!(!line.contains('\n'), "{line}");
         }
+    }
+
+    /// `--relaunch --app ... [--entry ...]` and `--close` (8.15): parsed;
+    /// every mix that makes no sense is one usage line.
+    #[test]
+    fn relaunch_and_close_parse() {
+        let p = |v: &[&str]| parse_set(&s(v), Path::new("/home/u/w"), &any_dir);
+        let SetCmd::Relaunch(set) = p(&[
+            "--set",
+            "demo",
+            "--relaunch",
+            "--app",
+            "api=svc:5701:debugpy",
+            "--entry",
+            "api=/x/app.py",
+        ])
+        .unwrap() else {
+            panic!("not a relaunch")
+        };
+        assert_eq!(set.name, "demo");
+        assert_eq!(set.apps[0].port, 5701);
+        assert_eq!(set.apps[0].root, "/c/home/u/w/svc");
+        assert_eq!(set.apps[0].entry.as_deref(), Some("/x/app.py"));
+        assert_eq!(
+            p(&["--close", "--set", "demo"]).unwrap(),
+            SetCmd::Close { set: "demo".into() }
+        );
+        let e = |v: &[&str]| p(v).unwrap_err();
+        assert_eq!(
+            e(&["--set", "demo", "--relaunch"]),
+            format!("--relaunch needs an --app - {RELAUNCH_USAGE}")
+        );
+        assert_eq!(
+            e(&["--relaunch", "--app", "api=svc:1:node"]),
+            format!("--set <name> is needed - {RELAUNCH_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--close", "--app", "api=svc:1:node"]),
+            format!("--close takes no --app, --entry or --reason - {CLOSE_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--close", "--relaunch", "--app", "a=s:1:node"]),
+            format!("--close, --relaunch and --ended go alone - {CLOSE_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--relaunch", "--ended", "a"]),
+            format!("--close, --relaunch and --ended go alone - {RELAUNCH_USAGE}")
+        );
+        assert_eq!(
+            e(&[
+                "--set",
+                "d",
+                "--relaunch",
+                "--app",
+                "a=s:1:node",
+                "--entry",
+                "b=x.py"
+            ]),
+            format!("--entry for `b`, which no --app names - {RELAUNCH_USAGE}")
+        );
+        assert_eq!(
+            e(&["--set", "d", "--close=yes"]),
+            format!("unknown flag `--close` - {SET_USAGE}")
+        );
+        assert!(is_set_flag("--relaunch") && is_set_flag("--close"));
+    }
+
+    /// K4: a server's mismatch refusal is one plain line naming both
+    /// versions; an older wording says what it can; anything else is not
+    /// a mismatch.
+    #[test]
+    fn a_protocol_mismatch_is_one_plain_line() {
+        use crate::client::mismatch_line;
+        let now = "protocol mismatch: server speaks v26 (kludge 8.14.0), client speaks v27 \
+                   (kludge 8.15.0). Run `kludge server restart`.";
+        assert_eq!(
+            mismatch_line(now, "8.15.0").as_deref(),
+            Some("the running server is 8.14.0 and this is 8.15.0; run: kludge server restart")
+        );
+        let old = "protocol mismatch: server speaks v12, client speaks v27 (kludge 8.15.0).";
+        assert_eq!(
+            mismatch_line(old, "8.15.0").unwrap(),
+            format!(
+                "the running server speaks protocol v12 and this is 8.15.0 (v{}); run: kludge \
+                 server restart",
+                kludge_ipc::PROTOCOL_VERSION
+            )
+        );
+        assert_eq!(
+            mismatch_line("protocol mismatch", "8.15.0").as_deref(),
+            Some(
+                "the running server does not speak this kludge's protocol (this is 8.15.0); \
+                 run: kludge server restart"
+            )
+        );
+        assert_eq!(mismatch_line("no session 4", "8.15.0"), None);
+        // Interactive: `main` finds it in the chain (exit 1); control
+        // calls: `control_failed` (exit 3). Both by `mismatch_of`.
+        let line = mismatch_line(now, "8.15.0").unwrap();
+        let report = color_eyre::eyre::Report::new(crate::client::Mismatch(line.clone()))
+            .wrap_err("attaching");
+        assert_eq!(
+            crate::client::mismatch_of(&report).map(|m| m.0.clone()),
+            Some(line)
+        );
+        assert!(crate::client::mismatch_of(&eyre!("refused")).is_none());
+        assert_eq!(EXIT_MISMATCH, 3);
     }
 
     /// `--ended <app>` with or without a reason; `-` is stdin.

@@ -169,7 +169,7 @@ For launchers and scripts that start a long-running job where the user
 can watch it, without typing into whatever pane has focus:
 
 ```sh
-ply run <name> [--tab [--tiling master|manual] | \
+ply run <name> [--tab [--tiling master|manual] [--tab-title T] | \
         --split right|down|left|up [--size N%] [--at <id> [--at-title T]]] \
         [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] \
         -- <cmd> [args…]
@@ -185,6 +185,10 @@ ply daemon stop [--force]
   not through a shell, so quote nothing extra; a bare name is looked up
   on *your* `PATH`, which is also passed to it. It starts in `--cwd`,
   else the focused pane's directory, and `--title` labels the pane.
+  `--tab-title T` names the new tab (the tab bar shows T, `ply ls
+  --json` has it as the tab's `name`); a new tab only, so it is refused
+  with `--split`. The pane is running by then, so a tab Ply could not
+  name is said on stderr and the run still succeeds.
   The new pane takes the focus of every window on that session and
   those windows come forward; with none open, a window is opened on the
   session (`--no-window` skips that). A missing session is an error and

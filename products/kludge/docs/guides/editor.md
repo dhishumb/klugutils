@@ -591,6 +591,15 @@ none has). The header reads `1 api [ended: <reason>]`, the panel and
 the status line give the whole reason, and that app is not attached
 again by itself; after a new launch, `<leader> d d` twice attaches it.
 
+When it starts the app again, the launcher runs `kludge debug --set
+name --relaunch --app api=<root>:<port>:debugpy` (the port may be a new
+one, and `--entry` shows a file): the session drops `ended` and attaches
+as soon as the port listens. `kludge debug --set name --close` ends the
+session that holds the set and its window closes. Neither starts a
+server or a window. Kludge lets go of a program's debug port whenever
+it ends, is said to have ended, or nobody has the session open, so the
+next run can listen on the same port.
+
 ## Work in a debug set
 
 `<leader> w 1` to `9` switch to the Nth app, and `<leader> w n` /

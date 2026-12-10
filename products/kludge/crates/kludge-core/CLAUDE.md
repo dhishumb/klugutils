@@ -268,7 +268,36 @@ ended_parses_with_its_reason, the_reason_comes_from_stdin_or_argv}`,
 (two live sessions of an in-process server over socket pairs, the
 `ws_list_tests` harness: the word sent before the set is published still
 lands, only on A's screen; unknown app / set refused; A's end
-unpublishes). The Settings tab (`kludge-tab-settings`, registered in
+unpublishes).
+
+**8.15 rehearsal fixes: `--relaunch`, `--close`, the mismatch line.**
+`parse_set` also returns `SetCmd::Relaunch(SetArgs)` (`--relaunch`, at
+least one `--app`, `--entry` as for an open) and `SetCmd::Close { set }`
+(`--close` alone); `RELAUNCH_USAGE` / `CLOSE_USAGE` (in `cli_help`).
+`run_relaunch` / `run_close` (no server: exit 1, nothing started) ->
+`client::debug_set_relaunch` (`ClientMsg::DebugSetRelaunch { set, open:
+<DebugSetOpen JSON> }`) / `client::debug_set_close` -> the server's
+`debug_set_relaunch` (`DebugSetBoard::relaunch`, after the 2 s
+`wait_for_set`) / `debug_set_close` (`DebugSetBoard::close`, then up to
+`CLOSE_TAKEN` 1 s for the sessions to take it - their debuggers
+disconnect - then `SessionHandle::end` and `wait_gone` as `--end`: the
+attached client gets `Quit 0`). A control call's failure goes through
+`control_failed`: a protocol mismatch is exit 3 (`EXIT_MISMATCH`), else
+`kludge: debug: <why>` exit 1. **K4**: `client::hello` turns a
+`protocol mismatch` refusal into `client::Mismatch(line)`
+(`mismatch_line`: `the running server is X and this is Y; run: kludge
+server restart`, parsed from the server's `(kludge X)`; an older
+wording names the protocol, or only that it refused); `main` wraps
+`run_main` and prints any `Mismatch` in the error's chain
+(`mismatch_of`) as `kludge: <line>`, exit 1. **Detach**: `App::tick_attach`
+calls `Tab::client_detached` on the first detached tick and
+`Tab::client_attached` on reattach. Tests:
+`debug_cmd::tests::{relaunch_and_close_parse,
+a_protocol_mismatch_is_one_plain_line}`,
+`server::debug_set_ended_tests::relaunch_attaches_on_the_new_port_and_close_ends_the_session`
+(a live session attached to a real socket answering as debugpy: ended ->
+EOF, relaunch onto a new port -> attached there, close -> EOF, `Quit 0`,
+the set unpublished; `Live::quit_code`). The Settings tab (`kludge-tab-settings`, registered in
 `App::new_session` behind `tab-settings`) gets `DocSchema { validate:
 config_hub::validate, default_text: config_hub::default_text }`,
 saves through its own `ConfigStore` over `Services::kv` and posts

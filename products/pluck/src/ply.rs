@@ -95,6 +95,9 @@ pub const SPLIT_AT: (u32, u32, u32) = (3, 3, 0);
 /// --tiling manual` (3.25.0: the debug tab, Issei on the right, Kludge
 /// on the left).
 pub const DEBUG_TABS: (u32, u32, u32) = (3, 5, 0);
+/// The first Ply whose `run --tab` takes `--tab-title` (3.48.0: a debug
+/// tab is named for what it debugs; an older Ply shows `Tab N`).
+pub const TAB_TITLE: (u32, u32, u32) = (3, 23, 0);
 /// What a Ply before `FOCUS` gets said when asked to go to a pane.
 pub const FOCUS_OLDER: &str = "going to a running launch needs Ply 3.2.0 or later";
 /// What an older Ply (or none) gets said.

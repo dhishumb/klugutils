@@ -77,6 +77,22 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use runtime::Runtime;
 
 fn main() -> color_eyre::Result<()> {
+    // K4 (8.15): a server left running across an upgrade refuses the
+    // handshake. Whatever entry point met it, the user gets one plain
+    // line and exit 1 - never a color-eyre report.
+    let out = run_main();
+    if let Err(e) = &out
+        && let Some(m) = client::mismatch_of(e)
+    {
+        use std::io::Write;
+        eprintln!("kludge: {m}");
+        let _ = std::io::stderr().flush();
+        std::process::exit(cli_out::EXIT_FAILED);
+    }
+    out
+}
+
+fn run_main() -> color_eyre::Result<()> {
     // 7.0: kludge's own files are owner-only by explicit modes and the
     // start's `tighten_data_dir`, not by a process umask: a umask would be
     // inherited by every child (the inline shell, git, `!sh`, builds) and

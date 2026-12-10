@@ -515,7 +515,10 @@ pub struct DapManager {
     /// when a launch is picked, so a running session is unaffected.
     config: std::sync::RwLock<DebugConfig>,
     trace: crate::trace::DapTrace,
-    session: Mutex<Option<DapSession>>,
+    /// The last session started, without keeping it alive (8.15): the
+    /// editor's handles are what hold a session open, so dropping them
+    /// ends its actor and closes its connection.
+    session: Mutex<Option<mpsc::WeakUnboundedSender<DapCommand>>>,
 }
 
 impl DapManager {
@@ -567,8 +570,13 @@ impl DapManager {
         self.trace.clone()
     }
 
+    /// The last session started, while any handle to it is held.
     pub fn current(&self) -> Option<DapSession> {
-        self.session.lock().ok()?.clone()
+        let cmd_tx = self.session.lock().ok()?.as_ref()?.upgrade()?;
+        Some(DapSession {
+            cmd_tx,
+            rt: self.rt.clone(),
+        })
     }
 
     /// Spawn an adapter actor for `launch` and return both a sync
@@ -827,7 +835,7 @@ impl DapManager {
             rt: self.rt.clone(),
         };
         if let Ok(mut slot) = self.session.lock() {
-            *slot = Some(session.clone());
+            *slot = Some(session.cmd_tx.downgrade());
         }
         Ok((session, event_rx_sync))
     }
@@ -1575,7 +1583,17 @@ async fn run_actor(
     let mut active_session_id: SessionId = 0;
     let mut next_session_id: SessionId = 1;
     let mut parked_sessions: HashMap<SessionId, ParkedSession> = HashMap::new();
-    server::spawn_reader(io.reader, active_session_id, inbox_tx.clone(), trace.clone());
+    // Every connection's reader, stopped when the actor ends: a reader
+    // owns its socket's read half, so the socket closes only then.
+    let mut readers = vec![server::spawn_reader(
+        io.reader,
+        active_session_id,
+        inbox_tx.clone(),
+        trace.clone(),
+    )];
+    // The editor dropped every handle without `terminate`: the
+    // connection is still up and nobody said goodbye.
+    let mut abandoned = false;
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ActorInternal>();
 
@@ -1604,6 +1622,9 @@ async fn run_actor(
         trace.log_debug(&format!("initialize send failed: {e}"));
         emit_output(&event_tx, &trace, "stderr", format!("initialize: {e}"));
         let _ = event_tx.send(DapEvent::Terminated);
+        for reader in &readers {
+            reader.abort();
+        }
         return;
     }
     trace.log_debug("initialize sent, awaiting response via main loop");
@@ -1618,7 +1639,10 @@ async fn run_actor(
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break };
+                let Some(cmd) = cmd else {
+                    abandoned = true;
+                    break;
+                };
                 if !handle_command(cmd, &state, &mut io.writer, &event_tx, &trace, attach).await {
                     break;
                 }
@@ -1669,12 +1693,12 @@ async fn run_actor(
                         ));
                         // Spawn a reader for the new child tagged
                         // with its session id.
-                        server::spawn_reader(
+                        readers.push(server::spawn_reader(
                             reader,
                             new_id,
                             inbox_tx.clone(),
                             trace.clone(),
-                        );
+                        ));
                         next_after_initialize = Some((request_command, configuration));
                         if let Err(e) = send_request(
                             &state,
@@ -1911,6 +1935,30 @@ async fn run_actor(
         }
     }
 
+    // 8.15: nothing of this run keeps a connection. debugpy's `--listen`
+    // adapter holds its port while a client is connected, so an
+    // abandoned session says `disconnect` (the program runs on for an
+    // attach), then every writer shuts down and every reader stops.
+    let bye = std::time::Duration::from_millis(500);
+    if abandoned {
+        trace.log_debug("session handle dropped; disconnecting");
+        let args = serde_json::json!({ "terminateDebuggee": !attach });
+        let _ = tokio::time::timeout(
+            bye,
+            send_request(&state, &mut io.writer, "disconnect", args, &trace),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(bye, tokio::io::AsyncWriteExt::shutdown(&mut io.writer)).await;
+    for parked in parked_sessions.values_mut() {
+        let _ =
+            tokio::time::timeout(bye, tokio::io::AsyncWriteExt::shutdown(&mut parked.writer)).await;
+    }
+    for reader in &readers {
+        reader.abort();
+    }
+    drop(parked_sessions);
+    drop(io.writer);
     if let Some(child) = io.child.as_mut() {
         let _ = child.kill().await;
     }

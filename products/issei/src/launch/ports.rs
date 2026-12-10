@@ -128,6 +128,39 @@ pub async fn debugpy_listening(port: u16, group: u32) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// The debugpy adapters listening on `port`: the process `python -m
+/// debugpy --listen 127.0.0.1:<port>` spawns (`…/debugpy/adapter
+/// --for-server N --host H --port <port> …`) and detaches with `setsid`
+/// and a double fork, so it outlives the app's process group. While a
+/// client stays connected it keeps the port, and the next debug run
+/// moves to another one. By command line and port only; no connection.
+pub async fn debugpy_adapters(port: u16) -> std::io::Result<Vec<u32>> {
+    let mut out = Vec::new();
+    for (pid, _) in listeners(port).await? {
+        let cmd = tokio::process::Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await?;
+        if is_debugpy_adapter_for(&String::from_utf8_lossy(&cmd.stdout), port) {
+            out.push(pid);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a `ps` command line is debugpy's server-mode adapter for
+/// `port` (`--for-server`, `--port <port>`).
+pub fn is_debugpy_adapter_for(command: &str, port: u16) -> bool {
+    let toks: Vec<&str> = command.split_whitespace().collect();
+    command.contains("debugpy")
+        && toks.contains(&"--for-server")
+        && toks
+            .windows(2)
+            .any(|w| w[0] == "--port" && w[1] == port.to_string())
+}
+
 /// Whether node's inspector on `port` answers `GET /json/version`
 /// (status 200), within `timeout`.
 pub async fn inspector_answers(port: u16, timeout: Duration) -> bool {
@@ -182,6 +215,23 @@ pub fn allocate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_debugpys_server_adapter_for_that_port_is_matched() {
+        let adapter = "/w/.venv/bin/python /w/.venv/lib/python3.13/site-packages/debugpy/adapter --for-server 53122 --host 127.0.0.1 --port 5678 --server-access-token abc";
+        assert!(is_debugpy_adapter_for(adapter, 5678));
+        assert!(!is_debugpy_adapter_for(adapter, 5679), "another port");
+        assert!(!is_debugpy_adapter_for(adapter, 56), "the whole number");
+        // The app itself, and anything else on the port.
+        assert!(!is_debugpy_adapter_for(
+            "python -Xfrozen_modules=off -m debugpy --listen 127.0.0.1:5678 server.py",
+            5678
+        ));
+        assert!(!is_debugpy_adapter_for(
+            "nc -l --port 5678 --for-server",
+            5678
+        ));
+    }
 
     #[test]
     fn allocate_skips_taken_and_busy_and_gives_up() {

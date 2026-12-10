@@ -2466,6 +2466,19 @@ impl Tab for EditorTab {
         }
     }
 
+    /// The pane went away (8.15): a debug set's debuggers let go, so no
+    /// program's port stays held while nobody watches.
+    fn client_detached(&mut self) {
+        if self.debug_set.is_some() {
+            self.debug_set_park("no client attached; they attach again when one is back");
+        }
+    }
+
+    /// A client is back: the parked set attaches again.
+    fn client_attached(&mut self) {
+        self.debug_set_unpark();
+    }
+
     /// Live: the leader, line numbers, fold gutter and the reading-aid
     /// decorations (a `:set` override is replaced by the new config).
     fn config_changed(&mut self, config: &Arc<Config>) {
@@ -7133,6 +7146,19 @@ impl EditorTab {
                 self.dap_watches_rx.clear();
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
+                    // 8.15: the stop's line goes with the stop.
+                    if buf
+                        .status
+                        .as_ref()
+                        .is_some_and(|(s, _)| s.starts_with("stopped at line "))
+                    {
+                        buf.status = None;
+                    }
+                }
+                if self.status.as_ref().is_some_and(|(s, _)| {
+                    s.starts_with("DEBUGGER STOPPED at ") || s.starts_with("dap: stopped (")
+                }) {
+                    self.set_status("dap: running".into(), StatusKind::Info);
                 }
             }
             DapEvent::Terminated => {

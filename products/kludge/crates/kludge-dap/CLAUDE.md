@@ -9,6 +9,20 @@ The editor opens a DAP session via `DapManager::start(launch)` and
 holds the returned `DapSession` plus an mpsc receiver for adapter
 events.
 
+**A session lives exactly as long as its holders (8.15).** The
+manager's `current()` slot is a weak sender: dropping the last
+`DapSession` closes the actor's command channel, and the actor then
+sends `disconnect` (`terminateDebuggee` only for a launch) and ends.
+Whatever ends the actor (`terminate()`, a dropped handle, the
+adapter's EOF), its epilogue shuts the write half of every connection
+(500 ms caps), aborts their reader tasks (they own the read halves)
+and kills a spawned adapter: no socket outlives it. debugpy's
+`--listen` adapter holds the program's port while a client is
+connected, so a socket left open kept the port (rehearsal D1). Tests:
+`direct_attach_tests::{dropping_an_attached_session_disconnects_and_closes_the_socket,
+terminated_then_terminate_closes_the_socket}` (a real listening peer
+that never closes its side and reports EOF).
+
 ## Adapter discovery
 
 `manager::adapter_spawn(&LaunchConfig)` maps the user-facing

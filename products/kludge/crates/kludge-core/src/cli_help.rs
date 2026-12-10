@@ -103,6 +103,8 @@ pub(crate) fn areas() -> Vec<Area> {
             let mut l = owned(&["kludge debug vscode [dir]"]);
             l.extend(usage_lines(crate::debug_cmd::SET_USAGE));
             l.extend(usage_lines(crate::debug_cmd::ENDED_USAGE));
+            l.extend(usage_lines(crate::debug_cmd::RELAUNCH_USAGE));
+            l.extend(usage_lines(crate::debug_cmd::CLOSE_USAGE));
             l
         }),
         area("kg", "the code index", synopses(crate::kg_cmd::VERBS)),

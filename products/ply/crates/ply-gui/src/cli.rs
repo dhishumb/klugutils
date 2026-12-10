@@ -162,7 +162,7 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
     serde_json::Value::Array(sessions)
 }
 
-const RUN_USAGE: &str = "usage: ply run <session> [--tab [--tiling master|manual] | \
+const RUN_USAGE: &str = "usage: ply run <session> [--tab [--tiling master|manual] [--tab-title T] | \
 --split right|down|left|up [--size N%] [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] \
 [--keep] [--new] [--no-window] [--json] -- <cmd> [args…]";
 
@@ -173,6 +173,9 @@ struct RunArgs {
     place: RunPlace,
     cwd: Option<std::path::PathBuf>,
     title: Option<String>,
+    /// 3.23.0: the new tab's name (the tab bar's label, `name` of the
+    /// tab in `ls --json`); a tab only. `--title` names the pane.
+    tab_title: Option<String>,
     keep: bool,
     create: bool,
     window: bool,
@@ -190,6 +193,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
         place: RunPlace::Tab { master: None },
         cwd: None,
         title: None,
+        tab_title: None,
         keep: false,
         create: false,
         window: true,
@@ -258,6 +262,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
                 out.cwd = Some(std::path::absolute(dir).context("--cwd")?);
             }
             "--title" => out.title = Some(it.next().context(RUN_USAGE)?.clone()),
+            "--tab-title" => {
+                let t = it.next().context(RUN_USAGE)?.trim().to_string();
+                // `--` or a flag is a name left out, not a name.
+                if t.is_empty() || t.starts_with("--") {
+                    bail!("--tab-title takes a name\n{RUN_USAGE}");
+                }
+                out.tab_title = Some(t);
+            }
             "--keep" => out.keep = true,
             "--new" => out.create = true,
             "--no-window" => out.window = false,
@@ -277,6 +289,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
         (Some(mut split), at) => {
             if tiling.is_some() {
                 bail!("--tiling is for a new tab, not --split\n{RUN_USAGE}");
+            }
+            if out.tab_title.is_some() {
+                bail!("--tab-title is for a new tab, not --split\n{RUN_USAGE}");
             }
             split.size = size;
             match at {
@@ -357,6 +372,21 @@ pub fn run(args: &[String]) -> Result<()> {
         ServerMsg::Error(e) => bail!("{e}"),
         other => bail!("unexpected reply: {other:?}"),
     };
+    // 3.23.0: the new tab named (Pluck's `debug: <name>` tabs). Through
+    // the existing `RenameWindowIn`, so no protocol change; the pane is
+    // already running, so a refusal is said and the run still succeeds.
+    if let Some(name) = a.tab_title {
+        match request(ClientMsg::RenameWindowIn {
+            session: session.clone(),
+            index: window as usize,
+            name,
+        }) {
+            Ok(ServerMsg::Ack) => {}
+            Ok(ServerMsg::Error(e)) => eprintln!("ply: the new tab was not named: {e}"),
+            Ok(other) => eprintln!("ply: the new tab was not named: unexpected reply {other:?}"),
+            Err(e) => eprintln!("ply: the new tab was not named: {e}"),
+        }
+    }
     // Nobody is looking at the session: open a window on it, where the
     // new pane already has the focus.
     if clients == 0 && a.window {
@@ -1052,6 +1082,32 @@ mod tests {
             "no --split"
         );
         assert!(parse_run(&args("work --tab --size 50% -- ls")).is_err());
+    }
+
+    #[test]
+    fn run_tab_title_names_a_new_tab_only() {
+        let a = parse_run(&args(
+            "debug --new --tab --tab-title shop --title p -- issei",
+        ))
+        .unwrap();
+        assert_eq!(a.tab_title.as_deref(), Some("shop"));
+        assert_eq!(
+            a.title.as_deref(),
+            Some("p"),
+            "--title still names the pane"
+        );
+        let a = parse_run(&args("debug --tab-title shop -- issei")).unwrap();
+        assert_eq!(
+            a.place,
+            RunPlace::Tab { master: None },
+            "a tab is the default"
+        );
+        assert!(
+            parse_run(&args("debug --split left --tab-title shop -- k")).is_err(),
+            "a split goes into a tab that has its name"
+        );
+        assert!(parse_run(&args("debug --tab --tab-title -- issei")).is_err());
+        assert!(parse_run(&args("debug --tab --tab-title")).is_err());
     }
 
     #[test]

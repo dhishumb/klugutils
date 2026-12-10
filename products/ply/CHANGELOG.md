@@ -6,6 +6,12 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.23.0] — 2026-12-09
+
+### Added
+
+- **`ply run --tab --tab-title T` names the new tab.** A launcher could label a pane (`--title`) but not the tab it opened, so Pluck's debug tabs showed as `Tab 1`, `Tab 2` in the tab bar and the sidebar however many projects were being debugged, and nothing said which was which. Now `--tab-title "debug: shop"` names the tab as the tab-rename key would (the tab bar, the sidebar and `ply ls --json`'s tab `name` show it). It is for a new tab only (`--split … --tab-title` is refused: a split goes into a tab that already has its name). The `ply` command names the tab right after the run, through the same request the GUI's rename uses, so neither plyd nor the protocol changed. If Ply cannot name the tab, the run still succeeds and the reason is printed on stderr.
+
 ## [3.22.0] — 2026-12-06
 
 ### Fixed

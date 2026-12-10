@@ -107,6 +107,9 @@ impl Note {
             Note::Over | Note::Route(_) => None,
             Note::Attach(a) => Some(format!("{title}: {}", a.said)),
             Note::Failed { why, fails, .. } => {
+                // The footer names the reason; a long path in it is cut
+                // to its last parts (the whole is the row's detail).
+                let why = &super::debug::short_paths(why);
                 let n: usize = fails.iter().map(|f| f.tail.len()).sum();
                 let whose = match (fails.len(), n) {
                     (_, 0) => return Some(format!("{title}: {why}")),

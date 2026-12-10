@@ -669,6 +669,23 @@ pub enum ClientMsg {
         app: String,
         reason: Option<String>,
     },
+    /// Apps of a debug set started again (control connection only;
+    /// protocol 27, 8.15): `kludge debug --set <set> --relaunch --app ...
+    /// [--entry ...]`. `open` is the `DebugSetOpen` JSON (the
+    /// `debug-set:` target's) with the new specs; every session holding
+    /// the set replaces them, clears `ended` / `failed` and attaches now.
+    /// [`ServerMsg::DebugSetRelaunched`] or `Refused { reason }`.
+    DebugSetRelaunch {
+        set: String,
+        open: String,
+    },
+    /// End every session holding a debug set (control connection only;
+    /// protocol 27, 8.15): `kludge debug --set <set> --close`. Each
+    /// session's debuggers disconnect first, then the session ends and
+    /// its clients exit. [`ServerMsg::DebugSetClosed`] or `Refused`.
+    DebugSetClose {
+        set: String,
+    },
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -770,6 +787,10 @@ pub enum ServerMsg {
     HttpFlowsAdopted(FlowsAdopted),
     /// Reply to [`ClientMsg::DebugSetEnded`]: the sessions told.
     DebugSetEnded { sessions: Vec<SessionId> },
+    /// Reply to [`ClientMsg::DebugSetRelaunch`]: the sessions told.
+    DebugSetRelaunched { sessions: Vec<SessionId> },
+    /// Reply to [`ClientMsg::DebugSetClose`]: the sessions ended.
+    DebugSetClosed { sessions: Vec<SessionId> },
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -957,6 +978,14 @@ impl std::fmt::Debug for ClientMsg {
                 .field("app", app)
                 .field("reason", &reason.as_ref().map(|r| Len(r.len())))
                 .finish(),
+            ClientMsg::DebugSetRelaunch { set, open } => f
+                .debug_struct("DebugSetRelaunch")
+                .field("set", set)
+                .field("open", &Len(open.len()))
+                .finish(),
+            ClientMsg::DebugSetClose { set } => {
+                f.debug_struct("DebugSetClose").field("set", set).finish()
+            }
         }
     }
 }
@@ -1045,6 +1074,14 @@ impl std::fmt::Debug for ServerMsg {
             ServerMsg::HttpFlowsAdopted(a) => f.debug_tuple("HttpFlowsAdopted").field(a).finish(),
             ServerMsg::DebugSetEnded { sessions } => f
                 .debug_struct("DebugSetEnded")
+                .field("sessions", sessions)
+                .finish(),
+            ServerMsg::DebugSetRelaunched { sessions } => f
+                .debug_struct("DebugSetRelaunched")
+                .field("sessions", sessions)
+                .finish(),
+            ServerMsg::DebugSetClosed { sessions } => f
+                .debug_struct("DebugSetClosed")
                 .field("sessions", sessions)
                 .finish(),
         }

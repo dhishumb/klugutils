@@ -161,3 +161,56 @@ valid.
   apart: `[waiting]` (`waiting for api to listen on 127.0.0.1:5678`),
   `[attached]`, `[ended: <reason>]` / `[failed]`. Once ended, the
   reattach retry stops for that app until `<leader> d d` twice.
+
+### Relaunch, close, and no held port (rehearsal fixes)
+
+Every call below is a control call: it never starts a server, a
+session or a window, and it reaches only a RUNNING session holding the
+set (the server waits up to 2 s for the set to appear, as for
+`--ended`).
+
+- `kludge debug --set <name> --relaunch --app
+  <app>=<root>:<port>:<adapter>... [--entry <app>=<file>]...`: the
+  session(s) holding the set replace each named app's spec (root, port
+  and adapter; the port may differ), clear `ended` / `failed` / `off`,
+  close the app's old connection and attach now - waiting, and retried
+  while it waits, until the port listens. Apps not named are left
+  alone; an app named with the spec it has and attached is left alone
+  too. A new root drops the app's remembered workspace and entry (as
+  below); `--entry` shows that file. The new spec is remembered.
+  `ClientMsg::DebugSetRelaunch { set, open }` (`open` = the
+  `DebugSetOpen` JSON of the `debug-set:` target), reply
+  `DebugSetRelaunched { sessions }`. Exits: 0 with stdout `debug set
+  <name>: relaunched in session N`; 1 when no session holds the set, an
+  app it lacks is named, or no server runs (one stderr line `kludge:
+  debug: ...`); 2 usage (`--relaunch` without an `--app`, with
+  `--ended` / `--close`); 3 protocol mismatch.
+- `kludge debug --set <name> --close`: ends every session holding the
+  set. Each first disconnects its debuggers and closes their sockets
+  (the word on the board, taken within 1 s), then ends as `kludge --end`
+  ends one: its attached client gets `Quit 0` and exits, so the pane it
+  ran in closes. `ClientMsg::DebugSetClose { set }`, reply
+  `DebugSetClosed { sessions }`. Exits: 0 with stdout `debug set
+  <name>: ended session N[, M]`; 1 none holds it / no server; 2 usage
+  (`--close` with `--app`, `--entry`, `--reason`, `--ended` or
+  `--relaunch`); 3 protocol mismatch.
+- `--ended` exits 3 on a protocol mismatch too.
+- **A protocol mismatch is one plain line on every entry point**:
+  `kludge: the running server is 8.14.0 and this is 8.15.0; run: kludge
+  server restart` (an older server's wording without its version: `the
+  running server speaks protocol vN and this is X (vM); run: kludge
+  server restart`). Interactive entry points (`kludge`, `kl <tab>`,
+  `kludge debug --set ...` opening a set) exit 1; the control calls
+  above exit 3. Never a color-eyre report.
+- **No held port.** Kludge never keeps a program's debug connection
+  past its use, so debugpy's adapter (which holds `--listen`'s port
+  while a client is connected) lets it go: the connection is
+  disconnected and closed when the program's adapter says `terminated`
+  / `exited`, on `--ended`, on `--close`, when the last client of the
+  session detaches (the pane went away: the session stays, detached,
+  holding no socket; its apps attach again when a client is back), and
+  when the session ends.
+- **A set name reused with another root** drops the app's remembered
+  workspace when it holds a buffer or an explorer outside the new root,
+  and the old root's entry; a `--entry` given in this call is always
+  shown, so `F9` sets a breakpoint the app owns.

@@ -30,6 +30,40 @@ remembered debug set reads unchanged.
   The header reads `1 api [ended: <reason>]`, the debug panel and the
   status line give the whole reason, and that app is no longer attached
   again by itself; `<leader> d d` twice attaches it after a new launch.
+- **Relaunch and close a set from the launcher.** `kludge debug --set
+  <name> --relaunch --app <app>=<root>:<port>:<adapter>... [--entry
+  <app>=<file>]...` hands the running session the apps' new runs (a new
+  port is fine): `ended` / `failed` cleared, attached as soon as the
+  port listens; stdout `debug set <name>: relaunched in session N`.
+  `kludge debug --set <name> --close` ends every session holding the
+  set, its debuggers disconnected first, and its clients exit; stdout
+  `debug set <name>: ended session N`. Both are control calls (never a
+  server, session or window): exit 1 when no session holds the set, 2
+  on a usage error, 3 when the running server is another version
+  (`--ended` too).
+
+### Fixed
+
+- **Kludge no longer holds a program's debug port.** A debug
+  connection stayed open after the program ended, after `--ended`, and
+  for as long as a detached session lived, so debugpy's adapter kept
+  the port (`--listen 127.0.0.1:5678`) and the next run could not
+  listen on it. Kludge now disconnects and closes the connection when
+  the program's debugger says it ended, on `--ended`, on `--close`,
+  when the session's last client goes away (the session stays detached
+  with no socket and attaches again when a client is back) and when the
+  session ends. (The session manager kept the last session alive, and
+  an ended session's socket was never shut.)
+- **A set name used again with another root opens the new entry.** It
+  showed the old root's remembered file, and `F9` there answered
+  `breakpoint kept: ... is under no app`; the remembered workspace of
+  another root is dropped and the `--entry` file shown.
+- **A server of another version is one plain line**, on every entry
+  point: `kludge: the running server is 8.14.0 and this is 8.15.0; run:
+  kludge server restart` (exit 1; 3 from the control calls), not an
+  error report.
+- **After a continue the status no longer says `stopped at line N`**:
+  the stop's line is cleared and the status reads `dap: running`.
 
 ### Changed
 

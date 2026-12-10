@@ -320,6 +320,31 @@ pub fn debug_set_ended(
     }
 }
 
+/// Hand the session(s) holding debug set `set` its apps' new specs (8.15,
+/// `kludge debug --set <s> --relaunch`; `open` the `DebugSetOpen` JSON):
+/// the session ids told. Connects only, never starts a server.
+pub fn debug_set_relaunch(set: &str, open: String) -> color_eyre::Result<Vec<u32>> {
+    match control(ClientMsg::DebugSetRelaunch {
+        set: set.to_string(),
+        open,
+    })? {
+        ServerMsg::DebugSetRelaunched { sessions } => Ok(sessions),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
+/// End every session holding debug set `set` (8.15, `kludge debug --set
+/// <s> --close`), its debuggers disconnected first: the ids ended.
+/// Connects only, never starts a server.
+pub fn debug_set_close(set: &str) -> color_eyre::Result<Vec<u32>> {
+    match control(ClientMsg::DebugSetClose {
+        set: set.to_string(),
+    })? {
+        ServerMsg::DebugSetClosed { sessions } => Ok(sessions),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Save provider `name`'s entry through the running server (8.4):
 /// `(replaced, bytes)`. `Err` carries the server's reason.
 #[cfg(feature = "tab-http")]
@@ -788,6 +813,8 @@ fn paint_loop(
                 | ServerMsg::HttpProviderSaved { .. }
                 | ServerMsg::HttpFlowsAdopted(_)
                 | ServerMsg::DebugSetEnded { .. }
+                | ServerMsg::DebugSetRelaunched { .. }
+                | ServerMsg::DebugSetClosed { .. }
                 | ServerMsg::NoteAdded { .. } => {}
             }
             if !more_waiting(reader) {
@@ -889,11 +916,82 @@ fn hello(
     stream.flush()?;
     match kludge_ipc::read_msg::<_, ServerMsg>(stream)? {
         ServerMsg::Welcome { sessions, client } => Ok((sessions, client)),
-        ServerMsg::Refused { reason } => Err(color_eyre::eyre::eyre!(reason)),
+        ServerMsg::Refused { reason } => match mismatch_line(&reason, env!("CARGO_PKG_VERSION")) {
+            Some(line) => Err(color_eyre::eyre::Report::new(Mismatch(line))),
+            None => Err(color_eyre::eyre::eyre!(reason)),
+        },
         other => Err(color_eyre::eyre::eyre!(
             "unexpected reply to Hello: {other:?}"
         )),
     }
+}
+
+/// The running server speaks another protocol (8.15, K4): a server left
+/// running across an upgrade. Its `Display` is the one plain line every
+/// entry point prints after `kludge: ` - never a color-eyre report.
+/// Interactive entry points exit 1 on it (`main`), control calls 3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch(pub String);
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// The mismatch in `err`'s chain, if it is one.
+pub fn mismatch_of(err: &color_eyre::Report) -> Option<&Mismatch> {
+    err.chain().find_map(|e| e.downcast_ref::<Mismatch>())
+}
+
+/// The plain line for a server's refusal of `Hello` when it is a protocol
+/// mismatch, `None` for any other refusal. Every server since the
+/// handshake's `binary_version` says `protocol mismatch: server speaks vN
+/// (kludge X), ...`: `the running server is X and this is <ours>; run:
+/// kludge server restart`. An older wording without the version says the
+/// protocol it speaks, or only that it refused.
+pub fn mismatch_line(reason: &str, ours: &str) -> Option<String> {
+    let rest = reason.strip_prefix("protocol mismatch")?;
+    const RESTART: &str = "run: kludge server restart";
+    let speaks = rest
+        .split_once("server speaks ")
+        .map(|(_, s)| s)
+        .unwrap_or_default();
+    let version = speaks
+        .split_once("(kludge ")
+        .and_then(|(before, s)| {
+            // Only the server's own `(kludge X)`, before the client's part.
+            (!before.contains(',')).then_some(s)
+        })
+        .and_then(|s| s.split_once(')'))
+        .map(|(v, _)| v.trim())
+        .filter(|v| {
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+        });
+    if let Some(v) = version {
+        return Some(format!(
+            "the running server is {v} and this is {ours}; {RESTART}"
+        ));
+    }
+    let proto: String = speaks
+        .strip_prefix('v')
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some(if proto.is_empty() {
+        format!(
+            "the running server does not speak this kludge's protocol (this is {ours}); {RESTART}"
+        )
+    } else {
+        format!(
+            "the running server speaks protocol v{proto} and this is {ours} (v{PROTOCOL_VERSION}); {RESTART}"
+        )
+    })
 }
 
 /// Send the probed `Caps` and read `Attached`.

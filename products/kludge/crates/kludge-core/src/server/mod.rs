@@ -245,12 +245,100 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::DebugSetEnded { set, app, reason } => {
             debug_set_ended(&services.debug_sets, &set, &app, reason, SET_APPEARS)
         }
+        ClientMsg::DebugSetRelaunch { set, open } => {
+            debug_set_relaunch(&services.debug_sets, &set, &open, SET_APPEARS)
+        }
+        ClientMsg::DebugSetClose { set } => {
+            debug_set_close(&services.debug_sets, registry, &set, SET_APPEARS)
+        }
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded / DebugSetRelaunch / DebugSetClose)"
                     .into(),
         },
     }
+}
+
+/// Wait up to `wait` for a session to publish set `set` (a launcher may
+/// speak right after asking for it).
+fn wait_for_set(board: &kludge_tab_editor::DebugSetBoard, set: &str, wait: std::time::Duration) {
+    let deadline = std::time::Instant::now() + wait;
+    while !board.holds(set) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `ClientMsg::DebugSetRelaunch` (8.15): `kludge debug --set <s>
+/// --relaunch --app ...` against a running server. The new specs are
+/// handed to every session holding the set (their Editor attaches on its
+/// next poll); none within `wait`, an app the set lacks or an unreadable
+/// `open` is a refusal. The log names the set and the apps.
+fn debug_set_relaunch(
+    board: &kludge_tab_editor::DebugSetBoard,
+    set: &str,
+    open: &str,
+    wait: std::time::Duration,
+) -> ServerMsg {
+    let open: kludge_tab_editor::debug_set::DebugSetOpen = match serde_json::from_str(open) {
+        Ok(o) => o,
+        Err(e) => {
+            return ServerMsg::Refused {
+                reason: format!("debug set `{set}`: unreadable relaunch: {e}"),
+            };
+        }
+    };
+    if open.apps.is_empty() {
+        return ServerMsg::Refused {
+            reason: format!("debug set `{set}`: --relaunch needs at least one --app"),
+        };
+    }
+    wait_for_set(board, set, wait);
+    match board.relaunch(set, &open.apps) {
+        Ok(sessions) => {
+            let apps: Vec<&str> = open.apps.iter().map(|a| a.app.as_str()).collect();
+            eprintln!(
+                "kludge server: debug set `{set}`: relaunched {} - told session(s) {sessions:?}",
+                apps.join(", ")
+            );
+            ServerMsg::DebugSetRelaunched { sessions }
+        }
+        Err(reason) => ServerMsg::Refused { reason },
+    }
+}
+
+/// How long `--close` lets the sessions take the word (and disconnect
+/// their debuggers) before it ends them anyway.
+const CLOSE_TAKEN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `ClientMsg::DebugSetClose` (8.15): `kludge debug --set <s> --close`.
+/// Every session holding the set first lets its debuggers go (the word on
+/// the board, taken on its next poll; at most [`CLOSE_TAKEN`]), then ends
+/// as `--end` ends one: its attached client gets `Quit` and exits, the
+/// session's `App` drops (a debugger still connected disconnects on the
+/// drop). The reply lists the sessions gone.
+fn debug_set_close(
+    board: &kludge_tab_editor::DebugSetBoard,
+    registry: &Registry,
+    set: &str,
+    wait: std::time::Duration,
+) -> ServerMsg {
+    wait_for_set(board, set, wait);
+    let sessions = match board.close(set) {
+        Ok(s) => s,
+        Err(reason) => return ServerMsg::Refused { reason },
+    };
+    let deadline = std::time::Instant::now() + CLOSE_TAKEN;
+    while board.untaken(&sessions) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let handles: Vec<_> = sessions.iter().filter_map(|id| registry.get(*id)).collect();
+    for h in &handles {
+        h.end();
+    }
+    let ids: Vec<SessionId> = handles.iter().map(|h| h.id).collect();
+    let ids = registry.wait_gone(&ids, END_TIMEOUT);
+    eprintln!("kludge server: debug set `{set}`: closed - ended session(s) {ids:?}");
+    ServerMsg::DebugSetClosed { sessions: ids }
 }
 
 /// How long `DebugSetEnded` waits for a session to show the set before it
@@ -270,10 +358,7 @@ fn debug_set_ended(
     reason: Option<String>,
     wait: std::time::Duration,
 ) -> ServerMsg {
-    let deadline = std::time::Instant::now() + wait;
-    while !board.holds(set) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_for_set(board, set, wait);
     let note = kludge_tab_editor::debug_set::EndedNote {
         app: app.to_lowercase(),
         reason,

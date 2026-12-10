@@ -180,3 +180,122 @@ fn attach_to_port_per_adapter() {
     assert_eq!(args["port"], 9229);
     assert_eq!(args["address"], "127.0.0.1");
 }
+
+/// A program listening as `debugpy --listen` does, for the close tests:
+/// answers `initialize` / `attach` (then `initialized`), every other
+/// request with success, sends `terminated` when told, and never closes
+/// its side: it reads until kludge closes the connection, then reports
+/// every command it got and `EOF`.
+fn holding_peer(
+    rt: &tokio::runtime::Runtime,
+) -> (
+    u16,
+    std_mpsc::Receiver<String>,
+    tokio::sync::mpsc::UnboundedSender<()>,
+) {
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen_tx, seen_rx) = std_mpsc::channel::<String>();
+    let (term_tx, mut term_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    rt.spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = tokio::io::BufReader::new(Box::new(r) as server::DapReader);
+        loop {
+            tokio::select! {
+                msg = server::read_one(&mut r) => {
+                    let Ok(Some(Message::Request { seq, command, .. })) = msg else {
+                        let _ = seen_tx.send("EOF".into());
+                        return;
+                    };
+                    let _ = seen_tx.send(command.clone());
+                    write_msg(
+                        &mut w,
+                        serde_json::json!({"seq": seq, "type": "response", "request_seq": seq,
+                            "success": true, "command": command, "body": {}}),
+                    )
+                    .await;
+                    if command == "attach" {
+                        write_msg(
+                            &mut w,
+                            serde_json::json!({"seq": 9, "type": "event", "event": "initialized"}),
+                        )
+                        .await;
+                    }
+                }
+                Some(()) = term_rx.recv() => {
+                    write_msg(
+                        &mut w,
+                        serde_json::json!({"seq": 10, "type": "event", "event": "terminated"}),
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+    (port, seen_rx, term_tx)
+}
+
+/// What the peer saw up to the connection's close (`EOF` last); 60 s
+/// catches a hang.
+fn until_eof(seen: &std_mpsc::Receiver<String>) -> Vec<String> {
+    let mut got = Vec::new();
+    loop {
+        let s = seen
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("the connection never closed; saw {got:?}"));
+        let eof = s == "EOF";
+        got.push(s);
+        if eof {
+            return got;
+        }
+    }
+}
+
+fn wait_for(rx: &std_mpsc::Receiver<DapEvent>, want: fn(&DapEvent) -> bool) {
+    while !want(&next(rx)) {}
+}
+
+/// 8.15 (D1): the editor letting go of an attached session (every handle
+/// dropped - a debug set's app ended, its pane or session gone) sends
+/// `disconnect` (the program runs on) and closes the socket: the program
+/// sees EOF, so debugpy's adapter frees its port. Before, the manager's
+/// own copy of the handle kept the actor - and the connection - alive.
+#[test]
+fn dropping_an_attached_session_disconnects_and_closes_the_socket() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, seen, _term) = holding_peer(&rt);
+    let dap = DapManager::new(
+        rt.handle().clone(),
+        DebugConfig::parse("trace = false").unwrap(),
+    );
+    let (session, rx) = dap.start(attach(Some(port as i64), "debugpy")).unwrap();
+    wait_for(&rx, |e| matches!(e, DapEvent::Initialized));
+    drop(session);
+    let got = until_eof(&seen);
+    assert_eq!(&got[got.len() - 2..], ["disconnect", "EOF"], "{got:?}");
+    assert!(dap.current().is_none(), "the manager holds no live session");
+}
+
+/// The program's `terminated` (its process ended) then the editor's
+/// `terminate`: `disconnect` and EOF - nothing of the run keeps the
+/// connection, though the editor still holds the handle.
+#[test]
+fn terminated_then_terminate_closes_the_socket() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (port, seen, term) = holding_peer(&rt);
+    let dap = DapManager::new(
+        rt.handle().clone(),
+        DebugConfig::parse("trace = false").unwrap(),
+    );
+    let (session, rx) = dap.start(attach(Some(port as i64), "debugpy")).unwrap();
+    wait_for(&rx, |e| matches!(e, DapEvent::Initialized));
+    term.send(()).unwrap();
+    wait_for(&rx, |e| matches!(e, DapEvent::Terminated));
+    session.terminate();
+    let got = until_eof(&seen);
+    assert_eq!(&got[got.len() - 2..], ["disconnect", "EOF"], "{got:?}");
+    drop(session);
+}

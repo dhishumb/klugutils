@@ -605,6 +605,17 @@ pub trait Tab {
     /// cursors, open files, closed folds) must stay. Default: no-op.
     fn shed_caches(&mut self) {}
 
+    /// The session's last client went away (its terminal or pane
+    /// closed; the session stays, detached). Let go of what is held
+    /// outside the process for a watcher (8.15: a debug set disconnects
+    /// its debuggers). Default: no-op.
+    fn client_detached(&mut self) {}
+
+    /// A client attached again after [`Tab::client_detached`]; called
+    /// on every built tab, before the one in front hears `activated`.
+    /// Default: no-op.
+    fn client_attached(&mut self) {}
+
     /// The shared config was reloaded (`!reload`, a CLI `config import`,
     /// a Settings-tab save). Re-read whatever can change live and say so
     /// in the tab's own status line; what can't applies on next open.
