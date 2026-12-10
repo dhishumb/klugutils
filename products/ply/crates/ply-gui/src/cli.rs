@@ -461,6 +461,51 @@ pub fn focus_pane(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+const INSPECT_USAGE: &str = "usage: ply inspect [<pane id>] [--session S]";
+
+/// How long `ply inspect` waits for plyd, which itself waits up to 1.5 s
+/// for the windows.
+const INSPECT_WITHIN: Duration = Duration::from_secs(5);
+
+/// The report behind `ply inspect` and the palette's `inspect`: from a
+/// plyd already running (none is started for it), within a few seconds.
+pub fn inspect_report(
+    pane: Option<PaneId>,
+    session: Option<String>,
+) -> Result<ply_protocol::PaneStateReport> {
+    match request_existing(ClientMsg::InspectPane { pane, session }, INSPECT_WITHIN)? {
+        ServerMsg::PaneState(r) => Ok(r),
+        ServerMsg::Error(e) => bail!("{e}"),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// `ply inspect [<pane id>] [--session S]`: print a pane's terminal state
+/// from plyd and every window, differences flagged. Changes nothing, in
+/// the pane or anywhere: run it from another tab or terminal while the
+/// pane still shows the problem.
+pub fn inspect(args: &[String]) -> Result<()> {
+    let mut it = args.iter();
+    let (mut pane, mut session) = (None, None);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--session" => session = Some(it.next().context(INSPECT_USAGE)?.clone()),
+            id if pane.is_none() && !id.starts_with('-') => {
+                pane = Some(PaneId(
+                    id.trim_start_matches("pane#")
+                        .parse::<u64>()
+                        .ok()
+                        .context(INSPECT_USAGE)?,
+                ))
+            }
+            _ => bail!("{INSPECT_USAGE}"),
+        }
+    }
+    let (text, _) = crate::inspect::format_report(&inspect_report(pane, session)?);
+    print!("{text}");
+    Ok(())
+}
+
 /// `ply daemon stop [--force]`: stop the plyd on this environment's socket
 /// (XDG_RUNTIME_DIR, else HOME), the way SIGTERM does, so a script that
 /// started one under a scratch HOME can end it without signalling pids.

@@ -309,10 +309,19 @@ mode.
 [keys]
 preset = "zellij"           # "ply" (default), "zellij", ~/.ply/keymaps/<name>.toml, or a path
 which_key_delay_ms = 300    # pause before the which-key sheet opens; 0 = at once
+option_space = "space"      # Option+Space: "space" (default) or "escape" (xterm's ESC SP)
 "cmd+d" = "split down"      # any chord → an action (or a list of actions)
 [keys.modes.pane]           # zellij-style modes
 "z" = ["zoom", "normal"]    # plain keys run actions; "normal" leaves the mode
 ```
+
+**Option+Space** (Alt+Space on Linux) types a plain space, and so does
+Option+Shift+Space. xterm sends `ESC SP` for it, which zsh's emacs
+keymap binds to expand-history: nothing is inserted and the space is
+lost, which is easy to hit when a window manager's leader is Option and
+Option is still down as you type. A program that turns on the kitty
+keyboard protocol still gets `CSI 32;3u`, and Ctrl+Space is NUL as
+always. `option_space = "escape"` under `[keys]` brings back `ESC SP`.
 
 The `zellij` preset mirrors zellij's defaults:
 
@@ -901,6 +910,8 @@ fullscreen            toggle fullscreen (⌃⌘f)
 mode <name> | normal  enter / leave a key mode
 help                  the help overlay
 clear all sessions    wipe every session on the daemon
+inspect               the pane's terminal state, plyd and window side by side, to the clipboard
+probe keys            show what the next keys send instead of sending them (Esc ends)
 ```
 
 The same words are what `[keys]` bindings map to.
@@ -1270,6 +1281,41 @@ gh release view v3.11.1 --repo dhishumb/plyterm --json assets
   not on `PATH`. `PLY_AI_BIN=/path/to/ply-ai ply` overrides.
 - AI sidecar problems: the per-session history file is the first
   place to look; malformed lines are logged, never fatal.
+
+### If the prompt looks wrong
+
+Typed text drawn over the prompt, spaces that don't show, a command that
+runs as something other than what you typed: look before you clear the
+screen or press Enter, because a redraw erases the evidence. Don't type
+into the pane; both of these leave it alone.
+
+1. **The pane's state.** With the pane focused, open the palette (`⌘:`)
+   and type `inspect`. The report goes to the clipboard and the band
+   says whether plyd and the window agree. From another tab or
+   terminal, `ply inspect <pane id>` prints the same (`ply ls --json`
+   lists pane ids; `ply inspect --session <name>` takes that session's
+   focused pane). Opening a split next to the pane resizes it, which
+   makes the shell redraw: use a new tab or another terminal.
+2. **What your keys send.** Palette, `probe keys`, then press the keys
+   that misbehaved (Option+Space, Space, …). Each shows in the band
+   instead of reaching the pane: the key, the modifiers Ply saw, the
+   bytes it would send (`SP`, `ESC SP`, `NUL`, `CSI 32;3u`) and the
+   encoding in effect. Esc ends it; it also ends after 12 keys or 15 s
+   without one. Nothing is sent, logged or kept.
+
+The report has the pane's size, cursor and whether a wrap is pending
+(text reached the last column and the next character starts a new row),
+every mode that changes what keys send or where text lands (application
+cursor keys, autowrap, bracketed paste, mouse and focus reporting, a
+held synchronized update, the DEC graphics charset, the scroll region),
+both kitty keyboard stacks, and every cell of the cursor's row and the
+prompt's row (shell integration marks it) with its code point and width.
+A cell Ply made wider than its character (`/2 (base 1)`, an emoji
+variation selector) is where Ply and a shell counting with the system's
+`wcwidth` disagree. Lines that differ between plyd and a window start
+with `!`. The report holds those two rows and nothing else of the
+screen, no scrollback; it is never logged. Paste it into a bug report
+with what the probe showed.
 
 ### If a window stops responding
 

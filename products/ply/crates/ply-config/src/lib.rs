@@ -138,6 +138,10 @@ pub struct Keys {
     /// How long a prefix (⌘ held, or a group chord) waits before the
     /// which-key panel opens. `0` opens it at once.
     pub which_key_delay_ms: u64,
+    /// `option_space = "escape"`: Option+Space (Alt+Space) sends xterm's
+    /// `ESC SP`. The default, `"space"`, sends a plain space unless the
+    /// program asked for the kitty keyboard protocol.
+    pub option_space_escape: bool,
 }
 
 /// A keymap preset file (`~/.ply/keymaps/<name>.toml` or one of the
@@ -528,6 +532,7 @@ impl Default for Config {
                 direct: Vec::new(),
                 modes: Vec::new(),
                 which_key_delay_ms: WHICH_KEY_DELAY_MS,
+                option_space_escape: false,
             },
         }
     }
@@ -597,6 +602,7 @@ fn parse_keys(v: &toml::Value) -> Keys {
         direct: Vec::new(),
         modes: Vec::new(),
         which_key_delay_ms: WHICH_KEY_DELAY_MS,
+        option_space_escape: false,
     };
     let Some(table) = v.as_table() else {
         tracing::warn!("[keys] must be a table; ignoring");
@@ -612,6 +618,11 @@ fn parse_keys(v: &toml::Value) -> Keys {
             "which_key_delay_ms" => match val.as_integer() {
                 Some(ms) if ms >= 0 => keys.which_key_delay_ms = ms as u64,
                 _ => tracing::warn!("[keys] which_key_delay_ms must be a non-negative integer"),
+            },
+            "option_space" => match val.as_str() {
+                Some("space") => keys.option_space_escape = false,
+                Some("escape") => keys.option_space_escape = true,
+                _ => tracing::warn!(r#"[keys] option_space must be "space" or "escape""#),
             },
             "modes" => {
                 let Some(modes) = val.as_table() else {
@@ -1486,6 +1497,24 @@ preset = "zellij"
             cfg.keys.modes[0].1[0].1,
             vec!["zoom".to_string(), "normal".to_string()]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn option_space_is_a_setting_not_a_chord() {
+        let dir = tempfile_dir().join("option-space");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[keys]\noption_space = \"escape\"\n").unwrap();
+        let cfg = load(&path);
+        assert!(cfg.keys.option_space_escape);
+        assert!(cfg.keys.direct.is_empty(), "not read as a key binding");
+        std::fs::write(&path, "[keys]\noption_space = \"space\"\n").unwrap();
+        assert!(!load(&path).keys.option_space_escape);
+        // Unset, or a value it doesn't know: a plain space.
+        std::fs::write(&path, "[keys]\noption_space = \"meta\"\n").unwrap();
+        assert!(!load(&path).keys.option_space_escape);
+        assert!(!Config::default().keys.option_space_escape);
         let _ = std::fs::remove_dir_all(dir);
     }
 

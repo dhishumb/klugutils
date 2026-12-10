@@ -28,8 +28,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// history and directory frecency), `ClearHistory`. 25 =
 /// `PaneSummary::started`. 26 = `SessionInfo::cols` / `rows`. 27 =
 /// `RenameWindowIn` / `CloseWindowIn` (a tab of any session). 28 =
-/// finished-task notices: `WindowFocus`, `Marks`, `Notice`.
-pub const PROTOCOL_VERSION: u32 = 28;
+/// finished-task notices: `WindowFocus`, `Marks`, `Notice`. 29 =
+/// `InspectPane` / `PaneState` and the replicas' `InspectReplica` /
+/// `ReplicaState` (`ply inspect`).
+pub const PROTOCOL_VERSION: u32 = 29;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -613,6 +615,45 @@ pub enum ClientMsg {
     WindowFocus {
         focused: bool,
     },
+    /// `ply inspect`: a pane's terminal state, from the daemon's term and
+    /// from every attached window's replica of it. `pane` names it; with
+    /// none, the focused pane of `session`, or of the only live session.
+    /// Replies `PaneState` or `Error`. Reads only: no state changes.
+    InspectPane {
+        pane: Option<PaneId>,
+        session: Option<String>,
+    },
+    /// A window's answer to `ServerMsg::InspectReplica`: its replica's
+    /// `Term::inspect` lines for `pane`, empty when it has none. No reply.
+    ReplicaState {
+        req: u64,
+        pane: PaneId,
+        lines: Vec<(String, String)>,
+    },
+}
+
+/// One window's replica, in `PaneStateReport`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicaReport {
+    /// Which window, numbered in the order they answered (1 is first).
+    pub window: u32,
+    pub lines: Vec<(String, String)>,
+}
+
+/// The answer to `ClientMsg::InspectPane`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneStateReport {
+    pub pane: PaneId,
+    pub session: String,
+    /// The daemon's own term: `Term::inspect`, `(name, value)` lines.
+    pub daemon: Vec<(String, String)>,
+    /// Each attached window that answered in time.
+    pub replicas: Vec<ReplicaReport>,
+    /// Windows on the session when the question went out.
+    pub windows: u32,
+    /// The pane printed something while the answers were collected, so a
+    /// difference may be output still on its way to a window.
+    pub output_moved: bool,
 }
 
 /// A pane's mark for something that happened while nobody was looking
@@ -844,6 +885,16 @@ pub enum ServerMsg {
     /// focused one, else the first), and only when `[notify]` wants a
     /// desktop notice for it and no focused window shows the pane.
     Notice(Notice),
+    /// Answer with `ClientMsg::ReplicaState`: this window's replica of
+    /// `pane`, for `ply inspect`. Sent in the pane's output stream at the
+    /// point where the daemon read its own term, so the answer reflects
+    /// the same bytes.
+    InspectReplica {
+        req: u64,
+        pane: PaneId,
+    },
+    /// The answer to `ClientMsg::InspectPane`.
+    PaneState(PaneStateReport),
 }
 
 #[derive(Debug, thiserror::Error)]

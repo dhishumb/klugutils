@@ -6,6 +6,22 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply inspect` and `probe keys`: what a pane's terminal thinks, and what your keys send, without a relaunch.** When typed text drew over a prompt or a space went missing, the only way to see Ply's side was to relaunch with `PLY_DUMP_PTY` and wait for it to happen again; the evidence was gone by then. Now `inspect` in the palette (or `ply inspect [<pane id>] [--session S]` from another tab or terminal) reads the pane's terminal in plyd and in every window showing it, and lays them side by side: size, cursor and pending wrap, the saved cursor, every mode that changes what keys send or where text lands, both kitty keyboard stacks, a held synchronized update, the charset and scroll region, and the cells of the cursor row and the prompt row with their code points and widths. A difference between plyd and a window is flagged. It reads only, prints no scrollback and no other rows, and is never logged; from the palette it goes to the clipboard. `probe keys` shows the next keys in the band instead of sending them: the key, the modifiers Ply saw, the bytes it would send (`ESC SP`, `NUL`, `CSI 32;3u`) and the encoding; Esc ends it, as do 12 keys or 15 s without one. Both are in the user guide under "If the prompt looks wrong".
+
+### Changed
+
+- **Option+Space types a space.** It sent `ESC SP`, as xterm does, which zsh's emacs keymap runs as expand-history: nothing is inserted, so with Option still down from a window manager's Option leader, `rm -rf` ran as `rm-rf`. Now Option+Space and Option+Shift+Space send a plain space unless the program has turned on the kitty keyboard protocol, which still gets `CSI 32;3u`. Ctrl+Space (NUL) and every other Option key are unchanged. `[keys] option_space = "escape"` brings back `ESC SP`.
+- **Protocol 29** (`InspectPane`, `PaneState`, `InspectReplica`, `ReplicaState`). The installer's in-place swap moves plyd and windows follow it, as with every protocol change.
+
+### Fixed
+
+- **Text that reaches the last column wraps as it does in xterm.** After a character landed in the last column, any escape sequence at all, even a colour change, pulled the cursor back onto that column, so "text to the edge, a colour, the next character" drew that character over the edge instead of starting the next row; and from that position Backspace went to the last column (xterm: the one before), `CSI n D` one column short, and erase-to-end and erase-characters erased nothing. A prompt, right prompt or ruler that reaches the last column then left Ply's cursor a column or a row away from where the shell put it, and what you typed was drawn in the wrong place. Now colour, mode and report sequences and save/restore cursor keep the pending wrap; moves and edits end it counting from the last column, as xterm does; a line feed from there keeps the column; the cursor is drawn on the last column; and a cursor position report never says one past it.
+- **A full reset (`ESC c`) resets the scroll region.** A region left by a program that died outlived it, and since every attach and resync starts with a reset and only sends a region that isn't the full screen, a window could keep a region plyd no longer had and scroll only part of the screen.
+- **A window rebuilt from plyd's screen lands where plyd is.** The re-render sent on attach, on resync after a window fell behind, and across an in-place daemon upgrade dropped the pending wrap, the saved cursor (`ESC 7`), all but the top of the kitty keyboard stack (and the alternate screen's stack when not on it), and any synchronized update still being held; the window then went somewhere else on the next character, restore or pop. All of it is carried now.
+- **plyd releases a stalled synchronized update.** A program that began a synchronized update and stalled left plyd's copy of the screen holding the frame until more output came: windows drew it after a second, but an attach or resync showed the screen without it, and a finished-command mark inside it waited. plyd now releases it after the same second, on its own.
+
 ## [3.22.0] — 2026-12-06
 
 ### Fixed

@@ -903,6 +903,7 @@ extends = "ply"
                 vec![("z".into(), vec!["zoom".into(), "normal".into()])],
             )],
             which_key_delay_ms: 0,
+            option_space_escape: false,
         };
         let km = Keymap::from_config(&keys);
         assert_eq!(
