@@ -8246,7 +8246,7 @@ fn docking_a_laptop_in_one_window_each_restores_the_saved_desk_window_for_window
     assert_in_slots(&mut t);
 }
 
-// ---- each program in its own workspace (the default after 1.14), and
+// ---- each program in its own workspace (the default from 2.0.0), and
 // workspaces left empty go ----------------------------------------------------
 
 /// The shipped defaults (each program in its own workspace), with no

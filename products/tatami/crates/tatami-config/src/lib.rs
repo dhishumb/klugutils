@@ -226,15 +226,15 @@ pub enum Attach {
 pub enum NewWindow {
     /// Its own (lowest empty) workspace on its monitor, alone, so it fills
     /// the screen; tiling is a deliberate move into another workspace.
-    /// The default after 1.14: each program in its own workspace.
+    /// The default from 2.0.0: each program in its own workspace.
     #[default]
     OwnWorkspace,
-    /// Into the visible workspace, as dwm and i3 do (the default up to
-    /// 1.14).
+    /// Into the visible workspace, as dwm and i3 do (the default before
+    /// 2.0.0).
     Tile,
 }
 
-/// The `new_window` line every starter config up to 1.14.0 was written
+/// The `new_window` line every starter config before 2.0.0 was written
 /// with, word for word: a file that still has it never chose `tile`, it
 /// took the default of the day, and gets today's (`Config::parse`).
 const OLD_STARTER_NEW_WINDOW: &str = "new_window = \"tile\" # a new window joins the visible workspace; \"own-workspace\" gives it one of its own";
@@ -524,7 +524,7 @@ impl Config {
         if cfg.workspaces.new_window == NewWindow::Tile && has_old_starter_new_window(text) {
             cfg.workspaces.new_window = NewWindow::OwnWorkspace;
             warnings.push(format!(
-                "{}: `new_window = \"tile\"` is the line every starter config up to 1.14 was \
+                "{}: `new_window = \"tile\"` is the line every starter config before 2.0.0 was \
                  written with, unedited: taken as the default, which is now \"own-workspace\" \
                  (each program in its own workspace). To keep tiling new windows into the \
                  visible workspace, write the line again without its old comment: \
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn the_old_starter_s_new_window_line_is_the_default_and_a_chosen_tile_is_kept() {
-        // A config written from the 1.14 starter and never edited took
+        // A config written from the 1.14.0 starter and never edited took
         // the default of the day; it gets today's, and is told.
         let old = "[workspaces]\nnew_window = \"tile\"          # a new window joins the visible workspace; \"own-workspace\" gives it one of its own\n";
         let cfg = parse(old);

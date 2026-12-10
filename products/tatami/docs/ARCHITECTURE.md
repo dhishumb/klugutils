@@ -743,8 +743,8 @@ id, in order of first appearance) are re-attached one per lowest empty
 workspace, the focused window's workspace shown; `"tile"` keeps the
 fold.
 
-`new_window` defaults to `own-workspace` after 1.14. `Config::parse`
-treats the 1.14 starter's line (`new_window = "tile"` with its
+`new_window` defaults to `own-workspace` from 2.0.0. `Config::parse`
+treats the 1.14.0 starter's line (`new_window = "tile"` with its
 original comment, whitespace aside) as the default rather than a
 choice, and adds a config warning saying so; any other `tile` is
 kept.

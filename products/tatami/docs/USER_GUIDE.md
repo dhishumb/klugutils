@@ -260,7 +260,7 @@ mode means shift and `=`.
 
 ### Each program in its own workspace
 
-This is the default (after 1.14), and the one place it is all said.
+This is the default (from 2.0.0), and the one place it is all said.
 
 - **What it does.** A new window opens on a workspace of its own on the
   monitor it opened on, and you are taken there, so it fills the
@@ -299,7 +299,7 @@ This is the default (after 1.14), and the one place it is all said.
   new_window = "tile"          # a new window joins the visible workspace, as dwm and i3 do
   ```
 
-  A `config.toml` written by 1.14 or before has
+  A `config.toml` written by 1.14.0 or before has
   `new_window = "tile"` with the comment `# a new window joins the
   visible workspace; "own-workspace" gives it one of its own`. That
   line, unedited, was the default of the day rather than a choice, so
