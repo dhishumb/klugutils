@@ -564,6 +564,19 @@ pub(crate) const PREVIEW: HelpTable = HelpTable {
     ],
 };
 
+/// The review's table for its state: the conflicts review, the file
+/// list or the diff. The Here section and the review's footer both read
+/// it.
+pub(crate) fn review_table(ui: &review::ReviewUi) -> &'static HelpTable {
+    if ui.target == ReviewTarget::Conflicts {
+        &CONFLICTS
+    } else if ui.focus == review::Focus::List {
+        &REVIEW_LIST
+    } else {
+        &REVIEW_DIFF
+    }
+}
+
 /// The review view's file list.
 pub(crate) const REVIEW_LIST: HelpTable = HelpTable {
     title: "Git - review: file list",
@@ -1212,13 +1225,7 @@ impl GitTab {
             };
         }
         if let Some(ui) = self.review.as_ref() {
-            return if ui.target == ReviewTarget::Conflicts {
-                &CONFLICTS
-            } else if ui.focus == review::Focus::List {
-                &REVIEW_LIST
-            } else {
-                &REVIEW_DIFF
-            };
+            return review_table(ui);
         }
         if let Some(ui) = self.prs.as_ref() {
             return match ui.mode {

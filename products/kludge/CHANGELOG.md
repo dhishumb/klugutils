@@ -6,6 +6,46 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.16.0] — 2026-12-11
+
+Upgrading: `./klug update` installs it, then `kludge server restart`.
+No storage or protocol change.
+
+### Changed
+
+- **The which-key sheet is one line at every level.** `Space  / search
+  text  1-9 jump to tab  c cycle chat ...` - each key with its word, a
+  group as `+name` (`d +debug`), the tail `? keys` (or `F1 keys` on a
+  level where `?` is no chord). A level wider than the terminal pages:
+  `... 1/3  Right more`, and `Right` / `Left` show the next / previous
+  page; nothing is dropped. `Backspace` goes back one level (the tab
+  group to the leader's level; at the first level it cancels), `Esc`
+  cancels as before. Right, Left and Backspace are no chord of any
+  level, and they page or go back only while the sheet is up, so they
+  change no binding. `[editor] which_key_delay_ms` and the `keys` pin
+  work as before. The sheet takes one row at the bottom of the tab.
+- **The footers are one line from the key tables.** The Git review, the
+  DB view and the HTTP Profiles view draw one line from the state's
+  help table (most useful key first) with `? keys` at the end (`F1
+  keys` where `?` is taken: the review, a DB filter or search), paged
+  `... 1/n` when it does not fit; the state text stays (`unified |
+  src/a.rs`, the DB's counts). The profile picker and the session
+  switcher do the same, and `?` / `F1` there now opens the help over
+  them (`Esc` gives them back).
+- **The `?` modal's rows are one line each.** A long description is cut
+  with `...` (its highlights and its `~related` tag kept); the selected
+  row's whole text shows in a detail line at the bottom.
+
+### Added
+
+- **`kludge keys` with no query lists every key** in the reference's
+  order (`key  what  (section)`); `--tsv` gives the same rows as
+  `keys / what / topic / section` columns, `--json` `{"schema": 1,
+  "product": "kludge", "keys": [{keys, what, topic, section}]}` -
+  `topic` the reference's section title, `section` `type` for the
+  Global keys, else `product`. `--tab` narrows it. The query form is
+  unchanged.
+
 ## [8.15.0] — 2026-12-09
 
 Upgrading: `./klug update` installs it, then `kludge server restart`:

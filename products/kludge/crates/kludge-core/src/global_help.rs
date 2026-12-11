@@ -118,6 +118,16 @@ pub(crate) const PENDING: HelpTable = HelpTable {
             "Cancel the pending chord; nothing reaches the tab",
         ),
         (
+            "Backspace",
+            "back",
+            "Back one level of the chord (from the tab group to the leader's level); at the first level it cancels",
+        ),
+        (
+            "Right / Left",
+            "more",
+            "The sheet is one line: when a level has more keys than fit it says ... 1/3 and Right / Left show the next / previous page (only while the sheet is up and has pages; otherwise the keys go on as before)",
+        ),
+        (
             "other key",
             "to the tab",
             "Not a chord: the leader is replayed to the tab and the key goes to the tab too, never to a shell key",
@@ -241,19 +251,15 @@ pub(crate) const SWITCHER: HelpTable = HelpTable {
     here: "Here: session switcher",
     keys: &[
         (
-            "j / k | Up / Down",
-            "select",
-            "Select a session (id, tab in front, cwd, attached / detached, age); wraps around",
-        ),
-        (
-            "g / G | Home / End",
-            "first / last",
-            "The first / last session",
-        ),
-        (
             "Enter",
             "switch",
             "Move this terminal to the selected detached session; the one you leave keeps running detached (this session: closes; an attached one: refused)",
+        ),
+        ("Esc / q", "close", "Close"),
+        (
+            "j / k | Up / Down",
+            "select",
+            "Select a session (id, tab in front, cwd, attached / detached, age); wraps around",
         ),
         (
             "n",
@@ -265,16 +271,49 @@ pub(crate) const SWITCHER: HelpTable = HelpTable {
             "end",
             "End the selected detached session for good: asks y, any other key keeps it",
         ),
+        (
+            "g / G | Home / End",
+            "first / last",
+            "The first / last session",
+        ),
         ("R", "refresh", "Re-read the list"),
-        ("Esc / q", "close", "Close"),
+        (
+            "? / F1",
+            "keys",
+            "This list, over the switcher; Esc gives the switcher back",
+        ),
     ],
 };
+
+/// The keys of an overlay that answers `?` with the help (the session
+/// switcher, the profile picker) as its one footer line at most `width`
+/// wide: the table's rows but the `?` one, which is the tail.
+pub(crate) fn overlay_footer(table: &HelpTable, width: usize) -> String {
+    kludge_tab_api::table_line(
+        table.keys.iter().filter(|(k, _, _)| !k.starts_with('?')),
+        width,
+        &kludge_tab_api::help_tail(true),
+    )
+    .text
+}
+
+/// A width for an overlay box that fits its footer whole when that is
+/// at most `cap` columns, else `cap` (the footer then pages).
+pub(crate) fn overlay_footer_room(table: &HelpTable, cap: usize) -> usize {
+    overlay_footer(table, usize::MAX).chars().count().min(cap)
+}
 
 /// The profile picker (`<leader> p`).
 pub(crate) const PROFILE_PICKER: HelpTable = HelpTable {
     title: "Profile picker (<leader> p)",
     here: "Here: profile picker",
     keys: &[
+        (
+            "Enter",
+            "use it",
+            "Use the selected profile (the app profile, or the HTTP tab's pin from F4 > Set HTTP profile...)",
+        ),
+        ("Esc / q", "cancel", "Close without picking"),
         (
             "j / k | Up / Down",
             "select",
@@ -286,11 +325,10 @@ pub(crate) const PROFILE_PICKER: HelpTable = HelpTable {
             "The first / last profile",
         ),
         (
-            "Enter",
-            "use it",
-            "Use the selected profile (the app profile, or the HTTP tab's pin from F4 > Set HTTP profile...)",
+            "? / F1",
+            "keys",
+            "This list, over the picker; Esc gives the picker back",
         ),
-        ("Esc / q", "cancel", "Close without picking"),
     ],
 };
 

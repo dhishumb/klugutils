@@ -131,29 +131,20 @@ test 7); the glyph guard's `db:detail-visual`.
 
 ## Footer
 
-A permanent one-line key row under the status line (`footer()`, drawn
-by `render_footer`; `render` splits the area into panes / status /
-footer), per pane and prompt:
-
-| State | Footer |
-| ----- | ------ |
-| Trees | `j/k move  Enter open  D drop  C compact  / filter  v search  ? help` |
-| Entries | `j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help` (a masked table: `r reveal` after `Enter open`) |
-| Detail | `vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help` |
-| Detail, masked row | `masked  r reveal  vim keys (read-only)  v/V y copy  / search  h back  F1 help` (`revealed  r mask ...` once revealed) |
-| Detail `/` typing | `type to search the value  Enter search  Esc cancel  F1 help` |
-| `e` row editor | `:w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help` |
-| vector results | `j/k move  Enter open in Editor  M more  Esc close  ? help` |
-| `/` filter typing | `type to filter keys  Enter first match  Backspace erase  Esc cancel  F1 help` |
-| vector query typing | `type a query  Enter search  Esc cancel  F1 help` |
-| `d` / empty `D` confirm | `y confirm  any other key cancels  F1 help` |
-| `D` name form | `type the table's name  Enter drop  Esc cancel  F1 help` |
-
-While a prompt captures input `?` is a character, so those rows name
-`F1` - the shell's global help key, which reaches the modal from an
-input-capturing tab (`is_global_help_key`). The footer is the one hand
-copy left: keep it in step with the state's table. Tests:
-`the_footer_names_the_keys_per_pane`, `help_lists_every_key`; in
+A permanent one-line key row under the status line (`footer_line(width)`,
+drawn by `render_footer`; `render` splits the area into panes / status /
+footer). **One line from the state's table** (8.16): the state text
+first (`masked` / `revealed` on a masked row's detail), then
+`footer_rows()` - the rows of `here()` (the pane or prompt in front;
+the masked-row rows only on a masked row) - laid out by
+`kludge_tab_api::table_line`: the first page, `... 1/n` when they do
+not all fit, the tail (`footer_tail`): `? keys`, or `F1 keys` while a
+prompt captures input or the detail has the keys (`?` is a character
+there, or the viewer's backward search; `F1` is the shell's global
+help key, `is_global_help_key`). No key string is written for the
+footer: change the table. Tests:
+`the_footer_names_the_keys_per_pane` (one line in every state, no key
+outside the table), `help_lists_every_key`; in
 kludge-core `tab_order_tests::notes_2_shows_the_db_view_which_deletes_and_compacts`
 (`?` in browse and `F1` in the filter open the modal) and the glyph
 guard's `db:tables-footer` / `db:filter-footer`.

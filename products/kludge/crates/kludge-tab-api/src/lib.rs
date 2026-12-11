@@ -33,6 +33,10 @@ pub use cursor::{
     without_cursor,
 };
 pub use form::{FieldKind, Form, FormOutcome};
+/// The one-line hint fitter every klugutils product shares (`one_line`:
+/// never wider than the width, never a cut entry, pages `... n/m`, the
+/// tail always at the end).
+pub use klug_help::{Hint, HintLine};
 pub use leader::{
     GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, TAB_GROUP_EXTRA, TAB_LEADER_TREE,
     leader_label, tab_for_arg, tab_group_entry, tab_sheet, with_tab_group,
@@ -41,8 +45,9 @@ pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
 pub use valkey::{MockValkeyReader, ValkeyReader};
 pub use whichkey::{
-    WK_COL_GAP, WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, sort_key, which_key_layout,
-    which_key_rows, wk_transition,
+    BACK_KEY, PAGE_NEXT, PAGE_PREV, SheetLine, WhichKeyEntry, WhichKeySheet, WkOp,
+    check_sheet_line, help_tail, sheet_line, sheet_pages, sort_key, table_line, which_key_rows,
+    wk_transition,
 };
 
 /// Per-session working context — the directory and shell a session was
@@ -852,6 +857,15 @@ pub trait Tab {
     /// Build the rows with [`which_key_rows`]; do no I/O here.
     fn which_key(&self) -> Option<WhichKeySheet> {
         None
+    }
+
+    /// `Backspace` ([`BACK_KEY`]) while this tab's [`Tab::which_key`]
+    /// level is pending: go back one level (the top level: cancel, as
+    /// `Esc`) and return true. The shell asks before the key reaches the
+    /// tab. Default `false`: the key goes to the tab as before (the
+    /// buffer's `z` / `g`, whose grammar cancels on it).
+    fn which_key_back(&mut self) -> bool {
+        false
     }
 
     /// The tab's own `<leader>` chords, `(key, desc)`: keys it acts on

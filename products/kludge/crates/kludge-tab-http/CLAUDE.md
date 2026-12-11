@@ -491,10 +491,13 @@ from the grid: in the list it pins). List:
 `j/k g/G` (refused while the grid is dirty), `Enter` sets the app
 profile (`SetProfile`), `s` pins the HTTP profile, `=` follows the app
 again, `l`/`Right` -> grid, `n` new (the grid's form), `Esc` -> the
-Collections view; `[`/`]` leave like any area. A permanent footer
-(`PROFILES_FOOTER`, `footer_lines` wraps it at its two-space gaps when
-the sidebar is narrower than its 70 columns) reads `Enter app profile
-s http only  = follow app  n new  l edit  [ ] leave`. Grid:
+Collections view; `[`/`]` leave like any area. A permanent footer, one
+line (8.16; `profiles::profiles_footer(focus, width)`): the focused
+half's table (`profiles_table`) through `kludge_tab_api::table_line`,
+`... 1/n` when it does not fit the sidebar, `? keys` last - `Enter app
+s http-only  = follow  n new  l edit ...` in the list; no key string
+written for it. Test: `the_profiles_footer_and_its_keys`
+(`PROFILES_FOOTER_40`). Grid:
 the shared grid's keys; `h`/`Left`/`Esc` -> list. Either: `w` saves the
 grid's working copy into `envs[i]` + the store (the jar as last known
 stays), `r` reverts, `R` opens raw mode (`prof_raw`: the vim buffer
@@ -1425,7 +1428,8 @@ number), the history (its search, its clear confirm), the JSON filter /
 response search, then the focused area (Cookies, Profiles list / grid,
 providers, collection vars, the tree; the URL bar; the request
 sub-tab, with the Headers token preset row; the response, its diff,
-WebSocket). The permanent Profiles footer stays.
+WebSocket). The permanent Profiles footer stays, drawn from the same
+table (`profiles_footer`).
 
 `Tab::profile_pin_label` is `Some("HTTP")` (the palette's "Set HTTP
 profile..."), `pin_profile(name)` does what the Profiles list's `s`

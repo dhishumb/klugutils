@@ -1279,12 +1279,17 @@ pure (no `Frame`) so the columns are unit-tested. The key column is
 sized from the rows actually on screen, clamped to `8..=24`, and an
 over-long key is truncated with `...` — a fixed 18 meant
 `<leader> o | <leader> d p` (25 chars) started its description at a
-different column from every other row. Descriptions word-wrap into a
-hanging indent at the description column, capped at three visual lines
-(`wrap_spans` works on `(char, Style)` pairs so a fuzzy highlight
-survives the wrap), and the `~related` / category tag rides the last
-visual line. Scrolling counts visual lines (`scroll_start`); the
-cursor, `move_cursor`, `jump_first` and `jump_last` still count rows.
+different column from every other row. **Every row is one line** (8.16):
+the description is cut with `...` (`cut_spans` works on the styled
+spans, so a fuzzy highlight survives the cut), and the `~related` /
+category tag stays whole at its end while the description keeps
+`MIN_DESC` (12) columns, else it is dropped. The selected row's whole
+text - key and full description - is the **detail line** under the
+rows (`detail_lines`: wrapped by `wrap_spans`, at most `DETAIL_LINES`
+(3) lines, `...` past them; a rule above it). Scrolling still goes
+through `scroll_start`; the cursor, `move_cursor`, `jump_first` and
+`jump_last` count rows. Test: `help::tests::MODAL_SNAPSHOT` (100x24,
+`Editor - splits`, the detail line naming `<leader> w s`).
 
 Contents are rebuilt on every open (`App::open_help`) from, in order:
 the active tab's **`help_here()`** — the focused pane / state's keys with
@@ -1347,10 +1352,17 @@ until then) — never on the session thread. It owns every key while up
 `Enter` picks (`App`: `App::set_profile`; `Pin`: the active tab's
 `pin_profile`), `Esc` / `q` close. Rows `@ <name>` mark this session's
 app profile; the cursor opens on it. Drawn centred, `overlay::clear`ed,
-footer `Enter set app profile  Esc cancel` / `Enter pin  Esc cancel`.
-Tests: `profile_picker::tests`, `picker_tests` (leader, editor chord,
-palette pin, `q` closes the picker not the app) and the glyph guard's
-`profile-picker` screen (on the overlay background).
+the footer one line from `global_help::PROFILE_PICKER`
+(`global_help::overlay_footer`: the table's rows in order, its `? / F1`
+row left to the `? keys` tail, paged `... 1/n` at the box's width; the
+box is widened up to 60 columns for it, `overlay_footer_room`). `?` /
+`F1` (`overlay_help_key`, checked in `handle_picker_key` before the
+picker) open the help over it on `Here: profile picker`; `Esc` gives
+the picker back as it was. Tests: `profile_picker::tests`,
+`picker_tests` (leader, editor chord, palette pin, `q` closes the
+picker not the app,
+`question_mark_over_the_picker_and_the_switcher_opens_their_help`) and
+the glyph guard's `profile-picker` screen (on the overlay background).
 
 ## Session switcher (`<leader> <leader> <leader>`)
 
@@ -1371,7 +1383,10 @@ the profile picker): `j`/`k`, `g`/`G`, `Enter` (this session: close; an
 attached one: refused with a note; a detached one:
 `SessionOp::Switch`), `n` (`SessionOp::New { cwd, shell }` of this
 session), `d` + `y` (a detached one: `SessionOp::End`), `R` re-read,
-`Esc` / `q` close. `handle_key` is pure and returns
+`Esc` / `q` close, `?` / `F1` the help over it (not while `d` waits for
+`y`). The footer is one line from `global_help::SWITCHER`
+(`overlay_footer`, as the profile picker's), or the `d` confirm's text.
+`handle_key` is pure and returns
 `SwitchOutcome::Op`; `App::run` hands the op to the frontend between
 events (`service_session_switch`, which also refreshes the list when
 `wants_list` and shows `Frontend::take_session_note` - a switch the
@@ -2100,7 +2115,24 @@ rest; the `?` modal lists every moved key), `key_scan`.
 
 `crates/kludge-core/src/whichkey.rs` (the clock, a verbatim port of
 plyterm's), `kludge-tab-api`'s `whichkey` module (the rows, the level
-transition, the column packing), and `app.rs` (the wiring + the draw).
+transition, the one-line layout `sheet_line`), and `app.rs` (the wiring
++ the draw).
+
+**One line (8.16).** `render_which_key` clears the tab body's last row
+and draws `which_key_line(sheet, width, which_key_page)`: the title
+(`Space d`), `key word` / `+group` entries, `... n/m  Right more` when
+paged, the tail `? keys` / `F1 keys`. `which_key_width` remembers the
+row's width for the pager. `which_key_page_key` (first in the key path
+while the sheet is up): `Right` / `Left` (`PAGE_NEXT` / `PAGE_PREV`)
+turn the page, only with 2+ pages - otherwise the key goes on as
+before; the page resets when the level changes. `Backspace`
+(`BACK_KEY`): the shell's `Leader` goes back a level itself (the tab
+group to the leader's level; the first level cancels);
+`which_key_back_key` hands it to the tab when the tab's own level is
+pending (`Tab::which_key_back`, the editor). Snapshots (`app.rs`):
+`TOP_120` / `TOP2_120` (the leader, 2 pages), `GROUP_120` (the tab
+group); glyph screens `shell:which-key-*`,
+`shell:which-key-editor-g-paged`.
 Spec: `docs/plans/which-key-spec.md`; design: `docs/plans/which-key-sheet.md`.
 
 Three separate pieces, on purpose:
@@ -2130,7 +2162,7 @@ Rules worth keeping:
   bumps `last_change` when it opens the sheet so the conditional
   renderer actually draws it.
 - **Nothing relayouts.** The tab renders at full size and the sheet is
-  `Clear`ed + painted over the bottom of the tab-body chunk. The
+  `Clear`ed + painted over the last row of the tab-body chunk. The
   maximized chat / terminal branch draws no sheet — there's no tab body
   under it.
 - **`Esc` cancels a pending leader** without replaying it, sheet up or
@@ -2138,8 +2170,8 @@ Rules worth keeping:
   before the sheet was visible; with no tab binding a bare Space there
   is nothing a replayed Space could mean.
 - **Test it as a state machine, not through a pty** — `kludge_tab_api::
-  leader::Leader` is the pattern. `which_key_rows`, `wk_transition`, `which_key_layout`,
-  `which_key_lines` and `poll_timeout` are all pure.
+  leader::Leader` is the pattern. `which_key_rows`, `wk_transition`,
+  `sheet_line`, `which_key_line` and `poll_timeout` are all pure.
 
 Config: `[editor] which_key_delay_ms` (300; `0` opens at once). Pinning
 is the palette word `keys` / the `which_key.pin` keymap action; no tab

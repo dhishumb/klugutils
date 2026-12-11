@@ -11005,7 +11005,13 @@ mod review_tab_tests {
         assert_eq!(review_paths(&t), ALL);
         press(&mut t, 'h');
         assert_eq!(t.review.as_ref().unwrap().focus, review::Focus::List);
-        assert!(screen(&mut t).contains("s/u stage file"));
+        // The footer's keys (the table's rows that apply here) offer it.
+        let rows = review::render::footer_rows(t.review.as_ref().unwrap());
+        assert!(
+            rows.iter().any(|r| r.1 == "stage / unstage file"),
+            "{rows:?}"
+        );
+        assert!(screen(&mut t).contains("F1 keys"));
 
         // `s` on the list's first file: that file, whole.
         press(&mut t, 's');

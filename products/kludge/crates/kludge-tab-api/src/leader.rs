@@ -323,6 +323,15 @@ impl Leader {
         if key.code == KeyCode::Esc {
             return LeaderOutcome::Consumed;
         }
+        // Back one level: the tab group goes back to the leader's level,
+        // the leader's level is cancelled (as `Esc`).
+        if key.code == crate::BACK_KEY && key.modifiers.is_empty() {
+            if tabs {
+                self.pending = true;
+                self.synthetic = synthetic;
+            }
+            return LeaderOutcome::Consumed;
+        }
         let chord = if tabs {
             let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
             plain.then(|| GlobalChord::of_tab_code(key.code)).flatten()
@@ -690,5 +699,59 @@ mod tests {
             .map(|e| e.key.as_str())
             .collect();
         assert_eq!(prefixes, ["Space"]);
+    }
+
+    /// Backspace goes back one level: the tab group to the leader's
+    /// level, the leader's level out (as `Esc`). Nothing is replayed.
+    #[test]
+    fn backspace_goes_back_one_level() {
+        let bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        let mut l = armed();
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
+        assert!(l.tabs_pending());
+        assert_eq!(l.feed(&bs), LeaderOutcome::Consumed);
+        assert!(l.is_pending() && !l.tabs_pending(), "back at the leader");
+        assert_eq!(l.sheet().map(|s| s.level).as_deref(), Some("leader"));
+        // ... and its chords still work from there.
+        assert_eq!(
+            l.feed(&k('f')),
+            LeaderOutcome::Global(GlobalChord::SearchFiles)
+        );
+        let mut l = armed();
+        assert_eq!(l.feed(&bs), LeaderOutcome::Consumed);
+        assert!(!l.is_pending(), "the top level cancels");
+        // A synthetic (pinned) tab group stays synthetic on the way back.
+        let mut l = Leader::new(' ');
+        l.arm_synthetic();
+        l.feed(&k(' '));
+        l.feed(&bs);
+        assert!(l.is_synthetic());
+        // Backspace is no chord at either level.
+        assert!(
+            !GLOBAL_LEADER_TREE
+                .iter()
+                .chain(TAB_LEADER_TREE)
+                .chain(TAB_GROUP_EXTRA)
+                .any(|(c, _)| *c == "Backspace" || *c == "Right" || *c == "Left")
+        );
+    }
+
+    /// Both shell levels are one line at every width, nothing dropped,
+    /// every child on a page, the tail present.
+    #[test]
+    fn both_shell_levels_are_one_line() {
+        let mut l = armed();
+        let top = l.sheet().unwrap();
+        l.feed(&k(' '));
+        let group = l.sheet().unwrap();
+        for sheet in [&top, &group] {
+            for w in [40, 60, 80, 120, 200] {
+                crate::check_sheet_line(sheet, w).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+        let line = crate::sheet_line(&top, 200, 0);
+        assert!(line.line.text.ends_with("? keys"), "{}", line.line.text);
+        let line = crate::sheet_line(&group, 200, 0);
+        assert!(line.line.text.ends_with("F1 keys"), "{}", line.line.text);
     }
 }

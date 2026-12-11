@@ -190,11 +190,24 @@ tab crates don't have to learn the whole app shell to compile.
 - **`whichkey`** — the which-key sheet's *content* layer:
   `WhichKeySheet` / `WhichKeyEntry`, `which_key_rows` (one level of a
   tab's chord tree), `wk_transition` (`Clear` / `Arm` / `Pin` /
-  `Keep`), and `which_key_layout` (column packing). All pure. A tab
-  with chords declares a `&[(chord, desc)]` tree plus group names and
-  reports its pending level from `Tab::which_key`; the shell owns the
-  clock and the drawing. Prose help strings are not parsed for this —
-  the tree is the exact source of truth.
+  `Keep`), and the one-line layout (8.16; `which_key_layout`'s columns
+  are gone): `sheet_line(sheet, width, page) -> SheetLine` lays a level
+  out through `klug_help::one_line` - title, `key word` / `+group`
+  entries, `... n/m  Right more` when paged, the tail `help_tail(?)`
+  (`? keys` when `?` is a chord of the level, else `F1 keys`) -
+  `sheet_pages` counts its pages and `check_sheet_line` is the tests'
+  check (one line, no wider than the width, tail last). `PAGE_NEXT` /
+  `PAGE_PREV` (`Right` / `Left`) page and `BACK_KEY` (`Backspace`) goes
+  back a level; the tests hold all three out of every tree.
+  `Tab::which_key_back()` (default `false`) is a tab's answer to
+  `Backspace` while it owns the pending chord (the editor). `table_line(rows,
+  width, tail)` is the same fitter for a state's `HelpTable` rows - the
+  one-line footers (Git review, DB view, HTTP Profiles, the shell's
+  pickers); `Hint` / `HintLine` are `klug_help`'s, re-exported. All
+  pure. A tab with chords declares a `&[(chord, desc)]` tree plus group
+  names and reports its pending level from `Tab::which_key`; the shell
+  owns the clock, the page and the drawing. Prose help strings are not
+  parsed for this - the tree is the exact source of truth.
 - **`Tab::leader_rows()`** — a tab's own `<leader>` chords, `(key,
   desc)`, for a tab that doesn't own the leader: the shell replays a
   non-chord leader to the tab and then the key, so a tab can act on

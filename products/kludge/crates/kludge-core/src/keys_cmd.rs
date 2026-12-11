@@ -4,6 +4,14 @@
 //! (tab > section)` best first, `--json` `[{key, what, tab, section,
 //! source, score}]`; exit 1 when nothing matches, 2 on a usage error.
 //!
+//! With no query, every key of the shipped reference (`keys.md`, one row
+//! per binding line, in its order; `--tab` keeps one tab's): rows `key
+//! what  (tab > section)`, `--tsv` [`klug_help::Help::to_tsv`], `--json`
+//! [`klug_help::Help::to_json`] - `{"schema":1,"product":"kludge","keys":
+//! [{keys, what, topic, section}]}`, `topic` the reference section's
+//! title, `section` `type` for the Global keys and `product` for a tab's.
+//! No store is opened.
+//!
 //! The store is opened directly (writable): a missing or stale `help/keys`
 //! table is built here, once, in this process (as `kludge notes import`
 //! writes notes); with no embedder the search is text only and says so
@@ -17,11 +25,12 @@ use crate::cli_out::{Args, Out, Usage};
 use crate::help_keys::{self, KeyIndex};
 
 /// The usage line and what it does.
-pub(crate) const USAGE: &str = "kludge keys <query|-> [--tab <t>] [-n 8] [--json]\n\
+pub(crate) const USAGE: &str = "kludge keys [<query|->] [--tab <t>] [-n 8] [--json|--tsv]\n\
 Find a keybinding or command by what it does: rows key  what  (tab > section),\n\
 best first, from the key reference, the guides and the CLI - no model.\n\
 --tab keeps one tab's (editor e, git g, http h, cloud c, notes n, settings s,\n\
-files f, global, cli); - reads the query from stdin.";
+files f, global, cli); - reads the query from stdin. No query: every key, in\n\
+the reference's order (--json {schema, product, keys}, --tsv the same rows).";
 
 /// `kludge keys` has no verbs: its one usage, for the key search's own
 /// entries and the completions.
@@ -41,21 +50,42 @@ pub(crate) struct KeysCmd {
     pub tab: Option<String>,
     pub n: usize,
     pub json: bool,
+    /// `--tsv` (the dump only).
+    pub tsv: bool,
+}
+
+impl KeysCmd {
+    /// No query: the whole list.
+    pub(crate) fn dump(&self) -> bool {
+        self.query.is_empty()
+    }
 }
 
 /// `args` after `keys` (pure: a usage error answers before any store).
 pub(crate) fn parse(args: &[String]) -> Result<KeysCmd, Usage> {
     let mut a = Args::new(args);
     let json = a.flag(&["--json"]);
+    let tsv = a.flag(&["--tsv"]);
     let tab = a.value(&["--tab", "-t"])?;
     let n = a.number(&["-n"], DEFAULT_N)?;
     if n == 0 {
         return Err(Usage("-n: at least 1".into()));
     }
-    let words = a.positionals(1, usize::MAX)?;
-    let query = crate::stdin_query::query_words(&words)?;
-    if query.trim().is_empty() {
-        return Err(Usage("missing an argument".into()));
+    let words = a.positionals(0, usize::MAX)?;
+    let query = if words.is_empty() {
+        String::new()
+    } else {
+        let q = crate::stdin_query::query_words(&words)?;
+        if q.trim().is_empty() {
+            return Err(Usage("the query is empty".into()));
+        }
+        q
+    };
+    if json && tsv {
+        return Err(Usage("--json and --tsv: one or the other".into()));
+    }
+    if tsv && !query.is_empty() {
+        return Err(Usage("--tsv: only with no query (the whole list)".into()));
     }
     let tab = tab.map(|t| tab_filter(&t)).transpose()?;
     Ok(KeysCmd {
@@ -63,7 +93,96 @@ pub(crate) fn parse(args: &[String]) -> Result<KeysCmd, Usage> {
         tab,
         n,
         json,
+        tsv,
     })
+}
+
+/// Every binding of the shipped reference as one [`klug_help::Help`]:
+/// one row per `- \`key\` - what` line, in order, grouped by its `###`
+/// section (the row's topic); the Global keys are [`Section::Type`], a
+/// tab's [`Section::Product`]. `tab` (a `--tab` value) keeps that tab's
+/// (`global`: the Global keys).
+pub(crate) fn every_key(reference: &str, tab: Option<&str>) -> klug_help::Help {
+    use crate::help_corpus::{GLOBAL_TOP, binding, reference_sections, tab_key_of_title};
+    use klug_help::{Row, Section};
+    let mut help = klug_help::Help::new("Kludge", "Space");
+    for sec in reference_sections(reference) {
+        let global = sec.top == GLOBAL_TOP;
+        if let Some(t) = tab {
+            let key = if global {
+                Some("global")
+            } else {
+                tab_key_of_title(sec.top.trim_end_matches(" tab"))
+            };
+            if key != Some(t) {
+                continue;
+            }
+        }
+        for line in &sec.lines {
+            let Some((keys, what)) = binding(line) else {
+                continue;
+            };
+            help.push(Row {
+                section: if global {
+                    Section::Type
+                } else {
+                    Section::Product
+                },
+                group: sec.title.clone(),
+                keys: keys.to_string(),
+                what: what.to_string(),
+            });
+        }
+    }
+    help
+}
+
+/// The no-query form: [`every_key`] as text, TSV or JSON.
+pub(crate) fn dump(reference: &str, cmd: &KeysCmd) -> Out {
+    let help = every_key(reference, cmd.tab.as_deref());
+    if help.is_empty() {
+        return Out::failure(format!(
+            "keys: no keys for --tab {}",
+            cmd.tab.as_deref().unwrap_or("")
+        ));
+    }
+    if cmd.tsv {
+        let mut out = Out::default();
+        out.stdout = help.to_tsv();
+        return out;
+    }
+    if cmd.json {
+        let mut out = Out::default();
+        out.stdout = format!("{}\n", help.to_json("kludge"));
+        return out;
+    }
+    let rows: Vec<Vec<String>> = help
+        .rows()
+        .into_iter()
+        .map(|r| {
+            vec![
+                r.keys.clone(),
+                cut(&r.what, WHAT_CHARS),
+                format!("({})", klug_help::topic_of(r)),
+            ]
+        })
+        .collect();
+    let mut out = Out::default();
+    out.stdout = ascii(&crate::cli_out::table(&rows));
+    out
+}
+
+/// Non-ASCII characters as `-` (a terminal table stays aligned).
+fn ascii(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '\n' || (c.is_ascii() && !c.is_ascii_control()) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// `--tab`'s value as the filter: a tab's name or letter -> its `[ui]
@@ -153,16 +272,7 @@ pub(crate) fn exec_over(env: &KeysEnv, ix: &KeyIndex, cmd: &KeysCmd) -> Out {
                 "score": (f64::from(h.score) * 1000.0).round() / 1000.0,
             }));
         }
-        let text: String = crate::cli_out::table(&rows)
-            .chars()
-            .map(|c| {
-                if c == '\n' || (c.is_ascii() && !c.is_ascii_control()) {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        let text = ascii(&crate::cli_out::table(&rows));
         Out::data(cmd.json, serde_json::Value::Array(values), text)
     };
     if let Err(why) = &cos {
@@ -196,6 +306,9 @@ pub(crate) fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Re
         Ok(c) => c,
         Err(why) => return crate::cli_out::exit(Out::usage_error(USAGE, why).emit()),
     };
+    if cmd.dump() {
+        return crate::cli_out::exit(dump(crate::help_corpus::HELP_REFERENCE, &cmd).emit());
+    }
     if let Err(out) =
         crate::stdin_query::resolve(&mut cmd.query, &mut crate::stdin_query::RealStdin)
     {
@@ -273,8 +386,16 @@ mod tests {
             parse(&w("x --tab cli")).unwrap().tab.as_deref(),
             Some("cli")
         );
+        // No query: the dump; `--tsv` only there, never with `--json`.
+        let c = parse(&w("")).unwrap();
+        assert!(c.dump() && !c.json && !c.tsv);
+        let c = parse(&w("--tsv --tab g")).unwrap();
+        assert!(c.dump() && c.tsv);
+        assert_eq!(c.tab.as_deref(), Some("git"));
+        assert!(parse(&w("--json")).unwrap().json);
         for bad in [
-            "",
+            "--json --tsv",
+            "gc --tsv",
             "x --nope",
             "x -n zero",
             "x -n 0",
@@ -284,5 +405,89 @@ mod tests {
         ] {
             assert!(parse(&w(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// The binding lines of the shipped `keys.md`.
+    fn md_rows() -> Vec<&'static str> {
+        crate::help_corpus::HELP_REFERENCE
+            .lines()
+            .filter(|l| l.starts_with("- `"))
+            .collect()
+    }
+
+    /// `kludge keys --json` with no query: one JSON object, schema 1, a row
+    /// per `keys.md` binding line in its order, the Global keys `type`,
+    /// the tabs' `product`, each row's topic its `###` section.
+    #[test]
+    fn the_json_dump_is_every_line_of_keys_md() {
+        let md = md_rows();
+        let out = dump(
+            crate::help_corpus::HELP_REFERENCE,
+            &parse(&w("--json")).unwrap(),
+        );
+        assert_eq!(out.code(), 0);
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).expect("parses");
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["product"], "kludge");
+        let keys = v["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), md.len(), "one row per `- \\`` line of keys.md");
+        let first = &keys[0];
+        assert_eq!(first["section"], "type");
+        assert_eq!(first["topic"], "Global");
+        let (k, what) = crate::help_corpus::binding(md[0]).unwrap();
+        assert_eq!(
+            (
+                first["keys"].as_str().unwrap(),
+                first["what"].as_str().unwrap()
+            ),
+            (k, what)
+        );
+        let last = keys.last().unwrap();
+        assert_eq!(last["section"], "product");
+        for row in keys {
+            for f in ["keys", "what", "topic", "section"] {
+                assert!(row[f].is_string(), "{f}: {row}");
+            }
+        }
+        // The topics are the reference's section titles.
+        assert!(
+            keys.iter()
+                .any(|r| r["topic"] == "Leader chords (every tab)")
+        );
+        assert!(
+            keys.iter().any(|r| r["topic"] == "Git - review: diff"),
+            "a tab's section"
+        );
+    }
+
+    /// `--tsv` is the same rows after a header; the text form is one row
+    /// per key too; `--tab` keeps one tab's.
+    #[test]
+    fn tsv_text_and_tab_dumps() {
+        let reference = crate::help_corpus::HELP_REFERENCE;
+        let md = md_rows();
+        let tsv = dump(reference, &parse(&w("--tsv")).unwrap()).stdout;
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines[0], "keys\twhat\ttopic\tsection");
+        assert_eq!(lines.len(), md.len() + 1);
+        assert!(lines.iter().all(|l| l.split('\t').count() == 4), "{tsv}");
+        let text = dump(reference, &parse(&w("")).unwrap()).stdout;
+        assert_eq!(text.lines().count(), md.len());
+        assert!(text.is_ascii());
+        let git = every_key(reference, Some("git"));
+        assert!(!git.is_empty());
+        assert!(
+            git.rows()
+                .iter()
+                .all(|r| r.section == klug_help::Section::Product)
+        );
+        let global = every_key(reference, Some("global"));
+        assert!(
+            global
+                .rows()
+                .iter()
+                .all(|r| r.section == klug_help::Section::Type)
+        );
+        assert!(dump(reference, &parse(&w("--tab cli")).unwrap()).failed);
     }
 }

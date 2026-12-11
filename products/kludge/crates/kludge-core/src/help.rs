@@ -73,10 +73,12 @@ const KEY_COL_MIN: usize = 8;
 /// can't push every description off the right edge.
 const KEY_COL_MAX: usize = 24;
 
-/// How many visual lines one row may occupy once its description is
-/// wrapped. Past this the text is ellipsized — the modal is an index,
-/// not a manual.
-const MAX_ROW_LINES: usize = 3;
+/// How many lines the detail line (the selected row's whole text) may
+/// wrap to. Every row itself is one line, cut with `...`.
+const DETAIL_LINES: usize = 3;
+
+/// Columns a row's description keeps before its search tag is dropped.
+const MIN_DESC: usize = 12;
 
 /// One keybinding, flattened out of its [`HelpSection`].
 #[derive(Clone)]
@@ -646,14 +648,33 @@ impl HelpState {
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
 
+        // The detail line: the selected row's whole text, under the
+        // rows and above the prompt (a separator row first).
+        let detail = self.detail_lines(&rows, inner.width as usize);
+        let detail_h = if detail.is_empty() {
+            0
+        } else {
+            detail.len() as u16 + 1
+        };
         let chunks = Layout::vertical([
-            Constraint::Fill(1),   // body
-            Constraint::Length(1), // prompt / hints
+            Constraint::Fill(1),          // body
+            Constraint::Length(detail_h), // detail
+            Constraint::Length(1),        // prompt / hints
         ])
         .split(inner);
+        if detail_h > 0 {
+            frame.render_widget(
+                Paragraph::new(detail).block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                ),
+                chunks[1],
+            );
+        }
 
-        let body = Layout::horizontal([Constraint::Length(26), Constraint::Fill(1)])
-            .split(chunks[0]);
+        let body =
+            Layout::horizontal([Constraint::Length(26), Constraint::Fill(1)]).split(chunks[0]);
 
         // Category sidebar.
         let side: Vec<Line> = self
@@ -717,12 +738,12 @@ impl HelpState {
         // The bottom line is the prompt while searching, and the key
         // hints otherwise — it's a prompt, not a title, so it lives
         // where the user is typing rather than above the panes.
-        frame.render_widget(Paragraph::new(self.bottom_line(chunks[1].width)), chunks[1]);
+        frame.render_widget(Paragraph::new(self.bottom_line(chunks[2].width)), chunks[2]);
         if self.mode == HelpMode::Search {
             // ` / ` then the query (the placeholder keeps the cursor at 0).
             let typed = Span::raw(self.query.clone()).width() as u16;
-            let x = chunks[1].x.saturating_add(3).saturating_add(typed);
-            kludge_tab_api::place_cursor(frame, chunks[1], x, chunks[1].y);
+            let x = chunks[2].x.saturating_add(3).saturating_add(typed);
+            kludge_tab_api::place_cursor(frame, chunks[2], x, chunks[2].y);
         }
     }
 
@@ -778,39 +799,61 @@ impl HelpState {
             ));
             head.push(Span::raw(" ".repeat(key_w - shown + KEY_GAP)));
 
-            // Description column, plus the trailing tag. The tag rides
-            // along inside the wrapped stream so it lands on the row's
-            // last visual line and can never overflow the pane.
-            let mut desc = highlight(&entry.desc, &r.desc_hl, Style::default().fg(Color::White));
-            if r.related {
-                desc.push(Span::styled(
+            // Description column, cut to one line with `...` (the
+            // selected row's whole text is the detail line), then the
+            // trailing tag - kept whole while the description keeps
+            // `MIN_DESC` columns, else dropped.
+            let desc = highlight(&entry.desc, &r.desc_hl, Style::default().fg(Color::White));
+            let tag = if r.related {
+                Some(Span::styled(
                     "  ~related",
                     Style::default().fg(Color::DarkGray).italic(),
-                ));
+                ))
             } else if searching {
-                desc.push(Span::styled(
+                Some(Span::styled(
                     format!("  {}", self.categories[entry.category]),
                     Style::default().fg(Color::DarkGray),
-                ));
-            }
-
-            for (n, wrapped) in wrap_spans(&desc, desc_w, MAX_ROW_LINES)
-                .into_iter()
-                .enumerate()
-            {
-                // Hanging indent: continuation lines leave the marker
-                // and key columns blank, so a wrapped row still reads
-                // as one block.
-                let mut spans = if n == 0 {
-                    std::mem::take(&mut head)
-                } else {
-                    vec![Span::raw(" ".repeat(desc_col))]
-                };
-                spans.extend(wrapped);
-                lines.push(Line::from(spans));
-            }
+                ))
+            } else {
+                None
+            };
+            let tag = tag.filter(|t| desc_w >= t.content.chars().count() + MIN_DESC);
+            let room = desc_w - tag.as_ref().map_or(0, |t| t.content.chars().count());
+            let mut spans = std::mem::take(&mut head);
+            spans.extend(cut_spans(&desc, room));
+            spans.extend(tag);
+            lines.push(Line::from(spans));
         }
         (lines, first_line)
+    }
+
+    /// The detail line under the rows: the selected row's key and its
+    /// whole description, wrapped to `width` (at most [`DETAIL_LINES`]
+    /// lines, `...` past them). Empty with no row selected.
+    fn detail_lines(&self, rows: &[Row], width: usize) -> Vec<Line<'static>> {
+        let Some(r) = rows.get(self.cursor) else {
+            return Vec::new();
+        };
+        let entry = &self.entries[r.entry];
+        let mut text = vec![
+            Span::styled(
+                entry.key.clone(),
+                Style::default().fg(Color::LightCyan).bold(),
+            ),
+            Span::raw("  "),
+        ];
+        text.extend(highlight(
+            &entry.desc,
+            &r.desc_hl,
+            Style::default().fg(Color::White),
+        ));
+        wrap_spans(&text, width.saturating_sub(2), DETAIL_LINES)
+            .into_iter()
+            .map(|mut l| {
+                l.insert(0, Span::raw("  "));
+                Line::from(l)
+            })
+            .collect()
     }
 
     /// The prompt (Search) or the hint text (Browse) for the bottom row.
@@ -892,6 +935,30 @@ fn truncate_to(text: &str, width: usize) -> String {
         return text.chars().take(width).collect();
     }
     text.chars().take(width - 3).chain("...".chars()).collect()
+}
+
+/// A styled run cut to `width` columns: as it is when it fits, else its
+/// first `width - 3` characters (styles kept) and `...`.
+fn cut_spans(spans: &[Span<'static>], width: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= width {
+        return spans.to_vec();
+    }
+    let keep = width.saturating_sub(3);
+    let mut out = Vec::new();
+    let mut left = keep;
+    let mut last = Style::default();
+    for s in spans {
+        if left == 0 {
+            break;
+        }
+        let part: String = s.content.chars().take(left).collect();
+        left -= part.chars().count();
+        last = s.style;
+        out.push(Span::styled(part, s.style));
+    }
+    out.push(Span::styled(".".repeat(3.min(width)), last));
+    out
 }
 
 /// Word-wrap a styled run into `width`-column lines, at most `max_lines`
@@ -1359,73 +1426,113 @@ mod tests {
         assert_eq!(narrow.key_column_width(&rows), KEY_COL_MIN);
     }
 
+    /// Every row is one line, its description cut with `...`; the
+    /// selected row's whole text is the detail line, wrapped.
     #[test]
-    fn long_descriptions_wrap_with_a_hanging_indent() {
-        let desc = leak("word ".repeat(40));
-        assert_eq!(desc.chars().count(), 200);
-        let mut s = state_from(vec![section("Long", &[("q", desc)])]);
+    fn rows_are_one_line_and_the_detail_holds_the_whole_text() {
+        let desc = leak("word ".repeat(40).trim_end().to_string());
+        let mut s = state_from(vec![section("Long", &[("q", desc), ("w", "short")])]);
         let rows = s.rows();
         let width = 60;
         let (lines, first) = s.row_lines(&rows, width, false);
-
-        assert!(lines.len() >= 2, "a 200-char description must wrap");
-        let desc_col = MARKER_W + KEY_COL_MIN + KEY_GAP;
-        for (n, line) in lines.iter().enumerate() {
-            let t = text(line);
-            assert!(t.chars().count() <= width, "line {n} overflows: {t:?}");
-            if n > first[0] {
-                assert!(
-                    t.chars().take(desc_col).all(|c| c == ' '),
-                    "continuation {n} must clear the key column: {t:?}"
-                );
-                assert_eq!(t.chars().nth(desc_col), Some('w'), "line {n}: {t:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn wrapping_preserves_match_highlights() {
-        let owned = format!("{}zebra", "alpha ".repeat(10));
-        let idx = owned.chars().position(|c| c == 'z').unwrap();
-        let s = state_from(vec![section("Hl", &[("q", leak(owned))])]);
-        let (lines, _) = s.row_lines(&[row(0, vec![idx])], 40, false);
-        assert!(lines.len() >= 2);
-
-        let hot = lines
-            .iter()
-            .enumerate()
-            .flat_map(|(n, l)| l.spans.iter().map(move |sp| (n, sp)))
-            .find(|(_, sp)| sp.content.contains('z'))
-            .map(|(n, sp)| (n, sp.style))
-            .expect("the highlighted char survives the wrap");
-        assert!(hot.0 > 0, "it landed on a continuation line");
-        assert_eq!(hot.1.fg, Some(Color::LightYellow));
-        assert!(hot.1.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn a_row_is_capped_at_three_visual_lines() {
-        let desc = leak("word ".repeat(120));
-        assert_eq!(desc.chars().count(), 600);
-        let s = state_from(vec![section("Long", &[("q", desc)])]);
-        let (lines, _) = s.row_lines(&[row(0, Vec::new())], 40, false);
-        assert_eq!(lines.len(), MAX_ROW_LINES);
-        assert!(text(&lines[2]).ends_with("..."));
-    }
-
-    #[test]
-    fn the_cursor_marker_only_marks_the_first_visual_line() {
-        let desc = leak("word ".repeat(40));
-        let s = state_from(vec![section("Long", &[("q", desc)])]);
-        let (lines, _) = s.row_lines(&[row(0, Vec::new())], 40, false);
-        assert!(lines.len() > 1);
+        assert_eq!(lines.len(), 2, "one line a row");
+        assert_eq!(first, vec![0, 1]);
+        let t = text(&lines[0]);
+        assert_eq!(t.chars().count(), width, "{t:?}");
+        assert!(t.ends_with("..."), "{t:?}");
         assert!(text(&lines[0]).starts_with(" ▌"));
-        for (n, l) in lines.iter().enumerate().skip(1) {
-            let t = text(l);
-            assert!(t.starts_with("  "), "line {n}: {t:?}");
-            assert!(!t.contains('▌'), "line {n} must not repeat the marker");
-        }
+        assert!(text(&lines[1]).starts_with("  w"));
+        // The detail: the key, then every word of the description.
+        let detail: String = s
+            .detail_lines(&rows, 100)
+            .iter()
+            .map(|l| text(l).trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(detail.starts_with("q  word"), "{detail}");
+        assert_eq!(detail.matches("word").count(), 40, "{detail}");
+        assert!(!detail.contains("..."));
     }
+
+    /// A search hit inside the cut part keeps its highlight; the tag
+    /// stays whole at the row's end.
+    #[test]
+    fn a_cut_row_keeps_its_highlights_and_its_tag() {
+        let owned = format!("zebra {}", "alpha ".repeat(20));
+        let s = state_from(vec![section("Hl", &[("q", leak(owned))])]);
+        let (lines, _) = s.row_lines(&[row(0, vec![0])], 60, true);
+        assert_eq!(lines.len(), 1);
+        let hot = lines[0]
+            .spans
+            .iter()
+            .find(|sp| sp.content.contains('z'))
+            .expect("the highlighted char survives the cut");
+        assert_eq!(hot.style.fg, Some(Color::LightYellow));
+        let t = text(&lines[0]);
+        assert!(t.ends_with("...  Hl"), "{t:?}");
+        assert!(t.chars().count() <= 60, "{t:?}");
+    }
+
+    /// Text snapshot: the modal at 100x24 on a topic, the second row
+    /// selected - one line a row, the detail line under them.
+    #[test]
+    fn the_modal_on_a_topic_snapshot() {
+        let mut s = state_from(vec![section(
+            "Editor - splits",
+            &[
+                (
+                    "<leader> w v",
+                    "Split the pane vertically: the new pane shows the same buffer, and the focus moves to it",
+                ),
+                (
+                    "<leader> w s",
+                    "Split the pane horizontally, the new pane below the old one, the focus moving to the new pane, which shows the same buffer",
+                ),
+                ("<leader> w q", "Close the pane"),
+            ],
+        )]);
+        s.cursor = 1;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| s.render(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        let shown = screen.join("\n");
+        println!("{shown}");
+        assert_eq!(shown, MODAL_SNAPSHOT);
+    }
+
+    const MODAL_SNAPSHOT: &str = "
+
+           ┌ keybindings - 3 across 1 categories ───────────────────────────────────────┐
+           │ Editor - splits       3 │  <leader> w v  Split the pane vertically: the ...│
+           │                         │ ▌<leader> w s  Split the pane horizontally, th...│
+           │                         │  <leader> w q  Close the pane                    │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │                         │                                                  │
+           │────────────────────────────────────────────────────────────────────────────│
+           │  <leader> w s  Split the pane horizontally, the new pane below the old one,│
+           │  the focus moving to the new pane, which shows the same buffer             │
+           │  h/l Left/Right category | j/k Up/Down move | / search | q close           │
+           └────────────────────────────────────────────────────────────────────────────┘
+
+";
 
     /// Scrolling counts visual lines now; the cursor's row must land
     /// wholly on screen, and with one line per row the window must be

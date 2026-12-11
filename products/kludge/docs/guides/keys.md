@@ -48,6 +48,8 @@ This file is generated from the code's key tables: do not edit it. After a key c
 ### A chord pending (which-key sheet)
 - `a chord key` - Run the chord; pause after the prefix and the which-key sheet lists the keys from here ([editor] which_key_delay_ms, 300 ms; 0 opens it at once)
 - `Esc` - Cancel the pending chord; nothing reaches the tab
+- `Backspace` - Back one level of the chord (from the tab group to the leader's level); at the first level it cancels
+- `Right / Left` - The sheet is one line: when a level has more keys than fit it says ... 1/3 and Right / Left show the next / previous page (only while the sheet is up and has pages; otherwise the keys go on as before)
 - `other key` - Not a chord: the leader is replayed to the tab and the key goes to the tab too, never to a shell key
 - `F4 > keys` - Pin the which-key sheet for the current level (keymap which_key.pin); again closes it
 ### Workspace search
@@ -136,18 +138,20 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `Esc` - Clear a kept search, else close
 - `q / ?` - Close
 ### Session switcher
-- `j / k | Up / Down` - Select a session (id, tab in front, cwd, attached / detached, age); wraps around
-- `g / G | Home / End` - The first / last session
 - `Enter` - Move this terminal to the selected detached session; the one you leave keeps running detached (this session: closes; an attached one: refused)
+- `Esc / q` - Close
+- `j / k | Up / Down` - Select a session (id, tab in front, cwd, attached / detached, age); wraps around
 - `n` - Start a new session in this session's directory and move to it
 - `d` - End the selected detached session for good: asks y, any other key keeps it
+- `g / G | Home / End` - The first / last session
 - `R` - Re-read the list
-- `Esc / q` - Close
+- `? / F1` - This list, over the switcher; Esc gives the switcher back
 ### Profile picker (<leader> p)
-- `j / k | Up / Down` - Select a profile (@ marks this session's app profile)
-- `g / G | Home / End` - The first / last profile
 - `Enter` - Use the selected profile (the app profile, or the HTTP tab's pin from F4 > Set HTTP profile...)
 - `Esc / q` - Close without picking
+- `j / k | Up / Down` - Select a profile (@ marks this session's app profile)
+- `g / G | Home / End` - The first / last profile
+- `? / F1` - This list, over the picker; Esc gives the picker back
 ### System popup (~)
 - `j / k | Up / Down` - Select a process
 - `/` - Filter the processes by name, pid or command: type, Backspace edits, Enter or Esc stops typing (the filter stays)

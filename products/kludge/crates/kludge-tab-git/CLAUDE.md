@@ -187,14 +187,23 @@ file's own header has scrolled away, the top row is inside that file,
 so it names it. (There is no separate title row.)
 
 Footer: ` unified | <path>` (or `split` / `split (needs 120 cols)`) on
-the left, the key hints right-aligned. `<path>` is the full repo-relative
+the left, the keys right-aligned. `<path>` is the full repo-relative
 path of the highlighted list entry while the list has focus, of the
 cursor's section while the diff has focus; `old -> new` for a rename.
-On a narrow row the hint groups (split at two spaces) drop from the
-right first; only once none fit is the path elided from the left with
-`fit_path` (file name kept whole). A message replaces path and hints;
-the `/` prompt replaces the whole row. `render::footer_parts` is the
-pure fit.
+**The keys are one line from the review's table** (8.16;
+`render::footer_rows`: `help::review_table` - the list's or the diff's
+`HelpTable` without its qualifier - the rows that apply to this review,
+a pending chord's rows, or the rows acting on a `v` / `V` selection; no
+key written in `render.rs`), laid out by `kludge_tab_api::table_line`:
+the first page, `... 1/n` when they do not all fit, the tail `F1 keys`
+(`footer_tail`: `?` is the diff's backward search). The path stays
+whole while the keys keep `FOOTER_KEYS_MIN` columns; past that it is
+elided from the left with `fit_path` (file name kept whole). A message
+replaces path and keys; the `/` prompt replaces the whole row.
+`render::footer_parts` is the pure fit. Tests:
+`every_review_footer_is_one_row_of_its_tables_keys` (fails on a key
+not in the table), `a_narrow_footer_pages_the_keys_and_keeps_the_path`,
+`review_footer_snapshots` (`LIST_120`, `DIFF_120`).
 
 Modules: `model.rs` (section model, incl. the split layout),
 `diff.rs` (listing, fetching, `similar` diff, highlight pass, staging

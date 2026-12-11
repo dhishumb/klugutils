@@ -1418,57 +1418,58 @@ impl DbTab {
         self.focus == Pane::Detail && self.detail.is_some() && self.vector.is_none()
     }
 
-    /// The permanent key row under the panes: what the keys do from
-    /// the pane (or prompt) in front. While a prompt types, `?` is a
-    /// character, so it names `F1`.
-    pub(crate) fn footer(&self) -> &'static str {
-        if self.edit.is_some() {
-            return ":w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help";
-        }
-        if let Some(m) = &self.modal {
-            return match m {
-                Modal::DropTyped { .. } => "type the table's name  Enter drop  Esc cancel  F1 help",
-                _ => "y confirm  any other key cancels  F1 help",
-            };
-        }
-        if self.filter_input.is_some() {
-            return "type to filter keys  Enter first match  Backspace erase  Esc cancel  F1 help";
-        }
-        if self.detail.as_ref().is_some_and(|d| d.pane.typing()) {
-            return "type to search the value  Enter search  Esc cancel  F1 help";
-        }
-        match self.vector.as_ref().map(|v| v.mode) {
-            Some(VectorMode::Editing) => return "type a query  Enter search  Esc cancel  F1 help",
-            Some(VectorMode::Browsing) => {
-                return "j/k move  Enter open in Editor  M more  Esc close  ? help";
-            }
-            None => {}
-        }
-        let secret = self.detail.as_ref().and_then(DetailView::secret_state);
-        match (self.focus, secret) {
-            (Pane::Trees, _) => {
-                "j/k move  Enter open  D drop  C compact  / filter  v search  ? help"
-            }
-            (Pane::Entries, None) => {
-                "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
-            }
-            (Pane::Entries, Some(_)) => {
-                "j/k move  Enter open  r reveal  e edit  d delete  D drop  C compact  / filter  ? help"
-            }
-            (Pane::Detail, None) => {
-                "vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help"
-            }
-            (Pane::Detail, Some("revealed")) => {
-                "revealed  r mask  vim keys (read-only)  v/V y copy  / search  h back  F1 help"
-            }
-            (Pane::Detail, Some(_)) => {
-                "masked  r reveal  vim keys (read-only)  v/V y copy  / search  h back  F1 help"
-            }
-        }
+    /// The rows of the state's table ([`DbTab::here`]) the footer shows,
+    /// in the table's order: a row about masked rows (`r`) only while the
+    /// row in view is masked - and then first, the most useful key there.
+    pub(crate) fn footer_rows(&self) -> Vec<kludge_tab_api::HereKey> {
+        let masked = self
+            .detail
+            .as_ref()
+            .and_then(DetailView::secret_state)
+            .is_some();
+        let about_masked = |full: &str| full.contains("masked row");
+        let mut rows: Vec<kludge_tab_api::HereKey> = self
+            .here()
+            .keys
+            .iter()
+            .filter(|(_, _, full)| masked || !about_masked(full))
+            .copied()
+            .collect();
+        rows.sort_by_key(|(_, _, full)| !about_masked(full));
+        rows
     }
 
-    /// The focused pane / prompt's table (its Here section; the same
-    /// keys as [`DbTab::footer`], with full descriptions).
+    /// The footer's tail: `? keys`, or `F1 keys` while `?` is typed (a
+    /// prompt, the row editor) or searches back (the detail).
+    pub(crate) fn footer_tail(&self) -> kludge_tab_api::Hint {
+        kludge_tab_api::help_tail(!(self.captures_input() || self.detail_focused()))
+    }
+
+    /// The permanent key row under the panes, `width` wide: the state
+    /// (`masked` / `revealed` on a masked row's detail), then the keys of
+    /// the pane or prompt in front from its table ([`Self::footer_rows`],
+    /// `... 1/n` when they do not all fit, the tail last).
+    pub(crate) fn footer_line(&self, width: usize) -> String {
+        let state = match (self.focus, self.vector.is_none()) {
+            (Pane::Detail, true) if self.edit.is_none() && self.modal.is_none() => self
+                .detail
+                .as_ref()
+                .and_then(DetailView::secret_state)
+                .unwrap_or(""),
+            _ => "",
+        };
+        let lead = if state.is_empty() {
+            " ".to_string()
+        } else {
+            format!(" {state}  ")
+        };
+        let room = width.saturating_sub(lead.chars().count());
+        let keys = kludge_tab_api::table_line(&self.footer_rows(), room, &self.footer_tail());
+        format!("{lead}{}", keys.text)
+    }
+
+    /// The focused pane / prompt's table (its Here section, and the
+    /// footer's keys: [`DbTab::footer_line`]).
     fn here(&self) -> &'static HelpTable {
         if self.edit.is_some() {
             return &DB_EDIT;
@@ -1499,7 +1500,7 @@ impl DbTab {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let line = Line::from(Span::styled(
-            format!(" {}", self.footer()),
+            self.footer_line(usize::from(area.width)),
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(Paragraph::new(line), area);
@@ -2948,7 +2949,10 @@ mod write_tests {
             s.contains("at-SECRET-xyz") && s.contains("rt-SECRET-abc"),
             "{s}"
         );
-        assert!(s.contains(" revealed ") && s.contains("r mask"), "{s}");
+        assert!(
+            s.contains(" revealed ") && s.contains("r reveal / mask"),
+            "{s}"
+        );
         assert!(!format!("{:?}", t.last_status).contains("SECRET"));
         assert_chat_masked(&t);
         // `Y`: the whole revealed JSON, as it decodes.
@@ -3105,56 +3109,87 @@ mod write_tests {
         }
     }
 
-    /// The footer row names the keys from every pane and prompt, and
-    /// says `F1` (not `?`) while a prompt is typing.
+    /// The footer in the state `t` is in: one line at 60 / 80 / 120 /
+    /// 200 columns, every key on it a row of the state's table, `tail`
+    /// last; the 120-column line is what the screen draws.
+    fn check_footer(t: &mut DbTab, tail: &str) {
+        let table = t.here();
+        for w in [60usize, 80, 120, 200] {
+            let line = t.footer_line(w);
+            let ctx = format!("{} at {w}: {line:?}", table.here);
+            assert!(!line.contains('\n') && line.chars().count() <= w, "{ctx}");
+            assert!(line.ends_with(tail), "{ctx}");
+            let mut rest = format!("  {}  ", line.trim());
+            let mut rows: Vec<String> = table
+                .keys
+                .iter()
+                .map(|(k, s, _)| format!("  {k} {s}  "))
+                .collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.len()));
+            for r in rows {
+                while rest.contains(&r) {
+                    rest = rest.replacen(&r, "    ", 1);
+                }
+            }
+            let stray: Vec<&str> = rest
+                .split_whitespace()
+                .filter(|w| !matches!(*w, "?" | "F1" | "keys" | "..." | "masked" | "revealed"))
+                .filter(|w| {
+                    !w.split('/')
+                        .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                })
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "{ctx}: {stray:?} is not a row of {}",
+                table.title
+            );
+        }
+        let s = screen(t);
+        assert!(s.contains(t.footer_line(120).trim_end()), "{s}");
+    }
+
+    /// The footer row is the state's table (`?` keys, or `F1` while a
+    /// prompt is typing or the detail has `?`), one line at every width.
     #[test]
     fn the_footer_names_the_keys_per_pane() {
         let rt = rt();
         let kv = Arc::new(RecKv::with(&[("t", &["k1", "k2"])]));
         let mut t = tab(&rt, kv);
-        let s = screen(&mut t);
+        check_footer(&mut t, "? keys");
         assert!(
-            s.contains("j/k move  Enter open  D drop  C compact  / filter  v search  ? help"),
-            "{s}"
+            t.footer_line(200).starts_with(" j / k move"),
+            "{}",
+            t.footer_line(200)
         );
         key(&mut t, '\n');
         assert!(
             t.focus == Pane::Entries,
             "Enter on a table opens its entries"
         );
-        let s = screen(&mut t);
-        assert!(
-            s.contains(
-                "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
-            ),
-            "{s}"
-        );
+        check_footer(&mut t, "? keys");
+        assert!(!t.footer_line(200).contains("r reveal"), "not a masked row");
         key(&mut t, '\n');
         assert!(t.focus == Pane::Detail, "Enter on an entry: its detail");
-        assert!(
-            screen(&mut t).contains(
-                "vim keys (read-only)  v/V y copy  / search  Enter edit  h back  F1 help"
-            )
-        );
+        check_footer(&mut t, "F1 keys");
         key(&mut t, '\n');
         assert!(t.captures_input(), "the editor takes every key");
-        assert!(
-            screen(&mut t).contains(":w save  :wq save + close  :q close  :q! discard"),
-            "{}",
-            screen(&mut t)
-        );
+        check_footer(&mut t, "F1 keys");
         assert_eq!(t.help_here().title, "Here: editing a row");
         keys(&mut t, ":q\n");
         assert!(t.edit.is_none());
         key(&mut t, '/');
         assert!(t.captures_input(), "? is typed into the detail's search");
-        let s = screen(&mut t);
-        assert!(s.contains("Esc cancel  F1 help"), "{s}");
+        check_footer(&mut t, "F1 keys");
         key(&mut t, '\x1b');
         keys(&mut t, "hd");
-        assert!(screen(&mut t).contains("y confirm  any other key cancels  F1 help"));
+        assert!(t.modal.is_some());
+        check_footer(&mut t, "F1 keys");
         key(&mut t, 'n');
         assert!(t.modal.is_none());
+        key(&mut t, '/');
+        check_footer(&mut t, "F1 keys");
+        key(&mut t, '\x1b');
     }
 
     /// Every DB key is in the help sections, with a description.
@@ -3688,7 +3723,7 @@ const DB_DETAIL: HelpTable = HelpTable {
         ),
         (
             "r",
-            "reveal",
+            "reveal / mask",
             "On a masked row: reveal / mask its values again",
         ),
         (

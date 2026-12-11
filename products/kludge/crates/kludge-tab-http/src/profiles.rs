@@ -28,7 +28,7 @@
 //! follows unless pinned), `s` pins it as the HTTP profile only, `=`
 //! follows the app profile again, `l` / `Right` moves into the grid, `n`
 //! new, `Esc` back to Collections; `]` / `[` leave the sidebar like any
-//! area. A permanent footer (`PROFILES_FOOTER`) lists them. Grid keys
+//! area. A permanent one-line footer (`profiles_footer`) shows them. Grid keys
 //! are the shared grid's (`a`, `Enter`, `d`, `y`/`p`, `V`, `S`, `v`,
 //! `I`/`E`, `zc`/`zo`, `C`/`n`/`D`); `h` / `Left` / `Esc` go back to the
 //! list. Either focus: `w` saves the grid's edits (history kept by the
@@ -57,41 +57,25 @@ use ratatui::{
 
 use crate::{Env, HttpTab, Pane, StatusKind};
 
-/// The Profiles view's permanent key footer.
-pub(crate) const PROFILES_FOOTER: &str =
-    "Enter app profile  s http only  = follow app  n new  l edit  [ ] leave";
+/// The Profiles view's table for the focus it has: the list's
+/// (`help::PROFILES_LIST`) or the grid's (`help::PROFILES_GRID`).
+pub(crate) fn profiles_table(focus: ProfFocus) -> &'static kludge_tab_api::HelpTable {
+    match focus {
+        ProfFocus::List => &crate::help::PROFILES_LIST,
+        ProfFocus::Grid => &crate::help::PROFILES_GRID,
+    }
+}
 
-/// `text` in rows of at most `width` columns, broken at its two-space
-/// gaps (a lone item wider than `width` is cut).
-pub(crate) fn footer_lines(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut rows: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for item in text.split("  ") {
-        let need = if cur.is_empty() {
-            item.len()
-        } else {
-            cur.len() + 2 + item.len()
-        };
-        if need <= width || cur.is_empty() {
-            if !cur.is_empty() {
-                cur.push_str("  ");
-            }
-            cur.push_str(item);
-        } else {
-            rows.push(std::mem::take(&mut cur));
-            cur.push_str(item);
-        }
-    }
-    if !cur.is_empty() {
-        rows.push(cur);
-    }
-    for r in rows.iter_mut() {
-        if r.len() > width {
-            r.truncate(width);
-        }
-    }
-    rows
+/// The Profiles view's permanent key footer, one line `width` wide: the
+/// focused table's keys (`key short`, most used first), `... 1/n` when
+/// they do not all fit, `? keys` last.
+pub(crate) fn profiles_footer(focus: ProfFocus, width: usize) -> String {
+    kludge_tab_api::table_line(
+        profiles_table(focus).keys,
+        width,
+        &kludge_tab_api::help_tail(true),
+    )
+    .text
 }
 
 /// The sidebar's three views (`H` / `L` walk them).
@@ -813,21 +797,13 @@ impl HttpTab {
     /// The Profiles view inside the sidebar's border: the list, then the
     /// selected profile's grid.
     pub(crate) fn render_profiles(&mut self, frame: &mut Frame, area: Rect) {
-        // The permanent key footer: one line when the sidebar is wide
-        // enough, wrapped at its gaps otherwise.
-        let foot = footer_lines(PROFILES_FOOTER, area.width as usize);
-        let foot_h = (foot.len() as u16).min(area.height.saturating_sub(1));
+        // The permanent key footer: one line, from the focused table.
+        let foot = profiles_footer(self.prof_focus, area.width as usize);
+        let foot_h = 1u16.min(area.height.saturating_sub(1));
         let [area, foot_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(foot_h)]).areas(area);
         let dim = Style::default().fg(Color::DarkGray);
-        frame.render_widget(
-            Paragraph::new(
-                foot.into_iter()
-                    .map(|l| Line::styled(l, dim))
-                    .collect::<Vec<_>>(),
-            ),
-            foot_area,
-        );
+        frame.render_widget(Paragraph::new(Line::styled(foot, dim)), foot_area);
         if self.envs.is_empty() {
             let msg = if self.env_ready {
                 "(no profiles) | n creates one"

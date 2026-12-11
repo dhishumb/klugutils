@@ -1190,7 +1190,7 @@ mod tests {
         assert_eq!(candidates(&n, false, &w("ke")), ["keys"]);
         assert_eq!(
             candidates(&n, false, &w("keys split -")),
-            ["--tab", "-n", "--json"]
+            ["--tab", "-n", "--json", "--tsv"]
         );
         assert_eq!(candidates(&n, false, &w("keys -"))[0], "-");
         let tabs = candidates(&n, false, &w("keys split --tab "));

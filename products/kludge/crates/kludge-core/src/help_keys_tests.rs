@@ -118,7 +118,7 @@ fn entries_take_both_line_shapes_the_verbs_and_the_questions() {
     assert!(entry(&es, "kludge config bundle export <file|-> [--http]", "cli:").is_some());
     assert!(
         es.iter()
-            .any(|e| e.key.starts_with("kludge keys <query|->"))
+            .any(|e| e.key.starts_with("kludge keys [<query|->]"))
     );
     // The question index, on every entry of its section.
     let global: Vec<&KeyEntry> = es

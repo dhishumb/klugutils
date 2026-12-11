@@ -10475,6 +10475,10 @@ mod poll_tests {
         assert!(status(&t).unwrap().contains("pinned"), "{:?}", status(&t));
     }
 
+    /// The list's footer in a 40-column sidebar (a 160-column terminal):
+    /// one key a page, the tail kept.
+    const PROFILES_FOOTER_40: &str = "Enter app  ... 1/10  ? keys";
+
     /// The Profiles view's permanent footer, `n` (new), `l` (edit), `Esc`
     /// (back to Collections) and `]` / `[` (leave, like any area).
     #[test]
@@ -10484,29 +10488,43 @@ mod poll_tests {
         let rt = rt();
         let (mut t, _, _) = dev_tab(&rt);
         keys(&mut t, "E");
-        let s = screen(&mut t, 320, 40);
-        assert!(
-            s.contains("Enter app profile  s http only  = follow app  n new  l edit  [ ] leave"),
-            "one line when it fits: {s}"
-        );
-        // Narrow: wrapped at its gaps, every key still shown.
-        let s = screen(&mut t, 120, 40);
-        for part in [
-            "Enter app profile",
-            "s http only",
-            "= follow app",
-            "[ ] leave",
-        ] {
-            assert!(s.contains(part), "{part}: {s}");
+        // One line from the list's table at every width, `? keys` last,
+        // every key on it a row of the table; the screen draws it.
+        for focus in [ProfFocus::List, ProfFocus::Grid] {
+            let table = crate::profiles::profiles_table(focus);
+            for w in [30usize, 60, 80, 120, 200] {
+                let line = crate::profiles::profiles_footer(focus, w);
+                assert!(line.chars().count() <= w, "{w}: {line:?}");
+                assert!(line.ends_with("? keys"), "{w}: {line:?}");
+                let mut rest = format!("  {line}  ");
+                let mut rows: Vec<String> = table
+                    .keys
+                    .iter()
+                    .map(|(k, s, _)| format!("  {k} {s}  "))
+                    .collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.len()));
+                for r in rows {
+                    while rest.contains(&r) {
+                        rest = rest.replacen(&r, "    ", 1);
+                    }
+                }
+                let stray: Vec<&str> = rest
+                    .split_whitespace()
+                    .filter(|x| !matches!(*x, "?" | "keys" | "..."))
+                    .filter(|x| {
+                        !x.split('/')
+                            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                    })
+                    .collect();
+                assert!(stray.is_empty(), "{w}: {stray:?} not in {}", table.title);
+            }
         }
-        assert_eq!(
-            crate::profiles::footer_lines(crate::profiles::PROFILES_FOOTER, 30),
-            vec![
-                "Enter app profile  s http only",
-                "= follow app  n new  l edit",
-                "[ ] leave"
-            ]
-        );
+        let s = screen(&mut t, 320, 40);
+        assert!(s.contains("Enter app  s http-only  = follow  n new"), "{s}");
+        // Text snapshot: the list's footer in a 40-column sidebar.
+        let foot = crate::profiles::profiles_footer(ProfFocus::List, 40);
+        println!("{foot}");
+        assert_eq!(foot, PROFILES_FOOTER_40);
         // `l`: the grid; `Esc` there: the list; `Esc` again: Collections.
         keys(&mut t, "l");
         assert_eq!(t.prof_focus, ProfFocus::Grid);

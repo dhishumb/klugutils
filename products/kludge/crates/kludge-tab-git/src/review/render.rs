@@ -118,7 +118,7 @@ fn status_line(ui: &ReviewUi, width: u16) -> Line<'static> {
         usize::from(width),
         label.chars().count(),
         entry,
-        footer_hints(ui),
+        &footer_rows(ui),
     );
     let gap = usize::from(width)
         .saturating_sub(label.chars().count() + path.chars().count() + hints.chars().count());
@@ -130,77 +130,120 @@ fn status_line(ui: &ReviewUi, width: u16) -> Line<'static> {
     ])
 }
 
-/// The key-hint groups for the footer's right side, most useful first
-/// (the row drops them from the end when it is narrow).
-fn footer_hints(ui: &ReviewUi) -> &'static str {
-    if ui.visual_range().is_some() {
-        if ui.target == super::ReviewTarget::Conflicts {
-            return "-- VISUAL --  y copy  V / Esc cancel";
-        }
-        return "-- VISUAL --  y copy  s / u stage / unstage the lines  V / Esc cancel";
-    }
-    match ui.pending() {
-        Some('z') => "z: c collapse  o expand  a toggle  M all collapsed  R all expanded",
-        Some(']') => "]: f next file",
-        Some('r') => "r: o ours  t theirs  b both (ours then theirs)  u undo (markers back)",
-        _ if ui.focus == Focus::List && ui.target == super::ReviewTarget::Conflicts => {
-            "j/k file  Enter/l open  r o/t/b resolve the file  r u undo  s mark resolved  R reload  q close"
-        }
-        _ if ui.target == super::ReviewTarget::Conflicts => {
-            "j/k  J/K hunk  r o/t/b ours / theirs / both  r u undo  s mark resolved  o open  t split  R reload  q close"
-        }
-        Some('[') => "[: f previous file",
-        _ if ui.focus == Focus::List && ui.pr().is_some() => {
-            "j/k file  Enter/l open  v viewed  A/R/C submit review  q close"
-        }
-        _ if ui.focus == Focus::List && ui.pr_create.is_some() => {
-            "j/k file  Enter/l open  p write the PR  v viewed  c collapse  q close"
-        }
-        _ if ui.pr_create.is_some() && ui.doc.split() => {
-            "j/k  J/K hunk  ]f/[f file  p write the PR  zc/zo fold  x context  m viewed  o open  v/V y copy  / search  h/l scroll  t unified  q close"
-        }
-        _ if ui.pr_create.is_some() => {
-            "j/k w/b/e  J/K hunk  ]f/[f file  p write the PR  zc/zo fold  x more context  m viewed  o open  v/V y copy  / search  t split  h list  q close"
-        }
-        _ if ui.focus == Focus::List && ui.target.worktree_staged().is_some() => {
-            "j/k file  Enter/l open  s/u stage file  +/U stage all  v viewed  c collapse  q close"
-        }
-        _ if ui.focus == Focus::List => "j/k file  Enter/l open  v viewed  c collapse  q close",
-        _ if ui.pr().is_some() => {
-            "j/k  J/K hunk  ]f/[f file  c comment  s suggest  V select  d drop draft  A/R/C approve / request changes / comment  o open  t split  q close"
-        }
-        _ if ui.doc.split() => {
-            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  m viewed  o open  s/u stage  +/U all  v/V y copy  / search  h/l scroll  t unified  q close"
-        }
-        _ => {
-            "j/k w/b/e  J/K hunk  ]f/[f file  zc/zo fold  x more context  m viewed  o open  s/u stage  +/U all  v/V y copy  / search  t split  h list  q close"
-        }
+/// The footer's tail: `F1 keys` - `?` is the diff's backward search.
+pub(crate) fn footer_tail() -> kludge_tab_api::Hint {
+    kludge_tab_api::help_tail(false)
+}
+
+/// The rows of the review's table ([`crate::help::review_table`]) the
+/// footer shows, in the table's order (most useful first), each key
+/// without its `(PR review)`-style qualifier: the rows that apply to this
+/// review; with a chord pending, the table's rows of that chord (`zc /
+/// zo / za`, `] f / [ f`, `r o / r t / r b`); with a `v` / `V` selection
+/// the rows that act on it. No key is written here.
+pub(crate) fn footer_rows(ui: &ReviewUi) -> Vec<kludge_tab_api::HereKey> {
+    let table = crate::help::review_table(ui);
+    let applies = |row: &kludge_tab_api::HereKey| footer_row_applies(ui, row);
+    let pick: Vec<kludge_tab_api::HereKey> = if let Some(p) = ui.pending() {
+        table
+            .keys
+            .iter()
+            .filter(|row| {
+                row.0
+                    .split([',', '/'])
+                    .map(str::trim)
+                    .any(|t| t.chars().count() > 1 && t.starts_with(p))
+            })
+            .filter(|row| applies(row))
+            .copied()
+            .collect()
+    } else if ui.visual_range().is_some() {
+        table
+            .keys
+            .iter()
+            .filter(|row| row.2.to_lowercase().contains("select"))
+            .filter(|row| applies(row))
+            .copied()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rows: Vec<kludge_tab_api::HereKey> = if pick.is_empty() {
+        table
+            .keys
+            .iter()
+            .filter(|row| applies(row))
+            .copied()
+            .collect()
+    } else {
+        pick
+    };
+    rows.into_iter()
+        .map(|(k, short, full)| (unqualified(k), short, full))
+        .collect()
+}
+
+/// A row's key without a trailing `(PR review)` / `(new PR)` / `(split)`
+/// / `(column 0)` qualifier.
+fn unqualified(key: &'static str) -> &'static str {
+    match key.rfind(" (") {
+        Some(i) if key.ends_with(')') => &key[..i],
+        _ => key,
     }
 }
 
-/// The footer's path and right-aligned hints for a row `width` wide
-/// whose first `lead` columns are taken: the entry's full path (`old ->
-/// new` for a rename) and as many hint groups (split at two spaces) as
-/// fit behind it, dropped from the right; once none fit, the path is
-/// elided from the left with [`fit_path`], the file name kept whole.
+/// Whether `row` means something in this review: a `(PR review)` row in
+/// a PR's review only, `(new PR)` in a PR-to-be's, `(split)` while split,
+/// a staging / discard row in a work-tree review only.
+fn footer_row_applies(ui: &ReviewUi, row: &kludge_tab_api::HereKey) -> bool {
+    let (key, _, full) = row;
+    if key.ends_with("(PR review)") {
+        return ui.pr().is_some();
+    }
+    if key.ends_with("(new PR)") {
+        return ui.pr_create.is_some();
+    }
+    if key.ends_with("(split)") {
+        return ui.split_active();
+    }
+    if full.contains("work-tree reviews") || full.contains("the unstaged review") {
+        return ui.target.worktree_staged().is_some();
+    }
+    true
+}
+
+/// Columns the keys keep beside a long path: the tail and a page marker.
+const FOOTER_KEYS_MIN: usize = 18;
+
+/// The footer's path and right-aligned keys for a row `width` wide whose
+/// first `lead` columns are taken: the entry's full path (`old -> new`
+/// for a rename) and `rows` laid out by [`kludge_tab_api::table_line`] in
+/// what is left (`... 1/n` when they do not all fit, `F1 keys` last).
+/// The path stays whole while the keys keep [`FOOTER_KEYS_MIN`]
+/// columns; past that it is elided from the left with [`fit_path`], the
+/// file name kept whole.
 fn footer_parts(
     width: usize,
     lead: usize,
     entry: Option<&super::model::FileEntry>,
-    hints: &str,
+    rows: &[kludge_tab_api::HereKey],
 ) -> (String, String) {
     let room = width.saturating_sub(lead);
+    let tail = footer_tail();
     let full = entry.map_or(String::new(), |e| shown_path(e, usize::MAX));
-    let mut groups: Vec<&str> = hints.split("  ").collect();
-    while !groups.is_empty() {
-        let right = format!("{} ", groups.join("  "));
-        if full.chars().count() + 2 + right.chars().count() <= room {
-            return (full, right);
-        }
-        groups.pop();
-    }
-    let path = entry.map_or(String::new(), |e| shown_path(e, room.saturating_sub(1)));
-    (path, String::new())
+    let all = kludge_tab_api::table_line(rows, usize::MAX / 2, &tail);
+    let all_w = all.text.chars().count();
+    let keys_min = all_w.min(FOOTER_KEYS_MIN);
+    let path = if full.chars().count() + 2 + keys_min <= room {
+        full
+    } else {
+        entry.map_or(String::new(), |e| {
+            shown_path(e, room.saturating_sub(keys_min + 2))
+        })
+    };
+    let keys_room = room.saturating_sub(path.chars().count() + 2);
+    let keys = kludge_tab_api::table_line(rows, keys_room, &tail).text;
+    (path, keys)
 }
 
 /// `e`'s path within `room` chars: `old -> new` for a rename when it
@@ -1456,8 +1499,8 @@ mod tests {
             "{foot}"
         );
         assert!(
-            foot.trim_end().ends_with("q close"),
-            "hints on the right: {foot}"
+            foot.trim_end().ends_with("F1 keys"),
+            "keys on the right: {foot}"
         );
         press(&mut ui, 'j');
         let foot = row(&buf_of(&mut ui), 29);
@@ -1484,25 +1527,170 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_footer_drops_hints_before_the_path() {
+    fn a_narrow_footer_pages_the_keys_and_keeps_the_path() {
         let path = "crates/kludge-tab-git/src/review/render.rs";
         let mut ui = footer_review(&[(None, path)]);
         press(&mut ui, 'h');
-        // 64 cols: the whole path and the first hint group fit.
-        let foot = row(&draw(&mut ui, 64, 30), 29);
+        // 120 cols: the whole path, then the first keys and the tail.
+        let foot = row(&draw(&mut ui, 120, 30), 29);
         assert!(foot.contains(path), "{foot}");
-        assert!(foot.trim_end().ends_with("j/k file"), "{foot}");
-        assert!(!foot.contains("Enter/l"), "{foot}");
-        // 60 cols: every hint goes before the path gives up a character.
+        assert!(foot.contains("j / k / Down / Up move"), "{foot}");
+        assert!(foot.contains("... 1/"), "{foot}");
+        assert!(foot.trim_end().ends_with("F1 keys"), "{foot}");
+        // 80 cols: the path still whole, the keys down to the tail.
+        let foot = row(&draw(&mut ui, 80, 30), 29);
+        assert!(foot.contains(path), "{foot}");
+        assert!(foot.trim_end().ends_with("F1 keys"), "{foot}");
+        // 60 / 40 cols: the path loses directories (never the name) so
+        // the tail keeps its place.
         let foot = row(&draw(&mut ui, 60, 30), 29);
-        assert_eq!(foot.trim_end(), format!(" unified | {path}"), "{foot}");
-        // 40 cols: no hint fits; the path loses directories, never the name.
+        assert!(foot.contains("/review/render.rs"), "{foot}");
+        assert!(foot.trim_end().ends_with("F1 keys"), "{foot}");
         let foot = row(&draw(&mut ui, 40, 30), 29);
-        assert_eq!(
-            foot.trim_end(),
-            " unified | .../src/review/render.rs",
-            "{foot}"
-        );
-        assert!(!foot.contains("j/k"), "{foot}");
+        assert!(foot.contains(" render.rs "), "{foot}");
+        assert!(foot.trim_end().ends_with("F1 keys"), "{foot}");
     }
+
+    /// Takes every row of `table` (`key short`), the page marker and the
+    /// tail out of `keys`; what is left was not from the table.
+    fn not_from_the_table(keys: &str, table: &kludge_tab_api::HelpTable) -> String {
+        let mut rest = format!("  {keys}  ");
+        let mut rows: Vec<String> = table
+            .keys
+            .iter()
+            .map(|(k, s, _)| format!("  {} {s}  ", unqualified(k)))
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.len()));
+        for r in rows {
+            while rest.contains(&r) {
+                rest = rest.replacen(&r, "    ", 1);
+            }
+        }
+        let words: Vec<&str> = rest
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "F1" | "keys" | "..."))
+            .filter(|w| {
+                !w.split('/')
+                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            })
+            .collect();
+        words.join(" ")
+    }
+
+    /// Every review state's footer at 60 / 80 / 120 / 200 columns is one
+    /// row: the state text, keys that are all rows of the state's
+    /// `HelpTable` (`help::review_table`), `F1 keys` last.
+    #[test]
+    fn every_review_footer_is_one_row_of_its_tables_keys() {
+        type Setup = fn(&mut ReviewUi);
+        let states: &[(&str, Setup)] = &[
+            ("list", |ui| press(ui, 'h')),
+            ("diff", |_| {}),
+            ("pending z", |ui| press(ui, 'z')),
+            ("pending ]", |ui| press(ui, ']')),
+            ("pending [", |ui| press(ui, '[')),
+            ("visual", |ui| press(ui, 'V')),
+            ("worktree list", |ui| {
+                ui.target = ReviewTarget::Worktree { staged: false };
+                press(ui, 'h');
+            }),
+            ("worktree diff", |ui| {
+                ui.target = ReviewTarget::Worktree { staged: false }
+            }),
+            ("worktree visual", |ui| {
+                ui.target = ReviewTarget::Worktree { staged: false };
+                press(ui, 'V');
+            }),
+            ("pr list", |ui| {
+                ui.target = pr_target();
+                press(ui, 'h');
+            }),
+            ("pr diff", |ui| ui.target = pr_target()),
+            ("pr create", |ui| ui.pr_create = Some(pr_create())),
+            ("split", |ui| ui.split = true),
+            ("conflicts list", |ui| {
+                ui.target = ReviewTarget::Conflicts;
+                press(ui, 'h');
+            }),
+            ("conflicts diff", |ui| ui.target = ReviewTarget::Conflicts),
+            ("conflicts r", |ui| {
+                ui.target = ReviewTarget::Conflicts;
+                press(ui, 'r');
+            }),
+        ];
+        for (name, setup) in states {
+            for w in [60u16, 80, 120, 200] {
+                let mut ui = footer_review(&[
+                    (None, "crates/kludge-tab-git/src/review/render.rs"),
+                    (None, "b.rs"),
+                ]);
+                setup(&mut ui);
+                let buf = draw(&mut ui, w, 30);
+                let foot = row(&buf, 29);
+                let ctx = format!("{name} at {w}: {foot:?}");
+                assert_eq!(foot.chars().count(), usize::from(w), "{ctx}");
+                assert!(foot.trim_end().ends_with("F1 keys"), "{ctx}");
+                // The keys are what follows the path.
+                let label = format!(" {} | ", ui.layout_label());
+                let after = foot[label.len()..].trim_end();
+                let keys = match after.find("  ") {
+                    Some(i) => after[i..].trim(),
+                    None => after,
+                };
+                let table = crate::help::review_table(&ui);
+                let stray = not_from_the_table(keys, table);
+                assert!(
+                    stray.is_empty(),
+                    "{ctx}: `{stray}` is not a row of {}",
+                    table.title
+                );
+                // No row that does not apply here is shown.
+                if !name.starts_with("worktree") {
+                    assert!(!keys.contains("stage"), "{ctx}");
+                }
+                if !name.starts_with("pr") {
+                    assert!(!keys.contains("submit review"), "{ctx}");
+                }
+            }
+        }
+    }
+
+    fn pr_target() -> ReviewTarget {
+        ReviewTarget::Range {
+            base: "a".into(),
+            head: "b".into(),
+            pr: Some(crate::review::PrRef {
+                number: 7,
+                base_ref: "main".into(),
+                head_oid: "b".into(),
+            }),
+        }
+    }
+
+    fn pr_create() -> crate::review::PrCreate {
+        crate::review::PrCreate {
+            base_branch: "main".into(),
+            base_ref: "origin/main".into(),
+            head_branch: "feature".into(),
+            merge_base: "a".into(),
+            head_sha: "b".into(),
+            commits: vec!["abc1234 first".into()],
+        }
+    }
+
+    /// Text snapshots: the commit review's footer in the list and the
+    /// diff at 120 columns.
+    #[test]
+    fn review_footer_snapshots() {
+        let mut ui = footer_review(&[(None, "src/a.rs"), (None, "src/deep/b.rs")]);
+        let diff = row(&draw(&mut ui, 120, 30), 29);
+        press(&mut ui, 'h');
+        let list = row(&draw(&mut ui, 120, 30), 29);
+        println!("{list}\n{diff}");
+        assert_eq!(list.trim_end(), LIST_120);
+        assert_eq!(diff.trim_end(), DIFF_120);
+    }
+
+    const LIST_120: &str = " unified | src/a.rs                                j / k / Down / Up move  Enter / l / Right open file  ... 1/3  F1 keys";
+    const DIFF_120: &str = " unified | src/a.rs             j / k move  J / K next / previous hunk  ] f / [ f next / previous file  ... 1/6  F1 keys";
 }

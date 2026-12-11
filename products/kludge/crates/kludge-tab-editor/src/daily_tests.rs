@@ -868,6 +868,50 @@ fn the_double_leader_is_the_tab_group() {
     ));
 }
 
+/// `Backspace` (asked by the shell through `Tab::which_key_back`) takes a
+/// leader group back to the leader's level, and the leader's level out;
+/// the text is never touched, and the chords still work after it.
+#[test]
+fn backspace_walks_the_leader_back_one_level() {
+    let mut f = fixture("wk-back", None);
+    let a = f.dir.join("a.txt");
+    fs::write(&a, "one two\n").unwrap();
+    f.tab.open_path(&a);
+    for group in ["w", "d", "t", "r", "m", "g", " "] {
+        keys(&mut f.tab, " ");
+        keys(&mut f.tab, group);
+        let deep = f.tab.which_key().expect("a group pending").level;
+        assert_ne!(deep, "leader", "{group:?}");
+        assert!(f.tab.which_key_back(), "{group:?}");
+        assert_eq!(
+            f.tab.which_key().map(|s| s.level).as_deref(),
+            Some("leader"),
+            "{group:?}"
+        );
+        assert!(f.tab.which_key_back());
+        assert!(
+            f.tab.which_key().is_none(),
+            "{group:?}: the top level cancels"
+        );
+        assert!(!f.tab.which_key_back(), "nothing pending: not ours");
+    }
+    // Back, then a chord of the leader's level still acts.
+    keys(&mut f.tab, " w");
+    assert!(f.tab.which_key_back());
+    keys(&mut f.tab, " ");
+    assert_eq!(
+        f.tab.which_key().map(|s| s.level).as_deref(),
+        Some("leader/leader")
+    );
+    key(&mut f.tab, KeyCode::Char('g'));
+    assert!(matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == "git"));
+    assert!(f.tab.active_buffer().unwrap().text().starts_with("one two"));
+    // The buffer's own `z` level is not the leader's.
+    keys(&mut f.tab, "z");
+    assert_eq!(f.tab.which_key().map(|s| s.level).as_deref(), Some("z"));
+    assert!(!f.tab.which_key_back());
+}
+
 fn stop() -> DapEvent {
     DapEvent::Stopped {
         reason: StoppedReason::Breakpoint,

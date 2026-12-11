@@ -191,12 +191,10 @@ impl ProfilePicker {
         }
     }
 
-    /// The footer: the keys.
-    pub fn footer(&self) -> &'static str {
-        match self.purpose {
-            PickFor::App => "Enter set app profile  Esc cancel",
-            PickFor::Pin(_) => "Enter pin  Esc cancel",
-        }
+    /// The footer: one line at most `width` wide from the picker's table
+    /// (`global_help::PROFILE_PICKER`), `? keys` last.
+    pub fn footer(&self, width: usize) -> String {
+        crate::global_help::overlay_footer(&crate::global_help::PROFILE_PICKER, width)
     }
 
     /// Draw centred over `area`, cleared through `overlay::clear`.
@@ -205,7 +203,10 @@ impl ProfilePicker {
         let longest = rows
             .iter()
             .map(|r| r.chars().count())
-            .chain([self.footer().len(), self.title().len()])
+            .chain([
+                crate::global_help::overlay_footer_room(&crate::global_help::PROFILE_PICKER, 60),
+                self.title().len(),
+            ])
             .max()
             .unwrap_or(10);
         let w = (longest as u16 + 4).max(28).min(area.width);
@@ -249,7 +250,7 @@ impl ProfilePicker {
             lines.push(Line::raw(""));
         }
         lines.push(Line::styled(
-            self.footer(),
+            self.footer(inner.width as usize),
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(Paragraph::new(lines), inner);
@@ -287,7 +288,18 @@ mod tests {
         assert_eq!(p.title(), " app profile ");
         let pin = ProfilePicker::with_names(PickFor::Pin("HTTP"), "dev", names());
         assert_eq!(pin.title(), " http profile ");
-        assert_eq!(pin.footer(), "Enter pin  Esc cancel");
+        // The footer is the table's, one line at any width, `? keys` last.
+        assert_eq!(
+            pin.footer(60),
+            "Enter use it  Esc / q cancel  ... 1/3  ? keys"
+        );
+        for w in [20, 40, 60, 80, 200] {
+            let f = pin.footer(w);
+            assert!(
+                f.chars().count() <= w && f.ends_with("? keys"),
+                "{w}: {f:?}"
+            );
+        }
     }
 
     #[test]

@@ -67,6 +67,10 @@ kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = tr
 # data/kludge`) - klugutils' shared crate, one copy of the rules every
 # product follows. libc and sha2 only.
 klug-paths = { path = "../../../../shared/klug-paths" }
+# 8.16: `kludge keys --json|--tsv` in the klugutils shared schema
+# (`Help::to_json` / `to_tsv`), so Pluck reads every product's keys the
+# same way. No dependencies of its own.
+klug-help = { path = "../../../../shared/klug-help" }
 
 # External
 color-eyre = "0.6.3"

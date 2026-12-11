@@ -20,8 +20,8 @@ use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{
-    Attachment, GlobalChord, HelpSection, Leader, LeaderOutcome, SearchMode, SessionCtx, Tab, TabAction, TabRole, TabSpec, WhichKeySheet, WkLayout, WkOp,
-    WK_COL_GAP, which_key_layout, wk_transition,
+    Attachment, GlobalChord, HelpSection, Leader, LeaderOutcome, SearchMode, SessionCtx, Tab, TabAction, TabRole, TabSpec, WhichKeySheet, WkOp,
+    wk_transition,
 };
 use kludge_tab_api::which_key_rows;
 use kludge_tab_api::{GLOBAL_LEADER_TREE, TAB_GROUP_EXTRA, TAB_LEADER_TREE};
@@ -161,6 +161,12 @@ pub struct App {
     /// because an input-capturing tab's chord state is otherwise
     /// invisible from here.
     which_key: WhichKey,
+    /// The page of the sheet's one line on screen (`Right` / `Left` while
+    /// it is up and paged); back to 0 whenever the level changes.
+    which_key_page: usize,
+    /// The width the sheet was last drawn at: `Right` / `Left` page only
+    /// when that line has more than one page.
+    which_key_width: std::cell::Cell<u16>,
     /// The workspace search modal. `Some` while open; per session, like
     /// every other overlay — results answer "for whom?".
     search: Option<SearchModal>,
@@ -1074,6 +1080,8 @@ impl App {
             which_key: WhichKey::new(Duration::from_millis(
                 config.editor.which_key_delay_ms,
             )),
+            which_key_page: 0,
+            which_key_width: std::cell::Cell::new(0),
             ctx,
             search: None,
             profile_picker: None,
@@ -1938,6 +1946,12 @@ impl App {
     /// A key while the session switcher is up: it owns every key.
     fn handle_switch_key(&mut self, key: crossterm::event::KeyEvent) {
         let Some(sw) = self.session_switch.as_mut() else { return };
+        // `?` / F1: the help over the switcher (its footer's tail), not
+        // while `d` waits for its `y`.
+        if sw.confirm_end.is_none() && overlay_help_key(key) {
+            self.open_help();
+            return;
+        }
         match sw.handle_key(key, self.ctx.cwd(), self.ctx.shell()) {
             SwitchOutcome::Consumed => {}
             SwitchOutcome::Close => self.session_switch = None,
@@ -2106,6 +2120,11 @@ impl App {
 
     /// A key while the profile picker is up: it owns every key.
     fn handle_picker_key(&mut self, key: crossterm::event::KeyEvent) {
+        if self.profile_picker.is_some() && overlay_help_key(key) {
+            // `?` / F1: the help over the picker (its footer's tail).
+            self.open_help();
+            return;
+        }
         let Some(p) = self.profile_picker.as_mut() else {
             return;
         };
@@ -2376,29 +2395,77 @@ impl App {
         }
     }
 
-    /// The which-key sheet, when one is up. `body` is the tab-body
-    /// chunk; the sheet takes its bottom `1 + rows` rows.
+    /// The which-key sheet, when one is up: ONE line over the bottom row
+    /// of `body` (the tab-body chunk) - the level's title, every key of
+    /// the level as `key desc` (`+group` for a deeper level), paged with
+    /// `... n/m` (`Right` / `Left`), `? keys` / `F1 keys` at the end. The
+    /// tab and the profile are on the status row below it.
     fn render_which_key(&self, frame: &mut Frame, body: Rect) {
         if !self.which_key.visible() || body.height == 0 || body.width == 0 {
             return;
         }
-        let Some(mut sheet) = self.which_key_sheet() else { return };
-        // The tab and the profile, which the top bar used to carry.
-        sheet.title = format!("{}  [{}]", sheet.title, self.where_label());
-        let max_rows = (body.height / 2).max(1) as usize;
-        let layout = which_key_layout(&sheet.entries, body.width, max_rows);
-        let h = ((1 + layout.nrows) as u16).min(body.height);
+        let Some(sheet) = self.which_key_sheet() else {
+            return;
+        };
+        self.which_key_width.set(body.width);
         let rect = Rect {
             x: body.x,
-            y: body.y + body.height - h,
+            y: body.y + body.height - 1,
             width: body.width,
-            height: h,
+            height: 1,
         };
         kludge_tab_api::overlay::clear(frame, rect);
         frame.render_widget(
-            Paragraph::new(which_key_lines(&sheet, &layout, rect.width)),
+            Paragraph::new(which_key_line(
+                &sheet,
+                rect.width as usize,
+                self.which_key_page,
+            )),
             rect,
         );
+    }
+
+    /// `Right` / `Left` while the sheet is on screen and its line is
+    /// paged: the next / previous page. Anything else, or a sheet of one
+    /// page, is not the pager's (the key goes on as before).
+    fn which_key_page_key(&mut self, key: &crossterm::event::KeyEvent) -> bool {
+        if !self.which_key.visible() || !key.modifiers.is_empty() {
+            return false;
+        }
+        let forward = match key.code {
+            c if c == kludge_tab_api::PAGE_NEXT => true,
+            c if c == kludge_tab_api::PAGE_PREV => false,
+            _ => return false,
+        };
+        let Some(sheet) = self.which_key_sheet() else {
+            return false;
+        };
+        let pages = kludge_tab_api::sheet_pages(&sheet, self.which_key_width.get() as usize);
+        if pages < 2 {
+            return false;
+        }
+        let page = self.which_key_page % pages;
+        self.which_key_page = if forward {
+            (page + 1) % pages
+        } else {
+            (page + pages - 1) % pages
+        };
+        true
+    }
+
+    /// `Backspace` while the active tab's own level is pending (the
+    /// shell's leader is not): the tab goes back one level
+    /// (`Tab::which_key_back`; the editor's leader groups). A tab that
+    /// says no gets the key as before.
+    fn which_key_back_key(&mut self, key: &crossterm::event::KeyEvent) -> bool {
+        if key.code != kludge_tab_api::BACK_KEY
+            || !key.modifiers.is_empty()
+            || self.leader.is_pending()
+            || self.tabs[self.active].which_key().is_none()
+        {
+            return false;
+        }
+        self.tabs[self.active].which_key_back()
     }
 
     /// The quit confirm, when armed: one cleared row at the bottom of
@@ -2648,6 +2715,10 @@ impl App {
         self.handle_event_inner(evt);
         self.normalize_focus();
         let after = self.which_key_pending();
+        if before.as_deref() != after.as_ref().map(|s| s.level.as_str()) {
+            // A new level (or none) starts on its first page.
+            self.which_key_page = 0;
+        }
         match wk_transition(before.as_deref(), after.as_ref()) {
             WkOp::Clear => self.which_key.clear(),
             WkOp::Arm => self.which_key.arm(Instant::now()),
@@ -2743,6 +2814,14 @@ impl App {
                 || tabs[active].chat_context(),
                 &mut self.chat_view,
             );
+            return;
+        }
+
+        // A pending chord's own keys, ahead of every chord owner: `Right`
+        // / `Left` page the sheet on screen, `Backspace` takes a tab's
+        // level back one (the shell's leader does it in `Leader::feed`).
+        // Neither is a chord at any level of any tree.
+        if self.which_key_page_key(key) || self.which_key_back_key(key) {
             return;
         }
 
@@ -3431,56 +3510,58 @@ fn fit(s: &str, w: usize) -> String {
     out
 }
 
-/// The sheet's text: a header (title left, way-out right) and the body
-/// cells, filled top to bottom then left to right so the alphabet reads
-/// down a column. Pure so the packing can be tested without a terminal.
-fn which_key_lines(sheet: &WhichKeySheet, layout: &WkLayout, width: u16) -> Vec<Line<'static>> {
-    let width = width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(1 + layout.nrows);
-
-    // ---- header: title (accent, bold) … footer (dim, right-aligned).
-    let footer: String = sheet.footer.chars().take(width).collect();
-    let foot_w = footer.chars().count();
-    let title_room = width.saturating_sub(foot_w + 2);
-    let title: String = if sheet.title.chars().count() > title_room {
-        fit(&sheet.title, title_room)
-    } else {
-        sheet.title.clone()
-    };
-    let gap = width.saturating_sub(title.chars().count() + foot_w);
-    lines.push(Line::from(vec![
-        Span::styled(title, Style::default().fg(Color::Cyan).bold()),
-        Span::raw(" ".repeat(gap)),
-        Span::styled(footer, Style::default().fg(Color::DarkGray)),
-    ]));
-
-    // ---- body: entry `i` sits at column `i / nrows`, row `i % nrows`.
-    for row in 0..layout.nrows {
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(layout.ncols * 4);
-        for col in 0..layout.ncols {
-            let Some(entry) = sheet.entries.get(col * layout.nrows + row) else {
-                continue;
-            };
-            // Keys are right-aligned to the widest key in the level.
-            let n = entry.key.chars().count();
-            let key = if n >= layout.key_w {
-                fit(&entry.key, layout.key_w)
-            } else {
-                format!("{}{}", " ".repeat(layout.key_w - n), entry.key)
-            };
-            spans.push(Span::styled(key, Style::default().fg(Color::Cyan)));
-            spans.push(Span::styled(" - ", Style::default().fg(Color::DarkGray)));
-            let desc_style = if entry.prefix {
+/// The sheet as one styled line `width` wide (`kludge_tab_api::
+/// sheet_line`): the title (accent, bold), then each entry's key (cyan)
+/// and description (magenta for a `+group`), the page marker and the tail
+/// (dim) flush right. Pure, so the line can be tested without a terminal.
+fn which_key_line(sheet: &WhichKeySheet, width: usize, page: usize) -> Line<'static> {
+    let laid = kludge_tab_api::sheet_line(sheet, width, page);
+    let sep = "  ";
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if !laid.title.is_empty() {
+        spans.push(Span::styled(
+            laid.title.clone(),
+            Style::default().fg(Color::Cyan).bold(),
+        ));
+        spans.push(Span::raw(sep));
+    }
+    for (n, &i) in laid.line.shown.iter().enumerate() {
+        if n > 0 {
+            spans.push(Span::raw(sep));
+        }
+        let e = &laid.entries[i];
+        spans.push(Span::styled(
+            e.key.clone(),
+            Style::default().fg(Color::Cyan),
+        ));
+        let word = &laid.words[i];
+        if !word.is_empty() {
+            let style = if e.prefix {
                 Style::default().fg(Color::Magenta)
             } else {
                 Style::default()
             };
-            spans.push(Span::styled(fit(&entry.desc, layout.desc_w), desc_style));
-            spans.push(Span::raw(" ".repeat(WK_COL_GAP)));
+            spans.push(Span::styled(format!(" {word}"), style));
         }
-        lines.push(Line::from(spans));
     }
-    lines
+    // The rest of the line's text (the marker and the tail) after the
+    // entries, flush right.
+    let head: Vec<String> = laid
+        .line
+        .shown
+        .iter()
+        .map(|&i| kludge_tab_api::Hint::new(&laid.entries[i].key, &laid.words[i]).text())
+        .collect();
+    let head = head.join(sep);
+    let rest = laid.line.text[head.len()..].trim_start().to_string();
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let rest_w = rest.chars().count();
+    let gap = width.saturating_sub(used + rest_w);
+    if rest_w > 0 && used + gap + rest_w <= width {
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(rest, Style::default().fg(Color::DarkGray)));
+    }
+    Line::from(spans)
 }
 
 /// Static keymap reference shown in the `?` overlay. Pulled out of `App`
@@ -3619,6 +3700,14 @@ fn status_row_text(
 }
 
 /// Look `code` + `modifiers` up in [`GLOBAL_KEYS`] (exact match).
+/// `?` or `F1` with no Ctrl / Alt: the help, in an overlay that types
+/// nothing (the profile picker, the session switcher).
+fn overlay_help_key(key: crossterm::event::KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('?') | KeyCode::F(1))
+}
+
 fn global_key(code: KeyCode, modifiers: KeyModifiers) -> Option<GlobalKey> {
     GLOBAL_KEYS
         .iter()
@@ -3943,75 +4032,63 @@ mod which_key_tests {
         assert_eq!(kludge_tab_api::leader_label(','), ",");
     }
 
+    fn text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|sp| sp.content.as_ref()).collect()
+    }
+
     #[test]
-    fn body_cells_are_filled_column_major() {
+    fn the_sheet_is_one_line_with_the_tail_flush_right() {
         let s = sheet(vec![
             ("a", "one", false),
             ("b", "two", false),
-            ("c", "three", false),
-            ("d", "four", false),
+            ("D", "+debug", true),
+            ("?", "keybinding help", false),
         ]);
-        let layout = WkLayout {
-            key_w: 1,
-            desc_w: 5,
-            ncols: 2,
-            nrows: 2,
+        let line = which_key_line(&s, 60, 0);
+        let t = text(&line);
+        assert_eq!(t.chars().count(), 60, "{t:?}");
+        assert!(t.starts_with("Space  a one  b two  D +debug"), "{t:?}");
+        assert!(t.ends_with("? keys"), "{t:?}");
+        // The group's word is in the prefix colour, an action's is not.
+        let span = |s: &str| {
+            line.spans
+                .iter()
+                .find(|sp| sp.content == s)
+                .unwrap()
+                .clone()
         };
-        let lines = which_key_lines(&s, &layout, 40);
-        assert_eq!(lines.len(), 3, "header + 2 rows");
-        let row = |i: usize| -> String { lines[i].spans.iter().map(|sp| sp.content.as_ref()).collect() };
-        // Top to bottom then left to right: a/b down column one, c/d down
-        // column two.
-        assert_eq!(row(1), "a - one    c - three  ");
-        assert_eq!(row(2), "b - two    d - four   ");
+        assert_eq!(span(" +debug").style.fg, Some(Color::Magenta));
+        assert_ne!(span(" one").style.fg, Some(Color::Magenta));
+        assert_eq!(span("Space").style.fg, Some(Color::Cyan));
     }
 
     #[test]
-    fn prefix_rows_are_drawn_in_the_prefix_colour() {
-        let s = sheet(vec![("D", "+debug", true), ("c", "chat", false)]);
-        let layout = WkLayout {
-            key_w: 1,
-            desc_w: 6,
-            ncols: 1,
-            nrows: 2,
-        };
-        let lines = which_key_lines(&s, &layout, 40);
-        assert_eq!(lines[1].spans[2].style.fg, Some(Color::Magenta));
-        assert_ne!(lines[2].spans[2].style.fg, Some(Color::Magenta));
-    }
-
-    #[test]
-    fn the_header_truncates_the_title_before_it_meets_the_footer() {
-        let mut s = sheet(vec![("a", "one", false)]);
-        s.title = "Space D  a very long level title indeed".into();
-        s.footer = "Esc  cancel".into();
-        let layout = WkLayout {
-            key_w: 1,
-            desc_w: 3,
-            ncols: 1,
-            nrows: 1,
-        };
-        let lines = which_key_lines(&s, &layout, 30);
-        let header: String = lines[0].spans.iter().map(|sp| sp.content.as_ref()).collect();
-        assert_eq!(header.chars().count(), 30);
-        assert!(header.contains("..."), "{header:?}");
-        assert!(header.ends_with("Esc  cancel"), "{header:?}");
-    }
-
-    #[test]
-    fn a_short_header_keeps_the_footer_right_aligned() {
-        let s = sheet(vec![("a", "one", false)]);
-        let layout = WkLayout {
-            key_w: 1,
-            desc_w: 3,
-            ncols: 1,
-            nrows: 1,
-        };
-        let lines = which_key_lines(&s, &layout, 40);
-        let header: String = lines[0].spans.iter().map(|sp| sp.content.as_ref()).collect();
-        assert_eq!(header.chars().count(), 40);
-        assert!(header.starts_with("Space"));
-        assert!(header.ends_with("Esc  cancel"));
+    fn a_long_level_pages_instead_of_dropping() {
+        let rows: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("k{i}"), format!("action number {i}")))
+            .collect();
+        let s = sheet(
+            rows.iter()
+                .map(|(k, d)| (k.as_str(), d.as_str(), false))
+                .collect(),
+        );
+        let pages = kludge_tab_api::sheet_pages(&s, 80);
+        assert!(pages > 1);
+        let mut seen = String::new();
+        for p in 0..pages {
+            let t = text(&which_key_line(&s, 80, p));
+            assert!(t.chars().count() <= 80, "{t:?}");
+            assert!(t.contains(&format!("... {}/{pages}", p + 1)), "{t:?}");
+            assert!(t.ends_with("Right more  F1 keys"), "{t:?}");
+            seen.push_str(&t);
+            seen.push('\n');
+        }
+        for (k, d) in &rows {
+            assert!(
+                seen.contains(&format!("{k} {d}")),
+                "{k} on no page:\n{seen}"
+            );
+        }
     }
 
     #[test]
@@ -5960,7 +6037,9 @@ mod glyph_guard_tests {
             let buf = settle(&mut app, 3, |t| t.contains("items ("));
             let t = screen_text(&buf);
             assert!(
-                t.contains("1 Notes | 2 DB") && t.contains("j/k move  Enter open  D drop"),
+                t.contains("1 Notes | 2 DB")
+                    && t.contains(" j / k move  Enter / l open")
+                    && t.contains("? keys"),
                 "the header and the tables footer: {t}"
             );
             out.push(("db:tables-footer".into(), buf));
@@ -6029,7 +6108,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('/'), NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(
-                screen_text(&buf).contains("Esc cancel  F1 help"),
+                screen_text(&buf).contains("type filter") && screen_text(&buf).contains("F1 keys"),
                 "{}",
                 screen_text(&buf)
             );
@@ -6655,9 +6734,21 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('g'), NONE);
             app.which_key.pin();
             let buf = snapshot(&mut app, W, H);
-            let text = screen_text(&buf);
-            assert!(text.contains("go to definition"), "{text}");
             out.push(("shell:which-key-editor-g".into(), buf));
+            // One line, paged: `Right` walks to the page holding `gd`.
+            let mut text = screen_text(&snapshot(&mut app, W, H));
+            for _ in 0..12 {
+                if text.contains("go to definition") {
+                    break;
+                }
+                press(&mut app, KeyCode::Right, NONE);
+                text = screen_text(&snapshot(&mut app, W, H));
+            }
+            assert!(text.contains("go to definition"), "{text}");
+            out.push((
+                "shell:which-key-editor-g-paged".into(),
+                snapshot(&mut app, W, H),
+            ));
             press(&mut app, KeyCode::Esc, NONE);
             app.which_key.clear();
         }
@@ -9601,7 +9692,8 @@ mod env_tests {
             "{text}"
         );
         assert!(
-            text.contains("Enter app profile") && text.contains("s http only"),
+            // One line from the Profiles list's table, paged, `? keys` last.
+            text.contains("Enter app  ... 1/") && text.contains("? keys"),
             "the footer: {text}"
         );
         // local dev qa prod sandbox shared -> dev: the HTTP profile only.
@@ -10047,7 +10139,10 @@ mod tab_order_tests {
             }
         };
         let t = settle(&mut app, &|t| t.contains("guard (2"));
-        assert!(t.contains("j/k move  Enter open  D drop  C compact"), "{t}");
+        assert!(
+            t.contains(" j / k move  Enter / l open") && t.contains("? keys"),
+            "{t}"
+        );
 
         // `?` in browse: the help modal, the DB's sections first.
         press(&mut app, KeyCode::Char('?'), NONE);
@@ -10075,11 +10170,10 @@ mod tab_order_tests {
 
         // Enter opens the table's entries; `d` + `y` deletes the row.
         press(&mut app, KeyCode::Enter, NONE);
-        let t = settle(&mut app, &|t| t.contains("d delete"));
+        let t = settle(&mut app, &|t| t.contains("h / Left tables"));
+        // The entries' footer: one line from their table, `? keys` last.
         assert!(
-            t.contains(
-                "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
-            ),
+            t.contains(" j / k move  Enter / l open  h / Left tables") && t.contains("? keys"),
             "{t}"
         );
         let _ = settle(&mut app, &|t| t.contains("k1"));
@@ -10130,11 +10224,11 @@ mod tab_order_tests {
 
         // `1`: back to the notes; `]` / `[` cycle the two.
         press(&mut app, KeyCode::Char('1'), NONE);
-        assert!(!text(&mut app).contains("C compact"));
+        assert!(!text(&mut app).contains("┌ Trees "));
         press(&mut app, KeyCode::Char(']'), NONE);
-        assert!(text(&mut app).contains("C compact"), "] shows the DB view");
+        assert!(text(&mut app).contains("┌ Trees "), "] shows the DB view");
         press(&mut app, KeyCode::Char('['), NONE);
-        assert!(!text(&mut app).contains("C compact"), "[ back to notes");
+        assert!(!text(&mut app).contains("┌ Trees "), "[ back to notes");
         // `3` is not the tab's: it jumps to kludge tab 3.
         press(&mut app, KeyCode::Char('3'), NONE);
         assert_eq!(app.active, 2, "3 still jumps tabs");
@@ -10192,6 +10286,36 @@ mod picker_tests {
         let services = test_services();
         EnvStore::new(services.kv.clone()).prepare();
         (test_app(services, dir.clone()), dir)
+    }
+
+    /// The picker's and the switcher's footer end in `? keys`, and they
+    /// mean it: `?` (and `F1`) opens the help on their Here over them,
+    /// `Esc` gives them back as they were.
+    #[test]
+    fn question_mark_over_the_picker_and_the_switcher_opens_their_help() {
+        let (mut app, dir) = app_with_profiles("picker-help");
+        app.activate(app.roles[&TabRole::Explorer]);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
+        loaded(&mut app);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        let h = app.help.as_ref().expect("? opens the help");
+        assert_eq!(h.categories[0], "Here: profile picker");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.help.is_none());
+        let p = app.profile_picker.as_ref().expect("the picker is back");
+        assert_eq!(p.cursor, 1, "as it was");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.profile_picker.is_none());
+
+        app.open_session_switch();
+        press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        let h = app.help.as_ref().expect("F1 opens the help");
+        assert_eq!(h.categories[0], "Here: session switcher");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.help.is_none() && app.session_switch.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `<leader> p` from a tab that doesn't capture input: the picker,
@@ -10861,6 +10985,147 @@ mod uniform_leader_tests {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// A tab with many `<leader>` rows of its own, so the shell's sheet
+    /// pages at 80 columns.
+    struct ManyRows(Arc<Mutex<Vec<String>>>);
+
+    const MANY: &[(&str, &str)] = &[
+        ("a", "alpha action here"),
+        ("b", "bravo action here"),
+        ("d", "delta action here"),
+        ("e", "echo action here"),
+        ("g", "golf action here"),
+        ("h", "hotel action here"),
+        ("j", "juliet action here"),
+        ("k", "kilo action here"),
+        ("l", "lima action here"),
+        ("m", "mike action here"),
+        ("n", "november action here"),
+        ("o", "oscar action here"),
+        ("r", "romeo action here"),
+        ("t", "tango action here"),
+    ];
+
+    impl Tab for ManyRows {
+        fn name(&self) -> &str {
+            "Many"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, e: &Event) {
+            if let Event::Key(k) = e {
+                self.0.lock().unwrap().push(format!("{:?}", k.code));
+            }
+        }
+        fn leader_rows(&self) -> Vec<(&'static str, &'static str)> {
+            MANY.to_vec()
+        }
+    }
+
+    fn sheet_row(app: &mut App, w: u16, h: u16) -> String {
+        let buf = snapshot(app, w, h);
+        // The sheet is the bottom row of the tab body: above the status
+        // row (the chat starts collapsed).
+        (0..h)
+            .rev()
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .find(|row| row.starts_with("Space"))
+            .unwrap_or_default()
+    }
+
+    /// `Right` / `Left` page a paged sheet and change nothing else;
+    /// `Backspace` takes the tab group back to the leader's level, then
+    /// out; on a one-page sheet `Right` is a non-chord key as before.
+    #[test]
+    fn the_sheet_pages_with_right_and_left_and_backspace_goes_back() {
+        let dir = crate::search::test_dir("uniform-leader-pages");
+        let mut app = test_app(test_services(), dir.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        app.tabs
+            .push(TabSlot::built(Box::new(ManyRows(seen.clone()))));
+        app.set_active(app.tabs.len() - 1);
+        app.which_key = WhichKey::new(Duration::ZERO);
+
+        press(&mut app, KeyCode::Char(' '), NONE);
+        assert!(app.which_key.visible());
+        let first = sheet_row(&mut app, 80, 24);
+        assert_eq!(first.chars().count(), 80);
+        assert!(first.contains("... 1/"), "{first:?}");
+        assert!(
+            first.trim_end().ends_with("Right more  ? keys"),
+            "{first:?}"
+        );
+        press(&mut app, KeyCode::Right, NONE);
+        assert_eq!(app.which_key_page, 1);
+        assert!(app.leader.is_pending() && !app.leader.tabs_pending());
+        let second = sheet_row(&mut app, 80, 24);
+        assert!(second.contains("... 2/"), "{second:?}");
+        assert_ne!(first, second);
+        press(&mut app, KeyCode::Left, NONE);
+        assert_eq!(app.which_key_page, 0);
+        assert_eq!(sheet_row(&mut app, 80, 24), first);
+        // Every row is on some page.
+        let sheet = app.which_key_sheet().unwrap();
+        kludge_tab_api::check_sheet_line(&sheet, 80).unwrap();
+        // A chord still acts from a later page.
+        press(&mut app, KeyCode::Right, NONE);
+        press(&mut app, KeyCode::Char('f'), NONE);
+        assert_eq!(app.search.as_ref().map(|m| m.mode), Some(SearchMode::Files));
+        app.search = None;
+        assert!(seen.lock().unwrap().is_empty(), "paging reached the tab");
+
+        // Backspace: the tab group back to the leader, the leader out.
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Right, NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        assert!(app.leader.tabs_pending());
+        assert_eq!(app.which_key_page, 0, "a new level starts on page 1");
+        press(&mut app, KeyCode::Backspace, NONE);
+        assert!(app.leader.is_pending() && !app.leader.tabs_pending());
+        assert!(app.which_key.visible(), "the sheet stays up, one level up");
+        press(&mut app, KeyCode::Backspace, NONE);
+        assert!(!app.leader.is_pending());
+        assert!(!app.which_key.visible());
+        assert!(seen.lock().unwrap().is_empty(), "Backspace reached the tab");
+
+        // A one-page sheet: Right is not the pager's, so it replays the
+        // leader and goes to the tab, as it always did.
+        let (mut app, seen) = app_with_probe(false, false);
+        app.which_key = WhichKey::new(Duration::ZERO);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let _ = sheet_row(&mut app, 200, 24);
+        press(&mut app, KeyCode::Right, NONE);
+        assert_eq!(*seen.lock().unwrap(), vec!["Char(' ')", "Right"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The shell's sheet at the leader and at the tab group, 120 columns
+    /// (text snapshots).
+    #[test]
+    fn the_shell_sheet_snapshots() {
+        let (mut app, _) = app_with_probe(false, false);
+        app.which_key = WhichKey::new(Duration::ZERO);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let top = sheet_row(&mut app, 120, 24);
+        press(&mut app, KeyCode::Right, NONE);
+        let top2 = sheet_row(&mut app, 120, 24);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let group = sheet_row(&mut app, 120, 24);
+        println!("{top}\n{top2}\n{group}");
+        assert_eq!(top.trim_end(), TOP_120);
+        assert_eq!(top2.trim_end(), TOP2_120);
+        assert_eq!(group.trim_end(), GROUP_120);
+    }
+
+    const TOP2_120: &str = "Space  p profile picker  s cycle terminal  Space +tab                                        ... 2/2  Right more  ? keys";
+
+    /// The leader's level is 137 columns whole, so at 120 it pages.
+    const TOP_120: &str = "Space  / search text  1-9 jump to tab  c cycle chat  f search files  i focus chat            ... 1/2  Right more  ? keys";
+    const GROUP_120: &str = "Space Space  tab  c cloud  e editor  f files  g git  h http  n notes  q quit  s settings  Space sessions         F1 keys";
 }
 
 /// `q` asks before it quits: a one-line confirm over the bottom row of

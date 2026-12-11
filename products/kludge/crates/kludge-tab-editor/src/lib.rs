@@ -3383,6 +3383,37 @@ impl Tab for EditorTab {
         Some(leader_sheet(self.leader_char, self.explorer_focused, path))
     }
 
+    /// `Backspace` with a leader level pending (the shell asks first): a
+    /// group (`<leader> w` / `d` / `t` / `r` / `m` / `g`, the tab group)
+    /// goes back to the leader's level, the leader's level is cancelled.
+    /// The buffer's own `z` / `g` levels are not the leader's: no.
+    fn which_key_back(&mut self) -> bool {
+        let group = self.leader_w_pending
+            || self.leader_d_pending
+            || self.leader_t_pending
+            || self.leader_r_pending
+            || self.leader_m_pending
+            || self.leader_g_pending
+            || self.leader_tab_pending;
+        if group {
+            self.leader_w_pending = false;
+            self.leader_d_pending = false;
+            self.leader_t_pending = false;
+            self.leader_r_pending = false;
+            self.leader_m_pending = false;
+            self.leader_g_pending = false;
+            self.leader_tab_pending = false;
+            self.leader_pending = true;
+            return true;
+        }
+        if self.leader_pending {
+            self.leader_pending = false;
+            self.pending_count = None;
+            return true;
+        }
+        false
+    }
+
     /// The shell's `keys` action. The editor captures input, so the
     /// shell's own `leader_pending` could never resolve here — it owns
     /// the leader itself, and arms/cancels its own flags instead.
@@ -7690,6 +7721,80 @@ mod which_key_tests {
         assert_eq!(desc("p"), Some("profile picker"));
         assert_eq!(desc("b"), Some("previous pane"));
         assert_eq!(desc("N"), None);
+    }
+
+    fn whole(sheet: &WhichKeySheet, w: usize, page: usize) -> String {
+        let l = kludge_tab_api::sheet_line(sheet, w, page);
+        if l.title.is_empty() {
+            l.line.text
+        } else {
+            format!("{}  {}", l.title, l.line.text)
+        }
+    }
+
+    /// Text snapshots at 120 columns: the editor's leader (paged: every
+    /// page) and its `+debug` group.
+    #[test]
+    fn editor_sheet_snapshots() {
+        let top = leader_sheet(' ', false, &[]);
+        let pages = kludge_tab_api::sheet_pages(&top, 120);
+        let got: Vec<String> = (0..pages).map(|p| whole(&top, 120, p)).collect();
+        let debug = whole(&leader_sheet(' ', false, &["d"]), 120, 0);
+        println!("{}\n{debug}", got.join("\n"));
+        assert_eq!(got, TOP_PAGES_120);
+        assert_eq!(debug, DEBUG_120);
+    }
+
+    const TOP_PAGES_120: &[&str] = &[
+        "Space  , buffer picker  - decrement number  / search text  1-9 jump to kludge tab  ... 1/7  Right more  ? keys",
+        "Space  = increment number  [ jump back  ] jump forward  a code actions  b previous pane  ... 2/7  Right more  ? keys",
+        "Space  c cycle chat pane  d +debug  e toggle explorer sidebar  f search files  g +git  ... 3/7  Right more  ? keys",
+        "Space  h/j/k/l focus pane in direction  i focus chat input  m +markdown  n next pane  ... 4/7  Right more  ? keys",
+        "Space  o toggle debug panel  p profile picker  r +lsp  s cycle inline terminal  ... 5/7  Right more  ? keys",
+        "Space  t +test / notes  v visual block  w +workspace  z maximize active pane  Space +tab  ... 6/7  Right more  ? keys",
+        "Space  Tab next pane  ... 7/7  Right more  ? keys",
+    ];
+    const DEBUG_120: &str = "Space d  debug  a watch expression at cursor  b toggle breakpoint  c continue / launch  ... 1/6  Right more  F1 keys";
+
+    /// Every level the editor reports (the leader's, each group's, the
+    /// sidebar's, the tab group, `z`, `g`) is one line at every width:
+    /// nothing cut or dropped, every child on a page, the tail present.
+    #[test]
+    fn every_editor_level_is_one_line() {
+        let mut sheets = vec![
+            leader_sheet(' ', false, &[]),
+            leader_sheet(' ', true, &[]),
+            z_sheet(),
+            goto::g_sheet(),
+            kludge_tab_api::tab_sheet(' ', "Esc  cancel"),
+        ];
+        for (g, _) in LEADER_GROUPS {
+            sheets.push(leader_sheet(' ', false, &[g]));
+        }
+        for sheet in &sheets {
+            for w in [40, 60, 80, 120, 200] {
+                kludge_tab_api::check_sheet_line(sheet, w).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+        // The paging and back keys are chords at no editor level.
+        for sheet in &sheets {
+            for e in &sheet.entries {
+                for k in ["Right", "Left", "Backspace", "BS"] {
+                    assert!(
+                        !e.key.split(['/', ' ']).any(|t| t == k),
+                        "{} binds {k}",
+                        sheet.level
+                    );
+                }
+            }
+        }
+        for tree in [LEADER_TREE, EXPLORER_LEADER_TREE, Z_TREE, goto::G_TREE] {
+            for (c, _) in tree {
+                for t in c.split([' ', '/']) {
+                    assert!(!matches!(t, "Right" | "Left" | "Backspace"), "{c}");
+                }
+            }
+        }
     }
 }
 

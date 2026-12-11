@@ -201,18 +201,23 @@ impl SessionSwitcher {
             .collect()
     }
 
-    /// The bottom line: the keys, or the confirm / note.
-    pub fn footer(&self) -> String {
+    /// The bottom line, at most `width` wide: the confirm, or the keys -
+    /// one line from the switcher's table (`global_help::SWITCHER`),
+    /// `? keys` last.
+    pub fn footer(&self, width: usize) -> String {
         if let Some(id) = self.confirm_end {
             return format!("end session {id} for good? y ends it, any other key keeps it");
         }
-        "Enter switch  n new here  d end detached  R refresh  Esc close".into()
+        crate::global_help::overlay_footer(&crate::global_help::SWITCHER, width)
     }
 
     /// Draw centred over `area`.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         let lines = self.lines();
-        let footer = self.footer();
+        let footer = self.footer(crate::global_help::overlay_footer_room(
+            &crate::global_help::SWITCHER,
+            64,
+        ));
         let note = self
             .note
             .as_ref()
@@ -282,7 +287,10 @@ impl SessionSwitcher {
             Some((m, false)) => Line::styled(m.clone(), Style::default().fg(Color::LightRed)),
             None => Line::raw(""),
         });
-        out.push(Line::styled(footer, Style::default().fg(Color::DarkGray)));
+        out.push(Line::styled(
+            self.footer(inner.width as usize),
+            Style::default().fg(Color::DarkGray),
+        ));
         frame.render_widget(Paragraph::new(out), inner);
     }
 }
@@ -388,7 +396,7 @@ mod tests {
             s.handle_key(key(KeyCode::Char('d')), p, "sh"),
             SwitchOutcome::Consumed
         );
-        assert!(s.footer().contains("end session 2"));
+        assert!(s.footer(80).contains("end session 2"));
         assert_eq!(
             s.handle_key(key(KeyCode::Char('n')), p, "sh"),
             SwitchOutcome::Consumed,
@@ -400,6 +408,36 @@ mod tests {
             SwitchOutcome::Op(SessionOp::End(2))
         );
         assert!(s.wants_list);
+    }
+
+    /// The keys line is the table's, one line at every width with `?
+    /// keys` last, and holds no key the table does not have.
+    #[test]
+    fn the_footer_is_one_line_from_the_table() {
+        let s = sw(vec![info(1, true)], 1);
+        for w in [24, 40, 60, 80, 120, 200] {
+            let f = s.footer(w);
+            assert!(f.chars().count() <= w, "{w}: {f:?}");
+            assert!(f.ends_with("? keys"), "{w}: {f:?}");
+            let mut rest = format!("  {f}  ");
+            let mut rows: Vec<String> = crate::global_help::SWITCHER
+                .keys
+                .iter()
+                .map(|(k, s, _)| format!("  {k} {s}  "))
+                .collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.len()));
+            for r in rows {
+                while rest.contains(&r) {
+                    rest = rest.replacen(&r, "    ", 1);
+                }
+            }
+            let stray: Vec<&str> = rest
+                .split_whitespace()
+                .filter(|t| !matches!(*t, "?" | "keys" | "...") && !t.contains('/'))
+                .collect();
+            assert!(stray.is_empty(), "{w}: {f:?} has {stray:?}");
+        }
+        assert!(s.footer(200).starts_with("Enter switch  Esc / q close"));
     }
 
     #[test]
