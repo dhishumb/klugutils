@@ -15,6 +15,34 @@
 //! so each product's help narrows as you type. [`Help::render`] is the
 //! plain-text picture: what a terminal product draws, and what the tests
 //! and the docs compare against.
+//!
+//! # The drill-down every product follows (Kludge's, shared)
+//!
+//! 1. **Level 0, the hint**: one line, never wrapped, ending in the help
+//!    key (`? keys`): [`one_line`]; a product with prefix keys shows its
+//!    topics there ([`topic_line`]: `p panes  t tabs  ? keys`).
+//! 2. **Level 1, topics**: [`Help::topics`], Here first, then Type,
+//!    Shared and the product's groups ([`topic_of`]: a row with no group
+//!    is under `other`).
+//! 3. **Level 2, a topic's keys**: [`Help::topic_rows`], or as a line,
+//!    [`keys_line`]; what does not fit pages (`... 1/3`), never cut.
+//! 4. **The full help** opens on Here, topics with counts, a filter
+//!    across every topic: [`HelpNav`] (Esc clears, then closes).
+//! 5. **Everything comes from the product's key table**: no hand-written
+//!    key strings in footers; `<product> keys [--json|--tsv] [query]`
+//!    prints the same table ([`Help::to_json`], [`Help::to_tsv`]).
+
+mod export;
+mod hint;
+mod nav;
+
+pub use export::{SCHEMA, json_string};
+pub use hint::{
+    Hint, HintLine, MORE, SEP, keys_line, one_line, short_word, topic_line, topic_word,
+};
+pub use nav::{
+    Escape, HelpNav, Hit, TOPIC_OTHER, TOPIC_SHARED, TOPIC_TYPE, Topic, Visible, topic_of,
+};
 
 /// A help section, in the order every product shows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,16 +250,7 @@ impl Help {
         let rows = self
             .rows
             .iter()
-            .filter(|r| {
-                let hay = format!(
-                    "{} {} {} {}",
-                    self.title(r.section),
-                    r.group,
-                    r.keys,
-                    r.what
-                );
-                matches(&hay, query)
-            })
+            .filter(|r| self.row_matches(r, query))
             .cloned()
             .collect();
         Help {
