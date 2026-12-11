@@ -220,6 +220,28 @@ session cookies), `retention` (by default a closed site keeps its cookies past t
 3.13.0 failed `restore`, `upgrade`, `restart-cmd` and `kill` (nothing on disk 8 s after
 the sign-in; Chromium commits 30 s after the first change, which `kill-slow` shows).
 
+## The title bar: `tests/window_top.py`
+
+macOS only, the same harness (no window on screen unless `--visible`; AppKit keeps a
+window's style and frames all the same). It reads two things: the window's own state,
+which Ermine reads back after every title bar change and logs (`window: title bar
+hidden: style mask 0x800f, frame WxH, content view WxH, ...`), and the page's
+`innerHeight`.
+
+```sh
+cargo xtask bundle
+python3 -I tests/window_top.py                 # toggle fullscreen setting start; about 40 s
+python3 -I tests/window_top.py --visible toggle
+```
+
+`toggle` (`xx` three times: hidden with the content view over the whole frame and the
+page taller by the bar and the tab bar, shown again with the page as it was, the frame
+never moving), `fullscreen` (`:fullscreen` first, which a test instance never really
+enters, then `xx`), `setting` (`window.hide_decoration` set and unset on the open window),
+`start` (`window.hide_decoration = true` in config.toml: the first window starts without
+its bar). 3.14.0 failed `fullscreen` the way it was reported: the page grew by the tab
+bar's 26 pt only.
+
 ## Fuzzing
 
 `fuzz/` holds cargo-fuzz (libFuzzer) targets for the parsers that read what a user may

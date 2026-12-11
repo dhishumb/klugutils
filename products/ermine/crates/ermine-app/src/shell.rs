@@ -305,6 +305,14 @@ fn pump(forced: bool) {
     drain_deferred();
 }
 
+/// Whether winit creates a window with its title bar. macOS: always, and
+/// `platform::set_titlebar` hides it, so the window stays a titled, standard one (winit's
+/// borderless window has no buttons for a window manager to press and kept only the
+/// content rect when the style changed). Elsewhere `decorated`.
+fn create_decorated(decorated: bool) -> bool {
+    cfg!(target_os = "macos") || decorated
+}
+
 fn after(event_loop: &ActiveEventLoop) {
     // A theme change reaches the open `ermine://` pages, whichever path changed the config.
     with_shell(|s| s.push_page_theme());
@@ -316,7 +324,7 @@ fn after(event_loop: &ActiveEventLoop) {
     for p in pending {
         let mut attrs = Window::default_attributes()
             .with_title("Ermine")
-            .with_decorations(decorated)
+            .with_decorations(create_decorated(decorated))
             .with_visible(!crate::test_invisible())
             .with_active(!crate::test_background())
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
@@ -331,6 +339,8 @@ fn after(event_loop: &ActiveEventLoop) {
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 let window = Arc::new(window);
+                #[cfg(target_os = "macos")]
+                platform::set_titlebar(&window, decorated);
                 #[cfg(target_os = "linux")]
                 with_shell(|s| s.note_appeared(&window));
                 let gfx = ui::Gfx::new(window.clone());
@@ -1533,7 +1543,7 @@ impl Shell {
             ermine_core::hidden::first_window(self.hidden.is_hidden(), crate::test_background());
         let attrs = Window::default_attributes()
             .with_title("Ermine")
-            .with_decorations(self.decorated())
+            .with_decorations(create_decorated(self.decorated()))
             .with_visible(plan.visible && !crate::test_invisible())
             .with_active(plan.active)
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
@@ -1542,6 +1552,8 @@ impl Shell {
                     .then_some(Fullscreen::Borderless(None)),
             );
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
+        #[cfg(target_os = "macos")]
+        platform::set_titlebar(&window, self.decorated());
         #[cfg(target_os = "linux")]
         if plan.visible {
             self.note_appeared(&window);
@@ -1625,6 +1637,10 @@ impl Shell {
                 }
             }
             WindowEvent::Resized(size) => {
+                // macOS: leaving fullscreen puts the window's old style back (AppKit, winit);
+                // the title bar goes again if it should. A no-op when it is as it should be.
+                #[cfg(target_os = "macos")]
+                self.sync_decorations();
                 if let Some(g) = &mut self.gfx {
                     g.resize(size);
                 }
@@ -6823,8 +6839,13 @@ wrap_resource_request_handler! {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use super::chrome::TitleBar;
     use cef::{Rect, sys::cef_window_handle_t};
-    use objc2_app_kit::NSView;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, NSObjectProtocol};
+    use objc2_app_kit::{
+        NSButton, NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
@@ -6858,6 +6879,120 @@ mod platform {
         {
             ns_window.makeFirstResponder(Some(view));
         }
+    }
+
+    fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+        unsafe { ns_view(window).as_ref() }?.window()
+    }
+
+    /// The three traffic lights and the view that holds them and the title
+    /// (`NSTitlebarContainerView`, found up from the close button; `None` if a macOS
+    /// release names it otherwise, and then only the buttons are hidden).
+    fn titlebar_parts(w: &NSWindow) -> (Vec<Retained<NSButton>>, Option<Retained<NSView>>) {
+        let buttons: Vec<_> = [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ]
+        .into_iter()
+        .filter_map(|b| w.standardWindowButton(b))
+        .collect();
+        // By kind, not by name: once something observes the view (Accessibility, a
+        // window manager) its class is `NSKVONotifying_NSTitlebarContainerView`, and a
+        // match by name hid the bar for good (seen while building 3.14.1).
+        let Some(kind) = AnyClass::get(c"NSTitlebarContainerView") else {
+            return (buttons, None);
+        };
+        // `superview` is unsafe only because the view could be released meanwhile; these
+        // are retained and read on the main thread.
+        let mut bar = buttons.first().and_then(|b| unsafe { b.superview() });
+        while let Some(v) = bar.clone() {
+            if v.isKindOfClass(kind) {
+                break;
+            }
+            bar = unsafe { v.superview() };
+        }
+        (buttons, bar)
+    }
+
+    fn titlebar_state(w: &NSWindow) -> TitleBar {
+        let mask = w.styleMask();
+        let (buttons, bar) = titlebar_parts(w);
+        TitleBar {
+            fullscreen: mask.contains(NSWindowStyleMask::FullScreen),
+            full_size: mask.contains(NSWindowStyleMask::FullSizeContentView),
+            transparent: w.titlebarAppearsTransparent(),
+            title_hidden: w.titleVisibility() == NSWindowTitleVisibility::Hidden,
+            buttons_hidden: !buttons.is_empty() && buttons.iter().all(|b| b.isHidden()),
+            bar_hidden: bar.map(|v| v.isHidden()),
+        }
+    }
+
+    /// Show or hide the window's title bar (`window.hide_decoration`,
+    /// `window-top-toggle`), decided from the window's own state, so whatever changed it
+    /// last (AppKit leaving fullscreen, winit) is corrected. The window stays a titled,
+    /// standard window (`AXStandardWindow`, what Tatami tiles): the content view goes
+    /// under the title bar (`FullSizeContentView`; the frame stays, so the page takes the
+    /// freed space), the bar goes transparent and its view hidden (so it takes no
+    /// clicks), and the buttons are hidden but still answer Accessibility (verified for
+    /// 3.14.1: an AX press of the hidden close button closed the window, of the minimise
+    /// button minimised it), which a tiling window manager's close and minimise use.
+    /// 3.13-3.14 used winit's `set_decorations`, which did nothing while winit took the
+    /// window for fullscreen (also after a `:fullscreen` that never happened), put the
+    /// old style back on leaving fullscreen while `is_decorated` kept the new value, and
+    /// made the window borderless (no buttons; AppKit kept the content rect, so the
+    /// window lost the bar's height at the top). Nothing changes while the window is in
+    /// native fullscreen, where AppKit owns the bar; the `Resized` after it leaves syncs
+    /// again. Returns whether it changed anything.
+    pub fn set_titlebar(window: &Window, shown: bool) -> bool {
+        let Some(w) = ns_window(window) else {
+            return false;
+        };
+        let before = titlebar_state(&w);
+        if !before.needs(shown) {
+            return false;
+        }
+        let hide = !shown;
+        // AppKit keeps the content rect when the style changes, so the window would
+        // lose (or gain) the bar's height at the top: a strip of desktop where the bar
+        // was, and a tiling window manager's tile left short. The frame is put back.
+        let frame = w.frame();
+        w.setTitleVisibility(if hide {
+            NSWindowTitleVisibility::Hidden
+        } else {
+            NSWindowTitleVisibility::Visible
+        });
+        w.setTitlebarAppearsTransparent(hide);
+        let mut mask = w.styleMask();
+        mask.set(NSWindowStyleMask::FullSizeContentView, hide);
+        w.setStyleMask(mask);
+        if w.frame() != frame {
+            w.setFrame_display(frame, true);
+        }
+        // After the style mask, which may rebuild the bar's views.
+        let (buttons, bar) = titlebar_parts(&w);
+        for b in &buttons {
+            b.setHidden(hide);
+        }
+        if let Some(bar) = &bar {
+            bar.setHidden(hide);
+        }
+        // Read back, for the log (and `tests/window_top.py`).
+        let after = titlebar_state(&w);
+        let size = w.frame().size;
+        let content = w.contentView().map(|v| v.frame().size);
+        let layout = w.contentLayoutRect().size;
+        tracing::info!(
+            "window: title bar {}: style mask {:#x}, frame {}x{}, content view {}, layout {}x{}, state {after:?}",
+            if shown { "shown" } else { "hidden" },
+            w.styleMask().0,
+            size.width,
+            size.height,
+            content.map_or("none".into(), |c| format!("{}x{}", c.width, c.height)),
+            layout.width,
+            layout.height,
+        );
+        true
     }
 
     /// `BrowserHost::set_focus(1)` already makes the CEF view first responder.

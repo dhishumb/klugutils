@@ -1,6 +1,8 @@
 //! Chrome that comes and goes: the keyhint sheet and the tab bar's `tabs.show` /
 //! `tabs.position`. Both change how much room the web view gets, so both relayout when
-//! they appear or disappear (`content_rect` reads `ChromeState`).
+//! they appear or disappear (`content_rect` reads `ChromeState`). Also the window's title
+//! bar (`window.hide_decoration`, `window-top-toggle`), whose room comes through the
+//! window's inner size.
 
 use super::*;
 use ermine_core::keyhint;
@@ -255,23 +257,26 @@ impl Shell {
 
     // --- every window -----------------------------------------------------------------------
 
-    /// Run `f` once per window, each swapped in as the active one (`with_window`), the
-    /// active window last. Windows are named by id, so `f` may not keep indexes across.
-    /// Whether windows have a title bar and frame: `window.hide_decoration` (applied to
-    /// open windows since 3.13, `sync_decorations`) and `window-top-toggle`.
+    /// Whether windows have a title bar: `window.hide_decoration` (applied to open
+    /// windows since 3.13, `sync_decorations`) and `window-top-toggle`.
     pub(super) fn decorated(&self) -> bool {
         !self.core.config.get_bool("window.hide_decoration") && self.top_hidden.is_none()
     }
 
     /// The active window's title bar as `decorated` says. The window stays a normal,
-    /// resizable one (winit keeps `Resizable` in the borderless style mask on macOS and
-    /// sets only the Motif decoration hint on X11), so a tiling window manager keeps
-    /// tiling it; it does not go fullscreen.
+    /// resizable one, so a tiling window manager keeps tiling it; it does not go
+    /// fullscreen. macOS: `platform::set_titlebar`, which compares with the window's own
+    /// state (and runs on every `Resized` too, so a bar AppKit put back on leaving
+    /// fullscreen goes again). X11: winit's decorations (the Motif hint).
     pub(super) fn sync_decorations(&mut self) {
         let want = self.decorated();
-        if let Some(w) = &self.window
-            && w.is_decorated() != want
-        {
+        let Some(w) = &self.window else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        platform::set_titlebar(w, want);
+        #[cfg(not(target_os = "macos"))]
+        if w.is_decorated() != want {
             w.set_decorations(want);
         }
     }
@@ -304,6 +309,8 @@ impl Shell {
         self.after_config_change(true);
     }
 
+    /// Run `f` once per window, each swapped in as the active one (`with_window`), the
+    /// active window last. Windows are named by id, so `f` may not keep indexes across.
     pub(super) fn for_each_window(&mut self, mut f: impl FnMut(&mut Shell)) {
         let ids: Vec<WindowId> = self
             .others
@@ -314,5 +321,147 @@ impl Shell {
             self.with_window(id, &mut f);
         }
         f(self);
+    }
+}
+
+/// What a macOS window's title bar is made of, read from the window
+/// (`platform::set_titlebar`): Ermine hides it by putting the content under it, making it
+/// transparent with no title, and hiding its buttons and its view. Kept outside the macOS
+/// module so the decision is tested on every platform.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleBar {
+    /// In native fullscreen (`NSWindowStyleMask::FullScreen`): AppKit owns the bar.
+    pub fullscreen: bool,
+    pub full_size: bool,
+    pub transparent: bool,
+    pub title_hidden: bool,
+    pub buttons_hidden: bool,
+    /// `None`: the bar's view was not found, and only the rest counts.
+    pub bar_hidden: Option<bool>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl TitleBar {
+    /// Whether the window has to change for its title bar to be `shown`: any part that
+    /// disagrees, since something else (AppKit leaving fullscreen, a style mask written
+    /// by winit) may have put one part back. Never in native fullscreen.
+    pub fn needs(&self, shown: bool) -> bool {
+        let hidden = !shown;
+        !self.fullscreen
+            && (self.full_size != hidden
+                || self.transparent != hidden
+                || self.title_hidden != hidden
+                || self.buttons_hidden != hidden
+                || self.bar_hidden.is_some_and(|b| b != hidden))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TitleBar;
+
+    const SHOWN: TitleBar = TitleBar {
+        fullscreen: false,
+        full_size: false,
+        transparent: false,
+        title_hidden: false,
+        buttons_hidden: false,
+        bar_hidden: Some(false),
+    };
+    const HIDDEN: TitleBar = TitleBar {
+        fullscreen: false,
+        full_size: true,
+        transparent: true,
+        title_hidden: true,
+        buttons_hidden: true,
+        bar_hidden: Some(true),
+    };
+
+    #[test]
+    fn a_titlebar_as_wanted_is_left_alone() {
+        assert!(!SHOWN.needs(true));
+        assert!(!HIDDEN.needs(false));
+    }
+
+    #[test]
+    fn the_other_way_is_a_change() {
+        assert!(SHOWN.needs(false));
+        assert!(HIDDEN.needs(true));
+    }
+
+    /// 3.13-3.14 decided from winit's record of the decorations, which said "hidden"
+    /// while the bar was still there (winit put the change off while it took the window
+    /// for fullscreen, and restored the old style on leaving it): `xx` then only hid the
+    /// tab bar. Any part found shown is put right.
+    #[test]
+    fn a_part_shown_by_someone_else_is_hidden_again() {
+        for part in [
+            TitleBar {
+                full_size: false,
+                ..HIDDEN
+            },
+            TitleBar {
+                transparent: false,
+                ..HIDDEN
+            },
+            TitleBar {
+                title_hidden: false,
+                ..HIDDEN
+            },
+            TitleBar {
+                buttons_hidden: false,
+                ..HIDDEN
+            },
+            TitleBar {
+                bar_hidden: Some(false),
+                ..HIDDEN
+            },
+        ] {
+            assert!(part.needs(false), "{part:?}");
+        }
+        assert!(
+            TitleBar {
+                full_size: true,
+                ..SHOWN
+            }
+            .needs(true)
+        );
+    }
+
+    #[test]
+    fn native_fullscreen_waits() {
+        assert!(
+            !TitleBar {
+                fullscreen: true,
+                ..SHOWN
+            }
+            .needs(false)
+        );
+        assert!(
+            !TitleBar {
+                fullscreen: true,
+                ..HIDDEN
+            }
+            .needs(true)
+        );
+    }
+
+    #[test]
+    fn a_bar_view_not_found_does_not_count() {
+        assert!(
+            !TitleBar {
+                bar_hidden: None,
+                ..HIDDEN
+            }
+            .needs(false)
+        );
+        assert!(
+            !TitleBar {
+                bar_hidden: None,
+                ..SHOWN
+            }
+            .needs(true)
+        );
     }
 }

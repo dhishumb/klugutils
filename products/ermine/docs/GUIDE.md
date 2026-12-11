@@ -307,7 +307,10 @@ shows it, and `tabs.show = "switching"` hides it except for a moment after a tab
 back, for this run only (the tab bar comes back as `tabs.show` was): for a tiling window
 manager, which tiles the window as before, since it stays a normal window rather than
 going fullscreen. `window.hide_decoration = true` hides the title bar for good, and since
-3.13 applies to open windows when you set it. `window.fullscreen = true` opens every
+3.13 applies to open windows when you set it. On macOS the window keeps its close and
+minimise buttons out of sight, so a window manager can still close or minimise it; in
+native fullscreen macOS owns the title bar, and Ermine hides it again when the window
+leaves fullscreen. `window.fullscreen = true` opens every
 window fullscreen (`:fullscreen` toggles).
 `xb` toggles `panes.borders`: with `false` a tab's panes sit edge to edge,
 with no gaps and no focus border.
