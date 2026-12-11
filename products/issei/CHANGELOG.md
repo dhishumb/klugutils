@@ -7,6 +7,14 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [7.1.0] — 2026-12-11
+
+A project's root Makefile and its targets, for Pluck to run, and a count of them on the project's page. *Upgrading:* nothing to run (no schema change).
+
+### Added
+- **Make targets.** The user's words: "many use make files with commands; those make files should be in the root. maybe the move is to show make commands there and launch them through pluck". `issei list --json` gives each project `make`: `{"file", "cwd", "targets": [{"name", "desc", "phony"}]}` for the first of `GNUmakefile`, `makefile`, `Makefile` at the project's root (GNU make's order, by exact name), or `null` when there is none. The targets are read from the file's text; `make` is never run. A rule line starts at column 0. Recipes and indented lines are never targets, even when they hold `key: value` text. Skipped: comments, `define … endef` blocks, directives, variable assignments of every kind, names starting with `.`, pattern rules (`%`) and names holding a variable (`$(BUILD)/x`). A trailing `## text` is the description, and `.PHONY` names are marked. File order is kept and repeats are dropped, at most 200 targets. A name that is not safe as one argument after `make` is left out: only `[A-Za-z0-9._/+-]`, never a leading `-`. A file over 1 MiB, or one that is not UTF-8, gives an empty `targets`, never an error. Issei runs nothing for it and writes nothing into the project; Pluck runs `make <target>` in a Ply tab. Each app's `sync` is unchanged.
+- **1 projects**: a project's page says `make: 12 targets (Makefile)` under its title when its root has one. The file is read with the launch configs, on their thread. Nothing runs from Issei's TUI.
+
 ## [7.0.0] — 2026-12-10
 
 ### Changed

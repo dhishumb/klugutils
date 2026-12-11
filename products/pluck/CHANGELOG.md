@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [3.50.0] — 2026-12-11
+
+### Changed
+
+- **Debug never splits the Ply window.** Your words: "when using pluck to debug (i did not try run) the ply window is launched as split. which is kind of annoying". Debug opened Kludge with `ply run issei --split left --size 65% --at <Issei's pane>`, so every debug tab was split in two, and a Debug again split Issei in beside a kept Kludge pane (`--split right --size 35%`) or beside its ended pane. Now no Ply call from Pluck splits anything: every tab of the session `issei` holds one pane, full size. Issei's output is in `debug - <name>`, Kludge in its own tab `kludge - <name>` (a terminal editor in `editor - <name>`). A Debug again opens a new `debug - <name>` tab, closes the ended one once it is open, keeps the Kludge pane with its files and breakpoints, tells it the new run and brings its tab forward. A Debug of a target that runs goes to its Kludge (or editor) tab. A Kludge or editor pane you closed by hand while the run goes on comes back in its own tab.
+- **Run, Test and Sync never split either.** After a run ended, `Enter` put the new run into its tab beside the ended pane (`--split right --at <pane>`) until that pane closed. Now the new run opens a new tab and the ended pane is closed once it is open.
+- **Where the session is missing.** As before, the first `ply run issei --new` makes the session `issei` when it is not there, and Ply opens a window for it; with the session there and no window open, Ply opens one.
+- **The tuck key is shown.** Your words: "no ctrl shift h is ok. its just not mentioned anywhere". In Repos you wanted to get back to the terminal and tried `Ctrl+h`, because nothing on screen named the tuck key. Every view now shows `Ctrl+Shift+h tuck away` in the footer's right corner, or in the header's right corner when the view's own keys fill the footer, so they are never pushed out. The Help (`Ctrl+/`) lists it second among the shared keys, "in every view", and Settings › Hotkeys shows it (read-only: it is fixed). Run views no longer list it among their keys, since the corner has it. The key itself is unchanged and works in every view and mode (now tested across all of them); there is no plain `Ctrl+h`, which stays the note editor's find and replace.
+
+### Added
+
+- **Make targets.** Your words: "many use make files with commands; those make files should be in the root. maybe the move is to show make commands there and launch them through pluck and use output in a window there." A project with a `Makefile` (or `makefile`, `GNUmakefile`) in its root lists its targets under it in **All projects**, after its apps: `make test`, its hint the target's `## description`, else `from Makefile` (Issei 7.1.0 reads them; `issei list --json`, each project's `make`). `Enter` runs `make <target>` in the project's root, in the session `issei`, tab `make - <project>: <target>`, its pane kept when make ends so the output stays on screen (`ply run issei --new --tab --cwd <root> --title "make - <project>: <target>" --tab-title … --keep --json -- make <target>`). It works like Run: `Enter` while it runs goes to it, `Enter` after it ended opens a new tab and closes the ended one, `Ctrl+k` stops it, `Ctrl+g` goes to its tab, `Ctrl+o` shows the command, and the row's tag says `running 2 m`, then `ended · its tab is held`. A target whose name is not a plain word (`-n`, `a;b`) gets no row; the name is one argument, never a shell line. Pluck and Issei write nothing in the project.
+- **No Sync rows where a Makefile is.** A project with a root Makefile has no Sync dependencies rows: its make targets say how it installs. Issei still reports the commands.
+
+*Upgrading:* nothing to run. Make targets need Issei 7.1.0 (an older Issei: no make rows, the Sync rows as before); tab names need Ply 3.23.0.
+
 ## [3.49.0] — 2026-12-10
 
 ### Changed

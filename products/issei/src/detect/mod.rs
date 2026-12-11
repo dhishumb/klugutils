@@ -9,6 +9,7 @@
 pub mod browse;
 pub mod deps;
 pub mod locust;
+pub mod make;
 pub mod node;
 pub mod ports;
 pub mod python;

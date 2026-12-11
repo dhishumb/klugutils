@@ -426,6 +426,79 @@ fn list_json_gives_each_apps_sync_command_or_null() {
     assert!(app("mixed-mono", Some("locust"))["sync"].is_null(), "{v}");
 }
 
+/// 7.1.0: `list --json` gives each project's root Makefile and its
+/// targets (`make`: `{file, cwd, targets: [{name, desc, phony}]}`, read
+/// statically, never by running make), or null when the root has none.
+/// Nothing is written into the project.
+#[test]
+fn list_json_gives_each_projects_make_targets_or_null() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    // A temp copy of a fixture with a Makefile at its root.
+    let repo = work.path().canonicalize().unwrap().join("py-uv-fastapi");
+    std::fs::create_dir_all(&repo).unwrap();
+    for e in std::fs::read_dir(fixture("py-uv-fastapi"))
+        .unwrap()
+        .flatten()
+    {
+        if e.path().is_file() {
+            std::fs::copy(e.path(), repo.join(e.file_name())).unwrap();
+        }
+    }
+    std::fs::write(
+        repo.join("Makefile"),
+        ".PHONY: install test\nPORT ?= 8000\n\ninstall: ## Install deps\n\tuv sync\n\n\
+         test: install ## Run the tests\n\t@echo \"port: $(PORT)\"\n\n%.o: %.c\n\nrun:\n",
+    )
+    .unwrap();
+    let before: Vec<_> = std::fs::read_dir(&repo)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    issei().arg("add").arg(&repo).assert().success();
+    issei()
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let project = |slug: &str| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["slug"] == slug)
+            .unwrap_or_else(|| panic!("{slug}: {v}"))
+            .clone()
+    };
+    let p = project("py-uv-fastapi");
+    let root = p["root"].as_str().unwrap().to_string();
+    assert_eq!(
+        p["make"],
+        json!({
+            "file": format!("{root}/Makefile"),
+            "cwd": root,
+            "targets": [
+                {"name": "install", "desc": "Install deps", "phony": true},
+                {"name": "test", "desc": "Run the tests", "phony": true},
+                {"name": "run", "desc": null, "phony": false},
+            ],
+        })
+    );
+    assert!(project("node-single")["make"].is_null(), "{v}");
+    let after: Vec<_> = std::fs::read_dir(&repo)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(before, after, "nothing written into the project");
+}
+
 #[test]
 fn json_on_list_profile_story_lint_and_doctor() {
     let home = tempfile::tempdir().unwrap();

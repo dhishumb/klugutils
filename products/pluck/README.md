@@ -271,12 +271,15 @@ short-lived clients that talk to it over a private Unix socket
   Kludge 8.15.0 opens the app's entry file and is told when an app
   ended and why, a Debug again keeps the project's one Kludge pane and
   attaches it to the new run, and a program listed twice is debugged
-  once; 3.49.0: in the Ply session `issei`, the tab `debug - <name>`):
+  once; 3.49.0: in the Ply session `issei`, the tab `debug - <name>`;
+  3.50.0: never split, Kludge or a terminal editor in a tab of its own,
+  `kludge - <name>` / `editor - <name>`, each tab one full-size pane):
   3.49.0, Run works like Debug: with Ply, `Enter` runs it in the Ply
   session `issei` (made when missing), in its own tab `run - <name>`
   (`test - <name>` for `Ctrl+t`; a profile named like a project is
-  `<name> (profile)`), no question first; the tab is used again when its
-  last run ended (the ended pane closes, so no dead panes pile up), and
+  `<name> (profile)`), no question first; a new tab when its last run
+  ended, the ended pane closed once it is open, so no dead panes pile up
+  and nothing is split (3.50.0), and
   `Enter` on a row whose tab runs it goes there instead of starting a
   second copy (the footer says so). The pane stays when the run ends,
   its last lines on screen. The row's tag says what its tab does
@@ -290,7 +293,13 @@ short-lived clients that talk to it over a private Unix socket
   `npm install`, `cargo fetch`, `go mod download` …, from the files in
   its folder): the hint and `Ctrl+o` show the exact command, `Enter`
   runs it in the session `issei`, tab `sync - <project>/<app>`, its pane
-  kept so the output can be read. Without Ply (or below 2.7.0) a run
+  kept so the output can be read (3.50.0: not for a project with a root
+  Makefile). **Make targets** (3.50.0, Issei 7.1.0): a project with a
+  `Makefile` in its root lists `make <target>` rows under it in All
+  projects (the hint its `## description`); `Enter` runs `make <target>`
+  in the root, in the session `issei`, tab `make - <project>: <target>`,
+  its pane kept for the output; `Enter` again while it runs goes there,
+  `Ctrl+k` stops it, `Ctrl+g` goes to its tab. Without Ply (or below 2.7.0) a run
   happens here in Pluck: a run view that
   keeps going when you leave it or hide the panel; the row says `running
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
@@ -486,8 +495,16 @@ command line.
 
 ## Keys
 
+**`Ctrl+Shift+h` tucks the panel away**, in every view, with everything
+kept (a run keeps going); `Ctrl+Shift+h` again, from any app, brings it
+back as it was. Each view's footer says so in its right corner
+(`Ctrl+Shift+h tuck away`; in the header's corner when the view's keys
+fill the footer), the Help (`Ctrl+/`) lists it second among the shared
+keys, and Settings › Hotkeys shows it.
+
 | Key | Where | Action |
 | --- | --- | --- |
+| `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard); open behind another app: bring it back; tucked away: back as it was |
 | `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Passwords, Browser, Code, Data & cloud, Run, System; again (or `Space` with nothing typed): jump keys, one letter per entry |
 | `Ctrl+Shift+a` | anywhere | Open Browser directly (3.35.0 default) |
@@ -504,7 +521,6 @@ command line.
 | `Ctrl+,` | panel | Open Settings |
 | `Ctrl+/` | panel | Help: every key above, as rows you filter by typing (`Esc` clears, then closes); the note editor keeps `Ctrl+/` for its editing keys. Also in Settings › Help |
 | `Esc` | panel | Close (in a source opened from the launcher: back). Clicking elsewhere leaves the panel open (3.22.1) |
-| `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was |
 | `Ctrl+Shift+h` | anywhere, only while something is tucked | Bring it back as it was, even after another view opened meanwhile (3.25.3) |
 | `Enter` / `Right` · `Left` | launcher | Open a source or a group · back one level |
 | `Enter` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
@@ -542,6 +558,7 @@ command line.
 | `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: its tab `run - <name>` in the Ply session `issei` (3.49.0; going to it when it runs there), or in the panel without Ply (prod: press twice, `Esc` cancels) · test it · debug it in its tab `debug - <name>` (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env, remembered |
 | `Ctrl+k` · `Ctrl+g` | Issei, Run › a project or a profile | Stop what its tab runs (SIGHUP through Ply; Issei puts the `.env` back) · go to its tab (Ply 3.2.0) |
 | `Enter` · `Ctrl+o` · `Ctrl+k` | Issei, Run › Sync dependencies › an app | Run Issei's command for it in its tab `sync - <project>/<app>` (3.49.0, Issei 6.1.0; going to it while it runs) · the exact command · stop it |
+| `Enter` · `Ctrl+k` · `Ctrl+g` · `Ctrl+o` | Issei, All projects › a project › `make <target>` | Run `make <target>` in the project's root in its tab `make - <project>: <target>` (3.50.0, Issei 7.1.0; going to it while it runs) · stop it · go to its tab · the command |
 | `Space` · `Enter` | Issei, the debug chooser | Debug or run the app · start the Debug tab |
 | `Enter` · `Ctrl+u` · `Ctrl+o` | Passwords, a login | Open it (3.36.0) · copy the username · open the site, then copy the password |
 | `Enter` · `Ctrl+e` | Passwords, a field of an open login | Copy it (a hidden one as a self-clearing secret; Site opens the site and copies the password) · show a hidden field in place or hide it again (hidden by itself after 30 s, on leaving, on the panel hiding) |

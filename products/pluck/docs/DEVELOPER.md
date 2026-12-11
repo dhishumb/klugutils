@@ -448,7 +448,15 @@ reads the item again without a dialog, since its cdhash was allowed.
    footer (`tuck_key_note`). In the panel `TUCK_KEY` goes back to an
    aside rather than tucking over it; `tuck` with one (a direct call)
    replaces it and logs so. `footer_text` prefixes `Ctrl+Shift+h back to
-   <what>` (`label_of`) while there is an aside.
+   <what>` (`label_of`) while there is an aside. 3.50.0: otherwise
+   `tuck_hint` (`keys::TUCK.hint()`, `Ctrl+Shift+h tuck away`) is drawn
+   in the footer's right corner by `draw_footer` when `tuck_fits` (the
+   view's text as `footer_left` measures it, `TUCK_GAP`, the hint, the
+   width); when it does not, `tuck_up` is set and the next frame's
+   `draw_header` puts it in the header's right corner, so the view's
+   keys keep the footer. `ctrl_shift_h_tucks_and_brings_back_every_view_and_mode`
+   walks every view and mode; the run view no longer lists it among its
+   keys.
 
 ### Paste path
 
@@ -1709,10 +1717,10 @@ each:
     not at `all_up`; a task's `debug_fail` (it finished first) resolves
     its app and is no failed launch; lldb is said and left out of
     `--app`. Pluck never connects to a debug port (debugpy has one
-    client). The tab is `--new --tab --tiling manual` (dwm tiling would
-    ignore where the split goes); Kludge is `--split left --size 65% --at
-    <pane> --at-title "debug: <name>"`, the pane id from that `run`'s
-    answer, and a running tab is found in `ply ls` by its pane's `name`
+    client). The tab is `--new --tab`; Kludge (3.50.0) is a tab of its
+    own, `--new --tab --title "kludge: <name>" --tab-title "kludge -
+    <name>"` (`side_args`; 3.25.0 to 3.49.0 it was `--split left --size
+    65% --at <issei pane>` in a `--tiling manual` tab), and a running tab is found in `ply ls` by its pane's `name`
     in session `debug` (`debug::found`), never by a kept id (they
     restart with a cold plyd). 3.47.0: only a pane that runs the
     launch counts (`debug::is_launch`: not a shell by Ply's own
@@ -1831,9 +1839,11 @@ each:
     (the chain rehearsal: stop, then Debug, left two): with Kludge
     8.15.0 `run_routed` looks (`reusable`) for a `kludge: <name>` pane
     running Kludge in a tab with no launch of that name (one beside a
-    kept Issei pane first), closes that kept pane, and opens Issei with
-    `split_args` (right of it, 35 %, `--at`/`--at-title`, `--keep`); a
-    refused split falls back to `tab_args`. `Tail::kludge` then runs
+    kept Issei pane first) and opens Issei with `tab_args` in a new tab
+    (3.50.0; it was `split_args`, right of Kludge, 35 %); the kept Issei
+    pane is closed once that tab is open (`leftovers_with_kludge` with
+    the kept Kludge pane as `keep`), and `Tail::relaunch` focuses
+    Kludge's pane after a `--relaunch` that took. `Tail::kludge` then runs
     `relaunch_args` (`--relaunch`, 5 s) instead of a pane: 0 is done
     (`Said::Kludge` with the kept pane, its tab read again), 3 is
     `mismatched` (Kludge's line once, footer and log, no pane), anything
@@ -2352,7 +2362,8 @@ each:
     appname/profilename, run- appname/profile name". One Ply session
     (`debug::SESSION` = `issei`) for every tab Pluck starts for Issei;
     `debug::kind_title(kind, name)` = `<kind> - <name>` for `run`,
-    `test`, `debug`, `sync` (`ply::pluck_named` knows all four);
+    `test`, `debug`, `sync`, `make` (3.50.0; `ply::pluck_named` knows
+    them, and `kludge` and `editor`);
     `target_name` makes a profile named like a project `<name>
     (profile)`, so the two never share a tab (or a Kludge set).
     - **Landing.** `debug::land(ply, log, title, cwd, argv, env,
@@ -2361,10 +2372,12 @@ each:
       `found_titled`: `Found::Running(pane)` → `Landed::Running` (the
       caller focuses it and starts nothing: `go_to_running`, the footer
       `running already; went to its tab`); `Found::Leftover(pane)` (the
-      `--keep` pane of an ended run) → `into_tab_args` (`--split right
-      --at <pane> --at-title <title>`), a new tab if Ply refuses;
-      otherwise `new_tab_args` (`--new --tab`, which also makes a
-      missing session). Then `ls` again and every pane of the title with
+      `--keep` pane of an ended run) is logged; either way
+      `new_tab_args` (`--new --tab`, which also makes a missing
+      session; 3.50.0: never `into_tab_args`'s `--split right --at`,
+      gone). 3.50.0: make targets land the same way (`Item::Make`,
+      `Op::Make`, `IsseiSource::make`, tab `make_title`: `make -
+      <slug>: <target>`, argv `make <target>` after `parse::safe_target`). Then `ls` again and every pane of the title with
       no launch in it is closed (`ply::close`, checked by session and
       title), the new one never; the tab number is read after that.
       `--keep` on every pane, `--tab-title` with Ply 3.23.0.

@@ -351,12 +351,16 @@ fn doing(p: &Pane) -> String {
 /// `<project> · <env> · <mode>` and `<profile> · <env> · profile`, Open
 /// Issei's `issei`, Kludge's `kludge` and `kludge · <file>:<line>`; 3.49.0
 /// the tabs of session `issei`: `run - <name>`, `test - <name>`, `debug -
-/// <name>`, `sync - <name>`. Only such a pane is split beside with
-/// `--at-title` (module docs).
+/// <name>`, `sync - <name>`; 3.50.0 `make - <project>: <target>` and the
+/// debug's own tabs `kludge - <name>`, `editor - <name>`. Only such a pane
+/// is split beside with `--at-title` (module docs).
 pub fn pluck_named(name: &str) -> bool {
     let parts: Vec<&str> = name.split(" · ").collect();
     let kind_tab = name.split_once(" - ").is_some_and(|(k, rest)| {
-        matches!(k, "run" | "test" | "debug" | "sync") && !rest.trim().is_empty()
+        matches!(
+            k,
+            "run" | "test" | "debug" | "sync" | "make" | "kludge" | "editor"
+        ) && !rest.trim().is_empty()
     });
     kind_tab
         || matches!(name, "issei" | "kludge")
@@ -2471,6 +2475,10 @@ pub(crate) mod tests {
             "test - demo-shop",
             "debug - shop (profile)",
             "sync - demo-shop/api",
+            // 3.50.0: a make target's tab, and the debug's own tabs.
+            "make - demo-shop: test",
+            "kludge - shop",
+            "editor - shop",
         ] {
             assert!(pluck_named(ours), "{ours}");
         }
@@ -2482,7 +2490,8 @@ pub(crate) mod tests {
             "a ·  · c",
             "zsh",
             "run - ",
-            "make - x",
+            "make - ",
+            "build - x",
         ] {
             assert!(!pluck_named(theirs), "{theirs}");
         }

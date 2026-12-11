@@ -169,6 +169,62 @@ pub struct Project {
     /// Issei, which takes only `ENVS`.
     #[serde(default)]
     pub envs: Vec<String>,
+    /// Issei 7.1.0: the project's root Makefile and its targets, read
+    /// statically (`make` never run); None: none at the root (or an older
+    /// Issei). A Makefile with no target Pluck can run still counts: its
+    /// project has no Sync dependencies rows.
+    #[serde(default)]
+    pub make: Option<Make>,
+}
+
+/// `list --json`'s `make` of a project (Issei 7.1.0): `make <target>` runs
+/// in `cwd` (the project's root), `file` the Makefile found there.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Make {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub targets: Vec<MakeTarget>,
+}
+
+/// One target of a Makefile: its name, the `## text` on its line, and
+/// whether `.PHONY` lists it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct MakeTarget {
+    pub name: String,
+    #[serde(default)]
+    pub desc: Option<String>,
+    #[serde(default)]
+    pub phony: bool,
+}
+
+impl Make {
+    /// The file's own name (`Makefile`, `GNUmakefile`), for words.
+    pub fn file_name(&self) -> String {
+        std::path::Path::new(&self.file)
+            .file_name()
+            .map_or_else(|| "Makefile".into(), |f| f.to_string_lossy().into_owned())
+    }
+
+    /// The targets Pluck runs: each name checked again here (Issei
+    /// refuses the rest at parse time), so one goes into argv as one
+    /// argument after `make` and nothing else: no leading `-` (an
+    /// option), only `[A-Za-z0-9._/+-]`.
+    pub fn runnable(&self) -> impl Iterator<Item = &MakeTarget> {
+        self.targets.iter().filter(|t| safe_target(&t.name))
+    }
+}
+
+/// A make target name that is safe as one argv element after `make`.
+pub fn safe_target(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '-'))
 }
 
 impl Project {

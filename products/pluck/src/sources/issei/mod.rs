@@ -288,6 +288,14 @@ pub enum Item {
         slug: String,
         app: String,
     },
+    /// 3.50.0: a target of the project's root Makefile (Issei 7.1.0's
+    /// `make`), a row `make <target>` under the project in All projects:
+    /// Enter runs `make <target>` in the project's root in session
+    /// `issei`, tab `make - <slug>: <target>`, the pane kept for its output.
+    Make {
+        slug: String,
+        target: String,
+    },
     /// The debug chooser of Run row `row` (3.25.0): its apps, each debug
     /// or run, reached as child `CHOOSE`.
     DebugApps {
@@ -487,6 +495,14 @@ impl Item {
     fn run_row(&self) -> bool {
         matches!(self, Item::RunProject { .. } | Item::RunProfile { .. })
     }
+
+    /// A row whose one command runs in its own tab of session `issei`
+    /// (3.49.0 Sync dependencies, 3.50.0 a make target): Enter starts it
+    /// or goes to it, `Ctrl+k` stops it, `Ctrl+g` goes to it, `Ctrl+o`
+    /// shows the command.
+    fn tab_row(&self) -> bool {
+        matches!(self, Item::Sync { .. } | Item::Make { .. })
+    }
 }
 
 /// A parsed level, before it goes into the arena.
@@ -626,6 +642,9 @@ pub enum Op {
     /// 3.49.0: Enter on a `Sync dependencies` row (node `n`): its command
     /// in its tab of session `issei`.
     Sync(usize),
+    /// 3.50.0: Enter on a `make <target>` row (node `n`): `make <target>`
+    /// in its tab of session `issei`.
+    Make(usize),
     /// 3.49.0: `Ctrl+o` on a Run or Sync row: the detail `id` (its tab's,
     /// what it said and why it failed; or the sync command).
     Show(u64),
@@ -1162,12 +1181,15 @@ fn app_row(slug: &str, a: &parse::App, policy: bool) -> Built {
     )
 }
 
-/// Projects: each project with its apps, then Help.
+/// Projects: each project with its apps, then (3.50.0, Issei 7.1.0) a
+/// row per target of its root Makefile, `make <target>`, its `## text`
+/// as the hint; then Help.
 fn projects_level(list: &[Project], home: Option<&Path>, policy: bool) -> Vec<Built> {
     let mut v: Vec<Built> = list
         .iter()
         .map(|p| {
-            let apps = p.apps.iter().map(|a| app_row(&p.slug, a, policy)).collect();
+            let mut apps: Vec<Built> = p.apps.iter().map(|a| app_row(&p.slug, a, policy)).collect();
+            apps.extend(make_rows(p));
             let hint = format!(
                 "{} · {}",
                 apps_words(p.apps.len()),
@@ -1185,6 +1207,38 @@ fn projects_level(list: &[Project], home: Option<&Path>, policy: bool) -> Vec<Bu
         .collect();
     v.push(Built::help(Some("list")));
     v
+}
+
+/// A project's make targets as rows (3.50.0): `make <target>`, the hint
+/// its `## text` when the Makefile gives one, else the file it is from.
+/// A name that is no safe single argument (`parse::safe_target`) is left
+/// out.
+fn make_rows(p: &Project) -> Vec<Built> {
+    let Some(m) = &p.make else {
+        return Vec::new();
+    };
+    let file = m.file_name();
+    m.runnable()
+        .map(|t| {
+            let hint = match t.desc.as_deref().map(str::trim) {
+                Some(d) if !d.is_empty() => d.to_string(),
+                _ => format!("from {file}"),
+            };
+            Built::leaf(
+                &format!("make {}", t.name),
+                &hint,
+                Item::Make {
+                    slug: p.slug.clone(),
+                    target: t.name.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// A make target's tab (3.50.0): `make - <slug>: <target>`.
+pub fn make_title(slug: &str, target: &str) -> String {
+    debug::kind_title("make", &format!("{slug}: {target}"))
 }
 
 /// Env: each project, its keys loaded when opened, then Help.
@@ -1310,9 +1364,12 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
             },
         ));
     }
-    // 3.49.0: the apps Issei 6.1.0 reports a sync command for.
+    // 3.49.0: the apps Issei 6.1.0 reports a sync command for. 3.50.0: not
+    // in a project with a root Makefile (Issei 7.1.0's `make`): its own
+    // targets say how it installs, under the project in All projects.
     let syncs: Vec<Built> = list
         .iter()
+        .filter(|p| p.make.is_none())
         .flat_map(|p| {
             p.apps.iter().filter_map(move |a| {
                 let s = a.sync.as_ref().filter(|s| !s.argv.is_empty())?;
@@ -2568,18 +2625,22 @@ impl IsseiSource {
                 dim: false,
             };
         }
-        // A launch (3.49.0: or a sync) running in a Ply tab of Pluck's.
+        // A launch (3.49.0: or a sync) running in a Ply tab of Pluck's;
+        // 3.50.0: a sync's or a make target's ended one too while its pane
+        // is held (`ended · its tab is held`: its output is there).
+        let tab_row = node.item.tab_row();
         let in_ply = self.ply_title(&node.item).and_then(|t| {
             self.ply_runs
                 .iter()
                 .rev()
-                .find(|r| r.title == t && r.running())
+                .find(|r| r.title == t && (r.running() || (tab_row && r.reachable())))
         });
         let here = self.runs.get(&node.item);
         let in_ply = in_ply.filter(|_| !here.is_some_and(Run::running));
         let tag = match (&node.item, here) {
-            // 3.49.0: a sync runs only in Ply: its state alone.
-            (Item::Sync { .. }, _) if in_ply.is_some() => {
+            // 3.49.0: a sync (3.50.0: a make target) runs only in Ply:
+            // its state alone.
+            (item, _) if item.tab_row() && in_ply.is_some() => {
                 in_ply.map_or_else(String::new, PlyRun::tag)
             }
             _ if in_ply.is_some() => {
@@ -2837,6 +2898,28 @@ impl IsseiSource {
                 v.push(format!("{m}o the command"));
                 return v;
             }
+            // 3.50.0: a make target, as a sync row.
+            Item::Make { target, .. } => {
+                let n = *id as usize;
+                let running = self.row_ply(n, false).is_some();
+                let mut v = vec![if running && self.can_focus() {
+                    "Enter go to it".to_string()
+                } else {
+                    format!("Enter make {target}")
+                }];
+                if running {
+                    v.push(format!("{m}k stop"));
+                }
+                // Ended, its pane held: its output is there to read.
+                let held = self
+                    .row_ply(n, true)
+                    .is_some_and(|i| self.ply_runs[i].reachable());
+                if held && !running && self.can_focus() {
+                    v.push(format!("{m}g its output"));
+                }
+                v.push(format!("{m}o the command"));
+                return v;
+            }
             Item::GoTo { .. } => vec!["Enter go to it".into()],
             Item::DebugApp { .. } => vec!["Enter start".into(), "Space debug or run".into()],
             Item::Branch { .. } => vec!["Enter where to open Kludge's Git tab".into()],
@@ -2917,8 +3000,8 @@ impl IsseiSource {
     /// `Ctrl+o` on a row: its last run.
     pub fn ctrl_o(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
-        // 3.49.0: a sync row: its command.
-        if matches!(self.nodes[n].item, Item::Sync { .. }) {
+        // 3.49.0: a sync row (3.50.0: a make row): its command.
+        if self.nodes[n].item.tab_row() {
             return Some(Op::Show(n as u64));
         }
         // A Run row: its tab in Ply that runs, else its newest one (what
@@ -2942,6 +3025,7 @@ impl IsseiSource {
                 test: false,
             }),
             Item::Sync { .. } => Action::Issei(Op::Sync(n)),
+            Item::Make { .. } => Action::Issei(Op::Make(n)),
             Item::Place { .. } | Item::GoTo { .. } => Action::Issei(Op::RunIn(n)),
             Item::DebugApp { row, .. } => Action::Issei(Op::DebugStart { row: *row }),
             Item::Branch { .. } => Action::Issei(Op::Pick(n)),
@@ -3121,7 +3205,7 @@ impl IsseiSource {
         // runs (its newest), or its launch here.
         if id & (RUN_ID | PLY_ID | ERROR_ID | TYPED_ID) == 0
             && let Some(n) = self.node_index(id)
-            && (self.nodes[n].item.run_row() || matches!(self.nodes[n].item, Item::Sync { .. }))
+            && (self.nodes[n].item.run_row() || self.nodes[n].item.tab_row())
         {
             if let Some(i) = self.row_ply(n, false) {
                 return self.stop_ply(PLY_ID | i as u64, wake);
@@ -4217,6 +4301,88 @@ impl IsseiSource {
         RowLaunch::InPly
     }
 
+    /// Enter on a `make <target>` row (3.50.0): `make <target>` in the
+    /// project's root (Issei's `make.cwd`), session `issei`, tab `make -
+    /// <slug>: <target>`, the pane kept when make ends so its output can
+    /// be read. The target is one argument after `make` (no shell). A
+    /// target running there is gone to instead; one that ended has its
+    /// held pane closed once the new tab is open (`debug::land`).
+    pub fn make(&mut self, n: usize, wake: &Waker) -> RowLaunch {
+        let Some(item @ Item::Make { .. }) = self.nodes.get(n).map(|x| x.item.clone()) else {
+            return RowLaunch::Wait;
+        };
+        let Item::Make { slug, target } = &item else {
+            return RowLaunch::Wait;
+        };
+        let Some(m) = self
+            .projects
+            .iter()
+            .find(|p| &p.slug == slug)
+            .and_then(|p| p.make.clone())
+        else {
+            return RowLaunch::Wait;
+        };
+        if !parse::safe_target(target) {
+            self.status
+                .push(format!("make {target}: not a target Pluck runs"));
+            return RowLaunch::Wait;
+        }
+        let argv = vec!["make".to_string(), target.clone()];
+        if self.ply.is_none() || self.ply_probe.runs() == Some(false) {
+            self.status.push(format!(
+                "make targets run in a Ply tab: {} (or in a terminal: cd {} && {})",
+                ply::OLDER,
+                crate::terminal::shell_quote(&m.cwd),
+                crate::terminal::shell_line(&argv)
+            ));
+            return RowLaunch::Wait;
+        }
+        let title = make_title(slug, target);
+        if let Some(i) = self.row_ply(n, false) {
+            let r = &self.ply_runs[i];
+            let (session, pane, t) = (r.session.clone(), r.pane, r.title.clone());
+            return match self.go_to_running(session, pane, t, wake) {
+                Some(msg) => {
+                    self.status.push(msg);
+                    RowLaunch::InPly
+                }
+                None => RowLaunch::Wait,
+            };
+        }
+        let cwd = PathBuf::from(&m.cwd);
+        if !cwd.is_dir() {
+            self.status
+                .push(format!("{title}: {} is not a folder", m.cwd));
+            return RowLaunch::Wait;
+        }
+        let argv = ply::with_pane_env(argv, &ply::pane_vars());
+        self.land_in_tab(title, cwd, argv, wake);
+        RowLaunch::InPly
+    }
+
+    /// A make row's detail (3.50.0): the command, where it runs, the file,
+    /// its tab.
+    fn make_text(&self, slug: &str, target: &str) -> Option<String> {
+        let p = self.projects.iter().find(|p| p.slug == slug)?;
+        let m = p.make.as_ref()?;
+        let t = m.targets.iter().find(|t| t.name == target)?;
+        Some(format!(
+            "make {target} · {slug}\n\n{}command     make {target}\nin          {}\nfrom        {}\nphony       {}\ntab         {} (Ply session {})\n\n\
+             Enter runs it there; the pane stays when make ends, so its output can be read (Ctrl+g goes to it). Ctrl+k stops it.\n\
+             Issei reads the targets from the file; neither it nor Pluck runs make to list them, and nothing is written in the project.\n",
+            t.desc
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!("{}\n\n", d.trim()))
+                .unwrap_or_default(),
+            parse::tilde(&m.cwd, self.home.as_deref()),
+            parse::tilde(&m.file, self.home.as_deref()),
+            if t.phony { "yes" } else { "no" },
+            make_title(slug, target),
+            debug::SESSION,
+        ))
+    }
+
     /// A sync row's detail (3.49.0): the exact command, where it runs, what
     /// decided it, its tab.
     fn sync_text(&self, slug: &str, app: &str) -> Option<String> {
@@ -4407,8 +4573,7 @@ impl IsseiSource {
         let id = match self.node_index(id) {
             Some(n)
                 if id & (RUN_ID | PLY_ID | ERROR_ID | TYPED_ID) == 0
-                    && (self.nodes[n].item.run_row()
-                        || matches!(self.nodes[n].item, Item::Sync { .. })) =>
+                    && (self.nodes[n].item.run_row() || self.nodes[n].item.tab_row()) =>
             {
                 PLY_ID | self.row_ply(n, true)? as u64
             }
@@ -4435,6 +4600,7 @@ impl IsseiSource {
                 &self.profile_name(name),
             )),
             Item::Sync { slug, app } => Some(debug::kind_title("sync", &sync_name(slug, app))),
+            Item::Make { slug, target } => Some(make_title(slug, target)),
             _ => None,
         }
     }
@@ -4452,7 +4618,7 @@ impl IsseiSource {
         let name = match &self.nodes.get(n).map(|x| &x.item) {
             Some(Item::RunProject { slug }) => slug.clone(),
             Some(Item::RunProfile { name, .. }) => self.profile_name(name),
-            Some(item @ Item::Sync { .. }) => return self.ply_title(item).into_iter().collect(),
+            Some(item) if item.tab_row() => return self.ply_title(item).into_iter().collect(),
             _ => return Vec::new(),
         };
         ["run", "test", "debug"]
@@ -5174,6 +5340,7 @@ impl Source for IsseiSource {
             }
             Item::Finding { text } => local(text.clone()),
             Item::Sync { slug, app } => local(self.sync_text(slug, app)?),
+            Item::Make { slug, target } => local(self.make_text(slug, target)?),
             Item::TokenStatus => match self.token_status.as_ref()? {
                 Ok(st) => local(st.text()),
                 Err(e) => Body::Failed(e.clone()),

@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    detect::vscode::Candidate,
+    detect::{make::Makefile, vscode::Candidate},
     launch::{AppRun, AppStatus, LaunchPlan, RunState, plan, ports, preflight},
     model::{EnvName, Mode, Project},
     projenv, runnables, storeenv,
@@ -26,14 +26,18 @@ pub const DEBUG_KEY: char = 'b';
 /// so an early breakpoint is not run past before you attach.
 pub const DEBUG_WAIT_KEY: char = 'B';
 
-/// A project's launch configs, read on a thread: `(slug, configs)`.
-type ConfigsRead = (String, Vec<Candidate>);
+/// A project's launch configs and its root Makefile (7.1.0), read on a
+/// thread: `(slug, configs, makefile)`.
+type ConfigsRead = (String, Vec<Candidate>, Option<Makefile>);
 
 /// Each project's VS Code launch configs, read once on a thread when
 /// first asked for (`.vscode/launch.json`, an app folder's, a root
-/// `*.code-workspace`: [`crate::detect::vscode::read`], read only).
+/// `*.code-workspace`: [`crate::detect::vscode::read`], read only), and
+/// on the same thread its root Makefile's targets (7.1.0,
+/// [`crate::detect::make::read`]): the page draws, never reads a file.
 pub(crate) struct Configs {
     read: HashMap<String, Vec<Candidate>>,
+    makes: HashMap<String, Option<Makefile>>,
     reading: HashSet<String>,
     tx: mpsc::Sender<ConfigsRead>,
     rx: mpsc::Receiver<ConfigsRead>,
@@ -44,6 +48,7 @@ impl Default for Configs {
         let (tx, rx) = mpsc::channel();
         Self {
             read: HashMap::new(),
+            makes: HashMap::new(),
             reading: HashSet::new(),
             tx,
             rx,
@@ -55,6 +60,12 @@ impl Configs {
     /// `p`'s configs, `None` while they are being read.
     pub(crate) fn of(&self, p: &Project) -> Option<&Vec<Candidate>> {
         self.read.get(&p.slug)
+    }
+
+    /// `p`'s root Makefile: `None` while it is being read, `Some(None)`
+    /// when it has none.
+    pub(crate) fn make(&self, p: &Project) -> Option<&Option<Makefile>> {
+        self.makes.get(&p.slug)
     }
 
     /// Which launch config each stored app of `p` was made from (`None`
@@ -80,15 +91,17 @@ impl Configs {
         std::thread::spawn(move || {
             let root = std::fs::canonicalize(&p.root).unwrap_or(p.root.clone());
             let (cands, _notes) = crate::detect::vscode::read(&root, &p.apps);
-            let _ = tx.send((p.slug, cands));
+            let make = crate::detect::make::read(&p.root);
+            let _ = tx.send((p.slug, cands, make));
         });
     }
 
     /// Adopt what the threads read; `true` when something came in.
     pub(crate) fn poll(&mut self) -> bool {
         let mut got = false;
-        while let Ok((slug, cands)) = self.rx.try_recv() {
+        while let Ok((slug, cands, make)) = self.rx.try_recv() {
             self.reading.remove(&slug);
+            self.makes.insert(slug.clone(), make);
             self.read.insert(slug, cands);
             got = true;
         }
@@ -98,10 +111,12 @@ impl Configs {
     /// Read `slug`'s again next time (a rescan, an onboarding).
     pub(crate) fn forget(&mut self, slug: &str) {
         self.read.remove(slug);
+        self.makes.remove(slug);
     }
 
     pub(crate) fn clear(&mut self) {
         self.read.clear();
+        self.makes.clear();
     }
 }
 

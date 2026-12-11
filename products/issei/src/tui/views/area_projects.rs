@@ -524,6 +524,12 @@ impl ProjectsArea {
             }
             lines.push(Line::from(Span::styled(cut(text), muted)));
         }
+        // 7.1.0: the root Makefile's targets, read with the launch
+        // configs (`Configs`); nothing while reading or with none. Run
+        // from Pluck, not from here.
+        if let Some(Some(m)) = self.configs.make(&p) {
+            lines.push(Line::from(Span::styled(cut(make_line(m)), muted)));
+        }
         lines.push(Line::from(""));
 
         // Apps.
@@ -901,4 +907,14 @@ impl View<Msg> for ProjectsArea {
     fn take_goto(&mut self) -> Option<usize> {
         self.tab.take_goto()
     }
+}
+
+/// The project page's make line (7.1.0): `make: 3 targets (Makefile)`.
+pub(crate) fn make_line(m: &crate::detect::make::Makefile) -> String {
+    let n = m.targets.len();
+    format!(
+        "make: {n} target{} ({})",
+        if n == 1 { "" } else { "s" },
+        m.name()
+    )
 }

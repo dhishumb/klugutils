@@ -100,7 +100,7 @@ pub const ESC: Binding = Binding {
 };
 pub const TUCK: Binding = Binding {
     keys: &[TUCK_KEY],
-    what: "tuck the panel away, everything kept (a run keeps going); again, from any app: back",
+    what: "in every view: tuck the panel away, everything kept (a run keeps going); again, from any app: back",
     place: Place::Shared,
     hint: "tuck away",
 };
@@ -137,6 +137,8 @@ pub const KEYS: &[Binding] = &[
     ),
     // ── Shared ──
     HELP,
+    // 3.50.0: second, so it is seen ("its just not mentioned anywhere").
+    TUCK,
     row(
         &["Up", "Down"],
         "move the highlight (a reading view: scroll)",
@@ -156,7 +158,6 @@ pub const KEYS: &[Binding] = &[
         Place::Common(Common::NextPrev, "section"),
     ),
     SETTINGS,
-    TUCK,
     row(
         &[EXPAND_KEY],
         "a reading view: more room, or compact again",
@@ -733,6 +734,23 @@ mod tests {
         }
         // Pluck's leader as the footers spell it.
         assert_eq!(crate::platform::MOD_LABEL, "Ctrl+");
+    }
+
+    /// 3.50.0, "its just not mentioned anywhere": the tuck key is the
+    /// shared keys' second row (every view's help has it, right after
+    /// Ctrl+/), and Settings › Hotkeys names it with the others.
+    #[test]
+    fn the_tuck_key_is_near_the_top_of_the_shared_keys_and_in_settings() {
+        let shared: Vec<&Binding> = KEYS
+            .iter()
+            .filter(|b| matches!(b.place, Place::Common(..) | Place::Shared))
+            .collect();
+        assert_eq!(shared[1].keys, [TUCK_KEY]);
+        assert!(shared[1].what.starts_with("in every view: "));
+        assert!(sample().covers(TUCK_KEY));
+        let (name, what) = crate::settings::TUCK_ROW;
+        assert_eq!(name, "Tuck away");
+        assert!(what.starts_with("Ctrl+Shift+h in any view"), "{what}");
     }
 
     /// Tatami's workspace keys (Unreleased) are in the help, under the

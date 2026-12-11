@@ -68,7 +68,30 @@ pub fn project_json(db: &Db, p: &Project) -> Value {
             );
             v
         }).collect::<Vec<_>>(),
+        // 7.1.0: the make targets of the project's root Makefile
+        // (`detect::make`, read statically, never by running make), or
+        // null. Issei runs nothing: a caller (Pluck) runs `make <name>`
+        // in `cwd`.
+        "make": make_json(crate::detect::make::read(&p.root).as_ref()),
     })
+}
+
+/// `{"file","cwd","targets":[{"name","desc","phony"}]}` of a project's
+/// root Makefile, or null. `targets` is empty for a file too big or not
+/// UTF-8 (a Makefile all the same).
+pub fn make_json(m: Option<&crate::detect::make::Makefile>) -> Value {
+    match m {
+        Some(m) => json!({
+            "file": m.file,
+            "cwd": m.cwd,
+            "targets": m.targets.iter().map(|t| json!({
+                "name": t.name,
+                "desc": t.desc,
+                "phony": t.phony,
+            })).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
 }
 
 /// `{"tool","argv","cwd","by"}` of an app's sync command, or null.

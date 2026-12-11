@@ -774,6 +774,19 @@ fn fit_footer(text: &str, expanded: bool, fits: impl Fn(&str) -> bool) -> String
         .unwrap_or(more)
 }
 
+/// The clipboard's footer while paste on select lacks the grant.
+const FOOTER_AX: &str = "Cmd+v to paste · click to enable Accessibility";
+
+/// Between the view's keys and the tuck key's hint in a corner (3.50.0).
+const TUCK_GAP: f32 = 16.0;
+
+/// Whether `Ctrl+Shift+h tuck away` (`hint` wide) fits in the footer's
+/// right corner beside the view's keys (`keys` wide) in `width` (3.50.0);
+/// when not, it goes to the header's corner and the keys keep the footer.
+fn tuck_fits(keys: f32, hint: f32, width: f32) -> bool {
+    keys + TUCK_GAP + hint <= width
+}
+
 /// After showing, the window reports "unfocused" for a frame or two until
 /// the OS makes it key. Until it has been seen focused, and for this
 /// long, that is not taken as the user going to another app (3.22.1:
@@ -885,6 +898,10 @@ pub struct PluckApp {
     /// Why the global `TUCK_KEY` could not be registered: said once in
     /// the footer the next time the panel shows.
     tuck_key_note: Option<String>,
+    /// 3.50.0: the view's keys left no room for `Ctrl+Shift+h tuck away`
+    /// in the footer's right corner last frame: the header's right
+    /// corner shows it (`tuck_hint`).
+    tuck_up: bool,
     window_configured: bool,
     /// Can we synthesize the paste keystroke? Re-checked on every show so
     /// the footer hint clears as soon as the grant lands (no restart).
@@ -1070,6 +1087,7 @@ impl PluckApp {
             aside: None,
             tuck_key: false,
             tuck_key_note: None,
+            tuck_up: false,
             window_configured: false,
             monitor: None,
             applied: None,
@@ -1197,6 +1215,7 @@ impl PluckApp {
             aside: None,
             tuck_key: false,
             tuck_key_note: None,
+            tuck_up: false,
             window_configured: true,
             monitor: None,
             applied: None,
@@ -2442,6 +2461,12 @@ impl PluckApp {
             // 3.49.0: Sync dependencies, in its tab.
             Op::Sync(n) => {
                 if i.sync(n, &wake) == sources::issei::RowLaunch::InPly {
+                    self.handoff = true;
+                }
+            }
+            // 3.50.0: a make target, in its tab.
+            Op::Make(n) => {
+                if i.make(n, &wake) == sources::issei::RowLaunch::InPly {
                     self.handoff = true;
                 }
             }
@@ -6908,7 +6933,27 @@ impl PluckApp {
 
     /// 38 pt: the search field, then the open source's sections at the
     /// right (when it has any).
+    ///
+    /// 3.50.0: when the footer had no room for `Ctrl+Shift+h tuck away`
+    /// beside the view's keys (`tuck_up`), it is in this row's right
+    /// corner instead.
     fn draw_header(&mut self, ui: &mut Ui, pal: &Palette) {
+        match self.tuck_hint().filter(|_| self.tuck_up) {
+            Some(h) => {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(h).size(10.5).color(pal.dim));
+                    ui.add_space(TUCK_GAP);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        self.draw_header_left(ui, pal);
+                    });
+                });
+            }
+            None => self.draw_header_left(ui, pal),
+        }
+    }
+
+    /// The header but the tuck hint.
+    fn draw_header_left(&mut self, ui: &mut Ui, pal: &Palette) {
         // A detail view: its title in place of the search field; code's
         // with where it is (3.21.0).
         if let Some(d) = self.detail_content() {
@@ -7029,30 +7074,103 @@ impl PluckApp {
     /// in the clipboard, while the paste keystroke would be dropped for
     /// want of the Accessibility grant — how to paste and a click target
     /// that opens the right System Settings pane.
+    ///
+    /// 3.50.0: `Ctrl+Shift+h tuck away` in its right corner, in every
+    /// view, while the view's keys leave room for it; when they do not,
+    /// the header's right corner has it (`tuck_up`), so the view's own
+    /// keys are never pushed out by it.
     fn draw_footer(&mut self, ui: &mut Ui, pal: &Palette) {
+        let left = self.footer_left(ui, pal);
+        let hint = self.tuck_hint();
+        let font = FontId::proportional(11.0);
+        let width = |t: &str| {
+            ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
+                .size()
+                .x
+        };
+        let fits = hint
+            .as_deref()
+            .is_some_and(|h| tuck_fits(width(&left), width(h), ui.available_width()));
+        self.tuck_up = hint.is_some() && !fits;
+        match hint.filter(|_| fits) {
+            Some(h) => {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(h).size(11.0).color(pal.dim));
+                    ui.add_space(TUCK_GAP);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        self.draw_footer_left(ui, pal, left);
+                    });
+                });
+            }
+            None => self.draw_footer_left(ui, pal, left),
+        }
+    }
+
+    /// The tuck key's hint (3.50.0), in every view of the panel; none
+    /// while something is set aside: the footer starts with
+    /// `Ctrl+Shift+h back to <what>` then.
+    fn tuck_hint(&self) -> Option<String> {
+        self.aside.is_none().then(|| keys::TUCK.hint())
+    }
+
+    /// Whether the accessibility line takes the footer (the clipboard,
+    /// paste on select, the grant missing).
+    fn footer_needs_ax(&self) -> bool {
+        self.open_source() == Some(SourceId::Clipboard)
+            && self.cfg.paste_on_select
+            && !self.accessibility_ok
+            && matches!(self.mode, Mode::Search)
+    }
+
+    /// The footer's text as `draw_footer_left` shows it (a reading view's
+    /// keys fitted to the width).
+    fn footer_left(&self, ui: &Ui, pal: &Palette) -> String {
         if let Some((msg, at)) = &self.status
             && at.elapsed() < STATUS_FOR
         {
-            ui.label(RichText::new(msg.as_str()).size(11.0).color(pal.fg));
-            return;
+            return msg.clone();
         }
-        // The Help view's own keys, whatever is under it.
         if self.help.is_some() {
-            ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
+            return self.footer_text();
+        }
+        if self.footer_needs_ax() {
+            return FOOTER_AX.to_string();
+        }
+        if self.in_note()
+            && let Some(place) = self.note_place()
+        {
+            return format!("{}   {place}", self.footer_text());
+        }
+        let text = self.footer_text();
+        // A reading view (3.22.0): compact, the keys that fit and how to
+        // get more room; expanded, all of them.
+        if self.reading_kind().is_some() && matches!(self.mode, Mode::Search) {
+            let width = ui.available_width();
+            let font = FontId::proportional(11.0);
+            return fit_footer(&text, self.expanded(), |t| {
+                ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
+                    .size()
+                    .x
+                    <= width
+            });
+        }
+        text
+    }
+
+    /// The footer but the tuck hint: `text` from `footer_left`.
+    fn draw_footer_left(&mut self, ui: &mut Ui, pal: &Palette, text: String) {
+        if let Some((_, at)) = &self.status
+            && at.elapsed() < STATUS_FOR
+        {
+            ui.label(RichText::new(text).size(11.0).color(pal.fg));
             return;
         }
-        let clipboard = self.open_source() == Some(SourceId::Clipboard);
-        let needs_ax = self.cfg.paste_on_select && !self.accessibility_ok;
-        if clipboard && needs_ax && matches!(self.mode, Mode::Search) {
+        if self.help.is_none() && self.footer_needs_ax() {
             let r = ui
                 .add(
-                    egui::Label::new(
-                        RichText::new("Cmd+v to paste · click to enable Accessibility")
-                            .size(11.0)
-                            .color(pal.accent),
-                    )
-                    .sense(Sense::click())
-                    .selectable(false),
+                    egui::Label::new(RichText::new(text).size(11.0).color(pal.accent))
+                        .sense(Sense::click())
+                        .selectable(false),
                 )
                 .on_hover_text(format!(
                     "Selecting copies the item and returns you to your app. With Accessibility \
@@ -7068,7 +7186,8 @@ impl PluckApp {
             }
             return;
         }
-        if self.in_note()
+        if self.help.is_none()
+            && self.in_note()
             && let Some(place) = self.note_place()
         {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7078,19 +7197,6 @@ impl PluckApp {
                 });
             });
             return;
-        }
-        let mut text = self.footer_text();
-        // A reading view (3.22.0): compact, the keys that fit and how to
-        // get more room; expanded, all of them.
-        if self.reading_kind().is_some() && matches!(self.mode, Mode::Search) {
-            let width = ui.available_width();
-            let font = FontId::proportional(11.0);
-            text = fit_footer(&text, self.expanded(), |t| {
-                ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
-                    .size()
-                    .x
-                    <= width
-            });
         }
         ui.label(RichText::new(text).size(11.0).color(pal.dim));
     }
@@ -7179,11 +7285,9 @@ impl PluckApp {
             } else {
                 vec![scroll.to_string()]
             };
-            // A run (3.22.1): it can be put out of the way and keep going
-            // (3.25.3: with something set aside, the key goes back to it).
-            if self.detail_run && self.aside.is_none() {
-                hints.push(keys::TUCK.hint());
-            }
+            // A run (3.22.1) can be put out of the way and keep going:
+            // 3.50.0, the footer's corner says so in every view
+            // (`tuck_hint`), so it is no longer one of the run's keys.
             hints.push(format!("{m}c copy"));
             let src = self.registry.get(d.source);
             let secret = self.detail_content().is_some_and(|c| c.body.has_secret());
@@ -10957,13 +11061,13 @@ mod tests {
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(path(&app), [2], "out of the chooser");
         let t = Instant::now();
-        while !ply_runs(&p).iter().any(|c| c.contains(&"--tiling".into())) {
+        while !ply_runs(&p).iter().any(|c| c.contains(&"--events".into())) {
             assert!(t.elapsed() < Duration::from_secs(2));
             std::thread::sleep(Duration::from_millis(5));
         }
         let tab = ply_runs(&p)
             .into_iter()
-            .find(|c| c.contains(&"--tiling".into()))
+            .find(|c| c.contains(&"--events".into()))
             .unwrap();
         assert!(tab.windows(2).any(|w| w == ["--debug-apps", "api"]));
         let at = tab.iter().position(|a| a == "--events").unwrap();
@@ -15167,11 +15271,8 @@ mod tests {
         let run = running_index(&mut app, &ctx);
         let (view, selected) = (app.view.clone(), app.selected);
         frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.footer_text().contains("Ctrl+Shift+h tuck away"),
-            "{}",
-            app.footer_text()
-        );
+        // 3.50.0: in the footer's corner (`tuck_hint`), as in every view.
+        assert_eq!(app.tuck_hint().as_deref(), Some("Ctrl+Shift+h tuck away"));
         assert!(
             app.registry.kludge.as_ref().unwrap().running(run),
             "mid-run"
@@ -15484,6 +15585,179 @@ mod tests {
         assert_eq!(app.open_source(), Some(SourceId::Clipboard));
     }
 
+    // ───────── 3.50.0: the tuck key, in every view, and said there ─────────
+
+    /// One frame at `width` points wide.
+    fn frame_wide(app: &mut PluckApp, ctx: &egui::Context, width: f32, events: Vec<egui::Event>) {
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        )
+        .textures_delta
+        .clear();
+    }
+
+    /// The user's "no ctrl shift h is ok. its just not mentioned
+    /// anywhere" (they were in Repos, the git view, and tried Ctrl+h):
+    /// Ctrl+Shift+h tucks the panel from every view and mode, whatever
+    /// has the keyboard (the search field, a form's field, the note's
+    /// body, the help's filter), and the global key brings back that
+    /// same view; every one of them has the hint to say so.
+    #[test]
+    fn ctrl_shift_h_tucks_and_brings_back_every_view_and_mode() {
+        type Setup = Box<dyn Fn(&mut PluckApp)>;
+        let open =
+            |s: SourceId| -> Setup { Box::new(move |a| a.enter_view(View::open(s, 0, false))) };
+        let cases: Vec<(&str, Setup)> = vec![
+            ("main menu", Box::new(|_| {})),
+            ("main menu, typed", Box::new(|a| a.query = "clip".into())),
+            ("main menu, jump keys", Box::new(|a| a.jump = true)),
+            (
+                "the System group",
+                Box::new(|a| {
+                    a.enter_view(View::Group {
+                        id: GroupId::System,
+                        from_root: true,
+                    })
+                }),
+            ),
+            ("Repos (the git view)", open(SourceId::Repos)),
+            (
+                "Repos, typed",
+                Box::new(|a| {
+                    a.enter_view(View::open(SourceId::Repos, 0, false));
+                    a.query = "/route".into();
+                }),
+            ),
+            ("Clipboard", open(SourceId::Clipboard)),
+            ("Notes", open(SourceId::Notes)),
+            ("Processes", open(SourceId::Processes)),
+            ("Code", open(SourceId::Kludge)),
+            ("HTTP", open(SourceId::Http)),
+            ("Projects", open(SourceId::Issei)),
+            ("Artifacts", open(SourceId::Artifactory)),
+            ("Browser", open(SourceId::Browser)),
+            ("Passwords", open(SourceId::Passwords)),
+            ("Windows", open(SourceId::Tatami)),
+            ("Containers", open(SourceId::Containers)),
+            (
+                "a detail",
+                Box::new(|a| {
+                    a.enter_view(View::open(SourceId::Clipboard, 0, false));
+                    a.detail = Some(OpenDetail {
+                        source: SourceId::Clipboard,
+                        id: 1,
+                    });
+                }),
+            ),
+            ("the help", Box::new(|a| a.open_help())),
+            (
+                "the help, filtered",
+                Box::new(|a| {
+                    a.open_help();
+                    a.help.as_mut().unwrap().query = "tuck".into();
+                }),
+            ),
+            (
+                "the note editor",
+                Box::new(|a| {
+                    a.enter_view(View::Note {
+                        id: None,
+                        from: NoteFrom::Hotkey,
+                    })
+                }),
+            ),
+            (
+                "naming an item",
+                Box::new(|a| {
+                    a.enter_view(View::open(SourceId::Clipboard, 0, false));
+                    a.mode = Mode::Rename {
+                        id: 1,
+                        is_secret: false,
+                    };
+                }),
+            ),
+            (
+                "saving a secret",
+                Box::new(|a| {
+                    a.enter_view(View::open(SourceId::Clipboard, 0, false));
+                    a.mode = Mode::SaveSecret { entry_id: 1 };
+                }),
+            ),
+            ("Import curl", Box::new(|a| a.enter_view(View::ImportCurl))),
+        ];
+        for (name, setup) in cases {
+            let ctx = egui::Context::default();
+            let (reg, _, _) = full_registry();
+            let mut app = PluckApp::for_test(reg);
+            app.menu_note = false;
+            setup(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            assert!(app.visible, "{name}");
+            let (view, mode, help, detail) = (
+                app.view.clone(),
+                app.mode,
+                app.help.is_some(),
+                app.detail.clone(),
+            );
+            assert_eq!(
+                app.tuck_hint().as_deref(),
+                Some("Ctrl+Shift+h tuck away"),
+                "{name}"
+            );
+            frame(&mut app, &ctx, vec![tuck_key()]);
+            assert!(app.tucked && !app.visible, "{name}: not tucked");
+            app.handle_event(&ctx, Event::Untuck);
+            assert!(app.visible && !app.tucked, "{name}: not back");
+            assert_eq!(app.view, view, "{name}");
+            assert_eq!(app.mode, mode, "{name}");
+            assert_eq!(app.help.is_some(), help, "{name}");
+            assert_eq!(app.detail, detail, "{name}");
+            frame(&mut app, &ctx, vec![]);
+            assert!(app.visible, "{name}");
+        }
+    }
+
+    /// The hint's place: the footer's right corner while the view's keys
+    /// leave room, else the header's (`tuck_up`), so a narrow panel's
+    /// footer keeps the view's own keys; wide again, back to the footer.
+    #[test]
+    fn the_tuck_hint_moves_to_the_header_when_the_footer_is_full() {
+        assert!(tuck_fits(300.0, 120.0, 640.0));
+        assert!(!tuck_fits(520.0, 120.0, 640.0));
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        app.menu_note = false;
+        frame_wide(&mut app, &ctx, 640.0, vec![]);
+        assert!(!app.tuck_up, "room at 640: {}", app.footer_text());
+        frame_wide(&mut app, &ctx, 300.0, vec![]);
+        assert!(app.tuck_up, "no room at 300: the header has it");
+        assert_eq!(
+            app.footer_text(),
+            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc",
+            "the view's keys, all of them"
+        );
+        frame_wide(&mut app, &ctx, 640.0, vec![]);
+        assert!(!app.tuck_up);
+        // While something is set aside the footer starts with `back to`:
+        // no second hint.
+        frame_wide(&mut app, &ctx, 640.0, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::ShowProcesses);
+        assert!(app.aside.is_some());
+        assert_eq!(app.tuck_hint(), None);
+        assert!(app.footer_text().starts_with("Ctrl+Shift+h back to "));
+    }
+
     /// The footer of any view says `Ctrl+Shift+h back to <what>` while
     /// something is set aside, and only then; in the panel the key goes
     /// back to it (never tucks over it).
@@ -15495,7 +15769,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let before = app.footer_text();
         assert!(!before.contains("back to"), "{before}");
-        assert!(before.contains("Ctrl+Shift+h tuck away"), "{before}");
+        assert_eq!(app.tuck_hint().as_deref(), Some("Ctrl+Shift+h tuck away"));
         frame(&mut app, &ctx, vec![tuck_key()]);
         app.handle_event(&ctx, Event::ShowMenu);
         let root = app.footer_text();
@@ -15503,6 +15777,7 @@ mod tests {
             root.starts_with("Ctrl+Shift+h back to Code run: kludge kg index --all   "),
             "{root}"
         );
+        assert_eq!(app.tuck_hint(), None, "one Ctrl+Shift+h hint, not two");
         // Another view still says it.
         app.handle_event(&ctx, Event::ShowProcesses);
         assert!(
@@ -15517,7 +15792,7 @@ mod tests {
         assert!(app.detail_run, "the run view");
         let after = app.footer_text();
         assert!(!after.contains("back to"), "{after}");
-        assert!(after.contains("Ctrl+Shift+h tuck away"), "{after}");
+        assert_eq!(app.tuck_hint().as_deref(), Some("Ctrl+Shift+h tuck away"));
         // Tucked in place (the panel hidden), no footer is shown at all.
         frame(&mut app, &ctx, vec![tuck_key()]);
         assert!(app.tucked && !app.visible && app.aside.is_none());

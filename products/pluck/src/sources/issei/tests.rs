@@ -4754,6 +4754,26 @@ pub(crate) fn ply_runs(p: &crate::ply::tests::FakePly) -> Vec<Vec<String>> {
     p.calls().into_iter().filter(|c| c[0] == "run").collect()
 }
 
+/// A `ply run` that opens Kludge's or a terminal editor's pane (3.50.0:
+/// its own tab, titled `kludge: <name>` / `editor: <name>`).
+fn side_run(c: &[String]) -> bool {
+    c[0] == "run"
+        && c.windows(2).any(|w| {
+            w[0] == "--title" && (w[1].starts_with("kludge: ") || w[1].starts_with("editor: "))
+        })
+}
+
+/// 3.50.0: no `ply run` of Run, Debug, Sync or make splits a pane.
+fn never_split(p: &crate::ply::tests::FakePly) {
+    for c in ply_runs(p) {
+        assert!(
+            !c.iter()
+                .any(|a| a == "--split" || a == "--at" || a == "--tiling"),
+            "{c:?}"
+        );
+    }
+}
+
 #[test]
 fn shift_enter_names_what_needs_updating_and_runs_nothing() {
     for (issei, kludge, ply, want) in [
@@ -4904,8 +4924,6 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
             "issei",
             "--new",
             "--tab",
-            "--tiling",
-            "manual",
             "--cwd",
             "/Users/me",
             "--title",
@@ -4943,30 +4961,27 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
     std::fs::write(&events, EVENTS_TWO).unwrap();
     let t = Instant::now();
     let kludge = loop {
-        if let Some(c) = ply_runs(&p)
-            .into_iter()
-            .find(|c| c.contains(&"left".into()))
-        {
+        if let Some(c) = ply_runs(&p).into_iter().find(|c| side_run(c)) {
             break c;
         }
         assert!(t.elapsed() < Duration::from_secs(2), "Kludge never opened");
         std::thread::sleep(Duration::from_millis(5));
     };
+    // 3.50.0: Kludge in a tab of its own, full size; never split.
     assert_eq!(
-        kludge[..10],
+        kludge[..8],
         [
             "run",
             "issei",
-            "--split",
-            "left",
-            "--size",
-            "65%",
-            "--at",
-            "1",
-            "--at-title",
-            "debug - demo-shop"
+            "--new",
+            "--tab",
+            "--cwd",
+            "/Users/me",
+            "--title",
+            "kludge: demo-shop"
         ]
     );
+    never_split(&p);
     let dash = kludge.iter().position(|a| a == "--").unwrap();
     assert_eq!(
         kludge[dash + 1..],
@@ -4983,16 +4998,13 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
     );
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(
-        ply_runs(&p)
-            .iter()
-            .filter(|c| c.contains(&"left".into()))
-            .count(),
+        ply_runs(&p).iter().filter(|c| side_run(c)).count(),
         1,
         "once"
     );
     assert_eq!(
         status_with(&mut k, "kludge: demo-shop"),
-        "kludge: demo-shop: attached, left of Issei (Ply demo · tab 2)"
+        "kludge: demo-shop: attached, in its own tab (Ply demo · tab 2)"
     );
     // The tab is a Running in Ply row.
     assert!(k.ply_runs.iter().any(|r| r.title == "debug - demo-shop"));
@@ -5043,8 +5055,8 @@ fn all_apps_debugged_is_mode_debug_and_a_running_tab_is_gone_to() {
     let _ = std::fs::remove_dir_all(scratch_events("mode"));
 }
 
-/// Debug on a set whose launch runs, Kludge beside it: focused, nothing
-/// started.
+/// Debug on a set whose launch runs, Kludge beside it: 3.50.0, its
+/// Kludge pane is gone to (the debugging is there), nothing started.
 fn focus_running(kludge: &'static str) {
     let (mut k, _f, p) = debug_source(
         "issei 3.0.0\n",
@@ -5057,13 +5069,13 @@ fn focus_running(kludge: &'static str) {
     k.debug(node_of_row(&r), &waker());
     let rows = level(&mut k, &[2, CHOOSE]);
     k.debug_start(node_of_row(&r), &waker());
-    let want = crate::ply::focus_args("issei", 12, "debug - demo-shop");
+    let want = crate::ply::focus_args("issei", 13, "kludge: demo-shop");
     let t = Instant::now();
     while !p.calls().contains(&want) {
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", p.calls());
         std::thread::sleep(Duration::from_millis(5));
     }
-    status_with(&mut k, "debug - demo-shop");
+    status_with(&mut k, "kludge: demo-shop");
     assert!(ply_runs(&p).is_empty(), "no second launch: {kludge}");
     assert!(
         !p.calls().iter().any(|c| c[0] == "close-pane"),
@@ -5213,10 +5225,7 @@ fn a_fail_ends_the_debug_flow_with_its_reason_and_its_last_lines_in_the_panel() 
             assert!(!d.contains("Its last lines"), "{d}");
         }
         assert!(crate::brand::said().contains(&format!("issei: {want}")));
-        assert!(
-            ply_runs(&p).iter().all(|c| !c.contains(&"left".into())),
-            "no Kludge"
-        );
+        assert!(ply_runs(&p).iter().all(|c| !side_run(c)), "no Kludge");
         let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
     }
 }
@@ -5347,7 +5356,7 @@ fn waiting_says_what_for_then_kludge_opens_with_the_ready_ones_and_names_the_res
         crate::brand::said().contains("issei: debug - demo-shop: waiting for web (1 of 2 ready)")
     );
     assert!(
-        ply_runs(&p).iter().all(|c| !c.contains(&"left".into())),
+        ply_runs(&p).iter().all(|c| !side_run(c)),
         "no Kludge while it waits"
     );
     // Nothing new for `debug_quiet`: Kludge with api, web named.
@@ -5356,10 +5365,7 @@ fn waiting_says_what_for_then_kludge_opens_with_the_ready_ones_and_names_the_res
         seen.contains(&"debug - demo-shop: stopped waiting: web never reported in 1 s".to_string()),
         "{seen:?}"
     );
-    let kludge = ply_runs(&p)
-        .into_iter()
-        .find(|c| c.contains(&"left".into()))
-        .unwrap();
+    let kludge = ply_runs(&p).into_iter().find(|c| side_run(c)).unwrap();
     let dash = kludge.iter().position(|a| a == "--").unwrap();
     assert_eq!(
         kludge[dash + 1..],
@@ -5405,7 +5411,7 @@ fn waiting_with_none_ready_stops_and_reports_kludge_not_opened() {
     );
     let row = debug_row(&mut k, "debug - demo-shop", |r| r.failed.is_some());
     assert_eq!(row.tag(), "running, Kludge not opened", "Issei runs on");
-    assert!(ply_runs(&p).iter().all(|c| !c.contains(&"left".into())));
+    assert!(ply_runs(&p).iter().all(|c| !side_run(c)));
     assert!(crate::brand::said().contains(
         "issei: debug - demo-shop: Kludge not opened: no debugger is listening (api: never reported in 300 ms"
     ));
@@ -5422,7 +5428,7 @@ fn waiting_with_none_ready_stops_and_reports_kludge_not_opened() {
 const PLY_LS_LEFTOVER: &str = r#"[{"last_used":1762900000,"live":true,"name":"issei","tabs":[{"active":true,"index":0,"name":"debug - demo-shop","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":12,"idle":false,"index":1,"name":"debug - demo-shop","process":"bash","title":""}]}],"windows_open":1}]"#;
 
 #[test]
-fn a_shell_left_under_the_debug_tabs_name_takes_the_new_launch_in_its_tab_and_is_closed() {
+fn a_shell_left_under_the_debug_tabs_name_is_closed_once_the_new_tab_is_open() {
     let (mut k, _f, p) = debug_source(
         "issei 3.0.0\n",
         "kludge 8.0.0",
@@ -5439,31 +5445,20 @@ fn a_shell_left_under_the_debug_tabs_name_takes_the_new_launch_in_its_tab_and_is
         std::thread::sleep(Duration::from_millis(5));
     }
     let calls = p.calls();
-    // 3.48.0, the user's rule: the target's tab is used again. Issei
-    // splits beside the shell left under its name, in that tab, and the
-    // shell goes after; no new tab.
+    // 3.50.0: a new tab, Issei alone and full size in it (3.48.0 to
+    // 3.49.0 split it beside the shell left under its name); the shell
+    // goes after.
     let opened = calls
         .iter()
         .position(|c| c[0] == "run" && c.contains(&"--events".into()))
         .unwrap();
     assert_eq!(
-        calls[opened][..10],
-        [
-            "run",
-            "issei",
-            "--split",
-            "right",
-            "--at",
-            "12",
-            "--at-title",
-            "debug - demo-shop",
-            "--cwd",
-            "/Users/me"
-        ],
+        calls[opened][..6],
+        ["run", "issei", "--new", "--tab", "--cwd", "/Users/me"],
         "{:?}",
         calls[opened]
     );
-    assert!(!calls[opened].contains(&"--new".to_string()));
+    never_split(&p);
     let closed = calls.iter().position(|c| *c == close).unwrap();
     assert!(
         opened < closed,
@@ -5481,13 +5476,10 @@ fn a_shell_left_under_the_debug_tabs_name_takes_the_new_launch_in_its_tab_and_is
     assert_eq!(
         calls.iter().filter(|c| c[0] == "run").count(),
         1,
-        "one run: Issei, into the old tab"
+        "one run: Issei, in its new tab"
     );
     assert!(crate::brand::said().contains(
         "issei: debug - demo-shop: pane 12 has that name but its launch has ended; starting a new one"
-    ));
-    assert!(crate::brand::said().contains(
-        "issei: debug - demo-shop: its tab is there (pane 12, its last run ended); the new launch goes into it"
     ));
     issei_writes(&events, "{\"type\":\"down\"}\n");
     file_goes(&events);
@@ -5524,7 +5516,7 @@ fn a_shell_ply_revives_under_the_debug_tabs_name_is_closed_after_the_new_tab() {
     let calls = p.calls();
     let opened = calls
         .iter()
-        .position(|c| c[0] == "run" && c.contains(&"--tiling".into()))
+        .position(|c| c[0] == "run" && c.contains(&"--events".into()))
         .unwrap();
     let closed = calls.iter().position(|c| *c == close).unwrap();
     assert!(
@@ -6286,7 +6278,7 @@ fn no_kludge(p: &crate::ply::tests::FakePly) {
     assert!(
         ply_runs(p)
             .iter()
-            .all(|c| !c.contains(&"left".into()) && !c.contains(&"/x/kludge".into())),
+            .all(|c| !side_run(c) && !c.contains(&"/x/kludge".into())),
         "no Kludge: {:?}",
         ply_runs(p)
     );
@@ -6533,7 +6525,7 @@ fn debug_web(k: &mut IsseiSource, p: &crate::ply::tests::FakePly, lines: &str) -
 }
 
 #[test]
-fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_left_of_issei() {
+fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_in_its_own_tab() {
     // VS Code with open on debug off: told, nothing started.
     let s = EditorScratch::new("off");
     let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
@@ -6567,8 +6559,8 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_left_of_i
     file_goes(&events);
     let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
     // 3.48.0, the user's rule: a terminal editor (nvim) is the Ply
-    // terminal's, as Kludge is: left of Issei in the debug tab, 65 %, at
-    // the project's root; never started detached, never Kludge. Open on
+    // terminal's, as Kludge is: 3.50.0 in a tab of its own, at the
+    // project's root; never started detached, never Kludge. Open on
     // debug off: the tab holds the editor anyway.
     let s = EditorScratch::new("nvim");
     let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
@@ -6581,7 +6573,7 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_left_of_i
     );
     let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
     let want = format!(
-        "debug - demo-web: nvim opened left of Issei; attach from it: debuggers listening on demo-web 127.0.0.1:9229 {DETAILS_AT}"
+        "debug - demo-web: nvim opened in its own tab; attach from it: debuggers listening on demo-web 127.0.0.1:9229 {DETAILS_AT}"
     );
     let seen = footer_until(&mut k, "attach from it");
     assert!(seen.contains(&want), "{seen:?}");
@@ -6590,27 +6582,26 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_left_of_i
         "a terminal editor is never started detached"
     );
     let runs = ply_runs(&p);
-    let left: Vec<&Vec<String>> = runs.iter().filter(|c| c.contains(&"left".into())).collect();
+    let left: Vec<&Vec<String>> = runs.iter().filter(|c| side_run(c)).collect();
     assert_eq!(left.len(), 1, "one editor pane: {runs:?}");
     let (tab, _) = debug_tab(&p);
     let cwd_at = tab.iter().position(|a| a == "--cwd").unwrap();
     let root = tab[cwd_at + 1].clone();
     let dash = left[0].iter().position(|a| a == "--").unwrap();
     assert_eq!(
-        left[0][..7],
-        ["run", "issei", "--split", "left", "--size", "65%", "--at"]
-    );
-    assert_eq!(
-        left[0][8..14],
+        left[0][..8],
         [
-            "--at-title",
-            "debug - demo-web",
+            "run",
+            "issei",
+            "--new",
+            "--tab",
             "--cwd",
             &root,
             "--title",
             "editor: demo-web"
         ]
     );
+    never_split(&p);
     assert_eq!(
         left[0][dash + 1..],
         [nvim.clone(), "--wait".into(), root.clone()],
@@ -6622,7 +6613,7 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_left_of_i
     );
     let d = ply_row_detail(&mut k, "debug - demo-web");
     assert!(
-        d.contains("\nnvim is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it left of Issei in this tab: "),
+        d.contains("\nnvim is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it in its own tab: "),
         "{d}"
     );
     assert!(d.contains("Attach from nvim:"), "{d}");
@@ -6701,10 +6692,7 @@ fn kludge_no_editor_or_an_unreadable_setting_keeps_the_kludge_route() {
         let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
         let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
         status_with(&mut k, "kludge: demo-web: attached");
-        let kludge = ply_runs(&p)
-            .into_iter()
-            .find(|c| c.contains(&"left".into()))
-            .unwrap();
+        let kludge = ply_runs(&p).into_iter().find(|c| side_run(c)).unwrap();
         let dash = kludge.iter().position(|a| a == "--").unwrap();
         let web = s.web.to_string_lossy().into_owned();
         assert_eq!(
@@ -6712,14 +6700,8 @@ fn kludge_no_editor_or_an_unreadable_setting_keeps_the_kludge_route() {
             [
                 "run",
                 "issei",
-                "--split",
-                "left",
-                "--size",
-                "65%",
-                "--at",
-                "1",
-                "--at-title",
-                "debug - demo-web",
+                "--new",
+                "--tab",
                 "--cwd",
                 &web,
                 "--title",
@@ -7065,10 +7047,7 @@ fn the_entry_file_reaches_kludge_8_15_only() {
         );
         let t = Instant::now();
         let kl = loop {
-            if let Some(c) = ply_runs(&p)
-                .into_iter()
-                .find(|c| c.contains(&"left".into()))
-            {
+            if let Some(c) = ply_runs(&p).into_iter().find(|c| side_run(c)) {
                 break c;
             }
             assert!(t.elapsed() < Duration::from_secs(2), "Kludge never opened");
@@ -7187,11 +7166,13 @@ fn run_makes_its_tab_in_session_issei_with_one_enter() {
     assert!(tag_of(&shop(&mut k)).starts_with("local · run: running "));
 }
 
-/// Its tab is there and its run ended (the pane `--keep` held): the new
-/// run goes into that tab beside it, and the old pane is closed, so no
-/// dead panes pile up and the tab keeps its place and name.
+/// Its tab is there and its run ended (the pane `--keep` held): 3.50.0,
+/// the new run opens a new tab, full size, and the old pane is closed
+/// once it is open, so no dead panes pile up. (3.49.0 split the new run
+/// beside the old pane in its tab until that pane went: a split on
+/// screen.)
 #[test]
-fn run_goes_into_its_tab_again_and_closes_the_ended_pane() {
+fn run_again_opens_a_new_tab_and_closes_the_ended_pane() {
     let before = ls_issei(&[("run - demo-shop", 4, "ply")]);
     let after = ls_issei(&[
         ("run - demo-shop", 4, "ply"),
@@ -7206,14 +7187,15 @@ fn run_goes_into_its_tab_again_and_closes_the_ended_pane() {
         [
             "run",
             "issei",
-            "--split",
-            "right",
-            "--at",
-            "4",
-            "--at-title",
+            "--new",
+            "--tab",
+            "--cwd",
+            "/Users/me",
+            "--title",
             "run - demo-shop"
         ]
     );
+    never_split(&ply);
     let t = Instant::now();
     let close = crate::ply::close_args("issei", 4, "run - demo-shop", true);
     while !ply.calls().contains(&close) {
@@ -7394,6 +7376,171 @@ fn sync_dependencies_rows_run_issei_s_command_in_their_tab() {
     status_with(&mut k, "went to its tab");
     assert_eq!(ply_runs_of(&ply).len(), 1, "one copy");
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ───────── 3.50.0: make targets (Issei 7.1.0's `make`) ─────────
+
+/// `LIST_SYNC` with a root Makefile in py-uv-fastapi, as Issei 7.1.0
+/// reports it (`make` per project); mixed-mono has none (`null`).
+fn make_source(
+    root: &std::path::Path,
+) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
+    let mut list: serde_json::Value =
+        serde_json::from_str(&LIST_SYNC.replace("/Users/me/src", &root.to_string_lossy())).unwrap();
+    let proj = root.join("py-uv-fastapi").to_string_lossy().into_owned();
+    for p in list.as_array_mut().unwrap() {
+        p["make"] = if p["slug"] == "py-uv-fastapi" {
+            serde_json::json!({
+                "file": format!("{proj}/Makefile"),
+                "cwd": proj,
+                "targets": [
+                    {"name": "install", "desc": "Install the dependencies", "phony": true},
+                    {"name": "test", "desc": "Run the tests", "phony": true},
+                    {"name": "run", "desc": null, "phony": false},
+                    // Never from Issei 7.1.0 (it refuses such names); a
+                    // second check here keeps it out of argv all the same.
+                    {"name": "bad;rm", "desc": null, "phony": false},
+                    {"name": "-n", "desc": null, "phony": false}
+                ]
+            })
+        } else {
+            serde_json::Value::Null
+        };
+    }
+    for d in ["mixed-mono/backend", "mixed-mono/frontend", "py-uv-fastapi"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let (k, f, p) = with_ply("issei 1.5.0\n", "ply 3.23.0\n", "[]");
+    *f.list.lock().unwrap() = Some(Box::leak(list.to_string().into_boxed_str()));
+    (k, f, p)
+}
+
+/// The user's "many use make files with commands; those make files
+/// should be in the root. maybe the move is to show make commands there
+/// and launch them through pluck and use output in a window there": a
+/// project with a root Makefile lists `make <target>` rows under it in
+/// All projects (the `## text` as the hint); Enter runs `make <target>`
+/// (one argument, no shell) in the project's root, in session `issei`,
+/// tab `make - <slug>: <target>`, its pane kept for the output, never a
+/// split; Enter again while it runs goes to it. Its Sync dependencies
+/// rows are gone (the Makefile says how it installs); another project
+/// keeps them.
+#[test]
+fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
+    let tmp = scratch_events("make");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let root = tmp.canonicalize().unwrap();
+    let (mut k, f, ply) = make_source(&root);
+    // Run: py-uv-fastapi has a Makefile, so no sync row of its.
+    let rows = level(&mut k, &[2]);
+    let Row::Node { child: Some(c), .. } = row_named(&rows, "Sync dependencies").clone() else {
+        panic!("a group")
+    };
+    assert_eq!(
+        texts(&level(&mut k, &[2, c])),
+        ["mixed-mono/backend", "mixed-mono/frontend"],
+        "py-uv-fastapi/svc: its Makefile says how it installs"
+    );
+    // All projects › py-uv-fastapi: its app, then its targets.
+    let projects = level(&mut k, &[0]);
+    let Row::Node { child: Some(p), .. } = row_named(&projects, "py-uv-fastapi").clone() else {
+        panic!("a project group")
+    };
+    let kids = level(&mut k, &[0, p]);
+    assert_eq!(
+        texts(&kids),
+        ["svc", "make install", "make test", "make run"],
+        "unsafe names are no rows"
+    );
+    assert_eq!(hint_of(&kids[2]), "Run the tests");
+    assert_eq!(hint_of(&kids[3]), "from Makefile");
+    // mixed-mono has no Makefile: no make rows.
+    let Row::Node { child: Some(m), .. } = row_named(&projects, "mixed-mono").clone() else {
+        panic!("a project group")
+    };
+    assert!(
+        !texts(&level(&mut k, &[0, m]))
+            .iter()
+            .any(|t| t.starts_with("make ")),
+    );
+    let test = kids[2].clone();
+    assert_eq!(k.keys(&test), ["Enter make test", "Ctrl+o the command"]);
+    let Some(Op::Show(d)) = k.ctrl_o(id_of(&test)) else {
+        panic!("Ctrl+o: the command")
+    };
+    let text = detail_text(&mut k, d);
+    for want in [
+        "Run the tests",
+        "command     make test",
+        "phony       yes",
+        "tab         make - py-uv-fastapi: test (Ply session issei)",
+        "nothing is written in the project",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let Action::Issei(Op::Make(n)) = k.activate(&test) else {
+        panic!("Enter runs make")
+    };
+    assert_eq!(k.make(n, &waker()), RowLaunch::InPly);
+    status_with(&mut k, "running in Ply");
+    let runs = ply_runs_of(&ply);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run: Vec<String> = runs[0]
+        .iter()
+        .filter(|a| *a != "--no-window")
+        .cloned()
+        .collect();
+    let proj = root.join("py-uv-fastapi").to_string_lossy().into_owned();
+    assert_eq!(
+        run[..10],
+        [
+            "run",
+            "issei",
+            "--new",
+            "--tab",
+            "--cwd",
+            proj.as_str(),
+            "--title",
+            "make - py-uv-fastapi: test",
+            "--tab-title",
+            "make - py-uv-fastapi: test"
+        ]
+    );
+    assert!(run.contains(&"--keep".to_string()), "the output stays");
+    assert_eq!(run[run.len() - 2..], ["make", "test"]);
+    never_split(&ply);
+    assert!(
+        !calls(&f).iter().any(|c| c.iter().any(|a| a == "make")),
+        "Issei runs nothing: {:?}",
+        calls(&f)
+    );
+    // While it runs: its row says so; Enter goes to it, nothing again.
+    let kids = level(&mut k, &[0, p]);
+    assert!(
+        tag_of(&kids[2]).starts_with("running "),
+        "{}",
+        tag_of(&kids[2])
+    );
+    assert_eq!(k.keys(&kids[2])[..2], ["Enter go to it", "Ctrl+k stop"]);
+    assert_eq!(k.make(n, &waker()), RowLaunch::InPly);
+    status_with(&mut k, "went to its tab");
+    assert_eq!(ply_runs_of(&ply).len(), 1, "one copy");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A make target's tab name, and the names Pluck refuses as argv.
+#[test]
+fn a_make_tab_is_named_for_its_project_and_target() {
+    assert_eq!(make_title("shop", "test"), "make - shop: test");
+    assert!(crate::ply::pluck_named(&make_title("shop", "docker-build")));
+    for ok in ["test", "docker-build", "build/x.o", "a.b_c+d"] {
+        assert!(parse::safe_target(ok), "{ok}");
+    }
+    for bad in [
+        "", "-n", ".PHONY", "a b", "a;b", "$(X)", "a|b", "`x`", "a'b",
+    ] {
+        assert!(!parse::safe_target(bad), "{bad}");
+    }
 }
 
 /// An Issei before 6.1.0 says no `sync`: no Sync dependencies group.

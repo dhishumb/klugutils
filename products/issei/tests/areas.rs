@@ -397,6 +397,33 @@ fn the_projects_page_has_its_apps_debug_setups_gitops_and_env() {
     assert!(s.contains("no gitops folder"), "{s}");
 }
 
+/// 7.1.0: a project whose root has a Makefile says how many targets it
+/// has on its page (read with the launch configs, on their thread); one
+/// with none says nothing about make. Nothing runs from here.
+#[test]
+fn the_projects_page_counts_a_root_makefiles_targets() {
+    let mut h = Harness::new(|db, path| {
+        fill(db, path);
+        // The temp copy of the repo, never the fixture.
+        std::fs::write(
+            path.join("orders-api/Makefile"),
+            ".PHONY: test\ninstall: ## deps\n\tnpm ci\ntest: install\n\t@echo \"port: 1\"\nrun:\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(path.join("legacy-tool")).unwrap();
+        std::fs::write(path.join("legacy-tool/makefile"), "only:\n").unwrap();
+    });
+    h.select("orders-api");
+    let s = h.screen(120, 40);
+    assert!(s.contains("make: 3 targets (Makefile)"), "{s}");
+    h.select("legacy-tool");
+    let s = h.screen(120, 40);
+    assert!(s.contains("make: 1 target (makefile)"), "{s}");
+    h.select("billing-api");
+    let s = h.screen(120, 40);
+    assert!(!s.contains("make:"), "{s}");
+}
+
 #[test]
 fn the_run_tab_has_profiles_apps_and_the_running_set() {
     use issei::launch::{AppSummary, RunEvent, RunState};

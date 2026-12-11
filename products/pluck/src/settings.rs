@@ -224,6 +224,14 @@ pub fn capture(ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
     }
 }
 
+/// Settings › Hotkeys' tuck row (3.50.0): its name, and what it does
+/// (fixed, not set here).
+pub const TUCK_ROW: (&str, &str) = (
+    "Tuck away",
+    "Ctrl+Shift+h in any view of the panel tucks it away, everything kept; again, from any \
+     app, brings it back as it was. Fixed: it is not set here.",
+);
+
 impl Form {
     /// Hotkeys: show, launcher, copy chord, slot modifier.
     pub fn hotkeys(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
@@ -238,6 +246,12 @@ impl Form {
             cfg.toggle_hotkey = v.clone();
             commit_hotkey(e, |c| c.toggle_hotkey = v);
         }
+        // 3.50.0: the tuck key, with the others (read-only: fixed).
+        ui.horizontal(|ui| {
+            label(ui, TUCK_ROW.0);
+            ui.label(RichText::new(crate::app::TUCK_KEY).monospace());
+        });
+        note(ui, TUCK_ROW.1);
         if let Some(v) = hotkey_row(
             ui,
             "Show launcher",
