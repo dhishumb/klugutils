@@ -216,8 +216,24 @@ few more are built in) or by `alt+t`; every other window is a tile.
 ## Keys
 
 Bindings come from a preset plus your overrides in
-`~/.config/tatami/config.toml`. `tatami keymap` prints the active preset;
-hold Alt for 300 ms and the key sheet lists the live bindings.
+`~/.config/tatami/config.toml`. `tatami keymap` prints the active preset
+to copy and edit; `tatami keys` prints what is bound now, your changes
+applied (see [The key sheet](#the-key-sheet)).
+
+You never need this table to find a key. Help is a drill-down, never
+more than a line until you ask for more:
+
+1. **Hold Alt.** After 300 ms one line opens along the bottom: the
+   modes and the topics.
+   `alt+m move  alt+r resize  alt+s service  alt+w workspaces  alt+o overview  windows  layout  workspaces  more  modes  alt+] next  alt+/ keys`
+2. **Still holding Alt, `]`** steps through the topics, one line each
+   (`windows:  alt+h/j/k/l focus  alt+shift+h/j/k/l move  …`); `[` steps
+   back. Or press a mode's chord and pause: its line
+   (`move:  h/j/k/l move  H/J/K/L to monitor  n swap next  Esc back  alt+/ keys`).
+3. **`alt+/`** opens every key, by topic, on the topic you are in: a
+   mode's keys inside a mode, the overview's inside the overview.
+
+The default preset in full, for reference:
 
 The default `tatami` preset has plyterm's shape: Alt chords for the
 daily set, four **group** chords that open a mode (`alt+w` workspaces,
@@ -241,9 +257,9 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+shift+n` | a new workspace on the monitor under the pointer, shown at once; the sheet asks its name (see [Workspaces and monitors](#workspaces-and-monitors)) |
 | `alt+shift+m` | move this window to a workspace by name and go with it: the sheet lists the workspaces as you type, `Enter` on a name no workspace has makes it (kept, on the window's monitor), `Esc` cancels |
 | `alt+tab` | the previous workspace |
-| `alt+/` | the key help, laid out as the `?` list in `alt+o`: short plain headings (windows, layout, workspaces, more keys), a key and what it does in plain words on each row, each mode one line (`alt+w  workspaces: 13 keys`); type to filter, and every key is listed once, each mode's under its own heading |
+| `alt+/` | every key, by topic, opened on the one you are in; `←`/`→` switch topic, typing filters all of them (see [The key sheet](#the-key-sheet)) |
 | `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
-| `alt+o` | the desk on the main monitor as an outline, every workspace by name: `↑`/`↓` move (resting on a workspace or a window shows it), `→`/`←` show or hide a monitor's windows, `Enter` shows the workspace or focuses the window, a letter focuses that window, `/` searches; `ctrl+n` a new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete an empty workspace (`+`, `=`, `-` do the same); `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧Enter` to a workspace picked by name, `ctrl+p` always opens its app on this workspace (writes a rule, see [Workspaces and monitors](#workspaces-and-monitors)); `Esc` or `alt+o` closes |
+| `alt+o` | the overview: the desk as an outline, every workspace by name; `↑`/`↓` move, `Enter` goes there, a letter focuses that window, `/` searches, `?` lists its other keys (see [Seeing what is where](#seeing-what-is-where)) |
 | `alt+w` + | **workspaces**: `h`/`l` previous/next workspace on this monitor, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `←`/`↓`/`↑`/`→` move it to the monitor that way, `c` a new workspace, `r` rename this one, `d` delete this one (when empty), `s` spread: each window on this monitor a workspace of its own (yours stay whole) |
 | `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile |
 | `alt+r` + (sticky) | **resize**: `h`/`l` width, `j`/`k` height, `-`/`+` smart (along the container's axis), `=` balance |
@@ -274,7 +290,8 @@ This is the default (from 2.0.0; with its chooser, `new_window =
   that monitor a short list asks where the program goes: `keep: new
   workspace chrome` first, then each monitor's workspaces with the
   programs in them, then `new workspace on <monitor>` for each other
-  monitor. `↑`/`↓` (or `Tab`) and `Enter` puts it there: into a
+  monitor, its last line `↑↓ move  Enter put it there  Esc keep  alt+/
+  keys`. `↑`/`↓` (or `Tab`) and `Enter` puts it there: into a
   workspace, its windows tile in beside the ones there and the
   workspace made for it goes; onto another monitor, it takes the whole
   screen there. `Esc`, any other key (which goes on to the program, so
@@ -674,36 +691,76 @@ fought mid-way.
 
 ## The key sheet
 
-Hold Alt alone and after 300 ms a sheet opens along the bottom of the
-monitor under the pointer listing every direct chord: keys in columns,
-prefixes spelled `+workspaces`. Press a group chord and pause, and it
-lists that group. A chord typed at speed never sees it; once open it
-follows you deeper and closes when the chord resolves, Alt is released,
-or `Esc`. Inside a mode, `alt+/` pins that mode's sheet until a key
-resolves it.
+Help is a drill-down: one line, then a topic's line, then every key.
+Nothing on it is ever cut: what does not fit the screen's width goes on
+a next page, and the line says so (`... 1/3`).
 
-`alt+/` from normal mode (or `tatami keys`) opens the **key help**, the
-layout every klugutils product shares: first what you can type (this
-list's filter, the overview's `/` search, `tatami <command>`), then the
-keys every product has in the same words (focus and move h/j/k/l,
-resize, fullscreen; only the leader differs, Alt here), then tatami's
-own: the **basics** first in plain words (move a window to another
-monitor, split, flip, balance sizes, the layouts, float, the window
-and workspace list, new workspace), then the other chords, and each
-mode as one line with its count (`alt+m  move: 9 keys`). It is built
-from the keymap when it opens, so it lists what is bound (a basic with
-no key has no line). Typing searches every key, the modes' included
-(every word must match: `move mon` finds the move mode's `H J K L`),
-so a mode's name lists its keys under it; it also searches the
-overview's own keys ("in the alt+o list": `ctrl+r` rename, `ctrl+n`
-new, `ctrl+d` delete, `⇧Enter` move a window, `/` search…, from the
-table its `?` shows) and the workspace and monitor commands ("in a
-terminal": `tatami rename-monitor`, `rename-workspace`, …), so `rename`,
-`label` or `delete` finds them; Backspace edits; `Esc`
-clears the text and brings the short sheet back, a second `Esc`
-closes; any Alt chord closes it and runs as usual.
-`which_key_delay_ms` under `[general]` changes the delay (0 opens at
-once).
+**Hold Alt** alone and after 300 ms one line opens along the bottom of
+the monitor under the pointer: the modes first, then the overview, then
+the topics (on a wide screen; a narrow one pages it):
+
+```
+alt+m move  alt+r resize  alt+s service  alt+w workspaces  alt+o overview  windows  layout  workspaces  more  modes  alt+] next  alt+/ keys
+```
+
+Still holding Alt, `]` steps to the next line: the topics one by one
+(`windows:  alt+h/j/k/l focus  alt+shift+h/j/k/l move  alt+shift+arrows move  ... 1/3`),
+then each mode's keys; `[` steps back, and past the start goes round to
+the last. `alt+]` and `alt+[` do this only while the line is up and only
+because nothing is bound to them: every bound chord does what it always
+did, the line up or not, and with the line gone they are the app's
+again. (Bind both and the line steps with `alt+.`/`alt+,`, then
+`alt+'`/`alt+;`; with all six bound it does not step.)
+
+Press a mode's chord and pause, and the line is that mode's keys:
+
+```
+move:  h/j/k/l move  H/J/K/L to monitor  n swap next  Esc back  alt+/ keys
+workspaces:  c new workspace  l/h next/previous workspace  r rename  d delete  ... 1/3  tab more  Esc back  alt+/ keys
+```
+
+`Tab` steps a mode's pages and `⇧Tab` goes back (`]` and `[` when the
+mode binds Tab itself). A chord typed at speed never sees any
+of it; once open the line follows you deeper and closes when the chord
+resolves, Alt is released, or `Esc`. `which_key_delay_ms` under
+`[general]` changes the delay (0 opens at once).
+
+**`alt+/`** (or `tatami keys`) opens the **key help**, the layout every
+klugutils product shares: the topics down the left with their counts,
+the keys of one topic beside them. It opens on **Here**, the topic you
+are in: a mode's keys from inside a mode, the overview's keys from the
+overview (the overview is put away), the chooser's from the chooser,
+else the everyday keys. The topics:
+
+- **Type**: what you can type (this help's filter, the overview's `/`
+  search, `tatami <command>`, `tatami keys`)
+- **windows**, **layout**, **workspaces**, **monitors** (when something
+  is bound there), **more**: the direct chords, in plain words
+- **modes**: each mode as one line with its count (`alt+m  move: 9 keys`)
+- one topic per mode (`alt+m  move`, `alt+w  workspaces`, …)
+- **alt+o  overview**, **chooser**: their own keys, from the same tables
+  the overview and the chooser act on
+- **own workspace**, **rules**, **in a terminal**: how a program gets a
+  workspace, and the commands with no key
+
+`←`/`→` (or `↑`/`↓`, `Tab`/`⇧Tab`) switch topic. Typing filters every topic at
+once, the modes' and the overview's included (every word must match:
+`move mon` finds the move mode's `H/J/K/L`), each hit under its topic;
+a mode's name lists its keys. Backspace edits; `Esc` clears the text, a
+second `Esc` closes; any Alt chord closes it and runs as usual. It is
+built from the keymap when it opens, so it lists what is bound, your
+changes included.
+
+**`tatami keys`** with a query or a format prints the same thing in a
+terminal, from the config file (its `[keys]` changes applied), without
+the daemon:
+
+```sh
+tatami keys                 # bare: open the key help on screen
+tatami keys flatten         # the keys whose words match
+tatami keys --json          # every key: keys, what, topic, section (Pluck reads this)
+tatami keys --tsv rename    # the same as tab-separated lines, with a header
+```
 
 ## The info sheet
 
@@ -809,10 +866,14 @@ programs on each (`Google Chrome ×2, Plyterm`). Workspaces with
 windows come first; an empty one is listed after them, dimmed and
 marked `(empty)`. The list follows windows as they come and go while
 it is up, and so does the outline. The sheet is a list, not a legend:
-`?` adds the keys under it, and again hides them.
+its last line is the few keys you need (`↑↓ move  Enter go  / search
+? keys  Esc close`), `?` adds every key of the overview under the list,
+and again hides them; `alt+/` puts the overview away and opens the key
+help on the overview's keys. The `?` list and what the keys do are one
+table, so the list cannot say a key does something it does not.
 
 ```
-desk                                    ?  keys  ·  Esc  close
+desk                    ↑↓ move  Enter go  / search  ? keys  Esc close
 ▸    1  Built-in Retina Display  (1)
        mail *  Mail
        notes  (empty)

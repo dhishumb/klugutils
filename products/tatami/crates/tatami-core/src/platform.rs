@@ -313,6 +313,10 @@ pub struct OverlayContent {
     /// out). A backend that draws it ignores `rows`; one that does not
     /// (macOS) draws `rows`, which carry the same lines as text.
     pub info: Option<crate::info::InfoView>,
+    /// The one-line sheet (holding the leader, a mode's keys): laid out
+    /// at the width the backend has (`sheet::compose`), one page of it
+    /// shown; `title`, `exit_hint` and `rows` are then not drawn.
+    pub line: Option<tatami_help::SheetLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

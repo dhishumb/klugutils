@@ -439,6 +439,7 @@ fn sample_sheet() -> OverlayContent {
         max_desc: None,
         list: false,
         info: None,
+        line: None,
     }
 }
 

@@ -15,6 +15,7 @@ tatami-keymap = { workspace = true }
 tatami-config = { workspace = true }
 tatami-state = { workspace = true }
 klug-help = { workspace = true }
+tatami-help = { workspace = true }
 serde_json = { workspace = true }
 slotmap = { workspace = true }
 serde = { workspace = true }

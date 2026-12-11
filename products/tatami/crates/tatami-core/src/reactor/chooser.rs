@@ -22,11 +22,12 @@
 
 use std::time::Instant;
 
-use tatami_keymap::{KeyName, Level, OverlayChange};
+use tatami_help::tables::{ChooserAct, chooser_act};
+use tatami_keymap::{KeyChord, Level, OverlayChange};
 
 use super::{
     ASK_AFTER_START, CHOOSER_FOR, CHOOSER_GRACE, Chooser, ChooserPick, OverviewItem, Reactor,
-    app_key, creator,
+    app_key, creator, key_mods,
 };
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
 use crate::platform::{AppInfo, KeyDisposition, OverlayContent, OverlayRow, Platform, RawKeyEvent};
@@ -186,9 +187,15 @@ impl<P: Platform> Reactor<P> {
                     }
                     r.overview_step(by);
                 };
-                match (plain, key) {
-                    (true, Some(KeyName::Escape)) => self.chooser_close("Esc: stays where it is"),
-                    (true, Some(KeyName::Enter)) => {
+                // What the key does comes from the table the hint and the
+                // key help print (`tatami_help::tables::CHOOSER_TRIGGERS`).
+                let act = match key {
+                    Some(k) if plain => chooser_act(k, key_mods(mods)),
+                    _ => ChooserAct::Other,
+                };
+                match act {
+                    ChooserAct::Keep => self.chooser_close("Esc: stays where it is"),
+                    ChooserAct::Put => {
                         let pick = match self.overview_items.get(self.overview_sel) {
                             Some(OverviewItem::Workspace(ws)) => Some(ChooserPick::Into(*ws)),
                             Some(OverviewItem::NewOn(m)) => Some(ChooserPick::NewOn(*m)),
@@ -201,10 +208,16 @@ impl<P: Platform> Reactor<P> {
                             "kept where it is"
                         });
                     }
-                    (true, Some(KeyName::Down)) if !mods.shift => step(self, 1),
-                    (true, Some(KeyName::Tab)) if !mods.shift => step(self, 1),
-                    (true, Some(KeyName::Up) | Some(KeyName::Tab)) => step(self, -1),
-                    _ => {
+                    ChooserAct::Down => step(self, 1),
+                    ChooserAct::Up => step(self, -1),
+                    ChooserAct::Other => {
+                        // The help chord opens the help on the chooser's
+                        // keys, though the chooser is gone.
+                        if let Some(k) = key
+                            && self.is_help_chord(&KeyChord::new(k, key_mods(mods)))
+                        {
+                            self.help_here = Some(tatami_help::topic::CHOOSER.to_string());
+                        }
                         self.chooser_close("another key: stays where it is");
                         return None;
                     }
@@ -212,8 +225,13 @@ impl<P: Platform> Reactor<P> {
                 Some(KeyDisposition::Swallow)
             }
             // A modifier going down starts a chord or a shortcut: the
-            // chooser goes and the key state sees it as usual.
+            // chooser goes and the key state sees it as usual. The leader
+            // may be on its way to the help chord: the help would open on
+            // the chooser's keys (any other key drops that).
             RawKeyEvent::Flags { mods } if mods.ctrl || mods.alt || mods.cmd => {
+                if key_mods(mods).contains(self.keys.leader()) {
+                    self.help_here = Some(tatami_help::topic::CHOOSER.to_string());
+                }
                 self.chooser_close("a chord: stays where it is");
                 None
             }
@@ -421,12 +439,20 @@ impl<P: Platform> Reactor<P> {
     pub(super) fn chooser_content(&self, c: &Chooser) -> OverlayContent {
         OverlayContent {
             title: format!("{} opened: where does it go?", c.label),
-            exit_hint: "↑↓ Enter  put it there  ·  Esc or any key  keep".into(),
+            // From the table `chooser_key` reads, and the key to the help.
+            exit_hint: {
+                let mut h = tatami_help::tables::chooser_hint();
+                if let Some(k) = tatami_help::help_chord(&self.keymap) {
+                    h.push((k.to_string(), "keys".into()));
+                }
+                tatami_help::tables::hint_text(&h)
+            },
             rows: self.chooser_rows(c).0,
             columns: Some(1),
             max_desc: Some(60),
             list: true,
             info: None,
+            line: None,
         }
     }
 }

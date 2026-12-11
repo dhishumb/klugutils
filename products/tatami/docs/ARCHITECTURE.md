@@ -664,7 +664,21 @@ takes a fast path that touches neither the map nor the allocator.
   alone arms the clock (`which_key_delay_ms`, 300 ms; 0 opens at once);
   a key resolves it; releasing the leader closes it unless pinned
   (`help`, `alt+/`). In a mode each key re-arms a closed sheet, so a
-  fluent run never flashes it.
+  fluent run never flashes it. The sheet is one line
+  (`OverlayContent::line`, a `tatami_help::SheetLine`): the backend
+  knows the width, so `sheet::compose` pages it there with klug-help's
+  `one_line`, never cutting an entry. `Reactor::sheet_step` picks the
+  page; the step keys (`tatami_help::line::step_keys`) are only ever
+  chords the keymap leaves unbound, taken in `sheet_key` before the
+  `KeyState` and only while the sheet is up (X11 grabs them only then,
+  `sync_key_scope`), so no binding changes meaning.
+- **Key help.** `tatami-help` builds the help (`klug_help::Help`) from
+  the effective keymap: one source for the `alt+/` view (`help.rs`,
+  `HelpNav`), the one-line sheet and `tatami keys --json/--tsv`. The
+  overview's and the chooser's keys are tables there
+  (`tables::OVERVIEW_TRIGGERS`, `CHOOSER_TRIGGERS`) that `overview_key`
+  and `chooser_key` dispatch on and the lists print, so they cannot
+  drift.
 - **Swallowing.** Bound keys are swallowed; unbound keys in a mode are
   swallowed unless the mode is passthrough; a key-up whose key-down was
   swallowed is swallowed once. Losing trust resets to normal mode.

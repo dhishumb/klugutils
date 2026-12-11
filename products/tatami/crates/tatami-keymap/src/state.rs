@@ -215,6 +215,12 @@ impl KeyState {
         self.change(was)
     }
 
+    /// A key-down the caller swallowed before it got here (a sheet's own
+    /// key): its release is swallowed too, as a bound key's is.
+    pub fn owe_release(&mut self, key: KeyName) {
+        self.hold(key);
+    }
+
     /// Open the current level's sheet now and hold it (the CLI's `help`).
     pub fn pin(&mut self) -> OverlayChange {
         let was = self.which_key.visible();

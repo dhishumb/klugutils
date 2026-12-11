@@ -876,9 +876,9 @@ fn ctrl_p_on_the_overview_writes_a_rule_for_the_window_s_app() {
     assert!(rules(&mut t).is_empty());
     // A plain p is still a window's letter, and the `?` list names ctrl+p.
     assert!(
-        super::OVERVIEW_KEYS
+        tatami_help::tables::overview_rows()
             .iter()
-            .any(|(k, d)| *k == "ctrl+p" && d.contains("always open"))
+            .any(|(k, d)| k == "ctrl+p" && d.contains("always open"))
     );
 }
 
@@ -1922,25 +1922,50 @@ fn alt_r_is_sticky_and_h_resizes_each_time() {
     assert_eq!(t.frame(h[1]), r(600.0, 0.0, 400.0, H));
 }
 
-#[test]
-fn holding_alt_shows_the_sheet_on_tick_and_release_hides_it() {
-    let (mut t, _) = setup(vec![mon("m1", 0.0)], &[]);
+/// The text of the one-line sheet `c` at `w` columns.
+fn line_text(c: &crate::OverlayContent, w: usize) -> String {
+    let (runs, layout) = crate::sheet::compose(c, w, 30);
+    assert_eq!(layout.lines(), 1);
+    runs.iter().map(|(_, s)| s.as_str()).collect()
+}
+
+/// The content last shown, laid out by `sheet::compose` as a backend does.
+fn shown_content(t: &T) -> crate::OverlayContent {
+    t.r.overlay_content(&t.r.keys.level())
+}
+
+/// Hold alt until the which-key clock opens the sheet.
+fn hold_alt(t: &mut T) {
     t.key(RawKeyEvent::Flags { mods: alt() });
     t.drain();
-    assert!(!t.calls().iter().any(|c| matches!(c, FakeCall::Overlay(_))));
     let due = t.r.next_due().expect("which-key clock armed");
     t.now = due;
     let o = t.r.on_timer(due);
     t.out.extend(o);
+}
+
+const K_RBRACKET: u16 = 0x1E;
+const K_LBRACKET: u16 = 0x21;
+const K_TAB: u16 = 0x30;
+const K_SLASH: u16 = 0x2C;
+const K_ESC: u16 = 0x35;
+
+#[test]
+fn holding_alt_shows_one_line_of_topics_and_release_hides_it() {
+    let (mut t, _) = setup(vec![mon("m1", 0.0)], &[]);
+    t.key(RawKeyEvent::Flags { mods: alt() });
+    t.drain();
+    assert!(!t.calls().iter().any(|c| matches!(c, FakeCall::Overlay(_))));
+    hold_alt(&mut t);
     assert!(t.calls().contains(&FakeCall::Overlay(Some("alt".into()))));
-    let c = t.r.overlay_content(&tatami_keymap::Level::Top);
-    assert_eq!(c.exit_hint, "release alt  close");
-    assert!(
-        c.rows
-            .iter()
-            .any(|r| r.key == "h" && r.desc == "focus left")
-    );
-    assert!(c.rows.iter().any(|r| r.desc == "+workspaces" && r.prefix));
+    let c = shown_content(&t);
+    assert!(c.rows.is_empty(), "no columns of rows any more");
+    for w in [80, 120] {
+        let text = line_text(&c, w);
+        assert!(text.chars().count() <= w, "{text}");
+        assert!(text.starts_with("alt+m move  alt+r resize"), "{text}");
+        assert!(text.ends_with("alt+] next  alt+/ keys"), "{text}");
+    }
     t.key(RawKeyEvent::Flags {
         mods: Mods::default(),
     });
@@ -1949,20 +1974,128 @@ fn holding_alt_shows_the_sheet_on_tick_and_release_hides_it() {
 }
 
 #[test]
-fn mode_sheet_title_names_the_path() {
-    let (t, _) = setup(vec![mon("m1", 0.0)], &[]);
+fn alt_bracket_steps_the_held_sheet_and_nothing_else() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.focus(h[1]);
+    let frames = (t.frame(h[0]), t.frame(h[1]));
+    // Not shown: alt+] is the app's, as every unbound alt chord is.
+    assert_eq!(t.key(down(K_RBRACKET, alt())), KeyDisposition::Pass);
+    t.key(RawKeyEvent::Flags {
+        mods: Mods::default(),
+    });
+    t.drain();
+    hold_alt(&mut t);
+    // X11 grabs it only while the sheet is up.
+    assert!(scope_has(&mut t, "alt+]") && scope_has(&mut t, "alt+["));
+    let first = line_text(&shown_content(&t), 200);
+    assert_eq!(t.key(down(K_RBRACKET, alt())), KeyDisposition::Swallow);
+    assert_eq!(
+        t.key(RawKeyEvent::Up {
+            keycode: K_RBRACKET,
+            mods: alt()
+        }),
+        KeyDisposition::Swallow,
+        "its release is not left to the app"
+    );
+    t.drain();
+    let second = line_text(&shown_content(&t), 200);
+    assert!(
+        second.starts_with("windows:  alt+h/j/k/l focus"),
+        "{second}"
+    );
+    // Back, and back again past the start: the last mode's keys.
+    t.key(down(K_LBRACKET, alt()));
+    t.drain();
+    assert_eq!(line_text(&shown_content(&t), 200), first);
+    t.key(down(K_LBRACKET, alt()));
+    t.drain();
+    let last = line_text(&shown_content(&t), 200);
+    assert!(last.starts_with("alt+w workspaces:  "), "{last}");
+    // Nothing moved, nothing focused, no mode.
+    assert_eq!((t.frame(h[0]), t.frame(h[1])), frames);
+    assert_eq!(t.focused(), Some(h[1]));
+    assert_eq!(t.r.keys.mode(), None);
+    // A bound chord with the sheet up still does its job, and the
+    // sheet opens on its first page next time.
+    assert_eq!(t.key(down(K_H, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(t.focused(), Some(h[0]));
+    t.key(RawKeyEvent::Flags {
+        mods: Mods::default(),
+    });
+    t.drain();
+    assert!(!scope_has(&mut t, "alt+]"), "ungrabbed with the sheet gone");
+    hold_alt(&mut t);
+    assert_eq!(line_text(&shown_content(&t), 200), first);
+}
+
+/// Whether the keys the platform was last told to grab include `chord`
+/// (always, when it grabs every key).
+fn scope_has(t: &mut T, chord: &str) -> bool {
+    let want = tatami_keymap::KeyChord::parse(chord).unwrap();
+    match t.fake().key_scope() {
+        Some(crate::KeyScope::All) => true,
+        Some(crate::KeyScope::Chords(c)) => c.contains(&want),
+        None => false,
+    }
+}
+
+#[test]
+fn a_mode_sheet_is_one_line_tab_pages_it_and_alt_slash_opens_its_keys() {
+    let (mut t, _) = setup(vec![mon("m1", 0.0)], &[]);
     let c =
         t.r.overlay_content(&tatami_keymap::Level::Mode("workspaces".into()));
     assert_eq!(c.title, "alt w  workspaces");
-    assert_eq!(c.exit_hint, "Esc  back");
+    let full = line_text(&c, 200);
+    assert!(
+        full.starts_with("workspaces:  c new workspace  l/h "),
+        "{full}"
+    );
+    assert!(full.ends_with("Esc back  alt+/ keys"), "{full}");
+    // Narrow, it pages and Tab says so.
+    let narrow = line_text(&c, 80);
+    assert!(narrow.contains("... 1/"), "{narrow}");
+    assert!(
+        narrow.ends_with("tab more  Esc back  alt+/ keys"),
+        "{narrow}"
+    );
+    // In the mode, past the delay: Tab steps the line, the mode stays.
+    t.key(down(K_W, alt()));
+    t.key(RawKeyEvent::Flags {
+        mods: Mods::default(),
+    });
+    t.drain();
+    let due = t.r.next_due().expect("the mode's sheet is due");
+    t.now = due;
+    let o = t.r.on_timer(due);
+    t.out.extend(o);
+    assert!(t.r.keys.sheet_visible());
+    let none = Mods::default();
+    assert_eq!(t.key(down(K_TAB, none)), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(t.r.keys.mode(), Some("workspaces"));
+    assert_eq!(t.r.sheet_step, 1);
+    // alt+/ is not bound in the mode: it opens the help on the mode.
+    assert_eq!(t.key(down(K_SLASH, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(t.r.keys.mode(), None);
+    let v = t.r.help_view.as_ref().expect("the help is open");
+    let vis = v.nav.visible(&v.help);
+    assert_eq!(vis.topics[0].title, "Here: alt+w  workspaces");
+    assert!(vis.rows.iter().any(|r| r.row.keys == "c"));
+    t.key(down(K_ESC, none));
+    t.drain();
+    assert!(t.r.help_view.is_none());
 }
 
 #[test]
 fn alt_slash_opens_the_key_help_typing_filters_and_esc_closes() {
-    const K_SLASH: u16 = 0x2C;
-    const K_ESC: u16 = 0x35;
     const K_O: u16 = 0x1F;
     const K_K: u16 = 0x28;
+    const K_RIGHT: u16 = 0x7C;
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],
         &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
@@ -1975,7 +2108,17 @@ fn alt_slash_opens_the_key_help_typing_filters_and_esc_closes() {
     });
     t.drain();
     assert!(t.calls().contains(&FakeCall::Overlay(Some("keys".into()))));
+    // It opens on the everyday keys, every topic listed beside them.
+    let view = t.r.help_view.as_ref().unwrap();
+    let v = view.nav.visible(&view.help);
+    assert_eq!(v.topics[0].title, "Here: windows");
+    assert!(v.topics.len() > 10);
+    // Right switches topic; typing filters every topic.
     let none = Mods::default();
+    t.key(down(K_RIGHT, none));
+    t.drain();
+    let view = t.r.help_view.as_ref().unwrap();
+    assert_eq!(view.nav.visible(&view.help).topic, Some(1));
     for k in [K_W, K_O, K_R, K_K] {
         assert_eq!(t.key(down(k, none)), KeyDisposition::Swallow);
     }
@@ -1995,9 +2138,14 @@ fn alt_slash_opens_the_key_help_typing_filters_and_esc_closes() {
         "{titles:?}"
     );
     let view = t.r.help_view.as_ref().unwrap();
-    assert_eq!(view.query, "work");
-    let all = view.help.render(usize::MAX).lines().count();
-    assert!(view.content().rows.len() < all);
+    assert_eq!(view.nav.filter, "work");
+    let hits = view.nav.visible(&view.help);
+    assert!(hits.rows.len() > 3 && hits.rows.len() < view.help.rows().len());
+    assert!(
+        hits.rows.iter().any(|h| h.topic == "alt+w  workspaces")
+            && hits.rows.iter().any(|h| h.topic == "windows"),
+        "the filter spans topics"
+    );
     // Esc clears the text, a second Esc closes.
     t.key(down(K_ESC, none));
     t.drain();
@@ -2021,6 +2169,105 @@ fn alt_slash_opens_the_key_help_typing_filters_and_esc_closes() {
     t.drain();
     assert!(t.r.help_view.is_none());
     assert!(t.calls().contains(&FakeCall::Overlay(None)));
+}
+
+#[test]
+fn alt_slash_on_the_overview_opens_the_help_on_its_keys() {
+    let (mut t, _) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.ok("overview");
+    assert!(t.r.overview);
+    let c = t.r.overview_content();
+    assert_eq!(
+        c.exit_hint,
+        "↑↓ move  Enter go  / search  ? keys  Esc close"
+    );
+    assert_eq!(t.key(down(K_SLASH, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert!(!t.r.overview, "the overview is put away");
+    let v = t.r.help_view.as_ref().expect("the help is open");
+    let vis = v.nav.visible(&v.help);
+    assert_eq!(vis.topics[0].title, "Here: alt+o  overview");
+    assert!(vis.rows.iter().any(|r| r.row.keys == "q  ⇧⌫"));
+}
+
+/// Every chord of the effective keymap (the preset, a key the user
+/// rebound, one they added) does what the keymap says with the leader's
+/// sheet up, exactly as with it down: the step keys take nothing bound.
+#[test]
+fn every_chord_dispatches_as_before_with_the_sheet_up() {
+    let (mut t, _) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let bind = |t: &mut T, k: &str, a: &str| {
+        t.r.keymap.bind(
+            None,
+            tatami_keymap::KeyChord::parse(k).unwrap(),
+            tatami_protocol::Action::parse_chain(a).unwrap(),
+        );
+    };
+    bind(&mut t, "alt+f", "balance-sizes");
+    bind(&mut t, "alt+g", "flatten-workspace-tree");
+    t.r.key_scope = None;
+    let code_of = |k: tatami_keymap::KeyName| {
+        (0u16..0x80).find(|&c| tatami_keymap::keycode::mac::keyname_from_keycode(c) == Some(k))
+    };
+    let chords: Vec<(tatami_keymap::KeyChord, Vec<tatami_protocol::Action>)> =
+        t.r.keymap
+            .direct()
+            .iter()
+            .map(|(c, a)| (*c, a.to_vec()))
+            .collect();
+    assert!(chords.len() > 30);
+    for sheet in [false, true] {
+        for (chord, actions) in &chords {
+            // Start each from normal mode, the sheet up or not.
+            let ch = t.r.keys.enter_mode(None, t.now);
+            t.r.set_overlay(ch);
+            t.r.help_view = None;
+            t.r.key_queue.clear();
+            t.drain();
+            t.key(RawKeyEvent::Flags {
+                mods: Mods::default(),
+            });
+            if sheet {
+                hold_alt(&mut t);
+                assert!(t.r.keys.sheet_visible());
+            }
+            let mods = Mods {
+                alt: chord.mods.alt,
+                shift: chord.mods.shift,
+                ctrl: chord.mods.ctrl,
+                cmd: chord.mods.cmd,
+            };
+            let code = code_of(chord.key).unwrap_or_else(|| panic!("{chord}: no keycode"));
+            assert_eq!(
+                t.key(down(code, mods)),
+                KeyDisposition::Swallow,
+                "{chord} (sheet {sheet})"
+            );
+            let want: Vec<tatami_protocol::Action> = actions
+                .iter()
+                .filter(|a| !a.is_mode_change())
+                .cloned()
+                .collect();
+            assert_eq!(t.r.key_queue, want, "{chord} (sheet {sheet})");
+            if let [tatami_protocol::Action::Mode(m)] = &actions[..] {
+                assert_eq!(t.r.keys.mode(), Some(m.as_str()), "{chord}");
+            }
+            if let [tatami_protocol::Action::Help] = &actions[..] {
+                assert!(t.r.help_view.is_some(), "{chord}");
+            }
+            t.r.key_queue.clear();
+            t.key(RawKeyEvent::Up {
+                keycode: code,
+                mods,
+            });
+        }
+    }
 }
 
 #[test]
@@ -5199,7 +5446,7 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     assert_eq!(c.title, "desk");
     assert_eq!(
         c.exit_hint,
-        "ctrl+n new  ctrl+r rename  ctrl+d delete  ·  ?  keys  ·  Esc  close"
+        "↑↓ move  Enter go  / search  ? keys  Esc close"
     );
     let descs =
         |c: &crate::OverlayContent| c.rows.iter().map(|r| r.desc.clone()).collect::<Vec<_>>();
@@ -5218,7 +5465,10 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
         d.iter().any(|x| x == "    2 *  b"),
         "m2's, with its program: {d:?}"
     );
-    assert!(!d.iter().any(|x| x.contains("close the window")), "{d:?}");
+    assert!(
+        !d.iter().any(|x| x.contains("close the highlighted window")),
+        "{d:?}"
+    );
     let shifted = RawKeyEvent::Down {
         keycode: 44,
         mods: Mods {
@@ -5229,13 +5479,20 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     };
     assert_eq!(t.key(shifted), KeyDisposition::Swallow); // ?
     let c = t.r.overview_content();
-    assert!(descs(&c).iter().any(|x| x.contains("close the window")));
-    assert_eq!(c.exit_hint, "?  hide keys  ·  Esc  close");
+    assert!(
+        descs(&c)
+            .iter()
+            .any(|x| x.contains("close the highlighted window"))
+    );
+    assert_eq!(
+        c.exit_hint,
+        "↑↓ move  Enter go  / search  ? hide keys  Esc close"
+    );
     assert_eq!(t.key(shifted), KeyDisposition::Swallow);
     assert!(
         !descs(&t.r.overview_content())
             .iter()
-            .any(|x| x.contains("close the window"))
+            .any(|x| x.contains("close the highlighted window"))
     );
     // A second workspace on a monitor is a line of its own, by name.
     t.ok("overview");
@@ -9268,6 +9525,38 @@ fn ask_esc_another_key_or_no_key_keeps_it_where_it_is() {
     t.settle();
     assert_eq!(ws_name_of(&t, mail), "mail");
     keys_released(&mut t);
+}
+
+#[test]
+fn ask_alt_slash_puts_the_chooser_away_and_opens_the_help_on_its_keys() {
+    let (mut t, _h) = ask_office();
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    assert!(asking(&t).is_some());
+    let hint = t.r.overview_content().exit_hint;
+    assert_eq!(hint, "↑↓ move  Enter put it there  Esc keep  alt+/ keys");
+    // alt goes down first (the chooser goes), then `/`.
+    t.key(RawKeyEvent::Flags { mods: alt() });
+    assert!(asking(&t).is_none());
+    assert_eq!(t.key(down(K_SLASH, alt())), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(ws_name_of(&t, page), "chrome", "kept where it is");
+    let v = t.r.help_view.as_ref().expect("the help is open");
+    let vis = v.nav.visible(&v.help);
+    assert_eq!(vis.topics[0].title, "Here: chooser");
+    assert!(vis.rows.iter().any(|r| r.row.keys == "Enter"));
+    t.key(down(K_ESC, Mods::default()));
+    t.drain();
+    assert!(t.r.help_view.is_none());
+    // Any other chord drops it: the next alt+/ opens on the everyday keys.
+    let _n = open_app(&mut t, "com.apple.Notes", "Notes", "n");
+    t.key(RawKeyEvent::Flags { mods: alt() });
+    t.key(down(K_W, alt()));
+    t.key(down(K_ESC, Mods::default()));
+    t.drain();
+    assert_eq!(t.key(down(K_SLASH, alt())), KeyDisposition::Swallow);
+    t.drain();
+    let v = t.r.help_view.as_ref().expect("the help is open");
+    assert_eq!(v.nav.visible(&v.help).topics[0].title, "Here: windows");
 }
 
 #[test]

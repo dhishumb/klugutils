@@ -1,0 +1,18 @@
+[package]
+name = "tatami-help"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# Tatami's key help as data: the topic tree, the one-line sheets, the
+# overview's and the chooser's key tables, the `tatami keys` export. Pure:
+# the daemon draws it (tatami-core) and the CLI prints it (tatami).
+[dependencies]
+tatami-protocol = { workspace = true }
+tatami-keymap = { workspace = true }
+klug-help = { workspace = true }
+
+[dev-dependencies]
+tatami-config = { workspace = true }
+serde_json = { workspace = true }

@@ -6,6 +6,18 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-11
+
+### Changed
+
+- **Holding Alt shows one line, and help goes deeper only when you ask.** "drill-down grouped help, never more than a line." Holding Alt opened a sheet of every direct chord in columns, and a mode's sheet the same; on a laptop it was a wall of keys at the bottom of the screen. Now holding Alt shows one line: the modes and the overview by their chords, then the topics (`alt+m move  alt+r resize  alt+s service  alt+w workspaces  alt+o overview  windows  layout  workspaces  more  modes  alt+] next  alt+/ keys`). Still holding Alt, `]` steps to the next line, a topic's keys (`windows:  alt+h/j/k/l focus  alt+shift+h/j/k/l move  …`) and then each mode's, and `[` steps back. A mode's sheet is one line too (`move:  h/j/k/l move  H/J/K/L to monitor  n swap next  Esc back  alt+/ keys`), paged with `Tab`. A line too long for the screen goes on to a next page and says so (`... 1/3`): no key is cut or left out, at any width. `alt+]`/`alt+[` step only while the line is up and only because nothing is bound to them (else `alt+.`/`alt+,`, then `alt+'`/`alt+;`); every chord you have does what it did, the line up or not, and on Linux the two are grabbed only while the line is up.
+- **`alt+/` opens on where you are, with the topics beside it.** The key help is now the layout every klugutils product shares: the topics down the left with their counts (Type, windows, layout, workspaces, more, modes, each mode, the overview, the chooser, own workspace, rules, in a terminal), one topic's keys beside them. It opens on the topic you are in: inside a mode, that mode's keys (`alt+/` in a mode that does not bind it now opens the help instead of being swallowed); from the overview, the overview's keys (it used to start a search there); from the chooser, the chooser's; else the everyday keys. `←`/`→` switch topic, typing filters every topic at once, `Esc` clears the text, a second `Esc` closes.
+- **The overview's and the chooser's keys are one table each.** The overview's `?` list was written apart from the code that answers the keys, and had drifted: it did not say that `Space` starts a search, that `Tab`/`⇧Tab` move, that Backspace edits a search, that `⇧⌫` closes the window while searching, what `?` does, or that any other key closes the overview and goes on. Both lists, the help's overview and chooser topics and the keys themselves now come from one table, and a test sweeps every key and modifier to prove the two agree. The overview's last line is now `↑↓ move  Enter go  / search  ? keys  Esc close` (`ctrl+n`/`ctrl+r`/`ctrl+d` are in the `?` list); the chooser's `↑↓ move  Enter put it there  Esc keep  alt+/ keys`.
+
+### Added
+
+- **`tatami keys [--json|--tsv|--text] [query]`** prints every key, by topic, from your config (its `[keys]` changes applied), without the daemon: `--json` and `--tsv` are the export every klugutils product gives (keys, what, topic, section), for Pluck and scripts; a query narrows it as typing does on the sheet. Bare `tatami keys` still opens the help on screen. `tatami keymap` is unchanged.
+
 ## [3.0.0] - 2026-12-10
 
 *Upgrading:* the default of `[workspaces] new_window` is now `"ask"`. To keep 2.1.0's behaviour (each window its own workspace, no question), set `new_window = "own-workspace"` under `[workspaces]` in `config.toml`; `"tile"` is unchanged. A config still holding the 1.14.0 starter's `new_window = "tile"` line, unedited, is taken as the new default, and the log says so.

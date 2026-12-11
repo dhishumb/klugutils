@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use slotmap::SlotMap;
 use tatami_config::Config;
+use tatami_help::tables::{OverviewAct, overview_act};
 use tatami_keymap::{KeyChord, KeyInput, KeyName, KeyState, Keymap, Level, OverlayChange};
 use tatami_protocol::{Action, IpcEvent, Layout, MonitorTarget, Rect, Response, WindowHandle};
 use tatami_state::SavedState;
@@ -431,9 +432,14 @@ pub struct Reactor<P: Platform> {
     key_queue: Vec<Action>,
     overlay_pending: Option<OverlayChange>,
     reported_mode: Option<String>,
-    /// What the platform was last told to grab: (every key, the mode).
-    /// `None` after a keymap change, so the next `finish` tells it again.
-    key_scope: Option<(bool, bool, Option<String>)>,
+    /// What the platform was last told to grab: (every key, the chooser,
+    /// the hold sheet's step keys, the mode). `None` after a keymap
+    /// change, so the next `finish` tells it again.
+    key_scope: Option<(bool, bool, bool, Option<String>)>,
+    /// The one-line sheet's page, counted by its step keys
+    /// (`tatami_help::line::step_keys`) since it opened at `sheet_level`.
+    sheet_step: isize,
+    sheet_level: Option<Level>,
     status: String,
     menu: Vec<MenuItem>,
     status_dirty: bool,
@@ -505,6 +511,10 @@ pub struct Reactor<P: Platform> {
     overview_help: bool,
     /// The key help (`alt+/`) and what is typed to filter it.
     help_view: Option<crate::help::HelpView>,
+    /// The topic the help opens on next (Here), set by the place it is
+    /// opened from: a mode, the overview, or the chooser a modifier just
+    /// put away. Taken by the next `help_sync`, dropped by any other key.
+    help_here: Option<String>,
     /// A line of text being asked for on the sheet (a profile's name).
     prompt: Option<Prompt>,
     /// Where a program just opened should go (`new_window = "ask"`); up
@@ -706,26 +716,6 @@ enum ChooserPick {
     NewOn(MonitorId),
 }
 
-/// The overview's keys, listed on `?` and in the key help (`alt+/`,
-/// `help::build`), so both say what `overview_key` does. A line reads on
-/// its own: the highlighted line is "this".
-pub(crate) const OVERVIEW_KEYS: [(&str, &str); 14] = [
-    ("↑ ↓", "move the highlight"),
-    ("→ ←", "show or hide a monitor's windows"),
-    ("Enter", "show the workspace, focus the window"),
-    ("a–z", "focus that window"),
-    ("1–9", "open monitor N"),
-    ("/", "search windows, workspaces and keys"),
-    ("q", "close the window"),
-    ("⇧← ⇧→", "send the window to the monitor beside"),
-    ("⇧Enter", "move the window to a workspace, by name"),
-    ("ctrl+n  +", "new workspace on this monitor"),
-    ("ctrl+r  =", "rename (label) this workspace or monitor"),
-    ("ctrl+d  -", "delete this workspace (when empty)"),
-    ("ctrl+p", "always open this window's app in this workspace"),
-    ("Esc", "close"),
-];
-
 /// The longest name a monitor can be given, in characters.
 const MONITOR_NAME_MAX: usize = 32;
 
@@ -850,6 +840,8 @@ impl<P: Platform> Reactor<P> {
             overlay_pending: None,
             reported_mode: None,
             key_scope: None,
+            sheet_step: 0,
+            sheet_level: None,
             status: String::new(),
             menu: Vec::new(),
             status_dirty: true,
@@ -883,6 +875,7 @@ impl<P: Platform> Reactor<P> {
             overview_keep: None,
             overview_help: false,
             help_view: None,
+            help_here: None,
             prompt: None,
             chooser: None,
             chooser_pick: None,
@@ -1203,6 +1196,12 @@ impl<P: Platform> Reactor<P> {
         {
             return d;
         }
+        if let RawKeyEvent::Down { keycode, mods, .. } = raw
+            && let Some(k) = self.p.keyname(keycode)
+            && let Some(d) = self.sheet_key(KeyChord::new(k, key_mods(mods)), now)
+        {
+            return d;
+        }
         let input = match raw {
             RawKeyEvent::Down {
                 keycode,
@@ -1231,6 +1230,9 @@ impl<P: Platform> Reactor<P> {
         }
         if d.actions.iter().any(|a| matches!(a, Action::Help)) {
             self.help_sync();
+        } else if matches!(raw, RawKeyEvent::Down { .. }) {
+            // Here is for the key that opens the help next, no other.
+            self.help_here = None;
         }
         self.key_queue
             .extend(d.actions.into_iter().filter(|a| !a.is_mode_change()));
@@ -1485,6 +1487,7 @@ impl<P: Platform> Reactor<P> {
             max_desc: Some(100),
             list: true,
             info: Some(view),
+            line: None,
         }
     }
 
@@ -1675,11 +1678,12 @@ impl<P: Platform> Reactor<P> {
             || (self.overview && !chooser)
             || (mode.is_some() && !passthrough)
             || (mode.is_none() && self.keys.pinned());
-        if self
-            .key_scope
-            .as_ref()
-            .is_some_and(|(a, c, m)| *a == all && *c == chooser && m.as_deref() == mode)
-        {
+        // While the leader's sheet is up its step keys are wanted too:
+        // keys the keymap leaves unbound, grabbed only then.
+        let steps = !all && !chooser && mode.is_none() && self.keys.sheet_visible();
+        if self.key_scope.as_ref().is_some_and(|(a, c, s, m)| {
+            *a == all && *c == chooser && *s == steps && m.as_deref() == mode
+        }) {
             return;
         }
         let leader = self.keys.leader();
@@ -1720,16 +1724,21 @@ impl<P: Platform> Reactor<P> {
             }
             KeyScope::Chords(chords)
         } else {
-            KeyScope::Chords(
-                self.keymap
-                    .direct()
-                    .iter()
-                    .map(|(c, _)| *c)
-                    .filter(|c| c.mods.contains(leader))
-                    .collect(),
-            )
+            let mut chords: Vec<KeyChord> = self
+                .keymap
+                .direct()
+                .iter()
+                .map(|(c, _)| *c)
+                .filter(|c| c.mods.contains(leader))
+                .collect();
+            if steps
+                && let Some((next, prev)) = tatami_help::line::step_keys(&self.keymap, &Level::Top)
+            {
+                chords.extend([next, prev]);
+            }
+            KeyScope::Chords(chords)
         };
-        self.key_scope = Some((all, chooser, mode.map(str::to_string)));
+        self.key_scope = Some((all, chooser, steps, mode.map(str::to_string)));
         self.p.set_key_scope(&scope, leader);
     }
 
@@ -1907,7 +1916,6 @@ impl<P: Platform> Reactor<P> {
             Some(OverviewItem::Window(w)) if mods.shift => Some(w),
             _ => None,
         };
-        let ctrl_only = mods.ctrl && !mods.alt && !mods.cmd && !mods.shift;
         // The workspace a rename or delete acts on: the highlighted one, or
         // the highlighted window's.
         let on_ws = match current {
@@ -1915,38 +1923,47 @@ impl<P: Platform> Reactor<P> {
             Some(OverviewItem::Window(w)) => self.wins.get(w).map(|m| m.ws),
             _ => None,
         };
-        match (self.overview_query.is_some(), key) {
-            (_, Some(KeyName::Escape)) => {
+        let searching = self.overview_query.is_some();
+        let Some(key) = key else {
+            if searching {
+                return KeyDisposition::Swallow;
+            }
+            close(self);
+            return KeyDisposition::Pass;
+        };
+        // The leader's help chord opens the help on the overview's keys.
+        let chord = KeyChord::new(key, key_mods(mods));
+        if self.is_help_chord(&chord) {
+            self.help_from(tatami_help::Place::Overview, chord, now);
+            return KeyDisposition::Swallow;
+        }
+        let highlighted_window = matches!(current, Some(OverviewItem::Window(_)));
+        // What the key does comes from the table the `?` list prints
+        // (`tatami_help::tables::OVERVIEW_TRIGGERS`): the two cannot
+        // disagree.
+        match overview_act(key, key_mods(mods), searching, highlighted_window) {
+            OverviewAct::Close => {
                 close(self);
                 KeyDisposition::Swallow
             }
-            // `q` closes the highlighted window (no window gets that
-            // letter); shift acts on it as the chords do on the focused
-            // one: ⌫ closes too (while searching, `q` is text), ←/→ send
-            // it to the monitor beside, Enter moves it to a workspace
-            // picked by name.
-            (false, Some(KeyName::Char('q')))
-                if !mods.shift && matches!(current, Some(OverviewItem::Window(_))) =>
-            {
+            // `q` (no window gets that letter) or shift+⌫ closes the
+            // highlighted window; shift acts on it as the chords do on the
+            // focused one: ←/→ send it to the monitor beside, Enter moves
+            // it to a workspace picked by name.
+            OverviewAct::CloseWindow => {
                 if let Some(OverviewItem::Window(w)) = current {
                     self.overview_close(w);
                 }
                 KeyDisposition::Swallow
             }
-            (_, Some(KeyName::Backspace)) if on_window.is_some() => {
+            OverviewAct::SendMonitor => {
                 if let Some(w) = on_window {
-                    self.overview_close(w);
-                }
-                KeyDisposition::Swallow
-            }
-            (_, Some(KeyName::Left)) | (_, Some(KeyName::Right)) if on_window.is_some() => {
-                if let Some(w) = on_window {
-                    let step = if key == Some(KeyName::Right) { 1 } else { -1 };
+                    let step = if key == KeyName::Right { 1 } else { -1 };
                     self.overview_send_monitor(w, step);
                 }
                 KeyDisposition::Swallow
             }
-            (_, Some(KeyName::Enter)) if on_window.is_some() => {
+            OverviewAct::MoveToWorkspace => {
                 self.overview_moving = on_window;
                 self.overview_query = Some(String::new());
                 let here = on_window
@@ -1962,38 +1979,26 @@ impl<P: Platform> Reactor<P> {
             // `q` picks a window wherever the highlight is, and while
             // searching it is text. `+`, `=` and `-` (1.11.0) do the same
             // outside a search.
-            (_, Some(KeyName::Char('n'))) if ctrl_only => {
+            OverviewAct::NewWorkspace => {
                 self.overview_ws_new(current);
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Char('='))) if mods.shift => {
-                self.overview_ws_new(current);
-                KeyDisposition::Swallow
-            }
-            (_, Some(KeyName::Char('r'))) if ctrl_only => {
+            OverviewAct::Rename => {
                 self.overview_rename(current, on_ws);
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Char('='))) => {
-                self.overview_rename(current, on_ws);
-                KeyDisposition::Swallow
-            }
-            (_, Some(KeyName::Char('d'))) if ctrl_only => {
+            OverviewAct::Delete => {
                 self.overview_ws_delete(on_ws);
                 KeyDisposition::Swallow
             }
             // ctrl+p pins the highlighted window's app to its workspace:
             // the same rule `tatami rule add` writes, without an app id or
             // the config file.
-            (_, Some(KeyName::Char('p'))) if ctrl_only => {
+            OverviewAct::Pin => {
                 self.overview_pin(current);
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Char('-'))) => {
-                self.overview_ws_delete(on_ws);
-                KeyDisposition::Swallow
-            }
-            (false, Some(KeyName::Right)) => {
+            OverviewAct::Expand => {
                 let m = match current {
                     Some(OverviewItem::Monitor(m)) => Some(m),
                     Some(OverviewItem::Workspace(ws)) => Some(self.ws_monitor(ws)),
@@ -2007,7 +2012,7 @@ impl<P: Platform> Reactor<P> {
                 }
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Left)) => {
+            OverviewAct::Collapse => {
                 let m = match current {
                     Some(OverviewItem::Monitor(m)) => Some(m),
                     Some(OverviewItem::Workspace(ws)) => Some(self.ws_monitor(ws)),
@@ -2026,8 +2031,11 @@ impl<P: Platform> Reactor<P> {
                 }
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Char(d))) if d.is_ascii_digit() && d != '0' => {
-                let n = d as usize - '1' as usize;
+            OverviewAct::OpenMonitor => {
+                let n = match key {
+                    KeyName::Char(d) => (d as usize).saturating_sub('1' as usize),
+                    _ => 0,
+                };
                 if let Some(&m) = self.monitors_left_to_right().get(n) {
                     if !self.overview_open.contains(&m) {
                         self.overview_open.push(m);
@@ -2038,26 +2046,29 @@ impl<P: Platform> Reactor<P> {
             }
             // Letters mode. `?` shows the keys; the sheet is otherwise a
             // list, not a legend.
-            (false, Some(KeyName::Char('/'))) if mods.shift => {
+            OverviewAct::ToggleKeys => {
                 self.overview_help = !self.overview_help;
                 redraw(self);
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Char('/'))) | (false, Some(KeyName::Space)) => {
+            OverviewAct::Search => {
                 self.overview_query = Some(String::new());
                 rebuild(self, None);
                 KeyDisposition::Swallow
             }
-            (false, Some(KeyName::Char(c))) => {
-                let picked = overview_index(c).and_then(|i| {
-                    self.overview_items
-                        .iter()
-                        .filter_map(|it| match it {
-                            OverviewItem::Window(w) => Some(*w),
-                            _ => None,
-                        })
-                        .nth(i)
-                });
+            OverviewAct::Pick => {
+                let picked = match key {
+                    KeyName::Char(c) => overview_index(c).and_then(|i| {
+                        self.overview_items
+                            .iter()
+                            .filter_map(|it| match it {
+                                OverviewItem::Window(w) => Some(*w),
+                                _ => None,
+                            })
+                            .nth(i)
+                    }),
+                    _ => None,
+                };
                 if let Some(id) = picked {
                     self.overview_keep = Some(self.ws_monitor(self.wins[id].ws));
                 }
@@ -2071,7 +2082,7 @@ impl<P: Platform> Reactor<P> {
                 }
             }
             // Either mode: ↑/↓ move the highlight, Enter acts on it.
-            (_, Some(KeyName::Enter)) => {
+            OverviewAct::Go => {
                 match current {
                     Some(OverviewItem::Window(w)) => {
                         self.overview_keep = Some(self.ws_monitor(self.wins[w].ws));
@@ -2108,7 +2119,7 @@ impl<P: Platform> Reactor<P> {
                 }
                 KeyDisposition::Swallow
             }
-            (true, Some(KeyName::Backspace)) => {
+            OverviewAct::Edit => {
                 if self.overview_query.as_mut().and_then(String::pop).is_none() {
                     self.overview_query = None;
                 }
@@ -2119,19 +2130,19 @@ impl<P: Platform> Reactor<P> {
                 }
                 KeyDisposition::Swallow
             }
-            (_, Some(KeyName::Down)) | (_, Some(KeyName::Tab)) if !mods.shift => {
+            OverviewAct::Down => {
                 self.overview_step(1);
                 KeyDisposition::Swallow
             }
-            (_, Some(KeyName::Up)) | (_, Some(KeyName::Tab)) => {
+            OverviewAct::Up => {
                 self.overview_step(-1);
                 KeyDisposition::Swallow
             }
-            (true, Some(KeyName::Char(c))) => {
-                let c = if mods.shift {
-                    c.to_ascii_uppercase()
-                } else {
-                    c
+            OverviewAct::Text => {
+                let c = match key {
+                    KeyName::Char(c) if mods.shift => c.to_ascii_uppercase(),
+                    KeyName::Char(c) => c,
+                    _ => ' ',
                 };
                 if let Some(q) = self.overview_query.as_mut() {
                     q.push(c);
@@ -2139,15 +2150,8 @@ impl<P: Platform> Reactor<P> {
                 rebuild(self, None);
                 KeyDisposition::Swallow
             }
-            (true, Some(KeyName::Space)) => {
-                if let Some(q) = self.overview_query.as_mut() {
-                    q.push(' ');
-                }
-                rebuild(self, None);
-                KeyDisposition::Swallow
-            }
-            (true, _) => KeyDisposition::Swallow,
-            (false, _) => {
+            OverviewAct::Ignore => KeyDisposition::Swallow,
+            OverviewAct::Leave => {
                 close(self);
                 KeyDisposition::Pass
             }
@@ -2832,6 +2836,7 @@ impl<P: Platform> Reactor<P> {
             max_desc: Some(80),
             list: true,
             info: None,
+            line: None,
         }
     }
 
@@ -3104,10 +3109,16 @@ impl<P: Platform> Reactor<P> {
                 prefix: true,
                 command: Vec::new(),
             };
+            // The table `overview_key` reads, and the key to every key.
+            let mut keys = tatami_help::tables::overview_rows();
+            if let Some(k) = tatami_help::help_chord(&self.keymap) {
+                keys.push((k.to_string(), "every key, by topic".into()));
+            }
+            let w = keys.iter().map(|k| k.0.chars().count()).max().unwrap_or(0);
             rows.push(line("", ""));
             rows.push(line("", "  keys"));
-            for (k, d) in OVERVIEW_KEYS {
-                rows.push(line("", &format!("   {k:<12}{d}")));
+            for (k, d) in keys {
+                rows.push(line("", &format!("   {k:<w$}  {d}")));
             }
         }
         // The keymap, once there is text to match: an empty search is the
@@ -3251,24 +3262,26 @@ impl<P: Platform> Reactor<P> {
             ),
         };
         let exit_hint = if moving.is_some() && self.overview_move_asked.is_some() {
-            "↑↓ Enter  move  ·  Esc  cancel"
+            "↑↓ Enter  move  ·  Esc  cancel".to_string()
         } else if moving.is_some() {
-            "↑↓ Enter  move  ·  Esc  back"
-        } else if self.overview_query.is_some() {
-            "↑↓ Enter  ·  Esc  close"
-        } else if self.overview_help {
-            "?  hide keys  ·  Esc  close"
+            "↑↓ Enter  move  ·  Esc  back".to_string()
         } else {
-            "ctrl+n new  ctrl+r rename  ctrl+d delete  ·  ?  keys  ·  Esc  close"
+            // From the table `overview_key` reads: `Enter go  / search
+            // ? keys`.
+            tatami_help::tables::hint_text(&tatami_help::tables::overview_hint(
+                self.overview_query.is_some(),
+                self.overview_help,
+            ))
         };
         OverlayContent {
             title,
-            exit_hint: exit_hint.into(),
+            exit_hint,
             rows,
             columns: Some(1),
             max_desc: Some(60),
             list: true,
             info: None,
+            line: None,
         }
     }
 
@@ -3291,30 +3304,39 @@ impl<P: Platform> Reactor<P> {
                 (t, "Esc  back".to_string())
             }
         };
-        let rows = self
-            .keymap
-            .which_key(level)
-            .into_iter()
-            .map(|e| OverlayRow {
-                dim: false,
-                key: e.key,
-                desc: e.desc,
-                prefix: e.prefix,
-                command: Vec::new(),
-            })
-            .collect();
+        // One line, from the help's topics: the backend lays it out at
+        // its width and shows page `sheet_step` (`sheet::compose_line`).
+        let keys = tatami_help::keys(&self.keymap, &leader);
+        let line = match level {
+            Level::Top => tatami_help::line::hold_line(&self.keymap, &keys, self.sheet_step),
+            Level::Mode(m) => tatami_help::line::mode_line(&self.keymap, &keys, m, self.sheet_step),
+        };
         OverlayContent {
             title,
             exit_hint,
-            rows,
+            rows: Vec::new(),
             columns: None,
             max_desc: None,
             list: false,
             info: None,
+            line: Some(line),
         }
     }
 
     fn apply_overlay(&mut self, ch: OverlayChange) {
+        // The one-line sheet starts on its first page whenever it opens
+        // or its level changes.
+        match &ch {
+            OverlayChange::Hide => {
+                self.sheet_step = 0;
+                self.sheet_level = None;
+            }
+            OverlayChange::Show(level) if self.sheet_level.as_ref() != Some(level) => {
+                self.sheet_step = 0;
+                self.sheet_level = Some(level.clone());
+            }
+            _ => {}
+        }
         let content = match ch {
             OverlayChange::Keep => return,
             OverlayChange::Hide => {

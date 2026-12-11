@@ -1,7 +1,9 @@
 //! The which-key sheet as text: the pure half of every backend's overlay.
 //! `compose` lays an `OverlayContent` out as styled monospaced runs and
 //! says where each row landed, so a backend only draws runs and maps a
-//! click back through `Layout::row_at`.
+//! click back through `Layout::row_at`. A one-line sheet
+//! (`OverlayContent::line`) is laid out here too, at the backend's width:
+//! one line, one page of it.
 
 use crate::platform::OverlayContent;
 
@@ -105,6 +107,9 @@ pub fn compose(
     cols_chars: usize,
     max_rows: usize,
 ) -> (Vec<(Style, String)>, Layout) {
+    if let Some(l) = &c.line {
+        return (compose_line(l, cols_chars), Layout::default());
+    }
     let key_w = c.rows.iter().map(|r| width(&r.key)).max().unwrap_or(0);
     let desc_w = c
         .rows
@@ -167,10 +172,116 @@ pub fn compose(
     (out.0, Layout { cols, cell })
 }
 
+/// A one-line sheet as styled text: the page `l.step` picks at
+/// `cols_chars` columns (`tatami_help::line::page`), its label in the
+/// title colour, keys in the key colour, the page marker and the tail
+/// dim. Exactly the page's text, on one line.
+pub fn compose_line(l: &tatami_help::SheetLine, cols_chars: usize) -> Vec<(Style, String)> {
+    let Some(p) = tatami_help::line::page(l, cols_chars) else {
+        return Vec::new();
+    };
+    let sep = width(klug_help::SEP);
+    let mut out = Runs::default();
+    let hint = |out: &mut Runs, h: &klug_help::Hint, word: Style| {
+        if !h.key.is_empty() {
+            out.push(Style::Key, &h.key);
+        }
+        if !h.key.is_empty() && !h.word.is_empty() {
+            out.pad(1);
+        }
+        if !h.word.is_empty() {
+            out.push(word, &h.word);
+        }
+    };
+    let mut any = false;
+    let mut next = |out: &mut Runs| {
+        if any {
+            out.pad(sep);
+        }
+        any = true;
+    };
+    if !p.label.is_empty() {
+        next(&mut out);
+        out.push(Style::Title, &p.label);
+    }
+    for &i in &p.line.shown {
+        next(&mut out);
+        hint(&mut out, &p.entries[i], Style::Desc);
+    }
+    if p.line.pages > 1 {
+        next(&mut out);
+        out.push(
+            Style::Dim,
+            &format!("{} {}/{}", klug_help::MORE, p.line.page + 1, p.line.pages),
+        );
+    }
+    if !p.line.tail.is_empty() {
+        for t in &p.tail {
+            next(&mut out);
+            hint(&mut out, t, Style::Dim);
+        }
+    }
+    out.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::OverlayRow;
+
+    #[test]
+    fn a_line_sheet_is_its_page_on_one_line() {
+        use klug_help::Hint;
+        use tatami_help::{LineScreen, SheetLine};
+        let entries: Vec<Hint> = (0..12)
+            .map(|i| Hint::new(&format!("alt+{i}"), "workspace"))
+            .collect();
+        let l = SheetLine {
+            screens: vec![
+                LineScreen {
+                    label: String::new(),
+                    entries: vec![Hint::new("", "windows"), Hint::new("alt+w", "ws")],
+                },
+                LineScreen {
+                    label: "windows:".into(),
+                    entries,
+                },
+            ],
+            step: 0,
+            more: Some(Hint::new("alt+]", "next")),
+            tail: vec![Hint::new("alt+/", "keys")],
+        };
+        for w in [40, 60, 80, 120, 200] {
+            for step in 0..8 {
+                let l = SheetLine { step, ..l.clone() };
+                let c = OverlayContent {
+                    line: Some(l.clone()),
+                    ..OverlayContent::default()
+                };
+                let (runs, layout) = compose(&c, w, 30);
+                let text = plain(&runs);
+                let page = tatami_help::line::page(&l, w).unwrap();
+                assert_eq!(text, page.text(), "{w} {step}");
+                assert!(!text.contains('\n'));
+                assert!(width(&text) <= w);
+                assert!(text.ends_with("alt+/ keys"), "{text}");
+                assert_eq!(layout.lines(), 1);
+                assert_eq!(layout.row_at(1, 0), None, "nothing to click");
+            }
+        }
+        let c = OverlayContent {
+            line: Some(SheetLine { step: 1, ..l }),
+            ..OverlayContent::default()
+        };
+        let runs = compose(&c, 200, 30).0;
+        // Spaces join the run before them.
+        let has = |st: Style, t: &str| runs.iter().any(|(s, x)| *s == st && x.trim() == t);
+        assert_eq!(runs[0].0, Style::Title);
+        assert!(has(Style::Title, "windows:"));
+        assert!(has(Style::Key, "alt+0"));
+        assert!(has(Style::Desc, "workspace"));
+        assert!(has(Style::Key, "alt+/"));
+    }
 
     #[test]
     fn pack_fills_columns_top_to_bottom() {
@@ -219,6 +330,7 @@ mod tests {
             max_desc: None,
             list: false,
             info: None,
+            line: None,
         };
         // Cell = 3 + 3 + 24 = 30; 63 chars fit two columns.
         let (runs, _) = compose(&c, 63, 10);
@@ -246,6 +358,7 @@ mod tests {
             max_desc: Some(60),
             list: true,
             info: None,
+            line: None,
         };
         let (runs, _) = compose(&c, 72, 10);
         // Runs of one style merge (the dim gap before the text included).
@@ -268,6 +381,7 @@ mod tests {
             max_desc: Some(80),
             list: true,
             info: None,
+            line: None,
         };
         let text = plain(&compose(&c, 120, 20).0);
         let lines: Vec<&str> = text.lines().collect();
@@ -288,6 +402,7 @@ mod tests {
             max_desc: Some(80),
             list: true,
             info: None,
+            line: None,
         };
         // Room for many columns; 25 rows fit in one of 30.
         assert_eq!(compose(&c, 200, 30).1.cols.len(), 1);
@@ -310,6 +425,7 @@ mod tests {
             max_desc: None,
             list: false,
             info: None,
+            line: None,
         };
         let text = plain(&compose(&c, 200, 10).0);
         let body = text.lines().nth(1).unwrap();
@@ -330,6 +446,7 @@ mod tests {
             max_desc: None,
             list: false,
             info: None,
+            line: None,
         };
         let (runs, layout) = compose(&c, 200, 10);
         // 7 rows in 3 columns: [0,1,2] [3,4,5] [6].

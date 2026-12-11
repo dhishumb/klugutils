@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 
@@ -13,6 +13,7 @@ authors = ["vikram <vikramgupta2@gmail.com>"]
 tatami-protocol = { path = "crates/tatami-protocol" }
 tatami-keymap = { path = "crates/tatami-keymap" }
 tatami-core = { path = "crates/tatami-core" }
+tatami-help = { path = "crates/tatami-help" }
 tatami-config = { path = "crates/tatami-config" }
 tatami-state = { path = "crates/tatami-state" }
 tatami-platform = { path = "crates/tatami-platform" }

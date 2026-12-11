@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 tatami-protocol = { workspace = true }
 tatami-config = { workspace = true }
+tatami-help = { workspace = true }
 serde_json = { workspace = true }
 klug-paths = { workspace = true }
 

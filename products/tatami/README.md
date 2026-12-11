@@ -136,7 +136,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+shift+e` | the whole container: horizontal ↔ vertical |
 | `alt+a` | accordion: horizontal ↔ vertical |
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: tall master on the left / wide master on top |
-| `alt+/` | the key help, laid out as the `?` list in `alt+o`: plain headings, a key and what it does on each row, one line per mode; typing searches every key, `Esc` closes |
+| `alt+/` | every key, by topic, opened on where you are (a mode, the overview); `←`/`→` switch topic, typing searches every key, `Esc` closes |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
 | `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `ctrl+n` new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete (empty) (`+` `=` `-` too); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name, `ctrl+p` always opens its app on this workspace (writes a rule); `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
 | `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `←↓↑→` move it to the monitor that way, `c` new, `r` rename, `d` delete (empty), `s` spread: each window its own workspace |
@@ -144,8 +144,11 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+r` | **resize** (sticky): `h`/`l` width, `j`/`k` height, `-`/`+` smart, `=` balance |
 | `alt+s` | **service**: `r` reload config, `f` flatten, `c` save a profile, `e` enable toggle, `b` balance, `u` hot-swap to the installed build, `q` quit |
 
-Hold Alt alone for 300 ms and the sheet lists the direct chords; pause
-inside a group and it lists that group. `Esc`/`Enter` leave any mode.
+Hold Alt alone for 300 ms and one line lists the modes and the topics;
+still holding Alt, `]` steps through the topics' keys, a line each.
+Pause inside a mode and its line lists its keys. `alt+/` opens every
+key; `tatami keys [--json|--tsv] [query]` prints them, your changes
+applied. `Esc`/`Enter` leave any mode.
 Unbound Alt chords pass through to the app; inside a mode every key is
 captured until you leave.
 

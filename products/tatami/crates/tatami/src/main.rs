@@ -40,6 +40,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("keymap") => keymap(args.get(1).map(String::as_str)),
+        // Bare, it asks the daemon to open the key help on screen, as it
+        // always has; with a format or a query it prints, without one.
+        Some("keys") if args.len() > 1 => keys(&args[1..]),
         Some("keymaps") => {
             for k in tatami_config::BUILTIN_KEYMAPS {
                 println!("{k}");
@@ -318,6 +321,41 @@ fn keymap(name: Option<&str>) -> ExitCode {
     }
 }
 
+/// `tatami keys [--json|--tsv|--text] [query]`: the key help as the
+/// daemon would show it for this config (its `[keys]` changes and preset
+/// applied), printed: `--json` and `--tsv` are klug-help's export, every
+/// product's shape (Pluck searches it), `--text` (the default) the plain
+/// picture. The query narrows it as typing does on the sheet.
+fn keys(args: &[String]) -> ExitCode {
+    let mut format = tatami_help::Format::Text;
+    let mut words: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => format = tatami_help::Format::Json,
+            "--tsv" => format = tatami_help::Format::Tsv,
+            "--text" => format = tatami_help::Format::Text,
+            s if s.starts_with("--") => {
+                return fail(&format!(
+                    "keys: unknown option `{s}` (--json, --tsv or --text)"
+                ));
+            }
+            s => words.push(s),
+        }
+    }
+    let path = tatami_config::config_path();
+    let cfg = match tatami_config::load(&path) {
+        Ok(c) => c,
+        Err(e) => return fail(&format!("keys: {e}")),
+    };
+    let (km, _warnings) = cfg.keymap();
+    let leader = tatami_help::leader_words(cfg.general.leader);
+    print!(
+        "{}",
+        tatami_help::export(&km, &leader, format, &words.join(" "))
+    );
+    ExitCode::SUCCESS
+}
+
 fn fail(msg: &str) -> ExitCode {
     eprintln!("tatami: {msg}");
     ExitCode::FAILURE
@@ -329,6 +367,10 @@ tatami — tiling window manager for macOS
 usage: tatami <command> [args...]      send a command to the running daemon
        tatami subscribe <topic>...     stream events as JSON lines (--all for every topic)
        tatami keymap [name]            print a keymap preset to copy and edit
+       tatami keys [--json|--tsv|--text] [query]
+                                       print every key of your keymap (your config's
+                                       changes applied), by topic; a query narrows it.
+                                       Bare `tatami keys` opens the key help on screen
        tatami socket-path              print the daemon socket path
        tatami paths                    print where the config, the state and the socket are
        tatami service enable|disable   start tatamid at login (the launchd agent), or not
