@@ -113,41 +113,28 @@ pub const AGENT: usize = 100;
 
 /// The one-line legend an area draws on its top row: where you are
 /// (`place`: the area, then its parts, the one shown in the accent
-/// colour), then as many of `keys` as fit, `? all keys` always last.
-/// Returns what is left of `area` below it.
-pub fn legend(
-    f: &mut Frame,
-    area: Rect,
-    place: &[(&str, bool)],
-    keys: &[(&str, &str)],
-    theme: &Theme,
-) -> Rect {
+/// colour). Its keys are the status bar's (7.2.0). Returns what is left
+/// of `area` below it.
+pub fn legend(f: &mut Frame, area: Rect, place: &[(&str, bool)], theme: &Theme) -> Rect {
     if area.height < 2 {
         return area;
     }
     let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     f.render_widget(
-        Paragraph::new(legend_line(place, keys, top.width as usize, theme)),
+        Paragraph::new(legend_line(place, top.width as usize, theme)),
         top,
     );
     rest
 }
 
-/// The legend's line at `width` columns (whole key pairs only).
-pub fn legend_line(
-    place: &[(&str, bool)],
-    keys: &[(&str, &str)],
-    width: usize,
-    theme: &Theme,
-) -> Line<'static> {
-    use crate::tui::text::width as w;
+/// The legend's line at `width` columns: where the keyboard is (the
+/// keys are the status bar's).
+pub fn legend_line(place: &[(&str, bool)], width: usize, theme: &Theme) -> Line<'static> {
     let muted = Style::default().fg(theme.muted);
-    let key = Style::default().fg(theme.accent);
     let on = Style::default()
         .fg(theme.accent)
         .add_modifier(ratatui::style::Modifier::BOLD);
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-    let mut used = 1;
     for (i, (name, shown)) in place.iter().enumerate() {
         let sep = match i {
             0 => "",
@@ -157,28 +144,8 @@ pub fn legend_line(
         spans.push(Span::styled(sep.to_string(), muted));
         let style = if i == 0 || *shown { on } else { muted };
         spans.push(Span::styled(name.to_string(), style));
-        used += w(sep) + w(name);
     }
-    let tail = "  ? all keys";
-    let mut first = true;
-    for (k, what) in keys {
-        let gap = if first { "    " } else { "  " };
-        let need = w(gap) + w(k) + 1 + w(what);
-        if used + need + w(tail) > width {
-            break;
-        }
-        spans.push(Span::raw(gap));
-        spans.push(Span::styled(k.to_string(), key));
-        spans.push(Span::styled(format!(" {what}"), muted));
-        used += need;
-        first = false;
-    }
-    if used + w(tail) <= width {
-        spans.push(Span::styled("  ", muted));
-        spans.push(Span::styled("?", key));
-        spans.push(Span::styled(" all keys", muted));
-    }
-    Line::from(spans)
+    fit_line(Line::from(spans), width)
 }
 
 /// `line` cut to `width` columns, ending in `…` where it was cut (its

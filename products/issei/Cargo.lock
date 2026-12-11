@@ -1686,7 +1686,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "issei"
-version = "7.1.0"
+version = "7.2.0"
 dependencies = [
  "age",
  "anyhow",

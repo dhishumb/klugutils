@@ -14,6 +14,7 @@
 //! Jira itself set (*jira url* + *jira token*); a failure is one dim
 //! line in the group, never a dialog.
 
+use crate::tui::keys::{Key, Table, k};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -227,8 +228,7 @@ impl StoryTab {
             );
             return;
         }
-        let [list_area, foot] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+        let list_area = inner;
         let width = list_area.width as usize;
         let mut items: Vec<ListItem> = ws
             .stories
@@ -334,20 +334,6 @@ impl StoryTab {
             list_area,
             &mut st,
         );
-        let lines = if focused && ws.mine_selected().is_some() {
-            vec![
-                Line::from(Span::styled("Enter/a add this one", muted)),
-                Line::from(Span::styled("f ask Jira again", muted)),
-            ]
-        } else if focused {
-            vec![
-                Line::from(Span::styled("a add  n new  d del", muted)),
-                Line::from(Span::styled("r fetch  f Jira  l open", muted)),
-            ]
-        } else {
-            vec![Line::from(Span::styled("h: back to this list", muted))]
-        };
-        f.render_widget(Paragraph::new(lines), foot);
     }
 
     /// `a` with a key or URL.
@@ -626,38 +612,58 @@ pub(crate) fn parse_story_text(text: &str) -> (String, String) {
     (summary, description)
 }
 
+/// The stories tab's pane key, on every table of the tab.
+pub const PANE: &[Key] = &[k("Tab, S-Tab", "pane", "the other pane: work, agent")];
+
+const LIST_ROWS: &[Key] = &[
+    k("l, Right, Enter", "open", "the story's page"),
+    k("a", "add", "add a story: its Jira key or issue URL"),
+    k("n", "new", "a new story: a key for it"),
+    k("d", "remove", "remove the story (asks first)"),
+    k("r", "fetch", "fetch the story again"),
+    k("f", "your Jira", "ask Jira again for your open stories"),
+];
+
+const JIRA_ROWS: &[Key] = &[
+    k("Enter, a", "add", "add this Jira story"),
+    k("l, Right", "open", "what Jira says of it"),
+    k("f", "your Jira", "ask Jira again for your open stories"),
+    k("n", "new", "a new story: a key for it"),
+    k(
+        "d",
+        "remove",
+        "remove the selected stored story (asks first)",
+    ),
+    k("r", "fetch", "fetch the selected stored story again"),
+];
+
+/// The stories list, on a stored story.
+pub static LIST: Table = Table {
+    here: "stories › list",
+    parts: &[LIST_ROWS, PANE],
+};
+
+/// The stories list, on one of your Jira stories not added yet.
+pub static JIRA: Table = Table {
+    here: "stories › your Jira",
+    parts: &[JIRA_ROWS, PANE],
+};
+
 impl View<Msg> for StoryTab {
     fn title(&self) -> &str {
         self.inner.title()
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.ws.borrow().wside.focus {
-            if self.ws.borrow().mine_selected().is_some() {
-                return vec![
-                    ("j/k", "story"),
-                    ("Enter / a", "add this Jira story"),
-                    ("f", "your Jira stories again"),
-                    ("n", "new"),
-                ];
-            }
-            return vec![
-                ("j/k", "story"),
-                ("l / Enter", "open"),
-                ("a", "add (Jira)"),
-                ("n", "new"),
-                ("d", "remove"),
-                ("r", "fetch again"),
-                ("f", "your Jira stories again"),
-            ];
+    fn keys(&self) -> &'static Table {
+        let (focus, jira) = {
+            let ws = self.ws.borrow();
+            (ws.wside.focus, ws.mine_selected().is_some())
+        };
+        match (focus, jira) {
+            (true, true) => &JIRA,
+            (true, false) => &LIST,
+            (false, _) => self.inner.keys(),
         }
-        let mut h = self.inner.hints();
-        if h.iter().any(|(k, _)| k.starts_with('h')) {
-            h.push(("Tab", "stories list"));
-        } else {
-            h.push(("h / Tab", "stories list"));
-        }
-        h
     }
 
     fn captures_input(&self) -> bool {

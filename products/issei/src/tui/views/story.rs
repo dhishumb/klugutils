@@ -8,6 +8,7 @@
 //! `r` fetch it again, `b` open kludge's Git tab on a repo (where
 //! branches are made), `x` mark done.
 
+use crate::tui::keys::{Key, TYPE, Table, k, quiet};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -280,29 +281,53 @@ impl StoryView {
     }
 }
 
+const WORK_ROWS: &[Key] = &[
+    k("s", "pick up", "pick up: repos, questions, plan, agent"),
+    k("p", "repos", "pick repos, or clone one by its git URL"),
+    k("e", "edit", "edit the story text here (Esc saves)"),
+    k("w", "plan", "write the plan, show it in the agent pane"),
+    k(
+        "b",
+        "git",
+        "kludge's Git tab on a repo: make branches there",
+    ),
+    k(
+        "r",
+        "fetch",
+        "fetch again (asks before replacing your edits)",
+    ),
+    k("x", "done", "mark the story done, or not"),
+    k("h, Left, Esc", "list", "back to the stories list"),
+];
+
+/// A text area's keys while it is typed into (the story text, the plan).
+pub const TEXT_ROWS: &[Key] = &[
+    k(TYPE, "text", "type the text"),
+    k("Esc", "save", "save the text, stop editing"),
+    quiet("Enter", "a new line"),
+    quiet("Backspace, Delete", "delete a character"),
+    quiet("Left/Right/Up/Down, Home, End, PgUp, PgDn", "move"),
+];
+
+/// The story's work pane.
+pub static WORK: Table = Table {
+    here: "stories › story",
+    parts: &[WORK_ROWS, super::stories::PANE],
+};
+
+/// The story text being edited.
+pub static EDIT: Table = Table {
+    here: "stories › story text",
+    parts: &[TEXT_ROWS],
+};
+
 impl View<Msg> for StoryView {
     fn title(&self) -> &str {
         "story"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.editing.is_some() {
-            return vec![
-                ("Esc", "save the text, stop editing"),
-                ("arrows Home End PgUp PgDn", "move"),
-                ("Enter", "new line"),
-            ];
-        }
-        vec![
-            ("s", "pick up: repos, questions, plan, agent"),
-            ("p", "pick repos"),
-            ("w", "write the plan, show it in the Agent pane"),
-            ("e", "edit the text here (Esc saves)"),
-            ("r", "fetch again (asks before replacing your edits)"),
-            ("b", "kludge's Git tab on a repo: make branches there"),
-            ("x", "done"),
-            ("j/k", "scroll"),
-        ]
+    fn keys(&self) -> &'static Table {
+        if self.editing.is_some() { &EDIT } else { &WORK }
     }
 
     fn captures_input(&self) -> bool {

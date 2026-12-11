@@ -1,5 +1,5 @@
 //! Run profiles: a named set of apps with an env and a mode, saved
-//! from the Run tab (`p`) and started with one pick (or `issei launch
+//! from the run tab (`p`) and started with one pick (or `issei launch
 //! --profile`). The apps are `(project slug, app id)` pairs; a project
 //! that is removed or an app that is gone is skipped at launch and
 //! said so.

@@ -142,6 +142,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The TUI's keys, from the same tables as `?` and the status bar:
+    /// every topic (`tab › state`, Type, Shared) and its rows. A query
+    /// keeps the rows holding every word of it. Reads no store.
+    Keys {
+        /// Words a row must hold (keys, text or topic), any case.
+        query: Vec<String>,
+        /// `{"schema":1,"product":"issei","keys":[{"keys","what","topic","section"}]}`.
+        #[arg(long, conflicts_with = "tsv")]
+        json: bool,
+        /// One row per line: keys, what, topic, section, tab-separated.
+        #[arg(long)]
+        tsv: bool,
+    },
     /// Show the agents kludge's store knows and, with `--apply`, copy
     /// them into the settings (local servers, ACP command; never claude).
     Kludge {
@@ -220,7 +233,7 @@ pub enum Command {
         events: Option<PathBuf>,
     },
     /// Run profiles: a named set of apps with an env and a mode, started
-    /// with one pick on the Run tab or `issei launch --profile`.
+    /// with one pick in the run tab or `issei launch --profile`.
     Profile {
         #[command(subcommand)]
         cmd: ProfileCmd,
@@ -682,6 +695,7 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Env { cmd }) => env_cmd(cmd),
         Some(Command::Debug { cmd }) => debug_cmd(cmd),
         Some(Command::Lint { json }) => lint(json),
+        Some(Command::Keys { query, json, tsv }) => keys_cmd(&query.join(" "), json, tsv),
         Some(Command::Kludge { apply }) => kludge(apply),
         Some(Command::Doctor { apply, json }) => doctor(apply, json),
         Some(Command::Launch {
@@ -845,7 +859,7 @@ fn onboard_cmd(a: OnboardArgs) -> anyhow::Result<()> {
         }
     } else if a.vscode.is_some() && !a.json {
         eprintln!(
-            "note: --vscode is for a new project; {} is stored already (its apps are edited on the Apps tab)",
+            "note: --vscode is for a new project; {} is stored already (its apps are edited on the projects tab)",
             a.path
         );
     }
@@ -1885,6 +1899,24 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
             }
         }
     }
+}
+
+/// `issei keys`: the key tables as text, JSON or TSV (exit 1 when a
+/// query matches nothing).
+fn keys_cmd(query: &str, json: bool, tsv: bool) -> anyhow::Result<()> {
+    let help = crate::tui::keys::help().filter(query);
+    if json {
+        println!("{}", help.to_json("issei"));
+    } else if tsv {
+        print!("{}", help.to_tsv());
+    } else if !help.is_empty() {
+        print!("{}", help.render(100));
+    }
+    if help.is_empty() {
+        eprintln!("issei: no key matches `{query}`");
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn lint(json: bool) -> anyhow::Result<()> {
@@ -3151,7 +3183,9 @@ fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             if all.is_empty() {
-                println!("no profiles (issei profile save <name> <slugs…>, or p on the Run tab)");
+                println!(
+                    "no profiles (issei profile save <name> <slugs…>, or a in the run tab's profiles)"
+                );
             }
             for p in all {
                 let apps: Vec<String> = p.apps.iter().map(|(s, a)| format!("{s}/{a}")).collect();

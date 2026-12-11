@@ -23,6 +23,7 @@
 //! A view of its own (a [`View`]): the Env tab hosts it for such a
 //! project; another host can embed it as it is.
 
+use crate::tui::keys::{Key, Table as Keys, k, quiet};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -56,8 +57,6 @@ use super::{Nav, empty_hint, nav, step, with_notice};
 const MASK: &str = "••••••••";
 /// What an empty secret the app needs shows (ASCII).
 pub const NEEDS_VALUE: &str = "- needs value";
-/// The footer: the keys people could not find, always shown.
-pub const FOOTER: &str = "* reveal · Enter edit · E env in editor · I import · S set across apps · a add · d delete · # secret/plain · c copy column · t take gitops · r refresh from gitops · / filter";
 
 /// The key that makes plain every key secret only by the pre-5.0 rule
 /// (`#` flips one): its notice line and `?` name it.
@@ -526,7 +525,7 @@ impl StoreEnvView {
             Some(fl) if self.filter_typing || !fl.text().is_empty() => {
                 format!("/ {}   (Enter keeps the filter, Esc clears it)", fl.text())
             }
-            _ => FOOTER.to_string(),
+            _ => GRID.footer(),
         };
         f.render_widget(Paragraph::new(Span::styled(foot, muted)), bottom);
         if g.keys.is_empty() {
@@ -658,9 +657,47 @@ impl StoreEnvView {
     }
 }
 
+const STORE_ROWS: &[Key] = &[
+    k(
+        "t",
+        "gitops",
+        "take gitops's value for a cell marked gitops differs",
+    ),
+    k("r", "reread", "read gitops again (your edits are kept)"),
+    k(
+        "R",
+        "relax",
+        "make plain every key secret only by the pre-5.0 rule (asks first)",
+    ),
+    quiet(
+        "A, s",
+        "say why there is no all-envs file for a gitops project",
+    ),
+];
+
+/// A gitops project's env grid (the store env).
+pub static GRID: Keys = Keys {
+    here: "env › store grid",
+    parts: &[
+        super::env_grid::GRID_ROWS,
+        STORE_ROWS,
+        super::area_env::FACE,
+    ],
+};
+
 impl View<Msg> for StoreEnvView {
     fn title(&self) -> &str {
         "env"
+    }
+
+    fn keys(&self) -> &'static Keys {
+        if self.editing.is_some() {
+            &super::env_grid::EDIT
+        } else if self.filter_typing {
+            &super::env_grid::FILTER
+        } else {
+            &GRID
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -669,36 +706,6 @@ impl View<Msg> for StoreEnvView {
 
     fn take_overlay(&mut self) -> Option<Box<dyn View<Msg>>> {
         self.pending.take()
-    }
-
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.editing.is_some() {
-            return vec![("Enter", "save"), ("Esc", "cancel")];
-        }
-        if self.filter_typing {
-            return vec![("Enter", "keep filter"), ("Esc", "clear")];
-        }
-        vec![
-            ("hjkl", "cell"),
-            ("Enter", "edit (fills a placeholder)"),
-            ("*", "reveal"),
-            ("a", "add key"),
-            ("d", "delete key"),
-            ("#", "secret <-> plain (yours: kept on refresh)"),
-            // `R`: `#` for every key at once, only those the pre-5.0
-            // rule made secret; asks first, naming them.
-            ("R", "make plain the keys secret only by the pre-5.0 rule"),
-            ("c", "copy column into empty values"),
-            // `t`: the one key the classic grid has no use for, kept
-            // next to the mark it answers ("gitops differs").
-            ("t", "take gitops value (gitops differs)"),
-            ("r", "refresh from gitops"),
-            ("y/p", "yank/paste"),
-            ("E", "this env in editor (empty KEY= = missing secret)"),
-            ("I", "import file into this env"),
-            ("S", "set one key in one env across apps"),
-            ("/", "filter"),
-        ]
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

@@ -79,33 +79,6 @@ impl StoriesArea {
         self.pane = Pane::Agent;
         self.ws.borrow_mut().wside.focus = false;
     }
-
-    fn legend_keys(&self) -> Vec<(&'static str, &'static str)> {
-        if self.ws.borrow().wside.focus {
-            return vec![
-                ("l", "open"),
-                ("a", "add (Jira)"),
-                ("n", "new"),
-                ("d", "remove"),
-                ("r", "fetch again"),
-                ("f", "your Jira"),
-                ("Tab", "work/agent"),
-            ];
-        }
-        let mut k = match self.pane {
-            Pane::Work => vec![
-                ("s", "pick up"),
-                ("p", "repos"),
-                ("e", "edit"),
-                ("w", "plan"),
-                ("b", "git"),
-            ],
-            Pane::Agent => vec![("s", "start / next"), ("i", "type"), ("c", "cancel turn")],
-        };
-        k.push(("h", "list"));
-        k.push(("Tab", "work/agent"));
-        k
-    }
 }
 
 impl View<Msg> for StoriesArea {
@@ -113,18 +86,8 @@ impl View<Msg> for StoriesArea {
         "stories"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let mut h: Vec<(&'static str, &'static str)> = self
-            .shown()
-            .hints()
-            .into_iter()
-            .filter(|(k, _)| *k != "Tab")
-            .map(|(k, v)| if k == "h / Tab" { ("h", v) } else { (k, v) })
-            .collect();
-        if !self.captures_input() {
-            h.push(("Tab", "work ↔ agent pane"));
-        }
-        h
+    fn keys(&self) -> &'static crate::tui::keys::Table {
+        self.shown().keys()
     }
 
     fn captures_input(&self) -> bool {
@@ -143,8 +106,7 @@ impl View<Msg> for StoriesArea {
             ("work", !list && self.pane == Pane::Work),
             ("agent", !list && self.pane == Pane::Agent),
         ];
-        let keys = self.legend_keys();
-        let area = legend(f, area, &place, &keys, theme);
+        let area = legend(f, area, &place, theme);
         self.shown_mut().render(f, area, theme);
     }
 

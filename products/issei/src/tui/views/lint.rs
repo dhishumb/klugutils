@@ -1,6 +1,7 @@
 //! View 6: lint findings across every project. Enter jumps to the env
 //! cell; `r` re-runs; `f` cycles a kind filter.
 
+use crate::tui::keys::{Key, Table as Keys, k};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -81,18 +82,31 @@ impl LintView {
     }
 }
 
+const ROWS: &[Key] = &[
+    k(
+        "Enter",
+        "go to",
+        "open the finding's cell in the project face",
+    ),
+    k("f", "kind", "cycle the kind of finding shown"),
+    k("r", "re-run", "run the checks again"),
+    k("!, Esc", "back", "back to the project face"),
+    k("m", "master", "the master list"),
+];
+
+/// The env tab's lint list.
+pub static LIST: Keys = Keys {
+    here: "env › lint",
+    parts: &[ROWS],
+};
+
 impl View<Msg> for LintView {
-    fn title(&self) -> &str {
-        "lint"
+    fn keys(&self) -> &'static Keys {
+        &LIST
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("Enter", "go to cell"),
-            ("r", "re-run"),
-            ("f", "filter kind"),
-            ("j/k", "move"),
-        ]
+    fn title(&self) -> &str {
+        "lint"
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

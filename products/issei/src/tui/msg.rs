@@ -51,7 +51,7 @@ pub enum Msg {
     /// A story is being picked up: the Agent tab opens with the chat
     /// ready to type (repos and instructions, then the agent).
     PickUp(i64),
-    /// The Run tab's `y` (copy) or `w` (save) of a log finished off the
+    /// The run tab's `y` (copy) or `w` (save) of a log finished off the
     /// UI thread: the notice to show, or the error.
     LogExported(Result<String, String>),
     /// A refresh read an onboarded project's gitops repo through `gh`
@@ -124,7 +124,7 @@ pub enum PromptId {
     CloneUrl {
         story_id: i64,
     },
-    /// The name to save the Run tab's checked set under.
+    /// The name to save the run tab's checked set under.
     ProfileName,
 }
 

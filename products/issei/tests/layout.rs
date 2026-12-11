@@ -350,8 +350,8 @@ fn v_on_an_app_of_the_page_flips_its_role() {
     h.key('1');
     h.key('v');
     assert_eq!(roles(&h.ws), (before, before));
-    let hints = h.app.view(PROJECTS).unwrap().hints();
-    assert!(hints.iter().any(|(k, _)| *k == "v"), "{hints:?}");
+    let keys = h.app.view(PROJECTS).unwrap().keys();
+    assert!(keys.has("v"), "{}", keys.here);
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
     v.on_key(KeyEvent::from(KeyCode::Char('B')));
     assert_eq!(planned(&v), (vec![config.clone()], Mode::Debug));
     assert!(v.checked_plan().unwrap().apps[0].debug_wait);
-    assert!(v.hints().iter().any(|(k, _)| *k == "B"), "{:?}", v.hints());
+    assert!(v.keys().has("B"), "{}", v.keys().here);
     v.on_key(KeyEvent::from(KeyCode::Char('b')));
     assert!(!v.checked_plan().unwrap().apps[0].debug_wait);
     v.on_key(KeyEvent::from(KeyCode::Enter));

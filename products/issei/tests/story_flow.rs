@@ -710,9 +710,9 @@ fn b_opens_kludge_s_git_tab_or_says_kludge_is_missing() {
     );
     assert!(tab.take_suspend().is_none());
     // `?` names the key.
+    let b = tab.keys().row("b");
     assert!(
-        tab.hints()
-            .iter()
-            .any(|(k, what)| *k == "b" && what.contains("kludge's Git tab"))
+        b.is_some_and(|r| r.full.contains("kludge's Git tab")),
+        "{b:?}"
     );
 }

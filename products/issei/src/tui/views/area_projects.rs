@@ -21,6 +21,7 @@
 //! bookkeeping messages: scans, aliases, removal, gitops reads, the
 //! store's outside writes). Selection lives in the workspace.
 
+use crate::tui::keys::{Key, TYPE, Table, k, quiet};
 use std::{cmp::Reverse, collections::HashMap};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -671,94 +672,133 @@ impl ProjectsArea {
         let scroll = cur_line.saturating_sub(area.height.saturating_sub(3));
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), area);
     }
-
-    /// The legend's keys for where the keyboard is.
-    fn legend_keys(&self) -> Vec<(&'static str, &'static str)> {
-        if self.filtering {
-            return vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")];
-        }
-        if self.editor_open {
-            return vec![
-                ("Enter", "edit field"),
-                ("Space", "on/off"),
-                ("r", "re-sync sample"),
-                ("h", "back"),
-            ];
-        }
-        if !self.page {
-            return vec![
-                ("l", "page"),
-                ("/", "filter"),
-                ("a", "add"),
-                ("o", "onboard"),
-                ("e", "alias"),
-                ("d", "remove"),
-                ("r", "rescan"),
-            ];
-        }
-        let mut k = match self.current_row() {
-            Some(Row::App(_)) => vec![
-                ("Enter", "fields"),
-                ("Space", "on/off"),
-                ("v", "service/task"),
-            ],
-            Some(Row::Setup(_)) => vec![("Enter", "import / fold (onboard)")],
-            Some(Row::Gitops) => vec![("Enter", "read gitops again")],
-            Some(Row::Env) => vec![("Enter", "open in the env tab")],
-            None => vec![],
-        };
-        k.extend([("o", "onboard"), ("r", "rescan"), ("h", "list")]);
-        k
-    }
 }
 
-impl View<Msg> for ProjectsArea {
-    fn title(&self) -> &str {
-        "projects"
-    }
+const LIST_ROWS: &[Key] = &[
+    k(
+        "l, Right, Enter",
+        "open",
+        "the project's page: apps, debug setups, gitops, env",
+    ),
+    k("/", "filter", "filter the projects as you type"),
+    k("a", "add", "add a project: browse to its repo"),
+    k("o", "onboard", "onboard: library, env file, GitHub, gitops"),
+    k("e", "alias", "the project's alias"),
+    k("d", "remove", "remove the project (asks first)"),
+    k(
+        "r",
+        "rescan",
+        "rescan the project (and read its gitops again)",
+    ),
+];
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+const FILTER_ROWS: &[Key] = &[
+    k(TYPE, "filter", "filter the projects: every word must match"),
+    quiet("Backspace", "delete the filter's last character"),
+    k("Enter", "keep", "keep the filter, back to the list"),
+    k("Esc", "clear", "clear the filter"),
+];
+
+const PAGE_ROWS: &[Key] = &[
+    k(
+        "o",
+        "onboard",
+        "onboard again: library, GitHub, gitops, debug setups",
+    ),
+    k(
+        "r",
+        "rescan",
+        "rescan the project (and read its gitops again)",
+    ),
+    k("h, Left, Esc", "back", "back to the projects list"),
+];
+
+const APP_ROWS: &[Key] = &[
+    k(
+        "Enter, e, l, Right",
+        "fields",
+        "the app's fields: kind, run, debug, venv, env policy",
+    ),
+    k("Space", "on/off", "turn the app on or off"),
+    k(
+        "v",
+        "role",
+        "service or task (a run profile waits for a task to finish)",
+    ),
+];
+
+const SETUP_ROWS: &[Key] = &[k(
+    "Enter",
+    "import",
+    "onboard again: import or fold the launch configs",
+)];
+
+const GITOPS_ROWS: &[Key] = &[k(
+    "Enter",
+    "reread",
+    "read gitops again (your edits are kept)",
+)];
+
+const ENV_ROWS: &[Key] = &[k("Enter", "env tab", "open this project in the env tab")];
+
+/// The projects list.
+pub static LIST: Table = Table {
+    here: "projects › list",
+    parts: &[LIST_ROWS],
+};
+
+/// The projects list's filter, being typed.
+pub static FILTER: Table = Table {
+    here: "projects › filter",
+    parts: &[FILTER_ROWS],
+};
+
+/// A project's page, on an app.
+pub static APP: Table = Table {
+    here: "projects › app",
+    parts: &[APP_ROWS, PAGE_ROWS],
+};
+
+/// A project's page, on a debug setup.
+pub static SETUP: Table = Table {
+    here: "projects › debug setup",
+    parts: &[SETUP_ROWS, PAGE_ROWS],
+};
+
+/// A project's page, on its gitops line.
+pub static GITOPS: Table = Table {
+    here: "projects › gitops",
+    parts: &[GITOPS_ROWS, PAGE_ROWS],
+};
+
+/// A project's page, on its env line.
+pub static ENV_LINE: Table = Table {
+    here: "projects › env",
+    parts: &[ENV_ROWS, PAGE_ROWS],
+};
+
+impl View<Msg> for ProjectsArea {
+    fn keys(&self) -> &'static Table {
         if self.filtering {
-            return vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")];
+            return &FILTER;
         }
         if self.editor_open {
-            let mut h = self.editor.hints();
-            h.push(("h / Esc", "back to the page"));
-            return h;
+            return self.editor.keys();
         }
         if !self.page {
-            return vec![
-                ("j/k", "project"),
-                ("l / Enter", "its page"),
-                ("/", "filter"),
-                ("a", "add a project"),
-                ("o", "onboard: library, GitHub, gitops"),
-                ("e", "alias"),
-                ("d", "remove"),
-                ("r", "rescan (and gitops)"),
-            ];
+            return &LIST;
         }
-        let mut h = vec![("j/k", "row")];
         match self.current_row() {
-            Some(Row::App(_)) => {
-                h.push(("Enter / e", "its fields (kind, run, debug, venv …)"));
-                h.push(("Space", "on / off"));
-                h.push((
-                    "v",
-                    "service / task (a run profile waits for a task to finish)",
-                ));
-            }
-            Some(Row::Setup(_)) => {
-                h.push(("Enter", "onboard again: import or fold launch configs"))
-            }
-            Some(Row::Gitops) => h.push(("Enter", "read gitops again (your edits are kept)")),
-            Some(Row::Env) => h.push(("Enter", "open this project in the env tab")),
-            None => {}
+            Some(Row::App(_)) => &APP,
+            Some(Row::Setup(_)) => &SETUP,
+            Some(Row::Gitops) => &GITOPS,
+            Some(Row::Env) => &ENV_LINE,
+            None => &LIST,
         }
-        h.push(("o", "onboard again"));
-        h.push(("r", "rescan"));
-        h.push(("h / Esc", "back to the list"));
-        h
+    }
+
+    fn title(&self) -> &str {
+        "projects"
     }
 
     fn captures_input(&self) -> bool {
@@ -779,8 +819,7 @@ impl View<Msg> for ProjectsArea {
             (slug.as_str(), self.page && !self.editor_open),
             ("fields", self.editor_open),
         ];
-        let keys = self.legend_keys();
-        let area = legend(f, area, &place, &keys, theme);
+        let area = legend(f, area, &place, theme);
         let area = {
             let ws = self.ws.borrow();
             with_notice(f, area, &ws, theme)

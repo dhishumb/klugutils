@@ -16,6 +16,7 @@ use super::plain;
 use crate::tui::{
     app::{KeyOutcome, View},
     event::LogLine,
+    keys::{Key, TYPE, Table, k, quiet},
     text,
     theme::Theme,
 };
@@ -225,6 +226,36 @@ pub struct LogView {
     editing: Option<String>,
 }
 
+const LOG_ROWS: &[Key] = &[
+    k("/", "filter", "filter the log as you type"),
+    k("G, End", "follow", "follow the end of the log"),
+    quiet("g, Home", "the first line (stops following)"),
+    quiet("j/k, Down/Up, PgDn/PgUp", "scroll"),
+];
+
+const FILTER_ROWS: &[Key] = &[
+    k(
+        TYPE,
+        "filter",
+        "type the filter: lines holding it are shown",
+    ),
+    quiet("Backspace", "delete the filter's last character"),
+    k("Enter", "keep", "keep the filter"),
+    k("Esc", "clear", "clear the filter"),
+];
+
+/// The logs tab (issei addition).
+pub static LOGS: Table = Table {
+    here: "logs › log",
+    parts: &[LOG_ROWS],
+};
+
+/// The logs tab while its filter is typed (issei addition).
+pub static FILTER: Table = Table {
+    here: "logs › filter",
+    parts: &[FILTER_ROWS],
+};
+
 impl LogView {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
@@ -305,11 +336,11 @@ impl<M> View<M> for LogView {
         self.state.matches(line)
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    fn keys(&self) -> &'static Table {
         if self.editing.is_some() {
-            vec![("Enter", "keep filter"), ("Esc", "clear")]
+            &FILTER
         } else {
-            vec![("j/k", "scroll"), ("G", "follow"), ("/", "filter")]
+            &LOGS
         }
     }
 

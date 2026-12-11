@@ -10,6 +10,7 @@
 //! cancels the turn, `x` stops the agent; `y` / `n` answer a permission
 //! request (`Y` = allow always).
 
+use crate::tui::keys::{Key, TYPE, Table, k, quiet};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -533,70 +534,102 @@ impl AgentView {
                     Style::default().fg(theme.warn),
                 )));
             }
+            // The answer keys, as the table names them.
             let has_always = p.option("allow_always").is_some();
-            text.push(Line::from(Span::styled(
-                if has_always {
-                    "y allow   Y always   n reject"
-                } else {
-                    "y allow   n reject"
-                },
-                muted,
-            )));
+            let answers: Vec<String> = ["y", "Y", "n"]
+                .into_iter()
+                .filter(|k| has_always || *k != "Y")
+                .filter_map(|k| CHAT.row(k).map(|r| format!("{k} {}", r.short)))
+                .collect();
+            text.push(Line::from(Span::styled(answers.join("   "), muted)));
             f.render_widget(Paragraph::new(text), inner);
         }
     }
 }
+
+const AGENT_ROWS: &[Key] = &[
+    k(
+        "i, Enter",
+        "type",
+        "write to the agent (picks the story up first)",
+    ),
+    k(
+        "s",
+        "start",
+        "pick up the story, the next step, or start the agent",
+    ),
+    k("y", "allow", "allow what the agent asks"),
+    k("Y", "always", "allow it always"),
+    k("n", "reject", "reject what the agent asks"),
+    k("c", "cancel", "cancel the agent's turn"),
+    k("x", "stop", "stop the agent (asks first)"),
+    k("e", "edit plan", "edit the plan here (Esc saves)"),
+];
+
+const CHAT_ROWS: &[Key] = &[
+    k("l, Right", "plan", "the plan pane"),
+    k("h, Left, Esc", "list", "back to the stories list"),
+];
+
+const PLAN_ROWS: &[Key] = &[
+    k("h, Left", "chat", "back to the chat"),
+    k("Esc", "list", "back to the stories list"),
+];
+
+const COMPOSE_ROWS: &[Key] = &[
+    k(
+        TYPE,
+        "message",
+        "a repo, a note or an answer; to the agent once it runs",
+    ),
+    k("Enter", "send", "send the line (an empty one moves on)"),
+    k("Esc", "stop", "stop typing"),
+    quiet("Backspace", "delete the character before the cursor"),
+];
+
+/// The agent pane: the chat.
+pub static CHAT: Table = Table {
+    here: "stories › agent",
+    parts: &[AGENT_ROWS, CHAT_ROWS, super::stories::PANE],
+};
+
+/// The agent pane: the plan.
+pub static PLAN: Table = Table {
+    here: "stories › agent plan",
+    parts: &[AGENT_ROWS, PLAN_ROWS, super::stories::PANE],
+};
+
+/// The agent pane: a line being typed.
+pub static COMPOSE: Table = Table {
+    here: "stories › agent typing",
+    parts: &[COMPOSE_ROWS],
+};
+
+/// The plan being edited.
+pub static PLAN_EDIT: Table = Table {
+    here: "stories › plan text",
+    parts: &[super::story::TEXT_ROWS],
+};
 
 impl View<Msg> for AgentView {
     fn title(&self) -> &str {
         "agent"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.editing {
-            return vec![
-                ("Esc", "save the plan, stop editing"),
-                ("arrows Home End PgUp PgDn", "move"),
-                ("Enter", "new line"),
-            ];
-        }
-        if self.composing {
-            return if self.in_intake() {
-                vec![
-                    ("Enter", "add repo / note / answer"),
-                    ("empty line", "next"),
-                    ("Esc", "stop typing"),
-                ]
-            } else {
-                vec![("Enter", "send"), ("Esc", "stop typing")]
-            };
-        }
-        let ws = self.ws.borrow();
-        let a = ws.agent_for_selected();
-        let mut h = Vec::new();
-        if a.is_some_and(|a| a.pending.is_some()) {
-            h.push(("y/n", "allow / reject"));
-        }
-        if a.is_some_and(|a| a.stage == Stage::Intake) {
-            h.push(("i", "type: repos / answers"));
-            h.push(("s", "next step: questions, plan, agent"));
-        } else if a.is_some_and(|a| a.alive) {
-            h.push(("i", "type"));
-            h.push(("c", "cancel turn"));
-            h.push(("x", "stop agent"));
-        } else {
-            h.push(("s", "pick up the story / start the agent"));
-        }
-        if self.plan.is_some() {
-            h.push(("e", "edit the plan (Esc saves)"));
-            h.push(("l / h", "plan / chat"));
-        }
-        h.push(("j/k", "scroll"));
-        h
-    }
-
     fn take_goto(&mut self) -> Option<usize> {
         self.goto.take()
+    }
+
+    fn keys(&self) -> &'static Table {
+        if self.editing {
+            &PLAN_EDIT
+        } else if self.composing {
+            &COMPOSE
+        } else if self.on_plan && self.plan.is_some() {
+            &PLAN
+        } else {
+            &CHAT
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -664,14 +697,15 @@ impl View<Msg> for AgentView {
         }
         if let Some(nv) = nav(&key) {
             match nv {
-                Nav::Right if self.plan.is_some() => self.on_plan = true,
+                // Right is the plan pane's key, with or without a plan.
+                Nav::Right => self.on_plan = self.plan.is_some(),
                 Nav::Down => self.scroll_back = self.scroll_back.saturating_sub(1),
                 Nav::Up => self.scroll_back += 1,
                 Nav::PageDown => self.scroll_back = self.scroll_back.saturating_sub(PAGE),
                 Nav::PageUp => self.scroll_back += PAGE,
                 Nav::Bottom => self.scroll_back = 0,
                 Nav::Top => self.scroll_back = usize::MAX / 2,
-                Nav::Left | Nav::Right => return KeyOutcome::Pass,
+                Nav::Left => return KeyOutcome::Pass,
             }
             return KeyOutcome::Consumed;
         }

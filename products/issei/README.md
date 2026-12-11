@@ -118,11 +118,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v7.1.0             # optional: pin to the latest tagged release
+git checkout v7.2.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v7.2.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -146,15 +146,27 @@ Everything is done from inside, with one set of keys everywhere:
 | Space, Enter | toggle (or cycle), open / do |
 | `Tab` | the next section of a tab (run: profiles, apps, running; stories: work, agent) |
 | `1`-`7`, `[` `]` | the tab with that number (from anywhere), previous / next tab |
-| `?` `q` | the current tab's keys (type to filter them), quit |
+| `?` `q` | every key by topic, opening on where you are (type to filter across them), quit |
+| `F2` | the status bar's next page of keys, when they do not fit one row |
 
 Seven tabs, the four you work in and then the three you look things up
 in: `1 projects  2 run  3 env  4 stories │ 5 settings  6 store  7 logs`.
 Under the tab bar each of the four has a one-line legend: where the
-keyboard is (`run › profiles │ apps of orders-api │ running (0)`) and
-its main keys, ending in `? all keys`. `issei --projects`, `issei
---classic` and the *layout* setting of earlier versions are accepted
-and change nothing (one line in the log says so).
+keyboard is (`run › profiles │ apps of orders-api │ running (0)`).
+`issei --projects`, `issei --classic` and the *layout* setting of
+earlier versions are accepted and change nothing (one line in the log
+says so).
+
+The status bar is one row at any width: the keys of where you are, in
+order, then `? keys`. When they do not fit, it says `... 1/3  F2 more`
+and `F2` shows the next page; no key is ever cut. `?` opens every key
+by topic. The first topic is *Here* (`Here: run › apps`), then each
+tab's states, *Type* (where you type) and *Shared*, each with its
+count. Left / Right / Tab change the topic; typing filters every topic
+at once, each hit with its topic; Esc clears the filter, then closes.
+The same rows are `issei keys` (`--json`, schema 1, or `--tsv`; a word
+narrows them) and [docs/keys.md](docs/keys.md), generated from the key
+tables.
 
 | Tab | What |
 |---|---|

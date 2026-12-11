@@ -328,7 +328,9 @@ fn every_tab_renders_at_120x40_and_80x24() {
             if t < SETTINGS {
                 let legend = s.lines().nth(1).unwrap();
                 assert!(legend.starts_with(&format!(" {}", name)), "{s}");
-                assert!(legend.ends_with("? all keys"), "{w}: {legend}");
+                assert!(!legend.contains("? all keys"), "{w}: {legend}");
+                let bar = s.lines().last().unwrap();
+                assert!(bar.trim_end().ends_with("? keys"), "{w}: {bar}");
             }
             assert!(!s.contains(SECRET), "{s}");
         }
@@ -756,13 +758,8 @@ fn tab_switches_the_story_panes() {
     assert!(!s.contains("┌ description"), "Agent pane: {s}");
     let legend = s.lines().nth(1).unwrap().to_string();
     assert!(legend.contains("agent"), "{legend}");
-    let hints = h.view().hints();
-    assert!(
-        hints
-            .iter()
-            .any(|(k, w)| *k == "Tab" && w.contains("agent")),
-        "{hints:?}"
-    );
+    let tab = h.view().keys().row("Tab");
+    assert!(tab.is_some_and(|r| r.full.contains("agent")), "{tab:?}");
     h.code(KeyCode::Tab);
     let s = h.screen(120, 40);
     assert!(s.contains("description"), "Work pane again: {s}");

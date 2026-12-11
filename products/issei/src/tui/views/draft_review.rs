@@ -18,6 +18,7 @@
 //! A project already stored (the sidebar's `o`) starts at the library
 //! step with its answers filled in.
 
+use crate::tui::keys::{Key, TYPE, Table, k, quiet};
 use std::{path::PathBuf, sync::mpsc};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -862,10 +863,7 @@ impl DraftReview {
                         ),
                         Style::default().add_modifier(Modifier::BOLD),
                     )),
-                    Line::from(Span::styled(
-                        "↑/↓ pick · type to filter · Enter use it · Esc back to the field",
-                        muted,
-                    )),
+                    Line::from(Span::styled(PICK.footer(), muted)),
                 ];
                 let [top, field, list] = Layout::vertical([
                     Constraint::Length(3),
@@ -938,6 +936,98 @@ fn summary(r: &projenv::Report) -> String {
     parts.join(" · ")
 }
 
+const APPS_ROWS: &[Key] = &[
+    k("Enter", "next", "next: is it a library?"),
+    k(
+        "Space",
+        "on/off",
+        "turn the app (or launch config) on or off",
+    ),
+    k("v", "role", "service or task"),
+    k("Esc", "discard", "discard the onboarding"),
+    quiet("j/k, Down/Up", "move"),
+];
+
+const LIBRARY_ROWS: &[Key] = &[
+    k("y, Y", "library", "a library: store it now"),
+    k("n, N, Enter", "it runs", "it runs: next"),
+    k("Esc", "back", "the step before"),
+];
+
+const ENV_FILE_ROWS: &[Key] = &[
+    k("Enter", "next", "use the file, next"),
+    k(
+        "Up, Down",
+        "pick",
+        "pick a file (Home / End: the first / last)",
+    ),
+    k(TYPE, "filter", "filter the files, or type a path"),
+    k("Esc", "back", "the step before"),
+];
+
+const GITHUB_ROWS: &[Key] = &[
+    k("Enter", "next", "use the GitHub repo, next"),
+    k(TYPE, "repo", "the GitHub repo (read from the git config)"),
+    k("Esc", "back", "the step before"),
+];
+
+const GITOPS_ROWS: &[Key] = &[
+    k("Enter", "onboard", "onboard (empty: no gitops for now)"),
+    k(TYPE, "gitops", "the gitops folder, repo or URL"),
+    k("Esc", "back", "the step before"),
+];
+
+const WORKING_ROWS: &[Key] = &[k("Esc", "stop", "stop waiting (the field stays)")];
+
+const PICK_ROWS: &[Key] = &[
+    k("Enter", "use it", "use the folder picked"),
+    k("Up, Down", "pick", "pick a folder"),
+    k(TYPE, "filter", "filter the folders"),
+    k("Esc", "back", "back to the field"),
+];
+
+/// Onboarding: the apps found.
+pub static APPS: Table = Table {
+    here: "popup › onboard apps",
+    parts: &[APPS_ROWS],
+};
+
+/// Onboarding: library or not.
+pub static LIBRARY: Table = Table {
+    here: "popup › onboard library",
+    parts: &[LIBRARY_ROWS],
+};
+
+/// Onboarding: the env file.
+pub static ENV_FILE: Table = Table {
+    here: "popup › onboard env file",
+    parts: &[ENV_FILE_ROWS],
+};
+
+/// Onboarding: the GitHub repo.
+pub static GITHUB: Table = Table {
+    here: "popup › onboard GitHub",
+    parts: &[GITHUB_ROWS],
+};
+
+/// Onboarding: the gitops folder.
+pub static GITOPS: Table = Table {
+    here: "popup › onboard gitops",
+    parts: &[GITOPS_ROWS],
+};
+
+/// Onboarding: gitops being looked up.
+pub static WORKING: Table = Table {
+    here: "popup › onboard looking",
+    parts: &[WORKING_ROWS],
+};
+
+/// Onboarding: a gitops folder to pick.
+pub static PICK: Table = Table {
+    here: "popup › onboard pick",
+    parts: &[PICK_ROWS],
+};
+
 impl View<Msg> for DraftReview {
     fn title(&self) -> &str {
         "onboard"
@@ -947,35 +1037,16 @@ impl View<Msg> for DraftReview {
         true
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    fn keys(&self) -> &'static Table {
         match self.step {
-            Step::Apps => vec![
-                ("Space", "enable/disable"),
-                ("v", "service/task"),
-                ("Enter", "next"),
-                ("Esc", "discard"),
-            ],
-            Step::Library => vec![
-                ("y", "a library: store it"),
-                ("n / Enter", "it runs: next"),
-                ("Esc", "back"),
-            ],
-            Step::EnvFile => vec![
-                ("↑/↓", "pick a file"),
-                ("type", "filter, or a path"),
-                ("Enter", "next"),
-                ("Esc", "back"),
-            ],
-            Step::Github => vec![("Enter", "next"), ("Esc", "back")],
+            Step::Apps => &APPS,
+            Step::Library => &LIBRARY,
+            Step::EnvFile => &ENV_FILE,
+            Step::Github => &GITHUB,
             Step::Gitops => match self.gstate {
-                Gitops::Asking => vec![("Enter", "onboard"), ("Esc", "back")],
-                Gitops::Working { .. } => vec![("Esc", "stop waiting")],
-                Gitops::Pick { .. } => vec![
-                    ("↑/↓", "pick"),
-                    ("type", "filter"),
-                    ("Enter", "use it"),
-                    ("Esc", "back to the field"),
-                ],
+                Gitops::Asking => &GITOPS,
+                Gitops::Working { .. } => &WORKING,
+                Gitops::Pick { .. } => &PICK,
             },
         }
     }
@@ -1049,17 +1120,7 @@ impl View<Msg> for DraftReview {
         .areas(inner);
         f.render_widget(Paragraph::new(self.step_line(theme)), steps);
         let muted = Style::default().fg(theme.muted);
-        let foot_text = match self.step {
-            Step::Apps => "Enter next  Space on/off  v service/task  Esc discard",
-            Step::Library => "y library (stored now)  n / Enter it runs  Esc back",
-            Step::EnvFile => "Enter next  ↑/↓ pick  type filter or a path  Esc back",
-            Step::Github => "Enter next  Esc back",
-            Step::Gitops => match self.gstate {
-                Gitops::Asking => "Enter onboard (empty: no gitops for now)  Esc back",
-                Gitops::Working { .. } => "Esc stop waiting (the field stays)",
-                Gitops::Pick { .. } => "Enter use it  ↑/↓ pick  type filter  Esc back to the field",
-            },
-        };
+        let foot_text = View::<Msg>::keys(self).footer();
         f.render_widget(Paragraph::new(Span::styled(foot_text, muted)), foot);
         match self.step {
             Step::Apps => self.render_apps(f, body, theme),

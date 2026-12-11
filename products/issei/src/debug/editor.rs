@@ -1,5 +1,5 @@
 //! Opening the configured editor on a project (after a debug launch,
-//! or on `o` in the Run view).
+//! or on `o` in the run tab).
 
 use std::process::{Command, Stdio};
 

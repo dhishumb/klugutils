@@ -3,6 +3,7 @@
 //! rows on the right, one line each; Enter on a row opens every column
 //! of it. Secrets are masked by [`crate::db::browse`].
 
+use crate::tui::keys::{Key, Table as Keys, k, quiet};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -280,18 +281,47 @@ fn fit_widths(natural: &[usize], avail: usize) -> Vec<usize> {
     out
 }
 
+const TABLE_ROWS: &[Key] = &[
+    k("l, Right, Enter", "rows", "the table's rows"),
+    k("r", "reload", "read the store again"),
+];
+
+const ROW_ROWS: &[Key] = &[
+    k("Enter", "open", "the row in full, every column"),
+    k("h, Left, Esc", "tables", "back to the tables"),
+    k("r", "reload", "read the store again"),
+];
+
+const DETAIL_ROWS: &[Key] = &[
+    k("Esc, Enter, q, h, Left", "close", "close the row"),
+    quiet("j/k, Down/Up, g/G, Home/End, J/K, PgDn/PgUp", "scroll"),
+];
+
+/// The store tab, on its tables.
+pub static TABLES: Keys = Keys {
+    here: "store › tables",
+    parts: &[TABLE_ROWS],
+};
+
+/// The store tab, on a table's rows.
+pub static ROWS: Keys = Keys {
+    here: "store › rows",
+    parts: &[ROW_ROWS],
+};
+
+/// One row in full.
+pub static ROW: Keys = Keys {
+    here: "store › row",
+    parts: &[DETAIL_ROWS],
+};
+
 impl View<Msg> for StoreView {
     fn title(&self) -> &str {
         "store"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("j/k", "table / row"),
-            ("l / Enter", "rows / open"),
-            ("h", "tables"),
-            ("r", "reload"),
-        ]
+    fn keys(&self) -> &'static Keys {
+        if self.on_rows { &ROWS } else { &TABLES }
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -415,8 +445,8 @@ impl View<Msg> for RowDetail {
         &self.title
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("j/k", "scroll"), ("Esc", "close")]
+    fn keys(&self) -> &'static Keys {
+        &ROW
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

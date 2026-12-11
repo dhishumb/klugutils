@@ -329,7 +329,8 @@ fn onboarding_fills_local_and_dit_from_the_env_file_and_shows_placeholders_elsew
     assert!(text.contains("••••••••"), "{text}");
     assert!(text.contains("- needs value"), "{text}");
     assert!(text.contains("3 of 3 secrets missing for xq1"), "{text}");
-    assert!(text.contains("* reveal · Enter edit"), "{text}");
+    assert!(text.contains("i edit  / filter  a new key"), "{text}");
+    assert!(text.contains("* reveal"), "{text}");
     let row = |text: &str, k: &str| {
         text.lines()
             .find(|l| l.contains(&format!("{k} ")))
@@ -616,11 +617,11 @@ fn a_non_gitops_project_s_env_tab_is_the_classic_grid() {
     }
     assert!(!text.contains("- needs value"), "{text}");
     // Its keys are the classic ones: the per-app editor, as before.
-    let hints: Vec<&str> = v.hints().iter().map(|(k, _)| *k).collect();
+    let keys = v.keys();
     for k in ["E", "A", "I", "S", "r"] {
-        assert!(hints.contains(&k), "{hints:?}");
+        assert!(keys.has(k), "{}: {k}", keys.here);
     }
-    assert!(!hints.contains(&"t"), "{hints:?}");
+    assert!(!keys.has("t"), "{}", keys.here);
 }
 
 /// `issei env set / show / unset` and `launch` against a scratch store.
@@ -1366,15 +1367,16 @@ fn the_store_env_tab_lists_the_mass_edit_keys_and_no_all_envs_file() {
     let w = world();
     let (mut v, _bus) = env_grid(&w);
     let text = masked_frame(&mut v, 220, 30);
-    assert!(
-        text.contains("E env in editor · I import · S set across apps"),
-        "{text}"
-    );
-    let hints: Vec<&str> = v.hints().iter().map(|(k, _)| *k).collect();
+    assert!(text.contains("E editor  I import  S across"), "{text}");
+    let keys = v.keys();
     for k in ["E", "I", "S"] {
-        assert!(hints.contains(&k), "{hints:?}");
+        assert!(keys.row(k).is_some_and(|r| !r.short.is_empty()), "{k}");
     }
-    assert!(!hints.contains(&"A"), "one env at a time: {hints:?}");
+    // `A` only says why there is no all-envs file: not on the bar.
+    assert!(
+        keys.row("A").is_some_and(|r| r.short.is_empty()),
+        "one env at a time"
+    );
     let KeyOutcome::Consumed = v.on_key(key('A')) else {
         panic!("A is not a suspend here");
     };
@@ -2112,8 +2114,7 @@ fn the_env_tab_names_the_old_rule_s_keys_and_r_relaxes_them_after_a_yes() {
     let text = masked_frame(&mut v, 200, 30);
     assert!(text.contains(notice), "{text}");
     no_old_value(&text);
-    let hints: Vec<&str> = v.hints().iter().map(|(k, _)| *k).collect();
-    assert!(hints.contains(&"R"), "{hints:?}");
+    assert!(v.keys().has("R"), "{}", v.keys().here);
     // R asks, naming the keys; n changes nothing.
     let ask = |v: &mut EnvGridView| -> Box<dyn View<Msg>> {
         match v.on_key(key('R')) {

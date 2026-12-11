@@ -13,7 +13,7 @@ pub struct Config {
     pub timeouts: TimeoutConfig,
     /// Env sample file names, tried in order in each app dir.
     pub sample_names: Vec<String>,
-    /// Per-app output ring kept by the Run view.
+    /// Per-app output ring kept by the run tab.
     pub log_lines_per_app: usize,
     /// Hide values of secret-looking keys in the grid.
     pub mask_secrets: bool,
@@ -103,7 +103,7 @@ pub struct GitopsConfig {
     /// The environment a launch with `--env prod` uses.
     pub prod_env: String,
     /// The order a gitops project's environments are listed in (the Env
-    /// tab's columns, `issei env show`, the Apps tab's line): these
+    /// tab's columns, `issei env show`, the projects page's line): these
     /// first, as listed; an env not listed goes before `prod`, by name
     /// (`projenv::order_envs`).
     pub env_order: Vec<String>,

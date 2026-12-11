@@ -1,6 +1,7 @@
-//! The running set (shown by the Run tab once a run starts) — one row per app, the selected app's
+//! The running set (shown by the run tab once a run starts) — one row per app, the selected app's
 //! output (or everything merged) beside it.
 
+use crate::tui::keys::{Key, TYPE, Table, k, quiet};
 use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -396,9 +397,75 @@ fn glyph(s: &AppStatus) -> (&'static str, fn(&Theme) -> ratatui::style::Color) {
     }
 }
 
+const RUN_ROWS: &[Key] = &[
+    k("x", "stop", "stop every app of the run (asks first)"),
+    k("r", "relaunch", "start the last run again"),
+    k("/", "filter", "filter the log as you type"),
+    k("y", "copy log", crate::tui::clipboard::HOW),
+    k(
+        "w",
+        "save log",
+        "save the log to a file (logs/saved in the store)",
+    ),
+    k("o", "editor", "your editor on the project being debugged"),
+    k("c", "attach", "where each debugged app attaches"),
+    k(
+        "C",
+        "VS Code",
+        "copy the VS Code attach config (launch.json entries)",
+    ),
+    k(
+        "a",
+        "merged",
+        "every app's log merged, or the selected app's",
+    ),
+];
+
+const LIST_ROWS: &[Key] = &[k("l, Right", "log", "the selected app's log")];
+
+const LOG_ROWS: &[Key] = &[
+    k("h, Left", "apps", "back to the apps"),
+    k("G, End", "follow", "follow the end of the log"),
+];
+
+const FILTER_ROWS: &[Key] = &[
+    k(TYPE, "filter", "filter the log: lines holding it are shown"),
+    quiet("Backspace", "delete the filter's last character"),
+    k("Enter", "keep", "keep the filter"),
+    k("Esc", "clear", "clear the filter"),
+];
+
+/// The running set, on its apps.
+pub static LIST: Table = Table {
+    here: "run › running",
+    parts: &[LIST_ROWS, RUN_ROWS, super::area_run::SECTION],
+};
+
+/// The running set, on the selected app's log.
+pub static LOG: Table = Table {
+    here: "run › log",
+    parts: &[LOG_ROWS, RUN_ROWS, super::area_run::SECTION],
+};
+
+/// The log's filter, being typed.
+pub static FILTER: Table = Table {
+    here: "run › log filter",
+    parts: &[FILTER_ROWS],
+};
+
 impl View<Msg> for DashboardView {
     fn title(&self) -> &str {
         "run"
+    }
+
+    fn keys(&self) -> &'static Table {
+        if self.filter_edit.is_some() {
+            &FILTER
+        } else if self.log_pane {
+            &LOG
+        } else {
+            &LIST
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -424,37 +491,6 @@ impl View<Msg> for DashboardView {
         Some(format!(
             "Stop {n} running app(s), restore their .env files and quit?"
         ))
-    }
-
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.filter_edit.is_some() {
-            return vec![("Enter", "keep filter"), ("Esc", "clear")];
-        }
-        if self.log_pane {
-            return vec![
-                ("j/k", "scroll"),
-                ("G", "follow"),
-                ("/", "filter"),
-                ("y", crate::tui::clipboard::HOW),
-                ("w", "save the log to a file"),
-                ("h", "back to the apps"),
-            ];
-        }
-        vec![
-            ("j/k", "app"),
-            ("l", "its log"),
-            ("/", "filter"),
-            ("y", crate::tui::clipboard::HOW),
-            ("w", "save the log to a file"),
-            ("a", "merged"),
-            ("x", "stop all"),
-            ("r", "relaunch"),
-            ("o", "editor (on the project)"),
-            ("c", "attach info"),
-            // `C`: `y`'s copy for the attach configuration, next to
-            // `c` that shows where it attaches.
-            ("C", "copy the VS Code attach config (launch.json entries)"),
-        ]
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

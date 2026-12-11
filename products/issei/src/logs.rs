@@ -5,7 +5,7 @@
 //! (a backtrace). Rust's own panic message carries no stamp, so a panic
 //! hook writes a stamped `ERROR … panic: …` record first. The one
 //! standard of the dhishumb tools (Tatami first). App output is never
-//! written here: it lives in the Run tab's ring and on a headless
+//! written here: it lives in the run tab's ring and on a headless
 //! launch's stdout.
 
 use std::{

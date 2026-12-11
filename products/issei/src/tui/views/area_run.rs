@@ -22,6 +22,7 @@
 //! debug run rewrites them with pids. Pluck starts runs by the CLI; this
 //! tab is where the profiles it starts are kept.
 
+use crate::tui::keys::{Key, Table, k};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -586,86 +587,54 @@ impl RunArea {
         let ws = self.ws.clone();
         without_notice(&ws, || self.running.render(f, area, theme));
     }
-
-    /// The legend's keys for the section with the keyboard.
-    fn legend_keys(&self) -> Vec<(&'static str, &'static str)> {
-        match self.section {
-            Section::Profiles if self.profiles.on_apps() => vec![
-                ("Enter", "run app"),
-                ("b", "debug app"),
-                ("a", "add apps"),
-                ("d", "remove"),
-                ("h", "back"),
-                ("Tab", "section"),
-            ],
-            Section::Profiles => vec![
-                ("Enter", "start"),
-                ("b", "debug"),
-                ("Space", "env"),
-                ("m", "mode"),
-                ("a", "new"),
-                ("e", "rename"),
-                ("d", "delete"),
-                ("l", "its apps"),
-                ("w", "launch.json"),
-                ("Tab", "section"),
-            ],
-            Section::Apps => vec![
-                ("Enter", "run"),
-                ("b", "debug"),
-                ("Space", "env"),
-                ("p", "project"),
-                ("B", "debug, wait"),
-                ("t", "test"),
-                ("w", "launch.json"),
-                ("Tab", "section"),
-            ],
-            Section::Running => vec![
-                ("x", "stop"),
-                ("r", "relaunch"),
-                ("l", "log"),
-                ("y", "copy log"),
-                ("o", "editor"),
-                ("C", "attach config"),
-                ("Tab", "section"),
-            ],
-        }
-    }
 }
+
+/// The run tab's section key, on every table of the tab.
+pub const SECTION: &[Key] = &[k(
+    "Tab, S-Tab",
+    "section",
+    "the next section: profiles, apps, running",
+)];
+
+const APP_ROWS: &[Key] = &[
+    k("Enter", "run", "run the app"),
+    k(
+        "b",
+        "debug",
+        "debug the app (b = break: it starts under its debugger)",
+    ),
+    k("Space", "env", "the next env (the project's real ones)"),
+    k("p", "project", "the apps of another project"),
+    k(
+        "B",
+        "debug, wait",
+        "debug, waiting for your editor to attach first (VS Code: early breakpoints)",
+    ),
+    k("t", "test", "run its test command"),
+    k(
+        "w",
+        "attach",
+        "write its attach entry to .vscode/launch.json",
+    ),
+];
+
+/// The run tab's apps of the selected project.
+pub static APPS: Table = Table {
+    here: "run › apps",
+    parts: &[APP_ROWS, SECTION],
+};
 
 impl View<Msg> for RunArea {
     fn title(&self) -> &str {
         "run"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let mut h = match self.section {
-            Section::Profiles => {
-                let mut h = self.profiles.hints();
-                if !self.profiles.on_apps() {
-                    h.push(("w", "write its apps' attach entries to .vscode/launch.json"));
-                }
-                h
-            }
-            Section::Apps => vec![
-                ("j/k", "app"),
-                ("Space", "next env (the project's real ones)"),
-                ("Enter", "run it"),
-                ("b", "debug it (b = break: starts under its debugger)"),
-                (
-                    "B",
-                    "debug, waiting for your editor to attach first (VS Code: early breakpoints)",
-                ),
-                ("t", "run its test command"),
-                ("p", "the apps of another project"),
-                ("w", "write its attach entry to .vscode/launch.json"),
-            ],
-            Section::Running => self.running.hints(),
-        };
-        if !self.captures_input() {
-            h.push(("Tab", "next section: profiles, apps, running"));
+    fn keys(&self) -> &'static Table {
+        match self.section {
+            Section::Profiles => self.profiles.keys(),
+            Section::Apps => &APPS,
+            Section::Running => self.running.keys(),
         }
-        h
     }
 
     fn captures_input(&self) -> bool {
@@ -694,8 +663,7 @@ impl View<Msg> for RunArea {
             (slug.as_str(), self.section == Section::Apps),
             (running.as_str(), self.section == Section::Running),
         ];
-        let keys = self.legend_keys();
-        let area = legend(f, area, &place, &keys, theme);
+        let area = legend(f, area, &place, theme);
         let area = {
             let ws = self.ws.borrow();
             with_notice(f, area, &ws, theme)

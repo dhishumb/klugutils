@@ -22,6 +22,7 @@
 //! delete runs, the crash-recovery answer restores. Every tab sees every
 //! message, so only one may act.
 
+use crate::tui::keys::{Key, Table, k, quiet};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -345,8 +346,7 @@ impl ProjectTab {
             );
             return;
         }
-        let [list_area, foot] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(inner);
+        let list_area = inner;
         let width = list_area.width as usize;
         let items: Vec<ListItem> = self
             .rows()
@@ -405,22 +405,6 @@ impl ProjectTab {
             list_area,
             &mut st,
         );
-        let muted = Style::default().fg(theme.muted);
-        let lines = if !focused {
-            vec![Line::from(Span::styled("h: back to this list", muted))]
-        } else if ws.side.on_app {
-            vec![
-                Line::from(Span::styled("Space on/off  e edit", muted)),
-                Line::from(Span::styled("h fold  l / Enter in", muted)),
-            ]
-        } else {
-            vec![
-                Line::from(Span::styled("l apps  Enter into tab", muted)),
-                Line::from(Span::styled("a add  e alias  d del", muted)),
-                Line::from(Span::styled("o onboard  r refresh", muted)),
-            ]
-        };
-        f.render_widget(Paragraph::new(lines), foot);
     }
 }
 
@@ -435,51 +419,78 @@ pub(crate) fn shellexpand_home(p: &str) -> String {
     p.to_string()
 }
 
+const PROJECT_ROWS: &[Key] = &[
+    k("Enter", "grid", "the project's env grid"),
+    k(
+        "l, Right",
+        "apps",
+        "the project's apps (on an open project, the grid)",
+    ),
+    k("a", "add", "add a project: browse to its repo"),
+    k("e", "alias", "the project's alias"),
+    k("d", "remove", "remove the project (asks first)"),
+    k("o", "onboard", "onboard: library, env file, GitHub, gitops"),
+    k(
+        "r",
+        "rescan",
+        "rescan the project (and read its gitops again)",
+    ),
+    k("Space", "all", "turn all the project's apps on or off"),
+    k(
+        "Tab, S-Tab",
+        "grid",
+        "switch between this list and the grid",
+    ),
+];
+
+const APP_ROWS: &[Key] = &[
+    k("l, Right, Enter, e", "grid", "the app's env grid"),
+    k("Space", "on/off", "turn the app on or off"),
+    k("h, Left", "fold", "back to the project row"),
+    k("a", "add", "add a project: browse to its repo"),
+    k(
+        "r",
+        "rescan",
+        "rescan the project (and read its gitops again)",
+    ),
+    quiet(
+        "d",
+        "say how an app goes: Space turns it off, d on the project row removes the project",
+    ),
+    k(
+        "Tab, S-Tab",
+        "grid",
+        "switch between this list and the grid",
+    ),
+];
+
+/// The env tab's projects list, on a project.
+pub static PROJECT: Table = Table {
+    here: "env › projects",
+    parts: &[PROJECT_ROWS, super::area_env::FACE],
+};
+
+/// The env tab's projects list, on an app.
+pub static APP: Table = Table {
+    here: "env › app row",
+    parts: &[APP_ROWS, super::area_env::FACE],
+};
+
 impl View<Msg> for ProjectTab {
     fn title(&self) -> &str {
         self.inner.title()
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let ws = self.ws.borrow();
-        if ws.side.focus {
-            let into = match self.inner.title() {
-                "apps" => "fields",
-                "env" => "env grid",
-                "debug" => "debugger",
-                "run" => "run picker",
-                _ => "open",
-            };
-            return if ws.side.on_app {
-                vec![
-                    ("j/k", "app"),
-                    ("l / Enter", into),
-                    ("h", "fold"),
-                    ("Space", "on / off"),
-                    ("e", "edit"),
-                    ("r", "rescan"),
-                ]
-            } else {
-                vec![
-                    ("j/k", "project"),
-                    ("l", "its apps"),
-                    ("Enter", into),
-                    ("a", "add"),
-                    ("o", "onboard: library, GitHub, gitops"),
-                    ("e", "alias"),
-                    ("d", "remove"),
-                    ("r", "rescan (and gitops)"),
-                    ("Space", "all on / off"),
-                ]
-            };
+    fn keys(&self) -> &'static Table {
+        let (focus, on_app) = {
+            let ws = self.ws.borrow();
+            (ws.side.focus, ws.side.on_app)
+        };
+        match (focus, on_app) {
+            (true, true) => &APP,
+            (true, false) => &PROJECT,
+            (false, _) => self.inner.keys(),
         }
-        let mut h = self.inner.hints();
-        if h.iter().any(|(k, _)| k.starts_with('h')) {
-            h.push(("Tab", "projects list"));
-        } else {
-            h.push(("h / Tab", "projects list"));
-        }
-        h
     }
 
     fn captures_input(&self) -> bool {

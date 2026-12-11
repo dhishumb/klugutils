@@ -643,7 +643,7 @@ pub struct Turn {
 
 /// A run profile: a named set of apps (project slug, app id) with the
 /// env and the mode to start them in, so a working set comes up with
-/// one pick on the Run tab (or `issei launch --profile`).
+/// one pick on the run tab (or `issei launch --profile`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     #[serde(default)]

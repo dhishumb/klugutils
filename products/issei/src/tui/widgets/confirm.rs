@@ -13,6 +13,7 @@ use super::plain;
 use crate::tui::{
     app::{KeyOutcome, View},
     event::UiSender,
+    keys::{Key, Table, k, quiet},
     overlay, text,
     theme::Theme,
 };
@@ -238,10 +239,26 @@ impl<M: 'static> View<M> for Confirm<M> {
         }
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("y", "yes"), ("n", "no"), ("Enter", "choose")]
+    fn keys(&self) -> &'static Table {
+        &KEYS
     }
 }
+
+const ROWS: &[Key] = &[
+    k("y, Y", "yes", "yes"),
+    k("n, N, Esc", "no", "no"),
+    k("Enter", "choose", "the highlighted answer"),
+    quiet(
+        "Tab, S-Tab, h, l, Left, Right",
+        "move the highlight between yes and no",
+    ),
+];
+
+/// A question's keys (issei addition).
+pub static KEYS: Table = Table {
+    here: "popup › confirm",
+    parts: &[ROWS],
+};
 
 #[cfg(test)]
 mod tests {

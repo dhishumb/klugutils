@@ -3,6 +3,7 @@
 //! and the app; this tab is one list of fields: Enter edits or flips
 //! the one under the cursor, Space flips `enabled`.
 
+use crate::tui::keys::{Key, Table, k};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -369,18 +370,34 @@ impl ProjectView {
     }
 }
 
+const FIELD_ROWS: &[Key] = &[
+    k(
+        "Enter, e",
+        "edit",
+        "edit the field (on / off and role flip)",
+    ),
+    k("Space", "on/off", "turn the app on or off"),
+    k(
+        "r",
+        "re-sync",
+        "re-sync the app's keys from its sample file",
+    ),
+    k("h, Left, Esc", "back", "back to the project's page"),
+];
+
+/// An app's fields, on the projects page.
+pub static FIELDS_KEYS: Table = Table {
+    here: "projects › app fields",
+    parts: &[FIELD_ROWS],
+};
+
 impl View<Msg> for ProjectView {
-    fn title(&self) -> &str {
-        "apps"
+    fn keys(&self) -> &'static Table {
+        &FIELDS_KEYS
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("j/k", "field"),
-            ("Enter", "edit / flip"),
-            ("Space", "enable / disable"),
-            ("r", "re-sync sample"),
-        ]
+    fn title(&self) -> &str {
+        "apps"
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

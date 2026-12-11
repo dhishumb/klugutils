@@ -556,8 +556,10 @@ fn the_env_tab_shows_the_store_env_editable_with_secrets_masked() {
         text.contains("local = dit with WIDGET_PORT, WIDGET_HOST local + 2 secrets"),
         "{text}"
     );
-    // The keys people could not find are always on screen.
-    assert!(text.contains("* reveal · Enter edit"), "{text}");
+    // The keys people could not find are always on screen: the
+    // grid's own table, at its foot.
+    assert!(text.contains("i edit  / filter  a new key"), "{text}");
+    assert!(text.contains("* reveal"), "{text}");
     // `i` edits the cell in place (Esc leaves it).
     v.on_key(key('i'));
     assert!(v.captures_input(), "editing");

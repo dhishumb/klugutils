@@ -11,6 +11,7 @@
 //! ([`LintView`]), Enter on a finding opens its cell in the project face.
 //! Secrets stay masked until `*` (in each face).
 
+use crate::tui::keys::{Key, Table, k};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect};
 
@@ -100,52 +101,21 @@ impl EnvArea {
             Face::Lint => &mut self.lint,
         }
     }
-
-    fn legend_keys(&self) -> Vec<(&'static str, &'static str)> {
-        // The face switches first: they are what this tab adds.
-        let mut k: Vec<(&'static str, &'static str)> = vec![
-            match self.face {
-                Face::Master => ("m", "project"),
-                _ => ("m", "master"),
-            },
-            match self.face {
-                Face::Lint => ("!", "close lint"),
-                _ => ("!", "lint"),
-            },
-        ];
-        k.extend(match self.face {
-            Face::Project => {
-                if self.ws.borrow().side.focus {
-                    vec![("Enter", "its env"), ("Tab", "grid")]
-                } else {
-                    vec![
-                        ("Enter", "edit"),
-                        ("*", "show secrets"),
-                        ("#", "secret/plain"),
-                        ("S", "set across"),
-                        ("Tab", "projects"),
-                    ]
-                }
-            }
-            Face::Master => self.master.legend_keys(),
-            Face::Lint => vec![("Enter", "go to cell"), ("f", "kind"), ("r", "re-run")],
-        });
-        k
-    }
 }
+
+/// The env tab's face keys, on every table of its project face.
+pub const FACE: &[Key] = &[
+    k("m", "master", "the master list: every key across projects"),
+    k("!", "lint", "lint: the findings list"),
+];
 
 impl View<Msg> for EnvArea {
     fn title(&self) -> &str {
         "env"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let mut h = self.active().hints();
-        if !self.captures_input() {
-            h.push(("m", "project face ↔ master (every key across projects)"));
-            h.push(("!", "lint: the findings list; Enter opens a finding's cell"));
-        }
-        h
+    fn keys(&self) -> &'static Table {
+        self.active().keys()
     }
 
     fn captures_input(&self) -> bool {
@@ -169,8 +139,7 @@ impl View<Msg> for EnvArea {
             ("master", self.face == Face::Master),
             (lint.as_str(), self.face == Face::Lint),
         ];
-        let keys = self.legend_keys();
-        let area = legend(f, area, &place, &keys, theme);
+        let area = legend(f, area, &place, theme);
         self.active_mut().render(f, area, theme);
     }
 

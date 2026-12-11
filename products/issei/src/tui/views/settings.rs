@@ -1,6 +1,7 @@
 //! View 7: the settings table. `e` / Enter edits (booleans toggle);
 //! every change is saved at once.
 
+use crate::tui::keys::{Key, Table, k};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -830,13 +831,25 @@ impl SettingsView {
     }
 }
 
+const ROWS: &[Key] = &[k(
+    "e, Enter",
+    "edit",
+    "edit the setting (a yes / no one flips)",
+)];
+
+/// The settings tab's keys.
+pub static KEYS: Table = Table {
+    here: "settings › list",
+    parts: &[ROWS],
+};
+
 impl View<Msg> for SettingsView {
     fn title(&self) -> &str {
         "settings"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("j/k", "move"), ("e/Enter", "edit / toggle")]
+    fn keys(&self) -> &'static Table {
+        &KEYS
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

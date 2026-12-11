@@ -14,6 +14,7 @@
 //! which every store edit rebuilds; `r` rebuilds them now. Read only
 //! otherwise; values are never logged.
 
+use crate::tui::keys::{Key, TYPE, Table as Keys, k, quiet};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -447,56 +448,73 @@ impl MasterView {
             .with_selected(Some(self.detail_row.min(rows.len().saturating_sub(1))));
         f.render_stateful_widget(table, area, &mut st);
     }
-
-    /// The legend's keys.
-    pub fn legend_keys(&self) -> Vec<(&'static str, &'static str)> {
-        if self.filtering {
-            return vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")];
-        }
-        if self.detail.is_some() {
-            return vec![
-                ("Enter", "open the cell"),
-                ("*", "show secrets"),
-                ("h", "back"),
-            ];
-        }
-        vec![
-            ("Enter", "per project"),
-            ("h/l", "env"),
-            ("S", "set across"),
-            ("*", "show secrets"),
-            ("/", "filter"),
-            ("r", "rebuild"),
-        ]
-    }
 }
+
+const MATRIX_ROWS: &[Key] = &[
+    k("Enter", "values", "each project's value of the key"),
+    k("/", "filter", "filter the keys as you type"),
+    k(
+        "S",
+        "across",
+        "set the key in the column's env, across apps",
+    ),
+    k("*", "reveal", "show or mask secret values"),
+    k("r", "rebuild", "rebuild the master list"),
+    k("m, Esc", "project", "back to the project face"),
+    k("!", "lint", "lint: the findings list"),
+    quiet("h/l, Left/Right", "the env column"),
+];
+
+const VALUES_ROWS: &[Key] = &[
+    k(
+        "Enter, l, Right",
+        "open",
+        "open the cell in the project face",
+    ),
+    k("*", "reveal", "show or mask secret values"),
+    k("h, Left, Esc", "back", "back to the keys"),
+    k("m", "project", "the project face"),
+    k("!", "lint", "lint: the findings list"),
+];
+
+const FILTER_ROWS: &[Key] = &[
+    k(TYPE, "filter", "filter the keys: every word must match"),
+    quiet("Backspace", "delete the filter's last character"),
+    k("Enter", "keep", "keep the filter"),
+    k("Esc", "clear", "clear the filter"),
+];
+
+/// The env tab's master list.
+pub static MATRIX: Keys = Keys {
+    here: "env › master",
+    parts: &[MATRIX_ROWS],
+};
+
+/// One key's value in each project.
+pub static VALUES: Keys = Keys {
+    here: "env › master values",
+    parts: &[VALUES_ROWS],
+};
+
+/// The master list's filter, being typed.
+pub static FILTER: Keys = Keys {
+    here: "env › master filter",
+    parts: &[FILTER_ROWS],
+};
 
 impl View<Msg> for MasterView {
     fn title(&self) -> &str {
         "master"
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    fn keys(&self) -> &'static Keys {
         if self.filtering {
-            return vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")];
+            &FILTER
+        } else if self.detail.is_some() {
+            &VALUES
+        } else {
+            &MATRIX
         }
-        if self.detail.is_some() {
-            return vec![
-                ("j/k", "value"),
-                ("Enter", "open that cell in the project face"),
-                ("*", "show / mask secrets"),
-                ("h / Esc", "back to the keys"),
-            ];
-        }
-        vec![
-            ("j/k", "key"),
-            ("h/l", "env column"),
-            ("Enter", "each project's value of this key"),
-            ("S", "set this key in the column's env, across apps"),
-            ("*", "show / mask secrets"),
-            ("/", "filter keys"),
-            ("r", "rebuild the master list"),
-        ]
     }
 
     fn captures_input(&self) -> bool {

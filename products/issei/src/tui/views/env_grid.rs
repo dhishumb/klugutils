@@ -2,6 +2,7 @@
 //! place, add / delete keys, copy a column, yank / paste, open the file
 //! in your editor, set one key across many apps, re-sync the sample.
 
+use crate::tui::keys::{Key, TYPE, Table as Keys, k, quiet};
 use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -409,9 +410,96 @@ pub(super) fn write_private(path: &std::path::Path, text: &str) -> std::io::Resu
     f.write_all(text.as_bytes())
 }
 
+/// The keys every env grid has (the classic one and the store's).
+pub const GRID_ROWS: &[Key] = &[
+    k("i, Enter", "edit", "edit the value under the cursor"),
+    k("/", "filter", "filter the keys as you type"),
+    k("a", "new key", "a new key, blank in every env"),
+    k("d", "delete", "delete the key (asks first)"),
+    k("*", "reveal", "show or mask secret values"),
+    k("#", "secret", "mark the key secret or plain (every env)"),
+    k(
+        "E",
+        "editor",
+        "this env in your editor (the editor command setting)",
+    ),
+    k("I", "import", "merge a file into this env"),
+    k("S", "across", "one key in one env across apps"),
+    k("c", "copy col", "copy an env column into another"),
+    k("y", "yank", "keep the value to paste"),
+    k("p", "paste", "paste the kept value here"),
+    k(
+        "Esc",
+        "back",
+        "clear the filter; with none, back to the projects list",
+    ),
+    quiet(
+        "h, Left",
+        "left; at the first column, back to the projects list",
+    ),
+    k("Tab, S-Tab", "list", "the projects list"),
+];
+
+const CLASSIC_ROWS: &[Key] = &[
+    k("A", "all envs", "all four envs in your editor"),
+    k("r", "re-sync", "re-sync the keys from the apps' samples"),
+];
+
+const EDIT_ROWS: &[Key] = &[
+    k(
+        TYPE,
+        "value",
+        "type the value (Left / Right / Home / End move)",
+    ),
+    quiet("Backspace", "delete the character before the cursor"),
+    k("Enter", "save", "save the value"),
+    k("Esc", "cancel", "cancel the edit"),
+];
+
+const FILTER_ROWS: &[Key] = &[
+    k(
+        TYPE,
+        "filter",
+        "filter the keys: the ones holding it are shown",
+    ),
+    quiet("Backspace", "delete the filter's last character"),
+    k("Enter", "keep", "keep the filter"),
+    k("Esc", "clear", "clear the filter"),
+];
+
+/// A classic project's env grid.
+pub static GRID: Keys = Keys {
+    here: "env › grid",
+    parts: &[GRID_ROWS, CLASSIC_ROWS, super::area_env::FACE],
+};
+
+/// A grid's cell being edited.
+pub static EDIT: Keys = Keys {
+    here: "env › editing",
+    parts: &[EDIT_ROWS],
+};
+
+/// A grid's filter being typed.
+pub static FILTER: Keys = Keys {
+    here: "env › filter",
+    parts: &[FILTER_ROWS],
+};
+
 impl View<Msg> for EnvGridView {
     fn title(&self) -> &str {
         "env"
+    }
+
+    fn keys(&self) -> &'static Keys {
+        if self.editing.is_some() {
+            &EDIT
+        } else if self.filter_typing {
+            &FILTER
+        } else if self.on_store() {
+            self.store.keys()
+        } else {
+            &GRID
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -420,34 +508,6 @@ impl View<Msg> for EnvGridView {
 
     fn take_overlay(&mut self) -> Option<Box<dyn View<Msg>>> {
         self.pending.take().or_else(|| self.store.take_overlay())
-    }
-
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.editing.is_some() {
-            return vec![("Enter", "save"), ("Esc", "cancel")];
-        }
-        if self.filter_typing {
-            return vec![("Enter", "keep filter"), ("Esc", "clear")];
-        }
-        if self.on_store() {
-            return self.store.hints();
-        }
-        vec![
-            ("hjkl", "cell"),
-            ("Enter", "edit"),
-            ("a", "add key"),
-            ("d", "delete key"),
-            ("*", "reveal"),
-            ("r", "re-sync sample"),
-            ("c", "copy column"),
-            ("y/p", "yank/paste"),
-            ("#", "mark secret"),
-            ("I", "import file"),
-            ("E", "this env in editor"),
-            ("A", "all 4 envs, one file in editor"),
-            ("S", "set across apps"),
-            ("/", "filter"),
-        ]
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

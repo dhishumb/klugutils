@@ -71,7 +71,7 @@ pub const LOG_RING: usize = 500;
 pub const BUS_BUDGET: usize = 1024;
 
 // issei addition: the shell's keys (upstream's `GLOBAL_HINTS`) are
-// `crate::tui::keys::SHELL_KEYS`, the table the `?` overlay and the
+// `crate::tui::keys::SHARED` and each view's `View::keys` table, which the `?` overlay and the
 // status bar read.
 
 /// Work to run while the terminal is handed back to the shell (an
@@ -144,9 +144,10 @@ pub trait View<M> {
         false
     }
 
-    /// `(key, action)` pairs for the status row and the `?` overlay.
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![]
+    /// The key table of the state in front (issei addition): the
+    /// status bar's keys and the `?` help's Here topic come from it.
+    fn keys(&self) -> &'static keys::Table {
+        &keys::NONE
     }
 
     /// `true` while a text field is focused: the shell's plain-key
@@ -217,6 +218,10 @@ pub struct App<M> {
     /// Draw a divider in the tab bar before these tab positions (issei
     /// addition: project tabs | story tabs | global tabs).
     tab_dividers: Vec<usize>,
+    /// The status bar's page of keys (`F2`; issei addition) and the
+    /// table it pages, so another state starts on its first page.
+    hint_page: usize,
+    hint_here: &'static str,
 }
 
 /// Loop settings.
@@ -308,6 +313,8 @@ impl<M: Send + 'static> App<M> {
             backlog: false,
             suspend: None,
             tab_dividers: Vec::new(),
+            hint_page: 0,
+            hint_here: "",
         }
     }
 
@@ -562,6 +569,12 @@ impl<M: Send + 'static> App<M> {
             self.request_quit();
             return true;
         }
+        // issei addition: the page key, before any popup or text field,
+        // so it works in every state.
+        if key.code == KeyCode::F(2) && key.modifiers == KeyModifiers::NONE {
+            self.hint_page = self.hint_page.wrapping_add(1);
+            return true;
+        }
         if let Some(top) = self.overlays.last_mut() {
             match top.view.on_key(key) {
                 KeyOutcome::Pass => {}
@@ -682,24 +695,46 @@ impl<M: Send + 'static> App<M> {
             Some(v) => format!("keys: {}", v.title()),
             None => "keys".to_string(),
         };
+        let here = self.here();
         self.overlays.push(Overlay {
             kind: OverlayKind::Help,
-            view: Box::new(Help::with(title, self.help())),
+            view: Box::new(Help::open(title, here)),
         });
     }
 
-    /// What `?` shows for the active tab: the shared layout, from the
-    /// shell's keys and the tab's `hints()` (issei addition).
+    /// What `?` shows: every key table (issei addition).
     pub fn help(&self) -> klug_help::Help {
-        match self.views.get(self.active) {
-            Some(v) => keys::help(v.title(), &v.hints(), true),
-            None => keys::help("", &[], true),
-        }
+        keys::help()
+    }
+
+    /// The `tab › state` in front: the help's Here topic (issei
+    /// addition).
+    pub fn here(&self) -> &'static str {
+        self.focused().map(|v| v.keys().here).unwrap_or("")
+    }
+
+    /// The status bar at `width` columns, as drawn (issei addition; a
+    /// test reads it).
+    pub fn status_line(&self, width: u16) -> String {
+        StatusBar::new(self.theme)
+            .line(self.status_hints(), self.hint_page)
+            .middle(self.status_middle.clone())
+            .right(self.status_right.clone())
+            .text(width)
     }
 
     /// View `i`, for a test to read (issei addition).
     pub fn view(&self, i: usize) -> Option<&dyn View<M>> {
         self.views.get(i).map(|v| v.as_ref())
+    }
+
+    /// The view in front, a popup when one is open, else the active tab,
+    /// for a test to drive (issei addition).
+    pub fn front_mut(&mut self) -> Option<&mut Box<dyn View<M>>> {
+        match self.overlays.last_mut() {
+            Some(o) => Some(&mut o.view),
+            None => self.views.get_mut(self.active),
+        }
     }
 
     /// How many views there are (issei addition).
@@ -713,15 +748,8 @@ impl<M: Send + 'static> App<M> {
         self.overlays.len()
     }
 
-    fn status_hints(&self) -> Vec<(&'static str, &'static str)> {
-        let Some(v) = self.focused() else {
-            return keys::status().collect();
-        };
-        let mut hints = v.hints();
-        if !v.captures_input() && self.overlays.is_empty() {
-            hints.extend(keys::status());
-        }
-        hints
+    fn status_hints(&self) -> Vec<klug_help::Hint> {
+        self.focused().map(|v| v.keys().hints()).unwrap_or_default()
     }
 
     /// The tab bar at `width` columns. issei addition: when the spaced
@@ -790,8 +818,13 @@ impl<M: Send + 'static> App<M> {
         for o in &mut self.overlays {
             o.view.render(f, body, &theme);
         }
+        let here = self.here();
+        if here != self.hint_here {
+            self.hint_here = here;
+            self.hint_page = 0;
+        }
         let bar = StatusBar::new(theme)
-            .hints(self.status_hints())
+            .line(self.status_hints(), self.hint_page)
             .middle(self.status_middle.clone())
             .right(self.status_right.clone());
         f.render_widget(bar, bottom);
@@ -1030,11 +1063,30 @@ mod tests {
                 seen,
             )
         }
+
+        fn capturing(title: &'static str) -> (Self, Rc<RefCell<Seen>>) {
+            let (mut p, seen) = Self::new(title);
+            p.capture = true;
+            (p, seen)
+        }
     }
+
+    static PROBE_KEYS: keys::Table = keys::Table {
+        here: "test › probe",
+        parts: &[&[keys::k("x", "do it", "do it")]],
+    };
+
+    static PASSIVE_KEYS: keys::Table = keys::Table {
+        here: "test › passive",
+        parts: &[&[keys::k("Esc", "close", "close")]],
+    };
 
     impl View<u32> for Probe {
         fn title(&self) -> &str {
             self.title
+        }
+        fn keys(&self) -> &'static keys::Table {
+            &PROBE_KEYS
         }
         fn render(&mut self, f: &mut Frame, area: Rect, _theme: &Theme) {
             f.render_widget(Paragraph::new(format!("BODY {}", self.title)), area);
@@ -1063,9 +1115,6 @@ mod tests {
         fn poll(&mut self) -> bool {
             std::mem::take(&mut self.poll_dirty)
         }
-        fn hints(&self) -> Vec<(&'static str, &'static str)> {
-            vec![("x", "do it")]
-        }
         fn captures_input(&self) -> bool {
             self.capture
         }
@@ -1077,6 +1126,9 @@ mod tests {
     impl View<u32> for Passive {
         fn title(&self) -> &str {
             "passive"
+        }
+        fn keys(&self) -> &'static keys::Table {
+            &PASSIVE_KEYS
         }
         fn render(&mut self, _f: &mut Frame, _area: Rect, _theme: &Theme) {}
     }
@@ -1361,32 +1413,46 @@ mod tests {
     }
 
     /// issei: every key the help lists as the shell's is one the shell
-    /// answers (the help reads `keys::SHELL_KEYS`, the dispatch is
-    /// `global_key` and Ctrl-C), and the status bar reads the same table.
+    /// answers (`keys::SHARED` minus the nav vocabulary; the dispatch is
+    /// `global_key`, Ctrl-C and `F2`).
     #[test]
     fn every_shell_key_in_the_help_is_answered() {
-        for k in keys::SHELL_KEYS.iter().filter(|k| k.by == keys::By::Shell) {
-            for name in klug_help::expand_keys(k.keys) {
+        for r in keys::SHARED {
+            for name in klug_help::expand_keys(r.keys) {
+                if keys::NAV_KEYS.contains(&name.as_str()) || name == keys::PAGE_KEY {
+                    continue;
+                }
                 let mut app = app_with((0..9).map(|_| Probe::new("t").0).collect());
                 app.select(if name == "1" { 8 } else { 0 });
                 // Esc closes a popup: give it one.
                 app.handle(key('o'));
                 let before = (app.active(), app.overlays.len());
-                app.handle(UiEvent::Key(keys::event(&name)));
+                app.handle(UiEvent::Key(keys::event(&name).unwrap()));
                 let after = (app.active(), app.overlays.len());
                 assert!(
                     app.should_quit() || before != after,
                     "{name} ({}) did nothing",
-                    k.what
+                    r.full
                 );
             }
         }
-        let (p, _) = Probe::new("a");
-        let app = app_with(vec![p]);
-        let status = app.status_hints();
-        for (k, w) in keys::status() {
-            assert!(status.contains(&(k, w)), "{status:?}");
-        }
+    }
+
+    /// issei: `F2` pages the status bar in every state, a popup and a
+    /// text field included, and another state starts on its first page.
+    #[test]
+    fn f2_pages_the_status_bar_from_anywhere() {
+        let (p, _) = Probe::capturing("a");
+        let mut app = app_with(vec![p]);
+        let page = |app: &App<u32>| app.hint_page;
+        app.handle(UiEvent::Key(keys::event("F2").unwrap()));
+        assert_eq!(page(&app), 1, "a capturing view");
+        app.handle(key('o'));
+        app.handle(UiEvent::Key(keys::event("F2").unwrap()));
+        assert_eq!(page(&app), 2, "under a popup");
+        let mut term = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        assert_eq!(page(&app), 0, "the popup's table starts on page 1");
     }
 
     #[test]
@@ -1443,9 +1509,11 @@ mod tests {
         assert_eq!(buf[(21, 0)].fg, theme.muted);
         assert!(row(1).starts_with("BODY record"));
         let status = row(5);
-        assert!(status.starts_with(" x do it  ? help  q quit"), "{status:?}");
+        assert!(status.starts_with(" x do it"), "{status:?}");
+        assert!(status.contains("? keys"), "{status:?}");
         assert!(status.contains("REC 00:12"), "{status:?}");
         assert!(status.ends_with(" ollama ✓ "), "{status:?}");
+        assert_eq!(app.status_line(60), status);
     }
 
     #[test]

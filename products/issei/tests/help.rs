@@ -1,6 +1,7 @@
 //! The `?` overlay in the one klugutils layout
-//! (docs/plans/help-across-products.md): built from the shell's key table
-//! and each tab's `hints()`, on the real seven tabs, filtered as you type.
+//! (docs/plans/help-across-products.md): built from the key tables
+//! (`tui::keys`), opened on the state it was asked from, on the real
+//! seven tabs, by topic and filtered as you type.
 
 use std::path::Path;
 
@@ -12,9 +13,8 @@ use issei::{
     model::Story,
     tui::{
         App, EventBus, Theme, UiEvent, View, host,
-        keys::{self, SHELL_KEYS, TYPED},
+        keys::{self, SHARED, TYPED},
         msg::Msg,
-        views::browse::BrowseView,
         widgets,
         workspace::Workspace,
     },
@@ -90,125 +90,113 @@ fn help_box(app: &mut App<Msg>, w: u16, h: u16) -> String {
         .join("\n")
 }
 
-/// Every tab: what `?` shows comes out in `Section::ORDER`, Type first.
+/// What `?` shows comes out in `Section::ORDER`, Type first.
 #[test]
 fn help_sections_come_in_the_shared_order() {
-    let (_d, mut app, _ws) = app();
+    let (_d, app, _ws) = app();
     assert_eq!(app.view_count(), 7);
-    for i in 0..app.view_count() {
-        app.select(i);
-        let h = app.help();
-        assert_eq!(h.sections(), Section::ORDER.to_vec(), "tab {}", i + 1);
-        assert_eq!(h.lines()[0], Line::Heading("Type".into()), "tab {}", i + 1);
-        let rows = h.rows();
-        assert!(
-            rows.windows(2).all(|w| w[0].section <= w[1].section),
-            "tab {}",
-            i + 1
-        );
-        assert_eq!(h.title(Section::Shared), "Shared keys");
-        assert_eq!(h.title(Section::Product), "Issei keys");
-    }
+    let h = app.help();
+    assert_eq!(h.sections(), Section::ORDER.to_vec());
+    assert_eq!(h.lines()[0], Line::Heading("Type".into()));
+    let rows = h.rows();
+    assert!(rows.windows(2).all(|w| w[0].section <= w[1].section));
+    assert_eq!(h.title(Section::Shared), "Shared keys");
+    assert_eq!(h.title(Section::Product), "Issei keys");
 }
 
-/// Every tab: every key of the shell's table and every `hints()` entry of
-/// the tab the help was opened from is in it, the hint under the tab's
-/// group with its own text.
+/// Every key of the shell's table and every row of every state's table
+/// is in it, the row under its state's topic with its own text; and
+/// each tab's view names a table of the registry.
 #[test]
-fn help_covers_every_shell_key_and_every_hint_of_the_tab() {
+fn help_covers_every_shared_key_and_every_table_row() {
     let (_d, mut app, ws) = app();
-    let mut variants = 0;
+    let h = app.help();
+    for k in SHARED {
+        for key in expand_keys(k.keys) {
+            assert!(h.covers(&key), "shared key {key}");
+        }
+    }
+    let mut rows = 0;
+    for t in keys::all() {
+        let topic = h.topic_rows(t.here);
+        for r in t.rows() {
+            assert!(
+                topic
+                    .iter()
+                    .any(|x| x.section == Section::Product && x.keys == r.keys && x.what == r.full),
+                "{}: {} {}",
+                t.here,
+                r.keys,
+                r.full
+            );
+            rows += 1;
+        }
+    }
+    assert!(rows > 150, "the tables hold {rows} rows");
+    let here: Vec<&str> = keys::all().iter().map(|t| t.here).collect();
     for focus in [true, false] {
         ws.borrow_mut().wside.focus = focus;
         for i in 0..app.view_count() {
             app.select(i);
-            let h = app.help();
-            for k in SHELL_KEYS {
-                for key in expand_keys(k.keys) {
-                    assert!(h.covers(&key), "tab {}: shell key {key}", i + 1);
-                }
-            }
-            let view = app.view(i).unwrap();
-            let group = keys::group(view.title());
-            for (k, what) in view.hints() {
-                for key in expand_keys(&keys::hint_keys(k)) {
-                    assert!(h.covers(&key), "tab {}: hint key {key}", i + 1);
-                }
-                if k != "?" {
-                    assert!(
-                        h.rows().iter().any(|r| r.section == Section::Product
-                            && r.group == group
-                            && r.what == what),
-                        "tab {}: {k} {what}",
-                        i + 1
-                    );
-                }
-                variants += 1;
-            }
+            let at = app.here();
+            assert!(here.contains(&at), "tab {}: {at}", i + 1);
         }
     }
-    assert!(variants > 40, "the tabs gave {variants} hints");
 }
 
-/// The Type section names only views that exist.
+/// The Type section's rows name tabs that exist, and every tab with a
+/// text field has some.
 #[test]
-fn typed_rows_belong_to_real_views() {
-    let (_d, app, ws) = app();
-    let bus: EventBus<Msg> = EventBus::new();
-    let browse = BrowseView::new(ws.clone(), bus.sender());
-    let mut titles: Vec<String> = (0..app.view_count())
+fn typed_rows_belong_to_real_tabs() {
+    let (_d, app, _ws) = app();
+    let titles: Vec<String> = (0..app.view_count())
         .map(|i| app.view(i).unwrap().title().to_string())
         .collect();
-    titles.push(browse.title().to_string());
     for t in TYPED {
-        for on in t.on {
-            assert!(titles.iter().any(|x| x == on), "{on} in {titles:?}");
-        }
+        assert!(
+            t.tab == "popup" || titles.iter().any(|x| x == t.tab),
+            "{} in {titles:?}",
+            t.tab
+        );
     }
-    // Each tab's Type section has its own rows besides the help's own.
-    for i in 0..app.view_count() {
-        let title = app.view(i).unwrap().title();
-        let own = TYPED.iter().filter(|t| t.on.contains(&title)).count();
-        if ["projects", "run", "env", "stories", "settings"].contains(&title) {
-            assert!(own > 0, "{title}");
-        }
+    for title in ["projects", "run", "env", "stories", "logs"] {
+        assert!(TYPED.iter().any(|t| t.tab == title), "{title}");
     }
 }
 
-/// Typing into the open help narrows it: one word keeps its rows, a
-/// second narrows further, nonsense leaves nothing; Esc clears, then
-/// closes. Through the app's own key path and the box it draws.
+/// Typing into the open help filters every topic at once, each hit with
+/// its topic; a second word narrows; nonsense leaves nothing; Esc
+/// clears, then closes. Through the app's own key path and the box it
+/// draws.
 #[test]
 fn typing_filters_the_open_help() {
     let (_d, mut app, _ws) = app();
     app.select(1);
     press(&mut app, KeyCode::Char('?'));
-    let all = help_box(&mut app, 110, 70);
-    assert!(
-        all.contains("go to tab 1-9") && all.contains("quit"),
-        "{all}"
-    );
+    let all = help_box(&mut app, 110, 50);
+    assert!(all.contains("Here: run"), "{all}");
+    assert!(all.contains("Shared"), "{all}");
 
     type_str(&mut app, "tab");
-    let one = help_box(&mut app, 110, 70);
+    let one = help_box(&mut app, 110, 50);
     assert!(one.contains("filter: tab_"), "{one}");
-    assert!(one.contains("go to tab 1-9"), "{one}");
-    assert!(one.contains("next / previous tab"), "{one}");
-    assert!(!one.contains("quit"), "{one}");
+    assert!(one.contains("1-7") && one.contains("[, ]"), "{one}");
+    assert!(one.contains("Shared"), "the hit's topic: {one}");
+    assert!(!one.contains("ctrl+c"), "{one}");
     type_str(&mut app, " next");
-    let two = help_box(&mut app, 110, 70);
-    assert!(two.contains("next / previous tab"), "{two}");
-    assert!(!two.contains("go to tab 1-9"), "{two}");
+    let two = help_box(&mut app, 110, 50);
+    assert!(two.contains("filter: tab next_"), "{two}");
+    assert!(two.contains("[, ]") && !two.contains("1-7"), "{two}");
 
     press(&mut app, KeyCode::Esc);
     type_str(&mut app, "zzqx");
-    let none = help_box(&mut app, 110, 70);
+    let none = help_box(&mut app, 110, 50);
     assert!(none.contains("nothing matches `zzqx`"), "{none}");
 
     // The same filter, row by row, on the widget the app opens.
-    let mut w = widgets::Help::with("keys: env", app.help());
-    let rows = |w: &widgets::Help| w.shown().rows().len();
-    let n_all = rows(&w);
+    let mut w = widgets::Help::open("keys: run", "run › apps");
+    let rows = |w: &widgets::Help| w.visible().rows.len();
+    let n_topic = rows(&w);
     for c in "tab".chars() {
         View::<Msg>::on_key(&mut w, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
@@ -218,15 +206,46 @@ fn typing_filters_the_open_help() {
     }
     let n_two = rows(&w);
     assert!(
-        n_all > n_one && n_one > n_two && n_two >= 1,
-        "{n_all} {n_one} {n_two}"
+        n_one > n_two && n_two >= 1 && n_topic >= 1,
+        "{n_topic} {n_one} {n_two}"
     );
 
     // Esc clears, Esc closes; the tab keys work again.
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
+    assert_eq!(app.overlay_count(), 0);
     press(&mut app, KeyCode::Char('3'));
     assert_eq!(app.active(), 2);
+}
+
+/// Left / Right / Tab move by topic in the open help; the Here topic is
+/// the first, the detail line under the rows is the selected row's full
+/// text.
+#[test]
+fn the_help_moves_by_topic() {
+    let (_d, mut app, _ws) = app();
+    app.select(3);
+    press(&mut app, KeyCode::Char('?'));
+    let first = help_box(&mut app, 110, 50);
+    assert!(first.contains("Here: stories › list"), "{first}");
+    let topics = app.help().topics(Some("stories › list"));
+    press(&mut app, KeyCode::Right);
+    let second = help_box(&mut app, 110, 50);
+    assert_ne!(first, second);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(help_box(&mut app, 110, 50), first);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(help_box(&mut app, 110, 50), second);
+    assert!(topics.len() > 30, "{} topics", topics.len());
+    // The detail line: the first row's keys and full text.
+    let row = &app.help().topic_rows("stories › list")[0].clone();
+    press(&mut app, KeyCode::BackTab);
+    let s = help_box(&mut app, 110, 50);
+    let detail: String = format!("{}: {}", row.keys, row.what)
+        .chars()
+        .take(40)
+        .collect();
+    assert!(s.contains(&detail), "{detail}\n{s}");
 }
 
 /// The plain-text picture of the help on the stories tab, as the app draws
@@ -237,19 +256,13 @@ fn help_picture() {
     let (_d, mut app, _ws) = app();
     app.select(3);
     press(&mut app, KeyCode::Char('?'));
-    let full = help_box(&mut app, 110, 70);
+    let full = help_box(&mut app, 110, 50);
+    assert!(full.contains("Here: stories › list"), "{full}");
     assert!(full.contains("Type"), "{full}");
-    assert!(full.contains("Shared keys"), "{full}");
-    assert!(full.contains("Issei keys"), "{full}");
-    assert!(full.contains("  Stories"), "{full}");
-    let t = full.find("Type").unwrap();
-    let s = full.find("Shared keys").unwrap();
-    let p = full.find("Issei keys").unwrap();
-    assert!(t < s && s < p, "{full}");
+    assert!(full.contains("Shared"), "{full}");
     type_str(&mut app, "story");
-    let filtered = help_box(&mut app, 110, 70);
+    let filtered = help_box(&mut app, 110, 50);
     assert!(filtered.contains("filter: story_"), "{filtered}");
-    assert!(!filtered.contains("Shared keys"), "{filtered}");
     if let Some(dir) = std::env::var_os("KLUG_HELP_PICTURES") {
         let dir = Path::new(&dir);
         std::fs::create_dir_all(dir).unwrap();

@@ -7,6 +7,28 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [7.2.0] — 2026-12-11
+
+The same drill-down key help as the other products: one table per place, read by the status bar, `?`, `issei keys` and docs/keys.md. *Upgrading:* nothing to run (no schema change).
+
+### Added
+- **`issei keys [--json|--tsv] [query]`**: every key, as the `?` overlay lists it. `--json` is one value, `{"schema": 1, "product": "issei", "keys": [{keys, what, topic, section}]}`; `--tsv` has a header line, then one row per key. A query keeps the matching rows; nothing matching is exit 1. No store is opened.
+- **docs/keys.md**, generated from the same tables; a test fails when it is stale (`ISSEI_BLESS=1 cargo test --lib keys_md_is_current` rewrites it).
+- **`F2`** shows the status bar's next page of keys. Nothing else takes it, so it works in every place, a popup and a text field included.
+
+### Changed
+- **The status bar** is one row at any width of 40 or more. It shows the keys of where the keyboard is, in the table's order, then `? keys` at its right end. When they do not fit, the row shows a page, `... 1/3`, then `F2 more  ? keys`. Every key is on some page and none is cut. Moving to another place starts on its first page.
+- **`?`** opens every key by topic, on the place it was pressed in: `Here: run › apps` first, then every tab's places, *Type* (where you type) and *Shared*, each with its count. Left / Right / Tab change the topic, Up / Down the key. Each key is one line; the selected key's full text is under the list. Typing filters every topic at once, each hit with its topic; Esc clears the filter, then closes.
+- The legend under the tab bar says only where the keyboard is; its keys, and the hand-written key lines at the foot of the projects list in tab 3, the stories list, the folder picker, the store env grid and the onboarding popup, are now the status bar's. The store env grid's foot, the onboarding popup's, its folder pick line and the agent's permission answers (`y allow   Y always   n reject`) are generated from their tables. The run profile's key lines under its apps are gone: the bar shows them, for the env row and an app row each.
+- Short words on the bar: `C VS Code` (copy the attach config), `S across` (set across apps), `t gitops` (take gitops's value), `Space all` (a project's apps on or off), so that each fits a 40-column bar.
+
+### Fixed
+- Keys that worked but were in no help: `e` on a project's app (its fields), `i` in the env grids (edit, like Enter), Esc clearing a grid's filter, `A` / `s` in the store env grid (a line on why there is no all-envs file), Esc from a project's env back to its row, `d` on an app row of the env tab's list, `C` on the running set's bar, `Y` / `N` and the highlight keys in a confirm, `Y` (allow always) in the agent, `r` in the folder picker, `g` / Home in the log, `q` closing a store row.
+- Right in the agent's chat with no plan is now taken (it did nothing and went to the shell).
+- The help of a profile's apps says what Space and `b` do on its env row and on an app row separately.
+- `1-7` in the help said "go to tab 1-9".
+- CLI help: "the Apps tab" and "the Run tab" are now "the projects tab" and "the run tab".
+
 ## [7.1.0] — 2026-12-11
 
 A project's root Makefile and its targets, for Pluck to run, and a count of them on the project's page. *Upgrading:* nothing to run (no schema change).

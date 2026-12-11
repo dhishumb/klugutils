@@ -1,4 +1,4 @@
-//! The system clipboard, for the Run tab's `y` (the shown log).
+//! The system clipboard, for the run tab's `y` (the shown log).
 //!
 //! - **macOS:** `pbcopy`, looked up on the given path (tests put a fake
 //!   one there).

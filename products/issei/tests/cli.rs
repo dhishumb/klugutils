@@ -4194,3 +4194,62 @@ fn the_terminal_setting_is_decided_from_the_editor_until_set() {
     set("editor-is-a-terminal-app", "auto");
     assert_eq!(get(), ("true".into(), Some(true)));
 }
+
+/// `issei keys --json`: one JSON value, schema 1, every row of the key
+/// tables (the help the TUI shows); `--tsv` the same rows; a query
+/// narrows; nothing matching is exit 1. Nothing is written to the store
+/// folder.
+#[test]
+fn keys_prints_every_row_of_the_tables() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .arg("keys")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema"], 1);
+    assert_eq!(v["product"], "issei");
+    let rows = v["keys"].as_array().unwrap();
+    let help = issei::tui::keys::help();
+    assert_eq!(rows.len(), help.rows().len());
+    for t in issei::tui::keys::all() {
+        for r in t.rows() {
+            assert!(
+                rows.iter()
+                    .any(|x| x["topic"] == t.here && x["keys"] == r.keys && x["what"] == r.full),
+                "{}: {}",
+                t.here,
+                r.keys
+            );
+        }
+    }
+    let tsv = run(&["--tsv"]);
+    assert!(tsv.status.success());
+    let text = String::from_utf8(tsv.stdout).unwrap();
+    assert_eq!(
+        text.lines().count(),
+        rows.len() + 1,
+        "a header, then the rows"
+    );
+    let some = run(&["--json", "secret"]);
+    let v: serde_json::Value = serde_json::from_slice(&some.stdout).unwrap();
+    let n = v["keys"].as_array().unwrap().len();
+    assert!(n > 0 && n < rows.len(), "{n}");
+    let plain = run(&["master"]);
+    assert!(plain.status.success());
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("env › master"));
+    let none = run(&["zzqxv"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no key matches"));
+    assert!(
+        std::fs::read_dir(home.path()).unwrap().next().is_none(),
+        "keys wrote nothing to the store folder"
+    );
+}

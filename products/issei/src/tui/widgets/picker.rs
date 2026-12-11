@@ -13,6 +13,7 @@ use ratatui::{
 use crate::tui::{
     app::{KeyOutcome, View},
     event::UiSender,
+    keys::{Key, Table, k},
     overlay,
     theme::Theme,
 };
@@ -30,6 +31,30 @@ pub struct Picker<M> {
     /// One choice: Enter posts the row under the cursor.
     single: bool,
 }
+
+const MANY_ROWS: &[Key] = &[
+    k("Space", "toggle", "check or uncheck the row"),
+    k("a", "all/none", "check all, or none"),
+    k("Enter", "ok", "use the checked rows"),
+    k("Esc", "cancel", "cancel: nothing changes"),
+];
+
+const ONE_ROWS: &[Key] = &[
+    k("Enter, Space", "choose", "choose the row"),
+    k("Esc", "cancel", "cancel: nothing changes"),
+];
+
+/// A list to check rows of (issei addition).
+pub static MANY: Table = Table {
+    here: "popup › pick some",
+    parts: &[MANY_ROWS],
+};
+
+/// A list to choose one row of (issei addition).
+pub static ONE: Table = Table {
+    here: "popup › pick one",
+    parts: &[ONE_ROWS],
+};
 
 impl<M: 'static> Picker<M> {
     pub fn new(
@@ -79,16 +104,8 @@ impl<M: 'static> View<M> for Picker<M> {
         true
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.single {
-            return vec![("j/k", "move"), ("Enter", "choose"), ("Esc", "cancel")];
-        }
-        vec![
-            ("Space", "toggle"),
-            ("a", "all/none"),
-            ("Enter", "ok"),
-            ("Esc", "cancel"),
-        ]
+    fn keys(&self) -> &'static Table {
+        if self.single { &ONE } else { &MANY }
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

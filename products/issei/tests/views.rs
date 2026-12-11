@@ -936,9 +936,11 @@ mod browse {
         let KeyOutcome::Overlay(mut help) = out else {
             panic!("expected a help overlay");
         };
+        // On the browser's own topic, its keys one per line.
         let text = frame(help.as_mut(), 120, 24);
-        assert!(text.contains("enter / up"), "{text}");
-        assert!(text.contains("home"), "{text}");
+        assert!(text.contains("Here: popup › browse"), "{text}");
+        assert!(text.contains("Enter") && text.contains("add"), "{text}");
+        assert!(text.contains("up"), "{text}");
     }
 
     #[test]
@@ -1057,8 +1059,13 @@ mod layout {
         assert!(text.contains("▸ node-single"), "{text}");
         assert!(text.contains("▸ rust-ws"), "{text}");
         assert!(!text.contains("    web"), "{text}");
-        assert!(text.contains("a add  e alias  d del"), "{text}");
-        assert!(text.contains("l apps"), "{text}");
+        // Its keys are the status bar's, from its table.
+        assert!(!text.contains("a add  e alias  d del"), "{text}");
+        let keys = tab.keys();
+        assert_eq!(keys.here, "env › projects");
+        for k in ["a", "e", "d", "l"] {
+            assert!(keys.has(k), "{k}");
+        }
         assert!(ws.borrow().side.focus);
 
         // The tree is folded: j is the next project, its first app shown.
@@ -1087,9 +1094,11 @@ mod layout {
         // Apps view) brings them back; Tab toggles too.
         tab.on_key(code(KeyCode::Enter));
         assert!(!ws.borrow().side.focus);
-        let text = frame(&mut tab, 120, 24);
-        assert!(text.contains("h: back to this list"), "{text}");
-        assert!(tab.hints().iter().any(|(k, _)| *k == "h / Tab"));
+        assert!(
+            tab.keys().has("h") || tab.keys().has("Left"),
+            "{}",
+            tab.keys().here
+        );
         tab.on_key(key('h'));
         assert!(ws.borrow().side.focus);
         tab.on_key(code(KeyCode::Tab));
@@ -1207,13 +1216,10 @@ mod layout {
         let ws = Workspace::with_db(db).unwrap().shared();
         let bus: EventBus<Msg> = EventBus::new();
         let mut v = RunArea::new(ws.clone(), bus.sender());
-        assert!(v.hints().iter().any(|(k, _)| *k == "Tab"));
+        assert!(v.keys().has("Tab"), "{}", v.keys().here);
         v.on_key(code(KeyCode::Tab)); // the Apps section
-        assert!(
-            v.hints()
-                .iter()
-                .any(|(k, w)| *k == "w" && w.contains("launch.json"))
-        );
+        let w = v.keys().row("w");
+        assert!(w.is_some_and(|r| r.full.contains("launch.json")), "{w:?}");
         v.on_key(key('w'));
         let path = repo.path().join(".vscode/launch.json");
         assert!(path.exists(), "{:?}", ws.borrow().notice);
@@ -1266,7 +1272,7 @@ mod layout {
         // Tab twice: the running set has the keyboard and its keys.
         v.on_key(code(KeyCode::Tab));
         v.on_key(code(KeyCode::Tab));
-        assert!(v.hints().iter().any(|(k, _)| *k == "x"), "{:?}", v.hints());
+        assert!(v.keys().has("x"), "{}", v.keys().here);
     }
 }
 

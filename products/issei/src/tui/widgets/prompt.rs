@@ -14,6 +14,7 @@ use super::LineEdit;
 use crate::tui::{
     app::{KeyOutcome, View},
     event::UiSender,
+    keys::{Key, TYPE, Table, k, quiet},
     overlay,
     theme::Theme,
 };
@@ -28,6 +29,23 @@ pub struct Prompt<M> {
     tx: UiSender<M>,
     on_done: Option<OnDone<M>>,
 }
+
+const ROWS: &[Key] = &[
+    k(
+        TYPE,
+        "text",
+        "type the answer (Left / Right / Home / End move in it)",
+    ),
+    quiet("Backspace", "delete the character before the cursor"),
+    k("Enter", "ok", "use the answer"),
+    k("Esc", "cancel", "cancel: nothing changes"),
+];
+
+/// A question's keys (issei addition).
+pub static KEYS: Table = Table {
+    here: "popup › prompt",
+    parts: &[ROWS],
+};
 
 impl<M: 'static> Prompt<M> {
     /// `on_done(Some(text))` on Enter, `on_done(None)` on Esc; what it
@@ -77,8 +95,8 @@ impl<M: 'static> View<M> for Prompt<M> {
         true
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "ok"), ("Esc", "cancel")]
+    fn keys(&self) -> &'static Table {
+        &KEYS
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

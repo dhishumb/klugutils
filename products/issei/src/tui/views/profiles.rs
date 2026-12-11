@@ -16,6 +16,7 @@
 //! one key starts it; a pre-flight error refuses (said, and listed
 //! under the apps), a warning is said and starts all the same.
 
+use crate::tui::keys::{Key, Table, k};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -808,10 +809,6 @@ impl ProfilesView {
             spans.push(Span::raw(" "));
         }
         lines.push(Line::from(spans).style(sel(0)));
-        lines.push(Line::from(Span::styled(
-            "     Space / Enter: the next env — what the apps start in",
-            muted,
-        )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Apps (in start order)",
@@ -858,14 +855,6 @@ impl ProfilesView {
                 .style(sel(i + 1)),
             );
         }
-        lines.push(Line::from(Span::styled(
-            format!("  Enter on the profile starts them all ({DEBUG_KEY}: all debugged)"),
-            muted,
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("  on an app: Enter runs it alone, {DEBUG_KEY} debugs it; a adds apps, d removes one"),
-            muted,
-        )));
         if let Some(c) = self.checked.as_ref().filter(|c| c.what.0 == p.name) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -916,34 +905,65 @@ impl ProfilesView {
     }
 }
 
+const LIST_ROWS: &[Key] = &[
+    k("Enter", "start", "start every app, in the profile's mode"),
+    k("b", "debug", "debug every app (b = break)"),
+    k("Space", "env", "the next env (saved with it)"),
+    k("m", "mode", "run, debug, test (saved with it)"),
+    k("l, Right", "apps", "the profile's apps"),
+    k("a", "new", "a new profile: a name, then its apps"),
+    k("e", "rename", "rename the profile"),
+    k("d", "delete", "delete the profile (asks first)"),
+    k(
+        "w",
+        "attach",
+        "write its apps' attach entries to .vscode/launch.json",
+    ),
+];
+
+const ENV_ROWS: &[Key] = &[
+    k("Enter, Space", "env", "the next env (saved with it)"),
+    k("a", "add apps", "add apps to the profile"),
+    k("h, Left, Esc", "back", "back to the profiles"),
+];
+
+const APP_ROWS: &[Key] = &[
+    k("Enter", "run", "run this app alone"),
+    k("b", "debug", "debug this app alone (b = break)"),
+    k("a", "add apps", "add apps to the profile"),
+    k("d", "remove", "remove this app from the profile"),
+    k("h, Left, Esc", "back", "back to the profiles"),
+];
+
+/// The run tab's profiles.
+pub static LIST: Table = Table {
+    here: "run › profiles",
+    parts: &[LIST_ROWS, super::area_run::SECTION],
+};
+
+/// A profile's apps, on its env row.
+pub static ENV_ROW: Table = Table {
+    here: "run › profile env",
+    parts: &[ENV_ROWS, super::area_run::SECTION],
+};
+
+/// A profile's apps, on an app.
+pub static APP_ROW: Table = Table {
+    here: "run › profile app",
+    parts: &[APP_ROWS, super::area_run::SECTION],
+};
+
 impl View<Msg> for ProfilesView {
-    fn title(&self) -> &str {
-        "profiles"
+    fn keys(&self) -> &'static Table {
+        match (self.pane, self.row) {
+            (false, _) => &LIST,
+            (true, 0) => &ENV_ROW,
+            (true, _) => &APP_ROW,
+        }
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if !self.pane {
-            return vec![
-                ("j/k", "profile"),
-                ("Enter", "start all, in its mode"),
-                ("b", "debug all (b = break)"),
-                ("Space", "next env (saved with it)"),
-                ("m", "mode: run, debug, test (saved with it)"),
-                ("l", "its apps"),
-                ("a", "new: a name, then its apps"),
-                ("e", "rename"),
-                ("d", "delete"),
-            ];
-        }
-        vec![
-            ("j/k", "row"),
-            ("Space", "next env (env row)"),
-            ("Enter", "run this app"),
-            ("b", "debug this app (b = break)"),
-            ("a", "add apps"),
-            ("d", "remove this app"),
-            ("h / Esc", "back to the list"),
-        ]
+    fn title(&self) -> &str {
+        "profiles"
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {

@@ -30,7 +30,7 @@ pub struct Workspace {
     /// The roots kludge has indexed, once the engine has asked
     /// (`WorkEvent::KludgeRoots`); `None` until then or without one.
     pub kludge_roots: Option<Vec<std::path::PathBuf>>,
-    /// The current (or last) run, as the Run view shows it.
+    /// The current (or last) run, as the run tab shows it.
     pub run: Option<crate::launch::RunState>,
     /// The last plan started, for `R` (relaunch).
     pub last_plan: Option<crate::launch::LaunchPlan>,

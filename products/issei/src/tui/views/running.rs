@@ -72,8 +72,8 @@ impl View<Msg> for RunningView {
         &self.title
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        self.dash.hints()
+    fn keys(&self) -> &'static crate::tui::keys::Table {
+        self.dash.keys()
     }
 
     fn captures_input(&self) -> bool {

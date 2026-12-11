@@ -5,6 +5,7 @@
 //! onboards the selected one (the Projects view runs the scan and
 //! shows the review). The directory you leave from is remembered.
 
+use crate::tui::keys::{Key, TYPE, Table, k, quiet};
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -252,6 +253,59 @@ impl BrowseView {
     }
 }
 
+const MOVE_ROWS: &[Key] = &[
+    k("l, Right", "in", "into the folder"),
+    k("h, Left, Backspace", "up", "up a folder"),
+    k("/", "filter", "filter the folders as you type"),
+    k("p", "path", "type a path"),
+    k("-", "hidden", "show or hide hidden folders"),
+    k("~", "home", "your home folder"),
+    k("r", "reread", "read the folder again"),
+    quiet("?", "these keys (the bar's `? keys`)"),
+    k("Esc", "close", "close"),
+];
+
+const ADD_ROWS: &[Key] = &[
+    k(
+        "Enter",
+        "add",
+        "add the selected repo (or go into the folder)",
+    ),
+    k(".", "this dir", "add this folder"),
+    k("s", "repos", "the repos under here (again: the folder)"),
+];
+
+const PICK_ROWS: &[Key] = &[k("Enter", "pick", "pick the file, or go into the folder")];
+
+const FILTER_ROWS: &[Key] = &[
+    k(
+        TYPE,
+        "filter",
+        "filter the folders: the ones holding it are shown",
+    ),
+    quiet("Backspace", "delete the filter's last character"),
+    k("Enter", "keep", "keep the filter"),
+    k("Esc", "clear", "clear the filter"),
+];
+
+/// Browsing for a repo to add.
+pub static ADD: Table = Table {
+    here: "popup › browse",
+    parts: &[ADD_ROWS, MOVE_ROWS],
+};
+
+/// Browsing for a file to pick.
+pub static PICK: Table = Table {
+    here: "popup › pick a file",
+    parts: &[PICK_ROWS, MOVE_ROWS],
+};
+
+/// The browser's filter, being typed.
+pub static FILTER: Table = Table {
+    here: "popup › browse filter",
+    parts: &[FILTER_ROWS],
+};
+
 impl View<Msg> for BrowseView {
     fn title(&self) -> &str {
         "browse"
@@ -261,34 +315,14 @@ impl View<Msg> for BrowseView {
         true
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    fn keys(&self) -> &'static Table {
         if self.filtering {
-            return vec![("type", "filter"), ("Enter", "keep"), ("Esc", "clear")];
+            &FILTER
+        } else if self.pick.is_some() {
+            &PICK
+        } else {
+            &ADD
         }
-        if self.pick.is_some() {
-            return vec![
-                ("Enter", "pick file / enter dir"),
-                ("l/h", "enter / up"),
-                ("/", "filter"),
-                ("p", "type a path"),
-                ("-", "hidden"),
-                ("~", "home"),
-                ("?", "keys"),
-                ("Esc", "close"),
-            ];
-        }
-        vec![
-            ("Enter", "add selected"),
-            ("l/h", "enter / up"),
-            (".", "add this dir"),
-            ("s", "repos under here"),
-            ("/", "filter"),
-            ("p", "type a path"),
-            ("-", "hidden"),
-            ("~", "home"),
-            ("?", "keys"),
-            ("Esc", "close"),
-        ]
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -416,17 +450,16 @@ impl View<Msg> for BrowseView {
             Some(e) if !self.entries.is_empty() => {
                 Span::styled(e.clone(), Style::default().fg(theme.error))
             }
-            _ if self.pick.is_some() => Span::styled(
-                "Enter pick  h up  ~ home  / filter  p path  - hidden  ? keys",
-                Style::default().fg(theme.muted),
-            ),
+            _ if self.pick.is_some() => {
+                Span::styled(PICK.footer(), Style::default().fg(theme.muted))
+            }
             _ => {
                 let this = self
                     .store_state(&self.dir)
                     .map(|(s, _)| format!("   this dir: {s}"))
                     .unwrap_or_default();
                 Span::styled(
-                    format!("Enter add  . this dir  h up  ~ home  / filter  p path  ? keys{this}"),
+                    format!("{}{this}", ADD.footer()),
                     Style::default().fg(theme.muted),
                 )
             }
@@ -462,7 +495,8 @@ impl View<Msg> for BrowseView {
                 return KeyOutcome::Close;
             }
             KeyCode::Char('?') => {
-                return KeyOutcome::Overlay(Box::new(Help::new("keys: browse", self.hints())));
+                let here = View::<Msg>::keys(self).here;
+                return KeyOutcome::Overlay(Box::new(Help::open("keys: browse", here)));
             }
             KeyCode::Char('j') | KeyCode::Down if n > 0 => {
                 self.cursor = (self.cursor + 1).min(n - 1)
