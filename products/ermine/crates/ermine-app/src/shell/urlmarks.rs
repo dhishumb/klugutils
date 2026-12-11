@@ -211,6 +211,7 @@ pub(super) fn jump_view(p: &Picker) -> ui::CompletionView {
     ui::CompletionView {
         categories,
         selected,
+        strip: Vec::new(),
         height: (rows as f32 * ui::COMPLETION_ROW_H).min(360.0),
     }
 }

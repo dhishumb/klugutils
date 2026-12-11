@@ -290,13 +290,17 @@ fn handle_cli_flags() {
             std::process::exit(0);
         }
         Some("--check-config") => std::process::exit(check_config()),
+        Some("keys") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            std::process::exit(keys_cli(&args));
+        }
         Some("store") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             std::process::exit(store::cli::run(&args));
         }
         Some("--help" | "-h") => {
             println!(
-                "ermine {VERSION}\n\nusage: ermine [-f] [--hidden] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  --hidden          start without a window, for RPC (Pluck's text search); the window\n                    shows when something asks for it (`ermine`, `ermine-cli open`),\n                    else Ermine quits after 5 minutes without a request\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
+                "ermine {VERSION}\n\nusage: ermine [-f] [--hidden] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  --hidden          start without a window, for RPC (Pluck's text search); the window\n                    shows when something asks for it (`ermine`, `ermine-cli open`),\n                    else Ermine quits after 5 minutes without a request\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  keys [--json|--tsv] [QUERY]\n                    every key in effect by topic (as `:keys`), without starting\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
                  While Ermine runs, `ermine URL` opens the URL in it.\n\
                  ERMINE_DIR overrides the home directory (default ~/.klugutils/data/ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
@@ -304,6 +308,37 @@ fn handle_cli_flags() {
             std::process::exit(0);
         }
         _ => {}
+    }
+}
+
+/// `ermine keys [--json|--tsv] [QUERY...]`: every key in effect by topic, from the
+/// defaults and the bindings in config.toml / autoconfig.toml, read the way a start reads
+/// them. Answers before CEF, the profile or the store is touched: nothing is created or
+/// written, so it runs with no display and beside a running Ermine.
+fn keys_cli(args: &[String]) -> i32 {
+    let dir = ermine_dir();
+    let mut cfg = ermine_core::config::Config::new();
+    for name in ["config.toml", "autoconfig.toml"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name))
+            && let Err(e) = cfg.load_toml(&text, ermine_core::check::scope_of(name))
+        {
+            eprintln!("ermine keys: {name}: {e} (its bindings are left out)");
+        }
+    }
+    let mac = cfg!(target_os = "macos");
+    let bindings = ermine_core::help::effective_bindings(&cfg, mac);
+    let registry = ermine_core::commands::builtin_commands();
+    match ermine_core::help::keys_command(args, &bindings, &registry, mac) {
+        Ok(out) => {
+            use std::io::Write;
+            // A closed pipe (`| head`) is not an error worth a panic.
+            let _ = std::io::stdout().write_all(out.as_bytes());
+            0
+        }
+        Err(usage) => {
+            eprintln!("{usage}");
+            2
+        }
     }
 }
 

@@ -872,6 +872,11 @@ pub struct Shell {
     history_pos: Option<(usize, String)>,
     /// `completion.show = auto`: the menu appears only after the first focus command.
     completion_requested: bool,
+    /// The key hint's level while it is shown (`keyhint::level`), and its page.
+    keyhint_level: Option<ermine_core::keyhint::Level>,
+    keyhint_page: usize,
+    /// `:keys` as the drill-down, while the command line holds `keys ...`.
+    keys_view: Option<chrome::KeysView>,
     history: History,
     /// Prompts waiting behind the active one (qutebrowser's PromptQueue).
     prompts: VecDeque<Prompt>,
@@ -1058,6 +1063,9 @@ impl Shell {
             cmd_history: Vec::new(),
             history_pos: None,
             completion_requested: false,
+            keyhint_level: None,
+            keyhint_page: 0,
+            keys_view: None,
             history: History::open(),
             prompts: VecDeque::new(),
             active_prompt: None,
@@ -3084,6 +3092,10 @@ impl Shell {
             }
             return true;
         }
+        // The key hint's paging and help keys, while it is shown.
+        if self.keyhint_key(&core_ev) {
+            return true;
+        }
         // Insert mode is entered from the page's focus signals (`js/insert.js`, per
         // input.insert_mode.*), never from a keypress: bound keys work even while a page
         // has auto-focused a field, as in qutebrowser.
@@ -3218,7 +3230,11 @@ impl Shell {
 
     /// A key press meant for the chrome (command line). Returns whether a binding consumed it.
     fn chrome_key(&mut self, core_ev: &CoreKeyEvent) -> bool {
-        if self.jump_key(core_ev) || self.choice_digit(core_ev) {
+        if self.jump_key(core_ev)
+            || self.choice_digit(core_ev)
+            || self.keys_key(core_ev)
+            || self.keyhint_key(core_ev)
+        {
             return true;
         }
         let filtered = self
@@ -4665,6 +4681,7 @@ impl Shell {
                     })
                     .collect(),
                 selected: c.selected,
+                strip: Vec::new(),
                 height: (rows as f32 * ui::COMPLETION_ROW_H).min(300.0),
             });
             if before != self.state.completion.as_ref().map_or(0.0, |v| v.height) {
@@ -4692,6 +4709,7 @@ impl Shell {
                         .collect(),
                 )],
                 selected: Some((0, *selected)),
+                strip: Vec::new(),
                 height: ((items.len() + 1) as f32 * ui::COMPLETION_ROW_H).min(300.0),
             }),
             _ => None,
@@ -5018,6 +5036,7 @@ impl Shell {
         if self.core.modeman.mode != KeyMode::Command {
             self.completion = None;
             self.completion_cache = None;
+            self.keys_view = None;
             if self.active_prompt.is_none() {
                 self.set_completion_view();
             }
@@ -5090,7 +5109,20 @@ impl Shell {
             bindings: &cache.bindings,
             logins: &self.passwords.logins,
         };
-        let completion = Completion::for_text(&text, &sources);
+        let mut completion = Completion::for_text(&text, &sources);
+        // `:keys` opened as the drill-down: its topic's keys or the filter's hits.
+        if self.keys_sync(&text)
+            && let Some(categories) = self.keys_categories()
+        {
+            let names: Vec<&str> = categories.iter().map(|c| c.name.as_str()).collect();
+            tracing::debug!(
+                ?names,
+                rows = categories.iter().map(|c| c.items.len()).sum::<usize>(),
+                "keys view"
+            );
+            completion.categories = categories;
+            completion.selected = None;
+        }
         tracing::debug!(
             items = completion.len(),
             categories = completion.categories.len(),
@@ -5115,15 +5147,18 @@ impl Shell {
     /// `completion.shrink`, and re-lay-out the web view if the panel height changed.
     fn set_completion_view(&mut self) {
         let show = self.core.config.get_string("completion.show");
+        // The `:keys` view keeps its topic strip up when a filter has no hits.
+        let keys = self.keys_view.is_some();
         let visible = match (&self.completion, show.as_str()) {
-            (Some(c), "always") => !c.is_empty(),
-            (Some(c), "auto") => !c.is_empty() && self.completion_requested,
+            (Some(c), "always") => !c.is_empty() || keys,
+            (Some(c), "auto") => (!c.is_empty() || keys) && self.completion_requested,
             _ => false,
         };
         let before = self.state.completion.as_ref().map_or(0.0, |v| v.height);
         self.state.completion = if visible {
+            let strip = self.keys_strip();
             let c = self.completion.as_ref().unwrap();
-            let rows = c.len() + c.categories.len();
+            let rows = c.len() + c.categories.len() + usize::from(!strip.is_empty());
             let window_h = self
                 .window
                 .as_ref()
@@ -5157,6 +5192,7 @@ impl Shell {
                     })
                     .collect(),
                 selected: c.selected,
+                strip,
                 height,
             })
         } else {
@@ -5340,10 +5376,7 @@ impl Shell {
     /// it is bound to (current mode first, then normal mode).
     fn cmd_keys(&mut self, key: Option<&str>) {
         let Some(key) = key else {
-            self.run_command_line("cmd-set-text -s :keys", None);
-            self.completion_requested = true;
-            self.update_completion();
-            return;
+            return self.keys_open(None);
         };
         let Ok(seq) = KeySequence::parse(key) else {
             return self.error(format!("Invalid key: {key}"));

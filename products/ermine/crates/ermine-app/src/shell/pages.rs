@@ -926,7 +926,7 @@ impl Shell {
             "<h1>Help</h1><p>Coming from Chrome? <a href=\"ermine://help/guide#coming-from-chrome\">\
              Chrome's shortcuts and Ermine's</a>, and bookmark folders step by step. \
              <code>{0}</code> searches every key by what it does (back, find, copy, folder).</p>\
-             <details id=\"keys\"><summary>Every key in effect, as <code>{0}</code> lists \
+             <details id=\"keys\"><summary>Every key in effect by topic, as <code>{0}</code> lists \
              them</summary><pre>{1}</pre></details>\
              <h2 id=\"guides\">Guides</h2>",
             esc(&keys),

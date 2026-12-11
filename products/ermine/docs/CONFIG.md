@@ -664,7 +664,7 @@ start pages.
 "colors.theme" = "gruvbox-dark"
 ```
 
-A theme colours the tab bar, the status bar, the completion menu, the keyhint sheet,
+A theme colours the tab bar, the status bar, the completion menu, the key hint row,
 prompts, messages, the hint labels, the borders between a tab's panes and the `ermine://`
 pages. The themes:
 
@@ -710,11 +710,11 @@ What each setting colours in Ermine:
 | `colors.statusbar.url.fg`, `url.success.https.fg`, `url.success.http.fg` | the URL while loading, and once loaded over https or anything else |
 | `colors.completion.fg` | the three columns: one colour, or a list of three |
 | `colors.completion.{odd,even}.bg` | the rows (even also fills the menu) |
-| `colors.completion.category.{fg,bg,border.top,border.bottom}` | category headers; `category.fg` also labels the modes with no colours of their own (hint, register, ...) and, with `category.bg`, heads the keyhint sheet |
+| `colors.completion.category.{fg,bg,border.top,border.bottom}` | category headers; `category.fg` also labels the modes with no colours of their own (hint, register, ...) and the key hint's title (`x window/view:`); with `category.bg` it is the `:keys` topic strip |
 | `colors.completion.item.selected.{fg,bg,border.top,border.bottom}` | the selected row (`fg` is its first column) |
 | `colors.prompts.fg`, `.bg`, `.selected.{fg,bg}` | a question in the status bar, the bar while it asks, the selected choice |
 | `colors.messages.{error,warning,info}.{fg,bg,border}` | a status bar message (a background and border only when not `transparent`) |
-| `colors.keyhint.{fg,suffix.fg,bg}` | the keyhint sheet: commands, keys, background |
+| `colors.keyhint.{fg,suffix.fg,bg}` | the key hint row: words (and, dimmed, the page marker and help key), keys and `+groups`, background |
 | `colors.hints.{fg,bg,match.fg}` | the hint labels |
 
 Colours are `#rgb`, `#rrggbb`, `#aarrggbb` (Qt's order), `rgb(r, g, b)`, `rgba(r, g, b, a)`,
@@ -791,7 +791,7 @@ preferred_color_scheme = "dark"    # what pages see: auto (follow the desktop), 
 default = "110%"
 
 [keyhint]
-delay = 300                  # ms before the which-key sheet; blacklist = ["*"] turns it off
+delay = 300                  # ms before the key hint row; blacklist = ["*"] turns it off
 
 [panes]
 layout = "tile"              # new tabs: tile or monocle

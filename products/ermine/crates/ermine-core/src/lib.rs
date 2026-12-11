@@ -50,6 +50,7 @@ pub mod hints;
 pub mod keyhint;
 pub mod keyparser;
 pub mod keys;
+pub mod keytopics;
 pub mod logtrim;
 pub mod markdown;
 pub mod modeman;

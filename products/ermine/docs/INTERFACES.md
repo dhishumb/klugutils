@@ -254,6 +254,7 @@ ermine [-f|--foreground] [URL...] [:command ...]
 ermine --hidden
 ermine -V|--version
 ermine --check-config
+ermine keys [--json|--tsv] [QUERY...]
 ermine -h|--help
 ermine store status [--json]
 ermine store export FILE [--json]
@@ -288,6 +289,16 @@ browser and lists, one per line, parse errors, names removed in 1.0.0 (with what
 replaces them), unknown settings, refused values, and bindings to unknown or removed
 commands. It exits 0 when it lists nothing and 1 otherwise; the wording of the lines is
 not promised.
+
+`ermine keys` (3.16) prints every key binding in effect (the defaults with the bindings
+of `config.toml` and `autoconfig.toml`, as `:keys` lists them) without starting the
+browser; it creates and writes nothing and touches neither the profile nor the store.
+Words after it keep the rows that contain every one. `--json` is one object, `{"schema":
+1, "product": "ermine", "keys": [{"keys", "what", "topic", "section"}, ...]}`, and `--tsv`
+the same rows under a `keys what topic section` header (the klugutils help export, shared
+with Ply and Pluck); the schema number, the field names and the section values (`type`,
+`shared`, `product`) are promised, the topic names and the words in `what` are not. Plain
+output is for people. Exit 0, or 2 for a usage error.
 
 `ermine store` (2.0) manages the encrypted store without starting the browser, with the
 contract the other dhishumb tools share (Kludge's `db` verbs). Exit 0 done, 1 failed (one

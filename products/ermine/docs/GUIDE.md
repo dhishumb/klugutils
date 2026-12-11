@@ -2,7 +2,7 @@
 
 A tour from the first start to daily use. Ermine is qutebrowser's keyboard model on
 Chromium: if you know qutebrowser, read [Things you might be missing](#things-you-might-be-missing)
-and [QUTEBROWSER.md](QUTEBROWSER.md). The [cheat sheet](CHEATSHEET.md) has the keys by task;
+and [QUTEBROWSER.md](QUTEBROWSER.md). The [cheat sheet](CHEATSHEET.md) tells you how to find a key;
 the references list every [command](reference/COMMANDS.md), [setting](reference/SETTINGS.md)
 and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
 
@@ -47,11 +47,21 @@ Bookmark folders, step by step:
 ## Things you might be missing
 
 - `:help` opens the help index; `:help :open` or `:help tabs.position` one topic.
-- `<Space>?` (or `F1`) lists every binding as all klugutils products lay out their help:
-  what you can type first (`:`, `o`, `/`), then the keys they share (help, focus a pane,
-  go to a tab, close, quit), then Ermine's own by mode. Words typed after `:keys` narrow
-  it to the rows with every word; Enter runs one.
-- Wait after a prefix key (`g`, `;`, `<Meta-p>`) and a sheet shows what can follow.
+- `<Space>?` (or `F1`) opens `:keys`, every binding in effect by topic (tabs, panes,
+  navigation, hints, window/view, ...), with a strip of the topics and their counts above
+  the list. It opens on the topic of the mode you are in (caret, command line, insert;
+  from normal mode the first one); Left/Right or Tab and Shift+Tab switch topics. Typing
+  searches every topic at once and shows each hit's topic; Escape clears what you typed,
+  a second Escape closes it. Enter runs the selected key.
+- Wait after a prefix key (`g`, `x`, `;`, `<Space>`, `<Meta-p>`) and one row above the
+  statusbar shows what can follow, in plain words: `x window/view:  b pane borders  t tab
+  bar  x title+tab bar ...`. A `+` marks a further group (after `t`, `s +js for now`).
+  When the keys do not fit, the row ends in `... 1/3` and `Tab` turns the page
+  (`Shift+Tab` if you bound `Tab` there); the row's last words name the key that opens
+  `:keys` from there (`? keys`, `F1 keys`, or `:keys` when both are taken).
+- `ermine keys` in a terminal prints the same list, your bindings included, without
+  starting the browser: `ermine keys tab bar` searches it, `--json` and `--tsv` are for
+  scripts.
 - `v` starts [caret mode](#caret-mode): select text with the keyboard, `y` copies it.
 - `;p` opens a link in a [pane](#tabs-and-panes) beside the page.
 - `<Meta-p>b` breaks a pane out into its own tab, `<Meta-p>m` moves it to another tab,

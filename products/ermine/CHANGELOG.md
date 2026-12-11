@@ -9,6 +9,18 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.15.0] — 2026-12-11
+
+### Changed
+
+- **The key hint is one row in plain words, grouped, that you page through.** After a prefix key (`g`, `x`, `;`, `<Space>`, `⌘p`) Ermine showed a sheet of columns with each key's raw command line, cut at 40% of the window, so `xx` and `xt` both read `config-cycle ...`/`window-top-toggle` and you could not tell which hid what. Now one row above the statusbar names the prefix's group and each key in a few words: `x window/view:  b pane borders  o open bg tab  O edit URL bg tab  t tab bar  x title+tab bar   ? keys`. Further groups come first as `+name` (after `t`: `s +js for now`, `S +js`), and keys that do the same in four directions or eight tabs are folded (`h/j/k/l focus`, `1-8 go to tab`). Nothing is cut: when the keys do not fit the row ends in `... 1/3` and `Tab` turns the page (`Shift+Tab` where you bound `Tab` after that prefix; with neither free, `:keys` lists them). The row ends with the key that opens the full list from there: `? keys`, `F1 keys`, or `:keys` when both are bound. A free `?` opens `:keys` on the prefix's topic. Group names come from a table (`g go`, `x window/view`, `; hint`, `<Space> panes`, ...), and a prefix you add yourself is named after the topic most of its keys belong to.
+- **`:keys` (`<Space>?`, `F1`) is grouped by topic and drills down.** The list is now in topics (tabs, panes, navigation, scroll, hints, open, bookmarks, search, yank, zoom, window/view, page, downloads, passwords, sessions, settings, modes, marks & macros, help, and one per mode: insert, caret, command line, prompt, passthrough), with a strip of the topics and their counts above it. It opens on the topic of the mode you asked from (caret mode on caret, the command line on command line; normal mode on the first topic); Left/Right or Tab and Shift+Tab switch topics, typing searches every topic and shows each hit's topic, Escape clears the search and a second Escape closes the list. Each row says the key's plain words before its description (`tab bar — config-cycle tabs.show ...`), so searching `tab bar` finds `xt`. Your bindings replace the default in its topic, a binding to a command with no topic is under `other`, and an unbound key is gone. `ermine://help` lists the keys under the same topics.
+- **The cheat sheet says how to find a key instead of listing them.** Its hand-written key tables went out of date with every new binding; it now explains the key hint, `:keys` and `ermine keys`, and points at [KEYS.md](docs/reference/KEYS.md), which lists every default binding by topic (generated, with the same words) before the per-mode tables.
+
+### Added
+
+- **`ermine keys [--json|--tsv] [QUERY]`** prints every key in effect by topic, your bindings included, without starting the browser: it reads `config.toml` and `autoconfig.toml` and creates or writes nothing, so it runs beside a running Ermine, over SSH and with no display. `--json` is the help export the klugutils products share (`schema` 1; `keys`, `what`, `topic`, `section` per row), `--tsv` the same rows.
+
 ## [3.14.1] — 2026-12-11
 
 ### Fixed

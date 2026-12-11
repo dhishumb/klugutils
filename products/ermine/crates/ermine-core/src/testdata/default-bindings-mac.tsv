@@ -1,0 +1,583 @@
+normal	<Escape>	clear-keychain ;; search ;; fullscreen --leave
+normal	o	cmd-set-text -s :open
+normal	go	cmd-set-text :open {url:pretty}
+normal	O	cmd-set-text -s :open -t
+normal	gO	cmd-set-text :open -t -r {url:pretty}
+normal	xo	cmd-set-text -s :open -b
+normal	xO	cmd-set-text :open -b -r {url:pretty}
+normal	xt	config-cycle tabs.show always never
+normal	xb	config-cycle panes.borders
+normal	xx	window-top-toggle
+normal	wo	cmd-set-text -s :open -w
+normal	wO	cmd-set-text :open -w {url:pretty}
+normal	/	cmd-set-text /
+normal	?	cmd-set-text ?
+normal	:	cmd-set-text :
+normal	ga	open -t
+normal	<Ctrl-T>	open -t
+normal	<Ctrl-N>	open -w
+normal	<Ctrl-Shift-N>	open -p
+normal	d	tab-close
+normal	<Ctrl-W>	tab-close
+normal	<Ctrl-Shift-W>	close
+normal	D	tab-close -o
+normal	co	tab-only
+normal	T	cmd-set-text -sr :tab-focus
+normal	gm	tab-move
+normal	gK	tab-move -
+normal	gJ	tab-move +
+normal	J	tab-next
+normal	<Ctrl-PgDown>	tab-next
+normal	K	tab-prev
+normal	<Ctrl-PgUp>	tab-prev
+normal	gC	tab-clone
+normal	r	reload
+normal	<F5>	reload
+normal	R	reload -f
+normal	<Ctrl-F5>	reload -f
+normal	H	back
+normal	<back>	back
+normal	th	back -t
+normal	wh	back -w
+normal	L	forward
+normal	<forward>	forward
+normal	tl	forward -t
+normal	wl	forward -w
+normal	<F11>	fullscreen
+normal	f	hint
+normal	F	hint all tab
+normal	wf	hint all window
+normal	;b	hint all tab-bg
+normal	;p	hint links pane
+normal	;f	hint all tab-fg
+normal	;h	hint all hover
+normal	;i	hint images
+normal	;I	hint images tab
+normal	;o	hint links fill :open {hint-url}
+normal	;O	hint links fill :open -t -r {hint-url}
+normal	;y	hint links yank
+normal	;Y	hint links yank-primary
+normal	;r	hint --rapid links tab-bg
+normal	;R	hint --rapid links window
+normal	;d	hint links download
+normal	;t	hint inputs
+normal	;c	hint text caret
+normal	gi	hint inputs --first
+normal	gI	focus-input
+normal	<Shift-Down>	link-select next
+normal	<Shift-Up>	link-select prev
+normal	<Shift-Right>	link-follow
+normal	<Shift-Left>	back
+normal	]f	frame-focus next
+normal	[f	frame-focus prev
+normal	gF	frame-focus main
+normal	h	scroll left
+normal	j	scroll down
+normal	k	scroll up
+normal	l	scroll right
+normal	u	undo
+normal	U	undo -w
+normal	<Ctrl-Shift-T>	undo
+normal	gg	scroll-to-perc 0
+normal	G	scroll-to-perc
+normal	n	search-next
+normal	N	search-prev
+normal	i	mode-enter insert
+normal	v	mode-enter caret
+normal	V	mode-enter caret ;; selection-toggle --line
+normal	`	mode-enter set_mark
+normal	'	mode-enter jump_mark
+normal	yy	yank
+normal	yY	yank -s
+normal	yt	yank title
+normal	yT	yank title -s
+normal	yd	yank domain
+normal	yD	yank domain -s
+normal	yp	yank pretty-url
+normal	yP	yank pretty-url -s
+normal	ym	yank inline [{title}]({url:yank})
+normal	yM	yank inline [{title}]({url:yank}) -s
+normal	pp	open -- {clipboard}
+normal	pP	open -- {primary}
+normal	Pp	open -t -- {clipboard}
+normal	PP	open -t -- {primary}
+normal	wp	open -w -- {clipboard}
+normal	wP	open -w -- {primary}
+normal	m	quickmark-save
+normal	b	cmd-set-text -s :quickmark-load
+normal	B	cmd-set-text -s :quickmark-load -t
+normal	wb	cmd-set-text -s :quickmark-load -w
+normal	M	bookmark-add
+normal	gM	bookmark-add --ask-folder
+normal	gb	cmd-set-text -s :bookmark-load
+normal	gB	cmd-set-text -s :bookmark-load -t
+normal	wB	cmd-set-text -s :bookmark-load -w
+normal	sf	save
+normal	ss	cmd-set-text -s :set
+normal	sl	cmd-set-text -s :set -t
+normal	sk	cmd-set-text -s :bind
+normal	-	zoom-out
+normal	+	zoom-in
+normal	=	zoom
+normal	[[	navigate prev
+normal	]]	navigate next
+normal	{{	navigate prev -t
+normal	}}	navigate next -t
+normal	gu	navigate up
+normal	gU	navigate up -t
+normal	<Ctrl-A>	navigate increment
+normal	<Ctrl-X>	navigate decrement
+normal	wi	devtools
+normal	wIh	devtools left
+normal	wIj	devtools bottom
+normal	wIk	devtools top
+normal	wIl	devtools right
+normal	wIw	devtools window
+normal	wIf	devtools-focus
+normal	gd	download
+normal	ad	download-cancel
+normal	cd	download-clear
+normal	gf	view-source
+normal	gt	cmd-set-text -s :tab-select
+normal	gn	cmd-set-text :tab-select name:
+normal	<Ctrl-Tab>	tab-focus last
+normal	<Ctrl-Shift-Tab>	nop
+normal	<Ctrl-^>	tab-focus last
+normal	<Ctrl-V>	mode-enter passthrough
+normal	<Ctrl-Q>	quit
+normal	<Space>?	keys
+normal	<F1>	keys
+normal	<Space>t	pane-zoom
+normal	<Space>f	pane-fullscreen
+normal	<Space>0	pane-reset
+normal	<Space>h	pane-focus left
+normal	<Space>l	pane-focus right
+normal	<Space>j	pane-focus down
+normal	<Space>k	pane-focus up
+normal	<Space>m	pane-focus master
+normal	<Space><Return>	pane-promote
+normal	<Space>,	pane-ratio -
+normal	<Space>.	pane-ratio +
+normal	<Space>i	pane-masters +
+normal	<Space>d	pane-masters -
+normal	<Space>b	bookmark-jump
+normal	<Ctrl-Shift-L>	password-fill
+normal	ZQ	quit
+normal	ZZ	quit --save
+normal	<Ctrl-F>	scroll-page 0 1
+normal	<Ctrl-B>	scroll-page 0 -1
+normal	<Ctrl-D>	scroll-page 0 0.5
+normal	<Ctrl-U>	scroll-page 0 -0.5
+normal	<Alt-1>	tab-focus 1
+normal	g0	tab-focus 1
+normal	g^	tab-focus 1
+normal	<Alt-2>	tab-focus 2
+normal	<Alt-3>	tab-focus 3
+normal	<Alt-4>	tab-focus 4
+normal	<Alt-5>	tab-focus 5
+normal	<Alt-6>	tab-focus 6
+normal	<Alt-7>	tab-focus 7
+normal	<Alt-8>	tab-focus 8
+normal	<Alt-9>	tab-focus -1
+normal	g$	tab-focus -1
+normal	<Ctrl-h>	home
+normal	<Ctrl-s>	stop
+normal	<Ctrl-Alt-p>	print
+normal	Ss	set
+normal	Sb	bookmark-list --jump
+normal	Sq	bookmark-list
+normal	Sh	history
+normal	<Return>	selection-follow
+normal	<Ctrl-Return>	selection-follow -t
+normal	.	cmd-repeat-last
+normal	<Ctrl-p>	tab-pin
+normal	<Alt-m>	tab-mute
+normal	gD	tab-give
+normal	q	macro-record
+normal	@	macro-run
+normal	tsh	config-cycle -p -t -u *://{url:host}/* content.javascript.enabled
+normal	tSh	config-cycle -p -u *://{url:host}/* content.javascript.enabled
+normal	tsH	config-cycle -p -t -u *://*.{url:host}/* content.javascript.enabled
+normal	tSH	config-cycle -p -u *://*.{url:host}/* content.javascript.enabled
+normal	tsu	config-cycle -p -t -u {url} content.javascript.enabled ;; reload
+normal	tSu	config-cycle -p -u {url} content.javascript.enabled ;; reload
+normal	tih	config-cycle -p -t -u *://{url:host}/* content.images ;; reload
+normal	tIh	config-cycle -p -u *://{url:host}/* content.images ;; reload
+normal	tiH	config-cycle -p -t -u *://*.{url:host}/* content.images ;; reload
+normal	tIH	config-cycle -p -u *://*.{url:host}/* content.images ;; reload
+normal	tiu	config-cycle -p -t -u {url} content.images ;; reload
+normal	tIu	config-cycle -p -u {url} content.images ;; reload
+normal	tch	config-cycle -p -t -u *://{url:host}/* content.cookies.accept
+normal	tCh	config-cycle -p -u *://{url:host}/* content.cookies.accept
+normal	tcH	config-cycle -p -t -u *://*.{url:host}/* content.cookies.accept
+normal	tCH	config-cycle -p -u *://*.{url:host}/* content.cookies.accept
+normal	tcu	config-cycle -p -t -u {url} content.cookies.accept
+normal	tCu	config-cycle -p -u {url} content.cookies.accept
+insert	<Ctrl-E>	edit-text
+insert	<Ctrl-Shift-L>	password-fill
+insert	<Shift-Ins>	insert-text -- {primary}
+insert	<Escape>	mode-leave
+insert	<Shift-Escape>	fake-key <Escape>
+hint	<Return>	hint-follow
+hint	<Ctrl-R>	hint --rapid links tab-bg
+hint	<Ctrl-F>	hint links
+hint	<Ctrl-B>	hint all tab-bg
+hint	<Escape>	mode-leave
+passthrough	<Shift-Escape>	mode-leave
+command	<Ctrl-P>	command-history-prev
+command	<Ctrl-N>	command-history-next
+command	<Up>	completion-item-focus --history prev
+command	<Down>	completion-item-focus --history next
+command	<Shift-Tab>	completion-item-focus prev
+command	<Tab>	completion-item-focus next
+command	<Ctrl-Tab>	completion-item-focus next-category
+command	<Ctrl-Shift-Tab>	completion-item-focus prev-category
+command	<PgDown>	completion-item-focus next-page
+command	<PgUp>	completion-item-focus prev-page
+command	<Ctrl-D>	completion-item-del
+command	<Shift-Delete>	completion-item-del
+command	<Ctrl-C>	completion-item-yank
+command	<Ctrl-Shift-C>	completion-item-yank --sel
+command	<Return>	command-accept
+command	<Ctrl-Return>	command-accept --rapid
+command	<Ctrl-B>	rl-backward-char
+command	<Ctrl-F>	rl-forward-char
+command	<Alt-B>	rl-backward-word
+command	<Alt-F>	rl-forward-word
+command	<Ctrl-A>	rl-beginning-of-line
+command	<Ctrl-E>	rl-end-of-line
+command	<Ctrl-U>	rl-unix-line-discard
+command	<Ctrl-K>	rl-kill-line
+command	<Alt-D>	rl-kill-word
+command	<Ctrl-W>	rl-rubout " "
+command	<Ctrl-Shift-W>	rl-filename-rubout
+command	<Alt-Backspace>	rl-backward-kill-word
+command	<Ctrl-Y>	rl-yank
+command	<Ctrl-?>	rl-delete-char
+command	<Ctrl-H>	rl-backward-delete-char
+command	<Escape>	mode-leave
+prompt	<Return>	prompt-accept
+prompt	<Ctrl-X>	prompt-open-download
+prompt	<Ctrl-P>	prompt-open-download --pdfjs
+prompt	<Shift-Tab>	prompt-item-focus prev
+prompt	<Up>	prompt-item-focus prev
+prompt	<Tab>	prompt-item-focus next
+prompt	<Down>	prompt-item-focus next
+prompt	<Alt-Y>	prompt-yank
+prompt	<Alt-Shift-Y>	prompt-yank --sel
+prompt	<Alt-E>	prompt-fileselect-external
+prompt	<Ctrl-B>	rl-backward-char
+prompt	<Ctrl-F>	rl-forward-char
+prompt	<Alt-B>	rl-backward-word
+prompt	<Alt-F>	rl-forward-word
+prompt	<Ctrl-A>	rl-beginning-of-line
+prompt	<Ctrl-E>	rl-end-of-line
+prompt	<Ctrl-U>	rl-unix-line-discard
+prompt	<Ctrl-K>	rl-kill-line
+prompt	<Alt-D>	rl-kill-word
+prompt	<Ctrl-W>	rl-rubout " "
+prompt	<Ctrl-Shift-W>	rl-filename-rubout
+prompt	<Alt-Backspace>	rl-backward-kill-word
+prompt	<Ctrl-?>	rl-delete-char
+prompt	<Ctrl-H>	rl-backward-delete-char
+prompt	<Ctrl-Y>	rl-yank
+prompt	<Escape>	mode-leave
+yesno	<Return>	prompt-accept
+yesno	y	prompt-accept yes
+yesno	n	prompt-accept no
+yesno	Y	prompt-accept --save yes
+yesno	N	prompt-accept --save no
+yesno	<Alt-Y>	prompt-yank
+yesno	<Alt-Shift-Y>	prompt-yank --sel
+yesno	<Escape>	mode-leave
+caret	v	selection-toggle
+caret	V	selection-toggle --line
+caret	<Space>	selection-toggle
+caret	<Ctrl-Space>	selection-drop
+caret	c	mode-enter normal
+caret	j	move-to-next-line
+caret	k	move-to-prev-line
+caret	l	move-to-next-char
+caret	h	move-to-prev-char
+caret	e	move-to-end-of-word
+caret	w	move-to-next-word
+caret	b	move-to-prev-word
+caret	o	selection-reverse
+caret	]	move-to-start-of-next-block
+caret	[	move-to-start-of-prev-block
+caret	}	move-to-end-of-next-block
+caret	{	move-to-end-of-prev-block
+caret	0	move-to-start-of-line
+caret	$	move-to-end-of-line
+caret	gg	move-to-start-of-document
+caret	G	move-to-end-of-document
+caret	Y	yank selection -s
+caret	y	yank selection
+caret	<Return>	yank selection
+caret	H	scroll left
+caret	J	scroll down
+caret	K	scroll up
+caret	L	scroll right
+caret	<Escape>	mode-leave
+caret	<Left>	move-to-prev-char
+caret	<Down>	move-to-next-line
+caret	<Up>	move-to-prev-line
+caret	<Right>	move-to-next-char
+caret	<Shift-Left>	selection-toggle --on ;; move-to-prev-char
+caret	<Shift-Down>	selection-toggle --on ;; move-to-next-line
+caret	<Shift-Up>	selection-toggle --on ;; move-to-prev-line
+caret	<Shift-Right>	selection-toggle --on ;; move-to-next-char
+caret	f	hint text caret
+caret	/	cmd-set-text /
+caret	?	cmd-set-text ?
+register	<Escape>	mode-leave
+normal	<Meta-d>	pane-new
+normal	<Alt-d>	pane-new
+normal	<Meta-p>n	pane-new
+normal	<Alt-p>n	pane-new
+normal	<Meta-Shift-p>	pane-new
+normal	<Alt-Shift-p>	pane-new
+normal	<Meta-p>s	pane-new
+normal	<Alt-p>s	pane-new
+normal	<Meta-p>d	pane-new
+normal	<Alt-p>d	pane-new
+normal	<Meta-w>	pane-close
+normal	<Alt-w>	pane-close
+normal	<Meta-p>x	pane-close
+normal	<Alt-p>x	pane-close
+normal	<Meta-h>	pane-focus left
+normal	<Alt-h>	pane-focus left
+normal	<Meta-j>	pane-focus down
+normal	<Alt-j>	pane-focus down
+normal	<Meta-k>	pane-focus up
+normal	<Alt-k>	pane-focus up
+normal	<Meta-l>	pane-focus right
+normal	<Alt-l>	pane-focus right
+normal	<Meta-Shift-Left>	pane-focus left
+normal	<Alt-Shift-Left>	pane-focus left
+normal	<Meta-Shift-Down>	pane-focus down
+normal	<Alt-Shift-Down>	pane-focus down
+normal	<Meta-Shift-Up>	pane-focus up
+normal	<Alt-Shift-Up>	pane-focus up
+normal	<Meta-Shift-Right>	pane-focus right
+normal	<Alt-Shift-Right>	pane-focus right
+normal	<Meta-n>	pane-focus next
+normal	<Alt-n>	pane-focus next
+normal	<Meta-Left>	pane-ratio -
+normal	<Alt-Left>	pane-ratio -
+normal	<Meta-Right>	pane-ratio +
+normal	<Alt-Right>	pane-ratio +
+normal	<Meta-z>	pane-zoom
+normal	<Alt-z>	pane-zoom
+normal	<Meta-p>z	pane-zoom
+normal	<Alt-p>z	pane-zoom
+normal	<Meta-p>f	pane-fullscreen
+normal	<Alt-p>f	pane-fullscreen
+normal	<Meta-p>0	pane-reset
+normal	<Alt-p>0	pane-reset
+normal	<Meta-Return>	pane-promote
+normal	<Alt-Return>	pane-promote
+normal	<Meta-p>p	pane-promote
+normal	<Alt-p>p	pane-promote
+normal	<Meta-p>=	pane-masters +
+normal	<Alt-p>=	pane-masters +
+normal	<Meta-p>-	pane-masters -
+normal	<Alt-p>-	pane-masters -
+normal	<Meta-p>b	pane-break
+normal	<Alt-p>b	pane-break
+normal	<Meta-p>m	pane-move
+normal	<Alt-p>m	pane-move
+normal	<Meta-p>M	tab-merge
+normal	<Alt-p>M	tab-merge
+normal	<Meta-p>t	pane-layout toggle
+normal	<Alt-p>t	pane-layout toggle
+normal	<Meta-r>	pane-rename
+normal	<Alt-r>	pane-rename
+normal	<Meta-p>c	pane-rename
+normal	<Alt-p>c	pane-rename
+normal	<Meta-t>n	open -t
+normal	<Alt-t>n	open -t
+normal	<Meta-t>x	tab-close
+normal	<Alt-t>x	tab-close
+normal	<Meta-x>	tab-close
+normal	<Alt-x>	tab-close
+normal	<Meta-t>h	tab-prev
+normal	<Alt-t>h	tab-prev
+normal	<Meta-t>l	tab-next
+normal	<Alt-t>l	tab-next
+normal	<Meta-[>	tab-prev
+normal	<Alt-[>	tab-prev
+normal	<Meta-]>	tab-next
+normal	<Alt-]>	tab-next
+normal	<Meta-t>r	tab-rename
+normal	<Alt-t>r	tab-rename
+normal	<Meta-t>H	tab-move -
+normal	<Alt-t>H	tab-move -
+normal	<Meta-t>L	tab-move +
+normal	<Alt-t>L	tab-move +
+normal	<Meta-t>1	tab-focus 1
+normal	<Alt-t>1	tab-focus 1
+normal	<Meta-t>2	tab-focus 2
+normal	<Alt-t>2	tab-focus 2
+normal	<Meta-t>3	tab-focus 3
+normal	<Alt-t>3	tab-focus 3
+normal	<Meta-t>4	tab-focus 4
+normal	<Alt-t>4	tab-focus 4
+normal	<Meta-t>5	tab-focus 5
+normal	<Alt-t>5	tab-focus 5
+normal	<Meta-t>6	tab-focus 6
+normal	<Alt-t>6	tab-focus 6
+normal	<Meta-t>7	tab-focus 7
+normal	<Alt-t>7	tab-focus 7
+normal	<Meta-t>8	tab-focus 8
+normal	<Alt-t>8	tab-focus 8
+normal	<Meta-t>9	tab-focus -1
+normal	<Alt-t>9	tab-focus -1
+normal	<Meta-1>	tab-focus 1
+normal	<Alt-1>	tab-focus 1
+normal	<Meta-2>	tab-focus 2
+normal	<Alt-2>	tab-focus 2
+normal	<Meta-3>	tab-focus 3
+normal	<Alt-3>	tab-focus 3
+normal	<Meta-4>	tab-focus 4
+normal	<Alt-4>	tab-focus 4
+normal	<Meta-5>	tab-focus 5
+normal	<Alt-5>	tab-focus 5
+normal	<Meta-6>	tab-focus 6
+normal	<Alt-6>	tab-focus 6
+normal	<Meta-7>	tab-focus 7
+normal	<Alt-7>	tab-focus 7
+normal	<Meta-8>	tab-focus 8
+normal	<Alt-8>	tab-focus 8
+normal	<Meta-9>	tab-focus -1
+normal	<Alt-9>	tab-focus -1
+normal	<Meta-?>	keys
+normal	<Alt-?>	keys
+normal	<Meta-/>	keys
+normal	<Alt-/>	keys
+normal	<Meta-:>	cmd-set-text :
+normal	<Alt-:>	cmd-set-text :
+normal	<Meta-,>	config-edit
+normal	<Alt-,>	config-edit
+normal	<Meta-f>	cmd-set-text /
+normal	<Alt-f>	cmd-set-text /
+normal	<Meta-g>	search-next
+normal	<Alt-g>	search-next
+normal	<Meta-Shift-g>	search-prev
+normal	<Alt-Shift-g>	search-prev
+insert	<Meta-d>	pane-new
+insert	<Meta-p>n	pane-new
+insert	<Meta-Shift-p>	pane-new
+insert	<Meta-p>s	pane-new
+insert	<Meta-p>d	pane-new
+insert	<Meta-w>	pane-close
+insert	<Meta-p>x	pane-close
+insert	<Meta-h>	pane-focus left
+insert	<Meta-j>	pane-focus down
+insert	<Meta-k>	pane-focus up
+insert	<Meta-l>	pane-focus right
+insert	<Meta-n>	pane-focus next
+insert	<Meta-p>z	pane-zoom
+insert	<Meta-p>f	pane-fullscreen
+insert	<Meta-p>0	pane-reset
+insert	<Meta-p>p	pane-promote
+insert	<Meta-p>=	pane-masters +
+insert	<Meta-p>-	pane-masters -
+insert	<Meta-p>b	pane-break
+insert	<Meta-p>m	pane-move
+insert	<Meta-p>M	tab-merge
+insert	<Meta-p>t	pane-layout toggle
+insert	<Meta-r>	pane-rename
+insert	<Meta-p>c	pane-rename
+insert	<Meta-t>n	open -t
+insert	<Meta-t>x	tab-close
+insert	<Meta-t>h	tab-prev
+insert	<Meta-t>l	tab-next
+insert	<Meta-[>	tab-prev
+insert	<Meta-]>	tab-next
+insert	<Meta-t>r	tab-rename
+insert	<Meta-t>H	tab-move -
+insert	<Meta-t>L	tab-move +
+insert	<Meta-t>1	tab-focus 1
+insert	<Meta-t>2	tab-focus 2
+insert	<Meta-t>3	tab-focus 3
+insert	<Meta-t>4	tab-focus 4
+insert	<Meta-t>5	tab-focus 5
+insert	<Meta-t>6	tab-focus 6
+insert	<Meta-t>7	tab-focus 7
+insert	<Meta-t>8	tab-focus 8
+insert	<Meta-t>9	tab-focus -1
+insert	<Meta-1>	tab-focus 1
+insert	<Meta-2>	tab-focus 2
+insert	<Meta-3>	tab-focus 3
+insert	<Meta-4>	tab-focus 4
+insert	<Meta-5>	tab-focus 5
+insert	<Meta-6>	tab-focus 6
+insert	<Meta-7>	tab-focus 7
+insert	<Meta-8>	tab-focus 8
+insert	<Meta-9>	tab-focus -1
+insert	<Meta-?>	keys
+insert	<Meta-/>	keys
+insert	<Meta-:>	cmd-set-text :
+insert	<Meta-,>	config-edit
+insert	<Meta-f>	cmd-set-text /
+insert	<Meta-g>	search-next
+insert	<Meta-Shift-g>	search-prev
+passthrough	<Meta-d>	pane-new
+passthrough	<Meta-p>n	pane-new
+passthrough	<Meta-Shift-p>	pane-new
+passthrough	<Meta-p>s	pane-new
+passthrough	<Meta-p>d	pane-new
+passthrough	<Meta-w>	pane-close
+passthrough	<Meta-p>x	pane-close
+passthrough	<Meta-h>	pane-focus left
+passthrough	<Meta-j>	pane-focus down
+passthrough	<Meta-k>	pane-focus up
+passthrough	<Meta-l>	pane-focus right
+passthrough	<Meta-n>	pane-focus next
+passthrough	<Meta-p>z	pane-zoom
+passthrough	<Meta-p>f	pane-fullscreen
+passthrough	<Meta-p>0	pane-reset
+passthrough	<Meta-p>p	pane-promote
+passthrough	<Meta-p>=	pane-masters +
+passthrough	<Meta-p>-	pane-masters -
+passthrough	<Meta-p>b	pane-break
+passthrough	<Meta-p>m	pane-move
+passthrough	<Meta-p>M	tab-merge
+passthrough	<Meta-p>t	pane-layout toggle
+passthrough	<Meta-r>	pane-rename
+passthrough	<Meta-p>c	pane-rename
+passthrough	<Meta-t>n	open -t
+passthrough	<Meta-t>x	tab-close
+passthrough	<Meta-t>h	tab-prev
+passthrough	<Meta-t>l	tab-next
+passthrough	<Meta-[>	tab-prev
+passthrough	<Meta-]>	tab-next
+passthrough	<Meta-t>r	tab-rename
+passthrough	<Meta-t>H	tab-move -
+passthrough	<Meta-t>L	tab-move +
+passthrough	<Meta-t>1	tab-focus 1
+passthrough	<Meta-t>2	tab-focus 2
+passthrough	<Meta-t>3	tab-focus 3
+passthrough	<Meta-t>4	tab-focus 4
+passthrough	<Meta-t>5	tab-focus 5
+passthrough	<Meta-t>6	tab-focus 6
+passthrough	<Meta-t>7	tab-focus 7
+passthrough	<Meta-t>8	tab-focus 8
+passthrough	<Meta-t>9	tab-focus -1
+passthrough	<Meta-1>	tab-focus 1
+passthrough	<Meta-2>	tab-focus 2
+passthrough	<Meta-3>	tab-focus 3
+passthrough	<Meta-4>	tab-focus 4
+passthrough	<Meta-5>	tab-focus 5
+passthrough	<Meta-6>	tab-focus 6
+passthrough	<Meta-7>	tab-focus 7
+passthrough	<Meta-8>	tab-focus 8
+passthrough	<Meta-9>	tab-focus -1
+passthrough	<Meta-?>	keys
+passthrough	<Meta-/>	keys
+passthrough	<Meta-:>	cmd-set-text :
+passthrough	<Meta-,>	config-edit
+passthrough	<Meta-f>	cmd-set-text /
+passthrough	<Meta-g>	search-next
+passthrough	<Meta-Shift-g>	search-prev

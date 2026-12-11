@@ -6,11 +6,16 @@
 //! cannot drift from them; the completion menu (`completion.rs`) shows it as categories
 //! and runs a row's key on Enter, and `ermine://help` shows its plain-text picture.
 
-use klug_help::{Common, Help, Row, Section};
+use klug_help::{Common, Help, Row, Section, Topic};
+/// The drill-down's state and Esc's answer, for the shell's `:keys` view.
+pub use klug_help::{Escape, HelpNav};
 
 use crate::command::CommandRegistry;
 use crate::completion::{Category, Item};
+use crate::config::Config;
 use crate::keys::KeySequence;
+use crate::keytopics;
+use std::collections::BTreeMap;
 
 /// Widest key text a row's first line takes before the rest of its keys go on a second
 /// row with the same text.
@@ -27,9 +32,14 @@ pub struct KeyHelp {
 /// `cmd+shift+p` (`super+shift+p` off macOS), `<Ctrl-Alt-t>3` is `ctrl+alt+t 3`, `gg` stays
 /// `gg`. A key that does not parse is shown as written.
 pub fn shown_key(keys: &str, mac: bool) -> String {
-    let Ok(seq) = KeySequence::parse(keys) else {
-        return keys.to_string();
-    };
+    match KeySequence::parse(keys) {
+        Ok(seq) => shown_seq(&seq, mac),
+        Err(_) => keys.to_string(),
+    }
+}
+
+/// A parsed key sequence in the shared notation ([`shown_key`]).
+pub fn shown_seq(seq: &KeySequence, mac: bool) -> String {
     let mut out = String::new();
     let mut last_named = false;
     for (i, k) in seq.iter().enumerate() {
@@ -144,7 +154,7 @@ fn pack(keys: &[String], mac: bool) -> Vec<String> {
 /// A flag's or a command's description as a short clause: its first sentence, without the
 /// full stop, starting in lower case (`Open in a new tab.` is `open in a new tab`; `URL`
 /// stays).
-fn clause(desc: &str) -> String {
+pub(crate) fn clause(desc: &str) -> String {
     let first = match desc.find(". ") {
         Some(i) => &desc[..i],
         None => desc.lines().next().unwrap_or(""),
@@ -302,9 +312,92 @@ fn typed_what(slot: u8) -> String {
     }
 }
 
+/// How a piece of the `:keys` topic strip is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripStyle {
+    /// The topic shown below.
+    Selected,
+    Topic,
+    /// A topic with no hits for the filter typed.
+    Empty,
+    Dim,
+}
+
+/// The strip above the `:keys` list: the topics with their counts (`Here: caret 31  Type 4
+/// Shared 12  tabs 30 ...`), the selected one marked, as many as fit in `width` cells
+/// around it (`…` where some are left out), then how to switch (`←/→ topic`).
+pub fn topic_strip(
+    topics: &[Topic],
+    selected: Option<usize>,
+    width: usize,
+) -> Vec<(String, StripStyle)> {
+    const SEP: &str = "  ";
+    const TAIL: &str = "←/→ Tab topic";
+    let cells = |s: &str| s.chars().count();
+    let texts: Vec<String> = topics
+        .iter()
+        .map(|t| format!("{} {}", t.title, t.count))
+        .collect();
+    let n = texts.len();
+    let mut out: Vec<(String, StripStyle)> = Vec::new();
+    if n == 0 {
+        return out;
+    }
+    let budget = width.saturating_sub(cells(TAIL) + SEP.len());
+    // The run [a, b] around the selected topic, with `… ` / ` …` where it is cut.
+    let width_of = |a: usize, b: usize| {
+        let body: usize = (a..=b).map(|i| cells(&texts[i])).sum::<usize>() + SEP.len() * (b - a);
+        body + if a > 0 { 2 } else { 0 } + if b + 1 < n { 2 } else { 0 }
+    };
+    let sel = selected.unwrap_or(0).min(n - 1);
+    let (mut a, mut b) = (sel, sel);
+    loop {
+        let mut grew = false;
+        if b + 1 < n && width_of(a, b + 1) <= budget {
+            b += 1;
+            grew = true;
+        }
+        if a > 0 && width_of(a - 1, b) <= budget {
+            a -= 1;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    if a > 0 {
+        out.push(("… ".into(), StripStyle::Dim));
+    }
+    for i in a..=b {
+        if i > a {
+            out.push((SEP.into(), StripStyle::Dim));
+        }
+        let style = if Some(i) == selected {
+            StripStyle::Selected
+        } else if topics[i].count == 0 {
+            StripStyle::Empty
+        } else {
+            StripStyle::Topic
+        };
+        out.push((texts[i].clone(), style));
+    }
+    if b + 1 < n {
+        out.push((" …".into(), StripStyle::Dim));
+    }
+    let used: usize = out.iter().map(|(s, _)| cells(s)).sum();
+    if used + SEP.len() + cells(TAIL) <= width {
+        out.push((" ".repeat(width - used - cells(TAIL)), StripStyle::Dim));
+        out.push((TAIL.into(), StripStyle::Dim));
+    }
+    out
+}
+
 impl KeyHelp {
     /// The help for `bindings` (`(mode, keys, command)`, as `Sources::bindings`), with
-    /// descriptions from `registry`; `mac` names Meta `cmd`, else `super`.
+    /// descriptions from `registry`; `mac` names Meta `cmd`, else `super`. Ermine's own
+    /// keys are grouped by topic (`crate::keytopics`): what they do in normal mode, the
+    /// mode's own topic for the keys of caret mode, the command line, a prompt. An unbound
+    /// key (an empty command) is not listed.
     pub fn build(
         bindings: &[(String, String, String)],
         registry: &CommandRegistry,
@@ -319,6 +412,9 @@ impl KeyHelp {
         let mut entries: Vec<Entry> = Vec::new();
         let mut keys: Vec<(String, String)> = Vec::new();
         for (mode, key, command) in bindings {
+            if command.trim().is_empty() {
+                continue;
+            }
             let shown = shown_key(key, mac);
             if !keys.iter().any(|(s, k)| *s == shown && k == key) {
                 keys.push((shown.clone(), key.clone()));
@@ -347,8 +443,8 @@ impl KeyHelp {
         // with its place in the wording.
         type Ordered = Vec<(u8, String)>;
         let mut shared: Vec<(Common, &str, Ordered)> = Vec::new();
-        // The rest: one row per command line within each set of modes.
-        let mut product: Vec<(Vec<&str>, &str, Vec<String>)> = Vec::new();
+        // The rest: one row per command line within each topic.
+        let mut product: Vec<(&'static str, &str, Vec<String>)> = Vec::new();
         for e in &entries {
             match place(e.command, &e.shown) {
                 Place::Type(slot) => match typed.iter_mut().find(|t| t.0 == slot) {
@@ -362,12 +458,24 @@ impl KeyHelp {
                     }
                 }
                 Place::Product => {
-                    match product
-                        .iter_mut()
-                        .find(|p| p.0 == e.modes && p.1 == e.command)
-                    {
-                        Some(p) => p.2.push(e.shown.clone()),
-                        None => product.push((e.modes.clone(), e.command, vec![e.shown.clone()])),
+                    // A key bound to one command in several modes may be in several
+                    // topics: `Esc` leaves caret mode and a prompt.
+                    let mut topics: Vec<&'static str> = Vec::new();
+                    for m in &e.modes {
+                        let t = keytopics::topic(m, e.command);
+                        if !topics.contains(&t) {
+                            topics.push(t);
+                        }
+                    }
+                    for t in topics {
+                        match product.iter_mut().find(|p| p.0 == t && p.1 == e.command) {
+                            Some(p) => {
+                                if !p.2.contains(&e.shown) {
+                                    p.2.push(e.shown.clone());
+                                }
+                            }
+                            None => product.push((t, e.command, vec![e.shown.clone()])),
+                        }
                     }
                 }
             }
@@ -401,27 +509,75 @@ impl KeyHelp {
             }
         }
 
-        // A mode's own keys, then those it shares with more modes (normal; normal, insert;
-        // normal, insert, passthrough; insert; ...), modes in binding order.
-        let mut mode_order: Vec<&str> = Vec::new();
-        for (mode, _, _) in bindings {
-            if !mode_order.contains(&mode.as_str()) {
-                mode_order.push(mode);
-            }
-        }
-        product.sort_by_key(|p| {
-            let first =
-                p.0.first()
-                    .and_then(|m| mode_order.iter().position(|o| o == m));
-            (first, p.0.len())
-        });
-        for (modes, command, shown) in &product {
-            let what = short_desc(registry, command);
+        // Topics in `keytopics::TOPICS` order; within one, commands in binding order.
+        product.sort_by_key(|p| keytopics::topic_rank(p.0));
+        for (topic, command, shown) in &product {
+            // The hint's plain word first, so `:keys tab bar` finds what the hint says.
+            let what = if keytopics::has_word(command) {
+                format!(
+                    "{} — {}",
+                    keytopics::word(registry, command),
+                    short_desc(registry, command)
+                )
+            } else {
+                short_desc(registry, command)
+            };
             for keys in pack(shown, mac) {
-                help.product(&modes.join(", "), &keys, &what);
+                help.product(topic, &keys, &what);
             }
         }
         KeyHelp { help, keys }
+    }
+
+    /// The topic `:keys` opens on from `mode` (`Here: caret`): the mode's own topic when
+    /// it has keys there; `None` from normal mode, whose keys span every topic (the list
+    /// then opens on the first, Type).
+    pub fn here(&self, mode: &str) -> Option<&'static str> {
+        let t = keytopics::mode_topic(mode)?;
+        (!self.help.topic_rows(t).is_empty()).then_some(t)
+    }
+
+    /// The items of one help row: one per key it stands for, whose text is the key as
+    /// bound (so Enter runs it) and whose third column is the key as the help shows it.
+    fn items(&self, row: &Row, keep: impl Fn(&str) -> bool) -> Vec<Item> {
+        klug_help::expand_keys(&row.keys)
+            .iter()
+            .flat_map(|shown| {
+                self.keys
+                    .iter()
+                    .filter(move |(s, _)| s == shown)
+                    .map(move |(_, key)| (shown, key))
+            })
+            .filter(|(_, key)| keep(key))
+            .map(|(shown, key)| Item {
+                text: key.clone(),
+                desc: row.what.clone(),
+                extra: shown.clone(),
+            })
+            .collect()
+    }
+
+    /// The `:keys` menu as the drill-down shows it ([`HelpNav`]): the selected topic's
+    /// keys under its title (`Here: caret`, `tabs`), or, while a filter is typed, the hits
+    /// of every topic, a category per topic.
+    pub fn nav_categories(&self, nav: &HelpNav) -> Vec<Category> {
+        let v = nav.visible(&self.help);
+        let mut out: Vec<Category> = Vec::new();
+        for hit in &v.rows {
+            let name = match v.topic {
+                Some(i) => v.topics[i].title.clone(),
+                None => hit.topic.clone(),
+            };
+            let items = self.items(hit.row, |_| true);
+            if items.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(c) if c.name == name => c.items.extend(items),
+                _ => out.push(Category { name, items }),
+            }
+        }
+        out
     }
 
     /// The `:keys` menu for `query`: a category per section (and per mode within Ermine's
@@ -435,23 +591,9 @@ impl KeyHelp {
         let mut out: Vec<Category> = Vec::new();
         for row in self.help.rows() {
             let whole = kept_rows.contains(&row);
-            let items: Vec<Item> = klug_help::expand_keys(&row.keys)
-                .iter()
-                .flat_map(|shown| {
-                    self.keys
-                        .iter()
-                        .filter(move |(s, _)| s == shown)
-                        .map(move |(_, key)| (shown, key))
-                })
-                .filter(|(_, key)| {
-                    whole || (!query.trim().is_empty() && klug_help::matches(key, query))
-                })
-                .map(|(shown, key)| Item {
-                    text: key.clone(),
-                    desc: row.what.clone(),
-                    extra: shown.clone(),
-                })
-                .collect();
+            let items = self.items(row, |key| {
+                whole || (!query.trim().is_empty() && klug_help::matches(key, query))
+            });
             if items.is_empty() {
                 continue;
             }
@@ -467,6 +609,83 @@ impl KeyHelp {
         out
     }
 }
+
+/// The bindings in effect for `config` as the key parser gets them (`InputConfig`: this
+/// platform's defaults, then `bindings.commands` of every layer; an empty or `null`
+/// command unbinds), as `(mode, keys, command)`: modes in the defaults' order, keys sorted
+/// within a mode, the way the shell's `:keys` list reads them.
+pub fn effective_bindings(config: &Config, mac: bool) -> Vec<(String, String, String)> {
+    let mut modes: Vec<(String, BTreeMap<KeySequence, String>)> = Vec::new();
+    let mut put = |mode: &str, seq: KeySequence, command: &str| {
+        let i = match modes.iter().position(|(m, _)| m == mode) {
+            Some(i) => i,
+            None => {
+                modes.push((mode.to_string(), BTreeMap::new()));
+                modes.len() - 1
+            }
+        };
+        if command.trim().is_empty() {
+            modes[i].1.remove(&seq);
+        } else {
+            modes[i].1.insert(seq, command.to_string());
+        }
+    };
+    for (mode, keys, command) in crate::defaults::default_bindings(mac) {
+        if let Ok(seq) = KeySequence::parse(&keys) {
+            put(mode, seq, command);
+        }
+    }
+    for (mode, keys, command) in config.user_bindings() {
+        if let Ok(seq) = KeySequence::parse(&keys) {
+            put(&mode, seq, &command);
+        }
+    }
+    modes
+        .into_iter()
+        .flat_map(|(m, b)| {
+            b.into_iter()
+                .map(move |(k, c)| (m.clone(), k.to_string(), c))
+        })
+        .collect()
+}
+
+/// `ermine keys [--json|--tsv] [QUERY...]`: the key help of `bindings` (the rows whose
+/// words hold every word of the query) as plain text, JSON (`Help::to_json`, schema 1) or
+/// TSV. `Err` with the usage for an unknown option.
+pub fn keys_command(
+    args: &[String],
+    bindings: &[(String, String, String)],
+    registry: &CommandRegistry,
+    mac: bool,
+) -> Result<String, String> {
+    let mut format = "text";
+    let mut words: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => format = "json",
+            "--tsv" => format = "tsv",
+            "-h" | "--help" => return Err(KEYS_USAGE.to_string()),
+            o if o.starts_with('-') && o.len() > 1 => {
+                return Err(format!("ermine keys: unknown option {o}\n{KEYS_USAGE}"));
+            }
+            w => words.push(w),
+        }
+    }
+    let help = KeyHelp::build(bindings, registry, mac)
+        .help
+        .filter(&words.join(" "));
+    Ok(match format {
+        "json" => format!("{}\n", help.to_json("ermine")),
+        "tsv" => help.to_tsv(),
+        _ => help.render(100),
+    })
+}
+
+/// What `ermine keys --help` prints.
+pub const KEYS_USAGE: &str = "usage: ermine keys [--json|--tsv] [QUERY...]\n\n\
+    Every key in effect (the defaults and config.toml / autoconfig.toml's bindings) by\n\
+    topic, as `:keys` lists them; QUERY keeps the rows holding every word. Reads only the\n\
+    config files: no browser starts and nothing is written.";
 
 #[cfg(test)]
 mod tests {
@@ -649,7 +868,9 @@ mod tests {
         let filtered = h.help.filter("pane").render(100);
         assert!(full.starts_with("Type\n  :, "), "{full}");
         assert!(full.contains("\nShared keys (leader: Space)\n"));
-        assert!(full.contains("\nErmine keys\n  normal\n"));
+        // Ermine's own keys come under topic headings, in `keytopics::TOPICS` order.
+        assert!(full.contains("\nErmine keys\n  tabs\n"), "{full}");
+        assert!(full.contains("\n  window/view\n"));
         assert!(full.lines().all(|l| l.chars().count() <= 100));
         assert!(filtered.lines().count() < full.lines().count());
         if let Ok(dir) = std::env::var("KLUG_HELP_PICTURES") {
@@ -658,6 +879,202 @@ mod tests {
             std::fs::write(dir.join("ermine.txt"), &full).unwrap();
             std::fs::write(dir.join("ermine-filtered.txt"), &filtered).unwrap();
             std::fs::write(dir.join("ermine-linux.txt"), help(false).help.render(100)).unwrap();
+            // The `:keys` view as the menu draws it: the strip, then category and rows.
+            let mut view = String::new();
+            for (mode, filter) in [("caret", ""), ("normal", ""), ("normal", "tab bar")] {
+                let mut nav = HelpNav::new(h.here(mode));
+                nav.type_str(filter);
+                let vis = nav.visible(&h.help);
+                let strip: String = topic_strip(&vis.topics, vis.topic, 120)
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect();
+                view.push_str(&format!(
+                    "--- :keys from {mode}, typed {filter:?}\n{strip}\n"
+                ));
+                for c in h.nav_categories(&nav) {
+                    view.push_str(&format!("{}\n", c.name));
+                    for i in c.items.iter().take(8) {
+                        view.push_str(&format!("  {:<12} {:<60} {}\n", i.text, i.desc, i.extra));
+                    }
+                    if c.items.len() > 8 {
+                        view.push_str(&format!("  ... {} more\n", c.items.len() - 8));
+                    }
+                }
+            }
+            std::fs::write(dir.join("ermine-keys-view.txt"), view).unwrap();
+        }
+    }
+
+    /// Every row of Ermine's own keys is under a topic of the table, in its order, and
+    /// no topic is `other` with the defaults.
+    #[test]
+    fn product_rows_are_grouped_by_topic() {
+        for mac in [true, false] {
+            let h = help(mac);
+            let topics = h.help.topics(None);
+            let names: Vec<&str> = topics.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(&names[..2], &["Type", "Shared"]);
+            let ranks: Vec<usize> = names[2..]
+                .iter()
+                .map(|n| keytopics::topic_rank(n))
+                .collect();
+            assert!(ranks.windows(2).all(|w| w[0] < w[1]), "{names:?}");
+            assert!(!names.contains(&keytopics::TOPIC_OTHER), "{names:?}");
+            for t in [
+                "tabs",
+                "panes",
+                "hints",
+                "window/view",
+                "caret",
+                "command line",
+                "prompt",
+            ] {
+                assert!(names.contains(&t), "{t} missing: {names:?}");
+            }
+        }
+    }
+
+    /// `:keys` opens on Here for a mode of its own, on Type from normal mode; Tab moves
+    /// between topics, typing filters across them (hits named by topic), Esc clears then
+    /// closes.
+    #[test]
+    fn the_keys_drill_down() {
+        let h = help(true);
+        assert_eq!(h.here("caret"), Some("caret"));
+        assert_eq!(h.here("insert"), Some("insert"));
+        assert_eq!(h.here("command"), Some("command line"));
+        assert_eq!(h.here("normal"), None);
+        let mut nav = HelpNav::new(h.here("caret"));
+        let cats = h.nav_categories(&nav);
+        assert_eq!(cats.len(), 1);
+        assert!(
+            cats[0].name.starts_with("Here: caret"),
+            "{:?}",
+            cats[0].name
+        );
+        assert!(cats[0].items.iter().any(|i| i.text == "v"));
+        nav.next_topic(&h.help);
+        assert_eq!(h.nav_categories(&nav)[0].name, "Type");
+        nav.prev_topic(&h.help);
+        nav.prev_topic(&h.help);
+        let last = h.help.topics(Some("caret")).last().unwrap().title.clone();
+        assert_eq!(h.nav_categories(&nav)[0].name, last, "wraps");
+        nav.type_str("tab bar");
+        let hits = h.nav_categories(&nav);
+        assert!(hits.iter().any(|c| c.name == "window/view"), "{hits:?}");
+        assert!(
+            hits.iter().flat_map(|c| &c.items).any(|i| i.text == "xt"),
+            "{hits:?}"
+        );
+        assert_eq!(nav.clear_or_close(), klug_help::Escape::Cleared);
+        assert_eq!(nav.clear_or_close(), klug_help::Escape::Closed);
+        // From normal mode: Type first.
+        let nav = HelpNav::new(h.here("normal"));
+        assert_eq!(h.nav_categories(&nav)[0].name, "Type");
+    }
+
+    #[test]
+    fn topic_strip_fits_and_shows_the_selection() {
+        let h = help(true);
+        let topics = h.help.topics(Some("caret"));
+        for width in [40, 60, 80, 120, 200] {
+            for sel in [Some(0), Some(5), Some(topics.len() - 1), None] {
+                let segs = topic_strip(&topics, sel, width);
+                let text: String = segs.iter().map(|(s, _)| s.as_str()).collect();
+                assert!(text.chars().count() <= width, "{width}: {text}");
+                if let Some(i) = sel {
+                    let want = format!("{} {}", topics[i].title, topics[i].count);
+                    assert!(
+                        segs.iter()
+                            .any(|(s, st)| *s == want && *st == StripStyle::Selected),
+                        "{width} {sel:?}: {text}"
+                    );
+                }
+            }
+        }
+        let segs = topic_strip(&topics, Some(0), 200);
+        let text: String = segs.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(text.starts_with("Here: caret "), "{text}");
+        assert!(text.ends_with("←/→ Tab topic"), "{text}");
+    }
+
+    /// A user's key replaces the default in its topic; a command no table names is under
+    /// `other`; an unbound key is gone.
+    #[test]
+    fn user_binds_land_in_their_topic() {
+        let mut cfg = Config::new();
+        cfg.load_toml(
+            "[bindings.normal]\n\
+             \",p\" = \"tab-pin\"\n\
+             \",m\" = \"spawn mpv {url}\"\n\
+             \"xt\" = \"null\"\n\
+             \"xT\" = \"config-cycle tabs.show always never\"\n",
+            crate::config::Scope::File,
+        )
+        .unwrap();
+        let b = effective_bindings(&cfg, true);
+        assert!(!b.iter().any(|(m, k, _)| m == "normal" && k == "xt"));
+        let h = KeyHelp::build(&b, &builtin_commands(), true);
+        let view = h.help.topic_rows("window/view");
+        let toggle = view
+            .iter()
+            .find(|r| r.what.starts_with("tab bar — config-cycle tabs.show"))
+            .unwrap();
+        assert_eq!(toggle.keys, "xT");
+        assert!(
+            h.help
+                .topic_rows("tabs")
+                .iter()
+                .any(|r| r.keys.contains(",p"))
+        );
+        let other = h.help.topic_rows(keytopics::TOPIC_OTHER);
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert_eq!(other[0].keys, ",m");
+        assert!(!h.help.covers("xt"));
+    }
+
+    /// `ermine keys --json`: parses, schema 1, a row per help row, and the rows' keys are
+    /// exactly the bindings in effect.
+    #[test]
+    fn keys_json_is_the_effective_keymap() {
+        let reg = builtin_commands();
+        let mut cfg = Config::new();
+        cfg.load_toml(
+            "[bindings.normal]\n\",p\" = \"tab-pin\"\n\"xt\" = \"null\"\n",
+            crate::config::Scope::File,
+        )
+        .unwrap();
+        for mac in [true, false] {
+            let b = effective_bindings(&cfg, mac);
+            let text = keys_command(&["--json".into()], &b, &reg, mac).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["schema"], 1);
+            assert_eq!(v["product"], "ermine");
+            let rows = v["keys"].as_array().unwrap();
+            let h = KeyHelp::build(&b, &reg, mac);
+            assert_eq!(rows.len(), h.help.rows().len());
+            let mut covered: Vec<String> = rows
+                .iter()
+                .flat_map(|r| klug_help::expand_keys(r["keys"].as_str().unwrap()))
+                .collect();
+            covered.sort();
+            covered.dedup();
+            let mut want: Vec<String> = b.iter().map(|(_, k, _)| shown_key(k, mac)).collect();
+            want.sort();
+            want.dedup();
+            // `:keys WORDS` is a Type row with no binding of its own.
+            covered.retain(|k| k != ":keys WORDS");
+            assert_eq!(covered, want);
+            for r in rows {
+                assert!(!r["topic"].as_str().unwrap().is_empty());
+            }
+            let tsv = keys_command(&["--tsv".into(), "tab".into()], &b, &reg, mac).unwrap();
+            assert!(tsv.starts_with("keys\twhat\ttopic\tsection\n"));
+            assert!(tsv.lines().count() > 3);
+            let text = keys_command(&[], &b, &reg, mac).unwrap();
+            assert!(text.starts_with("Type\n"));
+            assert!(keys_command(&["--nope".into()], &b, &reg, mac).is_err());
         }
     }
 }

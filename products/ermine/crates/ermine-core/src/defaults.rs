@@ -637,6 +637,31 @@ mod tests {
         if mac { alt(keys) } else { linux(keys) }
     }
 
+    /// Every key sequence maps to the command it mapped to when the key help moved to
+    /// topics (3.16): the table as `(mode, keys, command)` per platform, against
+    /// `testdata/default-bindings-{mac,linux}.tsv`. A deliberate change re-blesses it
+    /// with `ERMINE_BLESS_DOCS=1`.
+    #[test]
+    fn the_table_matches_its_snapshot() {
+        for (mac, name) in [(true, "mac"), (false, "linux")] {
+            let text: String = default_bindings(mac)
+                .iter()
+                .map(|(m, k, c)| format!("{m}\t{k}\t{c}\n"))
+                .collect();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("src/testdata/default-bindings-{name}.tsv"));
+            if std::env::var_os("ERMINE_BLESS_DOCS").is_some() {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &text).unwrap();
+            }
+            let want = std::fs::read_to_string(&path).unwrap();
+            for (i, (a, b)) in text.lines().zip(want.lines()).enumerate() {
+                assert_eq!(a, b, "{name} line {}", i + 1);
+            }
+            assert_eq!(text.lines().count(), want.lines().count(), "{name}");
+        }
+    }
+
     #[test]
     fn plyterm_keys_in_normal_mode_on_both_modifiers() {
         for mac in [true, false] {

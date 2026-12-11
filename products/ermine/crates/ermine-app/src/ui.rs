@@ -26,26 +26,33 @@ pub struct TabLabel {
 pub struct CompletionView {
     pub categories: Vec<(String, Vec<[String; 3]>)>,
     pub selected: Option<(usize, usize)>,
+    /// `:keys`: the topic strip drawn as the panel's first row (empty: none).
+    pub strip: Vec<(String, ermine_core::help::StripStyle)>,
     /// Logical pixels the panel takes above the statusbar.
     pub height: f32,
 }
 
-/// The keyhint sheet (qutebrowser's keyhint, plyterm's which-key layout): the keys that
-/// can follow the pending sequence, in columns filled top to bottom. It takes the
+/// The key hint (qutebrowser's keyhint, laid out as Ply's and Kludge's): one row of the
+/// keys that can follow the pending sequence, `ermine_core::keyhint::row`. It takes the
 /// completion panel's place above the statusbar.
 #[derive(Clone, Debug, Default)]
 pub struct KeyHintView {
-    /// The pending sequence (count included), the sheet's title.
-    pub title: String,
-    /// `(key, what it does)`.
-    pub rows: Vec<(String, String)>,
-    pub columns: usize,
+    /// The row's pieces, left to right, each drawn in its style's colour.
+    pub segs: Vec<(String, ermine_core::keyhint::Style)>,
+    /// How many pages the level has (the paging key turns them).
+    pub pages: usize,
     /// Logical pixels the panel takes above the statusbar.
     pub height: f32,
 }
 
-/// Width of one keyhint column, logical pixels.
-pub const KEYHINT_COL_W: f32 = 240.0;
+/// Width of one character of the chrome's monospace 12 px font, logical pixels (Hack's
+/// advance is 0.6 em; a little over, so a row never runs past the edge).
+pub const MONO_CHAR_W: f32 = 7.3;
+
+/// How many monospace cells a row of `width` logical pixels holds, margins taken off.
+pub fn text_cells(width: f32) -> usize {
+    (((width - 12.0) / MONO_CHAR_W).floor().max(0.0)) as usize
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadKind {
@@ -1165,7 +1172,28 @@ fn draw_completion(
                     flat.push((ci, Some(ri)));
                 }
             }
-            let visible = (view.height / COMPLETION_ROW_H).floor().max(1.0) as usize;
+            let mut visible = (view.height / COMPLETION_ROW_H).floor().max(1.0) as usize;
+            if !view.strip.is_empty() {
+                let (rect, _) = ui
+                    .allocate_exact_size(egui::vec2(width, COMPLETION_ROW_H), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, pal.category.bg);
+                let mut segs: Vec<(String, egui::Color32)> = Vec::new();
+                for (text, style) in &view.strip {
+                    let color = match style {
+                        ermine_core::help::StripStyle::Selected => selection.0.fg,
+                        ermine_core::help::StripStyle::Topic => pal.category.fg,
+                        ermine_core::help::StripStyle::Empty
+                        | ermine_core::help::StripStyle::Dim => pal.completion_fg[2],
+                    };
+                    segs.push((text.clone(), color));
+                }
+                let selected_bg = view
+                    .strip
+                    .iter()
+                    .position(|(_, s)| *s == ermine_core::help::StripStyle::Selected);
+                draw_segments(ui, rect, &segs, selected_bg.map(|i| (i, selection.0.bg)));
+                visible = visible.saturating_sub(1).max(1);
+            }
             let max_start = flat.len().saturating_sub(visible);
             let mut start = chrome.completion_scroll.min(max_start);
             if let Some(sel) = view.selected
@@ -1336,9 +1364,39 @@ fn draw_tabbar(
     });
 }
 
-/// The keyhint sheet: a title row with the pending keys, then `key  command` cells in
-/// columns, filled top to bottom (which-key's order), as many rows as the height allows.
+/// Coloured pieces of one monospace row, left to right from the row's left margin;
+/// `highlight` fills the piece at that index with a background.
+fn draw_segments(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    segs: &[(String, egui::Color32)],
+    highlight: Option<(usize, egui::Color32)>,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let font = egui::FontId::monospace(12.0);
+    let mut x = rect.left() + 6.0;
+    for (i, (text, color)) in segs.iter().enumerate() {
+        let galley = painter.layout_no_wrap(text.clone(), font.clone(), *color);
+        let w = galley.size().x;
+        if let Some((at, bg)) = highlight
+            && at == i
+        {
+            let r = egui::Rect::from_min_max(
+                egui::pos2(x - 3.0, rect.top() + 1.0),
+                egui::pos2(x + w + 3.0, rect.bottom() - 1.0),
+            );
+            painter.rect_filled(r, 2.0, bg);
+        }
+        let y = rect.center().y - galley.size().y / 2.0;
+        painter.galley(egui::pos2(x, y), galley, *color);
+        x += w;
+    }
+}
+
+/// The key hint: one row (`ermine_core::keyhint::row`), the title and the keys in the
+/// keyhint's accent, the words in its foreground, the page marker and tail dimmed.
 fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView, pal: &Palette) {
+    use ermine_core::keyhint::Style;
     egui::Panel::bottom("completion")
         .exact_size(view.height)
         .frame(
@@ -1348,61 +1406,22 @@ fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView, pal: &Palette) {
         )
         .show(ui, |ui| {
             let area = ui.max_rect();
-            let painter = ui.painter();
-            let header =
+            let rect =
                 egui::Rect::from_min_size(area.min, egui::vec2(area.width(), COMPLETION_ROW_H));
-            painter.rect_filled(header, 0.0, pal.category.bg);
-            painter.text(
-                header.left_center() + egui::vec2(6.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                &view.title,
-                egui::FontId::monospace(12.0),
-                pal.category.fg,
-            );
-            let columns = view.columns.max(1);
-            let lines = view.rows.len().div_ceil(columns).max(1);
-            // From the height the shell asked for (as the completion menu does): the panel's
-            // rect is a few pixels short of it.
-            let fit = ((view.height / COMPLETION_ROW_H).floor() as usize)
-                .saturating_sub(1)
-                .max(1);
-            let lines_drawn = lines.min(fit);
-            let col_w = area.width() / columns as f32;
-            // One key column width for the whole sheet, so the commands line up.
-            let key_chars = view
-                .rows
+            let segs: Vec<(String, egui::Color32)> = view
+                .segs
                 .iter()
-                .map(|r| r.0.chars().count())
-                .max()
-                .unwrap_or(1);
-            let key_w = key_chars as f32 * 7.4 + 12.0;
-            for (i, (key, desc)) in view.rows.iter().enumerate() {
-                let (col, line) = (i / lines, i % lines);
-                if line >= lines_drawn {
-                    continue;
-                }
-                let x = area.left() + col as f32 * col_w + 6.0;
-                let y = area.top() + COMPLETION_ROW_H * (line as f32 + 1.5);
-                let clip = egui::Rect::from_min_max(
-                    egui::pos2(x, y - COMPLETION_ROW_H / 2.0),
-                    egui::pos2(x + col_w - 10.0, y + COMPLETION_ROW_H / 2.0),
-                );
-                let p = painter.with_clip_rect(clip);
-                p.text(
-                    egui::pos2(x, y),
-                    egui::Align2::LEFT_CENTER,
-                    key,
-                    egui::FontId::monospace(12.0),
-                    pal.keyhint_suffix,
-                );
-                p.text(
-                    egui::pos2(x + key_w, y),
-                    egui::Align2::LEFT_CENTER,
-                    desc,
-                    egui::FontId::monospace(12.0),
-                    pal.keyhint.fg,
-                );
-            }
+                .map(|(text, style)| {
+                    let color = match style {
+                        Style::Title => pal.category.fg,
+                        Style::Key | Style::Group => pal.keyhint_suffix,
+                        Style::Word => pal.keyhint.fg,
+                        Style::Dim => pal.keyhint.fg.gamma_multiply(0.6),
+                    };
+                    (text.clone(), color)
+                })
+                .collect();
+            draw_segments(ui, rect, &segs, None);
         });
 }
 

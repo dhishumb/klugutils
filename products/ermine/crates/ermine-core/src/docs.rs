@@ -500,8 +500,60 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// `docs/reference/KEYS.md`: the default bindings per mode (`DEFAULT_BINDINGS`), then the
-/// pane and tab chords (`PANE_CHORDS`) with their macOS and Linux forms.
+/// A default binding as KEYS.md's topic tables list it: `(mode, keys, command line)`.
+type ModeBinding = (&'static str, &'static str, &'static str);
+
+/// KEYS.md's "By topic": every default binding under the topic `:keys` and `ermine keys`
+/// list it in (`keytopics::topic`), with the plain words the key hint shows.
+fn by_topic(out: &mut String) {
+    use crate::keytopics::{TOPICS, topic, word};
+    let registry = crate::commands::builtin_commands();
+    out.push_str(
+        "## By topic\n\n\
+         The same keys grouped as `:keys`, the key hint and `ermine keys` group them. In \
+         the browser, `:keys` opens on the topic of the mode you are in; Left/Right or \
+         Tab switch topics and typing searches all of them. `ermine keys [--json|--tsv] \
+         [QUERY]` prints the keys in effect, your bindings included, without starting the \
+         browser.\n\n",
+    );
+    let topics: Vec<(&str, Vec<ModeBinding>)> = TOPICS
+        .iter()
+        .map(|t| {
+            let rows = DEFAULT_BINDINGS
+                .iter()
+                .flat_map(|(mode, bindings)| bindings.iter().map(move |(k, c)| (*mode, *k, *c)))
+                .filter(|(mode, _, c)| !c.is_empty() && topic(mode, c) == *t)
+                .collect();
+            (*t, rows)
+        })
+        .filter(|(_, rows): &(&str, Vec<_>)| !rows.is_empty())
+        .collect();
+    let index: Vec<String> = topics
+        .iter()
+        .map(|(t, _)| format!("[{t}](#{})", slug(&format!("Topic: {t}"))))
+        .collect();
+    out.push_str(&index.join(" · "));
+    out.push_str("\n\n");
+    for (t, rows) in topics {
+        // "Topic:" keeps the anchors apart from the mode sections (`## insert`).
+        let _ = writeln!(out, "### Topic: {t}\n");
+        out.push_str("| Key | Mode | What | Command |\n|---|---|---|---|\n");
+        for (mode, keys, cmdline) in rows {
+            let _ = writeln!(
+                out,
+                "| {} | {mode} | {} | {} |",
+                code(keys, true),
+                text(&word(&registry, cmdline), true),
+                code(cmdline, true)
+            );
+        }
+        out.push('\n');
+    }
+}
+
+/// `docs/reference/KEYS.md`: the default bindings by topic, then per mode
+/// (`DEFAULT_BINDINGS`), then the pane and tab chords (`PANE_CHORDS`) with their macOS and
+/// Linux forms.
 pub fn keys_md() -> String {
     let ermine = ermine_only(COMMANDS_SRC);
     let is_ermine = |cmdline: &str| {
@@ -526,6 +578,7 @@ pub fn keys_md() -> String {
          default. Your bindings in `config.toml` or from `:bind` take precedence \
          (`docs/CONFIG.md`), and `<Space>?` or `F1` lists the bindings in effect.\n\n",
     );
+    by_topic(&mut out);
     out.push_str("## Modes\n\n");
     let mut modes: Vec<String> = DEFAULT_BINDINGS
         .iter()

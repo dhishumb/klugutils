@@ -5,22 +5,48 @@
 //! window's inner size.
 
 use super::*;
-use ermine_core::keyhint;
+use ermine_core::help::{Escape, HelpNav, KeyHelp};
+use ermine_core::keyhint::{self, HelpKey, Level};
 
 /// How long a new message keeps the statusbar up under `pane-fullscreen`.
 const FS_MESSAGE: Duration = Duration::from_secs(3);
 
+/// `:keys` as the drill-down (`HelpNav`): the help it opened with, the topic shown and
+/// the filter typed. Lives while the command line holds `keys ...`.
+pub(super) struct KeysView {
+    pub(super) help: KeyHelp,
+    pub(super) nav: HelpNav,
+}
+
+/// Whether `ev` is the key `info` (as the key parser would read it).
+fn is_key(ev: &CoreKeyEvent, info: ermine_core::keys::KeyInfo) -> bool {
+    KeySequence::new()
+        .append_event(ev, Platform::Other)
+        .is_ok_and(|s| s.keys() == [info])
+}
+
 impl Shell {
     // --- keyhint ----------------------------------------------------------------------------
 
-    /// `ModeEvent::KeyHint`: open or update the sheet for `prefix` (the current mode's
+    /// `ModeEvent::KeyHint`: open or update the hint for `prefix` (the current mode's
     /// pending sequence), or close it. The mode manager's clock already waited
-    /// `keyhint.delay`; here the rows are built and the web view makes room.
+    /// `keyhint.delay`; here the level is built (on its first page) and the web view
+    /// makes room for the one row.
     pub(super) fn keyhint_show(&mut self, prefix: Option<KeySequence>) {
-        let view = prefix.and_then(|p| self.keyhint_view(&p));
+        self.keyhint_level = prefix.and_then(|p| self.keyhint_level_for(&p));
+        self.keyhint_page = 0;
+        self.keyhint_draw();
+    }
+
+    /// The hint's row for the level and page now, into the chrome.
+    fn keyhint_draw(&mut self) {
+        let view = self
+            .keyhint_level
+            .as_ref()
+            .and_then(|l| self.keyhint_view(l));
         let before = self.state.keyhint.as_ref().map_or(0.0, |v| v.height);
-        if let Some(v) = &view {
-            tracing::debug!(prefix = %v.title, rows = v.rows.len(), "keyhint shown");
+        if let (Some(v), Some(l)) = (&view, &self.keyhint_level) {
+            tracing::debug!(prefix = %l.keys, entries = l.entries.len(), pages = v.pages, page = self.keyhint_page, "keyhint shown");
         } else if self.state.keyhint.is_some() {
             tracing::debug!("keyhint hidden");
         }
@@ -32,43 +58,204 @@ impl Shell {
         self.request_redraw();
     }
 
-    fn keyhint_view(&self, prefix: &KeySequence) -> Option<ui::KeyHintView> {
+    fn keyhint_level_for(&self, prefix: &KeySequence) -> Option<Level> {
         let mode = self.core.modeman.mode;
         let parser = self.core.modeman.parser(mode);
         let count = parser.count().to_string();
         let blacklist = self.core.config.get_str_list("keyhint.blacklist");
         let registry = &self.core.registry;
-        let rows = keyhint::hints(
+        let bindings: Vec<(KeySequence, String)> = self
+            .core
+            .modeman
+            .config()
+            .bindings_for(parser.config_mode())
+            .map(|(k, c)| (k.clone(), c.to_string()))
+            .collect();
+        keyhint::level(
+            parser.config_mode(),
             prefix,
-            !count.is_empty(),
-            self.core
-                .modeman
-                .config()
-                .bindings_for(parser.config_mode()),
+            &count,
+            &bindings,
             &blacklist,
             |cmd| {
                 let name = cmd.split_whitespace().next().unwrap_or("");
                 registry.get(name).is_some_and(|s| s.takes_count)
             },
-        );
-        if rows.is_empty() {
-            return None;
-        }
+            registry,
+            cfg!(target_os = "macos"),
+        )
+    }
+
+    fn keyhint_view(&self, level: &Level) -> Option<ui::KeyHintView> {
         let window = self.window.as_ref()?;
         let size = window.inner_size().to_logical::<f32>(window.scale_factor());
-        let columns = ((size.width / ui::KEYHINT_COL_W).floor() as usize).clamp(1, rows.len());
-        let lines = rows.len().div_ceil(columns);
-        // At most 40% of the window; the rows that do not fit are left out.
-        let max_lines = ((size.height * 0.4 / ui::COMPLETION_ROW_H).floor() as usize)
-            .saturating_sub(1)
-            .max(1);
-        let height = (lines.min(max_lines) + 1) as f32 * ui::COMPLETION_ROW_H + 4.0;
+        let cells = ui::text_cells(size.width);
+        let row = keyhint::row(level, cells, self.keyhint_page);
         Some(ui::KeyHintView {
-            title: format!("{count}{prefix}"),
-            rows: rows.into_iter().map(|h| (h.key, h.desc)).collect(),
-            columns,
-            height,
+            segs: row.segs,
+            pages: row.pages,
+            height: ui::COMPLETION_ROW_H + 4.0,
         })
+    }
+
+    /// A key while the hint is shown: its paging key turns the page, and a free help key
+    /// (`?` where nothing is bound after the prefix) opens `:keys` on the prefix's topic.
+    /// Both keep the key from the parser. Runs before the mode manager on both key paths.
+    pub(super) fn keyhint_key(&mut self, ev: &CoreKeyEvent) -> bool {
+        let Some(level) = &self.keyhint_level else {
+            return false;
+        };
+        if self.state.keyhint.is_none() {
+            return false;
+        }
+        if let Some((more, _)) = &level.more
+            && is_key(ev, *more)
+        {
+            let pages = self.state.keyhint.as_ref().map_or(1, |v| v.pages);
+            if pages > 1 {
+                self.keyhint_page = (self.keyhint_page + 1) % pages;
+                self.keyhint_draw();
+            }
+            return true;
+        }
+        if let HelpKey::Free(k, _) = &level.help
+            && is_key(ev, *k)
+        {
+            let mode = self
+                .core
+                .modeman
+                .parser(self.core.modeman.mode)
+                .config_mode()
+                .to_string();
+            let prefix = self
+                .core
+                .modeman
+                .parser(self.core.modeman.mode)
+                .sequence()
+                .clone();
+            let commands: Vec<String> = self
+                .core
+                .modeman
+                .config()
+                .bindings_for(&mode)
+                .filter(|(s, _)| {
+                    prefix.matches(s) == ermine_core::keys::SequenceMatch::PartialMatch
+                })
+                .map(|(_, c)| c.to_string())
+                .collect();
+            let topic =
+                ermine_core::keytopics::dominant_topic(&mode, commands.iter().map(String::as_str));
+            self.core.modeman.clear_keychain();
+            self.process_mode_events();
+            self.keys_open(topic);
+            return true;
+        }
+        false
+    }
+
+    // --- :keys, the drill-down --------------------------------------------------------------
+
+    /// `:keys` without a key: the list opens on the topic of the mode it was asked from
+    /// (`Here: caret`), on `topic` when given (the prefix the hint was open for), else on
+    /// the first topic (Type).
+    pub(super) fn keys_open(&mut self, topic: Option<&str>) {
+        let mode = self
+            .core
+            .modeman
+            .parser(self.core.modeman.mode)
+            .config_mode()
+            .to_string();
+        let help = KeyHelp::build(
+            &self.all_bindings(),
+            &self.core.registry,
+            cfg!(target_os = "macos"),
+        );
+        let mut nav = HelpNav::new(help.here(&mode));
+        if let Some(t) = topic {
+            nav.select_topic(&help.help, t);
+        }
+        tracing::debug!(mode, here = ?nav.here, ?topic, "keys opened");
+        self.keys_view = Some(KeysView { help, nav });
+        self.run_command_line("cmd-set-text -s :keys", None);
+        self.completion_requested = true;
+        self.update_completion();
+    }
+
+    /// The command line changed (typed, or set by the shell): the view follows it. A line
+    /// that is no longer `keys ...` ends it; the words after `keys` are its filter.
+    pub(super) fn keys_sync(&mut self, text: &str) -> bool {
+        let Some(view) = &mut self.keys_view else {
+            return false;
+        };
+        let query = match text.strip_prefix("keys") {
+            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+                rest.trim_start()
+            }
+            _ => {
+                self.keys_view = None;
+                return false;
+            }
+        };
+        if view.nav.filter != query {
+            view.nav.filter = query.to_string();
+            view.nav.row = 0;
+        }
+        true
+    }
+
+    /// The view's categories (the topic's keys, or the filter's hits) into the menu.
+    pub(super) fn keys_categories(&self) -> Option<Vec<ermine_core::completion::Category>> {
+        self.keys_view
+            .as_ref()
+            .map(|v| v.help.nav_categories(&v.nav))
+    }
+
+    /// The strip above the menu: topics with counts, the selected one marked.
+    pub(super) fn keys_strip(&self) -> Vec<(String, ermine_core::help::StripStyle)> {
+        let Some(v) = &self.keys_view else {
+            return Vec::new();
+        };
+        let width = self.window.as_ref().map_or(800.0, |w| {
+            w.inner_size().to_logical::<f32>(w.scale_factor()).width
+        });
+        let vis = v.nav.visible(&v.help.help);
+        ermine_core::help::topic_strip(&vis.topics, vis.topic, ui::text_cells(width))
+    }
+
+    /// Keys of the `:keys` view, ahead of the command-mode bindings: Tab / Right the next
+    /// topic, Shift+Tab / Left the previous one (both wrap, and clear the filter), Esc
+    /// clears the filter before it leaves. Up/Down and Return stay the menu's.
+    pub(super) fn keys_key(&mut self, ev: &CoreKeyEvent) -> bool {
+        if self.keys_view.is_none() || self.core.modeman.mode != KeyMode::Command {
+            return false;
+        }
+        let mods = Modifiers(ev.modifiers.0 & !Modifiers::KEYPAD.0);
+        let next =
+            (ev.key == Key::TAB && mods.is_empty()) || (ev.key == Key::RIGHT && mods.is_empty());
+        let prev = ((ev.key == Key::TAB || ev.key == Key::BACKTAB) && mods == Modifiers::SHIFT)
+            || (ev.key == Key::LEFT && mods.is_empty());
+        let escape = ev.key == Key::ESCAPE && mods.is_empty();
+        let Some(view) = &mut self.keys_view else {
+            return false;
+        };
+        if next || prev {
+            if next {
+                view.nav.next_topic(&view.help.help);
+            } else {
+                view.nav.prev_topic(&view.help.help);
+            }
+        } else if escape {
+            if view.nav.clear_or_close() == Escape::Closed {
+                return false; // mode-leave runs
+            }
+        } else {
+            return false;
+        }
+        // The filter is gone either way: the line is `keys ` again.
+        self.state.cmdline = ":keys ".to_string();
+        self.state.focus_cmdline = true;
+        self.update_completion();
+        true
     }
 
     // --- pane-fullscreen -------------------------------------------------------------------
