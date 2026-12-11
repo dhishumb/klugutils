@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [3.51.0] — 2026-12-11
+
+### Changed
+
+- **The footer is one line, and says where the rest is.** Your words: "finding keybind for something we have developed has been a royal pain ... grouped help which is never more than a line". Every view's footer is now one line that never wraps: the view's most-used keys first, as many whole ones as fit the panel's width, then `Ctrl+/ keys`. When some do not fit, the line ends `... Ctrl+/ keys`, and `Ctrl+/` opens the help on this view's keys, every one of them there. No key is ever cut in half: the line is measured in the panel's own font, so a narrow panel shows fewer keys, never part of one. `Ctrl+/ help` no longer sits among a view's keys; the tail is it. The tuck hint keeps its corner when there is room (the gap is now exactly what is measured, so it no longer cut the last letters of the keys beside it at 300 points).
+- **The help drills down from a topic.** Your words: "the idea is to drill down from topic … i think kludge does it well with drill downs". `Ctrl+/` opens on **Here: <the view you are in>** with its keys, and the topics are listed with how many keys each has: a column on the left, or one line (`‹ Here: Clipboard  8 ›   1/24`) when the panel is narrower than 520 points. `Left` / `Right` (and `Tab` / `Shift+Tab`) go to the previous or next topic and wrap around; `Up` / `Down`, `PageUp` / `PageDown`, `Home` / `End` move in its keys; a topic or a row can be clicked. Typing searches every topic at once, each hit with its topic beside it; `Esc` clears what you typed, then closes. Same layout as every klugutils product (`klug_help::HelpNav`). The topics: Type, Shared, Main menu, Clipboard, Notes, Note editor, Passwords (Yoink), Browser (Ermine), Repos, Code, data and HTTP (Kludge), Projects (Issei), Containers, Artifacts (Artifactory), Windows (Tatami), Processes, Apps, Keys (every product), pluck menu, A source's levels, Reading a detail, JSON and code, Import curl form, Edit and send, This help, Anywhere (Settings › Hotkeys).
+- **The note editor's keys sheet** footer reads `Esc close the keys  Ctrl+/ close` (was `Ctrl+/ or Esc close the keys`, with the help key after it).
+
+### Added
+
+- **Keys: every product's keys in one search.** Your words: "the help needs to run across everything", and "i think i have come back with assumptions that things dont exist when they are there and i just cant find the needed help text". System › **Keys** (jump key `y`; **Show Keys** in Settings › Hotkeys, off until you set one): type what you want to do and get the keys of every installed klugutils product that do it, `ply · Panes · Ctrl+b %` with what it does beside it. `Enter` copies the keys. With nothing typed it drills down: the products (each with its count), a product's topics, a topic's keys. Pluck's own keys are read in-process; Ply, Kludge, Issei, Tatami, Ermine and Yoink are asked `<product> keys --json` (the shared list, schema 1), found the way Pluck finds them (`$PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`). Ermine is asked through `ermine`, which answers `keys` without starting the browser (`ermine-cli keys` would go to a running Ermine). **Only a product new enough is given `keys`:** an older one may take it for something else (an Ermine before 3.15.0 opens it as a page, a Tatami before 3.1.0 shows its help on screen, a Kludge before 8.16.0 runs a search that writes to its store), so each is first asked `--version`, which every product answers with no window and no side effect, and `keys --json` runs only from ply 3.25.0, kludge 8.16.0, issei 7.2.0, tatami 3.1.0, ermine 3.15.0 and yoink 2.4.0 on. An older one, or one whose version does not read as `X.Y.Z` or whose `--version` fails, is listed once as `ermine: no key list (update it — needs 3.15.0)`. Each answer, the version with the keys, is kept, keyed by the binary's path, modification time and size (and those of the program a launcher script runs: `~/.local/bin/ermine` runs the app's binary, so a new Ermine.app is noticed): a new build is asked again when Keys opens (and every 5 s while it shows), `Ctrl+r` asks them all again. Each call has 2 s on a worker thread and is killed after that; one that is not installed is listed once as `<product>: no key list (not installed)`, one new enough whose `keys` fails, hangs or prints something else as `<product>: no key list (update it)`, and none holds the others back.
+- **`pluck keys [--json|--tsv] [words]`** prints the panel's keys: the help's picture, the shared JSON (`{"schema":1,"product":"pluck","keys":[{"keys","what","topic","section"}]}`), or tab-separated. Words narrow them as typing does in the help; nothing matching exits 1. Reads only the settings; no daemon needed.
+
+### Fixed
+
+- **Keys the footer or the handlers had and the help did not** (a test now checks every footer against the help, and every key a handler takes against it, both ways):
+  - the note editor's find bar: `Enter` / `Shift+Enter` next / previous, `Alt+Enter` replace all, `Tab` / `Shift+Tab` find ↔ replace;
+  - JSON and code: `Ctrl++` unfolds all as `Ctrl+=` does; `Shift+PageUp` / `PageDown` / `Home` / `End` select lines as `Shift+Up` / `Down` do;
+  - `Shift+Space` starts the jump keys as `Space` does; `Ctrl+Shift+/` opens the help as `Ctrl+/` does (a layout whose `/` needs Shift);
+  - Apps: `Enter` starts the app; `pluck menu`: `Enter` picks the line.
+- **The User Guide's key tables are the help's.** The hand-kept tables (which had drifted from the panel) are replaced by one generated from the same table, topic by topic, and a test fails when they differ.
+
+*Upgrading:* nothing to run. Other products list their keys in Keys from the versions above; until then each says `no key list (update it — needs X.Y.Z)`.
+
 ## [3.50.0] — 2026-12-11
 
 ### Changed

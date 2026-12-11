@@ -67,6 +67,11 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ),
     ("", "(exit 1 on esc); from a terminal: open the launcher"),
     (
+        "keys [--json|--tsv] [WORDS]",
+        "the panel's keys, as Ctrl+/ shows them; WORDS narrow",
+    ),
+    ("", "them (exit 1: nothing matches); --json: schema 1"),
+    (
         "status",
         "is the daemon running? pid, uptime, counts, agent",
     ),
@@ -294,8 +299,25 @@ pub enum Command {
     Store(crate::storecli::StoreCmd),
     /// `pluck recovery …` (3.17.0).
     Recovery(crate::storecli::RecoveryCmd),
+    /// `pluck keys [--json|--tsv] [query]` (3.51.0): the panel's key
+    /// table, as the help shows it (`keys::help`), narrowed by the query.
+    Keys {
+        format: KeysFormat,
+        query: String,
+    },
     Version,
     Help,
+}
+
+/// How `pluck keys` prints the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeysFormat {
+    /// The help's plain-text picture (`Help::render`).
+    Text,
+    /// The shared schema 1 (`Help::to_json`).
+    Json,
+    /// `keys what topic section`, tab-separated (`Help::to_tsv`).
+    Tsv,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,6 +391,23 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
                 "status" => AgentCmd::Status,
                 other => return err(format!("daemon: unknown action {other:?}")),
             }))
+        }
+        "keys" => {
+            let mut format = KeysFormat::Text;
+            let mut words: Vec<&str> = Vec::new();
+            for a in rest {
+                match a.as_str() {
+                    "--json" if format == KeysFormat::Text => format = KeysFormat::Json,
+                    "--tsv" if format == KeysFormat::Text => format = KeysFormat::Tsv,
+                    "--json" | "--tsv" => return err("keys: one of --json and --tsv"),
+                    f if f.starts_with("--") => return err(format!("keys: unknown option {f}")),
+                    w => words.push(w),
+                }
+            }
+            Ok(Command::Keys {
+                format,
+                query: words.join(" "),
+            })
         }
         "clear" => no_args(Command::Clear),
         "show" => no_args(Command::Show),
@@ -614,6 +653,11 @@ pub fn run(cmd: Command) -> i32 {
             Ok(())
         }
         Command::Doctor { json } => return crate::storecli::doctor(json),
+        Command::Keys { format, query } => {
+            let (out, code) = keys_output(&crate::config::peek(), format, &query);
+            print!("{out}");
+            return code;
+        }
         Command::Store(c) => return crate::storecli::run_store(c),
         Command::Recovery(c) => return crate::storecli::run_recovery(c),
         Command::Migrate => match migrate() {
@@ -632,6 +676,27 @@ pub fn run(cmd: Command) -> i32 {
             1
         }
     }
+}
+
+/// `pluck keys` (3.51.0): the help's rows matching `query` (every word,
+/// any case; `klug_help::Help::filter`), as `format` says, and the exit
+/// code: 0, or 1 when a query matched nothing (JSON and TSV still print
+/// their empty table). Reads only the config (the hotkeys it sets); no
+/// daemon, no store.
+pub fn keys_output(cfg: &crate::config::Config, format: KeysFormat, query: &str) -> (String, i32) {
+    let help = crate::keys::help(cfg).filter(query);
+    let empty = help.is_empty() && !query.trim().is_empty();
+    let out = match format {
+        KeysFormat::Json => format!("{}\n", help.to_json(crate::brand::CLI)),
+        KeysFormat::Tsv => help.to_tsv(),
+        KeysFormat::Text if empty => String::new(),
+        // Whole lines: a terminal wraps them, nothing is cut.
+        KeysFormat::Text => help.render(usize::MAX),
+    };
+    if empty {
+        say!("keys: nothing matches `{}`", query.trim());
+    }
+    (out, i32::from(empty))
 }
 
 /// `MigrateSecrets`, waiting long enough for someone to answer the
@@ -1290,6 +1355,78 @@ mod tests {
             parse(&strings(&["-psn_0_12345", "ls"]), &none),
             Ok(Command::Ls { limit: None })
         );
+    }
+
+    /// 3.51.0: `pluck keys [--json|--tsv] [words]`.
+    #[test]
+    fn keys_parses_its_format_and_words() {
+        let keys = |format, q: &str| {
+            Ok(Command::Keys {
+                format,
+                query: q.into(),
+            })
+        };
+        assert_eq!(p(&["keys"]), keys(KeysFormat::Text, ""));
+        assert_eq!(p(&["keys", "--json"]), keys(KeysFormat::Json, ""));
+        assert_eq!(
+            p(&["keys", "copy", "--tsv", "json"]),
+            keys(KeysFormat::Tsv, "copy json")
+        );
+        assert!(p(&["keys", "--json", "--tsv"]).is_err());
+        assert!(p(&["keys", "--yaml"]).is_err());
+    }
+
+    /// `pluck keys --json` is the shared schema 1 and carries every row
+    /// of the help, in the help's order; a query narrows it; text is the
+    /// help's picture, never cut; nothing matching exits 1.
+    #[test]
+    fn pluck_keys_json_is_schema_1_with_every_row() {
+        let cfg = crate::config::Config::default();
+        let help = crate::keys::help(&cfg);
+        let (json, code) = keys_output(&cfg, KeysFormat::Json, "");
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["product"], "pluck");
+        let rows = v["keys"].as_array().unwrap();
+        assert_eq!(rows.len(), help.rows().len());
+        for (r, want) in rows.iter().zip(help.rows()) {
+            assert_eq!(r["keys"], want.keys.as_str());
+            assert_eq!(r["what"], want.what.as_str());
+            assert_eq!(r["topic"], klug_help::topic_of(want));
+            assert_eq!(r["section"], want.section.id());
+        }
+        // Every key of the table is in the export.
+        for b in crate::keys::KEYS {
+            for k in b.keys {
+                assert!(
+                    rows.iter()
+                        .any(|r| klug_help::expand_keys(r["keys"].as_str().unwrap())
+                            .iter()
+                            .any(|x| x == k)),
+                    "{k}"
+                );
+            }
+        }
+        // The Keys source reads the same.
+        let parsed = crate::sources::keys::parse(&json).unwrap().rows();
+        assert_eq!(parsed.len(), rows.len());
+        let (tuck, _) = keys_output(&cfg, KeysFormat::Json, "tuck away");
+        let v: serde_json::Value = serde_json::from_str(&tuck).unwrap();
+        assert!(!v["keys"].as_array().unwrap().is_empty());
+        assert!(v["keys"].as_array().unwrap().len() < rows.len());
+        let (tsv, _) = keys_output(&cfg, KeysFormat::Tsv, "");
+        assert_eq!(tsv.lines().count(), rows.len() + 1);
+        assert!(tsv.starts_with("keys\twhat\ttopic\tsection\n"));
+        let (text, code) = keys_output(&cfg, KeysFormat::Text, "tuck");
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("a run keeps going); again, from any app: back"),
+            "{text}"
+        );
+        let (none, code) = keys_output(&cfg, KeysFormat::Json, "zzqqx");
+        assert_eq!(code, 1);
+        assert!(none.contains("\"keys\":[]"), "{none}");
     }
 
     #[test]

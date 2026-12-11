@@ -41,6 +41,8 @@ pub struct Form {
     http_profile: Option<String>,
     issei: Option<String>,
     artifactory: Option<String>,
+    /// 3.51.0: Keys' hotkey (every product's keys).
+    keys: Option<String>,
     artifactory_url: Option<String>,
     artifactory_repo: Option<String>,
     artifactory_alias: Option<String>,
@@ -352,6 +354,17 @@ impl Form {
         ) {
             cfg.artifactory_hotkey = v.clone();
             commit_hotkey(e, |c| c.artifactory_hotkey = v);
+        }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Keys",
+            &mut self.keys,
+            &cfg.keys_hotkey,
+            "empty = off  (System › Keys: every installed product's keys)",
+            true,
+        ) {
+            cfg.keys_hotkey = v.clone();
+            commit_hotkey(e, |c| c.keys_hotkey = v);
         }
         if let Some(v) = hotkey_row_inner(
             ui,

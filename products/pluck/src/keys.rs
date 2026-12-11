@@ -10,10 +10,39 @@
 //! into first, the keys every klugutils product has (`Ctrl` is Pluck's
 //! leader; `Cmd` works too on macOS, unlabelled), then Pluck's own, by view.
 
-use klug_help::{Common, Help, Row, Section, join_keys};
+use klug_help::{Common, Help, Hint, Row, Section, join_keys};
 
 use crate::app::{EXPAND_KEY, TUCK_KEY};
 use crate::config::Config;
+
+/// The help's topics for Pluck's own keys (its groups, `Place::In`): one
+/// per view, named as the main menu names the view (the product behind it
+/// in brackets), so the help's "Here" is the view you are in
+/// (`app::PluckApp::help_here`).
+pub mod topic {
+    pub const MAIN: &str = "Main menu";
+    pub const CLIPBOARD: &str = "Clipboard";
+    pub const NOTES: &str = "Notes";
+    pub const NOTE_EDITOR: &str = "Note editor";
+    pub const PASSWORDS: &str = "Passwords (Yoink)";
+    pub const BROWSER: &str = "Browser (Ermine)";
+    pub const REPOS: &str = "Repos";
+    pub const KLUDGE: &str = "Code, data and HTTP (Kludge)";
+    pub const ISSEI: &str = "Projects (Issei)";
+    pub const CONTAINERS: &str = "Containers";
+    pub const ARTIFACTORY: &str = "Artifacts (Artifactory)";
+    pub const WINDOWS: &str = "Windows (Tatami)";
+    pub const PROCESSES: &str = "Processes";
+    pub const APPS: &str = "Apps";
+    pub const KEYS: &str = "Keys (every product)";
+    pub const MENU: &str = "pluck menu";
+    pub const LEVELS: &str = "A source's levels";
+    pub const DETAIL: &str = "Reading a detail";
+    pub const JSON: &str = "JSON and code";
+    pub const CURL_FORM: &str = "Import curl form";
+    pub const EDIT_SEND: &str = "Edit and send";
+    pub const HELP: &str = "This help";
+}
 
 /// Where a row of [`KEYS`] goes in the help.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +76,12 @@ impl Binding {
 
     /// The footer's hint: `Ctrl+, settings`, `Esc`.
     pub fn hint(&self) -> String {
-        let key = self.keys.first().copied().unwrap_or_default();
-        if self.hint.is_empty() {
-            key.to_string()
-        } else {
-            format!("{key} {}", self.hint)
-        }
+        self.entry().text()
+    }
+
+    /// The hint as a hint line's entry (`klug_help::one_line`).
+    pub fn entry(&self) -> Hint {
+        Hint::new(self.keys.first().copied().unwrap_or_default(), self.hint)
     }
 }
 
@@ -68,11 +97,12 @@ const fn row(keys: &'static [&'static str], what: &'static str, place: Place) ->
 // The panel-wide keys the footers name (`app::view_footer_text`).
 
 /// `Ctrl+/`: this help (the note editor keeps it for its own keys sheet).
+/// 3.51.0: the tail of every footer, `Ctrl+/ keys` (`klug_help::one_line`).
 pub const HELP: Binding = Binding {
-    keys: &["Ctrl+/"],
+    keys: &["Ctrl+/", "Ctrl+Shift+/"],
     what: "",
     place: Place::Common(Common::Help, ""),
-    hint: "help",
+    hint: "keys",
 };
 pub const SETTINGS: Binding = Binding {
     keys: &["Ctrl+,"],
@@ -108,7 +138,7 @@ pub const TUCK: Binding = Binding {
 /// (3.35.0). 3.47.0: the menu's footer names it while nothing is typed;
 /// typed text takes a space as a space, so the hint goes then.
 pub const JUMP: Binding = Binding {
-    keys: &["Space"],
+    keys: &["Space", "Shift+Space"],
     what: "on an empty main-menu search: jump keys, one letter per entry",
     place: Place::Type,
     hint: "jump keys",
@@ -132,7 +162,12 @@ pub const KEYS: &[Binding] = &[
     ),
     row(
         &["(this help)"],
-        "type to filter it; Esc clears, then closes",
+        "type to filter every topic (each hit names its topic); Esc clears, then closes",
+        Place::Type,
+    ),
+    row(
+        &["(Keys)"],
+        "System › Keys, then a word: every installed product's keys that hold it",
         Place::Type,
     ),
     // ── Shared ──
@@ -167,24 +202,24 @@ pub const KEYS: &[Binding] = &[
     row(
         &["a-z"],
         "jump mode: open the entry of that letter",
-        Place::In("Main menu"),
+        Place::In(topic::MAIN),
     ),
-    row(&["Esc"], "jump mode: leave it", Place::In("Main menu")),
+    row(&["Esc"], "jump mode: leave it", Place::In(topic::MAIN)),
     row(
         &["Enter"],
         "paste the item (copy, with paste on select off)",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
-    row(&["Ctrl+p"], "pin or unpin", Place::In("Clipboard")),
+    row(&["Ctrl+p"], "pin or unpin", Place::In(topic::CLIPBOARD)),
     row(
         &["Ctrl+s"],
         "save a text item as a Secret (name it, then Enter)",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
     row(
         &["Ctrl+n"],
         "name the item (a secret: rename)",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
     row(
         &[
@@ -192,420 +227,523 @@ pub const KEYS: &[Binding] = &[
             "Ctrl+9",
         ],
         "bind the item to slot 1-9 (pinned first)",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
     row(
         &["Ctrl+o"],
         "view a secret (masked) or a text item read-only, JSON formatted",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
     row(
         &["Ctrl+i"],
         "a curl command: the Import curl form, on it",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "delete the item",
-        Place::In("Clipboard"),
+        Place::In(topic::CLIPBOARD),
     ),
-    row(&["Enter"], "open the note", Place::In("Notes")),
-    row(&["Ctrl+Enter"], "paste the note's text", Place::In("Notes")),
-    row(&["Ctrl+n"], "a new note", Place::In("Notes")),
+    row(&["Enter"], "open the note", Place::In(topic::NOTES)),
+    row(
+        &["Ctrl+Enter"],
+        "paste the note's text",
+        Place::In(topic::NOTES),
+    ),
+    row(&["Ctrl+n"], "a new note", Place::In(topic::NOTES)),
     row(
         &["Ctrl+o"],
         "view it read-only, JSON formatted",
-        Place::In("Notes"),
+        Place::In(topic::NOTES),
     ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "delete the note",
-        Place::In("Notes"),
+        Place::In(topic::NOTES),
     ),
     row(
         &["Enter", "Tab"],
         "the label: on to the body",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
-    row(&["Ctrl+l"], "back to the label", Place::In("Note editor")),
+    row(
+        &["Ctrl+l"],
+        "back to the label",
+        Place::In(topic::NOTE_EDITOR),
+    ),
     row(
         &["Ctrl+Enter", "Ctrl+Shift+n"],
         "save and close",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Esc"],
         "save and back (the keys sheet, the find bar close first)",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+/"],
         "the editing keys sheet (in the editor, in place of this help)",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
-    row(&["Ctrl+f"], "find", Place::In("Note editor")),
-    row(&["Ctrl+h"], "replace", Place::In("Note editor")),
+    row(&["Ctrl+f"], "find", Place::In(topic::NOTE_EDITOR)),
+    row(&["Ctrl+h"], "replace", Place::In(topic::NOTE_EDITOR)),
+    // 3.51.0: the find bar's own keys (its footer said them; the help
+    // did not).
+    row(
+        &["Enter", "Shift+Enter"],
+        "the find bar: next / previous match",
+        Place::In(topic::NOTE_EDITOR),
+    ),
+    row(
+        &["Enter", "Alt+Enter"],
+        "the replace bar: replace this one / replace all",
+        Place::In(topic::NOTE_EDITOR),
+    ),
+    row(
+        &["Tab", "Shift+Tab"],
+        "the find bar: find ↔ replace",
+        Place::In(topic::NOTE_EDITOR),
+    ),
     row(
         &["Ctrl+g", "Ctrl+Shift+g"],
         "next / previous match",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+d"],
         "duplicate the line (or the lines selected)",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+Shift+k"],
         "delete the line",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Alt+Up", "Alt+Down"],
         "move the line up / down",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+Shift+l", "Ctrl+Shift+x"],
         "a - bullet / a - [ ] box (again: ticks it)",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+Shift+f"],
         "format JSON (the selection, or the whole note)",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+Shift+m", "Ctrl+Shift+w"],
         "monospace (this note) / wrap long lines",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
     row(
         &["Ctrl+Shift+e"],
         "open in Kludge, or in $VISUAL / $EDITOR",
-        Place::In("Note editor"),
+        Place::In(topic::NOTE_EDITOR),
     ),
-    row(&["Enter"], "SIGTERM the process", Place::In("Processes")),
+    row(
+        &["Enter"],
+        "SIGTERM the process",
+        Place::In(topic::PROCESSES),
+    ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "SIGKILL the process",
-        Place::In("Processes"),
+        Place::In(topic::PROCESSES),
     ),
     row(
         &["Enter"],
         "show the workspace, or focus the window",
-        Place::In("Windows (Tatami)"),
+        Place::In(topic::WINDOWS),
     ),
     row(
         &["Ctrl+m"],
         "a window: move it to a workspace picked by name (a new name makes one)",
-        Place::In("Windows (Tatami)"),
+        Place::In(topic::WINDOWS),
     ),
     row(
         &["Ctrl+n"],
         "a new workspace, named here (on the monitor Tatami calls current)",
-        Place::In("Windows (Tatami)"),
+        Place::In(topic::WINDOWS),
     ),
     row(
         &["Ctrl+r"],
         "a workspace: rename it",
-        Place::In("Windows (Tatami)"),
+        Place::In(topic::WINDOWS),
     ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "a window: close it; a workspace: delete it (press twice; only an empty one)",
-        Place::In("Windows (Tatami)"),
+        Place::In(topic::WINDOWS),
     ),
     row(
         &["Enter"],
         "a shell in the container (stopped: start it; the machine: ssh)",
-        Place::In("Containers"),
+        Place::In(topic::CONTAINERS),
     ),
-    row(&["Ctrl+l"], "follow its logs", Place::In("Containers")),
-    row(&["Ctrl+s"], "stop it", Place::In("Containers")),
+    row(&["Ctrl+l"], "follow its logs", Place::In(topic::CONTAINERS)),
+    row(&["Ctrl+s"], "stop it", Place::In(topic::CONTAINERS)),
     row(
         &["Ctrl+a"],
         "show stopped containers too, or running only",
-        Place::In("Containers"),
+        Place::In(topic::CONTAINERS),
     ),
     row(
         &["Ctrl+r"],
         "load the level again",
-        Place::In("A source's levels"),
+        Place::In(topic::LEVELS),
     ),
     row(
         &["Ctrl+e"],
         "a level of keys (Kludge profiles, Issei env): reveal or hide the values",
-        Place::In("A source's levels"),
+        Place::In(topic::LEVELS),
     ),
     row(
         &["Ctrl+n"],
         "a level of keys: a new key (name, Enter, then its value)",
-        Place::In("A source's levels"),
+        Place::In(topic::LEVELS),
     ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "a key: delete it (press twice)",
-        Place::In("A source's levels"),
+        Place::In(topic::LEVELS),
     ),
     row(
         &["Ctrl+s", "Ctrl+e"],
         "typing a key's value: secret on / off, show / hide it",
-        Place::In("A source's levels"),
+        Place::In(topic::LEVELS),
     ),
     row(
         &["Ctrl+Enter"],
         "send or run at once, in the panel (a collection or folder: run it)",
-        Place::In("Kludge and HTTP"),
+        Place::In(topic::KLUDGE),
     ),
-    row(
-        &["Ctrl+o"],
-        "the row's last run",
-        Place::In("Kludge and HTTP"),
-    ),
+    row(&["Ctrl+o"], "the row's last run", Place::In(topic::KLUDGE)),
     row(
         &["Ctrl+c", "Ctrl+t"],
         "copy (a request: as curl) / copy its token",
-        Place::In("Kludge and HTTP"),
+        Place::In(topic::KLUDGE),
     ),
     row(
         &["Ctrl+p"],
         "a code hit: copy repo/path:line",
-        Place::In("Kludge and HTTP"),
+        Place::In(topic::KLUDGE),
     ),
     row(
         &["Ctrl+Shift+Enter"],
         "a request: Edit and send",
-        Place::In("Kludge and HTTP"),
+        Place::In(topic::KLUDGE),
     ),
     row(
         &["Shift+Enter"],
         "a flow: Edit and send, filled from it",
-        Place::In("Kludge and HTTP"),
+        Place::In(topic::KLUDGE),
     ),
     row(
         &["Ctrl+Shift+e"],
         "a request: open it in Kludge",
-        Place::In("Kludge and HTTP"),
+        Place::In(topic::KLUDGE),
     ),
     row(
         &["Ctrl+Enter"],
         "launch (--force after pre-flight warnings); a story: its branch",
-        Place::In("Issei"),
+        Place::In(topic::ISSEI),
     ),
-    row(&["Ctrl+o"], "the row's last run", Place::In("Issei")),
+    row(&["Ctrl+o"], "the row's last run", Place::In(topic::ISSEI)),
     row(
         &["Ctrl+c"],
         "copy (a project's root, a story's URL, a value)",
-        Place::In("Issei"),
+        Place::In(topic::ISSEI),
     ),
     row(
         &["Ctrl+g", "Ctrl+k"],
         "Running in Ply: go to its pane / stop it",
-        Place::In("Issei"),
+        Place::In(topic::ISSEI),
     ),
-    row(&["Ctrl+t"], "a Run row: test it", Place::In("Issei")),
+    row(&["Ctrl+t"], "a Run row: test it", Place::In(topic::ISSEI)),
     row(
         &["Ctrl+p"],
         "a Run row: a one-off env policy for the next launch",
-        Place::In("Issei"),
+        Place::In(topic::ISSEI),
     ),
-    row(&["Shift+Enter"], "a Run row: debug it", Place::In("Issei")),
+    row(
+        &["Shift+Enter"],
+        "a Run row: debug it",
+        Place::In(topic::ISSEI),
+    ),
     row(
         &["Left", "Right"],
         "a Run row, nothing typed: its env",
-        Place::In("Issei"),
+        Place::In(topic::ISSEI),
     ),
     row(
         &["Space"],
         "the debug chooser: debug or run the app",
-        Place::In("Issei"),
+        Place::In(topic::ISSEI),
     ),
     row(
         &["Ctrl+Enter"],
         "a deleted version: restore it (press twice)",
-        Place::In("Artifactory"),
+        Place::In(topic::ARTIFACTORY),
     ),
     row(
         &["Ctrl+u"],
         "a login: copy the username",
-        Place::In("Passwords"),
+        Place::In(topic::PASSWORDS),
     ),
     row(
         &["Ctrl+o"],
         "a login: open the site, then copy the password",
-        Place::In("Passwords"),
+        Place::In(topic::PASSWORDS),
     ),
     row(
         &["Ctrl+e"],
         "a field of an open login: show or hide it",
-        Place::In("Passwords"),
+        Place::In(topic::PASSWORDS),
     ),
     row(
         &["Shift+Enter"],
         "open in a pane, not a tab",
-        Place::In("Browser"),
+        Place::In(topic::BROWSER),
     ),
-    row(&["Ctrl+Enter"], "open private", Place::In("Browser")),
+    row(&["Ctrl+Enter"], "open private", Place::In(topic::BROWSER)),
     row(
         &["Ctrl+g"],
         "a pull request: its code, in Repos",
-        Place::In("Browser"),
+        Place::In(topic::BROWSER),
     ),
     row(
         &["Ctrl+c"],
         "text results: copy the answer (or the block highlighted)",
-        Place::In("Browser"),
+        Place::In(topic::BROWSER),
     ),
     row(
         &["Space"],
         "nothing typed: mark a file or folder",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
     row(
         &["Ctrl+s"],
         "save what is marked (or the row)",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
-    row(&["Ctrl+c"], "copy the file's contents", Place::In("Repos")),
-    row(&["Ctrl+p"], "copy the raw link", Place::In("Repos")),
+    row(
+        &["Ctrl+c"],
+        "copy the file's contents",
+        Place::In(topic::REPOS),
+    ),
+    row(&["Ctrl+p"], "copy the raw link", Place::In(topic::REPOS)),
     row(
         &["Shift+Enter"],
         "the row's page, in a pane of the browser",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
     row(
         &["Backspace"],
         "nothing typed, in a repository: up a level",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "the list: forget a repository",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
     row(
         &["Left", "Right"],
         "the save form: its choices",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
     row(
         &["Ctrl+Enter"],
         "the save form: overwrite",
-        Place::In("Repos"),
+        Place::In(topic::REPOS),
     ),
     row(
         &["Up", "Down", "PageUp", "PageDown", "Home", "End"],
         "scroll (End in a run: follow its output)",
-        Place::In("Reading a detail"),
+        Place::In(topic::DETAIL),
     ),
-    row(&["Left", "Esc"], "back", Place::In("Reading a detail")),
+    row(&["Left", "Esc"], "back", Place::In(topic::DETAIL)),
     row(
         &["Ctrl+c"],
         "copy the text (the real values)",
-        Place::In("Reading a detail"),
+        Place::In(topic::DETAIL),
     ),
     row(
         &["Ctrl+e"],
         "reveal or hide its secrets",
-        Place::In("Reading a detail"),
+        Place::In(topic::DETAIL),
     ),
     row(
         &["Ctrl+j"],
         "copy a JSON body pretty-printed",
-        Place::In("Reading a detail"),
+        Place::In(topic::DETAIL),
     ),
-    row(
-        &["Ctrl+k"],
-        "stop a running run",
-        Place::In("Reading a detail"),
-    ),
+    row(&["Ctrl+k"], "stop a running run", Place::In(topic::DETAIL)),
     row(
         &["Ctrl+Enter"],
         "what Ctrl+Enter does on its row (run, launch, restore)",
-        Place::In("Reading a detail"),
+        Place::In(topic::DETAIL),
     ),
     row(
         &["Left", "Right"],
         "fold or go up / unfold or go in",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
-    row(&["Enter"], "fold or unfold", Place::In("JSON and code")),
+    row(&["Enter"], "fold or unfold", Place::In(topic::JSON)),
     row(
-        &["Ctrl+-", "Ctrl+=", "Ctrl+0"],
-        "fold all / unfold all",
-        Place::In("JSON and code"),
+        &["Ctrl+-", "Ctrl+=", "Ctrl++", "Ctrl+0"],
+        "fold all (-) / unfold all (=, + or 0)",
+        Place::In(topic::JSON),
     ),
     row(
         &["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4"],
         "fold to depth 1-4",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
-    row(&["Ctrl+f"], "find", Place::In("JSON and code")),
+    row(&["Ctrl+f"], "find", Place::In(topic::JSON)),
     row(
         &["Ctrl+g", "Ctrl+Shift+g"],
         "next / previous match",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
     row(
         &["Ctrl+y", "Ctrl+p"],
         "copy the value (code: the lines) / its path",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
     row(
         &["Ctrl+Shift+e"],
         "open it in Kludge (code: at the line)",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
     row(
-        &["Shift+Up", "Shift+Down"],
+        &[
+            "Shift+Up",
+            "Shift+Down",
+            "Shift+PageUp",
+            "Shift+PageDown",
+            "Shift+Home",
+            "Shift+End",
+        ],
         "code: select lines",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
     row(
         &["Alt+Down", "Alt+Up"],
         "code: the next / previous hit",
-        Place::In("JSON and code"),
+        Place::In(topic::JSON),
     ),
     row(
         &["Tab", "Shift+Tab"],
         "next / previous field",
-        Place::In("Import curl form"),
+        Place::In(topic::CURL_FORM),
     ),
     row(
         &["Up", "Down"],
         "a suggestion (Tab picks it)",
-        Place::In("Import curl form"),
+        Place::In(topic::CURL_FORM),
     ),
-    row(&["Ctrl+Enter"], "import", Place::In("Import curl form")),
-    row(&["Esc"], "cancel", Place::In("Import curl form")),
+    row(&["Ctrl+Enter"], "import", Place::In(topic::CURL_FORM)),
+    row(&["Esc"], "cancel", Place::In(topic::CURL_FORM)),
     row(
         &["Ctrl+Enter"],
         "send once (nothing saved)",
-        Place::In("Edit and send"),
+        Place::In(topic::EDIT_SEND),
     ),
     row(
         &["Ctrl+d"],
         "the request as sent (again, Esc or Left: the form)",
-        Place::In("Edit and send"),
+        Place::In(topic::EDIT_SEND),
     ),
     row(
         &["Ctrl+s"],
         "a provider's form: save the body as its entry",
-        Place::In("Edit and send"),
+        Place::In(topic::EDIT_SEND),
     ),
-    row(&["Ctrl+n"], "add a header", Place::In("Edit and send")),
+    row(&["Ctrl+n"], "add a header", Place::In(topic::EDIT_SEND)),
     row(
         &["Ctrl+Backspace", "Ctrl+Delete"],
         "remove the header",
-        Place::In("Edit and send"),
+        Place::In(topic::EDIT_SEND),
     ),
     row(
         &["Left", "Right"],
         "the Auth row: its choice",
-        Place::In("Edit and send"),
+        Place::In(topic::EDIT_SEND),
     ),
-    row(&["Esc"], "back", Place::In("Edit and send")),
+    row(&["Esc"], "back", Place::In(topic::EDIT_SEND)),
+    // 3.51.0: the views that had no rows.
+    row(&["Enter"], "start the app", Place::In(topic::APPS)),
+    row(
+        &["Enter"],
+        "pick the line (`pluck menu` prints it)",
+        Place::In(topic::MENU),
+    ),
+    row(
+        &["Enter"],
+        "copy the keys (a product or a topic: open it)",
+        Place::In(topic::KEYS),
+    ),
+    row(
+        &["Right"],
+        "a product or a topic: open it",
+        Place::In(topic::KEYS),
+    ),
+    row(
+        &["Ctrl+r"],
+        "ask every product again (a new build is asked on its own)",
+        Place::In(topic::KEYS),
+    ),
+    // 3.51.0: the help itself, a drill-down (Kludge's).
+    row(
+        &["Left", "Right", "Tab", "Shift+Tab"],
+        "the previous / next topic (wraps; the filter goes)",
+        Place::In(topic::HELP),
+    ),
+    row(
+        &["Up", "Down", "PageUp", "PageDown", "Home", "End"],
+        "move in the topic's keys",
+        Place::In(topic::HELP),
+    ),
+    row(
+        &["Esc"],
+        "clear the filter; with none, close",
+        Place::In(topic::HELP),
+    ),
+    row(&["Ctrl+/"], "close", Place::In(topic::HELP)),
+];
+
+/// The order of Pluck's topics in the help: the main menu's order, then
+/// what several views share, then the help itself (rows of a topic keep
+/// their table order).
+const TOPIC_ORDER: &[&str] = &[
+    topic::MAIN,
+    topic::CLIPBOARD,
+    topic::NOTES,
+    topic::NOTE_EDITOR,
+    topic::PASSWORDS,
+    topic::BROWSER,
+    topic::REPOS,
+    topic::KLUDGE,
+    topic::ISSEI,
+    topic::CONTAINERS,
+    topic::ARTIFACTORY,
+    topic::WINDOWS,
+    topic::PROCESSES,
+    topic::APPS,
+    topic::KEYS,
+    topic::MENU,
+    topic::LEVELS,
+    topic::DETAIL,
+    topic::JSON,
+    topic::CURL_FORM,
+    topic::EDIT_SEND,
+    topic::HELP,
 ];
 
 /// The global hotkeys set in Settings › Hotkeys (empty: off), in the
@@ -624,6 +762,7 @@ fn hotkeys(cfg: &Config) -> Vec<(String, &'static str)> {
         (&cfg.http_hotkey, "HTTP"),
         (&cfg.issei_hotkey, "Issei"),
         (&cfg.artifactory_hotkey, "Artifactory"),
+        (&cfg.keys_hotkey, "Keys: every product's keys"),
         (&cfg.copy_hotkey, "copy in the app you are in"),
     ]
     .into_iter()
@@ -643,7 +782,16 @@ pub const HOTKEYS_GROUP: &str = "Anywhere (Settings › Hotkeys)";
 /// Pluck's help: [`KEYS`], then the global hotkeys `cfg` sets.
 pub fn help(cfg: &Config) -> Help {
     let mut h = Help::new(crate::brand::APP_NAME, "Ctrl");
-    for b in KEYS {
+    let at = |b: &Binding| match b.place {
+        Place::In(t) => TOPIC_ORDER
+            .iter()
+            .position(|x| *x == t)
+            .unwrap_or(TOPIC_ORDER.len()),
+        _ => 0,
+    };
+    let mut keys: Vec<&Binding> = KEYS.iter().collect();
+    keys.sort_by_key(|b| at(b));
+    for b in keys {
         match b.place {
             Place::Type => h.typed(&b.label(), b.what),
             Place::Common(c, noun) => h.shared(c, noun, b.keys),
@@ -660,6 +808,105 @@ pub fn help(cfg: &Config) -> Help {
         h.product(HOTKEYS_GROUP, &keys, what);
     }
     h
+}
+
+/// The named keys a footer entry can start with (`Enter open`,
+/// `Ctrl+Shift+Enter edit and send`, `Up Down scroll`, `Left/Right env`).
+#[cfg(test)]
+const NAMED: &[&str] = &[
+    "Enter",
+    "Esc",
+    "Tab",
+    "Space",
+    "Backspace",
+    "Delete",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+];
+
+/// One word of a footer entry as the keys it names: `Ctrl+p`,
+/// `Shift+Enter`, `Up`, `Left/Right` (two), `Arrows` (four); none for a
+/// word that is no key (`open`, `3 marked`, a bare letter).
+#[cfg(test)]
+fn key_word(w: &str) -> Vec<String> {
+    if w == "Arrows" {
+        return ["Up", "Down", "Left", "Right"].map(String::from).to_vec();
+    }
+    // `Ctrl+/`: the slash is the key, not a separator.
+    let (mods, name) = match w.rfind('+') {
+        Some(i) if i + 1 < w.len() => w.split_at(i + 1),
+        _ => ("", w),
+    };
+    let mods_ok = mods
+        .split('+')
+        .filter(|m| !m.is_empty())
+        .all(|m| matches!(m, "Ctrl" | "Shift" | "Alt" | "Cmd"));
+    if !mods_ok {
+        return Vec::new();
+    }
+    if NAMED.contains(&name) {
+        return vec![w.to_string()];
+    }
+    if mods.is_empty() {
+        // `Left/Right`: named keys only (a bare letter is a word).
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.len() > 1 && parts.iter().all(|p| NAMED.contains(p)) {
+            return parts.iter().map(|p| p.to_string()).collect();
+        }
+        return Vec::new();
+    }
+    // A modifier and one character (`Ctrl+p`, `Ctrl+/`, `Ctrl+,`).
+    if name.chars().count() == 1 {
+        return vec![w.to_string()];
+    }
+    Vec::new()
+}
+
+/// The keys a footer entry names: its leading words while they are keys
+/// (`Up Down Home End scroll` is four; `Enter open` one; `3 marked`
+/// none).
+#[cfg(test)]
+pub fn entry_keys(entry: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in entry.split_whitespace() {
+        let k = key_word(w);
+        if k.is_empty() {
+            break;
+        }
+        out.extend(k);
+    }
+    out
+}
+
+/// The keys of footer `entries` that no row of `topics` (nor the Type and
+/// Shared sections) has: a key the footer shows that the help, and so
+/// `pluck keys`, cannot find. Each as `key (entry)`.
+#[cfg(test)]
+pub fn missing_rows(help: &Help, topics: &[&str], entries: &[String]) -> Vec<String> {
+    let rows: Vec<&Row> = help
+        .rows()
+        .into_iter()
+        .filter(|r| r.section != Section::Product || topics.contains(&r.group.as_str()))
+        .collect();
+    let covered = |k: &str| {
+        rows.iter()
+            .any(|r| klug_help::expand_keys(&r.keys).iter().any(|x| x == k))
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        for k in entry_keys(e) {
+            if !covered(&k) {
+                out.push(format!("{k} ({e})"));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -719,7 +966,7 @@ mod tests {
     #[test]
     fn the_footer_hints_come_from_the_table() {
         assert_eq!(SETTINGS.hint(), "Ctrl+, settings");
-        assert_eq!(HELP.hint(), "Ctrl+/ help");
+        assert_eq!(HELP.hint(), "Ctrl+/ keys");
         assert_eq!(BACK.hint(), "Left back");
         assert_eq!(ESC.hint(), "Esc");
         assert_eq!(TUCK.hint(), "Ctrl+Shift+h tuck away");
@@ -796,5 +1043,265 @@ mod tests {
         let h = help(&cfg).filter("anywhere");
         assert!(h.covers("Ctrl+Shift+d"));
         assert!(!h.render(100).contains("Windows (Tatami)"));
+    }
+
+    // ───────── 3.51.0: the User Guide's table is the help's ─────────
+
+    const DOC_BEGIN: &str =
+        "<!-- keys:begin (generated from src/keys.rs; PLUCK_WRITE_DOCS=1 cargo test keys_doc) -->";
+    const DOC_END: &str = "<!-- keys:end -->";
+
+    /// The help as Markdown: a table per topic, in the help's order.
+    fn doc_table(h: &klug_help::Help) -> String {
+        let cell = |s: &str| s.replace('|', "\\|");
+        let mut out = String::new();
+        for t in h.topics(None) {
+            out.push_str(&format!(
+                "\n#### {}\n\n| Keys | What |\n| --- | --- |\n",
+                t.title
+            ));
+            for r in h.topic_rows(&t.name) {
+                let keys = if r.keys.starts_with('(') {
+                    cell(&r.keys)
+                } else {
+                    format!("`{}`", r.keys.replace(", ", "` `"))
+                };
+                out.push_str(&format!("| {} | {} |\n", keys, cell(&r.what)));
+            }
+        }
+        out
+    }
+
+    /// `docs/USER_GUIDE.md`'s key table is `keys::help` (the default
+    /// settings' hotkeys), so the guide never says a key the panel does not
+    /// take, nor leaves one out. `PLUCK_WRITE_DOCS=1` writes it.
+    #[test]
+    fn keys_doc_table_is_the_help() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/USER_GUIDE.md");
+        let guide = std::fs::read_to_string(&path).unwrap();
+        let (Some(b), Some(e)) = (guide.find(DOC_BEGIN), guide.find(DOC_END)) else {
+            panic!("no {DOC_BEGIN} … {DOC_END} in the guide");
+        };
+        let want = doc_table(&help(&Config::default()));
+        let have = &guide[b + DOC_BEGIN.len()..e];
+        if have.trim() == want.trim() {
+            return;
+        }
+        if std::env::var_os("PLUCK_WRITE_DOCS").is_some() {
+            let new = format!(
+                "{}{DOC_BEGIN}\n{}\n{}",
+                &guide[..b],
+                want.trim(),
+                &guide[e..]
+            );
+            std::fs::write(&path, new).unwrap();
+            return;
+        }
+        panic!("the guide's key table is out of date: PLUCK_WRITE_DOCS=1 cargo test keys_doc");
+    }
+
+    // ───────── 3.51.0: the table and the handlers agree ─────────
+
+    /// The panel's key handlers, without their tests.
+    fn handler_sources() -> Vec<(&'static str, &'static str)> {
+        let cut = |s: &'static str| match s.find("#[cfg(test)]\nmod tests") {
+            Some(i) => &s[..i],
+            None => s,
+        };
+        vec![
+            ("app.rs", cut(include_str!("app.rs"))),
+            ("app/editor.rs", cut(include_str!("app/editor.rs"))),
+            ("app/help.rs", cut(include_str!("app/help.rs"))),
+            ("app/jsonui.rs", cut(include_str!("app/jsonui.rs"))),
+            ("app/repos.rs", cut(include_str!("app/repos.rs"))),
+            ("app/preview.rs", cut(include_str!("app/preview.rs"))),
+            ("app/textsearch.rs", cut(include_str!("app/textsearch.rs"))),
+        ]
+    }
+
+    /// egui's `Key::X` as the table spells it.
+    fn key_name(k: &str) -> String {
+        match k {
+            "Escape" => "Esc".into(),
+            "ArrowUp" => "Up".into(),
+            "ArrowDown" => "Down".into(),
+            "ArrowLeft" => "Left".into(),
+            "ArrowRight" => "Right".into(),
+            "Slash" => "/".into(),
+            "Comma" => ",".into(),
+            "Minus" => "-".into(),
+            "Equals" => "=".into(),
+            "Plus" => "+".into(),
+            n if n.len() == 4 && n.starts_with("Num") => n[3..].into(),
+            n if n.len() == 1 => n.to_lowercase(),
+            n => n.into(),
+        }
+    }
+
+    /// The word after `Key::` at `at` (an identifier).
+    fn ident(s: &str, at: usize) -> &str {
+        let rest = &s[at..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// `Modifiers::CTRL | Modifiers::SHIFT` as the table's prefix.
+    fn mods(m: &str) -> String {
+        let mut out = String::new();
+        if m.contains("CTRL") || m.contains("COMMAND") {
+            out.push_str("Ctrl+");
+        }
+        if m.contains("SHIFT") {
+            out.push_str("Shift+");
+        }
+        if m.contains("ALT") {
+            out.push_str("Alt+");
+        }
+        out
+    }
+
+    /// Every key a handler takes by name, with the function it is in:
+    /// `chord(Key::P)` (Ctrl+p), `shift_chord(Key::Enter)`,
+    /// `chord(Key::G, true)` and `lead_key(ctx, Key::H, true)`
+    /// (Ctrl+Shift), `consume(Modifiers::SHIFT, Key::Enter)`,
+    /// `consume_key(…)`, `key_pressed(Key::Escape)`.
+    fn handled() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (file, src) in handler_sources() {
+            let fn_at = |at: usize| -> String {
+                let head = &src[..at];
+                match head.rfind("fn ") {
+                    Some(i) => format!("{file}:{}", ident(src, i + 3)),
+                    None => file.to_string(),
+                }
+            };
+            let mut push = |at: usize, key: String| out.push((key, fn_at(at)));
+            for (i, _) in src.match_indices("chord(Key::") {
+                let k = ident(src, i + "chord(Key::".len());
+                let after = &src[i + "chord(Key::".len() + k.len()..];
+                let shifted = src[..i].ends_with("shift_") || after.starts_with(", true");
+                let p = if shifted { "Ctrl+Shift+" } else { "Ctrl+" };
+                push(i, format!("{p}{}", key_name(k)));
+            }
+            for (i, _) in src.match_indices("lead_key(ctx, Key::") {
+                let k = ident(src, i + "lead_key(ctx, Key::".len());
+                let after = &src[i + "lead_key(ctx, Key::".len() + k.len()..];
+                let p = if after.starts_with(", true") {
+                    "Ctrl+Shift+"
+                } else {
+                    "Ctrl+"
+                };
+                push(i, format!("{p}{}", key_name(k)));
+            }
+            // `chord(Modifiers::SHIFT, Key::N)`: the note editor's chord
+            // adds Ctrl itself.
+            for pat in [
+                "consume(Modifiers::",
+                "consume_key(Modifiers::",
+                "chord(Modifiers::",
+            ] {
+                for (i, _) in src.match_indices(pat) {
+                    let rest = &src[i + pat.len() - "Modifiers::".len()..];
+                    let Some(k) = rest.find("Key::") else {
+                        continue;
+                    };
+                    let m = &rest[..k];
+                    if m.contains(')') {
+                        continue;
+                    }
+                    let key = ident(rest, k + "Key::".len());
+                    let lead = if pat.starts_with("chord") && !m.contains("CTRL") {
+                        "Ctrl+"
+                    } else {
+                        ""
+                    };
+                    push(i, format!("{lead}{}{}", mods(m), key_name(key)));
+                }
+            }
+            // `only(Key::ArrowDown, true)`: exactly Alt (false: Shift).
+            for (i, _) in src.match_indices("only(Key::") {
+                let k = ident(src, i + "only(Key::".len());
+                let after = &src[i + "only(Key::".len() + k.len()..];
+                let p = if after.starts_with(", true") {
+                    "Alt+"
+                } else {
+                    "Shift+"
+                };
+                push(i, format!("{p}{}", key_name(k)));
+            }
+            for (i, _) in src.match_indices("key_pressed(Key::") {
+                let k = ident(src, i + "key_pressed(Key::".len());
+                push(i, key_name(k));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The handlers take no key the help leaves out: every key taken by
+    /// name in `app.rs` and `app/` is a row (`Help::covers`). The ones a
+    /// handler takes through a loop or a table are listed in
+    /// `the_table_has_no_key_no_handler_takes`.
+    #[test]
+    fn every_key_a_handler_takes_is_in_the_table() {
+        let h = help(&Config::default());
+        let taken = handled();
+        assert!(taken.len() > 60, "{}", taken.len());
+        // Taken, but not keys a person presses for a feature: the note
+        // editor's Ctrl+v on macOS (egui pastes on Cmd+v only), the
+        // expanded view's Cmd+Shift+m spelled Ctrl+Shift+m (in the table).
+        let not_features = ["Ctrl+v"];
+        let missing: Vec<String> = taken
+            .iter()
+            .filter(|(k, _)| !h.covers(k) && !not_features.contains(&k.as_str()))
+            .map(|(k, f)| format!("{k} in {f}"))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "keys taken with no row:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// The other way: every key of a row is taken by a handler by name, or
+    /// through a table or loop named here (the note editor's `ed_key`, the
+    /// digit loops, the jump letters, text typed in a field).
+    #[test]
+    fn the_table_has_no_key_no_handler_takes() {
+        let taken: Vec<String> = handled().into_iter().map(|(k, _)| k).collect();
+        // Taken elsewhere: the note body's keys (`editor.rs`'s `ed_key`,
+        // matched there by `Key::X if lead && m.shift`), the digit chords
+        // (a loop over `Key::Num1..`), JSON's Shift+move (a loop), the
+        // jump letters and Repos' `/` (text typed in the field), the
+        // placeholders (`(search field)`).
+        let elsewhere = |k: &str| -> bool {
+            let ed = include_str!("app/editor.rs");
+            let body = ed.find("fn ed_key").map_or("", |i| &ed[i..i + 2000]);
+            let letter = k.rsplit('+').next().unwrap_or_default().to_uppercase();
+            (k.starts_with("Ctrl+") && body.contains(&format!("Key::{letter} if lead")))
+                || (k.starts_with("Alt+") && body.contains("if m.alt"))
+                // JSON and code: Shift with a move, a loop over the moves.
+                || (k.starts_with("Shift+")
+                    && include_str!("app/jsonui.rs").contains("Shift with a move selects lines"))
+                || (k.starts_with("Ctrl+") && k[5..].parse::<u8>().is_ok())
+                || k.starts_with('(')
+                || matches!(k, "a-z" | "/")
+        };
+        let mut not_taken = Vec::new();
+        for b in KEYS {
+            for k in b.keys {
+                if !taken.iter().any(|t| t == k) && !elsewhere(k) {
+                    not_taken.push(format!("{k} ({}: {})", b.label(), b.what));
+                }
+            }
+        }
+        assert!(
+            not_taken.is_empty(),
+            "rows whose key no handler takes by name:\n{}",
+            not_taken.join("\n")
+        );
     }
 }

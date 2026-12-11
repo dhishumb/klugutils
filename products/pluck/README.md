@@ -484,6 +484,7 @@ deletes nothing. Details in the
 | `pluck import-curl` | Open the panel on the Import curl form (Kludge), with the newest curl command you copied in it. |
 | `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment; then one line each for `kludge embeddings check` (verdict, embedder, mismatched or re-embedding tables), `kludge server status --json` (running, embedder, re-embed) and `kludge ask --dry-run --json` (available, and the agent, its kind and where it was chosen; with Kludge 6.10.0 or 6.11.0 `kludge ask --help` and `[search] ask_agent`; never a real ask). Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
+| `pluck keys [--json\|--tsv] [WORDS]` | The panel's keys, as `Ctrl+/` shows them; words narrow them (exit 1: nothing matches). `--json` is the shared `{"schema":1,…}` list every klugutils product prints. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, whether macOS grants Accessibility, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
 | `pluck daemon install\|uninstall` | Write and load / unload and remove the LaunchAgent (launch at login, restart on crash). |
@@ -499,79 +500,49 @@ command line.
 kept (a run keeps going); `Ctrl+Shift+h` again, from any app, brings it
 back as it was. Each view's footer says so in its right corner
 (`Ctrl+Shift+h tuck away`; in the header's corner when the view's keys
-fill the footer), the Help (`Ctrl+/`) lists it second among the shared
-keys, and Settings › Hotkeys shows it.
+fill the footer).
 
-| Key | Where | Action |
-| --- | --- | --- |
-| `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was |
-| `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard); open behind another app: bring it back; tucked away: back as it was |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Passwords, Browser, Code, Data & cloud, Run, System; again (or `Space` with nothing typed): jump keys, one letter per entry |
-| `Ctrl+Shift+a` | anywhere | Open Browser directly (3.35.0 default) |
-| `Ctrl+Shift+y` | anywhere | Open Passwords directly, when `yoink` is installed (3.35.0) |
-| `Ctrl+Shift+p` | anywhere | Open Processes directly |
-| `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
-| `Ctrl+Shift+c` | anywhere | Copy in the current app (each press logs sent, not permitted or failed; never the text) |
-| `Ctrl+Shift+1`–`Ctrl+Shift+9` | anywhere | Paste slot N without opening the panel |
-| type / `Up` `Down` / `Enter` | panel | Filter / move / paste the item |
-| `Tab` | panel | Text → Media → Pinned → Secrets |
-| `Ctrl+p` · `Ctrl+n` · `Ctrl+s` | panel (Clipboard) | Pin · name · save as a Secret |
-| `Ctrl+1`–`Ctrl+9` | panel | Bind the item to slot N |
-| `Ctrl+Backspace` | panel | Delete the item |
-| `Ctrl+,` | panel | Open Settings |
-| `Ctrl+/` | panel | Help: every key above, as rows you filter by typing (`Esc` clears, then closes); the note editor keeps `Ctrl+/` for its editing keys. Also in Settings › Help |
-| `Esc` | panel | Close (in a source opened from the launcher: back). Clicking elsewhere leaves the panel open (3.22.1) |
-| `Ctrl+Shift+h` | anywhere, only while something is tucked | Bring it back as it was, even after another view opened meanwhile (3.25.3) |
-| `Enter` / `Right` · `Left` | launcher | Open a source or a group · back one level |
-| `Enter` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
-| `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |
-| `Ctrl+Enter` · `Esc` | note editor | Save and close (`Esc` from the Notes list: save and back) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+n` · `Ctrl+Backspace` | Notes | Open · paste the body · new · delete |
-| `Enter` · `Ctrl+m` · `Ctrl+Backspace` | Tatami | Show the workspace or focus the window · move the window to a workspace by name (a new name makes it) · close the window |
-| `Ctrl+n` · `Ctrl+r` · `Ctrl+Backspace` | Tatami | New workspace (named in the search field) · rename the workspace · delete it (twice; Tatami refuses one with windows) |
-| `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
-| `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
-| `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` | HTTP, a request | Open it ready to edit (Edit and send, 3.30.0, Kludge 7.3.0; older: the request as sent, `http show`; `Ctrl+Shift+Enter` does the same) · send at once, in the panel · copy as curl · copy its token · open it in Kludge (7.4.0: the request; before, the tab) |
-| `Enter` · `Ctrl+Enter` | HTTP, a flow or **As saved** (Kludge 8.1.0) | Open it ready to edit, filled from the flow (3.30.0; `Shift+Enter` does the same) · send with it at once |
-| `Ctrl+c` · `Ctrl+j` · `Ctrl+e` | HTTP, a send's view or a provider's body | Copy the body as received · copy it pretty-printed · show the masked values |
-| `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (any view since 3.21.0; `Ctrl+o` shows a clipboard item or a note read-only) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
-| `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` | a code hit's lines (Kludge › Code index) | Move the cursor line · fold a block or go up, unfold or go in · find · copy the line (or the lines selected) · copy `repo/path:line` · copy all the code · open Kludge at the cursor's line · the next or previous hit |
-| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` | Edit and send form | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Open the runprovider request ready to edit, with its body (3.31.0, Kludge 7.3.0; older: its body, formatted) · send the runprovider request with it at once · its last send |
-| `Ctrl+Enter` · `Ctrl+s` · `Ctrl+d` · `Esc` | Edit and send form, a provider's (3.31.0) | Send once (`--provider`; nothing changed: as Kludge fills it) · save the body as the provider's entry (Kludge 8.4.0; over a saved entry: `Ctrl+s` again replaces it, `Esc` keeps it) · the body as Kludge fills it · back |
-| `Enter` · `Ctrl+c` | HTTP › Token presets, a preset | Fetch it and show it (hidden) · fetch and copy it |
-| `Ctrl+Enter` · `Ctrl+o` | HTTP, a collection or folder | Run it (`http run`), in the panel · its last run |
-| `Enter` · `Ctrl+Enter` | HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |
-| `Enter` | HTTP › Import from a link… | Import the link; after a 401 or 403, with the preset picked or a pasted token (hidden, on stdin); on the result, open the collection |
-| `Ctrl+i` | Clipboard, a curl command | The Import curl form, on it |
-| `Tab` `Shift+Tab` · `Up` `Down` · `Enter` · `Ctrl+Enter` · `Esc` | Import curl form | Next or previous field · a suggestion (`Tab` picks it) · newline in the command, next field elsewhere · import · cancel |
-| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Kludge, a profile's key | Edit its value · copy the value · reveal or hide the values · new key · delete (press twice) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+o` | Kludge, Ask Kludge… › Ask: *question* | Ask (`kludge ask`), the answer streaming in the panel, then the answer again · ask again · copy the answer · the answer |
-| `Ctrl+k` · `Esc` · `Ctrl+c` | Kludge, an answer streaming in | Stop it · back, leaving it running · copy the answer so far |
-| `Enter` · `Ctrl+Enter` | Kludge, an answer's source row | Its lines, the note or the HTTP history entry · (code) open Kludge at the file and line |
-| `Enter` | Kludge, a search's dim `Enter: check embeddings` row | Run `kludge embeddings check` in the panel |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · pick where to open Kludge at the line (a new Ply tab) · copy `path:line` |
-| `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
-| `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
-| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
-| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: its tab `run - <name>` in the Ply session `issei` (3.49.0; going to it when it runs there), or in the panel without Ply (prod: press twice, `Esc` cancels) · test it · debug it in its tab `debug - <name>` (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env, remembered |
-| `Ctrl+k` · `Ctrl+g` | Issei, Run › a project or a profile | Stop what its tab runs (SIGHUP through Ply; Issei puts the `.env` back) · go to its tab (Ply 3.2.0) |
-| `Enter` · `Ctrl+o` · `Ctrl+k` | Issei, Run › Sync dependencies › an app | Run Issei's command for it in its tab `sync - <project>/<app>` (3.49.0, Issei 6.1.0; going to it while it runs) · the exact command · stop it |
-| `Enter` · `Ctrl+k` · `Ctrl+g` · `Ctrl+o` | Issei, All projects › a project › `make <target>` | Run `make <target>` in the project's root in its tab `make - <project>: <target>` (3.50.0, Issei 7.1.0; going to it while it runs) · stop it · go to its tab · the command |
-| `Space` · `Enter` | Issei, the debug chooser | Debug or run the app · start the Debug tab |
-| `Enter` · `Ctrl+u` · `Ctrl+o` | Passwords, a login | Open it (3.36.0) · copy the username · open the site, then copy the password |
-| `Enter` · `Ctrl+e` | Passwords, a field of an open login | Copy it (a hidden one as a self-clearing secret; Site opens the site and copies the password) · show a hidden field in place or hide it again (hidden by itself after 30 s, on leaving, on the panel hiding) |
-| `Ctrl+o` · `Ctrl+p` | Issei, Run › a project or a profile | Its tab's details (what it said, why it failed), else its last run here · a one-off env policy for the next launch |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · Branch in Kludge's Git tab (Issei 3.0.0; before, `story prep` in the panel) · copy its URL |
-| `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |
-| `Enter` | Artifactory, Update credentials | Your user ID, then your password or API key, in the search field |
-| `Up` `Down` `PageUp` `PageDown` `Home` `End` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll (`End` in a run view: follow its output) · copy the text (the real values) · back |
-| `Ctrl+e` · `Ctrl+k` | detail view | Reveal or hide its secrets · stop a running run |
-| `Ctrl+r` | Kludge, Issei, Artifactory | Load the level again |
+**Finding a key** (3.51.0): the footer, the help and Keys all read one
+table, so they agree.
 
-Everything is on Control, also on Windows. Full reference:
-[User Guide](docs/USER_GUIDE.md).
+- **The footer** is one line in every view: the view's most-used keys,
+  then `Ctrl+/ keys`. When the rest do not fit it ends
+  `... Ctrl+/ keys`; nothing is ever cut in half.
+- **`Ctrl+/`** opens the help on **Here: <the view you are in>**, with
+  the topics (and how many keys each has) beside it, or on one line when
+  the panel is narrow. `Left` / `Right` or `Tab` / `Shift+Tab` switch
+  topic, `Up` / `Down` move; type to search every topic at once (each hit
+  names its topic); `Esc` clears, then closes. The note editor keeps
+  `Ctrl+/` for its editing keys sheet.
+- **Keys** (System › Keys, jump key `y`, or a **Show Keys** hotkey of
+  your own): type what you want to do and get every installed klugutils
+  product's keys for it, `product · topic · keys` and what they do;
+  `Enter` copies them. With nothing typed: product, then topic, then
+  keys. Each product is asked `<product> --version` and, only when it
+  is new enough to have the shared list, `<product> keys --json` (Ermine
+  through `ermine`; 2 s each, off the panel's thread, kept until that
+  binary changes; `Ctrl+r` asks again). An older one is never given
+  `keys` and is listed once as `<product>: no key list (update it —
+  needs X.Y.Z)`.
+- **`pluck keys [--json|--tsv] [words]`** prints them in a terminal.
+
+The global hotkeys (Settings › Hotkeys changes them):
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+Shift+v` | Toggle the panel (Clipboard); open behind another app: bring it back; tucked away: back as it was |
+| `Ctrl+Shift+Space` | The launcher: Clipboard, Notes, Passwords, Browser, Code, Data & cloud, Run, System; again (or `Space` with nothing typed): jump keys |
+| `Ctrl+Shift+a` · `Ctrl+Shift+y` · `Ctrl+Shift+p` | Browser · Passwords (with `yoink`) · Processes |
+| `Ctrl+Shift+n` | New note (the panel as a note editor) |
+| `Ctrl+Shift+c` | Copy in the current app |
+| `Ctrl+Shift+1`–`Ctrl+Shift+9` | Paste slot N without opening the panel |
+| `Ctrl+Shift+h` | Only while something is tucked away: bring it back as it was |
+
+Every key inside the panel, by topic, is in the
+[User Guide](docs/USER_GUIDE.md#every-key-by-topic) (generated from the
+same table and checked by a test). Everything is on Control, also on
+Windows; `Cmd` works too on macOS.
+
 
 ## Settings
 

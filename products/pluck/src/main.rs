@@ -84,6 +84,9 @@ pub enum Event {
     /// Open the panel straight into Artifactory (`artifactory_hotkey`,
     /// 3.15.0).
     ShowArtifactory,
+    /// Open the panel straight into Keys (`keys_hotkey`, 3.51.0): every
+    /// installed product's keys.
+    ShowKeys,
     /// Open the Import curl form (`pluck import-curl`, 3.11.0) on the
     /// newest curl command on the clipboard.
     ImportCurl,
@@ -399,6 +402,7 @@ fn wake_for(event: Event, visible: bool, focused: bool) -> Wake {
             | Event::ShowHttp
             | Event::ShowIssei
             | Event::ShowArtifactory
+            | Event::ShowKeys
             | Event::ShowBrowser
             | Event::ShowPasswords
             | Event::ImportCurl
@@ -473,6 +477,7 @@ pub fn reload_config() {
         || old.http_hotkey != new.http_hotkey
         || old.issei_hotkey != new.issei_hotkey
         || old.artifactory_hotkey != new.artifactory_hotkey
+        || old.keys_hotkey != new.keys_hotkey
         || old.browser_hotkey != new.browser_hotkey
         || old.passwords_hotkey != new.passwords_hotkey
         || old.copy_hotkey != new.copy_hotkey
@@ -725,6 +730,11 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
             say!("artifactory_hotkey {artifactory} not registered: no /usr/bin/curl was found");
         }
     }
+    // Keys' (3.51.0): off unless set; always there (Pluck's own keys).
+    let keys = cfg.keys_hotkey.trim();
+    if !keys.is_empty() {
+        out.push((normalize_accel(keys), Event::ShowKeys));
+    }
     // The Browser's (3.22.0): off unless set; always there (without Ermine
     // it searches in the default browser).
     let browser = cfg.browser_hotkey.trim();
@@ -973,6 +983,7 @@ mod tests {
             Event::ShowHttp,
             Event::ShowIssei,
             Event::ShowArtifactory,
+            Event::ShowKeys,
             Event::ShowBrowser,
             Event::ShowPasswords,
             Event::ImportCurl,

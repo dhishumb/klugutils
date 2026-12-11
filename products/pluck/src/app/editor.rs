@@ -703,7 +703,8 @@ impl PluckApp {
             _ => "Esc save and back",
         };
         if self.note.ed.keys {
-            return format!("{m}/ or Esc close the keys");
+            // 3.51.0: the tail says `Ctrl+/ close`.
+            return "Esc close the keys".to_string();
         }
         match self.note.field {
             NoteField::Label => format!("Enter body   {m}Enter save   {close}"),

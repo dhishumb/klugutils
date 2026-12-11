@@ -90,6 +90,10 @@ pub struct Config {
     /// Opens the panel straight into the Artifactory source. Empty (the
     /// default) means off, and a blank value stays blank.
     pub artifactory_hotkey: String,
+    /// Opens the panel straight into Keys (3.51.0): every installed
+    /// product's keys, searched. Empty (the default) means off, and a
+    /// blank value stays blank.
+    pub keys_hotkey: String,
     /// Where a run went last (3.16.0), by what it was for: `issei:<slug>`,
     /// `issei-profile:<name>`, `issei:open`, `kludge:<root>` (`kludge:`
     /// for Open Kludge) → `ply:<session>` or `here`. The picker highlights
@@ -353,6 +357,7 @@ impl Default for Config {
             artifactory_repo: String::new(),
             artifactory_alias: String::new(),
             artifactory_hotkey: String::new(),
+            keys_hotkey: String::new(),
             containers_show_all: false,
             note_wrap: true,
             terminal: "auto".into(),
@@ -721,6 +726,7 @@ impl Config {
             &self.http_hotkey,
             &self.issei_hotkey,
             &self.artifactory_hotkey,
+            &self.keys_hotkey,
             &self.browser_hotkey,
             &self.passwords_hotkey,
             &self.copy_hotkey,
@@ -837,6 +843,19 @@ mod tests {
         assert_eq!(blank.tatami_hotkey.trim(), "", "blank → still off");
         let (set, _) = parse(r#"{"tatami_hotkey": "Alt+o"}"#).unwrap();
         assert_eq!(set.tatami_hotkey, "Alt+o");
+    }
+
+    /// 3.51.0: Show Keys is off until set, kept when set.
+    #[test]
+    fn the_keys_hotkey_is_off_by_default() {
+        assert_eq!(Config::default().keys_hotkey, "");
+        let (cfg, rewrite) =
+            parse(r#"{"seen_shortcuts_335": true, "toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
+        assert_eq!(cfg.keys_hotkey, "", "missing → off");
+        assert!(!rewrite);
+        let (set, _) =
+            parse(r#"{"seen_shortcuts_335": true, "keys_hotkey": "Ctrl+Shift+k"}"#).unwrap();
+        assert_eq!(set.keys_hotkey, "Ctrl+Shift+k");
     }
 
     #[test]

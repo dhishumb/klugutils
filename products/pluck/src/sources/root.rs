@@ -86,6 +86,8 @@ pub enum EntryId {
     Processes,
     Settings,
     CheckTools,
+    /// 3.51.0: every installed product's keys, searched.
+    Keys,
 }
 
 pub struct Entry {
@@ -273,7 +275,7 @@ pub const GROUPS: [Group; 4] = [
     Group {
         id: GroupId::System,
         label: "System",
-        hint: "windows, processes, settings",
+        hint: "windows, processes, keys, settings",
         aliases: &[],
         members: &[
             // 3.38.0 (Linux): the desktop apps, Ply and Ermine.
@@ -297,6 +299,15 @@ pub const GROUPS: [Group; 4] = [
                 "yours; Enter ends one",
                 &["ps", "kill"],
                 Target::Source(SourceId::Processes),
+            ),
+            // 3.51.0: "the help needs to run across everything" (the
+            // user): a word finds the keys of every product installed.
+            entry(
+                EntryId::Keys,
+                "Keys",
+                "every product's keys: type what you want to do",
+                &["keybinding", "shortcut", "hotkey", "help", "bind"],
+                Target::Source(SourceId::Keys),
             ),
             entry(
                 EntryId::Settings,
@@ -541,8 +552,9 @@ const fn jump(
     }
 }
 
-/// The jump keys, one flat table (Design 9b's letters).
-pub const JUMPS: [Jump; 18] = [
+/// The jump keys, one flat table (Design 9b's letters; 3.51.0: `y` for
+/// Keys, the free letter of its name).
+pub const JUMPS: [Jump; 19] = [
     jump("browser", 'b', "Browser", EntryId::Browser, Then::Open),
     jump(
         "google",
@@ -621,6 +633,7 @@ pub const JUMPS: [Jump; 18] = [
         EntryId::Artifacts,
         Then::Open,
     ),
+    jump("keys", 'y', "Keys", EntryId::Keys, Then::Open),
 ];
 
 /// A letter `jump_keys` may give: one lowercase ASCII letter or digit.

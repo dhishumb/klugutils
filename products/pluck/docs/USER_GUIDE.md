@@ -233,9 +233,9 @@ f  Artifacts              Run
 - `Up`, `Down` and `Enter` work on the jump rows too; `Esc` leaves jump
   mode (the menu stays). A space after typed text is a plain space.
 - The footer says so (3.47.0): with nothing typed, the menu's (and a
-  group's) reads `Enter open   Space jump keys   Ctrl+, settings   Ctrl+/
-  help   Esc`; the `Space` hint goes once you type; in jump mode it reads
-  `a letter opens it   Up Down Enter   Esc leave`.
+  group's) reads `Enter open  Space jump keys  Ctrl+, settings  Esc
+  Ctrl+/ keys`; the `Space` hint goes once you type; in jump mode it
+  reads `a letter opens it  Up Down Enter  Esc leave  Ctrl+/ keys`.
 - Change a letter in Settings › Hotkeys › **Jump keys** (`jump_keys` in
   config.json), as `name=letter`, comma-separated: `dynamodb=y, s3=3`.
   A letter you give takes it from the entry that had it.
@@ -2415,13 +2415,55 @@ footer's right corner says `Ctrl+Shift+h tuck away` (3.50.0; the
 header's, when the view's keys fill the footer). There is no plain
 `Ctrl+h`: in the note editor that is find and replace.
 
-`Ctrl+/` in the panel shows every key below as a list (Help), in the
-layout every klugutils product shares: what you can type first, then the
-shared keys (leader `Ctrl`), then Pluck's keys by view and the global
-hotkeys Settings sets. Type to filter it (each word must match: `copy
-json`); `Esc` clears what you typed, then closes it, and the view under it
-is as you left it. In the note editor `Ctrl+/` stays the editing keys
-sheet. Settings › Help shows the same list.
+### Finding a key (3.51.0)
+
+Three places, from the quickest to the widest. They all read one table
+(`src/keys.rs`), so they agree, and a test checks that every key a view's
+footer names is in it.
+
+- **The footer** is one line in every view and never wraps: the view's
+  most-used keys first, as many as fit, then `Ctrl+/ keys`. When the
+  others do not fit it ends `... Ctrl+/ keys`, and `Ctrl+/` shows them
+  all. A narrow panel shows fewer, never a cut one.
+- **The help, `Ctrl+/`**, opens on **Here: <the view you are in>** (the
+  Clipboard's keys over the Clipboard, the note editor's over a note).
+  The topics are listed with how many keys each has: a column on the
+  left, or one line (`‹ Here: Clipboard  8 ›   1/24`) when the panel is
+  narrow. `Left` / `Right` (or `Tab` / `Shift+Tab`) go to the previous
+  or next topic and wrap around; `Up` / `Down`, `PageUp` / `PageDown`,
+  `Home` / `End` move in its keys. Type to search every topic at once
+  (each word must match: `copy json`); each hit names its topic. `Esc`
+  clears what you typed, then closes the help; `Ctrl+/` closes it too,
+  and the view under it is as you left it. In the note editor `Ctrl+/`
+  stays the editing keys sheet (its keys are in the help's **Note
+  editor** topic). Settings › Help shows the same list.
+- **Keys, every product** (System › **Keys**; jump key `y`; a hotkey of
+  your own in Settings › Hotkeys › **Show Keys**, off until you set one).
+  Type what you want to do (`split`, `fold`, `tuck`) and get the keys of
+  every installed klugutils product that do it, one row each:
+  `ply · Panes · Ctrl+b %` with what it does beside it. `Enter` copies the
+  keys. With nothing typed it is a drill-down: the products, then a
+  product's topics, then a topic's keys. Pluck's own keys are read
+  in-process; each other product (Ply, Kludge, Issei, Tatami, Ermine
+  through `ermine`, Yoink) is found where Pluck finds them (`$PATH`,
+  `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) and asked
+  `<product> --version` first: only a version with the shared list
+  (ply 3.25.0, kludge 8.16.0, issei 7.2.0, tatami 3.1.0, ermine 3.15.0,
+  yoink 2.4.0 or later) is then asked `<product> keys --json`. An older
+  one is never given `keys` (it could take it for something else, such
+  as a page to open) and says `ermine: no key list (update it — needs
+  3.15.0)`. The answer is kept until that binary changes (or, for a
+  launcher script such as `~/.local/bin/ermine`, the program it runs): a
+  new build is asked again the next time Keys opens; `Ctrl+r` asks them
+  all again. Each call has 2 seconds and never holds the others back. One
+  that is not installed says `<product>: no key list (not installed)`;
+  one new enough whose `keys` fails or hangs says `<product>: no key list
+  (update it)`.
+- **`pluck keys [--json|--tsv] [words]`** prints the panel's keys in a
+  terminal: the help's picture, or the shared JSON (`{"schema":1,
+  "product":"pluck","keys":[{"keys","what","topic","section"}]}`, what
+  Keys reads from every product), or tab-separated. Words narrow it, as
+  typing does in the help; nothing matching exits 1.
 
 
 ### Global (work anywhere on the system)
@@ -2436,108 +2478,283 @@ sheet. Settings › Help shows the same list.
 | `Ctrl+Shift+n`   | Open the note editor on a new note (rebindable)                        |
 | (off)            | Open the panel straight into Tatami's windows: set **Show Tatami windows**, e.g. `Alt+o` |
 | (off)            | Open the panel straight into Containers: set **Show containers**, e.g. `Ctrl+Shift+d` |
+| (off)            | Open Keys, every product's keys: set **Show Keys** (3.51.0)              |
 | `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
 
-### Inside the panel (input focused)
+### Every key, by topic
 
-| Key             | Action                                                                  |
-| --------------- | ----------------------------------------------------------------------- |
-| Type text       | Filter the list (case-insensitive substring on item text / secret label)|
-| `Up` / `Down`   | Move selection within the filtered list                                 |
-| `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; Cmd+v pastes) |
-| `Esc`           | Hide the panel                                                          |
-| `Ctrl+Shift+h`  | Tuck the panel away, everything kept (any view; 3.22.1); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was. With something tucked while another view shows (3.25.3), back to it |
-| `Tab` / `Shift+Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
-| `Ctrl+p`            | Pin / unpin the highlighted clip                                        |
-| `Ctrl+n`            | Name the highlighted clip / pinned item (rename a secret)               |
-| `Ctrl+1`..`Ctrl+9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
-| `Ctrl+s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
-| `Ctrl+Backspace`            | Delete the highlighted clip, pinned item or secret (also `Cmd+` + forward delete) |
-| `Ctrl+o`            | On a secret: view it, hidden until `Ctrl+e`; on a text item: view it read-only, JSON formatted (3.21.0) |
-| `Ctrl+i`            | On a curl command (with Kludge installed): the Import curl form on it   |
-| `Ctrl+,`            | Close the panel and open the Settings window                            |
+The help's topics, in its order, as `Ctrl+/` shows them with the default
+hotkeys (this table is generated from the help and checked by a test).
+`Ctrl` is `Cmd` too on macOS for the panel's chords.
 
-The `Ctrl+p Ctrl+n Ctrl+1–9 Ctrl+s Ctrl+Backspace` rows apply inside the
-Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
+<!-- keys:begin (generated from src/keys.rs; PLUCK_WRITE_DOCS=1 cargo test keys_doc) -->
+#### Type
 
-### In the launcher
+| Keys | What |
+| --- | --- |
+| (search field) | at the main menu: search every source; in a source: narrow its list |
+| `Space` `Shift+Space` | on an empty main-menu search: jump keys, one letter per entry |
+| `/` | in Repos, then words: search the code (Enter searches now, Esc leaves) |
+| (this help) | type to filter every topic (each hit names its topic); Esc clears, then closes |
+| (Keys) | System › Keys, then a word: every installed product's keys that hold it |
 
-| Key             | Action                                                                  |
-| --------------- | ----------------------------------------------------------------------- |
-| Type text       | At the main menu: its entries, then every source's matches, then `Search Google: …` |
-| `Enter` / `Right` | Open the highlighted entry or group (main menu), or group (a tree level); act on a search hit |
-| `Left`          | Up one level: an entry to its group, a group to the main menu (with an empty search field) |
-| `Space` (nothing typed) | Main menu or a group: jump keys; then a letter opens its entry, `Esc` leaves (3.35.0) |
-| `Enter` · `Ctrl+u` · `Ctrl+o` (a login) | Passwords: open the entry (3.36.0) · copy the username · open the site, then copy the password (3.35.0) |
-| `Enter` · `Ctrl+e` (a field of an entry) | Passwords: copy it (Username a normal clip, Site opens the site and copies the password) · show a hidden field in place, or hide it again (3.36.0) |
-| `Esc`           | The same; close at the main menu                                        |
-| `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
-| `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
-| `Ctrl+g` (a pull request row: Browser, Pull requests, the main menu) | Its code in Repos, at its head branch (3.29.0) |
-| `Enter` · `Ctrl+Backspace` (Repos' top) | Open the repository · forget a recent one (3.29.0) |
-| `Enter` · `Left` or `Backspace` · `Space` (Repos, a repository) | Open a folder or preview a file · back up (with nothing typed) · mark a file or folder (with nothing typed) |
-| `Ctrl+s` · `Ctrl+c` · `Ctrl+p` · `Shift+Enter` (Repos, a file or folder) | Save what is marked, or the row · copy the file's text · copy its raw link (a folder: its page) · open it on GitHub in a pane |
-| `/word` · `Enter` · `Esc` (Repos, a repository) | Search inside its files with GitHub's code search (after a pause, 30 files at most) · preview the file found at the line that matched · back to the tree as it was (3.40.0); unreleased: your clone first (`git grep`, line numbers), else a fetched copy, else GitHub |
-| `/word` · `Esc` (Repos, the list) | Search inside the highlighted repository (after a pause, Repos goes into it with the search) · back to the list, the repository highlighted (unreleased) |
-| `Enter` after `/word` (Repos) | On the list: into the highlighted repository with the search at once; in a repository, the first `Enter` searches at once and leaves the files as a list, the next (or any after `Down` or `Up`) opens the highlighted file (unreleased) |
-| `Enter` (Repos, `Fetch this repository to search it`) | Download the open ref into Pluck's cache once and search it; `Enter` again while it runs stops it, keeping nothing (unreleased) |
-| `Enter` · `Ctrl+Enter` · `Left` `Right` · `Esc` (Repos' save form) | Save (done: open the folder) · save, overwriting · the destination's choices · stop a save, or close the form |
-| `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |
-| `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
-| `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
-| `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |
-| `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
-| `Ctrl+o` (Notes) | View the note read-only, JSON formatted; the note is not changed (3.21.0) |
-| `Enter` (Tatami) | Show the workspace · focus the window                                 |
-| `Ctrl+m` · `Ctrl+Backspace` (Tatami) | Move the window to a workspace picked by name (a new name makes it) · close it |
-| `Ctrl+n` · `Ctrl+r` · `Ctrl+Backspace` (Tatami) | New workspace · rename the workspace · delete it (twice; only an empty one) |
-| `Enter` (Containers) | Shell inside the container in a terminal; on a stopped one: start it; on `podman machine`: `podman machine ssh` |
-| `Ctrl+l` · `Ctrl+s` (Containers) | Follow the logs in a terminal · stop (a stopped one: start) |
-| `Ctrl+a` (Containers) | Show stopped containers too, or running ones only again (saved)  |
-| `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
-| `Enter` · `Right` (Kludge) | Open a group; on a row, its details                          |
-| `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
-| `Ctrl+Enter` (Kludge) | Run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
-| `Ctrl+c` (Kludge) | Copy (note text, `path:line`, a detail's text) |
-| `Ctrl+p` (Kludge, a code hit) | Copy `repo/path:line` (3.21.0); hovering the row shows it |
-| `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Open it ready to edit (Edit and send, 3.30.0, Kludge 7.3.0; older: details, `http show`; `Ctrl+Shift+Enter` does the same) · send at once, in the panel (`REAL AWS`: press twice within 3 s) · copy as curl · copy its token · open it in Kludge's HTTP tab |
-| `Enter` · `Ctrl+Enter` (HTTP, a flow or As saved) | Open it ready to edit, filled from the flow (3.30.0; `Shift+Enter` does the same) · send with it at once |
-| `Up` `Down` · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` (a JSON body) | Move · fold or unfold · find · copy the value · copy its jq path · open it in Kludge (see Browsing JSON) |
-| `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` (a code hit's lines) | Move · fold or unfold a block · find · copy the line or lines · copy `repo/path:line` · copy all the code · open Kludge at the line · the next or previous hit (see Browsing code) |
-| `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
-| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` (Edit and send form) | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header with focus · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Open the runprovider request ready to edit, with its body (3.31.0, Kludge 7.3.0; older: its body, formatted) · send the runprovider request with it at once · its last send |
-| `Ctrl+Enter` · `Ctrl+s` · `Ctrl+d` · `Esc` (Edit and send, a provider's) | Send once (`--provider`) · save the body as the provider's entry (3.31.0, Kludge 8.4.0; over a saved entry, `Ctrl+s` again replaces it, `Esc` keeps it) · the body as Kludge fills it · back |
-| `Enter` · `Ctrl+c` (HTTP › Token presets, a preset) | Fetch it and show it (hidden) · fetch and copy it |
-| `Ctrl+Enter` · `Ctrl+o` (HTTP, a collection or folder) | Run it (`http run`), in the panel · its last run |
-| `Enter` · `Ctrl+Enter` (HTTP › Import file…) | Import the file or folder · a Bruno folder, kept linked |
-| `Enter` (HTTP › Import from a link…) | Import the link; after a 401 or 403, with the preset picked, or Paste a token (hidden, on stdin); on the result, open the collection |
-| `Enter` · `Ctrl+c` (Kludge, a profile's key) | Edit its value · copy the real value          |
-| `Enter` · `Ctrl+c` (Kludge, a DB table's row) | Show its value · copy its key; on **more…**, `Enter` loads the next 200 rows |
-| `Ctrl+e` · `Ctrl+c` (Kludge, a DB value) | Reveal or hide what Kludge masked · copy the real value |
-| `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Kludge, a profile's keys) | Reveal or hide the values · new key · delete it (press twice within 3 s) |
-| `Ctrl+s` · `Ctrl+e` · `Enter` · `Esc` (editing a value) | Secret on or off · show what you type · save · cancel |
-| `Ctrl+r` (Kludge, Issei, Artifactory) | Load the level again                               |
-| `Enter` · `Ctrl+c` (Issei, Projects) | Open a project · copy its root; on an app, its details |
-| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Issei, Env) | Edit a value · copy the real value · reveal or hide the project's values · new key · delete it (press twice within 3 s) |
-| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` (Issei, Run › a project or a profile) | Run it in the env on the row (with Ply 2.7.0, pick where first; prod: press twice, `Esc` cancels) · test it · debug it in the Debug tab (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env (`local`, `dev`, `qa`, `prod`, remembered) |
-| `Space` · `Enter` (Issei, Debug *name*: the chooser) | Debug or run the app · start the Debug tab |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | On Restore after a crash: press twice · launch with `--force` after pre-flight warnings · its last run |
-| `Ctrl+p` (Issei, Run › a project or a profile) | Its next launch's env policy, one-off: `replace`, `issei-wins`, `project-wins`, then each app's own (Issei 1.8.0) |
-| `Enter` (Issei, Where should this run?: Branch, Open project runner) | Run it there; type a name for a new Ply session of that name |
-| `Enter` · `Ctrl+k` · `Ctrl+g` (Issei, Run › a project or a profile) | Run it in its tab `run - <name>`, or go there when it runs (3.49.0) · stop what its tab runs (`ply close-pane`: SIGHUP, and Issei puts the `.env` back) · go to it |
-| `Enter` · `Ctrl+o` (Issei, Run › Sync dependencies › an app) | Run Issei's command in its tab `sync - <project>/<app>` · the exact command (no rows for a project with a root Makefile, 3.50.0) |
-| `Enter` · `Ctrl+k` · `Ctrl+g` · `Ctrl+o` (Issei, All projects › a project › `make <target>`) | Run `make <target>` in the project's root, in its tab `make - <project>: <target>`, or go there when it runs (3.50.0) · stop it · go to its tab · the command |
-| `Enter` (Issei, Projects › app › Env policy) | Set the app's env policy (`inherit`: Issei's setting) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · Branch in Kludge's Git tab (Issei 3.0.0; before, `story prep` in a run view) · copy its URL |
-| `Enter` (Issei, Stories › a `Jira · … · not added` row) | Add it to your stories (`issei story add KEY`, 3.33.0); on the grey `Jira: …` row of a missing or refused Jira token: open Token › Settings |
-| `Enter` · `Ctrl+r` (Issei, Token) | Refresh, test (type a KEY first), set a secret (hidden, on stdin), clear (press twice within 3 s), edit a setting · check the token again |
-| `Enter` · `Ctrl+Enter` (Artifactory, a version) | Its files · restore that version only, its `.tar.gz` and `.whl` (press twice within 3 s; also in its detail) |
-| `Enter` (Artifactory, Update credentials) | Your user ID, `Enter`, then your password or API key (dots), `Enter` |
-| `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |
-| `Ctrl+k` (run view) | Stop the run (an Issei launch: one SIGTERM, then it tears down)    |
-| `Home` · `End` (detail or run view) | The first line · the last (a run view follows its output again) |
+#### Shared
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+/` `Ctrl+Shift+/` | this help (type to filter) |
+| `Ctrl+Shift+h` | in every view: tuck the panel away, everything kept (a run keeps going); again, from any app: back |
+| `Up/Down` | move the highlight (a reading view: scroll) |
+| `Enter` | open, paste or run the highlighted row |
+| `Right` | open the highlighted source or group |
+| `Left` | back up a level (with nothing typed) |
+| `Esc` | back; at the top, close the panel |
+| `Tab` `Shift+Tab` | next / previous section |
+| `Ctrl+,` | Settings (its own window) |
+| `Ctrl+Shift+m` | a reading view: more room, or compact again |
+
+#### Main menu
+
+| Keys | What |
+| --- | --- |
+| `a-z` | jump mode: open the entry of that letter |
+| `Esc` | jump mode: leave it |
+
+#### Clipboard
+
+| Keys | What |
+| --- | --- |
+| `Enter` | paste the item (copy, with paste on select off) |
+| `Ctrl+p` | pin or unpin |
+| `Ctrl+s` | save a text item as a Secret (name it, then Enter) |
+| `Ctrl+n` | name the item (a secret: rename) |
+| `Ctrl+1-9` | bind the item to slot 1-9 (pinned first) |
+| `Ctrl+o` | view a secret (masked) or a text item read-only, JSON formatted |
+| `Ctrl+i` | a curl command: the Import curl form, on it |
+| `Ctrl+Backspace/Delete` | delete the item |
+
+#### Notes
+
+| Keys | What |
+| --- | --- |
+| `Enter` | open the note |
+| `Ctrl+Enter` | paste the note's text |
+| `Ctrl+n` | a new note |
+| `Ctrl+o` | view it read-only, JSON formatted |
+| `Ctrl+Backspace/Delete` | delete the note |
+
+#### Note editor
+
+| Keys | What |
+| --- | --- |
+| `Enter/Tab` | the label: on to the body |
+| `Ctrl+l` | back to the label |
+| `Ctrl+Enter` `Ctrl+Shift+n` | save and close |
+| `Esc` | save and back (the keys sheet, the find bar close first) |
+| `Ctrl+/` | the editing keys sheet (in the editor, in place of this help) |
+| `Ctrl+f` | find |
+| `Ctrl+h` | replace |
+| `Enter` `Shift+Enter` | the find bar: next / previous match |
+| `Enter` `Alt+Enter` | the replace bar: replace this one / replace all |
+| `Tab` `Shift+Tab` | the find bar: find ↔ replace |
+| `Ctrl+g` `Ctrl+Shift+g` | next / previous match |
+| `Ctrl+d` | duplicate the line (or the lines selected) |
+| `Ctrl+Shift+k` | delete the line |
+| `Alt+Up/Down` | move the line up / down |
+| `Ctrl+Shift+l/x` | a - bullet / a - [ ] box (again: ticks it) |
+| `Ctrl+Shift+f` | format JSON (the selection, or the whole note) |
+| `Ctrl+Shift+m/w` | monospace (this note) / wrap long lines |
+| `Ctrl+Shift+e` | open in Kludge, or in $VISUAL / $EDITOR |
+
+#### Passwords (Yoink)
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+u` | a login: copy the username |
+| `Ctrl+o` | a login: open the site, then copy the password |
+| `Ctrl+e` | a field of an open login: show or hide it |
+
+#### Browser (Ermine)
+
+| Keys | What |
+| --- | --- |
+| `Shift+Enter` | open in a pane, not a tab |
+| `Ctrl+Enter` | open private |
+| `Ctrl+g` | a pull request: its code, in Repos |
+| `Ctrl+c` | text results: copy the answer (or the block highlighted) |
+
+#### Repos
+
+| Keys | What |
+| --- | --- |
+| `Space` | nothing typed: mark a file or folder |
+| `Ctrl+s` | save what is marked (or the row) |
+| `Ctrl+c` | copy the file's contents |
+| `Ctrl+p` | copy the raw link |
+| `Shift+Enter` | the row's page, in a pane of the browser |
+| `Backspace` | nothing typed, in a repository: up a level |
+| `Ctrl+Backspace/Delete` | the list: forget a repository |
+| `Left/Right` | the save form: its choices |
+| `Ctrl+Enter` | the save form: overwrite |
+
+#### Code, data and HTTP (Kludge)
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+Enter` | send or run at once, in the panel (a collection or folder: run it) |
+| `Ctrl+o` | the row's last run |
+| `Ctrl+c/t` | copy (a request: as curl) / copy its token |
+| `Ctrl+p` | a code hit: copy repo/path:line |
+| `Ctrl+Shift+Enter` | a request: Edit and send |
+| `Shift+Enter` | a flow: Edit and send, filled from it |
+| `Ctrl+Shift+e` | a request: open it in Kludge |
+
+#### Projects (Issei)
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+Enter` | launch (--force after pre-flight warnings); a story: its branch |
+| `Ctrl+o` | the row's last run |
+| `Ctrl+c` | copy (a project's root, a story's URL, a value) |
+| `Ctrl+g/k` | Running in Ply: go to its pane / stop it |
+| `Ctrl+t` | a Run row: test it |
+| `Ctrl+p` | a Run row: a one-off env policy for the next launch |
+| `Shift+Enter` | a Run row: debug it |
+| `Left/Right` | a Run row, nothing typed: its env |
+| `Space` | the debug chooser: debug or run the app |
+
+#### Containers
+
+| Keys | What |
+| --- | --- |
+| `Enter` | a shell in the container (stopped: start it; the machine: ssh) |
+| `Ctrl+l` | follow its logs |
+| `Ctrl+s` | stop it |
+| `Ctrl+a` | show stopped containers too, or running only |
+
+#### Artifacts (Artifactory)
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+Enter` | a deleted version: restore it (press twice) |
+
+#### Windows (Tatami)
+
+| Keys | What |
+| --- | --- |
+| `Enter` | show the workspace, or focus the window |
+| `Ctrl+m` | a window: move it to a workspace picked by name (a new name makes one) |
+| `Ctrl+n` | a new workspace, named here (on the monitor Tatami calls current) |
+| `Ctrl+r` | a workspace: rename it |
+| `Ctrl+Backspace/Delete` | a window: close it; a workspace: delete it (press twice; only an empty one) |
+
+#### Processes
+
+| Keys | What |
+| --- | --- |
+| `Enter` | SIGTERM the process |
+| `Ctrl+Backspace/Delete` | SIGKILL the process |
+
+#### Apps
+
+| Keys | What |
+| --- | --- |
+| `Enter` | start the app |
+
+#### Keys (every product)
+
+| Keys | What |
+| --- | --- |
+| `Enter` | copy the keys (a product or a topic: open it) |
+| `Right` | a product or a topic: open it |
+| `Ctrl+r` | ask every product again (a new build is asked on its own) |
+
+#### pluck menu
+
+| Keys | What |
+| --- | --- |
+| `Enter` | pick the line (`pluck menu` prints it) |
+
+#### A source's levels
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+r` | load the level again |
+| `Ctrl+e` | a level of keys (Kludge profiles, Issei env): reveal or hide the values |
+| `Ctrl+n` | a level of keys: a new key (name, Enter, then its value) |
+| `Ctrl+Backspace/Delete` | a key: delete it (press twice) |
+| `Ctrl+s/e` | typing a key's value: secret on / off, show / hide it |
+
+#### Reading a detail
+
+| Keys | What |
+| --- | --- |
+| `Up/Down/PageUp/PageDown/Home/End` | scroll (End in a run: follow its output) |
+| `Left/Esc` | back |
+| `Ctrl+c` | copy the text (the real values) |
+| `Ctrl+e` | reveal or hide its secrets |
+| `Ctrl+j` | copy a JSON body pretty-printed |
+| `Ctrl+k` | stop a running run |
+| `Ctrl+Enter` | what Ctrl+Enter does on its row (run, launch, restore) |
+
+#### JSON and code
+
+| Keys | What |
+| --- | --- |
+| `Left/Right` | fold or go up / unfold or go in |
+| `Enter` | fold or unfold |
+| `Ctrl+-` `Ctrl+=` `Ctrl++` `Ctrl+0` | fold all (-) / unfold all (=, + or 0) |
+| `Ctrl+1-4` | fold to depth 1-4 |
+| `Ctrl+f` | find |
+| `Ctrl+g` `Ctrl+Shift+g` | next / previous match |
+| `Ctrl+y/p` | copy the value (code: the lines) / its path |
+| `Ctrl+Shift+e` | open it in Kludge (code: at the line) |
+| `Shift+Up/Down/PageUp/PageDown/Home/End` | code: select lines |
+| `Alt+Down/Up` | code: the next / previous hit |
+
+#### Import curl form
+
+| Keys | What |
+| --- | --- |
+| `Tab` `Shift+Tab` | next / previous field |
+| `Up/Down` | a suggestion (Tab picks it) |
+| `Ctrl+Enter` | import |
+| `Esc` | cancel |
+
+#### Edit and send
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+Enter` | send once (nothing saved) |
+| `Ctrl+d` | the request as sent (again, Esc or Left: the form) |
+| `Ctrl+s` | a provider's form: save the body as its entry |
+| `Ctrl+n` | add a header |
+| `Ctrl+Backspace/Delete` | remove the header |
+| `Left/Right` | the Auth row: its choice |
+| `Esc` | back |
+
+#### This help
+
+| Keys | What |
+| --- | --- |
+| `Left` `Right` `Tab` `Shift+Tab` | the previous / next topic (wraps; the filter goes) |
+| `Up/Down/PageUp/PageDown/Home/End` | move in the topic's keys |
+| `Esc` | clear the filter; with none, close |
+| `Ctrl+/` | close |
+
+#### Anywhere (Settings › Hotkeys)
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+Shift+v` | the panel, on Clipboard (toggle) |
+| `Ctrl+Shift+Space` | the main menu (again: jump keys) |
+| `Ctrl+Shift+n` | a new note |
+| `Ctrl+Shift+p` | Processes |
+| `Ctrl+Shift+a` | Browser |
+| `Ctrl+Shift+y` | Passwords |
+| `Ctrl+Shift+c` | copy in the app you are in |
+| `Ctrl+Shift+1-9` | paste slot 1-9, no panel |
+<!-- keys:end -->
 
 ### Naming (after `Ctrl+n`)
 
@@ -2601,6 +2818,7 @@ store files itself. If the daemon is not running every command says
 | `pluck import-curl` | Open the panel on the Import curl form, with the newest curl command you copied in it. See [The Import curl form](#the-import-curl-form). |
 | `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
 | `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
+| `pluck keys [--json\|--tsv] [WORDS]` | The panel's keys, as `Ctrl+/` shows them; words narrow them (nothing matching: exit 1). `--json` is the shared list every klugutils product prints (`{"schema":1,…}`), `--tsv` tab-separated. Needs no daemon (3.51.0). See [Finding a key](#finding-a-key-3510). |
 | `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, on macOS `accessibility granted` or `accessibility NOT granted (System Settings → Privacy & Security → Accessibility)` (3.38.1; a daemon from before it says nothing there), version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <time>: N` (daemon starts in the current `pluck.log`, which keeps the last hour). Without a daemon it prints `not running` and the agent lines, and exits 1. |
 | `pluck settings` | Open the Settings window (what opening Pluck.app does). |
 | `pluck daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
@@ -2770,6 +2988,9 @@ window still edits `config.json`; the daemon reads it when it starts.
 - **Show Artifacts** — off (empty) by default: straight into
   [Artifactory](#artifactory) (Run › Artifacts; `artifactory_hotkey`).
   Registered only when `/usr/bin/curl` is there (macOS).
+- **Show Keys** — off (empty) by default (3.51.0): straight into Keys,
+  every installed product's keys (System › Keys; `keys_hotkey`). See
+  [Finding a key](#finding-a-key-3510).
 - **Show Browser** — default `Ctrl+Shift+a` (3.35.0; off before):
   straight into [Browser](#browser), ready to type a search
   (`browser_hotkey`).

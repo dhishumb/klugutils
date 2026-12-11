@@ -49,6 +49,7 @@ pub mod env;
 pub mod github;
 pub mod http;
 pub mod issei;
+pub mod keys;
 pub mod kludge;
 pub mod menu;
 pub mod notes;
@@ -74,6 +75,7 @@ pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
 pub use http::HttpSource;
 pub use issei::IsseiSource;
+pub use keys::KeysSource;
 pub use kludge::KludgeSource;
 pub use menu::MenuSource;
 pub use notes::NotesSource;
@@ -98,6 +100,8 @@ pub enum SourceId {
     Repos,
     /// Desktop apps (3.38.0, Linux).
     Apps,
+    /// Every installed product's keys (3.51.0).
+    Keys,
     Menu,
 }
 
@@ -118,6 +122,7 @@ impl SourceId {
             SourceId::Browser => "browser",
             SourceId::Repos => "repos",
             SourceId::Apps => "apps",
+            SourceId::Keys => "keys",
             SourceId::Menu => "menu",
         }
     }
@@ -136,6 +141,8 @@ pub enum Action {
     Menu(root::Node),
     /// Open the jump key `root::JUMPS[n]` (3.35.0).
     Jump(usize),
+    /// Copy these keys (3.51.0, a Keys row) and stay open.
+    CopyKeys(String),
     /// Send SIGTERM (or SIGKILL with `force`) and stay open.
     Signal {
         pid: u32,
@@ -634,6 +641,8 @@ pub struct Registry {
     pub browser: Option<BrowserSource>,
     pub repos: Option<ReposSource>,
     pub apps: Option<AppsSource>,
+    /// 3.51.0: every product's keys (always, in the daemon).
+    pub keys: Option<KeysSource>,
     pub menu: Option<MenuSource>,
 }
 
@@ -648,6 +657,7 @@ impl Registry {
         r.repos = Some(ReposSource::new());
         r.passwords = passwords::detect().map(PasswordsSource::new);
         r.apps = apps::detect().then(AppsSource::new);
+        r.keys = Some(KeysSource::new());
         r
     }
 
@@ -678,6 +688,7 @@ impl Registry {
             browser: None,
             repos: None,
             apps: None,
+            keys: None,
             menu: None,
         }
     }
@@ -716,6 +727,9 @@ impl Registry {
         if let Some(a) = &self.apps {
             v.push(a);
         }
+        if let Some(k) = &self.keys {
+            v.push(k);
+        }
         if let Some(m) = &self.menu {
             v.push(m);
         }
@@ -741,6 +755,7 @@ impl Registry {
             SourceId::Browser => self.browser.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Repos => self.repos.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Apps => self.apps.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Keys => self.keys.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
         }
     }
@@ -826,6 +841,7 @@ pub fn detected(id: SourceId) -> bool {
         | SourceId::Notes
         | SourceId::Processes
         | SourceId::Browser
+        | SourceId::Keys
         | SourceId::Repos => true,
         SourceId::Passwords => passwords::detect().is_some(),
         SourceId::Tatami => tatami::detect().is_some(),

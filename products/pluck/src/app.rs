@@ -560,6 +560,8 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowPasswords => usize::MAX,
         Event::ShowIssei => sources::issei::TOP_ROWS,
         Event::ShowArtifactory => sources::artifactory::TOP_ROWS,
+        // One row a product (and Pluck's own).
+        Event::ShowKeys => sources::keys::PRODUCTS.len() + 1,
         // The form has its own height.
         Event::ImportCurl => return FORM_ROWS.max(panel_rows),
         Event::Menu => menu::pending_len().unwrap_or(0),
@@ -754,24 +756,80 @@ pub const EXPAND_KEY: &str = "Ctrl+Shift+m";
 /// view aside (`Aside`) instead of replacing it.
 pub const TUCK_KEY: &str = "Ctrl+Shift+h";
 
-/// A reading view's footer (3.22.0): compact, its keys in their order
-/// while they `fit`, then `Ctrl+Shift+m more room` (the full list is in
-/// the Help view, `Ctrl+/`); expanded, every key and `Ctrl+Shift+m less room`.
-fn fit_footer(text: &str, expanded: bool, fits: impl Fn(&str) -> bool) -> String {
-    let keys: Vec<&str> = text.split("   ").filter(|k| !k.is_empty()).collect();
-    if expanded {
-        return format!("{}   {EXPAND_KEY} less room", keys.join("   "));
+/// The footer's keys as drawn (3.51.0): one line, never wrapped, no entry
+/// cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyLine {
+    /// The line: the entries that fit, then (when some did not) `...`,
+    /// then the tail (`Ctrl+/ keys`).
+    pub text: String,
+    /// Indices of the entries shown.
+    pub shown: Vec<usize>,
+    /// Some entries are not on the line (the help's Here has them all).
+    pub more: bool,
+    /// A line that is no list of keys (one entry too wide for any line: a
+    /// message): drawn as it is, cut at the panel's edge.
+    pub plain: bool,
+}
+
+/// Lay a view's footer `entries` out on one line `width` points wide,
+/// `tail` (`Ctrl+/ keys`) at its end (3.51.0; `klug_help::one_line`):
+/// most-used first, as many whole entries as fit; when they do not all
+/// fit, the first page and `... Ctrl+/ keys` (the marker is the help key:
+/// `Ctrl+/` opens the help on Here, every key of the view in it).
+///
+/// `one_line` counts characters; the panel's font does not give every
+/// character the same width. So the width in characters is searched:
+/// from `width` over the line's average glyph width (`measure`, egui's
+/// real layout) down, the first whose line `measure`s within `width`.
+pub(crate) fn fit_keys(
+    entries: &[klug_help::Hint],
+    tail: &klug_help::Hint,
+    width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> KeyLine {
+    use klug_help::{MORE, SEP, one_line};
+    let render = |l: &klug_help::HintLine| -> String {
+        if l.pages <= 1 {
+            return l.text.clone();
+        }
+        let mut parts: Vec<String> = l.shown.iter().map(|&i| entries[i].text()).collect();
+        parts.push(format!("{MORE} {}", l.tail));
+        parts.join(SEP)
+    };
+    let all: String = entries
+        .iter()
+        .map(klug_help::Hint::text)
+        .chain([tail.text()])
+        .collect::<Vec<_>>()
+        .join(SEP);
+    let chars = all.chars().count().max(1);
+    let avg = (measure(&all) / chars as f32).max(0.5);
+    let mut w = ((width / avg) as usize + 4).min(chars + 4);
+    loop {
+        let l = one_line(entries, w, Some(tail), 0);
+        let text = render(&l);
+        if measure(&text) <= width || w == 0 {
+            // Nothing fits but entries too wide for any line: a message.
+            if l.shown.is_empty()
+                && let Some(&first) = l.dropped.iter().find(|&&i| !entries[i].text().is_empty())
+            {
+                return KeyLine {
+                    text: entries[first].text(),
+                    shown: vec![first],
+                    more: entries.len() > 1,
+                    plain: true,
+                };
+            }
+            return KeyLine {
+                more: l.pages > 1 || l.shown.len() < entries.len(),
+                text,
+                shown: l.shown,
+                plain: false,
+            };
+        }
+        w -= 1;
     }
-    let more = format!("{EXPAND_KEY} more room");
-    (0..=keys.len())
-        .rev()
-        .map(|n| {
-            let mut v = keys[..n].to_vec();
-            v.push(&more);
-            v.join("   ")
-        })
-        .find(|t| fits(t))
-        .unwrap_or(more)
 }
 
 /// The clipboard's footer while paste on select lacks the grant.
@@ -902,6 +960,10 @@ pub struct PluckApp {
     /// in the footer's right corner last frame: the header's right
     /// corner shows it (`tuck_hint`).
     tuck_up: bool,
+    /// The footer's line as last drawn (3.51.0, `fit_keys`).
+    footer_drawn: String,
+    /// The last fit: its keys, its width and the line (`footer_line`).
+    footer_fit: RefCell<Option<(String, u32, KeyLine)>>,
     window_configured: bool,
     /// Can we synthesize the paste keystroke? Re-checked on every show so
     /// the footer hint clears as soon as the grant lands (no restart).
@@ -1088,6 +1150,8 @@ impl PluckApp {
             tuck_key: false,
             tuck_key_note: None,
             tuck_up: false,
+            footer_drawn: String::new(),
+            footer_fit: RefCell::new(None),
             window_configured: false,
             monitor: None,
             applied: None,
@@ -1216,6 +1280,8 @@ impl PluckApp {
             tuck_key: false,
             tuck_key_note: None,
             tuck_up: false,
+            footer_drawn: String::new(),
+            footer_fit: RefCell::new(None),
             window_configured: true,
             monitor: None,
             applied: None,
@@ -3969,6 +4035,13 @@ impl PluckApp {
                 self.cancel_menu();
                 self.show(ctx, View::open(SourceId::Artifactory, 0, false));
             }
+            Event::ShowKeys if self.registry.keys.is_none() => {
+                say!("keys hotkey: the Keys source is off; nothing to show");
+            }
+            Event::ShowKeys => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Keys, 0, false));
+            }
             Event::ImportCurl if self.registry.http.is_none() => {
                 say!("import curl: no kludge CLI was found; nothing to show");
             }
@@ -4023,6 +4096,15 @@ impl PluckApp {
             Action::Passwords(op) => self.passwords_op(ctx, op),
             Action::App(id) => self.start_app(ctx, id),
             Action::Jump(i) => self.jump_to(ctx, i),
+            // 3.51.0: a Keys row: its keys on the clipboard, the panel
+            // stays (another key may be wanted).
+            Action::CopyKeys(keys) => {
+                let msg = match paste::copy_text(&keys, true) {
+                    Ok(()) => format!("copied {keys}"),
+                    Err(e) => e,
+                };
+                self.status = Some((msg, Instant::now()));
+            }
             Action::OpenNote(id) => {
                 let from = match self.view {
                     View::In { from_root, .. } => NoteFrom::List { from_root },
@@ -7080,30 +7162,43 @@ impl PluckApp {
     /// the header's right corner has it (`tuck_up`), so the view's own
     /// keys are never pushed out by it.
     fn draw_footer(&mut self, ui: &mut Ui, pal: &Palette) {
-        let left = self.footer_left(ui, pal);
-        let hint = self.tuck_hint();
         let font = FontId::proportional(11.0);
-        let width = |t: &str| {
+        let measure = |t: &str| {
             ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
                 .size()
                 .x
         };
+        let avail = ui.available_width();
+        // The note editor's body: the caret's place on the right.
+        let place = if self.help.is_none() && self.in_note() {
+            self.note_place()
+        } else {
+            None
+        };
+        let place_w = place.as_deref().map_or(0.0, |p| measure(p) + TUCK_GAP);
+        let line = self.footer_line(avail - place_w, &measure);
+        let hint = self.tuck_hint();
         let fits = hint
             .as_deref()
-            .is_some_and(|h| tuck_fits(width(&left), width(h), ui.available_width()));
+            .is_some_and(|h| tuck_fits(measure(&line.text) + place_w, measure(h), avail));
         self.tuck_up = hint.is_some() && !fits;
-        match hint.filter(|_| fits) {
-            Some(h) => {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(h).size(11.0).color(pal.dim));
-                    ui.add_space(TUCK_GAP);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        self.draw_footer_left(ui, pal, left);
-                    });
-                });
+        self.footer_drawn = line.text.clone();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 3.51.0: the gaps are `TUCK_GAP` exactly, as measured above;
+            // egui's own spacing between them cut the keys' last letters.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if let Some(h) = hint.filter(|_| fits) {
+                ui.label(RichText::new(h).size(11.0).color(pal.dim));
+                ui.add_space(TUCK_GAP);
             }
-            None => self.draw_footer_left(ui, pal, left),
-        }
+            if let Some(p) = place {
+                ui.label(RichText::new(p).size(11.0).color(pal.dim));
+                ui.add_space(TUCK_GAP);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                self.draw_footer_left(ui, pal, line.text);
+            });
+        });
     }
 
     /// The tuck key's hint (3.50.0), in every view of the panel; none
@@ -7122,53 +7217,120 @@ impl PluckApp {
             && matches!(self.mode, Mode::Search)
     }
 
-    /// The footer's text as `draw_footer_left` shows it (a reading view's
-    /// keys fitted to the width).
-    fn footer_left(&self, ui: &Ui, pal: &Palette) -> String {
-        if let Some((msg, at)) = &self.status
-            && at.elapsed() < STATUS_FOR
-        {
-            return msg.clone();
-        }
-        if self.help.is_some() {
-            return self.footer_text();
-        }
-        if self.footer_needs_ax() {
-            return FOOTER_AX.to_string();
-        }
-        if self.in_note()
-            && let Some(place) = self.note_place()
-        {
-            return format!("{}   {place}", self.footer_text());
-        }
-        let text = self.footer_text();
-        // A reading view (3.22.0): compact, the keys that fit and how to
-        // get more room; expanded, all of them.
-        if self.reading_kind().is_some() && matches!(self.mode, Mode::Search) {
-            let width = ui.available_width();
-            let font = FontId::proportional(11.0);
-            return fit_footer(&text, self.expanded(), |t| {
-                ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
-                    .size()
-                    .x
-                    <= width
-            });
-        }
-        text
+    /// Whether a signal's result (`status`) has the footer now.
+    fn footer_says_status(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < STATUS_FOR)
     }
 
-    /// The footer but the tuck hint: `text` from `footer_left`.
-    fn draw_footer_left(&mut self, ui: &mut Ui, pal: &Palette, text: String) {
-        if let Some((_, at)) = &self.status
-            && at.elapsed() < STATUS_FOR
+    /// The view's footer entries, most-used first (3.51.0): `footer_text`'s
+    /// keys, one entry each; a reading view's `Ctrl+Shift+m more room`
+    /// (`less room` expanded) second, so it is on every line.
+    pub(crate) fn footer_entries(&self) -> Vec<klug_help::Hint> {
+        let text = self.footer_text();
+        let mut v: Vec<klug_help::Hint> = text
+            .split("   ")
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| klug_help::Hint::new("", e))
+            .collect();
+        if self.help.is_none() && self.reading_kind().is_some() && matches!(self.mode, Mode::Search)
         {
-            ui.label(RichText::new(text).size(11.0).color(pal.fg));
+            let word = if self.expanded() {
+                "less room"
+            } else {
+                "more room"
+            };
+            v.insert(v.len().min(1), klug_help::Hint::new(EXPAND_KEY, word));
+        }
+        #[cfg(test)]
+        self.check_footer_rows(&v);
+        v
+    }
+
+    /// Every test that draws a footer checks it (3.51.0): each key it
+    /// names is a row of the view's help topics (or of Type and Shared),
+    /// so the help, and `pluck keys`, can find what the footer shows.
+    #[cfg(test)]
+    fn check_footer_rows(&self, entries: &[klug_help::Hint]) {
+        let topics = if self.help.is_some() {
+            vec![keys::topic::HELP]
+        } else {
+            self.help_topics()
+        };
+        let texts: Vec<String> = entries.iter().map(klug_help::Hint::text).collect();
+        // Once per footer: a frame-time test draws thousands of frames.
+        thread_local! {
+            static CHECKED: RefCell<std::collections::HashSet<String>> = RefCell::default();
+        }
+        let seen = format!("{topics:?}{texts:?}");
+        if CHECKED.with(|c| !c.borrow_mut().insert(seen)) {
+            return;
+        }
+        let missing = keys::missing_rows(&self.help_all(), &topics, &texts);
+        assert!(
+            missing.is_empty(),
+            "footer keys with no row in {topics:?}: {missing:?}\nfooter: {texts:?}"
+        );
+    }
+
+    /// The footer's line `width` points wide (3.51.0): a signal's result
+    /// or the accessibility line as they are; otherwise the view's keys,
+    /// one line that never wraps, ending `Ctrl+/ keys` (`fit_keys`).
+    fn footer_line(&self, width: f32, measure: &impl Fn(&str) -> f32) -> KeyLine {
+        let plain = |t: String| KeyLine {
+            text: t,
+            shown: Vec::new(),
+            more: false,
+            plain: true,
+        };
+        if self.footer_says_status() {
+            return plain(
+                self.status
+                    .as_ref()
+                    .map(|s| s.0.clone())
+                    .unwrap_or_default(),
+            );
+        }
+        if self.help.is_none() && self.footer_needs_ax() {
+            return plain(FOOTER_AX.to_string());
+        }
+        let entries = self.footer_entries();
+        let tail = self.help_tail();
+        // Laid out again only when the keys or the width change.
+        let key = format!(
+            "{}\u{1}{}",
+            entries
+                .iter()
+                .map(klug_help::Hint::text)
+                .collect::<Vec<_>>()
+                .join("\u{1}"),
+            tail.text()
+        );
+        if let Some((k, w, line)) = self.footer_fit.borrow().as_ref()
+            && *k == key
+            && *w == width.to_bits()
+        {
+            return line.clone();
+        }
+        let line = fit_keys(&entries, &tail, width, measure);
+        *self.footer_fit.borrow_mut() = Some((key, width.to_bits(), line.clone()));
+        line
+    }
+
+    /// The footer but the tuck hint and the caret's place: `text` from
+    /// `footer_line`, on one row (cut at the edge if a message is wider).
+    fn draw_footer_left(&mut self, ui: &mut Ui, pal: &Palette, text: String) {
+        let one_row = |t: RichText| egui::Label::new(t).wrap_mode(egui::TextWrapMode::Truncate);
+        if self.footer_says_status() {
+            ui.add(one_row(RichText::new(text).size(11.0).color(pal.fg)));
             return;
         }
         if self.help.is_none() && self.footer_needs_ax() {
             let r = ui
                 .add(
-                    egui::Label::new(RichText::new(text).size(11.0).color(pal.accent))
+                    one_row(RichText::new(text).size(11.0).color(pal.accent))
                         .sense(Sense::click())
                         .selectable(false),
                 )
@@ -7186,19 +7348,7 @@ impl PluckApp {
             }
             return;
         }
-        if self.help.is_none()
-            && self.in_note()
-            && let Some(place) = self.note_place()
-        {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(place).size(11.0).color(pal.dim));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
-                });
-            });
-            return;
-        }
-        ui.label(RichText::new(text).size(11.0).color(pal.dim));
+        ui.add(one_row(RichText::new(text).size(11.0).color(pal.dim)));
     }
 
     /// The view's keys; while something is set aside (3.25.3), first
@@ -7328,17 +7478,13 @@ impl PluckApp {
             // 3.47.0: `Space jump keys` while nothing is typed, where
             // `handle_jump_keys` takes it (the menu or a group); once
             // something is typed a space is a space, and the hint goes.
+            // 3.51.0: `Ctrl+/ keys` ends every footer (`help_tail`).
             None if self.query.is_empty()
                 && matches!(self.view, View::Root | View::Group { .. }) =>
             {
-                vec![
-                    keys::OPEN.hint(),
-                    keys::JUMP.hint(),
-                    keys::SETTINGS.hint(),
-                    keys::HELP.hint(),
-                ]
+                vec![keys::OPEN.hint(), keys::JUMP.hint(), keys::SETTINGS.hint()]
             }
-            None => vec![keys::OPEN.hint(), keys::SETTINGS.hint(), keys::HELP.hint()],
+            None => vec![keys::OPEN.hint(), keys::SETTINGS.hint()],
             Some(SourceId::Clipboard) => {
                 let enter = if self.cfg.paste_on_select {
                     "paste"
@@ -7446,6 +7592,16 @@ impl PluckApp {
                 vec!["Enter TERM".into(), format!("{m}Backspace KILL")]
             }
             Some(SourceId::Apps) => vec!["Enter start".into()],
+            // 3.51.0: every product's keys.
+            Some(SourceId::Keys) => match self.rows().get(self.selected) {
+                Some(Row::Node { child: Some(_), .. }) => {
+                    vec!["Enter open".into(), format!("{m}r ask again")]
+                }
+                Some(Row::Node { dim: false, .. }) => {
+                    vec!["Enter copy the keys".into(), format!("{m}r ask again")]
+                }
+                _ => vec![format!("{m}r ask again")],
+            },
             Some(SourceId::Containers) => {
                 let Some(c) = self.registry.containers.as_ref() else {
                     return String::new();
@@ -8584,6 +8740,7 @@ mod tests {
             browser: None,
             repos: None,
             apps: None,
+            keys: None,
             passwords: None,
             menu: Some(MenuSource::new(
                 7,
@@ -12197,6 +12354,8 @@ mod tests {
         reg.passwords = Some(crate::sources::PasswordsSource::new(
             "/nonexistent/yoink".into(),
         ));
+        // 3.51.0: Keys, no product found (nothing runs).
+        reg.keys = Some(crate::sources::KeysSource::offline());
         (reg, cli, start)
     }
 
@@ -13389,7 +13548,7 @@ mod tests {
         );
         assert_eq!(
             g(&reg, GroupId::System),
-            ["Windows", "Processes", "Settings", "Check tools"]
+            ["Windows", "Processes", "Keys", "Settings", "Check tools"]
         );
         // A member whose tool is missing is absent; a group with none is
         // hidden.
@@ -13730,13 +13889,13 @@ mod tests {
         let empty = app.footer_text();
         assert_eq!(
             empty,
-            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc"
+            "Enter open   Space jump keys   Ctrl+, settings   Esc"
         );
         // Typed: the hint goes, and Space is text.
         frame(&mut app, &ctx, vec![egui::Event::Text("no".into())]);
         assert_eq!(app.query, "no");
         let typed = app.footer_text();
-        assert_eq!(typed, "Enter open   Ctrl+, settings   Ctrl+/ help   Esc");
+        assert_eq!(typed, "Enter open   Ctrl+, settings   Esc");
         frame(
             &mut app,
             &ctx,
@@ -13782,7 +13941,7 @@ mod tests {
         });
         assert_eq!(
             app.footer_text(),
-            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Left back   Esc"
+            "Enter open   Space jump keys   Ctrl+, settings   Left back   Esc"
         );
         // A source's list: Space is its own (or text), never named.
         app.enter_view(View::open(SourceId::Notes, 0, true));
@@ -14532,7 +14691,7 @@ mod tests {
         app.handle_event(&ctx, crate::Event::ShowMenu);
         assert_eq!(
             app.footer_text(),
-            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc"
+            "Enter open   Space jump keys   Ctrl+, settings   Esc"
         );
     }
 
@@ -14874,28 +15033,63 @@ mod tests {
         assert!(menu_search <= 4, "{menu_search}");
     }
 
+    /// 3.51.0: the footer is one line: as many whole keys as fit, most-used
+    /// first, then `... Ctrl+/ keys` (the help has the rest); with room,
+    /// all of them and `Ctrl+/ keys`. A width in points, measured.
     #[test]
-    fn a_compact_footer_keeps_its_first_keys_and_says_how_to_get_more_room() {
-        let keys = "Arrows browse   Ctrl+f find   Ctrl+y value   Ctrl+c copy   Ctrl+e reveal   \
-                    Ctrl+Shift+e open in Kludge   Ctrl+j copy pretty   Esc";
-        // About 6.2 points a character at 11 pt: 640 less the padding.
-        let fits = |t: &str| t.chars().count() as f32 * 6.2 <= 640.0 - 2.0 * PAD;
-        let compact = fit_footer(keys, false, fits);
+    fn a_footer_keeps_its_first_keys_whole_and_ends_with_the_help_key() {
+        use klug_help::Hint;
+        let keys = "Arrows browse   Ctrl+Shift+m more room   Ctrl+f find   Ctrl+y value   \
+                    Ctrl+c copy   Ctrl+e reveal   Ctrl+Shift+e open in Kludge   \
+                    Ctrl+j copy pretty   Esc";
+        let entries: Vec<Hint> = keys.split("   ").map(|e| Hint::new("", e)).collect();
+        let tail = keys::HELP.entry();
+        // A font whose capitals are wider than the rest: characters are
+        // not columns.
+        let measure = |t: &str| {
+            t.chars()
+                .map(|c| if c.is_uppercase() { 9.0 } else { 6.0 })
+                .sum::<f32>()
+        };
+        let width = 640.0 - 2.0 * PAD;
+        let compact = fit_keys(&entries, &tail, width, measure);
         assert!(
-            compact.starts_with("Arrows browse   Ctrl+f find"),
-            "{compact}"
+            compact
+                .text
+                .starts_with("Arrows browse  Ctrl+Shift+m more room  Ctrl+f find"),
+            "{}",
+            compact.text
         );
-        assert!(compact.ends_with("Ctrl+Shift+m more room"), "{compact}");
-        assert!(fits(&compact));
-        assert!(!compact.contains("Esc"), "the last keys dropped: {compact}");
-        let expanded = fit_footer(keys, true, fits);
-        for k in keys.split("   ") {
-            assert!(expanded.contains(k), "{k} in {expanded}");
+        assert!(
+            compact.text.ends_with("... Ctrl+/ keys"),
+            "{}",
+            compact.text
+        );
+        assert!(measure(&compact.text) <= width, "{}", compact.text);
+        assert!(compact.more && !compact.plain);
+        assert!(!compact.text.contains("Esc"), "{}", compact.text);
+        for &i in &compact.shown {
+            assert!(compact.text.contains(&entries[i].text()), "whole: {i}");
         }
-        assert!(expanded.ends_with("Ctrl+Shift+m less room"));
-        // Room for all: all, and the key.
-        let all = fit_footer("Enter open   Esc", false, fits);
-        assert_eq!(all, "Enter open   Esc   Ctrl+Shift+m more room");
+        // The most that fit: one more entry would not.
+        let next = compact.shown.len();
+        let more = format!(
+            "{}  {}  ... Ctrl+/ keys",
+            compact.text.trim_end_matches("  ... Ctrl+/ keys"),
+            entries[next].text()
+        );
+        assert!(measure(&more) > width, "{more}");
+        // Room for all: all, and the help key.
+        let wide = fit_keys(&entries, &tail, 2000.0, measure);
+        assert_eq!(
+            wide.text,
+            format!("{}  Ctrl+/ keys", keys.replace("   ", "  "))
+        );
+        assert!(!wide.more);
+        // A message wider than the line: itself, drawn cut at the edge.
+        let msg = [Hint::new("", &"x".repeat(200))];
+        let m = fit_keys(&msg, &tail, 300.0, measure);
+        assert!(m.plain && m.text == "x".repeat(200));
     }
 
     /// Product names a row's label must not carry (3.22.0: hints, errors and
@@ -15615,10 +15809,46 @@ mod tests {
     /// same view; every one of them has the hint to say so.
     #[test]
     fn ctrl_shift_h_tucks_and_brings_back_every_view_and_mode() {
-        type Setup = Box<dyn Fn(&mut PluckApp)>;
+        for (name, setup) in every_view() {
+            let ctx = egui::Context::default();
+            let (reg, _, _) = full_registry();
+            let mut app = PluckApp::for_test(reg);
+            app.menu_note = false;
+            setup(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            assert!(app.visible, "{name}");
+            let (view, mode, help, detail) = (
+                app.view.clone(),
+                app.mode,
+                app.help.is_some(),
+                app.detail.clone(),
+            );
+            assert_eq!(
+                app.tuck_hint().as_deref(),
+                Some("Ctrl+Shift+h tuck away"),
+                "{name}"
+            );
+            frame(&mut app, &ctx, vec![tuck_key()]);
+            assert!(app.tucked && !app.visible, "{name}: not tucked");
+            app.handle_event(&ctx, Event::Untuck);
+            assert!(app.visible && !app.tucked, "{name}: not back");
+            assert_eq!(app.view, view, "{name}");
+            assert_eq!(app.mode, mode, "{name}");
+            assert_eq!(app.help.is_some(), help, "{name}");
+            assert_eq!(app.detail, detail, "{name}");
+            frame(&mut app, &ctx, vec![]);
+            assert!(app.visible, "{name}");
+        }
+    }
+
+    type Setup = Box<dyn Fn(&mut PluckApp)>;
+
+    /// Every view and mode of the panel, set up on a `full_registry` app
+    /// (the tuck key's walk, 3.50.0; the footer's, 3.51.0).
+    fn every_view() -> Vec<(&'static str, Setup)> {
         let open =
             |s: SourceId| -> Setup { Box::new(move |a| a.enter_view(View::open(s, 0, false))) };
-        let cases: Vec<(&str, Setup)> = vec![
+        vec![
             ("main menu", Box::new(|_| {})),
             ("main menu, typed", Box::new(|a| a.query = "clip".into())),
             ("main menu, jump keys", Box::new(|a| a.jump = true)),
@@ -15695,36 +15925,186 @@ mod tests {
                 }),
             ),
             ("Import curl", Box::new(|a| a.enter_view(View::ImportCurl))),
-        ];
-        for (name, setup) in cases {
-            let ctx = egui::Context::default();
-            let (reg, _, _) = full_registry();
-            let mut app = PluckApp::for_test(reg);
-            app.menu_note = false;
-            setup(&mut app);
-            frame(&mut app, &ctx, vec![]);
-            assert!(app.visible, "{name}");
-            let (view, mode, help, detail) = (
-                app.view.clone(),
-                app.mode,
-                app.help.is_some(),
-                app.detail.clone(),
-            );
-            assert_eq!(
-                app.tuck_hint().as_deref(),
-                Some("Ctrl+Shift+h tuck away"),
-                "{name}"
-            );
-            frame(&mut app, &ctx, vec![tuck_key()]);
-            assert!(app.tucked && !app.visible, "{name}: not tucked");
-            app.handle_event(&ctx, Event::Untuck);
-            assert!(app.visible && !app.tucked, "{name}: not back");
-            assert_eq!(app.view, view, "{name}");
-            assert_eq!(app.mode, mode, "{name}");
-            assert_eq!(app.help.is_some(), help, "{name}");
-            assert_eq!(app.detail, detail, "{name}");
-            frame(&mut app, &ctx, vec![]);
-            assert!(app.visible, "{name}");
+            // 3.51.0: the Keys source, its products and a search.
+            ("Keys", open(SourceId::Keys)),
+            (
+                "Keys, typed",
+                Box::new(|a| {
+                    a.enter_view(View::open(SourceId::Keys, 0, false));
+                    a.query = "fold".into();
+                }),
+            ),
+            ("Apps", open(SourceId::Apps)),
+            (
+                "the note editor, finding",
+                Box::new(|a| {
+                    a.enter_view(View::Note {
+                        id: None,
+                        from: NoteFrom::Hotkey,
+                    });
+                    a.note.ed.find = Some(Default::default());
+                    a.note.field = NoteField::Find;
+                    a.note.focus = Some(NoteField::Find);
+                }),
+            ),
+            (
+                "the note editor's keys sheet",
+                Box::new(|a| {
+                    a.enter_view(View::Note {
+                        id: None,
+                        from: NoteFrom::Hotkey,
+                    });
+                    a.note.ed.keys = true;
+                }),
+            ),
+        ]
+    }
+
+    /// One frame `width` points wide; what it painted.
+    fn frame_shapes(
+        app: &mut PluckApp,
+        ctx: &egui::Context,
+        width: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        );
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    /// Every text galley painted.
+    fn galleys(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Pos2, Arc<egui::Galley>)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(egui::Pos2, Arc<egui::Galley>)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.pos, t.galley.clone())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for c in shapes {
+            walk(&c.shape, &mut out);
+        }
+        out
+    }
+
+    /// The brief's footer (3.51.0), in every view and mode at 300, 480,
+    /// 640 and 900 points: one row, never cut, ending with the help key;
+    /// every key it leaves out is in the help's Here (where `Ctrl+/`
+    /// opens). With `PLUCK_FOOTERS` set, prints each line.
+    #[test]
+    fn every_footer_is_one_whole_row_ending_with_the_help_key() {
+        let print = std::env::var_os("PLUCK_FOOTERS").is_some();
+        for (name, setup) in every_view() {
+            for width in [300.0_f32, 480.0, 640.0, 900.0] {
+                let ctx = egui::Context::default();
+                let (reg, _, _) = full_registry();
+                let mut app = PluckApp::for_test(reg);
+                app.menu_note = false;
+                setup(&mut app);
+                app.status = None;
+                frame_shapes(&mut app, &ctx, width);
+                app.status = None;
+                let shapes = frame_shapes(&mut app, &ctx, width);
+                let line = app.footer_drawn.clone();
+                let at = format!("{name} at {width}: {line:?}");
+                if print {
+                    eprintln!("FOOTER {name:<32} {width:>4}  {line}");
+                }
+                // A source's own message (Containers: no podman here) has
+                // the footer for its 2 s; it is no list of keys.
+                if app.footer_says_status() {
+                    continue;
+                }
+                // So is a view's message too wide for a line with the help
+                // key (Containers: `podman: No such file …` at 300): it is
+                // drawn as it is, cut at the edge.
+                let plain = app
+                    .footer_fit
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(_, _, l)| l.plain && l.text == line);
+                if plain {
+                    assert_eq!(app.footer_entries().len(), 1, "{at}");
+                    continue;
+                }
+                // Painted whole, on one row, inside the panel.
+                let painted = galleys(&shapes);
+                let (pos, g) = painted
+                    .iter()
+                    .find(|(_, g)| g.text() == line)
+                    .unwrap_or_else(|| panic!("not painted whole: {at}"));
+                assert_eq!(g.rows.len(), 1, "{at}");
+                let row: Vec<String> = painted
+                    .iter()
+                    .filter(|(p, _)| (p.y - pos.y).abs() < 6.0)
+                    .map(|(p, g)| {
+                        format!(
+                            "{:.1}+{:.1} {:?} elided={}",
+                            p.x,
+                            g.rect.width(),
+                            g.text(),
+                            g.elided
+                        )
+                    })
+                    .collect();
+                assert!(!g.elided, "{at}\n{row:#?}");
+                assert!(pos.x + g.rect.width() <= width, "{at}");
+                // Ends with the help key, `... ` before it when the view
+                // has more.
+                let tail = app.help_tail().text();
+                assert!(line.ends_with(&tail), "{at}");
+                // The line is whole entries, in order, then the tail.
+                let entries: Vec<String> = app
+                    .footer_entries()
+                    .iter()
+                    .map(klug_help::Hint::text)
+                    .collect();
+                let body = line.strip_suffix(tail.as_str()).unwrap().trim_end();
+                let more = body.ends_with(klug_help::MORE);
+                let body = body
+                    .strip_suffix(klug_help::MORE)
+                    .unwrap_or(body)
+                    .trim_end();
+                let shown: Vec<&str> = body
+                    .split(klug_help::SEP)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut from = 0;
+                for s in &shown {
+                    let i = entries[from..]
+                        .iter()
+                        .position(|e| e == s)
+                        .unwrap_or_else(|| panic!("{s:?} is no whole entry of {entries:?}: {at}"));
+                    from += i + 1;
+                }
+                assert_eq!(more, shown.len() < entries.len(), "{at}");
+                // Every key not on the line is in the topic the help opens
+                // on (or its Type / Shared rows).
+                let left: Vec<String> = entries
+                    .iter()
+                    .filter(|e| !shown.contains(&e.as_str()))
+                    .cloned()
+                    .collect();
+                let missing = keys::missing_rows(&app.help_all(), &app.help_topics(), &left);
+                assert!(missing.is_empty(), "{missing:?} not in the help: {at}");
+                if app.help.is_none() {
+                    let here = app.help_here();
+                    let gone = keys::missing_rows(&app.help_all(), &[here], &left);
+                    assert!(gone.is_empty(), "{gone:?} not in Here ({here}): {at}");
+                }
+            }
         }
     }
 
@@ -15744,7 +16124,7 @@ mod tests {
         assert!(app.tuck_up, "no room at 300: the header has it");
         assert_eq!(
             app.footer_text(),
-            "Enter open   Space jump keys   Ctrl+, settings   Ctrl+/ help   Esc",
+            "Enter open   Space jump keys   Ctrl+, settings   Esc",
             "the view's keys, all of them"
         );
         frame_wide(&mut app, &ctx, 640.0, vec![]);
