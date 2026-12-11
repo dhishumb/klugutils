@@ -9,6 +9,19 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.14.0] — 2026-12-10
+
+### Fixed
+
+- **A sign-in survives a killed or crashed Ermine.** Chromium writes cookie changes to its database 30 s after the first unwritten one, and Ermine never asked sooner, so a browser killed in the half minute after a sign-in (a stall ended by force, a crash, the machine going down) came back signed out, persistent cookies included: measured on 3.13.0, a SIGKILL 8 s after signing in left none of that sign-in's cookies on disk, 40 s after left all of them. The pump watch's 5 s timer now asks Chromium to write what it holds (`flush_store`; nothing pending is no work), so a kill loses at most the last few seconds. Days of uptime were never at risk: Chromium's own 30 s commit kept them, and still does.
+- **Session cookies come back with your tabs, as in Chrome.** Cookies without an expiry were deleted at every quit and every start unless `auth.cookies.persist_session` named the site, so a session restored after a crash, a `:restart`, an upgrade or with `auto_save.session` came back with its pages signed out of every site that signs in with a session cookie. Ermine now does what Chrome does: session cookies are written to disk like the others, a start that restores the last run's tabs keeps them, and any other start deletes them; a quit keeps them when the next start will restore (`auto_save.session`, `:restart`, the upgrade's `_upgrade` session) and deletes them otherwise. `auth.cookies.persist_session` still keeps a site's session cookies across every start. Each start and quit logs one line about it (`cookies: session cookies at start restored=true decision=Keep`).
+- **"Do I need to list Google somewhere to stay signed in?" is answered in the docs: no.** Google's sign-in (`SID`, `__Secure-1PSID` and the rest on `.google.com`, valid for over a year) is persistent cookies, which Ermine has always kept across restarts and closed tabs; `content.retention.forget_after`, the one setting that forgets sites, is off by default, and its keep list does nothing without it. The settings' descriptions, `config.example.toml`, the guide, SSO.md and a new TROUBLESHOOTING.md section ("I have to sign in again") now say so, with the Google keep list (`google.com`, `youtube.com`) for those who turn forgetting on, and what does sign you out: a Keychain item Chromium cannot read (it drops every cookie it cannot decrypt), private tabs, a sign-in inside another site's frame, the site's own policy.
+
+### Upgrading
+
+- Session cookies (no expiry) of sites `auth.cookies.persist_session` does not list now stay on disk across a quit when the next start restores your tabs (`auto_save.session`, `:restart`, an upgrade), and come back after a crash, as in Chrome; before, they were deleted at every quit and start.
+- `:save cookies` writes the cookies to disk now; it no longer deletes session cookies.
+
 ## [3.13.0] — 2026-12-09
 
 ### Fixed

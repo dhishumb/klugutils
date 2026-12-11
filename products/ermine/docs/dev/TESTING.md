@@ -191,6 +191,35 @@ runtime, a failed load's log line. `soak.py` keeps `--tabs` idle tabs and every 
 seconds opens a page that must load within 10 s and answer `eval` within 20 s, then
 prints the watch's log lines and the main process's CPU time.
 
+## Sign-in cookies: `tests/cookies.py`
+
+The same harness (debug bundle, scratch `ERMINE_DIR`, mock keychain, no window), with its
+own threaded HTTP server for three hosts Chromium resolves to loopback and treats as
+secure: `mail.site.localhost` sets the shapes a sign-in leaves (persistent host-only,
+persistent `Domain=site.localhost`, session, `__Secure-`, `__Host-`, a secure session
+one), `drive.site.localhost` is another host of that site, and `127.0.0.1` is another
+site, reached by a top-level redirect hop (its cookies are first-party) and in a frame
+(its `SameSite=None` cookie is third-party and refused by default). `/echo` answers with
+the names of the cookies the browser sent, which is what the checks read; the kill case
+also reads the cookie database the killed run left (names and flags). Every case signs in
+on a profile that has had one run before.
+
+```sh
+cargo xtask bundle
+python3 -I tests/cookies.py                    # restart restore pattern upgrade restart-cmd kill retention; about 4 minutes
+python3 -I tests/cookies.py kill-slow          # SIGKILL 40 s after the sign-in
+```
+
+`restart` (a clean quit, a start that restores nothing: persistent cookies back, session
+cookies gone), `restore` (`auto_save.session`: session cookies back with the tabs),
+`pattern` (`auth.cookies.persist_session`: one site's session cookies kept regardless),
+`upgrade` (install.sh's `_upgrade` save, quit and load), `restart-cmd` (`:restart`), `kill`
+(SIGKILL 8 s after the sign-in: everything on disk, and the restored tabs get their
+session cookies), `retention` (by default a closed site keeps its cookies past the window;
+`content.retention.forget_after` set still forgets them; `ERMINE_TEST_RETENTION_SECONDS`).
+3.13.0 failed `restore`, `upgrade`, `restart-cmd` and `kill` (nothing on disk 8 s after
+the sign-in; Chromium commits 30 s after the first change, which `kill-slow` shows).
+
 ## Fuzzing
 
 `fuzz/` holds cargo-fuzz (libFuzzer) targets for the parsers that read what a user may

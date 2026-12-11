@@ -517,9 +517,13 @@ keep = [
 ]
 ```
 
+For Google: `keep = ["google.com", "youtube.com"]` (Gmail, Drive and the account itself
+are all `google.com`). Without `forget_after` none of this is needed: Ermine forgets
+nothing by itself, and the keep list does nothing.
+
 `auth.cookies.persist_session` is a separate list: it decides which sign-in cookies
-without an expiry survive a restart ([SSO.md](SSO.md)). A host it names but the keep list
-does not is still forgotten after `forget_after`.
+without an expiry survive a start that does not restore your tabs ([SSO.md](SSO.md#staying-signed-in)).
+A host it names but the keep list does not is still forgotten after `forget_after`.
 
 Keep entries match on dot boundaries: `example.com` keeps `example.com`, `www.example.com`
 and `a.b.example.com`, not `notexample.com`; `.example.com` and `*.example.com` mean the

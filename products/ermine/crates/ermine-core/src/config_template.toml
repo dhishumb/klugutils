@@ -36,11 +36,15 @@
 # "content.fingerprinting" = "strict"        # standard (default: canvas, WebGL and audio
 #                                            # reads get per-site noise) | strict | off
 # "content.autoplay" = false
-# "content.retention.forget_after" = 30      # minutes after a site's last tab closes: its
-#                                            # cookies, storage and history are forgotten
-# "content.retention.keep" = ["github.com", "microsoftonline.com", "office.com"]
-#                                            # never forgotten (subdomains too); keep your
-#                                            # sign-in domains or you sign in again
+# Sign-ins (Google's too) survive restarts, crashes and closed tabs with nothing set
+# here. The two retention lines only matter if you want Ermine to forget sites:
+# "content.retention.forget_after" = 30      # off by default; set, a site's cookies,
+#                                            # storage and history are forgotten this many
+#                                            # minutes after its last tab closes
+# "content.retention.keep" = ["google.com", "youtube.com", "github.com"]
+#                                            # with forget_after set: never forgotten
+#                                            # (subdomains too); keep your sign-in domains
+#                                            # or you sign in again
 # "content.safety.signin_hosts" = ["login.contoso.com"]
 #                                            # your organisation's own sign-in hosts: never
 #                                            # warned about as fake Microsoft sign-ins

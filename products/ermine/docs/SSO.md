@@ -60,10 +60,17 @@ sql:$HOME/.pki/nssdb -i cert.p12`.
 
 ## Staying signed in
 
-Chromium's profile (`~/.ermine/cache/default`) keeps cookies with an expiry, localStorage
-and IndexedDB, where identity providers store their refresh tokens. The sign-in itself
-usually lives in a *session* cookie, which Chromium drops at quit. Ermine keeps session
-cookies for the sites you list and deletes the rest at quit and at startup:
+Chromium's profile (`cache/cef/Default` in Ermine's folder) keeps cookies with an expiry,
+localStorage and IndexedDB, where identity providers store their refresh tokens. Ermine
+keeps all of them across quits, restarts, crashes and closed tabs; Google's sign-in
+(`.google.com` cookies such as `SID` and `__Secure-1PSID`, valid for a year or more) is one
+of them and needs nothing configured. Cookies reach the disk within about 5 seconds, so a
+killed Ermine keeps a sign-in it finished.
+
+Some sign-ins live in a *session* cookie (no expiry). Ermine treats those as Chrome does:
+they come back when your tabs come back (after a crash, `:restart`, an upgrade, or at
+every start with `auto_save.session = true`) and are deleted at any other start. To keep a
+site's session cookies whatever the start, list it:
 
 ```toml
 [auth.cookies]
@@ -71,8 +78,10 @@ persist_session = ["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://*
 ```
 
 With that, a sign-in lasts as long as the provider's own session policy allows (days to
-weeks); without it, until Ermine quits. Nothing else is stored: no passwords, and Kerberos
-tickets belong to the OS (`kinit`, `klist`). Private tabs keep nothing.
+weeks). Nothing else is stored: no passwords, and Kerberos tickets belong to the OS
+(`kinit`, `klist`). Private tabs keep nothing. `content.retention.forget_after`, off by
+default, is the one setting that forgets sign-ins on purpose
+([CONFIG.md](CONFIG.md#forgetting-sites)).
 
 ## Proxies
 

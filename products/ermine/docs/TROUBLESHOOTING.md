@@ -92,6 +92,41 @@ HTTP and proxy sign-ins ask in the statusbar (and answer from `~/.netrc` first).
 client certificates, staying signed in across restarts and Entra ID device sign-in are in
 [SSO.md](SSO.md); `ermine://sso` shows what the macOS SSO extension answered.
 
+## I have to sign in again
+
+Nothing needs configuring to stay signed in. Google (Gmail, Drive, YouTube), GitHub and
+most sites keep a sign-in in *persistent* cookies, which Ermine keeps across quits,
+restarts, upgrades, crashes, days of uptime and closed tabs, until the site lets them
+expire. Cookies reach the disk within about 5 seconds of being set, so even a killed
+Ermine keeps a sign-in it finished. *Session* cookies (no expiry) are treated as Chrome
+treats them: they come back when your tabs come back (after a crash, `:restart`, an
+upgrade, or at every start with `auto_save.session = true`) and are deleted at any other
+start. `auth.cookies.persist_session` keeps them for the sites you list, whatever the start
+([SSO.md](SSO.md#staying-signed-in)).
+
+If a site still signs you out after a restart:
+
+- `content.retention.forget_after` set? Then every site not on `content.retention.keep` is
+  forgotten that many minutes after its last tab closed; `ermine://retention` lists what
+  went. Add the site (`"google.com"`, `"youtube.com"`) to the keep list, or remove the
+  setting. Without `forget_after` (the default) the keep list does nothing.
+- macOS asked for Ermine's Keychain item `dev.dhishumb.ermine` / `cookies` and you chose
+  Deny, or the item changed: Chromium cannot decrypt the cookies it saved and drops all of
+  them, and every site signs you out once. Choose Always Allow; `ermine store unlock`
+  asks again.
+- A private tab keeps nothing, by design.
+- A sign-in that runs inside another site's frame (Teams, Outlook on the web) needs that
+  site's third-party cookies: `content.cookies.accept = "all"` for it with a `[[pattern]]`
+  ([CONFIG.md](CONFIG.md#third-party-cookies)). Google's own sign-in is not one of these: it
+  moves between `accounts.google.com`, `mail.google.com` and `youtube.com` as top-level
+  pages, whose cookies are first-party.
+- The site's own policy: a Google Workspace or company account may require signing in
+  again after a set time, in every browser.
+
+To check in two minutes: sign in, `:quit`, start Ermine again and open the site. Every
+start and quit writes one line to `ermine.log` about the session cookies
+(`cookies: session cookies at start restored=true decision=Keep`, `... at quit ...`).
+
 ## Bookmarks did not load
 
 If `~/.ermine/bookmarks.toml` cannot be read (a typo after a hand edit), Ermine says why,

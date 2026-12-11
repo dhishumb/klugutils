@@ -834,8 +834,8 @@ fn main() {
     #[allow(unused_mut)]
     let mut settings = Settings {
         external_message_pump: 1,
-        // auth.cookies.persist_session: session cookies are written to disk only when
-        // some site is allowed to keep them; `cookies::prune` removes the others.
+        // Session cookies are written to disk as Chrome writes them; `cookies.rs` keeps
+        // them for a start that restores the session and deletes them at any other.
         persist_session_cookies: early::load().store_cookies as _,
         no_sandbox: !cfg!(feature = "sandbox") as _,
         root_cache_path: CefString::from(profile.to_str().unwrap()),

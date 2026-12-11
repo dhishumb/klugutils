@@ -5,7 +5,8 @@
 //! (`tracing::error!`, which the log keeps a day: `ermine_core::logtrim`), restarts the
 //! heartbeat when CEF stopped asking for pumps, and fails DevTools calls nobody answered
 //! ([`JS_TIMEOUT`]). The same timer saves the crash-recovery session (`_crash`, every
-//! [`CRASH_SAVE_EVERY`] when the tabs changed), which a start after an unclean exit opens.
+//! [`CRASH_SAVE_EVERY`] when the tabs changed), which a start after an unclean exit opens,
+//! and asks Chromium to write its cookie changes at the same pace (`cookies::flush`).
 //!
 //! Why: a user's Ermine stopped loading and drawing pages after 2 days 20 h of idle tabs
 //! while its chrome and RPC `tab.list` still answered, every process at 0% CPU and the
@@ -348,6 +349,11 @@ impl Shell {
         if now.duration_since(self.watch.crash_checked) >= CRASH_SAVE_EVERY {
             self.watch.crash_checked = now;
             self.crash_save();
+            // Cookies on disk too: Chromium commits a change only 30 s after it, and a
+            // kill before that lost a sign-in (`cookies.rs`). Nothing pending is no work.
+            if !self.quitting {
+                crate::cookies::flush();
+            }
         }
     }
 

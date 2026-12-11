@@ -82,7 +82,12 @@ Bookmark folders, step by step:
   `extras.enabled = false` turns them off ([extras/README.md](../extras/README.md)).
 - `./scripts/install.sh --upgrade` while Ermine runs restarts it on the new version with
   the same windows, tabs and panes ([INSTALL.md](INSTALL.md#upgrading)).
-- `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
+- `auto_save.session = true` reopens your tabs at every start, as Chrome's "Continue where
+  you left off" does (after a crash they come back without it).
+- Sign-ins stay with nothing to configure: Google, GitHub and most sites sign you in with
+  persistent cookies, which Ermine keeps across quits, restarts, crashes and closed tabs.
+  Session cookies (no expiry) come back whenever your tabs do (after a crash, `:restart`,
+  an upgrade, or with `auto_save.session`), as in Chrome ([Staying signed in](SSO.md#staying-signed-in)).
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
 - Ermine saves logins in the macOS Keychain or the Linux Secret Service when you answer
@@ -496,9 +501,11 @@ Every page you visit outside private tabs goes into the encrypted store,
 `ermine://history`; `:history-clear` empties it. `completion.web_history.exclude` keeps
 URLs out of the completion.
 
-Ermine can also forget sites on its own: with `content.retention.forget_after = 30`, a site's
+Ermine can also forget sites on its own, if you ask it to (it is off by default, and then
+nothing is forgotten): with `content.retention.forget_after = 30`, a site's
 cookies, site storage and history go 30 minutes after its last tab closed, except for the
-domains in `content.retention.keep` (the sites you want to stay signed in to). `ermine://retention`
+domains in `content.retention.keep` (the sites you want to stay signed in to, such as
+`google.com` and `youtube.com`). Without `forget_after` the keep list does nothing. `ermine://retention`
 shows what is kept, what is about to go and what went; `:retention-forget` forgets now.
 See [Forgetting sites](CONFIG.md#forgetting-sites).
 

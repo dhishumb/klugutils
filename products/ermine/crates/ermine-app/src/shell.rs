@@ -834,6 +834,9 @@ pub struct Shell {
     /// The first tab (or the restored session) opened: until then a quit saves no session,
     /// since an empty one would replace the one waiting to be restored.
     initial_tabs_opened: bool,
+    /// The next start restores this run's tabs (`:restart`, an upgrade's `_upgrade`
+    /// session): a quit leaves the session cookies for it (`cookies::at_quit`).
+    restore_next: bool,
     /// X11: top-levels that left the keyboard to a window covering them
     /// (`yield_if_covered`), re-checked until uncovered.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1035,6 +1038,7 @@ impl Shell {
             started: Instant::now(),
             first_frame_logged: false,
             initial_tabs_opened: false,
+            restore_next: false,
             keyboard_yielded: Vec::new(),
             appearances: Default::default(),
             painting: false,
@@ -1284,7 +1288,8 @@ impl Shell {
                 crate::site_settings::ready();
                 crate::spellcheck::ready();
                 crate::scheme::register();
-                crate::cookies::prune();
+                // Session cookies are decided once the start knows whether it restores
+                // the last session (`open_initial_tab`).
                 self.schedule_log_trim();
                 self.load_greasemonkey(true);
                 self.sync_blocking_config();
@@ -1848,6 +1853,12 @@ impl Shell {
             let first = explicit_url.or_else(|| (!launch.no_start_page).then(|| self.start_page()));
             (first, more_urls)
         };
+        // Session cookies stay with the session they belong to, as in Chrome: kept when
+        // this start restored the last run's tabs, deleted otherwise (`cookies.rs`), before
+        // the first page of a start that restored nothing asks for them.
+        let decision = crate::cookies::at_start(restored);
+        tracing::info!(target: crate::NOTICE, restored, ?decision, "cookies: session cookies at start");
+        crate::cookies::apply(decision);
         let opened = restored
             || match &first {
                 Some(url) => self.open_tab(url, false, 0),
@@ -2993,7 +3004,12 @@ impl Shell {
         self.crash_clear();
         self.rpc_emit("quit", serde_json::json!({}));
         crate::rpc::shutdown();
-        crate::cookies::prune();
+        // Session cookies stay on disk for a start that will restore this run's tabs; a
+        // quit before the start's tabs opened leaves them for the next start to decide.
+        let restore_next = self.restore_next || self.core.config.get_bool("auto_save.session");
+        let decision = crate::cookies::at_quit(self.initial_tabs_opened, restore_next);
+        tracing::info!(target: crate::NOTICE, restore_next, ?decision, "cookies: session cookies at quit");
+        crate::cookies::apply(decision);
         // A quit before the first tab opened (a signal, the startup watchdog, a hidden
         // start that was never shown) has nothing to save, and an empty `_autosave` would
         // replace the session it was to restore. A hidden results page is no tab.
@@ -4116,6 +4132,11 @@ impl Shell {
                 let s = self.snapshot_session();
                 match session::save(&name, &s) {
                     Ok(()) => {
+                        // install.sh's upgrade saves `_upgrade` and quits; the new build
+                        // loads it at its start, with this run's session cookies.
+                        if name == "_upgrade" {
+                            self.restore_next = true;
+                        }
                         if !args.flag("quiet") {
                             self.info(format!("Saved session {name}."));
                         }

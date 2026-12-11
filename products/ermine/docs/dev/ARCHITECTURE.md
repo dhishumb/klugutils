@@ -853,8 +853,15 @@ there is no run-time path for them. `entra.rs` is Entra ID device sign-in on mac
 thread) asks the Enterprise SSO extension through `ASAuthorizationSingleSignOnProvider`,
 attaches the returned headers and continues the request; a 5 s timeout continues without
 them. Attempts are shown on `ermine://sso`. `docs/SSO.md` is the user guide.
-`cookies.rs` prunes session cookies outside `auth.cookies.persist_session` at startup and
-quit.
+`cookies.rs` decides the session cookies as Chrome does: Chromium writes them to disk
+(`persist_session_cookies` follows `content.cookies.store`), `open_initial_tab` keeps them
+when the start restored the last run's tabs (crash recovery, `auto_save.session`, a
+first `:session-load`) and prunes those outside `auth.cookies.persist_session` otherwise
+(`cookies::at_start`); `quit` leaves them for a next start that will restore
+(`auto_save.session`, `:restart`, install.sh's `_upgrade`; `Shell::restore_next`) and
+prunes otherwise (`at_quit`). The pump watch's timer calls `cookies::flush` every 5 s:
+Chromium's own commit comes 30 s after the first unwritten change, and a SIGKILL before it
+lost a whole sign-in (`tests/cookies.py` `kill`).
 
 **Blocking** (`blocking.rs`): the host blocker and Brave's adblock engine, queried from
 CEF's IO thread in `on_before_resource_load`, so the state is a global behind a lock; the

@@ -254,7 +254,8 @@ impl Shell {
             }
         }
         if all || what.iter().any(|w| w == "cookies") {
-            crate::cookies::prune();
+            // Write them to disk now (Chromium's own commit may be up to 30 s away).
+            crate::cookies::flush();
             saved.push("cookies");
         }
         self.info(format!("Saved {}", saved.join(", ")));
@@ -303,7 +304,11 @@ impl Shell {
         let spawned = cmd.spawn();
         drop(handed);
         match spawned {
-            Ok(_) => self.quit(),
+            Ok(_) => {
+                // The new process restores this session, with its session cookies.
+                self.restore_next = true;
+                self.quit()
+            }
             Err(e) => self.error(format!("restart: {e}")),
         }
     }

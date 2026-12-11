@@ -101,7 +101,7 @@ EXTRA = {
     },
     "auth.cookies.persist_session": {
         "type": {"name": "List", "valtype": "UrlPattern"}, "default": [],
-        "desc": 'URL patterns whose session cookies (those without an expiry, which carry most sign-ins) are kept across restarts, e.g. `["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://jira.example.com/*"]`. Session cookies of every other site are deleted at quit and at startup, as Chrome does. Empty: none are kept.',
+        "desc": 'URL patterns whose session cookies (cookies without an expiry) are kept across every restart, e.g. `["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://jira.example.com/*"]`. Without an entry Ermine treats session cookies as Chrome does: they come back when a start restores the last session (after a crash, `:restart`, an upgrade, or every start with `auto_save.session`) and are deleted at any other start. Persistent cookies, which carry most sign-ins (Google\'s among them), are always kept and need no entry. Empty: no site is kept beyond that.',
     },
     "auth.netrc.enabled": {
         "type": "Bool", "default": True,
@@ -178,11 +178,11 @@ EXTRA = {
     },
     "content.retention.forget_after": {
         "type": {"name": "Int", "minval": 0}, "default": 0,
-        "desc": "Minutes after a site's last page closed before Ermine forgets the site: its cookies, its site storage (local storage, IndexedDB, Cache Storage, service workers and the rest of what a site stores) and its history rows. A site is one registrable domain (`mail.example.com` and `www.example.com` are `example.com`); it stays while a page of it is open in a tab that is not private, and its clock starts again when it closes again. Cookies of sites that never had a page of their own (third-party frames) go once they have not been read for as long. Hosts on `content.retention.keep` are never forgotten. At startup, and when the setting is turned on, sites not kept and not open whose last visit is older are forgotten at once. `0` forgets nothing. The HTTP cache is shared by all sites and stays. `ermine://retention` lists what is pending and what was forgotten; `:retention-forget` forgets now.",
+        "desc": "Minutes after a site's last page closed before Ermine forgets the site: its cookies, its site storage (local storage, IndexedDB, Cache Storage, service workers and the rest of what a site stores) and its history rows. A site is one registrable domain (`mail.example.com` and `www.example.com` are `example.com`); it stays while a page of it is open in a tab that is not private, and its clock starts again when it closes again. Cookies of sites that never had a page of their own (third-party frames) go once they have not been read for as long. Hosts on `content.retention.keep` are never forgotten. At startup, and when the setting is turned on, sites not kept and not open whose last visit is older are forgotten at once. `0` (the default) forgets nothing: Ermine keeps every site's cookies, storage and history until they expire or you forget them; with a value set, every site not on `content.retention.keep` (Google's sign-in among them) is signed out that long after its last tab closed. The HTTP cache is shared by all sites and stays. `ermine://retention` lists what is pending and what was forgotten; `:retention-forget` forgets now.",
     },
     "content.retention.keep": {
         "type": {"name": "List", "valtype": "String"}, "default": [],
-        "desc": "Domains whose cookies, site storage and history `content.retention.forget_after` never forgets: `github.com` keeps github.com and every subdomain of it (`.github.com` and `*.github.com` mean the same), `gist.github.com` only that host and its subdomains. Keep the sign-in hosts of a corporate single sign-on (`microsoftonline.com`, `office.com`, the identity provider, the company's domains), or every wipe signs you out.",
+        "desc": "Domains whose cookies, site storage and history `content.retention.forget_after` never forgets (only while it is set; it is off by default, and then nothing is forgotten and this list does nothing): `github.com` keeps github.com and every subdomain of it (`.github.com` and `*.github.com` mean the same), `gist.github.com` only that host and its subdomains. Keep the sign-in hosts of a corporate single sign-on (`microsoftonline.com`, `office.com`, the identity provider, the company's domains), or every wipe signs you out; for Google, `google.com` and `youtube.com`.",
     },
     "window.fullscreen": {
         "type": "Bool", "default": False,

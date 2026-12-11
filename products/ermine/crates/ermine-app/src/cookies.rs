@@ -1,8 +1,20 @@
-//! Session cookies across restarts. Chromium drops cookies without an expiry at quit; CEF
-//! can keep them (`persist_session_cookies`), but only for the whole profile. Ermine keeps
-//! them for `auth.cookies.persist_session` (URL patterns: the identity provider and the
-//! sites whose sign-in should survive a restart) and deletes the rest at quit and at
-//! startup, so a stray site never gains a permanent session.
+//! Session cookies across restarts, and cookies on disk in bounded time.
+//!
+//! Chrome's rule is the reference: persistent cookies always stay; session cookies (no
+//! expiry, which carry many sign-ins) are written to disk like the others and survive a
+//! restart only when that start restores the session ("Continue where you left off", or
+//! after a crash), else they are deleted at startup. Ermine does the same
+//! ([`at_start`], [`at_quit`]): a start that restores the last run's tabs (crash
+//! recovery, `auto_save.session`, `:restart`, an upgrade) keeps them, any other start
+//! deletes them, and a quit after which the next start will restore (`auto_save.session`,
+//! `:restart`, an upgrade's `_upgrade` session) leaves them for it. Session cookies of
+//! sites on `auth.cookies.persist_session` (URL patterns) are kept always.
+//!
+//! Chromium commits cookie changes to its database 30 s after the first unwritten one
+//! (measured on CEF 156: a SIGKILL 8 s after a sign-in lost every cookie of it, persistent
+//! ones included; 40 s after, nothing was lost). The shell asks for a commit every few
+//! seconds ([`flush`], from the pump watch's timer), so a kill or a crash loses at most
+//! that much.
 //!
 //! The retention sweep (`sweep`, for `content.retention.*`) is another pass over the
 //! store: `ermine_core::retention::Sweep` decides each cookie, and the pass reports what
@@ -61,13 +73,61 @@ wrap_cookie_visitor! {
     }
 }
 
-/// Delete the session cookies no pattern covers (runs on CEF's IO thread).
+/// Delete the session cookies no pattern covers (CEF visits on its UI thread), then
+/// write the store.
 pub fn prune() {
     let Some(manager) = cookie_manager_get_global_manager(None) else {
         return;
     };
     manager.visit_all_cookies(Some(&mut SessionCookiePruner::new()));
     manager.flush_store(None);
+}
+
+/// Ask Chromium to write the cookie changes it holds to disk now (a no-op when there are
+/// none). Without it a change waits up to 30 s for Chromium's own commit.
+pub fn flush() {
+    if let Some(manager) = cookie_manager_get_global_manager(None) {
+        manager.flush_store(None);
+    }
+}
+
+/// What happens to the session cookies at a start or a quit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionCookies {
+    /// Delete those outside `auth.cookies.persist_session` (and write the store).
+    Prune,
+    /// Keep them all (and write the store): the session they belong to is restored.
+    Keep,
+}
+
+/// A start: `restored` when it opened the last run's tabs (crash recovery,
+/// `auto_save.session`, a `:session-load` first command: `:restart`, an upgrade).
+pub fn at_start(restored: bool) -> SessionCookies {
+    if restored {
+        SessionCookies::Keep
+    } else {
+        SessionCookies::Prune
+    }
+}
+
+/// A quit: `started` when the start's tabs had opened (a quit before that decided
+/// nothing at start either, so it leaves the cookies for the next start to decide);
+/// `restore_next` when the next start will restore this run's tabs (`auto_save.session`,
+/// a `:restart`, an upgrade's `_upgrade` session).
+pub fn at_quit(started: bool, restore_next: bool) -> SessionCookies {
+    if !started || restore_next {
+        SessionCookies::Keep
+    } else {
+        SessionCookies::Prune
+    }
+}
+
+/// Carry out a decision.
+pub fn apply(what: SessionCookies) {
+    match what {
+        SessionCookies::Prune => prune(),
+        SessionCookies::Keep => flush(),
+    }
 }
 
 /// The site (registrable domain, eTLD+1) of a host or cookie domain: `example.co.uk` for
@@ -198,6 +258,19 @@ mod tests {
         assert!(!allowed("news.ycombinator.com"));
         configure(Vec::new());
         assert!(!allowed("corp.okta.com"));
+    }
+
+    #[test]
+    fn session_cookies_follow_the_session() {
+        // A start keeps them only when it restored the last run's tabs.
+        assert_eq!(at_start(true), SessionCookies::Keep);
+        assert_eq!(at_start(false), SessionCookies::Prune);
+        // A quit keeps them for a start that will restore; a quit before the start's
+        // tabs opened decides nothing.
+        assert_eq!(at_quit(true, true), SessionCookies::Keep);
+        assert_eq!(at_quit(true, false), SessionCookies::Prune);
+        assert_eq!(at_quit(false, false), SessionCookies::Keep);
+        assert_eq!(at_quit(false, true), SessionCookies::Keep);
     }
 
     #[test]

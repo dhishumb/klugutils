@@ -174,7 +174,7 @@ platforms = ["macos", "linux"]                   # linux: the X11 window manager
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"
-tag = "v3.13.0"
+tag = "v3.14.0"
 # ~/.local/bin/ermine and ermine-cli are launchers into Ermine.app.
 binaries = ["~/.local/bin/ermine", "~/.local/bin/ermine-cli"]
 version = ["~/.local/bin/ermine", "--version"]

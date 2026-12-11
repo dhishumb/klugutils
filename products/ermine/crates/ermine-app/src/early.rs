@@ -15,8 +15,9 @@ pub struct Early {
     pub darkmode: bool,
     /// The desktop is in dark mode (consulted for `auto`).
     pub system_dark: bool,
-    /// `content.cookies.store` and a non-empty `auth.cookies.persist_session`: session
-    /// cookies are written to disk at all (and pruned to the patterns by `cookies.rs`).
+    /// `content.cookies.store`: session cookies are written to disk like the others, so a
+    /// start that restores the session (or a crash's) finds them; `cookies.rs` deletes
+    /// them at any other start.
     pub store_cookies: bool,
     /// Page behaviour that only a switch sets (`content_switches`).
     pub content: Vec<(&'static str, Option<String>)>,
@@ -153,10 +154,7 @@ pub fn load() -> &'static Early {
             color_scheme: config.get_string("colors.webpage.preferred_color_scheme"),
             darkmode: config.get_bool("colors.webpage.darkmode.enabled"),
             system_dark: system_dark(),
-            store_cookies: config.get_bool("content.cookies.store")
-                && !config
-                    .get_str_list("auth.cookies.persist_session")
-                    .is_empty(),
+            store_cookies: config.get_bool("content.cookies.store"),
             content: content_switches(&config),
             accept_languages: crate::site_settings::accept_languages(
                 &config.get_string("content.headers.accept_language"),
