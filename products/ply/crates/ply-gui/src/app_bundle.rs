@@ -131,6 +131,11 @@ mod tests {
             &["window", "heal"],
             &["__keep"],
             &["send", "work", "hi"],
+            &["hint", "cmd+g"],
+            &["keys"],
+            &["keys", "--json"],
+            &["keys", "--tsv", "tab"],
+            &["-f", "keys"],
         ];
         for args in no {
             assert!(!is_window_launch(args), "{args:?} is a command");

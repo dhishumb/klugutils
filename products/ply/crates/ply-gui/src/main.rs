@@ -19,6 +19,7 @@ mod input_map;
 mod inspect;
 mod key_probe;
 mod keymap;
+mod keys;
 mod locked;
 mod macos;
 mod marks;
@@ -46,8 +47,14 @@ fn main() -> Result<()> {
     app_bundle::reexec_through_bundle();
     follow::note_startup();
     let started_by_wm = from_script::take_launch_mark();
+    // `ply keys` prints for a reader (or a program) on stdout; its stderr
+    // is for problems, not the keymap's "loaded preset".
+    let quiet = std::env::args().nth(1).as_deref() == Some("keys");
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            if quiet {
+                return EnvFilter::new("warn");
+            }
             // Silence wgpu/winit lifecycle chatter by default; opt in with
             // RUST_LOG=debug or RUST_LOG=wgpu_core=trace etc.
             EnvFilter::new(
@@ -208,6 +215,8 @@ fn main() -> Result<()> {
             }
         }
         Some("hint") => hint::run(&args[2..]),
+        // Reads the config and prints: no window, no plyd.
+        Some("keys") => std::process::exit(keys::run(&args[2..])),
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
             Ok(())
@@ -375,7 +384,10 @@ fn print_help() {
     println!(
         "    ply hint [--width N] [--pinned] [chord…]  the key hint after those keys (`ply hint cmd+g '['`: copy mode), every page, N cells wide"
     );
-    println!("    ply help                  show this help");
+    println!(
+        "    ply keys [--json|--tsv] [query]  every key of your keymap ([keys] applied) and the built-in modes, as cmd+? lists them; a query keeps rows holding every word (none: exit 1)"
+    );
+    println!("    ply help                 show this help");
 }
 
 fn run_send(session: String, bytes: Vec<u8>) -> Result<()> {

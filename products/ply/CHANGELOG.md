@@ -6,6 +6,12 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.25.0] — 2026-12-11
+
+### Added
+
+- **`ply keys [--json|--tsv] [query]` prints every key of your keymap.** The keys were only in the `⌘?` help, inside a window, so nothing outside Ply could search them and Pluck's search over every product's keys had no Ply to read. Now `ply keys` prints the same rows the help lists, from the same keymap the window loads (the preset plus your `[keys]` changes, then copy mode, the search and the two confirms): `keys  what  (topic)` a line, or with `--json` / `--tsv` the shape every klugutils product exports (`{"schema":1,"product":"ply","keys":[{"keys","what","topic","section"}]}`; TSV with a header and four fields a row). The topic is the help's group (`panes  cmd+p`, `copy mode  cmd+g [`), or `Type` / `Shared` / `other`. A query keeps the rows holding every word, as the help's filter does (`ply keys copy yank`); when none match it exits 1, and an unknown option exits 2. It only reads the config and prints: no window, no Dock icon, nothing asked of plyd, and its stderr carries problems only, not log lines.
+
 ## [3.24.0] — 2026-12-11
 
 ### Changed

@@ -317,6 +317,7 @@ exactly what it did; the hint only changes what is shown.
 (300 by default, 0 for at once). `ply hint [chord…] --width N` prints
 every page of the hint after those keys (`ply hint cmd+g '['` is copy
 mode's).
+`ply keys [--json|--tsv] [query]` prints every key the `⌘?` help lists (your `[keys]` applied, copy mode and the other built-in modes included) as `keys  what  (topic)`, or in the shape every klugutils product exports (Pluck searches it); a query keeps the rows holding every word, and none matching exits 1.
 
 Presets are TOML files: the built-ins (`ply`, `zellij`) are embedded,
 and any `~/.ply/keymaps/<name>.toml` can be selected by name (a user
