@@ -8270,8 +8270,8 @@ fn docking_a_laptop_in_one_window_each_restores_the_saved_desk_window_for_window
 // ---- each program in its own workspace (the default from 2.0.0), and
 // workspaces left empty go ----------------------------------------------------
 
-/// The shipped defaults (each program in its own workspace), with no
-/// gaps and plain tiles so frames are easy to name.
+/// The shipped defaults (`new_window = "ask"`), with no gaps and plain
+/// tiles so frames are easy to name.
 fn cfg_default() -> Config {
     let mut c = Config::default();
     c.gaps.inner = 0;
@@ -8280,14 +8280,18 @@ fn cfg_default() -> Config {
     c
 }
 
+/// `cfg_default` with `new_window = "own-workspace"`: every window a
+/// workspace of its own, no chooser.
+fn cfg_own_default() -> Config {
+    let mut c = cfg_default();
+    c.workspaces.new_window = tatami_config::NewWindow::OwnWorkspace;
+    c
+}
+
 #[test]
-fn by_default_a_program_opens_on_a_workspace_of_its_own_and_moves_in_as_a_split() {
-    assert_eq!(
-        Config::default().workspaces.new_window,
-        tatami_config::NewWindow::OwnWorkspace
-    );
+fn own_workspace_gives_a_program_a_workspace_of_its_own_and_it_moves_in_as_a_split() {
     let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
-    let mut t = start(f, cfg_default(), None);
+    let mut t = start(f, cfg_own_default(), None);
     t.focus(h[0]);
     // Launched: a workspace of its own on the monitor it opened on,
     // shown, focused, the whole screen.
@@ -8412,11 +8416,25 @@ fn emptied_workspaces_do_not_flap_through_a_lock_or_a_dock() {
     assert_eq!(t.visible_name("m1"), "b");
     t.ok("workspace a");
     assert!(t.r.model.find("b").is_none(), "gone once left");
-    // Undocked and docked with an empty kept workspace about: it stays,
-    // and nothing flaps.
+    // Undocked and docked with an empty kept workspace about: it stays
+    // with the desk it was made on and is back with it (the daemon
+    // restores the desk's file), and nothing flaps.
     t.elapse(super::DESK_FILE_AFTER);
+    t.out.clear();
     t.replug(vec![mon("m1", 0.0)]);
+    assert!(t.r.model.find("notes").is_none(), "left with its desk");
+    let filed = t
+        .out
+        .iter()
+        .find_map(|o| match o {
+            Outcome::DeskChanged { saved, .. } => saved.clone(),
+            _ => None,
+        })
+        .expect("the desk left is filed");
     t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    let out = t.r.restore_desk(*filed, false, t.now);
+    t.out.extend(out);
+    t.settle();
     t.elapse(super::REASSERT_AFTER);
     t.settle();
     assert!(t.r.model.find("notes").is_some(), "kept, empty");
@@ -8531,11 +8549,13 @@ fn an_own_workspace_is_named_after_its_app_and_says_so_in_the_log() {
 }
 
 #[test]
-fn a_second_window_of_a_running_app_gets_a_workspace_of_its_own_too() {
-    // Decided: a window each, as 2.0.0 and one window each do (the user
-    // asked for "one workspace for each open window"); joining the app's
-    // workspace would also have parked a notification out of sight.
-    let (mut t, _h) = own_desk();
+fn own_workspace_gives_a_second_window_of_a_running_app_a_workspace_of_its_own_too() {
+    // `own-workspace`: a window each, as 2.0.0 and one window each do
+    // (the user asked for "one workspace for each open window"). Under
+    // `ask`, the default, it joins the program instead.
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_own_default(), None);
+    t.focus(h[0]);
     let one = open_app(&mut t, "com.google.Chrome", "Google Chrome", "one");
     let two = open_app(&mut t, "com.google.Chrome", "Google Chrome", "two");
     assert_eq!(ws_name_of(&t, one), "chrome");
@@ -8575,12 +8595,16 @@ fn an_empty_workspace_you_made_with_the_app_s_name_takes_its_window_and_stays() 
         "hidden and empty too"
     );
     assert_eq!(t.focused(), Some(h[0]));
-    // A workspace of that name with a window in it is not empty: the
-    // next Chrome window gets `chrome-2`.
+    // A workspace of that name with a window in it is not empty: under
+    // `ask` the next Chrome window joins Chrome there; under
+    // `own-workspace` it gets `chrome-2`.
     let one = open_app(&mut t, "com.google.Chrome", "Google Chrome", "one");
     assert_eq!(t.ws_of(one), chrome);
     let two = open_app(&mut t, "com.google.Chrome", "Google Chrome", "two");
-    assert_eq!(ws_name_of(&t, two), "chrome-2");
+    assert_eq!(t.ws_of(two), chrome, "ask: where Chrome is");
+    t.r.cfg.workspaces.new_window = tatami_config::NewWindow::OwnWorkspace;
+    let three = open_app(&mut t, "com.google.Chrome", "Google Chrome", "three");
+    assert_eq!(ws_name_of(&t, three), "chrome-2");
 }
 
 #[test]
@@ -8783,4 +8807,685 @@ fn a_restore_s_slot_wins_and_leaves_no_workspace_named_for_the_window() {
             .collect();
     names.sort();
     assert_eq!(names, ["1", "work"]);
+}
+
+// ---- a workspace made by hand belongs to the desk it was made on -----------
+
+/// The office: the laptop's panel and a monitor beside it, `a` on the
+/// laptop and `c` on the monitor, own workspaces on.
+fn office() -> (T, Vec<WindowHandle>) {
+    let (f, h) = fake_with(
+        vec![laptop("lap", 0.0), mon("ext", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", W + 100.0)],
+    );
+    let mut c = cfg_own_default();
+    c.workspaces.one_window_each = tatami_config::OneWindowEach::Never;
+    let mut t = start(f, c, None);
+    t.focus(h[0]);
+    (t, h)
+}
+
+fn filed_desk(t: &T) -> Option<SavedState> {
+    t.out.iter().rev().find_map(|o| match o {
+        Outcome::DeskChanged { saved, .. } => saved.as_deref().cloned(),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_empty_workspace_made_by_hand_stays_with_its_desk_and_is_back_with_it() {
+    // "it shows the 4 titles i created at work ... they still show up at
+    // home": made at the office, empty, carried home by the unplug.
+    let (mut t, h) = office();
+    pointer_on(&mut t, 100.0);
+    t.ok("workspace-new notes"); // on the laptop, which goes home too
+    t.focus(h[1]);
+    pointer_on(&mut t, W + 100.0);
+    t.ok("workspace-new chat"); // on the office monitor
+    pointer_on(&mut t, 100.0);
+    t.focus(h[0]);
+    t.ok("workspace a");
+    let office_id = t.r.desk_id();
+    t.out.clear();
+    // Home, never seen: only the laptop (first arrival, no file).
+    t.replug(vec![laptop("lap", 0.0)]);
+    assert!(t.r.model.find("chat").is_none(), "not at home");
+    assert!(t.r.model.find("notes").is_none(), "not at home either");
+    let filed = filed_desk(&t).expect("filed: it has workspaces to keep");
+    assert_eq!(filed.desk_id(), office_id);
+    let kept: Vec<&str> = filed
+        .monitors
+        .iter()
+        .flat_map(|m| m.workspaces.iter())
+        .filter(|w| w.keep)
+        .map(|w| w.name.as_str())
+        .collect();
+    assert!(
+        kept.contains(&"chat") && kept.contains(&"notes"),
+        "{kept:?}"
+    );
+    // Both windows came along; nothing is left without a workspace.
+    assert_eq!(t.r.ws_monitor(t.ws_of(h[1])), t.mon_id("lap"));
+    assert_in_slots(&mut t);
+    // Back at the office: the daemon restores its file, and both are
+    // back where they were, still yours.
+    t.replug(vec![laptop("lap", 0.0), mon("ext", W)]);
+    let out = t.r.restore_desk(filed, false, t.now);
+    t.out.extend(out);
+    t.settle();
+    let chat = t.r.model.find("chat").expect("chat is back");
+    let notes = t.r.model.find("notes").expect("notes is back");
+    assert!(t.r.model.is_kept(chat) && t.r.model.is_kept(notes));
+    assert_eq!(t.r.ws_monitor(chat), t.mon_id("ext"));
+    assert_eq!(t.r.ws_monitor(notes), t.mon_id("lap"));
+}
+
+#[test]
+fn a_saved_desk_shows_its_own_empty_workspaces_and_not_the_others() {
+    let (mut t, h) = office();
+    // Home's own file, with an empty `reading` made there.
+    t.replug(vec![laptop("lap", 0.0)]);
+    t.ok("workspace-new reading");
+    t.ok("workspace a");
+    t.out.clear();
+    t.replug(vec![laptop("lap", 0.0), mon("ext", W)]);
+    let home = filed_desk(&t).expect("home filed");
+    assert!(
+        t.r.model.find("reading").is_none(),
+        "home's, not the office's"
+    );
+    // At the office, `chat` made; home again, with home's file.
+    t.focus(h[1]);
+    t.ok("workspace-new chat");
+    t.focus(h[0]);
+    t.r.set_desks(vec![home.desk_info()]);
+    t.replug(vec![laptop("lap", 0.0)]);
+    let out = t.r.restore_desk(home, false, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.r.model.find("reading").is_some(), "home's own, as saved");
+    assert!(t.r.model.find("chat").is_none(), "the office's stays there");
+}
+
+#[test]
+fn a_workspace_made_by_hand_with_a_window_travels_with_it() {
+    let (mut t, h) = office();
+    t.focus(h[1]);
+    t.ok("move-node-to-workspace --create mail");
+    let mail = t.r.model.find("mail").unwrap();
+    assert!(t.r.model.is_kept(mail));
+    t.replug(vec![laptop("lap", 0.0)]);
+    assert_eq!(t.r.model.find("mail"), Some(mail), "its window keeps it");
+    assert_eq!(t.ws_of(h[1]), mail);
+    assert_eq!(t.r.ws_monitor(mail), t.mon_id("lap"));
+}
+
+#[test]
+fn workspaces_the_config_names_are_the_same_on_every_desk() {
+    let (mut t, h) = office();
+    t.r.cfg.workspaces.persistent = vec!["web".into()];
+    t.r.cfg.workspaces.app_workspaces = vec!["zoom".into()];
+    t.focus(h[1]);
+    t.ok("workspace-new web");
+    t.ok("workspace-new zoom");
+    t.ok("workspace-new chat");
+    t.focus(h[0]);
+    t.replug(vec![laptop("lap", 0.0)]);
+    assert!(t.r.model.find("web").is_some(), "persistent: global");
+    assert!(t.r.model.find("zoom").is_some(), "a rule's: global");
+    assert!(
+        t.r.model.find("chat").is_none(),
+        "made by hand: the office's"
+    );
+}
+
+#[test]
+fn a_restart_on_the_same_desk_keeps_empty_workspaces_made_by_hand() {
+    let (mut t, h) = office();
+    t.focus(h[1]);
+    t.ok("workspace-new chat");
+    let saved = t.r.snapshot();
+    // The same monitors: state.json (or a hot swap's manifest) as it was.
+    let (f, _) = fake_with(
+        vec![laptop("lap", 0.0), mon("ext", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", W + 100.0)],
+    );
+    let t2 = start(f, cfg_own_default(), Some(saved.clone()));
+    let chat = t2.r.model.find("chat").expect("kept across a restart");
+    assert!(t2.r.model.is_kept(chat));
+    // Started at home on the office's state.json (no file for home):
+    // the office's empty ones stay the office's.
+    let (f, _) = fake_with(
+        vec![laptop("lap", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 100.0)],
+    );
+    let t3 = start(f, cfg_own_default(), Some(saved));
+    assert!(t3.r.model.find("chat").is_none());
+}
+
+#[test]
+fn a_lock_s_screens_with_none_then_the_same_ones_leave_everything_in_place() {
+    let (mut t, h) = office();
+    t.focus(h[1]);
+    t.ok("workspace-new chat");
+    t.ok("workspace c");
+    t.out.clear();
+    t.replug(Vec::new());
+    t.replug(vec![laptop("lap", 0.0), mon("ext", W)]);
+    assert!(filed_desk(&t).is_none(), "no change of desk");
+    assert!(t.r.model.find("chat").is_some(), "nothing dropped");
+    // The same desk arranged otherwise (the monitor moved to the left,
+    // a resolution changed): the same desk, nothing left behind.
+    t.replug(vec![laptop("lap", W), mon("ext", 0.0)]);
+    assert!(filed_desk(&t).is_none(), "still no change of desk");
+    assert!(t.r.model.find("chat").is_some(), "nothing dropped");
+}
+
+// ---- a new window opens on the monitor in use --------------------------------
+
+fn pointer_on(t: &mut T, x: f64) {
+    t.fake().set_mouse(tatami_protocol::Point { x, y: 100.0 });
+}
+
+fn open_app_at(t: &mut T, bundle: &str, name: &str, title: &str, x: f64) -> WindowHandle {
+    let pid =
+        t.r.apps
+            .iter()
+            .find_map(|(&pid, a)| (a.info.bundle_id.as_deref() == Some(bundle)).then_some(pid));
+    let pid = match pid {
+        Some(p) => p,
+        None => t.fake().add_app(bundle, name),
+    };
+    let h = t.fake().add_window(pid, title, r(x, 100.0, 300.0, 300.0));
+    t.settle();
+    h
+}
+
+#[test]
+fn a_new_window_gets_its_workspace_on_the_monitor_in_use() {
+    // "how monitor was chosen on where to start ... felt a little off":
+    // macOS opened it on the laptop; the user was on the other monitor.
+    let (mut t, _h) = office();
+    pointer_on(&mut t, W + 500.0);
+    let page = open_app_at(&mut t, "com.google.Chrome", "Google Chrome", "page", 100.0);
+    assert_eq!(ws_name_of(&t, page), "chrome");
+    assert_eq!(t.r.ws_monitor(t.ws_of(page)), t.mon_id("ext"));
+    assert_eq!(t.visible_name("ext"), "chrome");
+    assert_eq!(t.focused(), Some(page));
+    assert_eq!(t.frame(page), r(W, 0.0, W, H), "laid out there");
+    // No pointer on any monitor: the focused monitor.
+    let (mut t, h) = office();
+    t.focus(h[1]);
+    let page = open_app_at(&mut t, "com.google.Chrome", "Google Chrome", "page", 100.0);
+    assert_eq!(t.r.ws_monitor(t.ws_of(page)), t.mon_id("ext"));
+}
+
+#[test]
+fn an_empty_workspace_of_the_app_s_name_a_rule_or_a_slot_still_wins_over_the_monitor_in_use() {
+    let (mut t, h) = office();
+    // Your `chrome`, on the laptop; the pointer on the monitor.
+    t.ok("workspace-new chrome");
+    t.ok("workspace a");
+    pointer_on(&mut t, W + 500.0);
+    let page = open_app_at(
+        &mut t,
+        "com.google.Chrome",
+        "Google Chrome",
+        "page",
+        W + 100.0,
+    );
+    assert_eq!(ws_name_of(&t, page), "chrome");
+    assert_eq!(t.r.ws_monitor(t.ws_of(page)), t.mon_id("lap"));
+    // A rule's workspace: made where the window opened, as before.
+    t.r.cfg.workspaces.app_workspaces = vec!["zoom".into()];
+    let meeting = open_app_at(&mut t, "us.zoom.xos", "zoom.us", "Meeting", 100.0);
+    assert_eq!(ws_name_of(&t, meeting), "zoom");
+    assert_eq!(t.r.ws_monitor(t.ws_of(meeting)), t.mon_id("lap"));
+    // A restore's slot: where the layout says.
+    let saved = t.r.snapshot();
+    let c_ws = ws_name_of(&t, h[1]);
+    t.fake().remove_window(h[1]);
+    t.settle();
+    let out = t.r.restore(saved, t.now);
+    t.out.extend(out);
+    t.settle();
+    pointer_on(&mut t, 100.0);
+    let c = open_app_at(&mut t, "com.c", "c", "c", 100.0);
+    assert_eq!(ws_name_of(&t, c), c_ws, "into its slot");
+    assert_eq!(t.r.ws_monitor(t.ws_of(c)), t.mon_id("ext"));
+}
+
+#[test]
+fn windows_a_scan_finds_and_tile_mode_stay_on_the_monitor_they_opened_on() {
+    // A start: the window is where it is, whatever the pointer.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0)],
+    );
+    f.set_mouse(tatami_protocol::Point {
+        x: W + 500.0,
+        y: 100.0,
+    });
+    let t = start(f, cfg_own_default(), None);
+    assert_eq!(t.r.ws_monitor(t.ws_of(h[0])), t.mon_id("m1"));
+    // `tile`: into the workspace shown where it opened, as before.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[0]);
+    pointer_on(&mut t, W + 500.0);
+    let b = t.open("com.b", "b", 100.0);
+    assert_eq!(t.ws_of(b), t.ws_of(h[0]));
+}
+
+// ---- new_window = "ask" (the default) --------------------------------------------
+
+/// The office with the shipped default, the burst after a start over,
+/// the pointer on the laptop.
+fn ask_office() -> (T, Vec<WindowHandle>) {
+    let (f, h) = fake_with(
+        vec![laptop("lap", 0.0), mon("ext", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", W + 100.0)],
+    );
+    let mut c = cfg_default();
+    c.workspaces.one_window_each = tatami_config::OneWindowEach::Never;
+    let mut t = start(f, c, None);
+    t.elapse(super::ASK_AFTER_START);
+    t.settle();
+    pointer_on(&mut t, 100.0);
+    t.focus(h[0]);
+    (t, h)
+}
+
+const DOWN_KEY: u16 = 125;
+const UP_KEY: u16 = 126;
+
+fn asking(t: &T) -> Option<String> {
+    t.r.chooser.as_ref().map(|c| c.label.clone())
+}
+
+/// What the platform grabs: every key, or only these chords.
+fn grabs_everything(t: &mut T) -> bool {
+    matches!(t.fake().key_scope(), Some(crate::KeyScope::All))
+}
+
+fn grabs_plain_enter(t: &mut T) -> bool {
+    match t.fake().key_scope() {
+        Some(crate::KeyScope::Chords(c)) => c
+            .iter()
+            .any(|c| c.key == tatami_keymap::KeyName::Enter && c.mods == tatami_keymap::Mods::NONE),
+        Some(crate::KeyScope::All) => true,
+        None => false,
+    }
+}
+
+/// The keyboard is the user's again: not every key, not the chooser's.
+fn keys_released(t: &mut T) {
+    assert!(t.r.chooser.is_none() && !t.r.overview);
+    assert!(!grabs_everything(t));
+    assert!(!grabs_plain_enter(t), "the chooser's keys are let go");
+}
+
+/// Highlight the chooser's line for `item` and press Enter.
+fn choose(t: &mut T, item: super::OverviewItem) {
+    let at =
+        t.r.overview_items
+            .iter()
+            .position(|&i| i == item)
+            .expect("listed");
+    for _ in 0..at {
+        assert_eq!(t.key(press(DOWN_KEY)), KeyDisposition::Swallow);
+    }
+    assert_eq!(t.key(press(ENTER)), KeyDisposition::Swallow);
+    t.drain();
+    t.settle();
+}
+
+#[test]
+fn ask_is_the_default_and_places_at_once_then_asks_where_you_are() {
+    assert_eq!(
+        Config::default().workspaces.new_window,
+        tatami_config::NewWindow::Ask
+    );
+    let (mut t, h) = ask_office();
+    t.calls();
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    // Placed as own-workspace places it, shown, focused, laid out.
+    assert_eq!(ws_name_of(&t, page), "chrome");
+    assert_eq!(t.visible_name("lap"), "chrome");
+    assert_eq!(t.focused(), Some(page));
+    assert_eq!(t.frame(page), r(0.0, 0.0, W, H));
+    assert!(is_parked(
+        &t.frame(h[0]),
+        &[r(0.0, 0.0, W, H), r(W, 0.0, W, H)]
+    ));
+    // Asked, on the monitor in use, with only its own keys taken.
+    assert_eq!(asking(&t).as_deref(), Some("Google Chrome"));
+    assert!(t.calls().contains(&FakeCall::OverlayOn("lap".into())));
+    assert!(!grabs_everything(&mut t), "typing is not taken");
+    assert!(grabs_plain_enter(&mut t));
+    // The lines: keep first, then each monitor's workspaces with their
+    // programs, and a new workspace on the other monitor.
+    let (rows, items) = t.r.overview_rows();
+    assert_eq!(items[0], super::OverviewItem::Keep);
+    assert!(
+        rows[0].desc.contains("keep: new workspace chrome on"),
+        "{:?}",
+        rows[0].desc
+    );
+    let a_ws = t.ws_of(h[0]);
+    assert!(items.contains(&super::OverviewItem::Workspace(a_ws)));
+    assert!(!items.contains(&super::OverviewItem::Workspace(t.ws_of(page))));
+    assert!(items.contains(&super::OverviewItem::NewOn(t.mon_id("ext"))));
+    assert!(!items.contains(&super::OverviewItem::NewOn(t.mon_id("lap"))));
+    let text: Vec<&str> = rows.iter().map(|r| r.desc.as_str()).collect();
+    assert!(
+        text.iter().any(|d| d.trim_start().starts_with("a  a")),
+        "{text:?}"
+    );
+    assert!(
+        text.iter().any(|d| d.contains("new workspace on")),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn ask_into_a_workspace_moves_the_program_in_as_a_split_and_its_own_goes() {
+    let (mut t, h) = ask_office();
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    let a_ws = t.ws_of(h[0]);
+    choose(&mut t, super::OverviewItem::Workspace(a_ws));
+    assert_eq!(t.ws_of(page), a_ws);
+    assert_eq!(t.tiles_in(a_ws), [h[0], page]);
+    assert!(t.r.model.find("chrome").is_none(), "the emptied one went");
+    assert_eq!(t.visible_name("lap"), "a");
+    assert_eq!(t.focused(), Some(page));
+    assert_eq!(t.frame(page), r(500.0, 0.0, 500.0, H));
+    keys_released(&mut t);
+}
+
+#[test]
+fn ask_a_new_workspace_on_another_monitor_takes_the_whole_screen_there() {
+    let (mut t, h) = ask_office();
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    let ext = t.mon_id("ext");
+    choose(&mut t, super::OverviewItem::NewOn(ext));
+    assert_eq!(ws_name_of(&t, page), "chrome");
+    assert_eq!(t.r.ws_monitor(t.ws_of(page)), ext);
+    assert_eq!(t.visible_name("ext"), "chrome");
+    assert_eq!(t.frame(page), r(W, 0.0, W, H));
+    assert_eq!(
+        t.visible_name("lap"),
+        "a",
+        "the laptop shows what it showed"
+    );
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert!(is_parked(
+        &t.frame(h[1]),
+        &[r(0.0, 0.0, W, H), r(W, 0.0, W, H)]
+    ));
+    keys_released(&mut t);
+}
+
+#[test]
+fn ask_esc_another_key_or_no_key_keeps_it_where_it_is() {
+    let (mut t, _h) = ask_office();
+    // Esc.
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    assert!(asking(&t).is_some());
+    assert_eq!(t.key(press(ESC)), KeyDisposition::Swallow);
+    t.drain();
+    assert_eq!(ws_name_of(&t, page), "chrome");
+    keys_released(&mut t);
+    // Typing: the key goes on to the app, and the chooser goes.
+    let note = open_app(&mut t, "com.apple.Notes", "Notes", "n");
+    assert!(asking(&t).is_some());
+    assert_eq!(t.key(press(K_H)), KeyDisposition::Pass);
+    t.drain();
+    assert_eq!(ws_name_of(&t, note), "notes");
+    keys_released(&mut t);
+    // A chord: the chooser goes before the leader is seen.
+    let _x = open_app(&mut t, "com.x", "Xcode", "x");
+    assert!(asking(&t).is_some());
+    t.key(RawKeyEvent::Flags { mods: alt() });
+    assert!(asking(&t).is_none());
+    t.key(RawKeyEvent::Flags {
+        mods: Mods::default(),
+    });
+    t.drain();
+    keys_released(&mut t);
+    // No key: gone after CHOOSER_FOR; a key of its own starts it again.
+    let mail = open_app(&mut t, "com.apple.mail", "Mail", "inbox");
+    t.elapse(super::CHOOSER_FOR - Duration::from_secs(1));
+    assert_eq!(t.key(press(DOWN_KEY)), KeyDisposition::Swallow);
+    assert_eq!(t.key(press(UP_KEY)), KeyDisposition::Swallow);
+    t.elapse(super::CHOOSER_FOR - Duration::from_secs(1));
+    assert!(asking(&t).is_some(), "the wait started again");
+    t.elapse(Duration::from_secs(1));
+    assert!(asking(&t).is_none(), "gone by itself");
+    t.settle();
+    assert_eq!(ws_name_of(&t, mail), "mail");
+    keys_released(&mut t);
+}
+
+#[test]
+fn ask_the_program_s_windows_going_close_the_chooser_after_a_grace() {
+    let (mut t, _h) = ask_office();
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    t.fake().remove_window(page);
+    t.settle();
+    assert!(asking(&t).is_some(), "a moment for the next window");
+    t.elapse(super::CHOOSER_GRACE);
+    t.settle();
+    assert!(asking(&t).is_none(), "nothing came: gone");
+    keys_released(&mut t);
+}
+
+#[test]
+fn ask_a_splash_window_replaced_by_the_real_one_is_still_placeable() {
+    let (mut t, h) = ask_office();
+    let splash = open_app(&mut t, "us.zoom.xos", "zoom.us", "launching");
+    let until = t.r.chooser.as_ref().unwrap().until;
+    t.fake().remove_window(splash);
+    t.settle();
+    assert!(asking(&t).is_some());
+    t.elapse(Duration::from_secs(1));
+    let meeting = open_app(&mut t, "us.zoom.xos", "zoom.us", "Meeting");
+    assert_eq!(
+        asking(&t).as_deref(),
+        Some("zoom.us"),
+        "asks about this one"
+    );
+    assert_eq!(t.r.chooser.as_ref().unwrap().ws, t.ws_of(meeting));
+    assert_eq!(
+        t.r.chooser.as_ref().unwrap().until,
+        until,
+        "its clock runs on: never past CHOOSER_FOR from the first window"
+    );
+    t.elapse(super::CHOOSER_GRACE);
+    t.settle();
+    assert!(asking(&t).is_some(), "no grace any more: it has a window");
+    let a_ws = t.ws_of(h[0]);
+    choose(&mut t, super::OverviewItem::Workspace(a_ws));
+    assert_eq!(t.ws_of(meeting), a_ws);
+    keys_released(&mut t);
+}
+
+#[test]
+fn ask_a_program_opening_several_windows_at_once_is_asked_once() {
+    // "a meeting taking over on a random monitor": Zoom opens two or
+    // three windows nearly at once.
+    let (mut t, h) = ask_office();
+    pointer_on(&mut t, W + 500.0);
+    let pid = t.fake().add_app("us.zoom.xos", "zoom.us");
+    let meeting = t
+        .fake()
+        .add_window(pid, "Meeting", r(100.0, 100.0, 300.0, 300.0));
+    let controls = t
+        .fake()
+        .add_window(pid, "Controls", r(500.0, 100.0, 300.0, 300.0));
+    let home = t
+        .fake()
+        .add_window(pid, "Zoom", r(200.0, 100.0, 300.0, 300.0));
+    t.settle();
+    let ws = t.ws_of(meeting);
+    assert_eq!(t.r.model.name_of(ws), Some("zoom-us"));
+    assert_eq!(t.r.ws_monitor(ws), t.mon_id("ext"), "the monitor in use");
+    let mut tiles = t.tiles_in(ws);
+    tiles.sort();
+    let mut want = vec![meeting, controls, home];
+    want.sort();
+    assert_eq!(tiles, want, "one workspace, three tiles");
+    assert!(t.r.model.find("zoom-us-2").is_none());
+    assert_eq!(t.r.chooser.as_ref().map(|c| c.ws), Some(ws), "one question");
+    // The answer moves the launch as a whole.
+    let a_ws = t.ws_of(h[0]);
+    choose(&mut t, super::OverviewItem::Workspace(a_ws));
+    for w in [meeting, controls, home] {
+        assert_eq!(t.ws_of(w), a_ws);
+    }
+    assert!(t.r.model.find("zoom-us").is_none());
+    assert_eq!(t.visible_name("lap"), "a");
+    // A window of Zoom's after the answer follows the program there.
+    let chat = open_app(&mut t, "us.zoom.xos", "zoom.us", "Chat");
+    assert_eq!(t.ws_of(chat), a_ws);
+    assert!(asking(&t).is_none());
+    keys_released(&mut t);
+}
+
+#[test]
+fn ask_another_program_s_first_window_replaces_the_question() {
+    let (mut t, _h) = ask_office();
+    let page = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    let first = t.r.chooser.as_ref().unwrap().until;
+    t.elapse(Duration::from_secs(2));
+    let meeting = open_app(&mut t, "us.zoom.xos", "zoom.us", "Meeting");
+    assert_eq!(asking(&t).as_deref(), Some("zoom.us"));
+    assert!(t.r.chooser.as_ref().unwrap().until > first, "its own clock");
+    assert_eq!(ws_name_of(&t, page), "chrome", "Chrome kept its default");
+    assert_eq!(ws_name_of(&t, meeting), "zoom-us");
+    assert!(!grabs_everything(&mut t));
+}
+
+#[test]
+fn ask_a_later_window_of_a_running_program_joins_it_without_asking() {
+    // "if chrome is open and click on a link new window should go to
+    // where chrome was running".
+    let (mut t, h) = ask_office();
+    let one = open_app(&mut t, "com.google.Chrome", "Google Chrome", "one");
+    t.key(press(ESC));
+    t.drain();
+    let chrome = t.ws_of(one);
+    // Same monitor, shown: in beside it, focused.
+    let two = open_app(&mut t, "com.google.Chrome", "Google Chrome", "two");
+    assert_eq!(t.ws_of(two), chrome);
+    assert_eq!(t.tiles_in(chrome), [one, two]);
+    assert!(asking(&t).is_none(), "not asked again");
+    assert_eq!(t.focused(), Some(two));
+    // Hidden: shown, on its monitor, with the window focused.
+    t.ok("workspace a");
+    t.focus(h[0]);
+    let three = open_app(&mut t, "com.google.Chrome", "Google Chrome", "three");
+    assert_eq!(t.ws_of(three), chrome);
+    assert_eq!(t.visible_name("lap"), "chrome");
+    assert_eq!(t.focused(), Some(three));
+    assert!(asking(&t).is_none());
+    // On another monitor, the pointer here: there.
+    t.ok("move-workspace-to-monitor right");
+    assert_eq!(t.r.ws_monitor(chrome), t.mon_id("ext"));
+    t.focus(h[0]);
+    pointer_on(&mut t, 100.0);
+    let four = open_app(&mut t, "com.google.Chrome", "Google Chrome", "four");
+    assert_eq!(t.ws_of(four), chrome);
+    assert_eq!(t.focused(), Some(four));
+    // Its windows on two workspaces: the one in use last.
+    pointer_on(&mut t, W + 100.0);
+    t.focus(four);
+    t.ok("move-node-to-workspace --create web");
+    let web = t.r.model.find("web").unwrap();
+    assert_eq!(t.ws_of(four), web);
+    // (A click, not the echo of a raise of ours: `RAISE_ECHO_FOR`.)
+    t.elapse(super::RAISE_ECHO_FOR);
+    t.focus(one);
+    let five = open_app(&mut t, "com.google.Chrome", "Google Chrome", "five");
+    assert_eq!(t.ws_of(five), chrome, "one was in use last");
+    t.elapse(super::RAISE_ECHO_FOR);
+    t.focus(four);
+    let six = open_app(&mut t, "com.google.Chrome", "Google Chrome", "six");
+    assert_eq!(t.ws_of(six), web, "four was in use last");
+    // Every window closed: the next launch is a first window again.
+    for w in [one, two, three, four, five, six] {
+        t.fake().remove_window(w);
+    }
+    t.settle();
+    let again = open_app(&mut t, "com.google.Chrome", "Google Chrome", "again");
+    assert_eq!(asking(&t).as_deref(), Some("Google Chrome"));
+    assert_eq!(ws_name_of(&t, again), "chrome");
+}
+
+#[test]
+fn ask_never_for_a_burst_a_rule_a_float_a_notification_a_restore_or_a_lock() {
+    // A start: the windows found, and those that open in the burst after.
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_default(), None);
+    assert!(asking(&t).is_none(), "found by a scan");
+    let early = open_app(&mut t, "com.google.Chrome", "Google Chrome", "page");
+    assert_eq!(ws_name_of(&t, early), "chrome", "placed all the same");
+    assert!(asking(&t).is_none(), "just started");
+    t.elapse(super::ASK_AFTER_START);
+    t.settle();
+    t.focus(h[0]);
+    // The empty `slack` you made: the place is chosen already.
+    t.ok("workspace-new slack");
+    t.ok("workspace a");
+    let s = open_app(&mut t, "com.tinyspeck.slackmacgap", "Slack", "s");
+    assert_eq!(ws_name_of(&t, s), "slack");
+    assert!(asking(&t).is_none(), "your own workspace for it");
+    t.ok("workspace a");
+    // A rule's.
+    t.r.cfg.workspaces.app_workspaces = vec!["zoom".into()];
+    let _m = open_app(&mut t, "us.zoom.xos", "zoom.us", "Meeting");
+    assert!(asking(&t).is_none(), "a rule's workspace");
+    // A dialog that floats.
+    let pid = t.fake().add_app("com.d", "d");
+    let modal = Shape {
+        modal: true,
+        ..Shape::document()
+    };
+    t.fake()
+        .add_window_with(pid, "Save?", r(350.0, 350.0, 300.0, 150.0), modal);
+    t.settle();
+    assert!(asking(&t).is_none(), "a float");
+    // A notification.
+    let pid = t.fake().add_app("com.microsoft.teams2", "Microsoft Teams");
+    t.fake().add_toast(pid, r(680.0, 40.0, 300.0, 90.0));
+    t.settle();
+    assert!(asking(&t).is_none(), "not managed");
+    // While a restore is under way.
+    let (f, hh) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.mail", "inbox", 300.0)],
+    );
+    let mut t = start(f, cfg_default(), None);
+    t.elapse(super::ASK_AFTER_START);
+    t.settle();
+    let saved = t.r.snapshot();
+    t.fake().remove_window(hh[1]);
+    t.settle();
+    let out = t.r.restore(saved, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.r.restore.is_some(), "the inbox awaited");
+    let _n = open_app(&mut t, "com.apple.Notes", "Notes", "n");
+    assert!(asking(&t).is_none(), "a restore is under way");
+    // A lock: the session away.
+    let (f, _) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let mut t = start(f, cfg_default(), None);
+    t.elapse(super::ASK_AFTER_START);
+    t.settle();
+    session(&mut t, crate::platform::SessionEvent::Locked);
+    let _o = open_app(&mut t, "com.o", "o", "o");
+    assert!(asking(&t).is_none(), "away");
 }

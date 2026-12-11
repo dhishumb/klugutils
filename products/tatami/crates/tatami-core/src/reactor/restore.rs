@@ -103,6 +103,27 @@ impl RestoreSession {
     }
 }
 
+/// Leave out of `saved` the workspaces that belong only to the desk it was
+/// saved on: made or named by hand (`keep`), with no window, and not named
+/// by the config (`protected`). Returns their names. The reactor's
+/// `desk_strays` is the same rule for the live layout.
+pub(super) fn drop_desk_strays(saved: &mut SavedState, protected: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for sm in &mut saved.monitors {
+        sm.workspaces.retain(|w| {
+            let stray = w.keep
+                && w.root.window_count() == 0
+                && w.floating.is_empty()
+                && !protected.contains(&w.name);
+            if stray {
+                out.push(w.name.clone());
+            }
+            !stray
+        });
+    }
+    out
+}
+
 fn spec_key(w: &SavedWindow) -> String {
     w.bundle_id.clone().unwrap_or_else(|| w.app.clone())
 }

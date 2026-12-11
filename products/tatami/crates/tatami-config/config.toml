@@ -34,18 +34,28 @@ accordion_padding = 30       # how much of each hidden accordion window peeks ou
 model = "per-monitor"        # each monitor its own workspaces; "shared" = AeroSpace's one pool
 names = []                   # names for workspaces a spread makes, in order; then the lowest free number
 persistent = []              # names kept when empty even if tatami made them
-# Each program in its own workspace: a new window opens on a workspace of
-# its own named after its app (chrome, then chrome-2 for the next) on the
-# monitor it opened on, and you are taken there; an empty workspace you
-# already called chrome takes it instead, on whichever monitor it is.
+# Where a new window goes. Three values:
+#  "ask" (the default): a program's first window opens on a workspace of
+#    its own named after its app (chrome) on the monitor in use (the one
+#    under the pointer), you are taken there, and a small chooser offers
+#    to put it beside the windows of another workspace (it tiles there as
+#    a split) or on a new workspace on another monitor. ↑↓ Enter picks;
+#    Esc, any other key, or 6 seconds with no key keeps it where it is.
+#    A later window of a program already open (a link opening a Chrome
+#    window) joins that program's workspace, without asking.
+#  "own-workspace": every new window gets a workspace of its own
+#    (chrome, then chrome-2 for the next), on the monitor in use, no
+#    chooser.
+#  "tile": a new window joins the workspace shown where it opened.
+# With "ask" and "own-workspace", an empty workspace you already called
+# chrome takes Chrome's window instead, on whichever monitor it is.
 # Notifications and windows kept on top are left alone. alt+shift+m and
-# a workspace's name moves the window in
-# beside another (it tiles there as a split); alt+w then an arrow carries
-# the workspace shown to the monitor that way. A workspace left empty
-# goes, unless you made or named it or it is the monitor's last. "tile"
-# puts a new window into the visible workspace instead. A rule wins:
-# `tatami rule add <app>` (or app_workspaces below) pins an app to one.
-new_window = "own-workspace"
+# a workspace's name moves a window in beside another; alt+w then an
+# arrow carries the workspace shown to the monitor that way. A workspace
+# left empty goes, unless you made or named it or it is the monitor's
+# last. A rule wins: `tatami rule add <app>` (or app_workspaces below)
+# pins an app to one.
+new_window = "ask"
 # While the laptop's own screen is the only monitor, every new tiled window
 # opens on a workspace of its own named after its app (chrome, chrome-2)
 # and you are taken there; its last window closing takes you back. Dialogs

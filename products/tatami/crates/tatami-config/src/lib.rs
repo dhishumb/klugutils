@@ -224,10 +224,17 @@ pub enum Attach {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NewWindow {
-    /// Its own (lowest empty) workspace on its monitor, alone, so it fills
-    /// the screen; tiling is a deliberate move into another workspace.
-    /// The default from 2.0.0: each program in its own workspace.
+    /// A program's first window is placed as `own-workspace` places it,
+    /// and a small chooser asks whether it stays there or goes into
+    /// another workspace (as a tile) or a new one on another monitor;
+    /// Esc, or no key for a few seconds, keeps it where it is. A later
+    /// window of a program that has windows open joins the program's
+    /// workspace, without asking. The default after 2.1.0.
     #[default]
+    Ask,
+    /// Its own workspace on the monitor in use, alone, so it fills the
+    /// screen; tiling is a deliberate move into another workspace. The
+    /// default in 2.0.0 and 2.1.0: each window in its own workspace.
     OwnWorkspace,
     /// Into the visible workspace, as dwm and i3 do (the default before
     /// 2.0.0).
@@ -286,8 +293,8 @@ pub struct Workspaces {
     pub names: Vec<String>,
     /// Kept when empty, as a workspace you made or named is.
     pub persistent: Vec<String>,
-    /// `own-workspace` (default) or `tile`, when `one_window_each` is
-    /// not in force.
+    /// `ask` (default), `own-workspace` or `tile`, when
+    /// `one_window_each` is not in force.
     pub new_window: NewWindow,
     /// `laptop` (default), `always` or `never`: see [`OneWindowEach`].
     pub one_window_each: OneWindowEach,
@@ -522,13 +529,13 @@ impl Config {
         // so on every load. A `tile` written any other way is a choice
         // and is kept.
         if cfg.workspaces.new_window == NewWindow::Tile && has_old_starter_new_window(text) {
-            cfg.workspaces.new_window = NewWindow::OwnWorkspace;
+            cfg.workspaces.new_window = NewWindow::default();
             warnings.push(format!(
                 "{}: `new_window = \"tile\"` is the line every starter config before 2.0.0 was \
-                 written with, unedited: taken as the default, which is now \"own-workspace\" \
-                 (each program in its own workspace). To keep tiling new windows into the \
-                 visible workspace, write the line again without its old comment: \
-                 new_window = \"tile\"",
+                 written with, unedited: taken as the default, which is now \"ask\" (a \
+                 program's first window gets a workspace of its own and a chooser offers \
+                 another place). To keep tiling new windows into the visible workspace, \
+                 write the line again without its old comment: new_window = \"tile\"",
                 path.display()
             ));
         }
@@ -827,7 +834,7 @@ mod tests {
         );
         assert_eq!(cfg.layout.default, Layout::HMaster);
         assert_eq!(cfg.layout.attach, Attach::Stack);
-        assert_eq!(cfg.workspaces.new_window, NewWindow::OwnWorkspace);
+        assert_eq!(cfg.workspaces.new_window, NewWindow::Ask);
         assert_eq!(cfg.workspaces.one_window_each, OneWindowEach::Laptop);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
         assert!(
@@ -863,10 +870,10 @@ mod tests {
         // the default of the day; it gets today's, and is told.
         let old = "[workspaces]\nnew_window = \"tile\"          # a new window joins the visible workspace; \"own-workspace\" gives it one of its own\n";
         let cfg = parse(old);
-        assert_eq!(cfg.workspaces.new_window, NewWindow::OwnWorkspace);
+        assert_eq!(cfg.workspaces.new_window, NewWindow::Ask);
         assert_eq!(cfg.warnings.len(), 1, "{:?}", cfg.warnings);
         assert!(
-            cfg.warnings[0].contains("own-workspace"),
+            cfg.warnings[0].contains("now \"ask\""),
             "{:?}",
             cfg.warnings
         );
@@ -882,8 +889,18 @@ mod tests {
         // No line at all (a config from before the option): the default.
         assert_eq!(
             parse("[workspaces]\n").workspaces.new_window,
-            NewWindow::OwnWorkspace
+            NewWindow::Ask
         );
+        // Each value written is honoured as written.
+        for (line, want) in [
+            ("new_window = \"ask\"", NewWindow::Ask),
+            ("new_window = \"own-workspace\"", NewWindow::OwnWorkspace),
+            ("new_window = \"tile\"", NewWindow::Tile),
+        ] {
+            let cfg = parse(&format!("[workspaces]\n{line}\n"));
+            assert_eq!(cfg.workspaces.new_window, want, "{line}");
+            assert!(cfg.warnings.is_empty(), "{line}");
+        }
     }
 
     #[test]

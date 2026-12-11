@@ -370,6 +370,25 @@ impl WorkspaceModel {
         self.forget(ws);
     }
 
+    /// Forget `ws` (the caller checked it is empty), shown or not: a
+    /// connected monitor that was showing it shows a replacement, which
+    /// is returned, so no monitor is left showing nothing.
+    pub fn remove_shown(
+        &mut self,
+        ws: WorkspaceId,
+        create: &mut impl FnMut(&str, MonitorId) -> WorkspaceId,
+    ) -> Option<WorkspaceId> {
+        let m = self.entries.get(ws)?.monitor;
+        let was_visible = self.is_visible(ws);
+        self.forget(ws);
+        if !was_visible || !self.monitors.contains(&m) {
+            return None;
+        }
+        let r = self.pick_replacement(m, create);
+        self.visible.insert(m, r);
+        Some(r)
+    }
+
     /// Give `ws` to monitor `to`, hidden there (a restore puts a saved
     /// workspace back on its own monitor). The monitor it leaves gets a
     /// replacement when it was showing it, which is returned.
@@ -785,6 +804,21 @@ mod tests {
         m.remove(web);
         assert_eq!(m.find("web"), None);
         assert_eq!(m.workspaces_on(r).len(), 1);
+    }
+
+    #[test]
+    fn remove_shown_leaves_the_monitor_a_replacement() {
+        let mut w = World::new(1);
+        let mut m = WorkspaceModel::new(ModelKind::PerMonitor, Vec::new());
+        let mon = w.mons[0];
+        let one = m.add_monitor(mon, &mut w.create());
+        let chat = m.create(mon, "chat", true, &mut w.create()).unwrap();
+        assert_eq!(m.remove_shown(chat, &mut w.create()), None, "hidden");
+        assert_eq!(m.find("chat"), None);
+        let r = m.remove_shown(one, &mut w.create()).unwrap();
+        assert_eq!(m.visible_on(mon), Some(r), "never showing nothing");
+        assert_ne!(r, one);
+        assert_eq!(m.monitor_of(one), None, "forgotten");
     }
 
     #[test]

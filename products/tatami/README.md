@@ -19,11 +19,16 @@ What it does differently from AeroSpace:
   `web` (made by the first), quietly, or just `app_workspaces = ["zoom",
   "chrome"]`; `tatami rule add zoom` writes one, and `ctrl+p` in
   `alt+o` pins the highlighted window's app. Each program opens on a
-  workspace of its own named after it (`chrome`, `chrome-2`; an empty
-  `chrome` you made is used), and notifications are left alone
-  (`alt+shift+m` moves a window in beside another, where it tiles; a
-  workspace left empty goes); `new_window = "tile"` tiles new windows into the
-  visible workspace instead. AeroSpace's shared pool is one config line
+  workspace of its own named after it (`chrome`; an empty `chrome` you
+  made is used) on the monitor you are using, and a short list offers
+  another place (`↑↓ Enter`: into a workspace as a split, or a new one
+  on another monitor; `Esc`, any other key or six seconds keeps it);
+  the program's later windows join it without asking, and notifications
+  are left alone (`alt+shift+m` moves a window in beside another, where
+  it tiles; a workspace left empty goes). `new_window = "own-workspace"`
+  drops the question (each window its own: `chrome`, `chrome-2`);
+  `new_window = "tile"` tiles new windows into the visible workspace
+  instead. AeroSpace's shared pool is one config line
   away.
 - **plyterm-style keys.** The chord you press is the prefix. One-press
   Alt chords for the every-minute actions, four group chords
@@ -36,7 +41,7 @@ What it does differently from AeroSpace:
   monitors (a desk) keeps its own layout: unplug at work, plug in at
   home, and each arrangement comes back; unplugged down to the laptop,
   each monitor's workspaces come along whole, by name, instead of piling
-  into one. Named profiles too, from the menu, and an automatic one
+  into one; an empty one you made stays with the desk it was made on. Named profiles too, from the menu, and an automatic one
   every 15 minutes when the layout changed.
 
 ## Linux (X11)
@@ -173,7 +178,7 @@ accordion_padding = 30
 model = "per-monitor"          # one workspace per monitor to start with; or "shared" (AeroSpace semantics)
 names = []                     # what a spread calls the workspaces it makes; else the lowest free number
 persistent = []                # kept when empty, like one you made or named
-new_window = "own-workspace"   # each program in its own workspace; "tile" joins the visible one
+new_window = "ask"             # its own workspace, and a chooser offers another; "own-workspace" without; "tile" joins the visible one
 app_workspaces = []            # ["zoom", "chrome"]: each app's windows on a workspace of its name
 
 [restore]

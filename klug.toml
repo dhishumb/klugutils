@@ -138,7 +138,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v2.1.0"
+tag = "v3.0.0"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
 # macOS from 1.10.0: both are links into $APP_DIR/Tatami.app (bundle id
 # com.vgupta.tatami; the agent runs its Contents/MacOS/tatamid), as Pluck's

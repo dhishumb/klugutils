@@ -358,7 +358,7 @@ impl<P: Platform> Reactor<P> {
                         self.overview_show(m, Some(OverviewItem::Monitor(m)));
                     }
                     Some(_) => return Err("monitor numbers start at 1".to_string()),
-                    None if self.overview => {
+                    None if self.overview && self.chooser.is_none() => {
                         let now = self.now;
                         let ch = self.keys.enter_mode(None, now);
                         self.set_overlay(ch);

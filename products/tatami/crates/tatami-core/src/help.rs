@@ -519,8 +519,8 @@ fn digit(n: &str) -> Option<u8> {
 }
 
 /// The heading of the one place that says how "each program in its own
-/// workspace" (`new_window = "own-workspace"`, the default) works:
-/// typing `own` on the sheet lists it.
+/// workspace" (`new_window = "ask"`, the default, and `own-workspace`)
+/// works: typing `own` on the sheet lists it.
 const OWN_WORKSPACE: &str = "each program in its own workspace";
 
 /// The rows under [`OWN_WORKSPACE`]: what it does, how to turn it off,
@@ -573,15 +573,23 @@ fn own_workspace(km: &Keymap<Action>) -> Vec<(String, String)> {
     vec![
         (
             "new_window".into(),
-            "a new program opens on a workspace named after it".into(),
+            "a program opens on a workspace named after it, here".into(),
         ),
         (
-            "chrome-2".into(),
-            "its next window gets one too; an empty chrome is used".into(),
+            "ask".into(),
+            "the default: a chooser offers another place; Esc keeps".into(),
+        ),
+        (
+            "later windows".into(),
+            "join their program; an empty chrome you made is used".into(),
         ),
         (
             "empty".into(),
             "it goes, unless you made or named it".into(),
+        ),
+        (
+            "new_window = \"own-workspace\"".into(),
+            "no chooser; each window its own: chrome-2".into(),
         ),
         (
             "new_window = \"tile\"".into(),
@@ -948,8 +956,10 @@ mod tests {
             keys,
             [
                 "new_window",
-                "chrome-2",
+                "ask",
+                "later windows",
                 "empty",
+                "new_window = \"own-workspace\"",
                 "new_window = \"tile\"",
                 "tatami rule add <app>",
                 "alt+shift+m",
@@ -959,7 +969,7 @@ mod tests {
         );
         let f = h.filter("own");
         assert!(
-            f.rows().iter().filter(|r| r.group == OWN_WORKSPACE).count() >= 7,
+            f.rows().iter().filter(|r| r.group == OWN_WORKSPACE).count() >= 9,
             "typing own lists it all"
         );
         for (_, what) in &rows {

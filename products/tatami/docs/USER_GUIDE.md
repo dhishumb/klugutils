@@ -260,19 +260,39 @@ mode means shift and `=`.
 
 ### Each program in its own workspace
 
-This is the default (from 2.0.0), and the one place it is all said.
+This is the default (from 2.0.0; with its chooser, `new_window =
+"ask"`, after 2.1.0), and the one place it is all said.
 
-- **What it does.** A new window opens on a workspace of its own on the
-  monitor it opened on, and you are taken there, so it fills the
-  screen. Its workspace is named after the program (`chrome` for
-  Google Chrome, `code` for Visual Studio Code, `teams` for Microsoft
-  Teams), so `alt+o` says what is where. A further window of a program
-  already running gets one of its own too (`chrome-2`, `chrome-3`), and
-  so does another program of the same name. Dialogs and floating
-  windows stay on the workspace in front.
+- **What it does.** A program's first window opens on a workspace of
+  its own on the monitor you are using (the one under the pointer, else
+  the focused one; not wherever the program put it), and you are taken
+  there, so it fills the screen. Its workspace is named after the
+  program (`chrome` for Google Chrome, `code` for Visual Studio Code,
+  `teams` for Microsoft Teams), so `alt+o` says what is where. Dialogs
+  and floating windows stay on the workspace in front.
+- **It asks where, and does not wait for the answer.** At the top of
+  that monitor a short list asks where the program goes: `keep: new
+  workspace chrome` first, then each monitor's workspaces with the
+  programs in them, then `new workspace on <monitor>` for each other
+  monitor. `↑`/`↓` (or `Tab`) and `Enter` puts it there: into a
+  workspace, its windows tile in beside the ones there and the
+  workspace made for it goes; onto another monitor, it takes the whole
+  screen there. `Esc`, any other key (which goes on to the program, so
+  you can just start typing) or six seconds without a key keeps it
+  where it is. A program that opens several windows at once (Zoom) is
+  asked once, and the answer moves them all. The list is not shown
+  while the screen is locked or the desk is being restored, for half a
+  minute after Tatami starts, for a window a rule places, or when an
+  empty workspace you made with the program's name took it.
+- **Later windows join their program.** A further window of a program
+  that is running (a link opened from Chrome, a second Zoom window)
+  tiles in beside the program's window you used last, on its
+  workspace, which is shown with the window focused, and nothing is
+  asked. Once all its windows are closed, its next window is a first
+  window again.
 - **A workspace you made for it.** An empty workspace already called
-  the program's name (`chrome`, made with `alt+shift+n`, or one brought
-  from another desk) takes the window instead of a new `chrome-2`, and
+  the program's name (`chrome`, made with `alt+shift+n`) takes the
+  window instead of a new one, and
   stays when it empties, as anything you made does. When it is on
   another monitor the window goes there and that monitor shows it,
   as a rule with `follow` does. The workspace shown when it holds
@@ -307,20 +327,24 @@ This is the default (from 2.0.0), and the one place it is all said.
   wins over its own workspace. `tatami rule list` shows the rules,
   `tatami rule remove zoom` takes one out (more under [Workspaces and
   monitors](#workspaces-and-monitors)).
-- **Turn it off.** In `config.toml`:
+- **Without the question, or off.** In `config.toml`, under
+  `[workspaces]`, one of:
 
   ```toml
-  [workspaces]
-  new_window = "tile"          # a new window joins the visible workspace, as dwm and i3 do
+  new_window = "ask"             # the default: its own workspace, and a chooser offers another place
+  new_window = "own-workspace"   # its own workspace, no chooser; each window its own (chrome, chrome-2)
+  new_window = "tile"            # a new window joins the visible workspace, as dwm and i3 do
   ```
 
+  With `own-workspace` every window gets a workspace of its own, a
+  program's later ones too (`chrome-2`, `chrome-3`), as in 2.1.0.
   A `config.toml` written by 1.14.0 or before has
   `new_window = "tile"` with the comment `# a new window joins the
   visible workspace; "own-workspace" gives it one of its own`. That
   line, unedited, was the default of the day rather than a choice, so
-  it is taken as today's default and the log says so (`config: …
-  taken as the default`). To keep tiling, write the line again without
-  that comment.
+  it is taken as today's default (`ask`) and the log says so
+  (`config: … taken as the default`). To keep tiling, write the line
+  again without that comment.
 
 `alt+/` and then `own` lists the same on the key help; `alt+o` is the
 map of it all.
@@ -595,11 +619,21 @@ merges), and the one holding the window you were in is shown. If the
 smaller desk has a saved layout of its own, it is then applied. Swap one
 dock for another and the monitors pair up left to right: work's left
 monitor's workspaces land on home's left one, which shows what the left
-one showed. On a desk never saved, with `new_window = "own-workspace"`,
-every app in a workspace tatami made gets a workspace to itself with its
-windows tiled together, the way macOS groups windows by app; your named
-workspaces are left as they are. Plug the monitor back in and the filed
-layout returns, every workspace back on its own monitor by name.
+one showed. On a desk never saved, with `new_window = "ask"` (the
+default) or `"own-workspace"`, every app in a workspace tatami made
+gets a workspace to itself with its windows tiled together, the way
+macOS groups windows by app; your named workspaces are left as they
+are. Plug the monitor back in and the filed layout returns, every
+workspace back on its own monitor by name.
+
+A workspace you made or named that is **empty** belongs to the desk it
+was made on: unplug at work and the empty `notes` you made there does
+not come home with you; it stays in work's desk file and is back when
+you dock there again. One with a window in it comes along with the
+window. Workspaces the config names (`persistent`, `app_workspaces`, a
+rule's) are the same on every desk. The first time you arrive at a desk
+never saved, you see only the workspaces your windows are in. A
+restart, a hot swap or a lock on the same monitors keeps everything.
 Monitors are identified by their hardware UUID, so this survives a
 reboot.
 
@@ -988,7 +1022,7 @@ hand for the monitor you are on (no key by default; bind
 fewer_monitors = "keep"   # default "spread"
 ```
 
-With `"keep"` and `new_window = "own-workspace"`, a desk never saved
+With `"keep"` and `new_window = "ask"` or `"own-workspace"`, a desk never saved
 gives every app of the workspaces tatami made a workspace of its own on
 the monitor its windows landed on, the windows tiled together there;
 with `"tile"` every workspace stays as it arrived. The arrangement you
@@ -1099,7 +1133,7 @@ kept anyway):
 [workspaces]
 names = ["main", "side"]
 persistent = ["scratch"]
-new_window = "tile"          # default "own-workspace": each program in its own workspace
+new_window = "tile"          # default "ask": each program in its own workspace, and a chooser; or "own-workspace"
 one_window_each = "always"   # default "laptop": a workspace per new window, named after its app, while the laptop screen is alone; "never"
 ```
 

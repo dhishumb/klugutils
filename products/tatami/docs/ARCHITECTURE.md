@@ -722,6 +722,21 @@ apps not running are dropped at once. One INFO line says the desk
 change's decision (`desk change decided: …`), one the restore
 (`desk restored: …`), one its end.
 
+An empty workspace made or named by hand belongs to its desk. On a
+change of desk `apply_screens` takes `desk_strays` before
+`sync_screens` (kept, empty: no tile, float, placeholder or other
+window; not in `protected_names`: `persistent`, rule targets,
+`app_workspaces`) and, after the fold, `drop_strays` forgets those
+still empty (a monitor showing one shows `back_and_forth`, else
+another, else a new one: `WorkspaceModel::remove_shown`). The filed
+snapshot was taken before, so they stay in `desks/<from>.json` and come
+back with that desk's restore; a change with strays is filed even when
+it would otherwise not be. `Reactor::new` given a `SavedState` of
+another desk (`state.json` from before the change, no file for this
+one) drops the same from it (`restore::drop_desk_strays`). A workspace
+with windows travels as before. A same-desk change (a lock's empty then
+same report, a rearrangement) takes no strays.
+
 Fewer monitors (`[desks] fewer_monitors = "spread"`, the default):
 `sync_screens` reports each monitor that took in a workspace with tiles
 (`has_tiles`), and `spread_monitor` runs on each, saved desk or not,
@@ -747,7 +762,7 @@ different monitor sets. The menu lists the files (`set_desks`), the
 present one checked; `desk restore <id>` applies any desk to the
 monitors present through the same monitor mapping. A desk with no file
 (not in `desks`) is also given `spread_unsaved_desk`: with
-`new_window = "own-workspace"`, on a monitor not just spread whose
+`new_window = "ask"` or `"own-workspace"` (`own_mode`), on a monitor not just spread whose
 workspaces do not already hold one app each, every tiled window is detached and the apps (by bundle
 id, in order of first appearance) are re-attached one per workspace
 named after the app (`own_workspace`), the focused window's workspace
@@ -758,15 +773,44 @@ slot has not taken it (`adopt` asks `try_restore_slot` first): an empty
 workspace called the app's name (`app_ws_base`), wherever it is for a
 new window and on its own monitor for one a scan finds; else the shown
 workspace renamed (`rename_auto`, still unkept) when it is free and
-unprotected; else a new unkept one, `base`, `base-2`, …. A new window's
-workspace is shown on its own monitor. `[workspaces] names` names only
+unprotected; else a new unkept one, `base`, `base-2`, …. A fresh
+window's workspace is made on `monitor_in_use` (the monitor under the
+pointer, else `focused_monitor`: the monitor the chords act on), not
+the one the app opened it on; a window a scan finds keeps its own
+monitor. The workspace is shown. `[workspaces] names` names only
 what a spread makes (`auto_names`).
 
-`new_window` defaults to `own-workspace` from 2.0.0. `Config::parse`
-treats the 1.14.0 starter's line (`new_window = "tile"` with its
-original comment, whitespace aside) as the default rather than a
-choice, and adds a config warning saying so; any other `tile` is
-kept.
+`new_window = "ask"` (`reactor/chooser.rs`, the default) is
+`own-workspace` plus two things. A fresh window of a program that
+already has a managed window (`program_workspace`: same `app_key`, the
+workspace of its window with the highest `focus_seq`, then
+`adopt_seq`) tiles into that workspace instead, which is shown with the
+window focused (`last_raise` set, so the activation's echo switches
+nothing). A first window that `own_workspace` placed in a workspace it
+made or renamed (`OWN_MADE`, `OWN_RENAMED`; not an empty one you made)
+opens the chooser, unless `chooser_quiet`: not trusted, within
+`ASK_AFTER_START` of the start, the session held, a restore running,
+screens settling or a reassert due, or another sheet, prompt or mode
+up. The chooser is the overview sheet (`overview` set, `chooser`
+holding the program, its workspace and the deadline) with its own rows
+(`OverviewItem::Keep`, `Workspace`, `NewOn`) on the monitor under the
+pointer. It never pins the keyboard: `sync_key_scope` gives it the
+leader's direct chords plus plain `↑ ↓ Tab ⇧Tab Enter Esc`, and
+`chooser_key`, first in `on_key`, takes only those; any other key, or
+ctrl, alt or cmd going down, closes it and goes on as if it were not there. `Enter` queues
+`chooser_pick`, which `drain` runs (`chooser_run`: every window of the
+program in its workspace moved in focus order, or the workspace carried
+to the other monitor and the old monitor shown `back_and_forth`). It
+closes after `CHOOSER_FOR` (6 s, restarted by its own keys only), when
+another program's first window asks, or `CHOOSER_GRACE` (2 s) after the
+program has no window left in its workspace; the same program's further
+windows join that workspace and leave it as it is, and a window of it
+arriving after its first went (a splash) is asked about in its place.
+
+`new_window` defaults to `ask` after 2.1.0. `Config::parse` treats the
+1.14.0 starter's line (`new_window = "tile"` with its original
+comment, whitespace aside) as the default rather than a choice, and
+adds a config warning saying so; any other value is kept.
 
 A restore (start-up, or `profile restore`) is a session:
 
@@ -939,7 +983,10 @@ window's substructure redirect and manages each client's own top-level.
   overview, a prompt or a pinned sheet has the keyboard. A grabbed key
   cannot be passed on, so the key that dismisses a pinned sheet is
   consumed. Not seen at all: an unbound leader chord, which goes to the
-  app without resolving a pending sheet.
+  app without resolving a pending sheet. The new-window chooser grabs
+  only its plain keys (no active grab), so typing reaches the app but
+  does not close it; it goes by its timeout, and its keys are consumed
+  while it is up.
 - **Fullscreen.** `_NET_WM_STATE_FULLSCREEN` runs the core's own
   `fullscreen`, and while the core's frame (all but) fills a monitor the
   window gets the whole monitor with no border. A frame that no longer
