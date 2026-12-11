@@ -176,7 +176,8 @@ pub enum Command {
         /// project only.
         #[arg(long, value_delimiter = ',')]
         apps: Vec<String>,
-        /// Start even when pre-flight reports warnings.
+        /// Accepted and ignored (6.1.0): a pre-flight warning never stops
+        /// a launch; only an error does.
         #[arg(long)]
         force: bool,
         /// What to do with each app's own env file for this launch:
@@ -456,8 +457,8 @@ pub enum EnvCmd {
     },
     /// Mark a key a secret or plain, in every env of the project (no
     /// value is read or printed; the value stays as it is). A secret is
-    /// masked, and an env with no value for it shows `- needs value` and
-    /// refuses a launch without `--force`; a plain key is shown and never
+    /// masked, and an env with no value for it shows `- needs value` (a launch
+    /// starts without it: the app says what it needs); a plain key is shown and never
     /// missing. For a project onboarded with gitops the mark is the
     /// owner's: onboarding again and a refresh keep it. Exactly one of
     /// `--secret` / `--plain`.
@@ -2903,30 +2904,25 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         );
         let _ = sink.line(&cli_out::preflight_json(f), &text);
     }
-    // A refused launch: each finding that stops it (every error; every
-    // warning without `--force`: missing secrets, no venv, a port in
-    // use, a missing program, …) is the existing `fail` event with the
-    // finding's own sentence, of its app (the launch's for one that is
-    // no app's), then `down`; the exit is 1 as before.
-    let errors = preflight::has_errors(&findings);
-    let warned = preflight::has_warnings(&findings) && !force;
-    if errors || warned {
-        for f in findings.iter().filter(|f| {
-            f.level == preflight::Level::Error || (f.level == preflight::Level::Warn && !force)
-        }) {
+    // A refused launch: each error (6.1.0: only what makes the launch
+    // impossible or is Issei's own business; a warning never stops it,
+    // and `--force` is kept only so older callers still parse) is the
+    // existing `fail` event with the finding's own sentence, of its app
+    // (the launch's for one that is no app's), then `down`; exit 1.
+    let _ = force;
+    if preflight::has_errors(&findings) {
+        let errs: Vec<&preflight::Finding> = findings
+            .iter()
+            .filter(|f| f.level == preflight::Level::Error)
+            .collect();
+        for f in &errs {
             let _ = sink.event(&RunEvent::Failed {
                 app_id: f.app_id.clone().unwrap_or_else(|| label.to_string()),
                 reason: f.text.clone(),
             });
         }
         sink.down();
-    }
-    if errors {
         // The last line a kept pane shows says why (6.0.0).
-        let errs: Vec<&preflight::Finding> = findings
-            .iter()
-            .filter(|f| f.level == preflight::Level::Error)
-            .collect();
         let first = errs[0];
         let more = match errs.len() {
             1 => String::new(),
@@ -2936,9 +2932,6 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
             Some(app) => anyhow::bail!("pre-flight failed: {app}: {}{more}", first.text),
             None => anyhow::bail!("pre-flight failed: {}{more}", first.text),
         }
-    }
-    if warned {
-        anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
     }
     let tty = sink.tty;
     let root = db.root().to_path_buf();

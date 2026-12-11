@@ -88,16 +88,10 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
                 ReadyCheck::Exit0 => {}
             }
         }
-        if !a.blank_required.is_empty() {
-            out.push(Finding::error(
-                &a.app_id,
-                format!(
-                    "required value(s) blank in {}: {}",
-                    plan.env,
-                    a.blank_required.join(", ")
-                ),
-            ));
-        }
+        // 6.1.0: nothing about the app's own values (blank, a secret
+        // with no value, a path that is not there): they go to the app
+        // as stored and the app says what it needs. Only what makes the
+        // launch impossible, or is Issei's own business, is checked.
         for argv in std::iter::once(&a.argv).chain(a.pre.iter()) {
             if let Some(prog) = argv.first() {
                 let extra = a
@@ -189,33 +183,7 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
         });
     }
     out.sort_by(|a, b| b.level.cmp(&a.level).then(a.app_id.cmp(&b.app_id)));
-    follow_missing_secrets(&mut out);
     out
-}
-
-/// The info line naming missing secrets that are secret only by the
-/// pre-5.0 rule ([`crate::projenv::OLD_RULE`]) goes right after its
-/// app's missing-secrets warning, the line it explains, instead of with
-/// the other info lines at the end.
-fn follow_missing_secrets(out: &mut Vec<Finding>) {
-    let notes: Vec<Finding> = out
-        .iter()
-        .filter(|f| f.level == Level::Info && f.text.contains(crate::projenv::OLD_RULE))
-        .cloned()
-        .collect();
-    for n in notes {
-        let Some(at) = out.iter().position(|f| {
-            f.level == Level::Warn
-                && f.app_id == n.app_id
-                && f.text.starts_with(crate::projenv::MISSING_SECRETS)
-        }) else {
-            continue;
-        };
-        if let Some(from) = out.iter().position(|f| *f == n) {
-            let f = out.remove(from);
-            out.insert(at + 1, f);
-        }
-    }
 }
 
 /// Apps of the plan whose commands start the same program file
@@ -296,7 +264,6 @@ mod tests {
             ready: ReadyCheck::Tcp(port),
             debug_kind: DebugKind::None,
             debug_program: None,
-            blank_required: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
             notes: Vec::new(),
@@ -321,9 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn clashes_busy_ports_blank_required_and_missing_programs() {
-        let mut b = app("b", 3000, &["definitely-not-a-program-xyz"]);
-        b.blank_required = vec!["API_KEY".into()];
+    fn clashes_busy_ports_and_missing_programs() {
+        let b = app("b", 3000, &["definitely-not-a-program-xyz"]);
         let p = plan(vec![app("a", 3000, &["sh", "-c", "true"]), b]);
         let busy = |port: u16| port != 3000;
         let f = check(&p, &busy);
@@ -337,10 +303,6 @@ mod tests {
             texts.iter().any(|t| t.contains("already in use")),
             "{texts:?}"
         );
-        assert!(
-            texts.iter().any(|t| t.contains("required value(s) blank")),
-            "{texts:?}"
-        );
         assert!(texts.iter().any(|t| t.contains("not found")), "{texts:?}");
         assert!(has_errors(&f));
         assert_eq!(f[0].level, Level::Error, "errors first");
@@ -350,6 +312,47 @@ mod tests {
         let mut no_port = app("c", 0, &["sh"]);
         no_port.ready = ReadyCheck::Tcp(0);
         assert!(has_errors(&check(&plan(vec![no_port]), &|_| true)));
+    }
+
+    /// 6.1.0, the owner's rule: "it should not police the app startup it
+    /// should just copy over what it finds in env. the app will give the
+    /// error." The app's values (blank, a path that is not there, a
+    /// secret's key with no value) give no finding of any level; what
+    /// makes the launch impossible still refuses (a folder that is not
+    /// there, a program not found).
+    #[test]
+    fn the_apps_values_are_never_a_finding_and_a_missing_folder_still_refuses() {
+        let mut a = app("api", 3000, &["sh", "-c", "true"]);
+        a.env = vec![
+            ("TLS_CERT".into(), String::new()),
+            (
+                "SSL_CERT_FILE".into(),
+                "/nonexistent/certs/local.pem".into(),
+            ),
+            ("API_TOKEN".into(), String::new()),
+        ];
+        a.secret_keys = vec!["API_TOKEN".into()];
+        let f = check(&plan(vec![a.clone()]), &|_| true);
+        for x in &f {
+            for k in [
+                "TLS_CERT",
+                "SSL_CERT_FILE",
+                "API_TOKEN",
+                "secret",
+                "required",
+            ] {
+                assert!(!x.text.contains(k), "{k}: {f:?}");
+            }
+        }
+        assert!(!has_errors(&f), "{f:?}");
+        assert!(!has_warnings(&f), "{f:?}");
+        a.cwd = PathBuf::from("/nonexistent-issei-folder");
+        let f = check(&plan(vec![a]), &|_| true);
+        assert!(
+            f.iter().any(|x| x.level == Level::Error
+                && x.text == "/nonexistent-issei-folder is not a directory"),
+            "{f:?}"
+        );
     }
 
     #[test]

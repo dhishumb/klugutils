@@ -133,7 +133,7 @@ pub fn terminal_setting(json: &str) -> Result<(bool, Option<bool>), String> {
 }
 
 /// Where the row's details are: the end of every editor-route footer.
-pub const DETAILS: &str = "(details: Enter on its row under Running in Ply)";
+pub const DETAILS: &str = "(details: Ctrl+o on its Run row)";
 
 /// `settings get <key> --json`.
 pub fn settings_args(key: &str) -> Vec<String> {

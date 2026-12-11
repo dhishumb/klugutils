@@ -117,9 +117,7 @@ impl Note {
                     (1, n) => format!("its last {n} lines"),
                     _ => "their last lines".to_string(),
                 };
-                Some(format!(
-                    "{title}: {why} ({whose}: Enter on its row under Running in Ply)"
-                ))
+                Some(format!("{title}: {why} ({whose}: Ctrl+o on its Run row)"))
             }
         }
     }
@@ -389,11 +387,11 @@ mod tests {
             session: "debug".into(),
             tab: 0,
         };
-        let mut r = PlyRun::new("debug: acme".into(), &started);
+        let mut r = PlyRun::new("debug - acme".into(), &started);
         let waiting = Note::Says(Some("waiting for acme-worker (2 of 3 ready)".into()));
         assert_eq!(
-            waiting.footer("debug: acme").as_deref(),
-            Some("debug: acme: waiting for acme-worker (2 of 3 ready)")
+            waiting.footer("debug - acme").as_deref(),
+            Some("debug - acme: waiting for acme-worker (2 of 3 ready)")
         );
         r.noted(waiting);
         assert_eq!(r.tag(), "waiting for acme-worker (2 of 3 ready)");
@@ -421,9 +419,9 @@ mod tests {
             over: true,
         };
         assert_eq!(
-            failed.footer("debug: acme").as_deref(),
+            failed.footer("debug - acme").as_deref(),
             Some(
-                "debug: acme: the launch failed: acme-worker: no venv (its last 2 lines: Enter on its row under Running in Ply)"
+                "debug - acme: the launch failed: acme-worker: no venv (its last 2 lines: Ctrl+o on its Run row)"
             )
         );
         r.noted(failed);
@@ -435,10 +433,10 @@ mod tests {
         ));
         assert!(!t.contains("\nDebug: waiting"), "the wait is over");
         // A launch over with nothing failed (a shell left in its pane).
-        let mut ended = PlyRun::new("debug: b".into(), &started);
+        let mut ended = PlyRun::new("debug - b".into(), &started);
         ended.noted(Note::Over);
         assert_eq!(ended.tag(), "ended");
-        assert_eq!(Note::Over.footer("debug: b"), None);
+        assert_eq!(Note::Over.footer("debug - b"), None);
     }
 
     /// The editor route (3.47.0): the row says where to attach, and a
@@ -450,20 +448,21 @@ mod tests {
             session: "debug".into(),
             tab: 0,
         };
-        let mut r = PlyRun::new("debug: acme".into(), &started);
-        assert_eq!(Note::Route("VS Code".into()).footer("debug: acme"), None);
+        let mut r = PlyRun::new("debug - acme".into(), &started);
+        assert_eq!(Note::Route("VS Code".into()).footer("debug - acme"), None);
         r.noted(Note::Route("VS Code".into()));
         r.noted(Note::Says(Some("waiting for web (1 of 2 ready)".into())));
         let a = Attach {
-            said: "2 debuggers listening; attach from VS Code (details: Enter on its row under Running in Ply)".into(),
+            said: "2 debuggers listening; attach from VS Code (details: Ctrl+o on its Run row)"
+                .into(),
             tag: "running, attach from your editor".into(),
             detail: "Attach from VS Code: ...\n".into(),
             paste: None,
         };
         assert_eq!(
-            Note::Attach(a.clone()).footer("debug: acme").as_deref(),
+            Note::Attach(a.clone()).footer("debug - acme").as_deref(),
             Some(
-                "debug: acme: 2 debuggers listening; attach from VS Code (details: Enter on its row under Running in Ply)"
+                "debug - acme: 2 debuggers listening; attach from VS Code (details: Ctrl+o on its Run row)"
             )
         );
         r.noted(Note::Attach(a));
@@ -474,7 +473,7 @@ mod tests {
         assert!(!t.contains("Debug: waiting"), "the wait is over: {t}");
         r.noted(Note::Over);
         assert_eq!(r.tag(), "ended");
-        let mut none = PlyRun::new("debug: b".into(), &started);
+        let mut none = PlyRun::new("debug - b".into(), &started);
         none.noted(Note::Route("VS Code".into()));
         none.noted(Note::Failed {
             why: "nothing to attach to: no debugger is listening".into(),
@@ -528,19 +527,17 @@ mod tests {
                     fails,
                     over: true,
                 };
-                let footer = note.footer("debug: acme").unwrap();
+                let footer = note.footer("debug - acme").unwrap();
                 let after = match (n, tail) {
                     (_, false) => String::new(),
-                    (1, true) => {
-                        " (its last 2 lines: Enter on its row under Running in Ply)".into()
-                    }
-                    _ => " (their last lines: Enter on its row under Running in Ply)".into(),
+                    (1, true) => " (its last 2 lines: Ctrl+o on its Run row)".into(),
+                    _ => " (their last lines: Ctrl+o on its Run row)".into(),
                 };
-                assert_eq!(footer, format!("debug: acme: {why}{after}"), "{n} {tail}");
+                assert_eq!(footer, format!("debug - acme: {why}{after}"), "{n} {tail}");
                 for (a, _) in &all[..n] {
                     assert!(footer.contains(&format!("{a}: ")), "{a} named: {footer}");
                 }
-                let mut r = PlyRun::new("debug: acme".into(), &started);
+                let mut r = PlyRun::new("debug - acme".into(), &started);
                 r.noted(note);
                 assert_eq!(r.hint(), why);
                 assert_eq!(r.tag(), "failed");

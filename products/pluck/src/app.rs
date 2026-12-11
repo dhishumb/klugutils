@@ -2432,15 +2432,20 @@ impl PluckApp {
                 self.status = None;
             }
             // 3.24.0: Enter or Ctrl+t on a Run row.
+            // 3.49.0: no "where should this run?": its tab in Ply session
+            // `issei` (or the tab running it already).
             Op::Launch { row, test } => match i.launch_row(row, test, &wake) {
-                sources::issei::RowLaunch::Pick(n) => {
-                    i.set_picker(n);
-                    self.drop_detail();
-                    self.descend(sources::issei::PICK);
-                }
+                sources::issei::RowLaunch::InPly => self.handoff = true,
                 sources::issei::RowLaunch::Show(id) => self.open_detail(ctx, SourceId::Issei, id),
                 sources::issei::RowLaunch::Wait => {}
             },
+            // 3.49.0: Sync dependencies, in its tab.
+            Op::Sync(n) => {
+                if i.sync(n, &wake) == sources::issei::RowLaunch::InPly {
+                    self.handoff = true;
+                }
+            }
+            Op::Show(id) => self.open_detail(ctx, SourceId::Issei, id),
         }
     }
 
@@ -6095,8 +6100,9 @@ impl PluckApp {
             }
             return true;
         }
-        // Ctrl+g on a "Running in Ply" row: go to its pane (Ply 3.2.0;
-        // older, or another row: as before, not handled here).
+        // Ctrl+g on a Run or sync row (3.49.0; a "Running in Ply" row
+        // before): go to its tab's pane (Ply 3.2.0; older, or another
+        // row: as before, not handled here).
         if chord(Key::G) {
             let wake = self.waker(ctx);
             if let Some(msg) = self
@@ -6110,7 +6116,8 @@ impl PluckApp {
                 return true;
             }
         }
-        // Ctrl+k on a "Running in Ply" row: close its pane through Ply.
+        // Ctrl+k on a Run or sync row: close its tab's running pane
+        // through Ply (or stop its run here).
         if chord(Key::K) {
             let wake = self.waker(ctx);
             if let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.stop(id, &wake)) {
@@ -10762,13 +10769,11 @@ mod tests {
         assert_eq!(args[..5], ["profile", "set", "local", "NEW_KEY", "--env"]);
     }
 
-    /// 3.16.0: with Ply 2.7.0, Enter on a launch opens "where should this
-    /// run?" with the place picked last highlighted (3.17.4: while its
-    /// session has a window open), and Enter there runs it in a new Ply
-    /// tab and leaves the picker (3.22.1: and the panel hides once it is
-    /// running there).
+    /// 3.16.0: with Ply 2.7.0 Enter on a launch runs it in Ply (3.22.1:
+    /// and the panel hides once it is running there). 3.49.0: without
+    /// asking where: its tab of session `issei`.
     #[test]
-    fn an_issei_launch_asks_where_and_enter_twice_runs_it_in_ply() {
+    fn an_issei_launch_runs_in_its_tab_of_session_issei_on_one_enter() {
         let ctx = egui::Context::default();
         let mut reg = registry();
         let (mut i, f) = crate::sources::issei::tests::fake();
@@ -10794,36 +10799,25 @@ mod tests {
             app.footer_text()
                 .starts_with("Enter run   Shift+Enter debug   Ctrl+t test   Left/Right env")
         );
+        // 3.49.0: no "where should this run?": Enter goes to its tab of
+        // session `issei`, `run - demo-shop`, made since none is there.
         key(&mut app, &ctx, Key::Enter);
-        assert_eq!(path(&app), [2, crate::sources::issei::PICK]);
-        settle_app(&mut app, &ctx, |a| a.selected == 3);
-        assert_eq!(
-            texts(&app),
-            [
-                "work · new pane here",
-                "work · new tab",
-                "demo · new pane here",
-                "demo · new tab",
-                "notes",
-                "old",
-                "New terminal session demo-shop in ~/src/demo-shop",
-                "Here in Pluck"
-            ]
-        );
-        assert_eq!(app.selected, 3, "the place picked last, its window open");
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(path(&app), [2], "out of the picker");
+        assert_eq!(path(&app), [2], "no picker");
         assert!(app.detail.is_none());
         settle_app(&mut app, &ctx, |a| {
             a.status
                 .as_ref()
                 .is_some_and(|s| s.0.contains("running in Ply"))
         });
-        assert!(ply.calls().iter().any(|c| c.starts_with(&[
-            "run".into(),
-            "demo".into(),
-            "--tab".into()
-        ])));
+        let run = ply
+            .calls()
+            .into_iter()
+            .find(|c| c[0] == "run")
+            .expect("ply run");
+        assert_eq!(run[..4], ["run", "issei", "--new", "--tab"]);
+        let title = run.iter().position(|a| a == "--title").unwrap();
+        assert_eq!(run[title + 1], "run - demo-shop");
+        assert!(run.contains(&"--keep".to_string()));
         assert!(!f.calls.lock().unwrap().iter().any(|c| c[0] == "launch"));
         // 3.22.1: Ply raised its window, so the panel hid (losing the
         // focus to it no longer does).
@@ -10908,6 +10902,7 @@ mod tests {
                 "local",
                 "--mode",
                 "test",
+                "--force",
                 "--json"
             ]));
         press(&mut app, &ctx, Key::K, Modifiers::CTRL);

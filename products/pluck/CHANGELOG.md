@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [3.49.0] — 2026-12-10
+
+### Changed
+
+- **Run works like Debug.** Your words: "the screenshot on its own is from run. that is just so convoluted that it makes no sense to me. maybe we just follow what debug does." `Enter` on a Run row asked *Where should this run?* (a list of panes, windows and sessions), then listed the launch in its own **Running in Ply** row above the projects, and a pre-flight warning needed `Ctrl+Enter`. Now, with Ply, `Enter` runs it in the one Ply session `issei`, in its own tab `run - <name>` (`ply run issei --new --tab --cwd <root> --title "run - <name>" --tab-title "run - <name>" --keep --json -- issei launch <name> --env <env> --mode run --force`), with no question first. The env is the one on the row, as before (`Left` / `Right`; prod asks twice). Its pane stays when the run ends, the last lines on screen. `Enter` again while its tab runs it goes there and starts nothing (`run - shop: running already; went to its tab (Ply issei · tab 2) · Ctrl+k stops it`); after the run ended, the new run goes into the same tab and the ended pane is closed, so dead panes never pile up. `Ctrl+t` is the same with `test - <name>`. The row's tag says what its tab does (`local · run: running 3 m`); `Ctrl+k` on the row stops it, `Ctrl+g` goes to it, `Ctrl+o` shows its details. Without Ply a launch runs in the panel as before. The place picker stays for Branch in Kludge's Git tab and Open project runner.
+- **Debug is in the same session.** Debug tabs move from the Ply session `debug` to `issei` and are named `debug - <name>` (were `debug: <name>`, `debug: profile <name>`). A profile named like one of your projects is `<name> (profile)` in every tab title (and its Kludge set is `<name>--profile-`), so the two never share a tab. Debug of a project whose `run - <name>` tab runs it is refused by Issei (the same program twice), and its pane says why. A Debug tab started by an earlier Pluck in the `debug` session is not found: stop it there by hand.
+- **No list of past runs.** The **Running in Ply** rows, and the debug runs among them, are gone: the Run row itself says what its tab does.
+- **A pre-flight warning never stops a launch.** Every launch from Pluck passes `--force`, and Issei 6.1.0 stops only on errors and never on the app's own values (a blank value, a secret with no value, a certificate path that is not there go to the app, which says what it misses). `Ctrl+Enter` is no longer offered for warnings.
+
+### Added
+
+- **Sync dependencies.** Your words: "we can give options likes dependency updates. most node, rust, go or python have a file that can do syncs." Run has a **Sync dependencies** group (Issei 6.1.0) with one row per app Issei names a command for, from the files in its folder (`uv sync`, `poetry install`, a venv's `pip install -r requirements.txt`, `pnpm` / `yarn` / `npm install`, `cargo fetch`, `go mod download`). An app Issei finds nothing for has no row. The hint shows the exact command and the file it comes from (`uv sync · from backend/pyproject.toml`), `Ctrl+o` the command, the folder and the tab. `Enter` runs exactly that in the session `issei`, tab `sync - <project>/<app>`, its pane kept so you can read the output (`ply run issei --new --tab --cwd <app folder> --title "sync - <project>/<app>" --tab-title … --keep --json -- uv sync`); `Enter` while it runs goes to it, `Ctrl+k` stops it. Issei runs and writes nothing for it.
+
+*Upgrading:* nothing to run. Sync dependencies needs Issei 6.1.0; tab names need Ply 3.23.0 (older: `Tab N`).
+
 ## v3.48.0 — 2026-12-09
 
 ### Fixed

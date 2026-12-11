@@ -347,7 +347,6 @@ mod tests {
             debug_kind: kind,
             debug_program: (kind == DebugKind::Lldb)
                 .then(|| PathBuf::from("/repo/target/debug/gw")),
-            blank_required: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
             notes: Vec::new(),

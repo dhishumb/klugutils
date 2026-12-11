@@ -7,6 +7,7 @@
 //! of a few dozen packages scans in milliseconds.
 
 pub mod browse;
+pub mod deps;
 pub mod locust;
 pub mod node;
 pub mod ports;

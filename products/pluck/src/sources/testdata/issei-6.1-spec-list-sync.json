@@ -1,0 +1,265 @@
+[
+  {
+    "added_at": "2026-12-10T12:00:00Z",
+    "apps": [
+      {
+        "debug": [
+          "uv",
+          "run",
+          "--with",
+          "debugpy",
+          "python",
+          "-m",
+          "debugpy",
+          "--listen",
+          "127.0.0.1:{debug_port}",
+          "-c",
+          "from backend.main import run; run()"
+        ],
+        "debug_from": null,
+        "debug_kind": "debugpy",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 5000,
+        "dir": "backend",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": "backend/.env",
+        "id": "backend",
+        "kind": "python",
+        "name": "backend",
+        "port_key": "HOST_PORT",
+        "ports": {
+          "dev": 5000,
+          "local": 5000,
+          "prod": 5000,
+          "qa": 5000
+        },
+        "required_keys": [
+          "HOST_PORT"
+        ],
+        "role": "service",
+        "run": [
+          "uv",
+          "run",
+          "serve"
+        ],
+        "sample": "backend/.env.example",
+        "sync": {
+          "argv": [
+            "uv",
+            "sync"
+          ],
+          "by": "backend/pyproject.toml",
+          "cwd": "/Users/me/src/mixed-mono/backend",
+          "tool": "uv"
+        },
+        "test": [],
+        "venv": "auto",
+        "venv_activate": false
+      },
+      {
+        "debug": [
+          "locust",
+          "-f",
+          "locustfile.py",
+          "--web-port",
+          "{port}"
+        ],
+        "debug_from": null,
+        "debug_kind": "none",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 8089,
+        "dir": "e2e",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": "e2e/.env",
+        "id": "locust",
+        "kind": "locust",
+        "name": "locust",
+        "port_key": "LOCUST_WEB_PORT",
+        "ports": {
+          "dev": 8089,
+          "local": 8089,
+          "prod": 8089,
+          "qa": 8089
+        },
+        "required_keys": [],
+        "role": "task",
+        "run": [
+          "locust",
+          "-f",
+          "locustfile.py",
+          "--web-port",
+          "{port}"
+        ],
+        "sample": null,
+        "sync": null,
+        "test": [
+          "locust",
+          "-f",
+          "locustfile.py",
+          "--headless",
+          "-u",
+          "10",
+          "-r",
+          "2",
+          "--run-time",
+          "30s"
+        ],
+        "venv": "auto",
+        "venv_activate": false
+      },
+      {
+        "debug": [
+          "NODE_OPTIONS=--inspect=127.0.0.1:{debug_port}",
+          "npm",
+          "run",
+          "dev"
+        ],
+        "debug_from": null,
+        "debug_kind": "node",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 5173,
+        "dir": "frontend",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": "frontend/.env",
+        "id": "frontend",
+        "kind": "node",
+        "name": "frontend",
+        "port_key": "PORT",
+        "ports": {
+          "dev": 5173,
+          "local": 5173,
+          "prod": 5173,
+          "qa": 5173
+        },
+        "required_keys": [
+          "PORT"
+        ],
+        "role": "service",
+        "run": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "sample": "frontend/.env.example",
+        "sync": {
+          "argv": [
+            "npm",
+            "install"
+          ],
+          "by": "frontend/package.json",
+          "cwd": "/Users/me/src/mixed-mono/frontend",
+          "tool": "npm"
+        },
+        "test": [
+          "npm",
+          "test"
+        ],
+        "venv": "auto",
+        "venv_activate": false
+      }
+    ],
+    "envs": [
+      "local",
+      "dev",
+      "qa",
+      "prod"
+    ],
+    "name": "mixed-mono",
+    "root": "/Users/me/src/mixed-mono",
+    "slug": "mixed-mono"
+  },
+  {
+    "added_at": "2026-12-10T12:00:00Z",
+    "apps": [
+      {
+        "debug": [
+          "uv",
+          "run",
+          "--with",
+          "debugpy",
+          "python",
+          "-m",
+          "debugpy",
+          "--listen",
+          "127.0.0.1:{debug_port}",
+          "-m",
+          "uvicorn",
+          "app.main:app",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "{port}"
+        ],
+        "debug_from": null,
+        "debug_kind": "debugpy",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 8000,
+        "dir": ".",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": ".env",
+        "id": "svc",
+        "kind": "python",
+        "name": "svc",
+        "port_key": "PORT",
+        "ports": {
+          "dev": 8000,
+          "local": 8000,
+          "prod": 8000,
+          "qa": 8000
+        },
+        "required_keys": [
+          "PORT"
+        ],
+        "role": "service",
+        "run": [
+          "uv",
+          "run",
+          "uvicorn",
+          "app.main:app",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "{port}"
+        ],
+        "sample": ".env.sample",
+        "sync": {
+          "argv": [
+            "uv",
+            "sync"
+          ],
+          "by": "uv.lock",
+          "cwd": "/Users/me/src/py-uv-fastapi",
+          "tool": "uv"
+        },
+        "test": [
+          "uv",
+          "run",
+          "pytest"
+        ],
+        "venv": "auto",
+        "venv_activate": false
+      }
+    ],
+    "envs": [
+      "local",
+      "dev",
+      "qa",
+      "prod"
+    ],
+    "name": "py-uv-fastapi",
+    "root": "/Users/me/src/py-uv-fastapi",
+    "slug": "py-uv-fastapi"
+  }
+]

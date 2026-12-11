@@ -57,8 +57,31 @@ pub fn project_json(db: &Db, p: &Project) -> Value {
         // gitops project's store environments, else the four envs);
         // `issei launch --env` takes each.
         "envs": crate::projenv::project_env_names(db, &cfg, p),
-        "apps": p.apps.iter().map(|a| app_json(db, a, setting)).collect::<Vec<_>>(),
+        "apps": p.apps.iter().map(|a| {
+            let mut v = app_json(db, a, setting);
+            // 6.1.0: the command that syncs the app's dependencies, from
+            // the files in its folder (`detect::deps`), or null. Issei
+            // runs nothing: a caller (Pluck) runs `argv` in `cwd`.
+            v["sync"] = sync_json(
+                crate::detect::deps::sync_of(&p.root, a, cfg.launch_path_value().as_deref())
+                    .as_ref(),
+            );
+            v
+        }).collect::<Vec<_>>(),
     })
+}
+
+/// `{"tool","argv","cwd","by"}` of an app's sync command, or null.
+pub fn sync_json(s: Option<&crate::detect::deps::Sync>) -> Value {
+    match s {
+        Some(s) => json!({
+            "tool": s.tool,
+            "argv": s.argv,
+            "cwd": s.cwd,
+            "by": s.by,
+        }),
+        None => Value::Null,
+    }
 }
 
 fn app_json(db: &Db, a: &App, setting: crate::model::EnvPolicy) -> Value {

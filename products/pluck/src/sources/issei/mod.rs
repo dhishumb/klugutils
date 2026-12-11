@@ -279,6 +279,15 @@ pub enum Item {
         apps: usize,
         members: Vec<(String, String)>,
     },
+    /// 3.49.0: Run's `Sync dependencies` group: a row per app Issei
+    /// reports a sync command for (`list --json`'s `sync`, Issei 6.1.0).
+    SyncApps,
+    /// One of them: Enter runs its command in session `issei`, tab
+    /// `sync - <slug>/<app>`.
+    Sync {
+        slug: String,
+        app: String,
+    },
     /// The debug chooser of Run row `row` (3.25.0): its apps, each debug
     /// or run, reached as child `CHOOSE`.
     DebugApps {
@@ -614,6 +623,12 @@ pub enum Op {
     /// Enter on the dim `Jira: …` row at Stories (3.33.0, exit 3): the
     /// panel opens Token › Settings (`IsseiSource::settings_path`).
     JiraSettings,
+    /// 3.49.0: Enter on a `Sync dependencies` row (node `n`): its command
+    /// in its tab of session `issei`.
+    Sync(usize),
+    /// 3.49.0: `Ctrl+o` on a Run or Sync row: the detail `id` (its tab's,
+    /// what it said and why it failed; or the sync command).
+    Show(u64),
 }
 
 /// What Shift+Enter (or Enter in the chooser) did (3.25.0).
@@ -639,8 +654,9 @@ pub enum Nav {
 /// What Enter or `Ctrl+t` on a Run row did (3.24.0).
 #[derive(Debug, PartialEq, Eq)]
 pub enum RowLaunch {
-    /// "Where should this run?" for launch node `n` (`Op::Pick`).
-    Pick(usize),
+    /// 3.49.0: on its way to its tab of Ply session `issei` (or to the
+    /// tab already running it): the panel hands off.
+    InPly,
     /// Show run view `id` (it runs here, or it just started here).
     Show(u64),
     /// Nothing yet (prod's first press, an error said).
@@ -734,6 +750,8 @@ enum Payload {
         pane: u64,
         title: String,
         got: Result<ply::Started, ply::FocusRefused>,
+        /// 3.49.0: Enter on a target its tab runs already (one copy).
+        already: bool,
     },
     /// `app set … --env-policy … --json` answered.
     PolicySet(Result<parse::AppPolicy, String>),
@@ -1292,6 +1310,36 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
             },
         ));
     }
+    // 3.49.0: the apps Issei 6.1.0 reports a sync command for.
+    let syncs: Vec<Built> = list
+        .iter()
+        .flat_map(|p| {
+            p.apps.iter().filter_map(move |a| {
+                let s = a.sync.as_ref().filter(|s| !s.argv.is_empty())?;
+                let hint = if s.by.is_empty() {
+                    s.line()
+                } else {
+                    format!("{} · from {}", s.line(), s.by)
+                };
+                Some(Built::leaf(
+                    &sync_name(&p.slug, &a.id),
+                    &hint,
+                    Item::Sync {
+                        slug: p.slug.clone(),
+                        app: a.id.clone(),
+                    },
+                ))
+            })
+        })
+        .collect();
+    if !syncs.is_empty() {
+        v.push(Built::group(
+            "Sync dependencies",
+            "uv sync, npm install, cargo fetch … per app, in a Ply tab",
+            Item::SyncApps,
+            syncs,
+        ));
+    }
     v.push(if preview {
         Built::lazy(
             "Restore after a crash",
@@ -1311,6 +1359,16 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
         ..Built::help(Some("profile"))
     });
     v
+}
+
+/// A sync row's name and its tab's (`sync - <name>`, 3.49.0): the app as
+/// `slug/app`, or the slug alone when the app is named as its project.
+pub fn sync_name(slug: &str, app: &str) -> String {
+    if slug == app {
+        slug.to_string()
+    } else {
+        format!("{slug}/{app}")
+    }
 }
 
 /// The Restore level (Issei 1.6.0): a row per open run (`run 2 ·
@@ -1856,8 +1914,24 @@ impl IsseiSource {
                 pane,
                 title,
                 got,
+                already,
             } = d.payload
             {
+                let known = self
+                    .ply_runs
+                    .iter()
+                    .any(|r| r.session == session && r.pane == pane && r.title == title);
+                // 3.49.0: a run of this tab Pluck did not start (an earlier
+                // Pluck's, or one started by hand) is tracked from now on,
+                // so Ctrl+k on its row stops it.
+                if already
+                    && !known
+                    && let Ok(st) = &got
+                {
+                    self.ply_runs.push(PlyRun::new(title.clone(), st));
+                    inply::trim(&mut self.ply_runs);
+                    self.ply_poll = Some(Instant::now());
+                }
                 let r = self
                     .ply_runs
                     .iter_mut()
@@ -1868,12 +1942,20 @@ impl IsseiSource {
                             r.focused(&st);
                         }
                         self.handed_off = true;
-                        self.status.push(format!(
-                            "{title}: in Ply {} · tab {} · pane {}",
-                            st.session,
-                            st.tab + 1,
-                            st.pane
-                        ));
+                        self.status.push(if already {
+                            format!(
+                                "{title}: running already; went to its tab (Ply {} · tab {}) · Ctrl+k stops it",
+                                st.session,
+                                st.tab + 1
+                            )
+                        } else {
+                            format!(
+                                "{title}: in Ply {} · tab {} · pane {}",
+                                st.session,
+                                st.tab + 1,
+                                st.pane
+                            )
+                        });
                     }
                     (Err(e), r) => {
                         if let Some(r) = r
@@ -2468,9 +2550,14 @@ impl IsseiSource {
             },
             _ => node.text.clone(),
         };
-        // A Run row: its env, then how its launch is doing.
+        // A Run row: its env, then how its launch is doing (3.49.0: its
+        // tab that runs, or why its flow failed, as the hint).
         if node.item.run_row() {
             let tag = self.row_tag(n);
+            let hint = match self.row_ply(n, true).map(|i| &self.ply_runs[i]) {
+                Some(r) if (r.running() && !r.over) || r.failed.is_some() => r.hint(),
+                _ => hint,
+            };
             return Row::Node {
                 source: SourceId::Issei,
                 text,
@@ -2481,8 +2568,8 @@ impl IsseiSource {
                 dim: false,
             };
         }
-        // A launch running in a Ply tab of Pluck's.
-        let in_ply = Self::ply_title(&node.item).and_then(|t| {
+        // A launch (3.49.0: or a sync) running in a Ply tab of Pluck's.
+        let in_ply = self.ply_title(&node.item).and_then(|t| {
             self.ply_runs
                 .iter()
                 .rev()
@@ -2491,6 +2578,10 @@ impl IsseiSource {
         let here = self.runs.get(&node.item);
         let in_ply = in_ply.filter(|_| !here.is_some_and(Run::running));
         let tag = match (&node.item, here) {
+            // 3.49.0: a sync runs only in Ply: its state alone.
+            (Item::Sync { .. }, _) if in_ply.is_some() => {
+                in_ply.map_or_else(String::new, PlyRun::tag)
+            }
             _ if in_ply.is_some() => {
                 format!("in Ply · {}", in_ply.map_or_else(String::new, PlyRun::tag))
             }
@@ -2550,12 +2641,9 @@ impl IsseiSource {
             }
             Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => k,
         };
-        // Run: the launches in Ply tabs first.
-        let mut rows = if self.nodes[n].item == Item::Run {
-            self.ply_rows()
-        } else {
-            Vec::new()
-        };
+        // 3.49.0: no "Running in Ply" rows (the user: "i dont really care
+        // about debug history"): a Run row's tag says what its tabs do.
+        let mut rows = Vec::new();
         if kids.is_empty() {
             rows.push(Self::info(empty_line(&self.nodes[n].item), INFO_ID));
             return rows;
@@ -2699,36 +2787,54 @@ impl IsseiSource {
             ],
             // 3.24.0: "Enter run   Shift+Enter debug   Ctrl+t test   Left/Right
             // env", then what its last launch offers.
+            // 3.49.0: "Enter run  Shift+Enter debug  Ctrl+k stop", in a
+            // few words, then the rest.
             Item::RunProject { .. } | Item::RunProfile { .. } => {
                 let n = *id as usize;
                 let last = self.row_launch(n);
                 let shown = last.filter(|&l| self.runs.contains_key(&self.nodes[l].item));
-                let running = self.row_running(n).is_some();
-                let force = shown.is_some_and(|l| {
-                    self.runs
-                        .get(&self.nodes[l].item)
-                        .is_some_and(|r| lock(&r.out).needs_force)
-                });
+                let here = self.row_running(n).is_some();
+                let tab = self.row_ply(n, false).map(|i| &self.ply_runs[i]);
+                let run_tab =
+                    self.can_focus() && tab.is_some_and(|r| r.title.starts_with("run - "));
                 let mut v = vec![
-                    if running {
+                    if here {
                         "Enter show it"
+                    } else if run_tab {
+                        "Enter go to it"
                     } else {
                         "Enter run"
                     }
                     .to_string(),
                     "Shift+Enter debug".into(),
-                    format!("{m}t test"),
-                    "Left/Right env".into(),
                 ];
-                if force {
-                    v.push(format!("{m}Enter launch with --force"));
+                if here || tab.is_some() {
+                    v.push(format!("{m}k stop"));
                 }
-                if shown.is_some() {
-                    v.push(format!("{m}o last run"));
+                v.push(format!("{m}t test"));
+                if self.row_envs(n).len() > 1 {
+                    v.push("Left/Right env".into());
+                }
+                if shown.is_some() || self.row_ply(n, true).is_some() {
+                    v.push(format!("{m}o details"));
                 }
                 if self.at_least(POLICY) {
                     v.push(format!("{m}p env policy"));
                 }
+                return v;
+            }
+            Item::Sync { .. } => {
+                let n = *id as usize;
+                let running = self.row_ply(n, false).is_some();
+                let mut v = vec![if running && self.can_focus() {
+                    "Enter go to it".to_string()
+                } else {
+                    "Enter sync dependencies".to_string()
+                }];
+                if running {
+                    v.push(format!("{m}k stop"));
+                }
+                v.push(format!("{m}o the command"));
                 return v;
             }
             Item::GoTo { .. } => vec!["Enter go to it".into()],
@@ -2811,8 +2917,16 @@ impl IsseiSource {
     /// `Ctrl+o` on a row: its last run.
     pub fn ctrl_o(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
-        // A Run row: its last launch's.
+        // 3.49.0: a sync row: its command.
+        if matches!(self.nodes[n].item, Item::Sync { .. }) {
+            return Some(Op::Show(n as u64));
+        }
+        // A Run row: its tab in Ply that runs, else its newest one (what
+        // it said, why its flow failed), else its last launch here.
         let n = if self.nodes[n].item.run_row() {
+            if let Some(i) = self.row_ply(n, true) {
+                return Some(Op::Show(PLY_ID | i as u64));
+            }
             self.row_launch(n)?
         } else {
             n
@@ -2822,18 +2936,12 @@ impl IsseiSource {
 
     fn activate_node(&self, n: usize) -> Action {
         let item = &self.nodes[n].item;
-        let running = self.runs.get(item).is_some_and(Run::running);
         match item {
             Item::RunProject { .. } | Item::RunProfile { .. } => Action::Issei(Op::Launch {
                 row: n,
                 test: false,
             }),
-            // Ply 2.7.0 (or not known yet): where should it run?
-            Item::Launch { .. } | Item::Profile { .. }
-                if !running && self.ply.is_some() && self.ply_probe.runs() != Some(false) =>
-            {
-                Action::Issei(Op::Pick(n))
-            }
+            Item::Sync { .. } => Action::Issei(Op::Sync(n)),
             Item::Place { .. } | Item::GoTo { .. } => Action::Issei(Op::RunIn(n)),
             Item::DebugApp { row, .. } => Action::Issei(Op::DebugStart { row: *row }),
             Item::Branch { .. } => Action::Issei(Op::Pick(n)),
@@ -2922,9 +3030,10 @@ impl IsseiSource {
             _ => return None,
         };
         if kind == RunKind::Launch {
-            if force {
-                args.push("--force".into());
-            }
+            // 3.49.0: always: a pre-flight warning never stops a launch
+            // from Pluck (Issei 6.1.0 stops only on an error and ignores
+            // the flag; an older one starts despite its warnings).
+            args.push("--force".into());
             args.push("--json".into());
         }
         if kind.restore() {
@@ -3007,6 +3116,20 @@ impl IsseiSource {
     pub fn stop(&mut self, id: u64, wake: &Waker) -> Option<String> {
         if self.ply_run(id).is_some() {
             return self.stop_ply(id, wake);
+        }
+        // 3.49.0: Ctrl+k on a Run row (or a sync row) stops its tab that
+        // runs (its newest), or its launch here.
+        if id & (RUN_ID | PLY_ID | ERROR_ID | TYPED_ID) == 0
+            && let Some(n) = self.node_index(id)
+            && (self.nodes[n].item.run_row() || matches!(self.nodes[n].item, Item::Sync { .. }))
+        {
+            if let Some(i) = self.row_ply(n, false) {
+                return self.stop_ply(PLY_ID | i as u64, wake);
+            }
+            if let Some(l) = self.row_running(n) {
+                return self.stop(RUN_ID | l as u64, wake);
+            }
+            return Some(format!("{}: nothing of it runs", self.nodes[n].text));
         }
         if id & RUN_ID == 0 {
             return None;
@@ -3756,7 +3879,7 @@ impl IsseiSource {
         if let Some(&n) = self.launch_nodes.get(&item) {
             return n;
         }
-        let text = Self::ply_title(&item).unwrap_or_default();
+        let text = self.ply_title(&item).unwrap_or_default();
         let n = self.insert(Built::leaf(&text, "", item.clone()));
         self.launch_nodes.insert(item, n);
         n
@@ -3820,18 +3943,17 @@ impl IsseiSource {
     /// run here, a tab in Ply, the last one's end in this env).
     fn row_tag(&self, n: usize) -> String {
         let env = self.row_env(n);
-        let mine = self.row_launches(n);
-        let in_ply = || {
-            mine.iter().find_map(|&l| {
-                let t = Self::ply_title(&self.nodes[l].item)?;
-                let r = self
-                    .ply_runs
-                    .iter()
-                    .rev()
-                    .find(|r| r.title == t && r.running())?;
-                Some((l, format!("in Ply · {}", r.tag())))
-            })
-        };
+        // 3.49.0: its tab in session `issei` that runs (`run: running 3 m`,
+        // `debug: waiting for api (1 of 2 ready)`), or the newest one whose
+        // flow failed (`debug: failed`; Ctrl+o says why). An ended run
+        // leaves no word: no history.
+        if let Some(i) = self.row_ply(n, true) {
+            let r = &self.ply_runs[i];
+            let kind = r.title.split(" - ").next().unwrap_or("");
+            if (r.running() && !r.over) || r.failed.is_some() {
+                return format!("{env} · {kind}: {}", r.tag());
+            }
+        }
         let last = || {
             let l = self.row_launch(n)?;
             let r = self.runs.get(&self.nodes[l].item)?;
@@ -3844,7 +3966,6 @@ impl IsseiSource {
         let state = self
             .row_running(n)
             .map(|l| (l, run_tag(&self.runs[&self.nodes[l].item])))
-            .or_else(in_ply)
             .or_else(last);
         match state {
             None => env,
@@ -3856,9 +3977,13 @@ impl IsseiSource {
     }
 
     /// Enter (`test`: `Ctrl+t`) on Run row `n`: its launch in the env on
-    /// the row. Running here: its view. Prod: a second Enter first ("Enter
-    /// again runs on prod · Esc cancels"), then not asked again at the
-    /// picker. With Ply 2.7.0 (or not known yet) the picker; else here.
+    /// the row. Running here: its view. 3.49.0, "maybe we just follow what
+    /// debug does": with Ply, no "where should this run?" question; it
+    /// goes to session `issei`, tab `run - <name>` (`test - <name>`),
+    /// made when missing, used again when there (`debug::land`); a tab
+    /// that runs it already is gone to, nothing started. Prod: a second
+    /// Enter first ("Enter again runs on prod · Esc cancels"). Without
+    /// Ply 2.7.0, here.
     pub fn launch_row(&mut self, n: usize, test: bool, wake: &Waker) -> RowLaunch {
         let Some(item) = self.launch_item(n, test) else {
             return RowLaunch::Wait;
@@ -3871,6 +3996,26 @@ impl IsseiSource {
             self.last_launch.insert(key, l);
             return RowLaunch::Show(RUN_ID | l as u64);
         }
+        let in_ply = self.ply.is_some() && self.ply_probe.runs() != Some(false);
+        // Its tab runs it: go there, whatever the env (one copy).
+        let title = self.ply_title(&item);
+        if in_ply
+            && let Some(r) = self
+                .ply_runs
+                .iter()
+                .rev()
+                .find(|r| Some(&r.title) == title.as_ref() && r.running() && !r.over)
+        {
+            let (session, pane, title) = (r.session.clone(), r.pane, r.title.clone());
+            self.armed.clear();
+            return match self.go_to_running(session, pane, title, wake) {
+                Some(msg) => {
+                    self.status.push(msg);
+                    RowLaunch::InPly
+                }
+                None => RowLaunch::Wait,
+            };
+        }
         if item.prod() {
             if !self.armed.confirm(format!("prod {key} {test}")) {
                 self.status.push(PROD_AGAIN.into());
@@ -3881,9 +4026,22 @@ impl IsseiSource {
             self.armed.clear();
             self.prod_ok = None;
         }
-        self.last_launch.insert(key, l);
-        if self.ply.is_some() && self.ply_probe.runs() != Some(false) {
-            return RowLaunch::Pick(l);
+        self.last_launch.insert(key.clone(), l);
+        if in_ply {
+            if let Some(Err(e)) = self.version_ok() {
+                self.status.push(e);
+                return RowLaunch::Wait;
+            }
+            self.prod_ok = None;
+            let job = self.tab_job(l);
+            self.policy_once.remove(&key);
+            return match job {
+                Some((title, cwd, argv)) => {
+                    self.land_in_tab(title, cwd, argv, wake);
+                    RowLaunch::InPly
+                }
+                None => RowLaunch::Wait,
+            };
         }
         match self.start_run(l, false, wake) {
             Some(id) => RowLaunch::Show(id),
@@ -3922,6 +4080,159 @@ impl IsseiSource {
     pub fn debug_op(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
         self.nodes[n].item.run_row().then_some(Op::Debug { row: n })
+    }
+
+    /// What launch node `l` runs in its Ply tab (3.49.0): the tab's title,
+    /// the folder (the project's root, else home), and the argv: `issei
+    /// launch …` with `--force` (a pre-flight warning never stops a launch
+    /// from Pluck; Issei 6.1.0 stops only on an error and ignores the
+    /// flag), the pane's variables in front (`ply::with_pane_env`).
+    fn tab_job(&self, l: usize) -> Option<(String, PathBuf, Vec<String>)> {
+        let item = &self.nodes.get(l)?.item;
+        let title = self.ply_title(item)?;
+        let (root, _, _) = self.picker_target(l);
+        let cwd = root
+            .filter(|r| r.is_dir())
+            .or_else(|| self.home.clone())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let mut argv = vec![self.bin.to_string_lossy().into_owned()];
+        argv.extend(self.launch_args(item)?);
+        argv.push("--force".into());
+        Some((title, cwd, ply::with_pane_env(argv, &ply::pane_vars())))
+    }
+
+    /// `argv` in session `issei`, tab `title`, on a thread
+    /// (`debug::land`): a new tab or its own again, or (its tab runs it
+    /// already) a go-to and the footer saying so. The run is tracked for
+    /// its row's tag and `Ctrl+k`.
+    fn land_in_tab(&mut self, title: String, cwd: PathBuf, argv: Vec<String>, wake: &Waker) {
+        let Some(ply) = self.ply.clone() else {
+            self.status.push("Plyterm is not installed".into());
+            return;
+        };
+        let tab_named = matches!(self.ply_probe.version(), Some(Some(v)) if v >= ply::TAB_TITLE);
+        let env = vec![("PATH".to_string(), self.launch_path())];
+        self.status.push(format!("{title}: starting in Ply…"));
+        self.spawn_with(ply, Target::Status, wake, move |r| {
+            match debug::land(r, TOOL.log, &title, &cwd, &argv, &env, tab_named) {
+                debug::Landed::Running(pane) => Payload::Focused {
+                    got: ply::focus(r, TOOL.log, debug::SESSION, pane, &title),
+                    session: debug::SESSION.into(),
+                    pane,
+                    title,
+                    already: true,
+                },
+                debug::Landed::Started(started) => Payload::PlyStarted {
+                    title,
+                    track: true,
+                    got: Ok(ply::Went {
+                        started,
+                        instead: None,
+                    }),
+                },
+                debug::Landed::Failed(e) => Payload::PlyStarted {
+                    title,
+                    track: true,
+                    got: Err(e),
+                },
+            }
+        });
+    }
+
+    /// Go to the tab of a run Pluck knows runs (3.49.0: Enter on its row,
+    /// one copy), saying so; below Ply 3.2.0 only said (None: nothing to
+    /// hand off to).
+    fn go_to_running(
+        &mut self,
+        session: String,
+        pane: u64,
+        title: String,
+        wake: &Waker,
+    ) -> Option<String> {
+        let ply = self.ply.clone()?;
+        if !self.can_focus() {
+            self.status
+                .push(format!("{title}: running already (Ctrl+k stops it)"));
+            return None;
+        }
+        let msg = format!("{title}: running already; going to its tab…");
+        self.spawn_with(ply, Target::Status, wake, move |rn| {
+            let got = ply::focus(rn, TOOL.log, &session, pane, &title);
+            Payload::Focused {
+                session,
+                pane,
+                title,
+                got,
+                already: true,
+            }
+        });
+        Some(msg)
+    }
+
+    /// Enter on a `Sync dependencies` row (3.49.0): its command (Issei's
+    /// `sync`, exactly as reported) in session `issei`, tab `sync -
+    /// <name>`, the pane kept when it ends so its output can be read. A
+    /// sync running there is gone to instead. Issei runs nothing itself.
+    pub fn sync(&mut self, n: usize, wake: &Waker) -> RowLaunch {
+        let Some(item @ Item::Sync { .. }) = self.nodes.get(n).map(|x| x.item.clone()) else {
+            return RowLaunch::Wait;
+        };
+        let Item::Sync { slug, app } = &item else {
+            return RowLaunch::Wait;
+        };
+        let Some(s) = self.app(slug, app).and_then(|a| a.sync.clone()) else {
+            return RowLaunch::Wait;
+        };
+        if self.ply.is_none() || self.ply_probe.runs() == Some(false) {
+            self.status.push(format!(
+                "Sync dependencies runs in a Ply tab: {} (or in a terminal: cd {} && {})",
+                ply::OLDER,
+                crate::terminal::shell_quote(&s.cwd),
+                s.line()
+            ));
+            return RowLaunch::Wait;
+        }
+        let Some(title) = self.ply_title(&item) else {
+            return RowLaunch::Wait;
+        };
+        if let Some(i) = self.row_ply(n, false) {
+            let r = &self.ply_runs[i];
+            let (session, pane, t) = (r.session.clone(), r.pane, r.title.clone());
+            return match self.go_to_running(session, pane, t, wake) {
+                Some(msg) => {
+                    self.status.push(msg);
+                    RowLaunch::InPly
+                }
+                None => RowLaunch::Wait,
+            };
+        }
+        let cwd = PathBuf::from(&s.cwd);
+        if !cwd.is_dir() {
+            self.status
+                .push(format!("{title}: {} is not a folder", s.cwd));
+            return RowLaunch::Wait;
+        }
+        let argv = ply::with_pane_env(s.argv.clone(), &ply::pane_vars());
+        self.land_in_tab(title, cwd, argv, wake);
+        RowLaunch::InPly
+    }
+
+    /// A sync row's detail (3.49.0): the exact command, where it runs, what
+    /// decided it, its tab.
+    fn sync_text(&self, slug: &str, app: &str) -> Option<String> {
+        let s = self.app(slug, app)?.sync.as_ref()?;
+        let cwd = parse::tilde(&s.cwd, self.home.as_deref());
+        Some(format!(
+            "Sync dependencies · {}\n\ncommand     {}\nin          {cwd}\nfrom        {}\ntool        {}\ntab         {} (Ply session {})\n\n\
+             Enter runs it there; the pane stays when it ends, so its output can be read. Ctrl+k stops it.\n\
+             Issei only reports the command (from the files in the app's folder); it runs nothing and writes nothing.\n",
+            sync_name(slug, app),
+            s.line(),
+            if s.by.is_empty() { "-" } else { &s.by },
+            if s.tool.is_empty() { "-" } else { &s.tool },
+            debug::kind_title("sync", &sync_name(slug, app)),
+            debug::SESSION,
+        ))
     }
 }
 
@@ -4005,7 +4316,8 @@ impl IsseiSource {
             |r| parse::tilde(&r.to_string_lossy(), home.as_deref()),
         );
         // Ply 3.2.0: this launch already runs in Ply: going there first.
-        let running = Self::ply_title(&self.nodes[of].item)
+        let running = self
+            .ply_title(&self.nodes[of].item)
             .filter(|_| self.can_focus())
             .and_then(|t| {
                 self.ply_runs
@@ -4082,6 +4394,7 @@ impl IsseiSource {
                 pane,
                 title,
                 got,
+                already: false,
             }
         });
         Some(msg)
@@ -4090,6 +4403,17 @@ impl IsseiSource {
     /// `Ctrl+g` on a Running in Ply row (or its detail): go to its pane.
     /// None when `id` is not one, or Ply is older than 3.2.0.
     pub fn focus(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        // 3.49.0: a Run or sync row: its tab that runs.
+        let id = match self.node_index(id) {
+            Some(n)
+                if id & (RUN_ID | PLY_ID | ERROR_ID | TYPED_ID) == 0
+                    && (self.nodes[n].item.run_row()
+                        || matches!(self.nodes[n].item, Item::Sync { .. })) =>
+            {
+                PLY_ID | self.row_ply(n, true)? as u64
+            }
+            _ => id,
+        };
         let r = self.ply_run(id)?;
         if !r.reachable() {
             return Some(format!("{}: it has ended", r.title));
@@ -4098,19 +4422,59 @@ impl IsseiSource {
         self.go_to(session, pane, title, wake)
     }
 
-    /// The tab's title for a launch or a profile (`demo · local · run`,
-    /// `shop · dev · profile`; a profile's test `shop · dev · test`).
-    fn ply_title(item: &Item) -> Option<String> {
+    /// The tab's title for a launch, a profile's or a sync (3.49.0, the
+    /// user's "run- appname/profile name"): `run - demo`, a test `test -
+    /// demo`, a profile `run - shop` (`shop (profile)` when a project is
+    /// named `shop`), a sync `sync - demo/api`. The env is not in it: a
+    /// target has one tab, whatever env it runs in.
+    fn ply_title(&self, item: &Item) -> Option<String> {
         match item {
-            Item::Launch { slug, env, mode } => Some(format!("{slug} · {env} · {mode}")),
-            Item::Profile {
-                name, env, mode, ..
-            } if mode.is_empty() => Some(format!("{name} · {env} · profile")),
-            Item::Profile {
-                name, env, mode, ..
-            } => Some(format!("{name} · {env} · {mode}")),
+            Item::Launch { slug, mode, .. } => Some(debug::kind_title(mode, slug)),
+            Item::Profile { name, mode, .. } => Some(debug::kind_title(
+                if mode.is_empty() { "run" } else { mode },
+                &self.profile_name(name),
+            )),
+            Item::Sync { slug, app } => Some(debug::kind_title("sync", &sync_name(slug, app))),
             _ => None,
         }
+    }
+
+    /// A profile's name in its tabs' titles and its Kludge set
+    /// (`debug::target_name`).
+    pub(super) fn profile_name(&self, name: &str) -> String {
+        let slugs: Vec<&str> = self.projects.iter().map(|p| p.slug.as_str()).collect();
+        debug::target_name(None, Some(name), &slugs)
+    }
+
+    /// The tabs of Run row (or Sync row) `n` (3.49.0): a project's or a
+    /// profile's `run`, `test` and `debug` tabs; a sync row's one.
+    fn row_titles(&self, n: usize) -> Vec<String> {
+        let name = match &self.nodes.get(n).map(|x| &x.item) {
+            Some(Item::RunProject { slug }) => slug.clone(),
+            Some(Item::RunProfile { name, .. }) => self.profile_name(name),
+            Some(item @ Item::Sync { .. }) => return self.ply_title(item).into_iter().collect(),
+            _ => return Vec::new(),
+        };
+        ["run", "test", "debug"]
+            .iter()
+            .map(|k| debug::kind_title(k, &name))
+            .collect()
+    }
+
+    /// The tab of row `n` that runs now, its newest launch (`ply_runs`)
+    /// first; else, with `any`, its newest whatever its state.
+    fn row_ply(&self, n: usize, any: bool) -> Option<usize> {
+        let titles = self.row_titles(n);
+        let mine = |r: &&PlyRun| titles.contains(&r.title);
+        let newest = |want: &dyn Fn(&PlyRun) -> bool| {
+            self.ply_runs
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, r)| mine(r) && want(r))
+                .map(|(i, _)| i)
+        };
+        newest(&|r| r.running() && !r.over).or_else(|| any.then(|| newest(&|_| true)).flatten())
     }
 
     /// A launch's `issei` arguments (after the binary): its one-off env
@@ -4175,7 +4539,7 @@ impl IsseiSource {
                 let mut argv = vec![bin];
                 argv.extend(self.launch_args(item)?);
                 let argv = ply::with_pane_env(argv, &ply::pane_vars());
-                (Self::ply_title(item)?, argv, true, true)
+                (self.ply_title(item)?, argv, true, true)
             }
         };
         Some((
@@ -4272,24 +4636,8 @@ impl IsseiSource {
         });
     }
 
-    /// The "Running in Ply" rows, newest first.
-    fn ply_rows(&self) -> Vec<Row> {
-        self.ply_runs
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, r)| Row::Node {
-                source: SourceId::Issei,
-                text: r.title.clone(),
-                hint: r.hint(),
-                tag: r.tag(),
-                id: PLY_ID | i as u64,
-                child: None,
-                dim: false,
-            })
-            .collect()
-    }
-
+    /// A tab Pluck started (its detail, `PLY_ID | index`; 3.49.0: no row of
+    /// its own any more, reached from its Run row by `Ctrl+o`).
     fn ply_run(&self, id: u64) -> Option<&PlyRun> {
         (id & PLY_ID != 0 && id != INFO_ID)
             .then(|| self.ply_runs.get((id & !PLY_ID) as usize))
@@ -4825,6 +5173,7 @@ impl Source for IsseiSource {
                 local(a.text(p, self.home.as_deref()))
             }
             Item::Finding { text } => local(text.clone()),
+            Item::Sync { slug, app } => local(self.sync_text(slug, app)?),
             Item::TokenStatus => match self.token_status.as_ref()? {
                 Ok(st) => local(st.text()),
                 Err(e) => Body::Failed(e.clone()),

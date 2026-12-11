@@ -93,7 +93,6 @@ fn launch(slug: &str, id: &str, root: &Path, kind: DebugKind, port: u16) -> AppL
         ready: ReadyCheck::Exit0,
         debug_kind: kind,
         debug_program: None,
-        blank_required: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
         notes: Vec::new(),

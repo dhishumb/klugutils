@@ -741,15 +741,17 @@ fn a_launch_takes_the_store_env_and_never_reads_the_project_env() {
             .contains("WIDGET_HOST=widget.pac.example.test\n")
     );
     // pac is a higher env: the env file's secrets are not copied up;
-    // the launch names them before it starts.
+    // 6.1.0: the launch says nothing of them (the app will).
     assert_eq!(
         pac.apps[0].env_source.as_deref(),
         Some("pac from the store")
     );
     assert!(!pac.apps[0].env_text.contains("WIDGET_API_TOKEN"));
     assert!(
-        pac.apps[0].warnings.iter().any(|w| w
-            .starts_with("secrets missing for pac: WIDGET_API_TOKEN, SHARED_DB_PASSWORD, API_KEY")),
+        !pac.apps[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("secrets missing")),
         "{:?}",
         pac.apps[0].warnings
     );

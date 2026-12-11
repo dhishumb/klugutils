@@ -55,7 +55,9 @@ Lint, settings, store and logs are global.
 - **Launch** any set of apps, from one project or several, with one
   env in run, debug or test mode: the Run tab lists every project's
   apps and Space checks an app or a whole project. Pre-flight checks
-  ports, required values and commands first. Every service must open
+  what issei itself needs first (ports, commands, folders, venvs); the
+  app's values go to it as stored and the app says what it misses (a
+  pre-flight warning is said, never a stop). Every service must open
   its port, every task must exit 0; if one fails, everything is torn
   down and your original `.env` files are put back. Every app gets a
   **run profile** of its own when it is added (named after the app, or
@@ -273,7 +275,7 @@ naming it; nothing starts, `--force` or not (`uv sync` in its folder, or
 `issei app set <slug> <app> --venv <path|off>`). Every launch that
 declines or fails to start writes, with `--events`, at least one `fail`
 with the sentence the terminal shows (one per app for an app's
-pre-flight error or warning, else one whose `app` is the profile or the
+pre-flight error, else one whose `app` is the profile or the
 slugs: an unknown profile, project or app, a store that does not open, a
 usage error) and then `down` as the last line; the exit code is as
 before, and only a refusal before the file can be made (its folder is
@@ -287,7 +289,16 @@ real name (6.0.0: `xq1`, not `dev`). `list --json` gives each project
 its `envs` (6.0.0): the env names a launch takes, in the order the TUI
 cycles them (`local, dit, xq1, prod` for a gitops project, `local, dev,
 qa, prod` for any other), and each app its `debug_from` (the launch
-config its debug setup came from, else `null`). `launch --env NAME`
+config its debug setup came from, else `null`); 6.1.0: each app its
+`sync`, the command that brings its dependencies up to date, picked
+from the files in its folder (`uv.lock` → `uv sync`, `poetry.lock` →
+`poetry install`, a uv `pyproject.toml` → `uv sync`, `requirements.txt`
+with a venv → its `pip install -r requirements.txt`, `pnpm-lock.yaml` /
+`yarn.lock` / `package-lock.json` → `pnpm` / `yarn` / `npm install`,
+`Cargo.toml` → `cargo fetch`, `go.mod` → `go mod download`) as
+`{"tool", "argv", "cwd", "by"}`, or `null`; issei runs none of them.
+A pre-flight warning never stops a launch (6.1.0; `--force` is
+accepted and changes nothing). `launch --env NAME`
 takes one of those names (or `local` / `dev` / `qa` / `prod`, as
 before); `--db-env NAME` still picks any store env by name and wins over
 `--env`. The last line a failed launch prints is why: `issei: <app>
@@ -472,9 +483,10 @@ Once a project is onboarded with gitops, **launches take its env from
 the store** instead of its `.env`, exactly as the env tab shows it:
 `--env local` (the default) uses `local`, `--env dev` the dev
 environment, and `--db-env pac` any other. Pre-flight says which env
-each app gets, and names any secret with no value there (`secrets
-missing for pac: API_KEY, …`) before anything starts; `--force` starts
-without them. A project never onboarded launches as before.
+each app gets. A secret with no value there is simply not in the app's
+env (6.1.0: issei no longer stops the launch for it; the app says what
+it misses); the env tab counts them. A project never onboarded launches
+as before.
 
 ```sh
 issei onboard ~/src/widget-api --gitops ~/src/gitops/widget-api   # asks what the flags leave open

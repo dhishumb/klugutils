@@ -767,8 +767,12 @@ fn the_cli_edits_a_gitops_project_and_a_launch_names_missing_secrets() {
         .unwrap();
     assert_eq!(local_pw["origin"], ".env");
 
-    // A launch with missing secrets names them first: the existing
-    // `fail` event, exit 1, nothing started.
+    // 6.1.0, the owner's rule ("it should not police the app startup …
+    // the app will give the error"): secrets with no value in this env
+    // are no finding at all; the launch goes on to what Issei itself
+    // needs. Here that is the program (PATH names no folder, so `npm` is
+    // not found: a refusal of Issei's own, and nothing starts). The
+    // missing keys are named nowhere.
     let events = home.path().join("events.jsonl");
     let out = issei()
         .args([
@@ -780,6 +784,7 @@ fn the_cli_edits_a_gitops_project_and_a_launch_names_missing_secrets() {
             "--events",
         ])
         .arg(&events)
+        .env("PATH", "/nonexistent-issei-test-path")
         .write_stdin("")
         .assert()
         .failure();
@@ -795,12 +800,17 @@ fn the_cli_edits_a_gitops_project_and_a_launch_names_missing_secrets() {
         .unwrap_or_else(|| panic!("{stdout}"));
     assert_eq!(fail["app"], "web");
     assert!(
-        fail["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("secrets missing for pac: WIDGET_API_TOKEN, SHARED_DB_PASSWORD, API_KEY"),
+        fail["reason"].as_str().unwrap().ends_with("not found"),
         "{fail}"
     );
+    for k in [
+        "WIDGET_API_TOKEN",
+        "SHARED_DB_PASSWORD",
+        "API_KEY",
+        "secrets missing",
+    ] {
+        assert!(!stdout.contains(k), "{k}: {stdout}");
+    }
     assert!(!lines.iter().any(|e| e["type"] == "planned"), "{stdout}");
     let file = std::fs::read_to_string(&events).unwrap();
     assert!(
@@ -1571,8 +1581,8 @@ fn port_is_plain(w: &World) {
     }
 }
 
-/// PORT as a secret: masked, a placeholder where empty, named by a
-/// launch there.
+/// PORT as a secret: masked, a placeholder where empty; 6.1.0: a launch
+/// there says nothing of it (the app gets no value and says so itself).
 fn port_is_secret(w: &World) {
     let g = w.grid();
     for env in ["local", "dit"] {
@@ -1596,11 +1606,8 @@ fn port_is_secret(w: &World) {
             "{env}: {text}"
         );
         let warn = w.warnings(env).join("\n");
-        assert!(
-            warn.contains(&format!("secrets missing for {env}:")),
-            "{env}: {warn}"
-        );
-        assert!(warn.contains("PORT"), "{env}: {warn}");
+        assert!(!warn.contains("secrets missing"), "{env}: {warn}");
+        assert!(!warn.contains("PORT"), "{env}: {warn}");
     }
 }
 
@@ -1608,7 +1615,8 @@ fn port_is_secret(w: &World) {
 fn a_dotenv_only_port_is_plain_and_a_token_is_a_secret() {
     let w = world_with(PORT_DOTENV);
     port_is_plain(&w);
-    // API_TOKEN: a secret by name, placeholders as before.
+    // API_TOKEN: a secret by name, placeholders as before; 6.1.0: a
+    // launch says nothing of it.
     let g = w.grid();
     for env in ["local", "dit"] {
         let c = cell(&g, "API_TOKEN", env);
@@ -1617,7 +1625,7 @@ fn a_dotenv_only_port_is_plain_and_a_token_is_a_secret() {
     for env in HIGHER {
         let c = cell(&g, "API_TOKEN", env);
         assert!(c.secret && c.needs_value, "{env}");
-        assert!(w.warnings(env).join("\n").contains("API_TOKEN"), "{env}");
+        assert!(!w.warnings(env).join("\n").contains("API_TOKEN"), "{env}");
     }
     // `env show` lists PORT where it has a value only.
     let ws = w.ws.borrow();
@@ -1989,43 +1997,37 @@ fn the_old_rule_s_secrets_are_exactly_the_flagged_plain_keys_gitops_lacks() {
     assert!(cell(&w.grid(), "PORT", "dit").secret);
 }
 
+/// 6.1.0, the owner's rule: "it should not police the app startup it
+/// should just copy over what it finds in env. the app will give the
+/// error." A launch in an env where secrets have no value (the old rule's
+/// and real ones) has no finding of any level about them: no `secrets
+/// missing` line, no pre-5.0 line after it (the env tab and `refresh`
+/// still name the old rule's keys); the keys are simply not in the env.
 #[test]
-fn a_refused_launch_names_the_old_rule_s_keys_after_the_missing_line() {
+fn a_launch_says_nothing_of_secrets_with_no_value_and_leaves_them_out() {
     let w = old_world();
-    let lines = w.preflight("prod");
-    let at = lines
-        .iter()
-        .position(|(l, t)| l == "warn" && t.starts_with("secrets missing for prod: "))
-        .unwrap_or_else(|| panic!("{lines:?}"));
-    for k in CANDIDATES
-        .iter()
-        .chain(["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"].iter())
-    {
-        assert!(lines[at].1.contains(k), "{k}: {}", lines[at].1);
+    for env in ["prod", "dit"] {
+        let lines = w.preflight(env);
+        for (_, t) in &lines {
+            assert!(!t.contains("secrets missing"), "{env}: {lines:?}");
+            assert!(!t.contains("pre-5.0"), "{env}: {lines:?}");
+            for k in CANDIDATES
+                .iter()
+                .chain(["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"].iter())
+            {
+                assert!(!t.contains(k), "{env} {k}: {lines:?}");
+            }
+        }
+        assert!(w.warnings(env).is_empty(), "{env}: {:?}", w.warnings(env));
+        no_old_value(&format!("{lines:?}"));
     }
-    assert_eq!(
-        lines[at + 1],
-        (
-            "info".to_string(),
-            "3 of these are secret only by the pre-5.0 rule (PORT, FEATURE_X, CACHE_URL): issei env relax widget-api makes them plain".to_string()
-        ),
-        "{lines:?}"
-    );
-    assert_eq!(
-        lines.iter().filter(|(_, t)| t.contains("pre-5.0")).count(),
-        1,
-        "one line: {lines:?}"
-    );
-    // The `fail` reason is the missing line alone, as before.
-    let warnings = w.warnings("prod");
-    assert!(
-        !warnings.iter().any(|t| t.contains("pre-5.0")),
-        "{warnings:?}"
-    );
-    no_old_value(&format!("{lines:?}"));
-    // An env where nothing the old rule made is missing: no such line.
-    let dit = w.preflight("dit");
-    assert!(!dit.iter().any(|(_, t)| t.contains("pre-5.0")), "{dit:?}");
+    let plan = launch_env(&w, EnvName::Local, Some("prod"));
+    for k in ["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"] {
+        assert!(
+            !plan.apps[0].env.iter().any(|(key, _)| key == k),
+            "{k}: no value, not in the env"
+        );
+    }
 }
 
 #[test]
@@ -2081,15 +2083,8 @@ fn relaxing_makes_them_plain_for_good_and_a_secret_mark_puts_one_back() {
         for k in ["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"] {
             assert!(cell(&g, k, "prod").needs_value, "{k}");
         }
-        // The higher-env launch is refused for the real secrets only.
-        let warn = w.warnings("prod").join("\n");
-        assert!(warn.contains("secrets missing for prod: "), "{warn}");
-        for k in CANDIDATES {
-            assert!(!warn.contains(k), "{k}: {warn}");
-        }
-        for k in ["API_TOKEN", "QUEUE_URL", "OWNER_FLAG"] {
-            assert!(warn.contains(k), "{k}: {warn}");
-        }
+        // 6.1.0: a launch says nothing of the secrets with no value.
+        assert!(w.warnings("prod").is_empty(), "{:?}", w.warnings("prod"));
         assert!(
             !w.preflight("prod")
                 .iter()
@@ -2105,7 +2100,7 @@ fn relaxing_makes_them_plain_for_good_and_a_secret_mark_puts_one_back() {
     // `issei env mark … --secret` puts one back, and it is the owner's
     // secret now, not a candidate.
     storeenv::mark(&w.ws.borrow().db, &w.project(), "PORT", true).unwrap();
-    assert!(w.warnings("prod").join("\n").contains("PORT"));
+    assert!(cell(&w.grid(), "PORT", "prod").needs_value);
     assert!(w.candidates().is_empty());
     w.untouched();
 }
@@ -2231,29 +2226,24 @@ fn issei_env_relax_lists_applies_and_never_prints_a_value() {
             "keys": ["PORT", "FEATURE_X", "CACHE_URL"], "applied": false}])
     );
     assert_eq!(candidates(), names(&CANDIDATES));
-    // A launch in prod is refused; the line after the missing one names
-    // the old rule's keys and the command; the `fail` event's reason is
-    // the missing line, as before.
+    // 6.1.0: a launch in prod says nothing of the secrets with no value
+    // (no missing line, no pre-5.0 line); it stops only on what Issei
+    // itself needs (here the program: PATH names no folder).
+    let no_path = "/nonexistent-issei-test-path";
     let out = issei()
         .args(["launch", "widget-api", "--db-env", "prod"])
+        .env("PATH", no_path)
         .write_stdin("")
         .assert()
         .failure();
     assert_eq!(out.get_output().status.code(), Some(1));
     let text = clean(&out);
-    let lines: Vec<&str> = text.lines().collect();
-    let at = lines
-        .iter()
-        .position(|l| l.contains("secrets missing for prod: "))
-        .unwrap_or_else(|| panic!("{text}"));
-    assert!(lines[at].starts_with("warn"), "{text}");
-    assert!(lines[at + 1].starts_with("info"), "{text}");
-    assert!(
-        lines[at + 1].ends_with("3 of these are secret only by the pre-5.0 rule (PORT, FEATURE_X, CACHE_URL): issei env relax widget-api makes them plain"),
-        "{text}"
-    );
+    assert!(!text.contains("secrets missing"), "{text}");
+    assert!(!text.contains("pre-5.0"), "{text}");
+    assert!(text.contains("not found"), "{text}");
     let out = issei()
         .args(["launch", "widget-api", "--db-env", "prod", "--json"])
+        .env("PATH", no_path)
         .write_stdin("")
         .assert()
         .failure();
@@ -2262,19 +2252,11 @@ fn issei_env_relax_lists_applies_and_never_prints_a_value() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let reason = |e: &serde_json::Value| e["reason"].as_str().unwrap_or_default().to_string();
-    let fail = events
-        .iter()
-        .find(|e| e["type"] == "fail" && reason(e).starts_with("secrets missing for prod: "))
-        .unwrap_or_else(|| panic!("{events:?}"));
+    let fails: Vec<&serde_json::Value> = events.iter().filter(|e| e["type"] == "fail").collect();
+    assert!(!fails.is_empty(), "{events:?}");
     assert!(
-        reason(fail).ends_with("--force starts without them)"),
-        "{fail}"
-    );
-    assert!(
-        events
-            .iter()
-            .all(|e| e["type"] != "fail" || !reason(e).contains("pre-5.0")),
-        "no fail for the info line: {events:?}"
+        fails.iter().all(|e| reason(e).ends_with("not found")),
+        "{events:?}"
     );
     // Applied: the owner's marks.
     let out = issei()
@@ -2297,20 +2279,15 @@ fn issei_env_relax_lists_applies_and_never_prints_a_value() {
     );
     let out = issei().args(["env", "relax", "--all"]).assert().success();
     assert_eq!(clean(&out).trim(), "widget-api: nothing to relax");
-    // The launch now misses the real secrets only.
+    // The launch still says nothing of any secret.
     let out = issei()
         .args(["launch", "widget-api", "--db-env", "prod"])
+        .env("PATH", no_path)
         .write_stdin("")
         .assert()
         .failure();
     let text = clean(&out);
-    let missing = text
-        .lines()
-        .find(|l| l.contains("secrets missing for prod: "))
-        .unwrap_or_else(|| panic!("{text}"));
-    for k in CANDIDATES {
-        assert!(!missing.contains(k), "{k}: {missing}");
-    }
+    assert!(!text.contains("secrets missing"), "{text}");
     assert!(!text.contains("pre-5.0"), "{text}");
     // A refresh keeps them plain; a secret mark puts one back for good.
     let out = issei().args(["refresh", "widget-api"]).assert().success();

@@ -62,9 +62,9 @@ pub struct AppLaunch {
     pub ready: ReadyCheck,
     pub debug_kind: DebugKind,
     pub debug_program: Option<PathBuf>,
-    /// Keys the app marks required that are blank in this env.
-    pub blank_required: Vec<String>,
-    /// Things pre-flight should surface as warnings.
+    /// Things pre-flight should surface as warnings (Issei's own
+    /// business: never about the app's values, which go to the app as
+    /// stored; 6.1.0).
     pub warnings: Vec<String>,
     /// Things pre-flight should surface as errors (a venv setting that
     /// names no venv).
@@ -401,26 +401,16 @@ fn build_app(
     // An onboarded project with gitops envs: the store's environment
     // (gitops values, secrets, `local` derived from dev); else the app's
     // own env values, as always.
-    // Missing secrets that a store made before 5.0.0 made secret by its
-    // old rule: one info line after the missing one, naming them and the
-    // command that makes them plain (the `fail` reason stays the missing
-    // line alone).
-    let (vars, env_source, missing, old_rule) =
+    // 6.1.0, the owner's rule: "it should not police the app startup it
+    // should just copy over what it finds in env. the app will give the
+    // error." The values go to the app as stored: a blank one is unset
+    // (as it always was), a secret with no value is not in the env, a
+    // path is passed as it is. Nothing here reads which keys the app
+    // marks required, and nothing about the values is a finding.
+    let (vars, env_source) =
         match crate::projenv::for_launch(db, cfg, project, app, env, opts.db_env.as_deref())? {
-            Some(r) => {
-                let missing = (!r.missing.is_empty())
-                    .then(|| crate::projenv::missing_line(&r.env, &r.missing));
-                let old_rule = (!r.old_rule.is_empty()).then(|| {
-                    crate::projenv::old_rule_line(
-                        &r.old_rule,
-                        true,
-                        &crate::projenv::relax_command(&project.slug),
-                        usize::MAX,
-                    )
-                });
-                (r.vars, Some(r.label), missing, old_rule)
-            }
-            None => (db.env_list(id, env)?, None, None, None),
+            Some(r) => (r.vars, Some(r.label)),
+            None => (db.env_list(id, env)?, None),
         };
     let app_dir = project.root.join(&app.dir);
     let cwd = if app.dir.as_os_str() == "." {
@@ -437,30 +427,9 @@ fn build_app(
         .and_then(|v| v.value.trim().parse().ok())
         .or(app.default_port);
 
-    let blank_required: Vec<String> = app
-        .required_keys
-        .iter()
-        .filter(|k| {
-            // The port key is satisfied by default_port.
-            if Some(*k) == app.port_key.as_ref() && port.is_some() {
-                return false;
-            }
-            vars.iter()
-                .find(|v| &v.key == *k)
-                .is_none_or(|v| v.value.trim().is_empty())
-        })
-        .cloned()
-        .collect();
-
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let mut notes = Vec::new();
-    // Secrets the app needs with no value in this env (the Env tab's
-    // placeholders): said before anything starts; `--force` starts
-    // without them.
-    warnings.extend(missing);
-    // Said right after the missing line ([`super::preflight::check`]).
-    notes.extend(old_rule);
     let role = if mode == Mode::Test {
         AppRole::Task
     } else {
@@ -768,7 +737,6 @@ fn build_app(
         ready,
         debug_kind,
         debug_program,
-        blank_required,
         warnings,
         errors,
         notes,
@@ -1072,7 +1040,6 @@ mod tests {
         );
         assert!(a.env_text.contains("PORT=8000\n"));
         assert!(!a.env_text.contains("SECRET_KEY"));
-        assert!(a.blank_required.is_empty());
         assert_eq!(a.cwd, p.root);
         assert_eq!(a.env_target, p.root.join(".env"));
     }
@@ -1267,7 +1234,14 @@ mod tests {
         assert_eq!(a.port, Some(3000), "default_port");
         assert!(a.env.iter().any(|(k, v)| k == "PORT" && v == "3000"));
         assert!(a.env_text.ends_with("PORT=3000\n"), "{}", a.env_text);
-        assert_eq!(a.blank_required, vec!["API_KEY"]);
+        // 6.1.0: a required key left blank is unset, as any blank value,
+        // and nothing at launch is said about it: the app starts.
+        assert!(!a.env.iter().any(|(k, _)| k == "API_KEY"), "{:?}", a.env);
+        let found = super::super::preflight::check(&plan, &|_| true);
+        assert!(
+            !found.iter().any(|f| f.text.contains("API_KEY")),
+            "{found:?}"
+        );
         assert!(
             a.env
                 .iter()

@@ -349,18 +349,6 @@ pub fn lower_envs(envs: &[ProjectEnv], dev_env: &str) -> Vec<String> {
     out
 }
 
-/// The start of the pre-flight line a launch with missing secrets gets
-/// (the CLI sends it as a `fail` event too, unless `--force`).
-pub const MISSING_SECRETS: &str = "secrets missing for";
-
-/// The pre-flight line for `missing` secrets of `env`: keys only.
-pub fn missing_line(env: &str, missing: &[String]) -> String {
-    format!(
-        "{MISSING_SECRETS} {env}: {} (fill them in the Env tab or with issei env set; --force starts without them)",
-        missing.join(", ")
-    )
-}
-
 impl EnvDiff {
     pub fn is_empty(&self) -> bool {
         !self.new_env

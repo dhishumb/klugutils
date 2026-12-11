@@ -271,25 +271,31 @@ short-lived clients that talk to it over a private Unix socket
   Kludge 8.15.0 opens the app's entry file and is told when an app
   ended and why, a Debug again keeps the project's one Kludge pane and
   attaches it to the new run, and a program listed twice is debugged
-  once):
-  with Ply 2.7.0, `Enter` asks **where should this
-  run?** (with Ply 3.3.0, first a new pane next to each Ply pane
-  already in the project, the default one in a window open; then a new
-  pane or a new tab in each Ply window already open; then the Ply
-  sessions in the project's root, your other sessions, a new session
-  named after the project, or here in Pluck; a choice that opens a new
-  window says so; the place you picked last is highlighted while its
-  window is open, so `Enter` twice launches there): a launch in Ply gets
-  a **Running in Ply** row at the top of Run, where `Ctrl+k` closes its
-  pane through Ply (SIGHUP, so Issei puts the `.env` files back) and,
-  with Ply 3.2.0, `Ctrl+g` goes to it (its tab, its window raised); the
-  picker of a launch already running there starts with **Go to the
-  running one**. Here in Pluck, it is a run view that
+  once; 3.49.0: in the Ply session `issei`, the tab `debug - <name>`):
+  3.49.0, Run works like Debug: with Ply, `Enter` runs it in the Ply
+  session `issei` (made when missing), in its own tab `run - <name>`
+  (`test - <name>` for `Ctrl+t`; a profile named like a project is
+  `<name> (profile)`), no question first; the tab is used again when its
+  last run ended (the ended pane closes, so no dead panes pile up), and
+  `Enter` on a row whose tab runs it goes there instead of starting a
+  second copy (the footer says so). The pane stays when the run ends,
+  its last lines on screen. The row's tag says what its tab does
+  (`local · run: running 3 m`); `Ctrl+k` on the row stops it through Ply
+  (SIGHUP, so Issei puts the `.env` files back), `Ctrl+g` goes to it,
+  `Ctrl+o` shows its details. There is no list of past runs. A launch
+  from Pluck always passes `--force`: a pre-flight warning never stops
+  it (Issei 6.1.0 stops only on an error, and no longer on the app's
+  values: the app says what it misses). **Sync dependencies** (3.49.0,
+  Issei 6.1.0) lists each app Issei names a command for (`uv sync`,
+  `npm install`, `cargo fetch`, `go mod download` …, from the files in
+  its folder): the hint and `Ctrl+o` show the exact command, `Enter`
+  runs it in the session `issei`, tab `sync - <project>/<app>`, its pane
+  kept so the output can be read. Without Ply (or below 2.7.0) a run
+  happens here in Pluck: a run view that
   keeps going when you leave it or hide the panel; the row says `running
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
   so Issei stops the apps and puts the `.env` files back; prod asks for a
-  second `Enter` (`Esc` cancels); pre-flight warnings offer `Ctrl+Enter` to launch with
-  `--force`; with Issei 2.1.0 the view names each app's venv (dim
+  second `Enter` (`Esc` cancels); with Issei 2.1.0 the view names each app's venv (dim
   `venv ~/src/app/.venv (found in ~/src/app)`, `venv none` for a Python
   app without one) and an import error's reason whole, with the `issei
   app set … --venv <path>` that fixes it; **Restore after a crash** lists the runs a killed launch
@@ -533,13 +539,13 @@ command line.
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
 | `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
-| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: pick where (Ply 2.7.0), or in the panel (prod: press twice, `Esc` cancels) · test it · debug it in a Debug tab (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env, remembered |
+| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: its tab `run - <name>` in the Ply session `issei` (3.49.0; going to it when it runs there), or in the panel without Ply (prod: press twice, `Esc` cancels) · test it · debug it in its tab `debug - <name>` (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env, remembered |
+| `Ctrl+k` · `Ctrl+g` | Issei, Run › a project or a profile | Stop what its tab runs (SIGHUP through Ply; Issei puts the `.env` back) · go to its tab (Ply 3.2.0) |
+| `Enter` · `Ctrl+o` · `Ctrl+k` | Issei, Run › Sync dependencies › an app | Run Issei's command for it in its tab `sync - <project>/<app>` (3.49.0, Issei 6.1.0; going to it while it runs) · the exact command · stop it |
 | `Space` · `Enter` | Issei, the debug chooser | Debug or run the app · start the Debug tab |
 | `Enter` · `Ctrl+u` · `Ctrl+o` | Passwords, a login | Open it (3.36.0) · copy the username · open the site, then copy the password |
 | `Enter` · `Ctrl+e` | Passwords, a field of an open login | Copy it (a hidden one as a self-clearing secret; Site opens the site and copies the password) · show a hidden field in place or hide it again (hidden by itself after 30 s, on leaving, on the panel hiding) |
-| `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a project or a profile | Launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
-| `Enter` | Issei, Where should this run? | Run it there (a new pane beside that pane, Ply 3.3.0; prod: press twice); type a name for a new Ply session |
-| `Enter` · `Ctrl+g` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · go to its pane (Ply 3.2.0) · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
+| `Ctrl+o` · `Ctrl+p` | Issei, Run › a project or a profile | Its tab's details (what it said, why it failed), else its last run here · a one-off env policy for the next launch |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · Branch in Kludge's Git tab (Issei 3.0.0; before, `story prep` in the panel) · copy its URL |
 | `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |
 | `Enter` | Artifactory, Update credentials | Your user ID, then your password or API key, in the search field |

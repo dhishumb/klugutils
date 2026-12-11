@@ -1765,8 +1765,10 @@ each:
     prep`: `Ctrl+Enter` on a story reads `story show --json` and opens
     `kludge --tab g` in the repo picked (`Nav` brings the panel to the
     picker or the chooser once the answer is in). Fixtures
-    `issei-3.0-spec-*.json(l)` and `ply-3.5-spec-ls-debug.json` follow
-    the contracts, not a live read.
+    `issei-3.0-spec-*.json(l)` and `ply-3.5-spec-ls-debug.json` (since
+    replaced by `ply-3.23-spec-ls-issei.json`, decision 56) follow
+    the contracts, not a live read. The session is `issei` since
+    decision 56.
     3.47.0, the editor route (`issei/editor.rs`): "kludge is my prime
     case but vscode should also be supported". debugpy takes one
     client, so a Kludge attached first makes VS Code's attach fail. The
@@ -2344,6 +2346,52 @@ each:
       tar and grep; the `/bin/sh` fake gh for the download), plus two
       that run the real `tar`/`grep` and the real `git` on a tiny repo
       made in a temp dir (own config, no signing), skipped when missing.
+56. **Run works like Debug; Sync dependencies (unreleased, Issei 6.1.0,
+    Ply 3.23.0).** The user: "maybe we just follow what debug does. we
+    can change session from debug to issei and name tabs as debug -
+    appname/profilename, run- appname/profile name". One Ply session
+    (`debug::SESSION` = `issei`) for every tab Pluck starts for Issei;
+    `debug::kind_title(kind, name)` = `<kind> - <name>` for `run`,
+    `test`, `debug`, `sync` (`ply::pluck_named` knows all four);
+    `target_name` makes a profile named like a project `<name>
+    (profile)`, so the two never share a tab (or a Kludge set).
+    - **Landing.** `debug::land(ply, log, title, cwd, argv, env,
+      tab_named)` is the one path for Run, Test and Sync (Debug keeps its
+      own, decision 43, now in session `issei`): `ply ls`, then
+      `found_titled`: `Found::Running(pane)` → `Landed::Running` (the
+      caller focuses it and starts nothing: `go_to_running`, the footer
+      `running already; went to its tab`); `Found::Leftover(pane)` (the
+      `--keep` pane of an ended run) → `into_tab_args` (`--split right
+      --at <pane> --at-title <title>`), a new tab if Ply refuses;
+      otherwise `new_tab_args` (`--new --tab`, which also makes a
+      missing session). Then `ls` again and every pane of the title with
+      no launch in it is closed (`ply::close`, checked by session and
+      title), the new one never; the tab number is read after that.
+      `--keep` on every pane, `--tab-title` with Ply 3.23.0.
+    - **No where.** `launch_row` no longer opens the place picker for a
+      Run row (`RowLaunch::InPly` straight away); `Places` and
+      `run_places` stay because Branch in Kludge's Git tab and Open
+      project runner use them. The env is the row's (`Left` / `Right`,
+      kept in `run_envs` as since 3.24.0); prod still asks twice on the row.
+      Every launch from Pluck passes `--force`, so a pre-flight warning
+      never stops it; Issei 6.1.0 refuses only on errors anyway.
+    - **No history.** The Running in Ply rows are gone; a `PlyRun` is
+      still kept per row (`ply_runs`, `PLY_ID | n`) and is what the
+      row's tag (`<env> · <kind>: <state>`), `Ctrl+k`, `Ctrl+g` and
+      `Ctrl+o` read. `Enter` on a row whose tab runs it goes there.
+    - **Sync.** `parse::App.sync` is `list --json`'s per-app `sync`
+      (`{tool, argv, cwd, by}`, null or absent → no row; an Issei
+      before 6.1.0 has no group). `Item::Sync` rows under Run › Sync
+      dependencies, hint `<argv> · from <by>`, `Ctrl+o` the command,
+      the folder, the tab; `IsseiSource::sync` runs the argv as Issei
+      gave it in the app's folder (`root/cwd`, refused when not a
+      folder) through `land` with title `sync - <slug>/<app>`; no
+      Issei call, no shell. Without Ply it says to run it in a terminal.
+    - Fixtures: `ply-3.23-spec-ls-issei.json` (session `issei`, a
+      `debug - demo-shop` tab, a pane of the same title in another
+      session) and `issei-6.1-spec-list-sync.json` (a real Issei 6.1
+      `list --json` of two fixture projects, paths moved under
+      `/Users/me/src`).
 
 ## Linux (3.38.0)
 

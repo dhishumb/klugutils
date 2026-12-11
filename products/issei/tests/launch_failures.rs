@@ -45,6 +45,16 @@ struct World {
 /// `svc` of `kind` that runs `run` (`issei fake listen {port}` when
 /// `None`).
 fn world(kind: AppKind, run: Option<Vec<String>>, venv: VenvSetting) -> World {
+    world_with(kind, run, venv, |_| {})
+}
+
+/// `world`, the app changed by `edit` before it is stored.
+fn world_with(
+    kind: AppKind,
+    run: Option<Vec<String>>,
+    venv: VenvSetting,
+    edit: impl FnOnce(&mut App),
+) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().canonicalize().unwrap();
     let home = path.join("store");
@@ -65,6 +75,7 @@ fn world(kind: AppKind, run: Option<Vec<String>>, venv: VenvSetting) -> World {
             "{port}".into(),
         ]
     });
+    edit(&mut a);
     let mut p = Project {
         id: None,
         slug: "pyapp".into(),
@@ -118,8 +129,14 @@ impl World {
     /// Start a launch, wait for `all_up`, stop it (SIGTERM) and return
     /// its events.
     fn run_until_up(&self) -> Vec<Value> {
+        self.run_until_up_with(&[]).0
+    }
+
+    /// `run_until_up` with `extra` arguments; the events and the exit
+    /// code after the SIGTERM.
+    fn run_until_up_with(&self, extra: &[&str]) -> (Vec<Value>, Option<i32>) {
         let mut child = self
-            .launch(&[])
+            .launch(extra)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -150,10 +167,10 @@ impl World {
             nix::sys::signal::Signal::SIGTERM,
         )
         .unwrap();
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code());
         let _ = reader.join();
         seen.extend(rx.try_iter());
-        seen
+        (seen, code)
     }
 }
 
@@ -362,27 +379,8 @@ fn every_refusal_ends_the_events_with_fail_then_down() {
         "`definitely-not-a-program-xyz` not found",
     );
 
-    // A pre-flight warning without --force (an override file beside
-    // the .env); with --force it starts.
-    let w = world(AppKind::Custom, None, VenvSetting::Auto);
-    std::fs::write(w.repo().join(".env.local"), "X=1\n").unwrap();
-    let ev = w.path.join("b.jsonl");
-    let out = w
-        .launch(&["--events", ev.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        stderr_line(&out),
-        "pre-flight has warnings; pass --force to start anyway"
-    );
-    let file = read_events(&ev);
-    ends_with_fail_then_down(
-        &file,
-        "svc",
-        ".env.local exists next to .env and may override the values issei writes",
-    );
-    assert!(of(&file, "planned").is_empty(), "{file:?}");
+    // 6.1.0: a pre-flight warning (an override file beside the .env) is
+    // no refusal any more: `a_warning_never_stops_a_launch`.
 
     // Its port is taken.
     let w = world(AppKind::Custom, None, VenvSetting::Auto);
@@ -519,6 +517,69 @@ fn venv_off_is_not_blocked() {
             .any(|e| e["level"] == "error" || e["level"] == "warn"),
         "{events:?}"
     );
+}
+
+/// 6.1.0, the owner's rule: "it should not police the app startup it
+/// should just copy over what it finds in env. the app will give the
+/// error." A key the app marks required left blank, a certificate path
+/// that does not exist, and a pre-flight warning of Issei's own (an
+/// override file beside the .env): the launch goes ahead, no finding of
+/// any level names those keys, and the app gets the values as stored
+/// (the path as it is; the blank one unset, as a blank value always is).
+/// The app here checks its own env and exits 0 only when it is so.
+#[test]
+fn the_apps_values_go_to_it_as_stored_and_nothing_is_said_of_them() {
+    let check = "test \"$SSL_CERT_FILE\" = /nonexistent/certs/local.pem || exit 7; \
+                 test -z \"${TLS_CERT+set}\" || exit 8; \
+                 test ! -e \"$SSL_CERT_FILE\" || exit 9; \
+                 echo 'the app reads its own env'";
+    let w = world_with(
+        AppKind::Custom,
+        Some(vec!["sh".into(), "-c".into(), check.into()]),
+        VenvSetting::Auto,
+        |a| {
+            a.role = AppRole::Task;
+            a.required_keys = vec!["TLS_CERT".into(), "SSL_CERT_FILE".into()];
+        },
+    );
+    {
+        let db = Db::open(&w.home).unwrap();
+        let p = db.get_project("pyapp").unwrap().unwrap();
+        let id = p.apps[0].id.unwrap();
+        for (k, v) in [
+            ("TLS_CERT", ""),
+            ("SSL_CERT_FILE", "/nonexistent/certs/local.pem"),
+        ] {
+            db.env_upsert(id, EnvName::Local, &EnvVar::new(k, v))
+                .unwrap();
+        }
+    }
+    std::fs::write(w.repo().join(".env.local"), "X=1\n").unwrap();
+    let ev = w.path.join("events.jsonl");
+    // No `--force`: a warning never stops a launch. The task's `done` is
+    // its exit 0 (its own checks of its env passed); then the set is up.
+    let (events, code) = w.run_until_up_with(&["--events", ev.to_str().unwrap()]);
+    println!("exit after SIGTERM: {code:?}");
+    assert!(of(&events, "fail").is_empty(), "{events:?}");
+    assert_eq!(of(&events, "done").len(), 1, "{events:?}");
+    assert_eq!(of(&events, "all_up").len(), 1, "{events:?}");
+    assert_eq!(code, Some(0), "{events:?}");
+    let pre = of(&events, "preflight");
+    assert!(
+        pre.iter().any(|e| e["level"] == "warn"
+            && e["text"].as_str().is_some_and(|t| t.contains(".env.local"))),
+        "the warning is still said: {pre:?}"
+    );
+    for e in &pre {
+        let t = e.to_string();
+        assert!(
+            !t.contains("TLS_CERT") && !t.contains("SSL_CERT_FILE") && !t.contains("required"),
+            "{t}"
+        );
+    }
+    let file = read_events(&ev);
+    assert!(of(&file, "fail").is_empty(), "{file:?}");
+    assert_eq!(of(&file, "down").len(), 1, "{file:?}");
 }
 
 const SECRET: &str = "fake-secret-4242";

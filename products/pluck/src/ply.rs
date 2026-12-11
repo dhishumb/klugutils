@@ -349,11 +349,17 @@ fn doing(p: &Pane) -> String {
 
 /// Whether `name` is a title Pluck gives a pane it starts: Issei's
 /// `<project> · <env> · <mode>` and `<profile> · <env> · profile`, Open
-/// Issei's `issei`, Kludge's `kludge` and `kludge · <file>:<line>`. Only
-/// such a pane is split beside with `--at-title` (module docs).
+/// Issei's `issei`, Kludge's `kludge` and `kludge · <file>:<line>`; 3.49.0
+/// the tabs of session `issei`: `run - <name>`, `test - <name>`, `debug -
+/// <name>`, `sync - <name>`. Only such a pane is split beside with
+/// `--at-title` (module docs).
 pub fn pluck_named(name: &str) -> bool {
     let parts: Vec<&str> = name.split(" · ").collect();
-    matches!(name, "issei" | "kludge")
+    let kind_tab = name.split_once(" - ").is_some_and(|(k, rest)| {
+        matches!(k, "run" | "test" | "debug" | "sync") && !rest.trim().is_empty()
+    });
+    kind_tab
+        || matches!(name, "issei" | "kludge")
         || (parts.len() == 2 && parts[0] == "kludge" && !parts[1].trim().is_empty())
         || (parts.len() == 3 && parts.iter().all(|p| !p.trim().is_empty()))
 }
@@ -2461,10 +2467,23 @@ pub(crate) mod tests {
             "issei",
             "kludge",
             "kludge · main.py:20",
+            "run - demo-shop",
+            "test - demo-shop",
+            "debug - shop (profile)",
+            "sync - demo-shop/api",
         ] {
             assert!(pluck_named(ours), "{ours}");
         }
-        for theirs in ["", "build", "a · b", "kludge · ", "a ·  · c", "zsh"] {
+        for theirs in [
+            "",
+            "build",
+            "a · b",
+            "kludge · ",
+            "a ·  · c",
+            "zsh",
+            "run - ",
+            "make - x",
+        ] {
             assert!(!pluck_named(theirs), "{theirs}");
         }
         assert!(version("ply 3.2.2").is_some_and(|v| v < SPLIT_AT));

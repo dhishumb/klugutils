@@ -372,6 +372,60 @@ fn json_of(out: &assert_cmd::assert::Assert) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }
 
+/// 6.1.0: `list --json` gives each app's `sync` (what brings its
+/// dependencies up to date, for Pluck's Sync dependencies row): `{tool,
+/// argv, cwd, by}`, or null when its folder has none of the files. Issei
+/// runs nothing and writes nothing.
+#[test]
+fn list_json_gives_each_apps_sync_command_or_null() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    for f in ["py-uv-fastapi", "node-single", "mixed-mono"] {
+        issei().arg("add").arg(fixture(f)).assert().success();
+    }
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let project = |slug: &str| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["slug"] == slug)
+            .unwrap_or_else(|| panic!("{slug}: {v}"))
+            .clone()
+    };
+    let app = |slug: &str, id: Option<&str>| {
+        let p = project(slug);
+        let apps = p["apps"].as_array().unwrap().clone();
+        match id {
+            Some(id) => apps.into_iter().find(|a| a["id"] == id).unwrap(),
+            None => apps[0].clone(),
+        }
+    };
+    let root = |slug: &str| project(slug)["root"].as_str().unwrap().to_string();
+    let uv = &app("py-uv-fastapi", None)["sync"];
+    let mut keys: Vec<&String> = uv.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["argv", "by", "cwd", "tool"], "{uv}");
+    assert_eq!(
+        uv,
+        &serde_json::json!({"tool": "uv", "argv": ["uv", "sync"],
+            "cwd": root("py-uv-fastapi"), "by": "uv.lock"})
+    );
+    assert_eq!(
+        app("node-single", None)["sync"],
+        serde_json::json!({"tool": "npm", "argv": ["npm", "install"],
+            "cwd": root("node-single"), "by": "package-lock.json"})
+    );
+    let front = &app("mixed-mono", Some("frontend"))["sync"];
+    assert_eq!(front["argv"], serde_json::json!(["npm", "install"]));
+    assert_eq!(front["by"], "frontend/package.json");
+    // A folder with none of the files: null, not a guess.
+    assert!(app("mixed-mono", Some("locust"))["sync"].is_null(), "{v}");
+}
+
 #[test]
 fn json_on_list_profile_story_lint_and_doctor() {
     let home = tempfile::tempdir().unwrap();

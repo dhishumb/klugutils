@@ -237,6 +237,30 @@ pub struct App {
     /// Whether its venv always runs through `bin/activate` (2.1.0).
     #[serde(default)]
     pub venv_activate: Option<bool>,
+    /// Issei 6.1.0: the command that syncs its dependencies (`uv sync`,
+    /// `npm install`, …), from the files in its folder; None: Issei
+    /// knows none (or is older). Pluck runs it in a Ply tab.
+    #[serde(default)]
+    pub sync: Option<Sync>,
+}
+
+/// `list --json`'s `sync` of an app (Issei 6.1.0): `argv` run in `cwd`;
+/// `by` the file that decided it (from the project's root).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Sync {
+    #[serde(default)]
+    pub tool: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub by: String,
+}
+
+impl Sync {
+    /// The command as typed in a terminal (`uv sync`).
+    pub fn line(&self) -> String {
+        crate::terminal::shell_line(&self.argv)
+    }
 }
 
 fn yes() -> bool {

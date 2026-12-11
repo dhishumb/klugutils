@@ -70,7 +70,6 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         },
         debug_kind: DebugKind::None,
         debug_program: None,
-        blank_required: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
         notes: Vec::new(),

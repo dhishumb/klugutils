@@ -1820,7 +1820,7 @@ or later)`.
 | --- | --- |
 | **Projects** | `issei list`: each project with its app count and root (`1 app · ~/src/demo-shop`); `Ctrl+c` copies the root. Inside, each app as `id  kind · role · port` (the local port). `Enter` on an app shows its dir, `.env` target, sample, the port in each env, its run, test and debug commands and its required keys. With Issei 1.8.0 an app opens to two rows: **Details** (that) and **Env policy: replace (inherited)** (see **Env policy** below). |
 | **Env** | Each project › **local**, **dev**, **qa**, **prod** › each app › its keys (`issei env show`), each row `KEY  value`. Exactly like a [Kludge profile's keys](#kludge): a secret shows as `••••••••` until `Ctrl+e`, which fetches the project's values with the secrets and hides them again on a second press, when you leave the project's levels or when the panel closes. `Ctrl+c` copies a key's real value (never the dots), kept out of Pluck's history. `Enter` edits a value in the search field (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`issei env set`, the value on stdin, never on a command line); Issei's own line says what happened (`demo-shop/demo-api local API_TOKEN: set (secret)`). Secret on or off is passed only when you changed it, because Issei applies it to the key in every env of the app; a new key is otherwise marked secret by its name, as Issei does. `Ctrl+n` in an app's keys (or on an app in an env) adds a key: its name, `Enter`, then its value. `Ctrl+Backspace` pressed twice within 3 s deletes a key (`issei env unset`). |
-| **Run** | Launches running in Ply tabs first (**Running in Ply**, below). Then one row per saved run profile (`(profile) · run · 3 apps`) and one per project (`2 apps`); the env each one launches in is its grey tag (`local`). Profiles that Issei 3.0 makes for each app on its own are left out (the app's project row already launches it). `Left` and `Right` change the env on the row, `local → dev → qa → prod` and round; Pluck remembers it per project and per profile (`run_envs` in config.json), and a profile starts on its own env. `Enter` runs it: `issei launch <project> --env <env> --mode run`, or for a profile `issei launch --profile <name>` (its own env and mode; `--env <env>` added when you changed the env). `Ctrl+t` tests it (`--mode test`). `Shift+Enter` debugs it in a Debug tab (**The Debug tab**, below). With Issei 1.8.0 the row's hint ends with the env policy its launch will use (`· env policy replace`). With Ply 2.7.0 `Enter` first asks where it should run (**Where a launch runs**, below); **Here in Pluck** is what follows: a run view, `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row's tag adds how it is going (`local · running 3 m · 3 up`, `local · test: stopped`, `qa · local: failed` when the run is in another env than the one now on the row); `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). On **prod** the first `Enter` (or `Ctrl+t`) says `Enter again runs on prod · Esc cancels`; the second within 3 s goes on (the place picker then runs it on one `Enter`), and `Esc` forgets it and stays on the row. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` (on the row or in the view) launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
+| **Run** | (3.49.0) No list of launches: each row's tag says what its tab does (**Run in its tab**, below). One row per saved run profile (`(profile) · run · 3 apps`) and one per project (`2 apps`); the env each one launches in is its grey tag (`local`). Profiles that Issei 3.0 makes for each app on its own are left out (the app's project row already launches it). `Left` and `Right` change the env on the row, `local → dev → qa → prod` and round; Pluck remembers it per project and per profile (`run_envs` in config.json), and a profile starts on its own env. `Enter` runs it: `issei launch <project> --env <env> --mode run`, or for a profile `issei launch --profile <name>` (its own env and mode; `--env <env>` added when you changed the env). `Ctrl+t` tests it (`--mode test`). `Shift+Enter` debugs it in a Debug tab (**The Debug tab**, below). With Issei 1.8.0 the row's hint ends with the env policy its launch will use (`· env policy replace`). With Ply 2.7.0 `Enter` runs it in its own tab of the Ply session `issei` (**Run in its tab**, below; 3.49.0, no question first); without Ply it runs here in Pluck: a run view, `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row's tag adds how it is going (`local · running 3 m · 3 up`, `local · test: stopped`, `qa · local: failed` when the run is in another env than the one now on the row); `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). On **prod** the first `Enter` (or `Ctrl+t`) says `Enter again runs on prod · Esc cancels`; the second within 3 s goes on, and `Esc` forgets it and stays on the row. A launch from Pluck always passes `--force` (3.49.0): a pre-flight warning (a `.env.local` next to the `.env`, say) is shown, never a stop. Only a pre-flight error stops it (a port in use, a program not found); with Issei 6.1.0 the app's own values are never one: a blank value or a secret with no value goes to the app as it is (blank is unset), and the app says what it misses. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
 | **Run › Restore after a crash** | With Issei 1.6.0 or later, opening it lists what `issei restore --dry-run` finds open, one row per run: `run 2 · demo-web`, then when it started, its owner (`owner dead (pid 4569)`: the issei that ran it is gone; `owner alive`: a launch running now, in Issei's TUI, a terminal or Pluck; `owner unknown`: a run from before Issei 1.6.0), how many files and apps, and `restore` or `skip`. `Enter` on a run shows its `.env` files and their backups and its apps. The last row, **Restore 2 runs**, pressed twice within 3 s, restores exactly the runs listed as `restore` (`issei restore --run 1 --run 4` with Issei 1.6.1): it stops the apps they left and puts their `.env` files back. A running launch is always skipped. A run with `owner unknown` is restored too, and its hint says so: if it is in fact a launch running now, it is stopped. The view has a line per run, then Issei's summary (`restored 1 file(s), stopped 0 app(s), skipped 1 run(s) still running`) and each error on its own line; the log keeps the counts. With Issei 1.6.2, a restore that could not put a file back (its `.env.issei.bak` is gone, or its directory cannot be written) ends with its errors listed and a summary like `no file put back, stopped 0 app(s), 1 error`. Issei keeps that run open with just that file, and its row then starts with `1 file could not be put back: fix it by hand, then restore again` (`Enter` shows the error). Fix the file by hand, then restore again: that closes the run. With Issei 1.6.3 the list itself says so before any restore: a run whose `.env.issei.bak` is gone while its `.env` still holds what issei wrote starts with `1 file LOST (backup gone): fix it by hand, then restore again`, a run with files back already says `1 file (1 back already)`, and `Enter` shows each file's state (`backup`: its backup goes back over it; `delete`: there was no original, so issei's file is deleted; `resolved`: back already, nothing to do; `LOST`). The summaries count those files (`would restore 2 file(s), 1 back already, 1 LOST (backup gone), stop 0 app(s)`; after a restore `… 1 not put back …`), and a restore that put nothing back never says `restored`. A file in a directory Issei could not write is listed as `backup` again; its row keeps `1 file could not be put back` from the last restore. With Issei 1.7.0 Issei says itself why: the row starts with `last restore failed: Permission denied: fix it, then restore again` (also after Pluck's daemon restarts, or after a restore in Issei's TUI), `Enter` shows the whole message under the file, and a restore's summary counts each outcome on its own (`put back 1 file(s), deleted 1 (no original), 1 back already, 1 LOST (backup gone), 1 error, stopped 0 app(s)`): LOST is a lost backup, an error anything else, such as a directory it cannot write. If a run closed between the list and the restore, the list is simply read again. It is refused while one of Pluck's own launches runs. With Issei 1.4 or 1.5 it is one row: `issei restore` on a second `Enter`, which treats every launch that is not over as crashed (use it when none is running). |
 | **Stories** | (3.33.0, Issei 3.1.0) Opening it lists your stories at once, then, when Jira answers, the issues assigned to you that are not done and not stored yet (`issei story find @me --json`, on a thread of its own; fetched again each time you enter Stories and when it lists again), in the order Issei gives them: `KEY  summary`, hint `Jira · In Progress · not added`; then Help. One you have already is listed once, as your story; the highlight stays on its row when they join. `Enter` on one adds it (`issei story add KEY`, footer `Enter add (issei story add)`); Stories lists again with the highlight on it, a story of yours now, so `Enter` shows it and `Ctrl+Enter` branches as below. With no Jira address or token, or the credentials refused (Issei's exit 3), one grey row at the end says `Jira: <Issei's line>`, and `Enter` on it opens Token › Settings (the Jira URL is there; Set Jira token is on the Token level); any other failure is one grey `Jira: <the error>` row; no open issues adds nothing; before Issei 3.1.0 nothing is asked. Typing filters your stories and the Jira rows together (the hint counts: `review` finds those In Review). (3.26.0) Type a Jira key in any case (`proj-2134`): **Add story PROJ-2134** comes first, and `Enter` runs `issei story add PROJ-2134` and lists your stories again; a key you have already is just its row. Type `@userid` (or `@me`): **Find @userid's open Jira issues**; `Enter` (never a key you type) lists them (`issei story find @userid --json`, Issei 3.1.0): `KEY  status  summary  assignee`, a grey `stored` on the ones you have. `Enter` adds one, or opens one you have, as below; **Include done** lists them with `--all`. When Issei has no Jira address or token (or Jira says 401 or 403), the level says to set them in Run › Projects › Token (Settings › Jira URL, then Set Jira token); an unknown user shows Issei's line; none says `no open issues for @userid`. Before Issei 3.1.0 the `@` row says it needs 3.1.0. `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` (Issei 3.0.0) is **Branch in Kludge's Git tab**: Pluck reads the story's repos (`issei story show --json`), asks which one when there are several, then where to open it (the place picker), and runs `kludge --tab g` there; before Issei 3.0.0 it puts every repo on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
 | **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
@@ -1829,9 +1829,59 @@ or later)`.
 | **Help** | `issei --help`; in each group, that group's (`issei env --help`, `issei launch --help`, …). |
 | **Open Issei** | Where to open Issei's TUI, as in Open Kludge: with Ply 2.7.0 a new tab of the session you pick (from your home); with an older Ply, `Enter` types `issei` into that session's focused pane. |
 
-**Where a launch runs (Ply 2.7.0).** A launch's logs read better in a
-terminal than in the panel. With Ply 2.7.0 or later, `Enter` on a
-launch or a profile opens **Where should this run?**:
+**Run in its tab (3.49.0, Ply 2.7.0).** Your words: "maybe we just
+follow what debug does". `Enter` on a Run row runs it in the one Ply
+session `issei` (Ply makes it when it is missing), in a tab of its own
+named `run - <name>` (`test - <name>` for `Ctrl+t`, `debug - <name>` for
+`Shift+Enter`; a profile named like a project is `<name> (profile)`):
+
+```
+ply run issei --new --tab --cwd <root> --title "run - demo-shop" \
+  --tab-title "run - demo-shop" --keep --json -- \
+  issei launch demo-shop --env local --mode run --force
+```
+
+(`--tab-title` with Ply 3.23.0.) No question is asked: the env is the
+one on the row (`Left` / `Right` change it; prod asks for a second
+`Enter`). The pane stays when the run ends (`--keep`), its last lines on
+screen. `Enter` again:
+
+- **Its tab runs it** (by Pluck or by hand): Pluck goes there
+  (`ply focus-pane`) and starts nothing; the footer says `run -
+  demo-shop: running already; went to its tab (Ply issei · tab 2) ·
+  Ctrl+k stops it`.
+- **Its run ended** (the kept pane): the new run goes into that tab,
+  beside it (`ply run issei --split right --at <pane> --at-title "run -
+  demo-shop" …`), and the ended pane is closed once the new one is open,
+  so dead panes never pile up and the tab keeps its place.
+- **No tab**: a new one, as above.
+
+The row's tag says what its tab does (`local · run: running 3 m`,
+`local · run: failed`); `Ctrl+k` on the row stops it (`ply close-pane`:
+SIGHUP, so Issei stops the apps and puts each `.env` back), `Ctrl+g`
+goes to it, `Ctrl+o` shows what Pluck knows of it. Debug on a target
+whose Run tab runs it is refused by Issei (the same program twice), and
+its pane says so.
+
+**Sync dependencies (3.49.0, Issei 6.1.0).** Under Run, one row per
+app Issei names a command for (`issei list --json`, each app's `sync`):
+`mixed-mono/backend`, hint `uv sync · from backend/pyproject.toml`. An
+app Issei finds no file for has no row; with an older Issei there is no
+group. `Ctrl+o` shows the exact command, the folder it runs in and its
+tab. `Enter` runs it in the session `issei`, tab `sync - <project>/<app>`,
+its pane kept so you can read what it did:
+
+```
+ply run issei --new --tab --cwd <app folder> --title "sync - mixed-mono/backend" \
+  --tab-title "sync - mixed-mono/backend" --keep --json -- uv sync
+```
+
+Issei runs and writes nothing for it. `Enter` while it runs goes to
+it; `Ctrl+k` stops it.
+
+**Where should this run? (Branch, Open project runner).** The place
+picker below is no longer used by Run (3.49.0); Branch in Kludge's Git
+tab and Open project runner still open it:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -1879,7 +1929,8 @@ focuses the tab and raises its window (or opens one). Issei's output is
 its own, in the terminal, as on the command line. When it ends, the tab
 stays with `[… exited 0 — press any key to close]` so you can read it.
 
-**Running in Ply.** Each launch Pluck started in Ply is a row at the
+**Running in Ply** (before 3.49.0; now the Run row itself says this,
+and there is no list of past runs). Each launch Pluck started in Ply was a row at the
 top of **Run**: `demo-shop · local · run`, `in Ply demo · tab 2 · pane
 7`, and `running 3 m 5 s`, then `ended · ran 12 m` once its tab is gone
 (Pluck reads `ply ls` every 2 s while the panel shows Issei) or `ended ·
@@ -1985,14 +2036,16 @@ by default; for example `Ctrl+Shift+i`.
 
 (3.25.0; needs Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0, each read once)
 `Shift+Enter` on a project or a profile in **Run** debugs it in a new
-tab of the Ply session `debug` (made when missing), Issei on the right
+tab of the Ply session `issei` (3.49.0; `debug` before; made when missing), Issei on the right
 and Kludge on the left (65%), attached to each app's debugger. With an
 older one the footer names what needs updating (`Debug needs Kludge
 8.0.0 (this is 7.7.0)`) and nothing runs.
 
 **Where a Debug lands** (3.48.0). With Kludge or any terminal editor,
-everything is in the one Ply session `debug`: one tab per thing you
-debug, named `debug: <project>` or `debug: profile <name>`, the editor on
+everything is in the one Ply session `issei` (3.49.0, beside the Run
+tabs): one tab per thing you debug, named `debug - <project>` or
+`debug - <profile>` (`debug - <name> (profile)` when a project has that
+name), the editor on
 the left and Issei's output on the right; Debug again uses that tab
 (made the first time, and the session too). With VS Code or another
 windowed editor, that tab holds Issei's output alone, and the editor
@@ -2004,19 +2057,19 @@ opens in its own window.
   `Enter` starts. The first time every app with a debugger is debugged;
   your choice is kept per project or profile (`debug_apps` in
   config.json). A project with one app starts at once.
-- **The launch.** `ply run debug --new --tab --tiling manual --title
-  "debug: <name>" -- issei launch <project | --profile name> [--env e]
+- **The launch.** `ply run issei --new --tab --tiling manual --title
+  "debug - <name>" -- issei launch <project | --profile name> [--env e]
   --mode debug` (every app debugged) or `--debug-apps api,web` (some),
   with `--events <file>`: Issei shows its usual text in the pane and
   writes its events to a 0600 file of Pluck's, removed when the launch
   ends (or at Pluck's next start). On prod, `Shift+Enter` asks twice.
 - **Kludge beside it.** Once every debugged app's debugger listens (or
-  failed), `ply run debug --split left --size 65% --at <issei pane> --
+  failed), `ply run issei --split left --size 65% --at <issei pane> --
   kludge debug --set <name> --app <app>=<dir>:<port>:<adapter>…`. An app
   whose debugger failed is named in the footer with Issei's reason, and
   Kludge opens with the others. An lldb app is said ("no debugger Kludge
   can attach") and runs.
-- **While it waits** (3.47.0). The footer, the tab's Running in Ply row
+- **While it waits** (3.47.0). The footer, the Run row's tag
   and the log say for which apps: `waiting for acme-worker (2 of 3
   ready)`. After two minutes with nothing new from Issei (output from an
   app still waited for counts), Pluck stops waiting: `stopped waiting:
@@ -2032,22 +2085,24 @@ opens in its own window.
   whole reason and its lines, app by app. A launch that ends, or
   whose tab goes, without saying anything reads `the launch ended without
   saying why; run it in a terminal: cd <root> && issei launch ...`.
-- **Already running.** A `debug: <name>` tab in the `debug` session is
+- **Already running.** A `debug - <name>` tab in the `issei` session is
   gone to (`ply focus-pane`), never started twice (the ports would
-  clash). The tab is also a **Running in Ply** row (`Ctrl+g`, `Ctrl+k`).
+  clash). Its Run row's tag says so (`Ctrl+g`, `Ctrl+k`, `Ctrl+o`).
+  Debug of a target its `run - <name>` tab runs is refused by Issei
+  (the same program, the same port), and its pane says why.
   A pane of that name with only a shell in it (Ply keeps the session's
   last pane when Issei ends) is not running: the new launch goes into
-  its tab (`ply run debug --split right --at <that pane>`) and the pane
+  its tab (`ply run issei --split right --at <that pane>`) and the pane
   is closed once the launch is open, so the tab stays and is the only
   one of its name (3.48.0; before, a new tab opened and the old one
   closed). A saved session's panes cannot be split beside: there a new
   tab opens and the shell Ply brings back under the old name is closed.
 - **The tab's name** (3.48.0, Ply 3.23.0). The tab itself is named like
-  its Issei pane (`ply run … --tab-title "debug: <name>"`), so the tab
-  bar shows `debug: shop`, not `Tab 2`. A project and a profile are
-  different tabs even when their names are the same: `debug: shop` and
-  `debug: profile shop` (and different Kludge sets: `shop`,
-  `profile-shop`). An older Ply shows `Tab N`; everything else is the
+  its Issei pane (`ply run … --tab-title "debug - <name>"`), so the tab
+  bar shows `debug - shop`, not `Tab 2`. A project and a profile are
+  different tabs even when their names are the same: `debug - shop` and
+  `debug - shop (profile)` (3.49.0; and different Kludge sets: `shop`,
+  `shop--profile-`). An older Ply shows `Tab N`; everything else is the
   same.
 - **The reason stays on screen** (3.48.0). Issei's pane is opened with
   Ply's `--keep`: when Issei ends (a refusal, an app that died at
@@ -2431,8 +2486,9 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Space` · `Enter` (Issei, Debug *name*: the chooser) | Debug or run the app · start the Debug tab |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | On Restore after a crash: press twice · launch with `--force` after pre-flight warnings · its last run |
 | `Ctrl+p` (Issei, Run › a project or a profile) | Its next launch's env policy, one-off: `replace`, `issei-wins`, `project-wins`, then each app's own (Issei 1.8.0) |
-| `Enter` (Issei, Where should this run?) | Run it there (prod: press twice); type a name for a new Ply session of that name |
-| `Enter` · `Ctrl+k` (Issei, Run › Running in Ply) | Where it runs · stop it (`ply close-pane`: SIGHUP, and Issei puts the `.env` back); an ended one held by Ply: close its tab |
+| `Enter` (Issei, Where should this run?: Branch, Open project runner) | Run it there; type a name for a new Ply session of that name |
+| `Enter` · `Ctrl+k` · `Ctrl+g` (Issei, Run › a project or a profile) | Run it in its tab `run - <name>`, or go there when it runs (3.49.0) · stop what its tab runs (`ply close-pane`: SIGHUP, and Issei puts the `.env` back) · go to it |
+| `Enter` · `Ctrl+o` (Issei, Run › Sync dependencies › an app) | Run Issei's command in its tab `sync - <project>/<app>` · the exact command |
 | `Enter` (Issei, Projects › app › Env policy) | Set the app's env policy (`inherit`: Issei's setting) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · Branch in Kludge's Git tab (Issei 3.0.0; before, `story prep` in a run view) · copy its URL |
 | `Enter` (Issei, Stories › a `Jira · … · not added` row) | Add it to your stories (`issei story add KEY`, 3.33.0); on the grey `Jira: …` row of a missing or refused Jira token: open Token › Settings |
