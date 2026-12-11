@@ -32,7 +32,7 @@ use crate::copy_mode::{CopyState, Outcome as CopyOutcome, copy_key};
 use crate::input_map::translate_key;
 use crate::render::{
     FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, PaletteOverlay, PaneRender,
-    Renderer, WhichKeyItem, WhichKeyOverlay, WindowRender,
+    Renderer, WhichKeyOverlay, WindowRender,
 };
 use crate::selection::{CellPos, Selection};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -249,6 +249,14 @@ pub enum UserEvent {
 
 /// How long a daemon refusal stays on the tab bar (or its popup).
 const NOTICE_TTL: Duration = Duration::from_secs(6);
+
+/// A key the hint takes for itself (`App::hint_key`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintKey {
+    Next,
+    Prev,
+    Help,
+}
 
 /// The which-key sheet's notion of where it is; a change between two
 /// key presses is what re-arms or pins it.
@@ -912,9 +920,12 @@ struct State {
     /// `[window] titlebar`: how the title bar is dressed when it is on.
     titlebar: ply_config::Titlebar,
     last_input_at: Option<Instant>,
-    /// The which-key sheet's clock; its content comes from the keymap
-    /// and the current mode each frame.
+    /// The key hint's clock; its content comes from the keymap and the
+    /// current mode each frame (`crate::hint`).
     which_key: WhichKey,
+    /// The hint's page, for the level it was turned on (`Tab`, ⌘.);
+    /// any other level starts on its first page.
+    hint_page: (Option<WkLevel>, usize),
     /// `[keys] option_space = "escape"`: Option+Space sends `ESC SP`
     /// instead of a plain space (`KeyEncoding::alt_space_escape`).
     option_space_escape: bool,
@@ -1437,6 +1448,7 @@ impl ApplicationHandler<UserEvent> for App {
             titlebar: self.config.window.titlebar,
             last_input_at: None,
             which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
+            hint_page: (None, 0),
             option_space_escape: self.config.keys.option_space_escape,
             key_probe: None,
             super_solo: false,
@@ -2220,6 +2232,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // level, and releasing ⌘ then means nothing.
                 if now && !was && matches!(state.mode, Mode::Terminal) && state.key_mode.is_none() {
                     state.super_solo = true;
+                    // A fresh hold starts on the hint's first page.
+                    if !state.which_key.visible() {
+                        state.hint_page = (None, 0);
+                    }
                     state.which_key.arm(Instant::now());
                 } else if was && !now {
                     if state.super_solo && state.key_mode.is_none() && !state.which_key.pinned() {
@@ -3048,77 +3064,18 @@ impl State {
             }
             _ => None,
         };
-        let wk_entries: Vec<crate::keymap::WhichKeyEntry>;
-        let wk_title: String;
-        let wk_footer: &str;
-        let wk_items: Vec<WhichKeyItem>;
-        let which_key_overlay = if self.which_key.visible() && sidebar_overlay.is_none() {
-            match &self.mode {
-                Mode::Terminal => {
-                    let level = self.key_mode.as_deref();
-                    wk_entries = self.keymap.which_key(level);
-                    wk_title = match level {
-                        None => "⌘".to_string(),
-                        Some(m) => {
-                            let path = self.keymap.mode_path(m).join(" ");
-                            if path.is_empty() {
-                                m.to_string()
-                            } else {
-                                format!("{path}  {m}")
-                            }
-                        }
-                    };
-                    wk_footer = match level {
-                        None if self.which_key.pinned() => "Esc  close",
-                        None => "release ⌘  close",
-                        Some(_) => "Esc  back",
-                    };
-                }
-                Mode::Copy(_) => {
-                    wk_entries = builtin_mode_keys(&self.mode);
-                    wk_title = "copy mode".to_string();
-                    wk_footer = "q  leave";
-                }
-                Mode::Search(st) => {
-                    wk_entries = builtin_mode_keys(&self.mode);
-                    wk_title = match st.current {
-                        Some(i) => {
-                            format!("search: {}  ({}/{})", st.query, i + 1, st.matches.len())
-                        }
-                        None if st.query.is_empty() => "search:".to_string(),
-                        None => format!("search: {}  (no matches)", st.query),
-                    };
-                    wk_footer = "Esc  close";
-                }
-                Mode::Confirm(action) => {
-                    wk_entries = builtin_mode_keys(&self.mode);
-                    wk_title = self.confirm_title(*action);
-                    wk_footer = match action {
-                        ConfirmAction::ClearAllSessions => "Esc  cancel",
-                        ConfirmAction::ClipboardRead { .. } => "Esc  deny",
-                    };
-                }
-                _ => {
-                    wk_entries = Vec::new();
-                    wk_title = String::new();
-                    wk_footer = "";
-                }
-            };
-            wk_items = wk_entries
-                .iter()
-                .map(|e| WhichKeyItem {
-                    key: &e.key,
-                    desc: &e.desc,
-                    prefix: e.prefix,
-                })
-                .collect();
-            (!wk_title.is_empty()).then_some(WhichKeyOverlay {
-                title: &wk_title,
-                footer: wk_footer,
-                items: &wk_items,
-            })
-        } else {
-            None
+        // The key hint: one row of what the keys do from this level
+        // (`crate::hint`), on the page `Tab` / ⌘. turned to.
+        let wk_segs: Vec<(String, crate::hint::Style)>;
+        let hint = (self.which_key.visible() && sidebar_overlay.is_none())
+            .then(|| self.hint_row())
+            .flatten();
+        let which_key_overlay = match hint {
+            Some(page) => {
+                wk_segs = page.segs;
+                Some(WhichKeyOverlay { segs: &wk_segs })
+            }
+            None => None,
         };
         let notice_label = self
             .notice
@@ -3574,11 +3531,22 @@ impl State {
                 self.mode = Mode::Copy(CopyState::enter(t));
             }
             Action::WhichKey => {
-                // Open the sheet for this level now, and hold it until a
-                // key resolves it — Esc, or the chord you were looking for.
-                if self.which_key.pinned() {
-                    self.which_key.clear();
+                // Open the hint for this level now and hold it until a key
+                // resolves it — Esc, or the chord you were looking for.
+                // Pressed again while it shows (⌘ still held: ⌘Tab is the
+                // app switcher), it turns the page; past the last, closes.
+                if self.which_key.visible() {
+                    let n = self.hint_pages().len();
+                    let i = self.hint_index(n.max(1));
+                    if i + 1 >= n {
+                        self.which_key.clear();
+                        self.hint_page = (None, 0);
+                    } else {
+                        self.hint_page = (Some(self.which_key_level()), i + 1);
+                        self.which_key.pin();
+                    }
                 } else {
+                    self.hint_page = (None, 0);
                     self.which_key.pin();
                 }
             }
@@ -4841,12 +4809,31 @@ impl State {
             self.maybe_open_clipboard_prompt();
             return;
         }
+        // Tab / ⇧Tab turn the hint's page and `?` opens the full list,
+        // where the level leaves those keys free. Turning a page shows
+        // the hint if its clock hadn't yet, and holds it.
+        if let Some(k) = self.hint_key(&event) {
+            match k {
+                HintKey::Help => self.open_help_here(),
+                HintKey::Next | HintKey::Prev => {
+                    if self.which_key.visible() {
+                        self.turn_hint(k == HintKey::Next);
+                    }
+                    self.which_key.pin();
+                }
+            }
+            self.window.request_redraw();
+            return;
+        }
         let before = self.which_key_level();
         if !self.sidebar_key(&event) {
             self.handle_key_inner(event);
         }
         self.sync_sidebar();
         let after = self.which_key_level();
+        if after != before {
+            self.hint_page = (None, 0);
+        }
         match after {
             WkLevel::Top | WkLevel::None => self.which_key.clear(),
             WkLevel::Search | WkLevel::Confirm => {
@@ -5229,6 +5216,164 @@ impl State {
             Mode::Confirm(_) => WkLevel::Confirm,
             _ => WkLevel::None,
         }
+    }
+
+    /// What the key hint says about where the keys are now: the keymap's
+    /// level, or a built-in mode's table.
+    fn hint_level(&self) -> Option<crate::hint::Level> {
+        use crate::hint::{builtin_level, keymap_level};
+        Some(match &self.mode {
+            Mode::Terminal => keymap_level(
+                &self.keymap,
+                self.key_mode.as_deref(),
+                self.which_key.pinned(),
+            ),
+            Mode::Copy(_) => builtin_level(
+                &crate::help::COPY_MODE,
+                "copy mode".into(),
+                None,
+                "q leave",
+                true,
+            ),
+            Mode::Search(st) => {
+                let count = match st.current {
+                    Some(i) => format!("({}/{})", i + 1, st.matches.len()),
+                    None if st.query.is_empty() => String::new(),
+                    None => "(no matches)".into(),
+                };
+                let title = format!("search: {}  {count}", st.query);
+                let short = format!("search {count}");
+                // `?` and every other character is the query here.
+                builtin_level(
+                    &crate::help::SEARCH_MODE,
+                    title.trim_end().to_string(),
+                    Some(short.trim_end().to_string()),
+                    "Esc close",
+                    false,
+                )
+            }
+            Mode::Confirm(action) => {
+                let (table, short, footer) = match action {
+                    ConfirmAction::ClearAllSessions => (
+                        &crate::help::CONFIRM_CLEAR,
+                        "clear ALL sessions?",
+                        "Esc cancel",
+                    ),
+                    ConfirmAction::ClipboardRead { .. } => (
+                        &crate::help::CONFIRM_CLIPBOARD,
+                        "clipboard read?",
+                        "Esc deny",
+                    ),
+                };
+                // A question is answered, not looked up: no `?`.
+                builtin_level(
+                    table,
+                    self.confirm_title(*action),
+                    Some(short.into()),
+                    footer,
+                    false,
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    fn hint_pages(&self) -> Vec<crate::hint::Page> {
+        self.hint_level()
+            .map(|l| crate::hint::pages(&l, self.renderer.hint_cols()))
+            .unwrap_or_default()
+    }
+
+    /// The page shown of `n`: the one turned to, if it was turned on this
+    /// level, else the first.
+    fn hint_index(&self, n: usize) -> usize {
+        match &self.hint_page {
+            (Some(at), i) if *at == self.which_key_level() && n > 0 => i % n,
+            _ => 0,
+        }
+    }
+
+    /// The hint's row this frame.
+    fn hint_row(&self) -> Option<crate::hint::Page> {
+        let mut pages = self.hint_pages();
+        if pages.is_empty() {
+            return None;
+        }
+        let i = self.hint_index(pages.len());
+        Some(pages.swap_remove(i))
+    }
+
+    fn turn_hint(&mut self, forward: bool) {
+        let n = self.hint_pages().len().max(1);
+        let i = self.hint_index(n);
+        let next = if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        };
+        self.hint_page = (Some(self.which_key_level()), next);
+    }
+
+    /// The keys the hint takes for itself: `Tab` / `⇧Tab` turn its page,
+    /// `?` opens the full list on this level's keys. Only where they mean
+    /// nothing else: a key mode that leaves them free (`hint::mode_paging`),
+    /// the ⌘ level once the hint is pinned (⌘ let go, so plain keys would
+    /// otherwise go to the shell — while ⌘ is held ⌘Tab is the app
+    /// switcher and ⌘. turns the page), and the built-in modes, which
+    /// take neither (the search types `?`; a confirm wants an answer).
+    fn hint_key(&self, event: &winit::event::KeyEvent) -> Option<HintKey> {
+        let chord = KeyChord::from_event(event, self.mods)?;
+        let tab = KeyChord::parse("tab")?;
+        let back = KeyChord::parse("shift+tab")?;
+        let ask = KeyChord::parse("?")?;
+        let (next, prev, help) = match &self.mode {
+            Mode::Terminal => match self.key_mode.as_deref() {
+                // The tabs / sessions sidebar has its own keys.
+                Some(_) if self.sidebar.is_some() => return None,
+                Some(m) => {
+                    let (next, prev) = crate::hint::mode_paging(&self.keymap, m);
+                    (next, prev, crate::hint::mode_help_key(&self.keymap, m))
+                }
+                None if self.which_key.pinned() => (Some(tab), Some(back), Some(ask)),
+                None => return None,
+            },
+            Mode::Copy(_) => (Some(tab), Some(back), Some(ask)),
+            Mode::Search(_) | Mode::Confirm(_) => (Some(tab), Some(back), None),
+            _ => return None,
+        };
+        if Some(chord) == next {
+            Some(HintKey::Next)
+        } else if Some(chord) == prev {
+            Some(HintKey::Prev)
+        } else if Some(chord) == help {
+            Some(HintKey::Help)
+        } else {
+            None
+        }
+    }
+
+    /// `?` from a level: the full key list, its filter empty, opened on
+    /// this level's own group (Kludge's "Here") — copy mode's keys from
+    /// copy mode, `go`'s from ⌘g. The level is left, as any key that
+    /// does something leaves it.
+    fn open_help_here(&mut self) {
+        let group = match self.which_key_level() {
+            WkLevel::Mode(m) => Some(m),
+            WkLevel::Copy => Some(crate::help::COPY_MODE.name.to_string()),
+            WkLevel::Search => Some(crate::help::SEARCH_MODE.name.to_string()),
+            _ => None,
+        };
+        let help = crate::help::build(&self.keymap);
+        let category = crate::help::scope(&help, group.as_deref());
+        self.key_mode = None;
+        self.which_key.clear();
+        self.hint_page = (None, 0);
+        self.mode = Mode::Help {
+            query: String::new(),
+            scroll: 0,
+            category,
+            cursor: 0,
+        };
     }
 
     fn handle_key_inner(&mut self, event: winit::event::KeyEvent) {
@@ -7460,26 +7605,6 @@ fn normalize_session_tabs(
         }
     }
     list
-}
-
-/// The which-key rows for a built-in mode. These are not in the keymap,
-/// so they carry their own table (`help::BUILTIN_MODES`, which the ⌘?
-/// help lists too); Esc lives on the sheet's header instead.
-fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
-    let rows: &[(&str, &str)] = match mode {
-        Mode::Copy(_) => crate::help::COPY_MODE.keys,
-        Mode::Search(_) => crate::help::SEARCH_MODE.keys,
-        Mode::Confirm(ConfirmAction::ClearAllSessions) => crate::help::CONFIRM_CLEAR.keys,
-        Mode::Confirm(ConfirmAction::ClipboardRead { .. }) => crate::help::CONFIRM_CLIPBOARD.keys,
-        _ => &[],
-    };
-    rows.iter()
-        .map(|(k, d)| crate::keymap::WhichKeyEntry {
-            key: (*k).to_string(),
-            desc: (*d).to_string(),
-            prefix: false,
-        })
-        .collect()
 }
 
 /// How much of a failed command's output `fix last` sends: the tail is

@@ -10,6 +10,17 @@ the value is in the rules, not the drawing.
 The model is doom-emacs's which-key popup. If a decision here is not
 covered, do what doom does.
 
+**Since plyterm 3.24.0 the sheet is one row** (`crates/ply-gui/src/hint.rs`).
+The clock (1.3) and the levels (1.2) are unchanged; the content and
+layout (1.4, 1.5) are replaced: a level is topics of `key word` entries
+(Kludge's `(key, short, full)` shape, `help::HereKey`); the row shows
+the whole level when it fits, else an index page (the prefixes, `p
++panes`, and the topic names) and then pages of topics, the row ending
+`… Tab more (1/4)  ? all keys`. `Tab` / `⇧Tab` page where the level
+leaves them free, `?` opens the full help on the level's own group.
+`hint::pages(level, width)` is the fitter: it never wraps and never
+cuts an entry. Read sections 1.4 and 1.5 below as the history.
+
 ## 1. Behaviour
 
 ### 1.1 What it is

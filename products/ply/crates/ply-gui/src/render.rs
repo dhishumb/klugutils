@@ -856,40 +856,19 @@ pub struct PaletteOverlay<'a> {
     pub error: Option<&'a str>,
 }
 
-/// Cells between two which-key columns.
-const WK_COL_GAP: usize = 3;
-
-/// Packed geometry of the which-key sheet for one frame.
+/// Where the key hint goes this frame.
 struct WkLayout {
     panel_y: f32,
     panel_h: f32,
-    inner_cols: usize,
-    key_w: usize,
-    desc_w: usize,
-    ncols: usize,
-    nrows: usize,
 }
 
-/// One row of the which-key sheet.
-pub struct WhichKeyItem<'a> {
-    pub key: &'a str,
-    pub desc: &'a str,
-    /// Opens another level rather than doing something; drawn in the
-    /// prefix colour, doom's `+panes`.
-    pub prefix: bool,
-}
-
-/// The which-key sheet: doom's popup, laid over the bottom of the grid
-/// while a prefix is pending. It never reserves grid rows — the shell
-/// must not reflow because ⌘ paused — so the renderer clips pane text
-/// out from under it instead.
+/// The key hint: one row laid over the bottom of the grid while a
+/// prefix is pending (`crate::hint`). It never reserves grid rows — the
+/// shell must not reflow because ⌘ paused — so the renderer clips pane
+/// text out from under it instead. The row is already fitted to
+/// `Renderer::hint_cols`; it is drawn as given, never wrapped.
 pub struct WhichKeyOverlay<'a> {
-    /// The level: `⌘` at the top, `⌘P  panes` inside a group, or a
-    /// built-in mode's own status (`search: foo  (2/9)`).
-    pub title: &'a str,
-    /// Right-aligned on the header row: how to leave.
-    pub footer: &'a str,
-    pub items: &'a [WhichKeyItem<'a>],
+    pub segs: &'a [(String, crate::hint::Style)],
 }
 
 /// One entry in the help sidebar: a section of the help (`Type`, `Shared
@@ -1671,43 +1650,20 @@ impl Renderer {
         self.chrome().cell_at(px, py)
     }
 
-    /// Where the which-key sheet goes and how its columns pack. Keys are
-    /// right-aligned to the widest key, descriptions padded to the
-    /// widest description, and as many such columns as fit; the sheet
-    /// grows downward from one row up to half the window.
-    fn which_key_layout(&self, wk: &WhichKeyOverlay) -> WkLayout {
+    /// The cells the key hint's row has: what `crate::hint::pages`
+    /// fits to.
+    pub fn hint_cols(&self) -> usize {
         let inner_w = (self.config.width as f32 - self.padding * 2.0).max(self.cell_width);
-        let inner_cols = (inner_w / self.cell_width).floor().max(1.0) as usize;
-        let n = wk.items.len();
-        let key_w = wk
-            .items
-            .iter()
-            .map(|i| i.key.chars().count())
-            .max()
-            .unwrap_or(1)
-            .clamp(1, 10);
-        let desc_w = wk
-            .items
-            .iter()
-            .map(|i| i.desc.chars().count())
-            .max()
-            .unwrap_or(1)
-            .clamp(1, inner_cols.saturating_sub(key_w + 3).max(1))
-            .min(36);
-        let col_w = key_w + 3 + desc_w + WK_COL_GAP;
-        let max_rows = ((self.config.height as f32 * 0.5 / self.line_height) as usize).max(1);
-        let ncols = (inner_cols / col_w).clamp(1, n.max(1));
-        let nrows = n.div_ceil(ncols).clamp(1, max_rows);
-        let panel_h = (1 + nrows) as f32 * self.line_height + self.padding * 2.0;
+        (inner_w / self.cell_width).floor().max(1.0) as usize
+    }
+
+    /// Where the key hint goes: one row, above a bottom strip so the
+    /// tabs stay visible and clickable.
+    fn which_key_layout(&self) -> WkLayout {
+        let panel_h = self.line_height + self.padding * 2.0;
         WkLayout {
-            // Above a bottom strip, so the tabs stay visible and clickable.
             panel_y: self.config.height as f32 - self.chrome().bottom_reserve() - panel_h,
             panel_h,
-            inner_cols,
-            key_w,
-            desc_w,
-            ncols,
-            nrows,
         }
     }
 
@@ -1871,7 +1827,7 @@ impl Renderer {
         let wk_layout = which_key
             .as_ref()
             .filter(|_| overlay.is_none() && finder.is_none())
-            .map(|wk| self.which_key_layout(wk));
+            .map(|_| self.which_key_layout());
         let clip_bottom = wk_layout
             .as_ref()
             .map(|l| l.panel_y as i32)
@@ -2767,10 +2723,10 @@ impl Renderer {
             }
         }
 
-        // ---- Which-key sheet. Header row names the level and says how
-        // to leave; below it the level's keys in alphabetical columns,
-        // filled top to bottom like doom's popup. The grid text under it
-        // was clipped in pass 2, so the sheet can be as translucent as the
+        // ---- Key hint: one row, the level's title, its keys (or its
+        // topics), and on the right how to page and where the full list
+        // is. `crate::hint` fitted it to `hint_cols`. The grid text under
+        // it was clipped in pass 2, so it can be as translucent as the
         // palette without glyphs bleeding through.
         if let (Some(wk), Some(l)) = (which_key.as_ref(), wk_layout.as_ref()) {
             self.rects.push(Rect {
@@ -2791,64 +2747,23 @@ impl Renderer {
                 ..Default::default()
             });
 
-            // Styles: 0 key (accent bold), 1 arrow (dim), 2 desc, 3 dim,
-            // 4 title (accent bold), 5 prefix desc.
+            // Styles: 0 key (accent bold), 2 word, 3 dim, 4 title (accent
+            // bold), 5 prefix word, 6 topic name. No newline: one row.
+            use crate::hint::Style as S;
             let mut text = String::new();
             let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
-            let mut push = |s: &str, style: u8| {
+            for (s, style) in wk.segs {
                 let start = text.len();
                 text.push_str(s);
-                ranges.push((start..text.len(), style));
-            };
-            let title_len = wk.title.chars().count();
-            let footer_len = wk.footer.chars().count();
-            let title: String = if title_len + 2 + footer_len > l.inner_cols {
-                wk.title
-                    .chars()
-                    .take(l.inner_cols.saturating_sub(footer_len + 3))
-                    .chain(std::iter::once('…'))
-                    .collect()
-            } else {
-                wk.title.to_string()
-            };
-            push(&title, 4);
-            let gap = l
-                .inner_cols
-                .saturating_sub(title.chars().count() + footer_len)
-                .max(2);
-            push(&" ".repeat(gap), 3);
-            push(wk.footer, 3);
-            push("\n", 3);
-            for r in 0..l.nrows {
-                for c in 0..l.ncols {
-                    let Some(it) = wk.items.get(c * l.nrows + r) else {
-                        continue;
-                    };
-                    let key_len = it.key.chars().count();
-                    push(&" ".repeat(l.key_w.saturating_sub(key_len)), 3);
-                    push(it.key, 0);
-                    push(" → ", 1);
-                    let desc: String = if it.desc.chars().count() > l.desc_w {
-                        it.desc
-                            .chars()
-                            .take(l.desc_w.saturating_sub(1))
-                            .chain(std::iter::once('…'))
-                            .collect()
-                    } else {
-                        it.desc.to_string()
-                    };
-                    let desc_len = desc.chars().count();
-                    push(&desc, if it.prefix { 5 } else { 2 });
-                    if c + 1 < l.ncols {
-                        push(
-                            &" ".repeat(l.desc_w.saturating_sub(desc_len) + WK_COL_GAP),
-                            3,
-                        );
-                    }
-                }
-                if r + 1 < l.nrows {
-                    push("\n", 3);
-                }
+                let k = match style {
+                    S::Key => 0,
+                    S::Word => 2,
+                    S::Dim => 3,
+                    S::Title => 4,
+                    S::Prefix => 5,
+                    S::Topic => 6,
+                };
+                ranges.push((start..text.len(), k));
             }
 
             let key_color = Color::rgb(
@@ -2874,8 +2789,8 @@ impl Renderer {
             );
             let base = Attrs::new().family(fam(&self.family));
 
-            // Reshape only when the level or the width changes: with the
-            // sheet up the frame is otherwise an idle blink.
+            // Reshape only when the row or the width changes: with the
+            // hint up the frame is otherwise an idle blink.
             let mut sheet_key = format!("{}\u{0}{}\u{0}", self.config.width, text);
             sheet_key.extend(ranges.iter().map(|(_, k)| char::from(b'0' + k)));
             if self.which_key_last != sheet_key {
@@ -2892,6 +2807,7 @@ impl Renderer {
                         2 => base.color(desc_color),
                         4 => base.color(key_color).weight(Weight::BOLD),
                         5 => base.color(prefix_color).weight(Weight::BOLD),
+                        6 => base.color(desc_color).weight(Weight::BOLD),
                         _ => base.color(dim_color),
                     };
                     (&text[r.clone()], attrs)

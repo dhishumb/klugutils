@@ -485,7 +485,7 @@ the pane (`/run` runs it).
 | `⌘u`    | Toggle maximised window                                         |
 | `⌃⌘f`   | Toggle fullscreen (`[window] fullscreen = "overlay"` keeps the desktop showing) |
 | `⌘b`   | Toggle window decorations                                       |
-| `⌘.`   | Open the which-key sheet for this level and hold it (Esc closes) |
+| `⌘.`   | Show the one-row key hint for this level and hold it; again: next page (Esc closes) |
 | `⌘?`   | Open the full help overlay                                      |
 | `Esc`  | Close any overlay                                               |
 | `⌘q`   | Quit (sessions live on; reattach next launch)                   |

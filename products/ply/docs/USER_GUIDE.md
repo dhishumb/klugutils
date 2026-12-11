@@ -288,16 +288,35 @@ close, `⌘z` zoom, `⌘n` cycle panes, `⌘←↑↓→` resize, `⌘⇧←↑�
 already press *is* the prefix — `⌘p` panes, `⌘t` tabs, `⌘s` sessions,
 `⌘g` go/find — followed by one letter (`⌘p s` split down, `⌘p x`
 close, `⌘p z` zoom, `⌘t n` new tab, `⌘g [` copy mode, `⌘g /` search,
-…). There is no separate leader key. Pause after a group chord and a
-which-key sheet (the doom-emacs popup) lists the letters over the
-bottom of the grid, prefixes spelled `+resize` (`⌘t` and `⌘s` list
-the keys that work on the highlighted row at the foot of the tab
-sidebar instead; see [Tabs](#tabs));
-hold ⌘ by itself and it lists the direct chords. A chord typed at speed never sees it.
-`Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes. Alt
-is untouched. `⌘.` (`keys` in the palette) opens the sheet for the
-current level and holds it until `Esc`; `which_key_delay_ms` under
-`[keys]` sets the pause (300 by default, 0 for at once).
+…). There is no separate leader key. Pause after a group chord and the
+**key hint** — one row over the bottom of the grid, never more — says
+what the keys do from there, `key word` each (`d/s split →/↓`,
+`h/j/k/l,←/↓/↑/→ resize`), prefixes spelled `+resize` (`⌘t` and `⌘s`
+list the keys that work on the highlighted row at the foot of the tab
+sidebar instead; see [Tabs](#tabs)). A chord typed at speed never sees
+it. `Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes.
+Alt is untouched.
+
+The hint is a drill-down. When a level's keys fit the row they are all
+there; when they don't, the first page is the level's index — the
+groups (`p +panes  t +tabs  s +sessions  g +go`) and the names of its
+topics (`pane  move  tab  find  ai  window  help`) — and each further
+page is a topic's keys, labelled (`pane: d/P split →/↓  w close …`).
+`Tab` turns the page (`⇧Tab` back; in the move mode, which binds `Tab`,
+`⇧Tab` turns forward) and the row ends with where you are: `… Tab more
+(1/4)  ? all keys`. Hold ⌘ alone for the direct chords' index; there,
+with ⌘ still down, `⌘.` turns the page (⌘Tab is the app switcher), and
+`⌘.` alone (`keys` in the palette) opens the hint and holds it, so you
+can let go of ⌘ and use `Tab`; `Esc` closes it. Copy mode (`⌘g [`)
+pages the same way through `move  jump  select  leave  file`. `?` from
+any level (a group, copy mode, the held ⌘ hint) opens the full list on
+that level's own keys with the filter empty: type what you want to do
+(`split`, `rename`, `copy`) to find its key. Every key still does
+exactly what it did; the hint only changes what is shown.
+`which_key_delay_ms` under `[keys]` sets the pause before it appears
+(300 by default, 0 for at once). `ply hint [chord…] --width N` prints
+every page of the hint after those keys (`ply hint cmd+g '['` is copy
+mode's).
 
 Presets are TOML files: the built-ins (`ply`, `zellij`) are embedded,
 and any `~/.ply/keymaps/<name>.toml` can be selected by name (a user
@@ -907,7 +926,7 @@ themes                theme picker with live preview; Enter saves, Esc reverts
 font <family>         switch font and save it (any installed face)
 fonts                 font picker with live preview; Enter saves, Esc reverts
 font size <pt>        set and save the size; font bigger | smaller | reset zoom this run
-keys                  open the which-key sheet for this level (Esc closes)
+keys                  show the key hint for this level and hold it (Tab: next page; Esc closes)
 decorations           toggle the title bar (⌘b); see `[window] titlebar`
 maximize              toggle maximized
 fullscreen            toggle fullscreen (⌃⌘f)

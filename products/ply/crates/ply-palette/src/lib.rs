@@ -697,7 +697,7 @@ themes                theme picker with live preview (Enter saves it to config.t
 font <family>         switch font live (any installed face; saved to config.toml)
 fonts                 font picker with live preview (Enter saves it)
 font size <pt>        font size, saved; font size +1 / -1, bigger, smaller, reset: this run only
-keys                  show the key panel for the current level (Esc closes)
+keys                  show the key hint for this level and hold it (Tab: next page; Esc closes)
 decorations           toggle window decorations
 maximize              toggle maximized
 fullscreen            toggle fullscreen (⌃⌘f)

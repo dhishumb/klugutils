@@ -5,6 +5,7 @@ use tracing_subscriber::EnvFilter;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 mod app;
+mod app_bundle;
 mod cli;
 mod client;
 mod copy_mode;
@@ -12,6 +13,7 @@ mod follow;
 mod from_script;
 mod heal;
 mod help;
+mod hint;
 mod image_pipeline;
 mod input_map;
 mod inspect;
@@ -38,7 +40,10 @@ use app::{App, INITIAL_COLS, INITIAL_ROWS, UserEvent};
 use std::sync::Arc;
 
 fn main() -> Result<()> {
-    // Before anything else, while there is one thread.
+    // Before anything else, while there is one thread: a window started
+    // through `~/.local/bin/ply` becomes Plyterm.app's own (its icon, its
+    // bundle id), carrying the follow hand-over in the environment.
+    app_bundle::reexec_through_bundle();
     follow::note_startup();
     let started_by_wm = from_script::take_launch_mark();
     tracing_subscriber::fmt()
@@ -202,6 +207,7 @@ fn main() -> Result<()> {
                 None => bail!("no keymap named {name}. Try `ply keymaps`."),
             }
         }
+        Some("hint") => hint::run(&args[2..]),
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
             Ok(())
@@ -365,6 +371,9 @@ fn print_help() {
     println!("    ply keymaps               list key presets (built-in + ~/.ply/keymaps/)");
     println!(
         "    ply keymap [name]         print a preset's TOML (copy it to ~/.ply/keymaps/ to edit)"
+    );
+    println!(
+        "    ply hint [--width N] [--pinned] [chord…]  the key hint after those keys (`ply hint cmd+g '['`: copy mode), every page, N cells wide"
     );
     println!("    ply help                  show this help");
 }

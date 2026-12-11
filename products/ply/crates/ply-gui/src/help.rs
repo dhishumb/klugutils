@@ -15,17 +15,35 @@ use ply_palette::{Action, Direction};
 
 use crate::keymap::{KeyChord, KeyName, Keymap};
 
+/// One key of a built-in mode, written once (Kludge's `HereKey`): the
+/// key spelled as keymap files spell chords and folded the way
+/// `klug_help` folds them, the word or two the one-line hint shows, and
+/// the line the help shows.
+pub type HereKey = (&'static str, &'static str, &'static str);
+
+/// A run of a built-in mode's keys under one name: a topic of the hint
+/// (`crate::hint::builtin_level`).
+pub struct KeyTopic {
+    pub name: &'static str,
+    pub keys: &'static [HereKey],
+}
+
 /// The keys of a mode the keymap doesn't own: copy mode, the scrollback
-/// search, the two confirm questions. `app::builtin_mode_keys` shows them
-/// on the which-key sheet and the help lists them, so both read here.
-/// Keys are spelled as keymap files spell chords, folded the way
-/// `klug_help` folds them.
+/// search, the two confirm questions. The hint shows them (short words,
+/// by topic) and the help lists them (full lines), so both read here.
 pub struct BuiltinMode {
     /// The group's title in the help.
     pub name: &'static str,
     /// What opens it, for the group title's chord.
     pub opened_by: Option<Action>,
-    pub keys: &'static [(&'static str, &'static str)],
+    pub topics: &'static [KeyTopic],
+}
+
+impl BuiltinMode {
+    /// Every key, in order: `(keys, short, full)`.
+    pub fn keys(&self) -> impl Iterator<Item = &'static HereKey> {
+        self.topics.iter().flat_map(|t| t.keys.iter())
+    }
 }
 
 /// Copy mode's keys, which `copy_mode::copy_key` reads; a test there holds
@@ -34,65 +52,109 @@ pub struct BuiltinMode {
 pub static COPY_MODE: BuiltinMode = BuiltinMode {
     name: "copy mode",
     opened_by: Some(Action::CopyMode),
-    keys: &[
-        (
-            "h/j/k/l, left/down/up/right, J/K",
-            "move the cursor; with a selection up, extend it",
-        ),
-        ("w/b/e", "word: next / back / end"),
-        ("W/B/E", "WORD, split on spaces only: next / back / end"),
-        (
-            "0, ^, $, home, end",
-            "line start / first non-blank / line end",
-        ),
-        ("g/gg, G", "top (oldest line) / bottom"),
-        ("H/M/L", "top / middle / bottom of the view"),
-        ("{, }", "paragraph: previous / next blank line"),
-        ("ctrl+u/d", "half page up / down"),
-        ("ctrl+b/f, pageup, pagedown", "page up / down"),
-        ("1-9", "count before a motion (3j, 2w)"),
-        (
-            "v",
-            "visual: select characters (v again drops the selection)",
-        ),
-        ("V", "visual line: select whole lines"),
-        ("ctrl+v", "visual block: select a rectangle"),
-        ("o", "swap the selection's ends"),
-        (
-            "y, enter",
-            "yank: copy the selection to the clipboard and leave",
-        ),
-        ("esc", "drop the selection, or leave copy mode"),
-        ("q", "leave copy mode"),
-        ("d", "stage file for delta diff (twice = run)"),
-        ("c", "cancel diff staging"),
-        ("t", "gtrash put file at cursor"),
+    topics: &[
+        KeyTopic {
+            name: "move",
+            keys: &[
+                (
+                    "h/j/k/l",
+                    "move",
+                    "move the cursor; with a selection up, extend it",
+                ),
+                ("left/down/up/right", "move", "move the cursor, as h/j/k/l"),
+                ("J/K", "move", "down / up, as j / k"),
+                ("w/b/e", "word", "word: next / back / end"),
+                (
+                    "W/B/E",
+                    "WORD",
+                    "WORD, split on spaces only: next / back / end",
+                ),
+                ("1-9", "count", "count before a motion (3j, 2w)"),
+            ],
+        },
+        KeyTopic {
+            name: "jump",
+            keys: &[
+                ("0, ^, $", "line", "line start / first non-blank / line end"),
+                ("home, end", "line", "line start / line end"),
+                ("g/gg, G", "top/end", "top (oldest line) / bottom"),
+                ("H/M/L", "view", "top / middle / bottom of the view"),
+                ("{, }", "para", "paragraph: previous / next blank line"),
+                ("ctrl+u/d", "half page", "half page up / down"),
+                ("ctrl+b/f, pageup, pagedown", "page", "page up / down"),
+            ],
+        },
+        KeyTopic {
+            name: "select",
+            keys: &[
+                (
+                    "v",
+                    "chars",
+                    "visual: select characters (v again drops the selection)",
+                ),
+                ("V", "lines", "visual line: select whole lines"),
+                ("ctrl+v", "block", "visual block: select a rectangle"),
+                ("o", "swap ends", "swap the selection's ends"),
+                (
+                    "y, enter",
+                    "yank",
+                    "yank: copy the selection to the clipboard and leave",
+                ),
+            ],
+        },
+        KeyTopic {
+            name: "leave",
+            keys: &[
+                ("esc", "back", "drop the selection, or leave copy mode"),
+                ("q", "leave", "leave copy mode"),
+            ],
+        },
+        KeyTopic {
+            name: "file",
+            keys: &[
+                ("d", "diff", "stage file for delta diff (twice = run)"),
+                ("c", "undiff", "cancel diff staging"),
+                ("t", "trash", "gtrash put file at cursor"),
+            ],
+        },
     ],
 };
 
 pub static SEARCH_MODE: BuiltinMode = BuiltinMode {
     name: "search",
     opened_by: Some(Action::Search),
-    keys: &[
-        ("type", "search scrollback"),
-        ("enter, down", "older match"),
-        ("shift+enter, up", "newer match"),
-    ],
+    topics: &[KeyTopic {
+        name: "",
+        keys: &[
+            ("type", "search", "search scrollback"),
+            ("enter, down", "older", "older match"),
+            ("shift+enter, up", "newer", "newer match"),
+        ],
+    }],
 };
 
 pub static CONFIRM_CLEAR: BuiltinMode = BuiltinMode {
     name: "clear all?",
     opened_by: Some(Action::ClearAllSessions),
-    keys: &[("y, enter", "confirm — destructive"), ("n", "cancel")],
+    topics: &[KeyTopic {
+        name: "",
+        keys: &[
+            ("y, enter", "confirm", "confirm — destructive"),
+            ("n", "cancel", "cancel"),
+        ],
+    }],
 };
 
 pub static CONFIRM_CLIPBOARD: BuiltinMode = BuiltinMode {
     name: "clipboard read?",
     opened_by: None,
-    keys: &[
-        ("y", "allow clipboard reads for this session"),
-        ("n, esc", "refuse them for this session"),
-    ],
+    topics: &[KeyTopic {
+        name: "",
+        keys: &[
+            ("y", "allow", "allow clipboard reads for this session"),
+            ("n, esc", "refuse", "refuse them for this session"),
+        ],
+    }],
 };
 
 pub static BUILTIN_MODES: [&BuiltinMode; 4] =
@@ -231,7 +293,7 @@ pub fn build(km: &Keymap) -> Help {
             Some(e) => format!("{}  {e}", b.name),
             None => b.name.to_string(),
         };
-        for (keys, what) in b.keys {
+        for (keys, _, what) in b.keys() {
             help.product(&group, keys, what);
         }
         // Copy mode has no `/` of its own; whoever looks for one there
@@ -290,7 +352,7 @@ fn typed(km: &Keymap, help: &mut Help) {
 
 /// What a binding does once `normal` and the mode it's in are dropped
 /// (they are how you leave, not what it does).
-fn doing(acts: &[Action], mode: Option<&str>) -> Vec<Action> {
+pub(crate) fn doing(acts: &[Action], mode: Option<&str>) -> Vec<Action> {
     acts.iter()
         .filter(|a| !matches!(a, Action::Mode(m) if m == "normal" || Some(m.as_str()) == mode))
         .cloned()
@@ -583,6 +645,20 @@ pub fn categories(help: &Help) -> Vec<(Section, String)> {
     out
 }
 
+/// The category `?` opens on from a level of the hint: the group named
+/// `group` (`go`, `copy mode`; its title carries the chord after two
+/// spaces), Kludge's "Here". `None` for the ⌘ level: the help's own
+/// first category (Type), as ⌘? has always opened it.
+pub fn scope(help: &Help, group: Option<&str>) -> usize {
+    let Some(group) = group else {
+        return 0;
+    };
+    categories(help)
+        .iter()
+        .position(|(_, g)| g == group || g.starts_with(&format!("{group}  ")))
+        .unwrap_or(0)
+}
+
 /// The overlay for `query`: browsing shows category `selected`; a query
 /// fuzzy-ranks every row (nucleo, fzf-style: each space-separated word
 /// must match) by its keys, text and category.
@@ -749,7 +825,7 @@ mod tests {
                 }
             }
             for b in BUILTIN_MODES {
-                for (keys, _) in b.keys {
+                for (keys, _, _) in b.keys() {
                     for k in klug_help::expand_keys(keys) {
                         assert!(help.covers(&k), "{preset}: {} {k}", b.name);
                     }
