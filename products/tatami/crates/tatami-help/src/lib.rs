@@ -2,12 +2,15 @@
 //! it cannot drift from the bindings: the drill-down every klugutils
 //! product follows (`klug_help`, Kludge's model).
 //!
-//! - **Level 0, one line.** Holding the leader shows one line of topics
-//!   (`alt+w workspaces  alt+m move  …  windows  layout  …  alt+] next
-//!   alt+/ keys`); the step key ([`step_keys`], `alt+]`, back `alt+[`)
-//!   walks the topics and the pages of each, one line at a time
-//!   ([`line::hold_line`]). A mode's sheet is the same line for that mode
-//!   (`move: h/j/k/l move …  Esc back  alt+/ keys`, [`line::mode_line`]).
+//! - **Level 0, one line.** Holding the leader shows one line of keys:
+//!   the chords that enter a mode, the overview's, and as many everyday
+//!   keys as fit (`alt+m move  …  alt+o overview  alt+h/j/k/l focus  …
+//!   alt+] next  alt+/ keys`); the step key ([`step_keys`], `alt+]`, back
+//!   `alt+[`) walks the topics (`windows:  alt+h/j/k/l focus  …`) and the
+//!   pages of each, one line at a time ([`line::hold_line`]). A mode's
+//!   sheet is the same line for that mode (`move: h/j/k/l move …  Esc
+//!   back  alt+/ keys`, [`line::mode_line`]). Every entry is a key to
+//!   press; no word stands alone.
 //! - **Level 1 and 2, the full help** (`alt+/`): every topic with its
 //!   count, Here first, its keys beside; Left/Right switch topic, typing
 //!   filters across every topic ([`build`], `klug_help::HelpNav`).
@@ -103,24 +106,47 @@ struct Plain {
     part: Option<(u8, String)>,
 }
 
-/// Tatami's help: the rows, and each row's short word for the one-line
-/// sheets.
+/// How a row of the keymap reads on a one-line sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineForm {
+    topic: String,
+    keys: String,
+    word: String,
+    /// Whether the keys its text names after "also" are on the line too.
+    /// Not when they are the arrows beside letters for the same action
+    /// (`alt+shift+arrows` beside `alt+shift+h/j/k/l`): a vim user
+    /// assumes them, and they crowd the line. The full help and `tatami
+    /// keys` list them all the same.
+    also: bool,
+}
+
+/// Tatami's help: the rows, and how each reads on the one-line sheets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
     pub help: Help,
-    /// (topic, keys, word) for the rows that have a word of their own.
-    words: Vec<(String, String, String)>,
+    /// The rows from the keymap, with their words and marks.
+    forms: Vec<LineForm>,
 }
 
 impl Keys {
+    fn form(&self, row: &Row) -> Option<&LineForm> {
+        let topic = klug_help::topic_of(row);
+        self.forms
+            .iter()
+            .find(|f| f.topic == topic && f.keys == row.keys)
+    }
+
     /// The word `row` gets on a one-line sheet: its own, or the first
     /// words of its text ([`short_word`]).
     pub fn word(&self, row: &Row) -> String {
-        let topic = klug_help::topic_of(row);
-        self.words
-            .iter()
-            .find(|(t, k, _)| t == topic && *k == row.keys)
-            .map_or_else(|| short_word(&row.what), |(_, _, w)| w.clone())
+        self.form(row)
+            .map_or_else(|| short_word(&row.what), |f| f.word.clone())
+    }
+
+    /// Whether the keys `row` names after "also" go on a one-line sheet
+    /// ([`LineForm::also`]).
+    pub fn also_on_line(&self, row: &Row) -> bool {
+        self.form(row).is_none_or(|f| f.also)
     }
 }
 
@@ -177,41 +203,57 @@ fn gather(
     out
 }
 
+/// A row's keys, text and short word, and whether its "also" keys go on
+/// the one-line sheets ([`LineForm::also`]).
+struct RowText {
+    keys: String,
+    what: String,
+    word: String,
+    also: bool,
+}
+
+impl RowText {
+    /// A row with no keys of another kind.
+    fn plain(keys: String, what: String, word: String) -> Self {
+        Self {
+            keys,
+            what,
+            word,
+            also: true,
+        }
+    }
+}
+
 /// A row before the rows are sorted.
 struct Pending {
     /// The topic's place: 10.. the headings', 100.. the modes'.
     order: u16,
     topic: String,
     rank: u16,
-    keys: String,
-    what: String,
-    word: String,
+    row: RowText,
 }
 
 #[derive(Default)]
 struct Rows(Vec<Pending>);
 
 impl Rows {
-    fn push(&mut self, order: u16, topic: &str, rank: u16, row: (String, String, String)) {
-        let (keys, what, word) = row;
+    fn push(&mut self, order: u16, topic: &str, rank: u16, row: RowText) {
         self.0.push(Pending {
             order,
             topic: topic.to_string(),
             rank,
-            keys,
-            what,
-            word,
+            row,
         });
     }
 
-    fn under(&mut self, h: Heading, rank: u16, row: (String, String, String)) {
+    fn under(&mut self, h: Heading, rank: u16, row: RowText) {
         self.push(10 + h as u16, h.name(), rank, row);
     }
 }
 
 fn assemble(km: &Keymap<Action>, leader: &str) -> Keys {
     let mut h = Help::new("Tatami", leader);
-    let mut words: Vec<(String, String, String)> = Vec::new();
+    let mut forms: Vec<LineForm> = Vec::new();
     typed(&mut h, km);
     let mut rows = Rows::default();
     for f in &gather(km, km.direct(), |_| true) {
@@ -226,7 +268,7 @@ fn assemble(km: &Keymap<Action>, leader: &str) -> Keys {
             rows.under(
                 Heading::Modes,
                 50,
-                (format!("tatami mode {m}"), mode_count(km, m), m.clone()),
+                RowText::plain(format!("tatami mode {m}"), mode_count(km, m), m.clone()),
             );
         }
         for (chord, actions) in map.iter() {
@@ -249,7 +291,7 @@ fn assemble(km: &Keymap<Action>, leader: &str) -> Keys {
         rows.under(
             Heading::Modes,
             90,
-            (
+            RowText::plain(
                 either(&chrome),
                 "leave a mode, back to normal".into(),
                 "leave".into(),
@@ -258,9 +300,14 @@ fn assemble(km: &Keymap<Action>, leader: &str) -> Keys {
     }
     // Stable: rows that tie keep the keymap's order.
     rows.0.sort_by_key(|r| (r.order, r.rank));
-    for r in rows.0 {
-        h.product(&r.topic, &r.keys, &r.what);
-        words.push((r.topic, r.keys, r.word));
+    for Pending { topic, row, .. } in rows.0 {
+        h.product(&topic, &row.keys, &row.what);
+        forms.push(LineForm {
+            topic,
+            keys: row.keys,
+            word: row.word,
+            also: row.also,
+        });
     }
     // Keys the keymap does not hold, from the tables the overview, the
     // chooser and the CLI use, so a filter finds them too.
@@ -283,14 +330,15 @@ fn assemble(km: &Keymap<Action>, leader: &str) -> Keys {
     for (cmd, what) in TERMINAL {
         h.product(topic::TERMINAL, &format!("tatami {cmd}"), what);
     }
-    Keys { help: h, words }
+    Keys { help: h, forms }
 }
 
 /// A family's keys, words and short word: its keys folded
 /// (`alt+h/j/k/l`), its parts joined into the text, and keys of another
 /// kind for the same action (`alt+shift+left/...` beside
-/// `alt+shift+h/j/k/l`) said after it.
-fn family_row(f: &Family, key: impl Fn(&KeyChord) -> String) -> (String, String, String) {
+/// `alt+shift+h/j/k/l`) said after it. Arrows that only repeat parts the
+/// letters already have are marked off the one-line sheets.
+fn family_row(f: &Family, key: impl Fn(&KeyChord) -> String) -> RowText {
     let mut m: Vec<&(u8, String, KeyChord)> = f.members.iter().collect();
     m.sort_by_key(|x| x.0);
     // Keys fold within one kind: letters (`alt+shift+h/j/k/l`) apart
@@ -329,7 +377,25 @@ fn family_row(f: &Family, key: impl Fn(&KeyChord) -> String) -> (String, String,
     } else {
         format!("{text} (also {})", also.join(", "))
     };
-    (keys, what, word)
+    // The arrows beside letters, each doing what a letter of the row
+    // already does: the line shows the letters alone.
+    let letter = |c: &KeyChord| matches!(c.key, KeyName::Char(_));
+    let arrow = |c: &KeyChord| {
+        matches!(
+            c.key,
+            KeyName::Left | KeyName::Down | KeyName::Up | KeyName::Right
+        )
+    };
+    let repeats_letters = m.iter().any(|x| letter(&x.2))
+        && m.iter()
+            .filter(|x| !letter(&x.2))
+            .all(|x| arrow(&x.2) && m.iter().any(|y| letter(&y.2) && y.0 == x.0 && y.1 == x.1));
+    RowText {
+        keys,
+        what,
+        word,
+        also: also.is_empty() || !repeats_letters,
+    }
 }
 
 /// `left / down / up / right`; three digits or more in a run, `1-9`.

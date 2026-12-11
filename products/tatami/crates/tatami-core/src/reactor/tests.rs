@@ -1965,7 +1965,17 @@ fn holding_alt_shows_one_line_of_topics_and_release_hides_it() {
         assert!(text.chars().count() <= w, "{text}");
         assert!(text.starts_with("alt+m move  alt+r resize"), "{text}");
         assert!(text.ends_with("alt+] next  alt+/ keys"), "{text}");
+        // Keys to press, not the topics' names on their own.
+        for word in ["windows", "layout", "modes"] {
+            assert!(!text.contains(&format!("  {word}  ")), "{text}");
+        }
     }
+    // With room, the everyday keys after the mode chords.
+    let text = line_text(&c, 120);
+    assert!(
+        text.contains("alt+o overview  alt+h/j/k/l focus  alt+] next"),
+        "{text}"
+    );
     t.key(RawKeyEvent::Flags {
         mods: Mods::default(),
     });

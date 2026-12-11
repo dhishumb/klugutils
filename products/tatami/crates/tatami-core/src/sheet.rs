@@ -240,11 +240,13 @@ mod tests {
             screens: vec![
                 LineScreen {
                     label: String::new(),
-                    entries: vec![Hint::new("", "windows"), Hint::new("alt+w", "ws")],
+                    entries: vec![Hint::new("alt+m", "move"), Hint::new("alt+w", "ws")],
+                    fill: vec![Hint::new("alt+h/j/k/l", "focus")],
                 },
                 LineScreen {
                     label: "windows:".into(),
                     entries,
+                    fill: Vec::new(),
                 },
             ],
             step: 0,
@@ -269,6 +271,20 @@ mod tests {
                 assert_eq!(layout.row_at(1, 0), None, "nothing to click");
             }
         }
+        // The first screen: keys only, its fill in the room left.
+        let c = OverlayContent {
+            line: Some(l.clone()),
+            ..OverlayContent::default()
+        };
+        let runs = compose(&c, 200, 30).0;
+        assert_eq!(
+            plain(&runs),
+            "alt+m move  alt+w ws  alt+h/j/k/l focus  alt+] next  alt+/ keys"
+        );
+        assert!(
+            runs.iter()
+                .any(|(s, x)| *s == Style::Key && x.trim() == "alt+h/j/k/l")
+        );
         let c = OverlayContent {
             line: Some(SheetLine { step: 1, ..l }),
             ..OverlayContent::default()

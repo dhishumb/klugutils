@@ -7,25 +7,38 @@
 //! width with [`klug_help::one_line`]: what does not fit one line goes
 //! to the next page (`... 1/3`), never cut. The step key walks the pages
 //! of all the screens in order, wrapping, so holding `alt` and pressing
-//! `alt+]` goes from the topics to the windows keys, page by page, then
-//! layout, and on through every mode's keys.
+//! `alt+]` goes from the first screen (the mode chords, the overview and
+//! the everyday keys) to the windows keys, page by page, then layout,
+//! and on through every mode's keys.
+//!
+//! Every entry on a line is a key that can be pressed, with its word: a
+//! word with no key is "just text", with nothing to do with it. The only
+//! words without a key are a screen's `label:`, in front of the keys it
+//! names, and the tail (`tatami keys` when no chord opens the help).
+//! Arrows that repeat what `h/j/k/l` do are left to the full help
+//! ([`crate::Keys::also_on_line`]).
 //!
 //! The width is the backend's (`sheet::compose` is given it), so the
 //! reactor keeps only a step count, and the pages are worked out where
 //! the line is drawn.
 
-use klug_help::{Help, Hint, HintLine, SEP, one_line};
+use klug_help::{Hint, HintLine, SEP, one_line};
 use tatami_keymap::{KeyChord, KeyName, Keymap, Level, Mods};
 use tatami_protocol::Action;
 
 use crate::{Keys, heading_topics, help_chord, mode_topic, overview_chord, shown};
 
-/// One topic on the line: its label (`windows:`; empty for the topics
-/// themselves) and its entries.
+/// One topic on the line: its label (`windows:`; empty for the first
+/// screen) and its entries.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct LineScreen {
     pub label: String,
+    /// Each on some page, whatever the width.
     pub entries: Vec<Hint>,
+    /// Shown, in order, in what the last page leaves beside the entries,
+    /// as many whole ones as fit; never a page of their own (the first
+    /// screen's everyday keys).
+    pub fill: Vec<Hint>,
 }
 
 /// A one-line sheet: its screens, which page is up, and its tail.
@@ -124,6 +137,18 @@ fn lay(l: &SheetLine, width_max: usize, fit: Fit) -> (Vec<LinePage>, usize) {
             first = one_line(&entries, room, Some(&th), 0);
         }
         dropped += first.dropped.len();
+        // The fill goes on the last page while it fits there: the same
+        // pages, the new entry on the last.
+        let last = first.pages - 1;
+        for f in &s.fill {
+            let mut more = entries.clone();
+            more.push(f.clone());
+            let l = one_line(&more, room, Some(&th), last);
+            if l.pages != first.pages || !l.shown.contains(&(more.len() - 1)) {
+                break;
+            }
+            entries = more;
+        }
         for p in 0..first.pages {
             out.push(LinePage {
                 screen: i,
@@ -276,20 +301,24 @@ fn help_hint(km: &Keymap<Action>) -> Hint {
 
 /// A topic's keys as entries: each row's keys (arrows folded) and word,
 /// and the keys its text names after "also" as an entry of their own
-/// (`alt+shift+arrows move`), so the line names every key.
-fn entries(keys: &Keys, topic: &str) -> Vec<Hint> {
+/// (`alt+arrows resize`), unless they are arrows that repeat its letters
+/// ([`Keys::also_on_line`]). A key the tail already shows (`alt+/ keys`)
+/// is left to the tail.
+fn entries(keys: &Keys, topic: &str, tail: &[Hint]) -> Vec<Hint> {
     let mut out = Vec::new();
     for r in keys.help.topic_rows(topic) {
         let word = keys.word(r);
         out.push(Hint::new(&shown(&r.keys), &word));
-        if let Some(also) = r
-            .what
-            .split_once(" (also ")
-            .and_then(|(_, a)| a.strip_suffix(')'))
+        if keys.also_on_line(r)
+            && let Some(also) = r
+                .what
+                .split_once(" (also ")
+                .and_then(|(_, a)| a.strip_suffix(')'))
         {
             out.push(Hint::new(&shown(also), &word));
         }
     }
+    out.retain(|e| !tail.iter().any(|t| !t.key.is_empty() && t.key == e.key));
     out
 }
 
@@ -299,51 +328,57 @@ fn label(topic: &str) -> String {
     format!("{}:", t.join(" "))
 }
 
-/// The topics on the line: the modes a chord enters, with that chord
-/// (`alt+w workspaces`), the overview's chord, then the headings with
-/// keys (`windows`, `layout`, ...), which the step key opens.
-fn topics_screen(km: &Keymap<Action>, help: &Help) -> LineScreen {
-    let mut entries = Vec::new();
+/// The first screen: the modes a chord enters, with that chord (`alt+m
+/// move`), the overview's chord, then in what room is left the everyday
+/// keys, from the headings in order (`alt+h/j/k/l focus`, ...). Each a key
+/// to press; the headings themselves are the labels of the screens the
+/// step key opens.
+fn first_screen(km: &Keymap<Action>, keys: &Keys, tail: &[Hint]) -> LineScreen {
+    let mut chords = Vec::new();
     for m in &crate::modes(km) {
         if let [c] = km.mode_path(m)[..] {
-            entries.push(Hint::new(&c.to_string(), m));
+            chords.push(Hint::new(&c.to_string(), m));
         }
     }
     if let Some(k) = overview_chord(km) {
-        entries.push(Hint::new(&k.to_string(), "overview"));
+        chords.push(Hint::new(&k.to_string(), "overview"));
     }
+    let mut fill: Vec<Hint> = Vec::new();
     for t in heading_topics() {
-        if !help.topic_rows(t).is_empty() {
-            entries.push(Hint::new("", t));
+        // The mode chords are there already.
+        if t == crate::topic::MODES {
+            continue;
+        }
+        for e in entries(keys, t, tail) {
+            if !chords.iter().chain(&fill).any(|x| x.key == e.key) {
+                fill.push(e);
+            }
         }
     }
     LineScreen {
         label: String::new(),
-        entries,
+        entries: chords,
+        fill,
     }
 }
 
-/// The line while the leader is held: the topics, then each heading's
-/// keys, then each mode's, one page at a time; `alt+] next  alt+/ keys`
-/// at the end.
+/// The line while the leader is held: the first screen, then each
+/// heading's keys, then each mode's, one page at a time; `alt+] next
+/// alt+/ keys` at the end.
 pub fn hold_line(km: &Keymap<Action>, keys: &Keys, step: isize) -> SheetLine {
-    let mut screens = vec![topics_screen(km, &keys.help)];
-    for t in heading_topics() {
-        let e = entries(keys, t);
-        if !e.is_empty() {
-            screens.push(LineScreen {
-                label: label(t),
-                entries: e,
-            });
-        }
-    }
-    for m in &crate::modes(km) {
-        let t = mode_topic(km, m);
-        let e = entries(keys, &t);
+    let tail = vec![help_hint(km)];
+    let mut screens = vec![first_screen(km, keys, &tail)];
+    let topics = heading_topics()
+        .into_iter()
+        .map(str::to_string)
+        .chain(crate::modes(km).into_iter().map(|m| mode_topic(km, &m)));
+    for t in topics {
+        let e = entries(keys, &t, &tail);
         if !e.is_empty() {
             screens.push(LineScreen {
                 label: label(&t),
                 entries: e,
+                fill: Vec::new(),
             });
         }
     }
@@ -351,7 +386,7 @@ pub fn hold_line(km: &Keymap<Action>, keys: &Keys, step: isize) -> SheetLine {
         screens,
         step,
         more: step_keys(km, &Level::Top).map(|(n, _)| Hint::new(&n.to_string(), "next")),
-        tail: vec![help_hint(km)],
+        tail,
     }
 }
 
@@ -359,15 +394,17 @@ pub fn hold_line(km: &Keymap<Action>, keys: &Keys, step: isize) -> SheetLine {
 /// `Esc back  alt+/ keys` at the end; Tab pages when they do not fit.
 pub fn mode_line(km: &Keymap<Action>, keys: &Keys, mode: &str, step: isize) -> SheetLine {
     let t = mode_topic(km, mode);
+    let tail = vec![Hint::new("Esc", "back"), help_hint(km)];
     SheetLine {
         screens: vec![LineScreen {
             label: format!("{mode}:"),
-            entries: entries(keys, &t),
+            entries: entries(keys, &t, &tail),
+            fill: Vec::new(),
         }],
         step,
         more: step_keys(km, &Level::Mode(mode.to_string()))
             .map(|(n, _)| Hint::new(&n.display_relative(Mods::NONE), "more")),
-        tail: vec![Hint::new("Esc", "back"), help_hint(km)],
+        tail,
     }
 }
 
@@ -398,6 +435,7 @@ mod tests {
         bind(&mut km, None, "alt+f", "close");
         bind(&mut km, None, "alt+g", "flatten-workspace-tree");
         bind(&mut km, Some("move"), "x", "swap dfs-prev");
+        bind(&mut km, Some("move"), "left", "move left");
         bind(&mut km, None, "alt+x", "mode extra");
         bind(&mut km, Some("extra"), "y", "balance-sizes");
         bind(&mut km, Some("extra"), "esc", "normal");
@@ -441,15 +479,37 @@ mod tests {
         all
     }
 
-    /// Each key of the keymap is on a page of the line of its level.
+    fn expand(keys: &str) -> Vec<String> {
+        expand_keys(&keys.replace("arrows", "left/down/up/right"))
+    }
+
+    /// Each key of the keymap is on a page of the line of its level, or
+    /// in its tail.
     fn covers(all: &[LinePage], key: &str) -> bool {
         all.iter().any(|p| {
-            p.line.shown.iter().any(|&i| {
-                expand_keys(&p.entries[i].key.replace("arrows", "left/down/up/right"))
-                    .iter()
-                    .any(|k| k == key)
-            })
+            p.line
+                .shown
+                .iter()
+                .map(|&i| &p.entries[i])
+                .chain(&p.tail)
+                .any(|e| expand(&e.key).iter().any(|k| k == key))
         })
+    }
+
+    /// (topic, key) for the arrows the line leaves to the full help:
+    /// those beside letters that do the same ([`Keys::also_on_line`]).
+    fn quiet(k: &Keys) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for r in k.help.rows() {
+            if k.also_on_line(r) {
+                continue;
+            }
+            let also = r.what.split_once(" (also ").unwrap().1;
+            for key in expand(also.strip_suffix(')').unwrap()) {
+                out.push((klug_help::topic_of(r).to_string(), key));
+            }
+        }
+        out
     }
 
     #[test]
@@ -457,15 +517,43 @@ mod tests {
         for km in [keymap(), users_keymap()] {
             let k = help_keys(&km, "alt");
             let l = hold_line(&km, &k, 0);
+            let quiet = quiet(&k);
             for w in WIDTHS {
                 let all = check(&l, w);
-                // Every direct chord, and every mode key, is on some page.
-                for (mode, chord, _) in km.bindings() {
-                    let key = match mode {
-                        None => chord.to_string(),
-                        Some(_) => crate::mode_key(chord),
+                // Every direct chord, and every mode key, is on some page,
+                // but for the arrows that repeat the letters.
+                for (mode, chord, actions) in km.bindings() {
+                    let (key, quiet) = match mode {
+                        None => (
+                            chord.to_string(),
+                            quiet.iter().any(|(t, q)| {
+                                heading_topics().contains(&t.as_str()) && *q == chord.to_string()
+                            }),
+                        ),
+                        Some(m) => {
+                            let key = crate::mode_key(chord);
+                            let t = mode_topic(&km, m);
+                            let q = quiet.contains(&(t, key.clone()));
+                            (key, q)
+                        }
                     };
-                    assert!(covers(&all, &key), "{w}: {key} ({mode:?}) on no page");
+                    // A mode key on its mode's screen (`left` is on
+                    // another mode's too); Esc and Enter on `modes:`.
+                    let leaves = actions.iter().all(|a| matches!(a, Action::Normal));
+                    let screen = mode.filter(|_| !leaves).map(|m| {
+                        let t = label(&mode_topic(&km, m));
+                        l.screens.iter().position(|s| s.label == t).unwrap()
+                    });
+                    let on: Vec<LinePage> = all
+                        .iter()
+                        .filter(|p| screen.is_none_or(|s| s == p.screen))
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        covers(&on, &key),
+                        !quiet,
+                        "{w}: {key} ({mode:?}) on a page: quiet {quiet}"
+                    );
                 }
             }
         }
@@ -475,8 +563,10 @@ mod tests {
     fn every_mode_line_is_one_line_at_every_width_and_drops_nothing() {
         for km in [keymap(), users_keymap()] {
             let k = help_keys(&km, "alt");
+            let quiet = quiet(&k);
             for m in km.modes() {
                 let l = mode_line(&km, &k, m, 0);
+                let t = mode_topic(&km, m);
                 for w in WIDTHS {
                     let all = check(&l, w);
                     for (chord, actions) in km.mode(m).unwrap().iter() {
@@ -484,15 +574,109 @@ mod tests {
                             continue;
                         }
                         let key = crate::mode_key(chord);
-                        assert!(covers(&all, &key), "{m} at {w}: {key}");
+                        let q = quiet.contains(&(t.clone(), key.clone()));
+                        assert_eq!(covers(&all, &key), !q, "{m} at {w}: {key}");
                     }
                 }
             }
         }
     }
 
+    /// The vim user's arrows: `alt+shift+arrows` move as `alt+shift+h/j/k/l`
+    /// do, so the line shows the letters; the full help keeps both.
     #[test]
-    fn the_hold_line_opens_on_the_topics_and_steps_through_them() {
+    fn arrows_that_repeat_the_letters_are_left_to_the_full_help() {
+        for km in [keymap(), users_keymap()] {
+            let k = help_keys(&km, "alt");
+            let q = quiet(&k);
+            assert!(
+                q.contains(&("windows".into(), "alt+shift+left".into())),
+                "{q:?}"
+            );
+            let l = hold_line(&km, &k, 0);
+            for p in pages(&l, 200) {
+                assert!(!p.text().contains("alt+shift+arrows"), "{}", p.text());
+            }
+            // Still in the help, and alt+arrows (resize, no letters
+            // beside them) still on the line.
+            assert!(
+                k.help
+                    .rows()
+                    .iter()
+                    .any(|r| r.what.contains("alt+shift+left"))
+            );
+            assert!(
+                pages(&l, 200)
+                    .iter()
+                    .any(|p| p.text().contains("alt+arrows resize"))
+            );
+        }
+        // In a mode too: the user's `left` beside move's `h`.
+        let km = users_keymap();
+        let k = help_keys(&km, "alt");
+        let move_ = mode_topic(&km, "move");
+        assert!(quiet(&k).contains(&(move_, "left".into())));
+        let p = page(&mode_line(&km, &k, "move", 0), 200).unwrap();
+        assert!(
+            p.text().starts_with("move:  h/j/k/l move  "),
+            "{}",
+            p.text()
+        );
+        assert!(!p.text().contains("left"), "{}", p.text());
+    }
+
+    /// A word with no key is text with nothing to do with it: every entry
+    /// on every line names a key, but for a screen's label and the tail,
+    /// which is shown once.
+    #[test]
+    fn every_entry_on_a_line_is_a_key_to_press() {
+        for km in [keymap(), users_keymap()] {
+            let k = help_keys(&km, "alt");
+            let mut lines = vec![("hold".to_string(), hold_line(&km, &k, 0))];
+            for m in km.modes() {
+                lines.push((m.clone(), mode_line(&km, &k, m, 0)));
+            }
+            for (name, l) in &lines {
+                for w in [60, 80, 120, 200] {
+                    let all = pages(l, w);
+                    assert!(!all.is_empty());
+                    for p in &all {
+                        let text = p.text();
+                        assert!(width(&text) <= w, "{name} {w}: {text}");
+                        assert!(p.label.is_empty() || p.label.ends_with(':'), "{text}");
+                        assert!(p.line.dropped.is_empty(), "{name} {w}: {text}");
+                        for &i in &p.line.shown {
+                            let e = &p.entries[i];
+                            assert!(!e.key.is_empty(), "{name} {w}: {e:?} in {text}");
+                        }
+                        for t in &p.tail {
+                            assert!(!t.key.is_empty(), "{name} {w}: {t:?}");
+                            assert_eq!(text.matches(&t.text()).count(), 1, "{name} {w}: {text}");
+                        }
+                        // The tail is the step key (when paged) and the
+                        // tail entries, at the end, and nothing else.
+                        let tail = tail_hint(&p.tail).text();
+                        assert!(text.ends_with(&tail), "{name} {w}: {text}");
+                        assert_eq!(text.matches("alt+/ keys").count(), 1, "{name} {w}: {text}");
+                    }
+                }
+            }
+        }
+        // The overview's and the chooser's hints, too.
+        for searching in [false, true] {
+            for shown in [false, true] {
+                for (key, word) in crate::tables::overview_hint(searching, shown) {
+                    assert!(!key.is_empty(), "overview: {word}");
+                }
+            }
+        }
+        for (key, word) in crate::tables::chooser_hint() {
+            assert!(!key.is_empty(), "chooser: {word}");
+        }
+    }
+
+    #[test]
+    fn the_hold_line_opens_on_keys_and_steps_through_the_topics() {
         let km = keymap();
         let k = help_keys(&km, "alt");
         let l = hold_line(&km, &k, 0);
@@ -500,7 +684,8 @@ mod tests {
         assert_eq!(
             p.text(),
             "alt+m move  alt+r resize  alt+s service  alt+w workspaces  alt+o overview  \
-             windows  layout  workspaces  more  modes  alt+] next  alt+/ keys"
+             alt+h/j/k/l focus  alt+shift+h/j/k/l move  alt+arrows resize  \
+             alt+n/p next/previous  alt+f fullscreen  alt+] next  alt+/ keys"
         );
         let at = |step: isize, w: usize| page(&SheetLine { step, ..l.clone() }, w).unwrap();
         assert!(
@@ -508,13 +693,27 @@ mod tests {
                 .text()
                 .starts_with("windows:  alt+h/j/k/l focus  ")
         );
-        // Back from the topics is the last mode's last page.
+        // The first screen is the mode chords and the everyday keys at
+        // every width, as many as fit, never a bare word.
+        for w in WIDTHS {
+            let first: Vec<LinePage> = pages(&l, w).into_iter().filter(|p| p.screen == 0).collect();
+            assert!(first[0].text().starts_with("alt+m move"), "{w}");
+            let last = first.last().unwrap();
+            assert!(
+                last.line
+                    .shown
+                    .iter()
+                    .all(|&i| !last.entries[i].key.is_empty()),
+                "{w}"
+            );
+        }
+        // Back from the first screen is the last mode's last page.
         assert!(
             at(-1, 200).text().starts_with("alt+w workspaces:  "),
             "{}",
             at(-1, 200).text()
         );
-        // At 80 the topics and the windows keys take pages, each saying
+        // At 80 the first screen and the windows keys take pages, each saying
         // where it is, and the step key walks them in order.
         let all = pages(&l, 80);
         assert!(all[0].text().contains("... 1/"), "{}", all[0].text());

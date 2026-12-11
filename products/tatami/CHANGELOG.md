@@ -6,6 +6,21 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-11
+
+### Changed
+
+- The line shown while Alt is held only lists keys you can press. The bare
+  heading words (`windows`, `layout`, ...) are gone from the first screen; it
+  is the mode chords, the overview chord and, where there is room, the
+  everyday keys.
+- Arrow keys that repeat what `h/j/k/l` do are left off the line. The full
+  help (`alt+/`) and `tatami keys` still list them.
+
+### Fixed
+
+- The `more:` screen showed `alt+/ keys` twice.
+
 ## [3.1.0] - 2026-12-11
 
 ### Changed
