@@ -457,7 +457,9 @@ impl View<Msg> for EnvGridView {
         }
         self.ensure_loaded();
         if let Some((env, key)) = self.ws.borrow_mut().jump.take() {
-            self.col = EnvName::ALL.iter().position(|e| *e == env).unwrap_or(0);
+            if let Some(c) = EnvName::ALL.iter().position(|e| e.as_str() == env) {
+                self.col = c;
+            }
             if let Some(k) = key
                 && let Some(i) = self.keys.iter().position(|x| *x == k)
             {

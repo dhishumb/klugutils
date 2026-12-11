@@ -70,7 +70,7 @@ const fn own(keys: &'static str, what: &'static str, by: By) -> ShellKey {
 /// The shell's keys: the shared ones first, in `Common::ALL`'s order.
 pub const SHELL_KEYS: &[ShellKey] = &[
     shared("?", Common::Help, "", "help", Some("?")),
-    shared("1-9", Common::Number, "tab", "tab", None),
+    shared("1-7", Common::Number, "tab", "tab", None),
     shared("[, ]", Common::NextPrev, "tab", "tab", None),
     shared("q, ctrl+c", Common::Quit, "", "quit", Some("q")),
     own("h/j/k/l", "move; h goes back, l goes in", By::Nav),
@@ -91,10 +91,8 @@ pub struct Typed {
     pub on: &'static [&'static str],
 }
 
-/// The tabs with the projects tree beside them.
-const PROJECT_TABS: &[&str] = &["apps", "env", "run"];
-/// The tabs with the stories list beside them.
-const STORY_TABS: &[&str] = &["story", "agent"];
+/// The tabs with the projects list or tree beside them.
+const PROJECT_TABS: &[&str] = &["projects", "env"];
 
 const fn typed(keys: &'static str, what: &'static str, on: &'static [&'static str]) -> Typed {
     Typed { keys, what, on }
@@ -105,39 +103,57 @@ const fn typed(keys: &'static str, what: &'static str, on: &'static [&'static st
 pub const TYPED: &[Typed] = &[
     typed(
         "a",
-        "add a project (tree): browse to its repo, / filters, p types a path",
+        "add a project (list or tree): browse to its repo, / filters, p types a path",
         PROJECT_TABS,
     ),
     typed(
         "e",
-        "a project's alias (on a project row of the tree)",
+        "a project's alias (on the list, or a project row of the tree)",
         PROJECT_TABS,
     ),
-    typed("Enter", "edit the field under the cursor", &["apps"]),
+    typed("/", "filter the projects as you type", &["projects"]),
+    typed(
+        "Enter",
+        "edit an app's field (Apps, after Enter on an app)",
+        &["projects"],
+    ),
     typed("Enter", "edit the value under the cursor", &["env"]),
     typed(
         "a",
         "a new key (in the grid), blank in all four envs",
         &["env"],
     ),
-    typed("S", "set one key across apps", &["env"]),
-    typed("/", "filter the keys", &["env"]),
-    typed("/", "filter the log", &["run"]),
+    typed(
+        "S",
+        "set one key across apps (project face or master)",
+        &["env"],
+    ),
+    typed("/", "filter the keys (project face or master)", &["env"]),
+    typed("a", "a new run profile: its name, then its apps", &["run"]),
+    typed("e", "rename the run profile", &["run"]),
+    typed("/", "filter the running app's log", &["run"]),
+    typed("a", "add a story: its Jira key or issue URL", &["stories"]),
+    typed("n", "a new story: a key for it", &["stories"]),
+    typed(
+        "e",
+        "edit the story text in place (Esc saves; Work pane)",
+        &["stories"],
+    ),
     typed(
         "p",
-        "save the checked apps as a profile: its name",
-        &["run"],
+        "pick repos, or clone one by its git URL (Work pane)",
+        &["stories"],
     ),
-    typed("a", "add a story: its Jira key or issue URL", STORY_TABS),
-    typed("n", "a new story: a key for it", STORY_TABS),
-    typed("e", "edit the story text in place (Esc saves)", &["story"]),
-    typed("p", "pick repos, or clone one by its git URL", &["story"]),
     typed(
         "i, Enter",
-        "write to the agent; while picking up, the repos and answers",
-        &["agent"],
+        "write to the agent; while picking up, the repos and answers (Agent pane)",
+        &["stories"],
     ),
-    typed("e", "edit the plan in place (Esc saves)", &["agent"]),
+    typed(
+        "e",
+        "edit the plan in place (Esc saves; Agent pane)",
+        &["stories"],
+    ),
     typed("e, Enter", "edit a setting", &["settings"]),
     typed("/", "filter the list", &["browse"]),
     typed("p", "type a path", &["browse"]),

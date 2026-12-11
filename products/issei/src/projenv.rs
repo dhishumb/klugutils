@@ -267,6 +267,18 @@ pub struct MasterRow {
     pub used_by: Vec<String>,
 }
 
+/// One project's value of a master row (`master_env_projects`): what
+/// `issei master --detail` and the env tab's master face list under it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MasterValue {
+    pub env: String,
+    pub key: String,
+    /// The project's slug.
+    pub project: String,
+    pub value: String,
+    pub secret: bool,
+}
+
 /// A run / debug / test config of one app, as detection made it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunConfig {

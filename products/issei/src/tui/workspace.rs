@@ -20,9 +20,11 @@ pub struct Workspace {
     pub sel_app: usize,
     /// One line the views show at the bottom until the next action.
     pub notice: Option<String>,
-    /// A cell the Env view should move to on its next render (set by
-    /// Lint's Enter).
-    pub jump: Option<(crate::model::EnvName, Option<String>)>,
+    /// A cell the Env view should move to on its next render: the env
+    /// by its real name (`local`, `dit`, `xq1`; an unknown one keeps the
+    /// column) and the key. Set by lint's Enter, the master list's, and
+    /// the projects tab's env line (the env tab shows the project then).
+    pub jump: Option<(String, Option<String>)>,
     /// The launch engine; `None` in tests that never launch.
     pub engine: Option<crate::tui::engine::Engine>,
     /// The roots kludge has indexed, once the engine has asked

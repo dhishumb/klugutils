@@ -296,7 +296,7 @@ impl View<Msg> for StoryView {
         vec![
             ("s", "pick up: repos, questions, plan, agent"),
             ("p", "pick repos"),
-            ("w", "write the plan, show it in the Agent tab"),
+            ("w", "write the plan, show it in the Agent pane"),
             ("e", "edit the text here (Esc saves)"),
             ("r", "fetch again (asks before replacing your edits)"),
             ("b", "kludge's Git tab on a repo: make branches there"),
@@ -462,7 +462,10 @@ impl View<Msg> for StoryView {
         if story.repos.is_empty() {
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "none yet: s asks for them in the chat, p picks from a list",
+                    crate::tui::text::truncate(
+                        "none yet: s asks for them in the chat, p picks from a list",
+                        repo_inner.width as usize,
+                    ),
                     muted,
                 ))),
                 repo_inner,

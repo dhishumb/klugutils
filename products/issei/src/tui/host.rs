@@ -11,27 +11,28 @@ use crate::tui::{
     App, EventBus, RunOpts, Theme, TuiLogLayer, UiSender,
     msg::Msg,
     views::{
-        LINT, PROJECT_TABS, agent::AgentView, env_grid::EnvGridView, lint::LintView,
-        profiles::ProfilesView, project_detail::ProjectView, projects::ProjectsView, run::RunTab,
-        running::RunningView, settings::SettingsView, sidebar::ProjectTab, store::StoreView,
-        stories::StoryTab, story::StoryView,
+        SETTINGS, area_env::EnvArea, area_projects::ProjectsArea, area_run::RunArea,
+        area_stories::StoriesArea, settings::SettingsView, store::StoreView,
     },
     widgets::LogView,
     workspace::{Shared, Workspace},
 };
 
-/// The layout a start opens: the flag's (`--projects` / `--classic`),
-/// else the *layout* setting's (classic unless it says projects).
-pub fn layout_for(flag: Option<Layout>, cfg: &crate::config::Config) -> Layout {
-    flag.unwrap_or_else(|| cfg.layout_value())
-}
-
-/// Push the tabs of `layout` (a test builds the same app from it).
-pub fn push_layout(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>, layout: Layout) {
-    match layout {
-        Layout::Classic => push_tabs(app, ws, tx),
-        Layout::Projects => push_project_tabs(app, ws, tx),
+/// The one line a start logs when it was asked for a layout (the
+/// `--projects` / `--classic` flag, or the *layout* setting set to
+/// `projects`): the two old layouts are gone, there is one, and the ask
+/// is ignored. `None` when nothing asked.
+pub fn ignored_layout(flag: Option<Layout>, cfg: &crate::config::Config) -> Option<String> {
+    if let Some(l) = flag {
+        return Some(format!(
+            "--{} is ignored: issei has one layout (projects, run, env, stories)",
+            l.as_str()
+        ));
     }
+    (cfg.layout_value() == Layout::Projects).then(|| {
+        "the layout setting is ignored: issei has one layout (projects, run, env, stories)"
+            .to_string()
+    })
 }
 
 /// The signal that asked the TUI to stop (SIGHUP: the terminal went
@@ -228,8 +229,10 @@ pub fn run_tui(flag: Option<Layout>) -> anyhow::Result<()> {
         }
     }
     let mut app = App::new(bus, Theme::default());
-    let layout = layout_for(flag, &ws.borrow().cfg);
-    push_layout(&mut app, &ws, &tx, layout);
+    push_tabs(&mut app, &ws, &tx);
+    if let Some(line) = ignored_layout(flag, &ws.borrow().cfg) {
+        tracing::info!("{line}");
+    }
     tracing::info!(
         "issei {} — store {}",
         env!("CARGO_PKG_VERSION"),
@@ -313,74 +316,18 @@ pub fn run_tui(flag: Option<Layout>) -> anyhow::Result<()> {
     result
 }
 
-/// The nine tabs, in their order (a test builds the same app from it).
+/// The seven tabs, in their order (a test builds the same app from
+/// it): the four areas (`projects`, `run`, `env`, `stories`), a divider,
+/// then `settings`, `store` and `logs`.
 pub fn push_tabs(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>) {
-    // Project tabs carry the projects sidebar; the Apps tab is the one
-    // that handles project bookkeeping messages (see `views::sidebar`).
-    let project_tab = |inner: Box<dyn crate::tui::View<Msg>>, primary: bool| {
-        Box::new(ProjectTab::new(ws.clone(), tx.clone(), inner, primary))
-    };
-    app.push_view(project_tab(
-        Box::new(ProjectView::new(ws.clone(), tx.clone())),
-        true,
-    ));
-    app.push_view(project_tab(
-        Box::new(EnvGridView::new(ws.clone(), tx.clone())),
-        false,
-    ));
-    app.push_view(project_tab(
-        Box::new(RunTab::new(ws.clone(), tx.clone())),
-        false,
-    ));
-    // The stories sidebar around the story and the agent.
-    app.push_view(Box::new(StoryTab::new(
-        ws.clone(),
-        tx.clone(),
-        Box::new(StoryView::new(ws.clone(), tx.clone())),
-        true,
-    )));
-    app.push_view(Box::new(StoryTab::new(
-        ws.clone(),
-        tx.clone(),
-        Box::new(AgentView::new(ws.clone(), tx.clone())),
-        false,
-    )));
-    app.push_view(Box::new(LintView::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(ProjectsArea::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(RunArea::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(EnvArea::new(ws.clone(), tx.clone())));
+    app.push_view(Box::new(StoriesArea::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
     app.push_view(Box::new(LogView::new("logs")));
-    app.set_tab_dividers(&[PROJECT_TABS, LINT]);
-}
-
-/// The project-first layout's nine tabs: projects, profiles, running,
-/// then the story, agent, lint, settings, store and logs tabs exactly as
-/// the classic layout has them (the same views, at the same digits).
-/// Every engine job, message and view it uses is the classic one's;
-/// only the first three screens are its own.
-pub fn push_project_tabs(app: &mut App<Msg>, ws: &Shared, tx: &UiSender<Msg>) {
-    app.push_view(Box::new(ProjectsView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(ProfilesView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(RunningView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(StoryTab::new(
-        ws.clone(),
-        tx.clone(),
-        Box::new(StoryView::new(ws.clone(), tx.clone())),
-        true,
-    )));
-    app.push_view(Box::new(StoryTab::new(
-        ws.clone(),
-        tx.clone(),
-        Box::new(AgentView::new(ws.clone(), tx.clone())),
-        false,
-    )));
-    // Lint's Enter goes to the env cell: here the project page's env.
-    app.push_view(Box::new(
-        LintView::new(ws.clone(), tx.clone()).env_tab(crate::tui::views::PROJECTS),
-    ));
-    app.push_view(Box::new(SettingsView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(StoreView::new(ws.clone(), tx.clone())));
-    app.push_view(Box::new(LogView::new("logs")));
-    app.set_tab_dividers(&[crate::tui::views::STORY, LINT]);
+    app.set_tab_dividers(&[SETTINGS]);
 }
 
 /// An optional file log under the store (`logs/issei.log`), WARN and

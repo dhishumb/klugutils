@@ -1,9 +1,9 @@
-//! The project-first layout's running screen: every app of the run, of
+//! The running set (the run tab's bottom section): every app of the run, of
 //! whatever project (app, project, env, mode, port, state, uptime), the
 //! selected one's output under it, and a failed app's reason with its
 //! own last lines. The keys and the run state are the classic
 //! dashboard's ([`DashboardView`], embedded: it alone folds run events
-//! into the workspace in this layout, as in the classic Run tab): `x`
+//! into the workspace): `x`
 //! stops, `r` relaunches, `l` scrolls the log, `y` / `w` copy / save it.
 
 use crossterm::event::KeyEvent;
@@ -92,7 +92,7 @@ impl View<Msg> for RunningView {
             empty_hint(
                 f,
                 area,
-                "nothing running — Enter on an app in projects (1), or on a profile (2)",
+                "nothing running — Enter on a profile or an app in the run tab (2)",
                 theme,
             );
             return;

@@ -17,7 +17,7 @@
 //! Space turns every app on or off; on an app row Space turns that app
 //! on or off and `e` goes to its fields.
 //!
-//! One wrapper (the `primary`, the Apps tab) also owns the project
+//! One wrapper (the `primary`, the projects tab's) also owns the project
 //! bookkeeping messages: a finished scan opens the review, a confirmed
 //! delete runs, the crash-recovery answer restores. Every tab sees every
 //! message, so only one may act.

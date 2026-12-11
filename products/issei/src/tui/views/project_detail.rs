@@ -1,4 +1,4 @@
-//! Apps tab: the selected app's fields, the debugger ones in a group
+//! An app's fields (the projects page's Apps), the debugger ones in a group
 //! at the end. The projects tree on the left is what picks the project
 //! and the app; this tab is one list of fields: Enter edits or flips
 //! the one under the cursor, Space flips `enabled`.
@@ -211,7 +211,7 @@ impl Field {
 
 /// What onboarding recorded for the project, in two lines (and a blank
 /// one): its GitHub and gitops folder, then where its env comes from.
-fn onboarding_lines(
+pub(crate) fn onboarding_lines(
     ws: &crate::tui::workspace::Workspace,
     p: &crate::model::Project,
     theme: &Theme,
@@ -432,7 +432,7 @@ impl View<Msg> for ProjectView {
             if i == APP_FIELDS {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    "  debugger  (the Run tab's debug mode uses these; w there writes launch.json)",
+                    "  debugger  (the run tab's b debugs with these; w there writes launch.json)",
                     Style::default().fg(theme.muted),
                 )));
             }

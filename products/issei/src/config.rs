@@ -36,9 +36,10 @@ pub struct Config {
     pub gitops: GitopsConfig,
     /// The work half: Jira, git rules, the coding agent.
     pub work: WorkConfig,
-    /// Which layout the TUI opens in: `classic` (the default: the nine
-    /// tabs as they have always been) or `projects` (the project-first
-    /// layout). `issei --projects` / `--classic` override it for one run.
+    /// The old *layout* setting (`classic` / `projects`): kept so an
+    /// old value still reads and `settings get|set layout` still answer;
+    /// ignored now that the TUI has one layout (a start with
+    /// `projects` logs one line saying so).
     pub layout: String,
 }
 

@@ -7,6 +7,35 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [7.0.0] — 2026-12-10
+
+### Changed
+- **One layout, seven tabs:** `1 projects  2 run  3 env  4 stories │ 5 settings  6 store  7 logs`. The classic and the project-first layouts are both gone. `issei --classic`, `issei --projects` and the *layout* setting are accepted and change nothing; one log line says so. Digits `1`-`7` reach a tab from anywhere and no view takes a digit; `[` `]` step. The tab bar shortens its titles when a terminal is too narrow for them; every digit stays. Each of the four work tabs has a one-line legend under the tab bar that says where the keyboard is and lists its main keys, ending in `? all keys`.
+- **1 projects** shows the list (most recently used first, `/` filter, `a` add or onboard, `o` onboard, `e` alias, `d` remove, `r` rescan). The project's page has four sections:
+  - **Apps**: the classic app editor in place, Enter or `e`. `Space` turns an app on or off, `v` makes it a service or a task.
+  - **Debug setups**: each VS Code launch config and what it is folded into (`debug setup of web`, `imported as api`), or why it cannot run. Enter or `o` onboards again.
+  - **Gitops**: Enter or `r` reads it again.
+  - **Env**: a one-line summary. Enter opens the project in tab 3.
+- **2 run** has three sections; `Tab` moves between them.
+  - **Profiles**: `a` new, `e` rename, `d` delete; `Space` and `m` set and save the env and mode. The one-app profiles issei makes stay hidden.
+  - **The apps of the selected project**: `Space` cycles the project's real envs. Enter runs the app, `b` debugs it, `B` debugs it waiting for the editor, `t` runs its test command, `p` shows another project's apps, `w` writes the attach entries.
+  - **Running**: the running set.
+
+  Starting takes one key: there is no picker and no second Enter. Issei's own warnings (an `.env.local` beside the `.env`) appear as a line under the apps, and the app starts anyway.
+- **3 env** has two faces, switched with `m`:
+  - **project**: the env grid of earlier versions.
+  - **master**: every key × env across your onboarded projects, marked `common` / `differs` / `secret`, with the projects that use it. Enter lists each project's value; Enter on one opens that cell in the project face. `S` sets the key across apps.
+
+  Secrets are masked in both faces until `*`. Lint is a count in the legend and a list on `!`; Enter on a finding opens its cell.
+- **4 stories**: the stories list and a page with **Work** (the story) and **Agent** (the chat, plan and activity) panes; `Tab` switches between them.
+- The lint and agent tabs are gone; their views live in tabs 3 and 4. The classic run tab's picker (check apps, then Enter) is gone; the run tab's apps and profiles cover what it did. The order apps were checked in no longer sets a new profile's start order: a new profile's apps keep the picker's list order, and apps added later go last.
+
+### Added
+- `issei master --json --detail`: each row also carries `"schema": 1` and `"values": [{"project", "value"}]`, each project's value of that key in that env. A secret row's values are masked exactly as its `value` is, and there is no reveal flag. Without `--detail` the JSON is unchanged. In text mode, `--detail` lists each project's value under its row.
+
+### Fixed
+- CLAUDE.md's `projenv` row still named `MISSING_SECRETS` and `follow_missing_secrets`, which 6.1.0 removed.
+
 ## [6.1.0] — 2026-12-10
 
 ### Changed

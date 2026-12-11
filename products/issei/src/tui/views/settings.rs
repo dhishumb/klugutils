@@ -785,7 +785,7 @@ pub const FIELDS: &[Field] = &[
     Field {
         label: "layout",
         kind: Kind::Text,
-        help: "classic (the nine tabs) or projects (project-first); read at start; issei --projects / --classic for one run",
+        help: "ignored: the TUI has one layout; kept so an old value still reads",
         get: |c| c.layout_value().as_str().to_string(),
         set: |c, v| match crate::config::Layout::parse(v) {
             Some(l) => {
@@ -796,6 +796,11 @@ pub const FIELDS: &[Field] = &[
         },
     },
 ];
+
+/// The fields the Settings tab lists: every one but the last, *layout*,
+/// which the CLI still reads and writes (`settings get|set layout`) and
+/// nothing uses (the TUI has one layout).
+const SHOWN: usize = FIELDS.len() - 1;
 
 pub struct SettingsView {
     ws: Shared,
@@ -847,7 +852,7 @@ impl View<Msg> for SettingsView {
         f.render_widget(block, area);
         let mut lines: Vec<Line> = Vec::with_capacity(FIELDS.len() + 2 * GROUPS.len());
         let mut cursor_line = 0;
-        for (i, fld) in FIELDS.iter().enumerate() {
+        for (i, fld) in FIELDS.iter().enumerate().take(SHOWN) {
             if let Some(title) = group_at(i) {
                 if i > 0 {
                     lines.push(Line::from(""));
@@ -892,7 +897,7 @@ impl View<Msg> for SettingsView {
             return KeyOutcome::Pass;
         }
         if let Some(nv) = nav(&key) {
-            return match step(self.cursor, FIELDS.len(), nv) {
+            return match step(self.cursor, SHOWN, nv) {
                 Some(c) => {
                     self.cursor = c;
                     KeyOutcome::Consumed

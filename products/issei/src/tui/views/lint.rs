@@ -59,13 +59,6 @@ impl LintView {
         }
     }
 
-    /// Enter goes to tab `i` instead of the Env tab (the project-first
-    /// layout's projects screen, which opens the env there).
-    pub fn env_tab(mut self, i: usize) -> Self {
-        self.env_tab = i;
-        self
-    }
-
     fn run(&mut self) {
         let mut ws = self.ws.borrow_mut();
         match crate::lint::lint(&ws.db, &ws.projects) {
@@ -211,7 +204,14 @@ impl View<Msg> for LintView {
                     ws.select_app(ai);
                     ws.side.on_app = true;
                 }
-                ws.jump = Some((x.env.unwrap_or(crate::model::EnvName::Local), x.key.clone()));
+                ws.jump = Some((
+                    x.env
+                        .unwrap_or(crate::model::EnvName::Local)
+                        .as_str()
+                        .to_string(),
+                    x.key.clone(),
+                ));
+                ws.side.focus = false;
                 return KeyOutcome::Goto(self.env_tab);
             }
             _ => return KeyOutcome::Pass,

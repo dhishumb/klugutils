@@ -19,7 +19,7 @@ use issei::{
         EventBus, KeyOutcome, Theme, View,
         msg::Msg,
         views::{
-            draft_review::DraftReview, env_grid::EnvGridView, launch::LaunchView,
+            area_run::RunArea, draft_review::DraftReview, env_grid::EnvGridView,
             project_detail::ProjectView, settings::SettingsView, sidebar::ProjectTab,
             store::StoreView,
         },
@@ -613,14 +613,16 @@ fn the_store_tab_lists_the_master_env_with_secrets_masked() {
 }
 
 #[test]
-fn the_launch_view_shows_the_store_env_in_use() {
+fn the_run_tab_shows_the_store_env_in_use() {
     let w = world();
     onboarded(&w, false);
     let bus: EventBus<Msg> = EventBus::new();
-    let mut v = LaunchView::new(w.ws.clone(), bus.sender());
+    let mut v = RunArea::new(w.ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Tab)); // the Apps section
     v.on_key(code(KeyCode::Enter));
-    let text = picture("launch-view-store-env", &mut v, 180, 16);
-    assert!(text.contains("plan: 1 app(s), local (store) run"), "{text}");
+    let text = picture("run-tab-store-env", &mut v, 180, 30);
+    assert!(text.contains("pre-flight for "), "{text}");
+    assert!(text.contains("(local, run)"), "{text}");
     assert!(
         text.contains("env: local = dit with WIDGET_PORT, WIDGET_HOST local + 2 secrets"),
         "{text}"

@@ -53,25 +53,26 @@ Lint, settings, store and logs are global.
   `#` to mark one) are masked until you press `*`, while editing too. Re-sync when the sample changes. Lint for
   blanks, drift between envs or against the sample, and duplicate ports.
 - **Launch** any set of apps, from one project or several, with one
-  env in run, debug or test mode: the Run tab lists every project's
-  apps and Space checks an app or a whole project. Pre-flight checks
+  env in run, debug or test mode: in the run tab Enter on one of the
+  selected project's apps runs it, `b` debugs it, and Enter on a
+  profile starts its set. Pre-flight checks
   what issei itself needs first (ports, commands, folders, venvs); the
   app's values go to it as stored and the app says what it misses (a
   pre-flight warning is said, never a stop). Every service must open
   its port, every task must exit 0; if one fails, everything is torn
   down and your original `.env` files are put back. Every app gets a
   **run profile** of its own when it is added (named after the app, or
-  `project/app` when that name is taken): local, run mode, one row at
-  the top of the Run tab. A set you keep coming back to (db, then api,
-  then web, against qa) is a profile too: check the apps in the order
-  they should start (the number beside each check is its place), `p`
-  saves the set with its env and mode, Space loads it, Enter starts it,
+  `project/app` when that name is taken): local, run mode, what
+  `issei launch --profile <app>` uses; the run tab does not list them.
+  A set you keep coming back to (db, then api, then web, against qa) is
+  a profile too: `a` in the run tab's profiles names one and picks its
+  apps, `Space` / `m` set its env and mode, Enter starts it,
   `issei launch --profile checkout` from the shell. A profile starts
   its apps in its order, each one once the one before it is up (a
   service answers on its port, a task exited 0; a task that is still
   running after *task settle* — 15 s — or answers on its own port is
-  taken as a service and the next app starts, one line saying so). In the Run tab's log
-  pane `y` copies the shown log (`pbcopy`; the X11 clipboard on Linux) and `w` saves it to a file.
+  taken as a service and the next app starts, one line saying so). In the run tab's running
+  section `y` copies the shown log (`pbcopy`; the X11 clipboard on Linux) and `w` saves it to a file.
 - **Alias** a project (`e` in the projects list, or `issei alias`): the
   short name issei calls it in the list, in stories and on the CLI.
 - **Debug** with any editor. Apps start with inspector / debugpy listeners
@@ -81,14 +82,14 @@ Lint, settings, store and logs are global.
   that file. One launch can debug some apps and run the rest
   (`--debug-apps`), and `--debug-wait` holds a debugged app before its
   first line until a debugger attaches.
-- **Work a story** (tabs 4 and 5), in four steps you move through
+- **Work a story** (tab 4), in four steps you move through
   yourself. *Get the story*: with Jira set, the stories list shows
   your open Jira issues under the stored ones (Enter adds one, `f`
   asks Jira again); `a` adds one by Jira key or issue URL and
   fetches it (the story API or Jira, set in Settings), `n` writes one
   from scratch; `e` edits its text right there in the tab (Esc saves),
   and `r` fetches again, asking first when that would replace text you
-  changed. *Select the repos*: `s` opens the Agent tab's chat, which
+  changed. *Select the repos*: `s` opens the Agent pane's chat, which
   asks which of your projects the story touches; when a local model
   answers, it suggests some from the projects you have stored (Enter
   accepts, or type project names, directories or git URLs, one per
@@ -98,7 +99,7 @@ Lint, settings, store and logs are global.
   issei writes `.issei/<KEY>.md` in the first repo (the story, your
   notes and answers, the repo list, the rules, your coding standards
   and, when kludge has indexed the repo, the code that talks about the
-  same things) and shows it in the Agent tab, where `e` edits it in
+  same things) and shows it in the Agent pane, where `e` edits it in
   place. *Move to the agent*: the tab says `the agent has not started —
   press s to start`, and `s` starts it on the file as it is on disk.
   No git happens on the way: the agent works in the repos as they are.
@@ -117,11 +118,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v6.0.0             # optional: pin to the latest tagged release
+git checkout v7.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v6.0.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v7.0.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -138,74 +139,45 @@ Everything is done from inside, with one set of keys everywhere:
 | Keys | |
 |---|---|
 | `j` `k` or ↓ ↑ | move in any list, grid or pane |
-| `l` or → | go in: a project's apps, then the tab (the run tab's log is one more `l`); Enter goes straight into the tab |
-| `h` or ← | go back: to the list on the left, then fold the apps (`Tab` toggles list / tab too) |
+| `l` or →, Enter | go in: a project's page, a profile's apps, a story's page |
+| `h` or ←, Esc | go back: to the list on the left; Esc also closes a popup or cancels an edit |
 | `g` `G`, Home End, `J` `K`, PgUp PgDn | top, bottom, a page |
 | `a` `e` `d` `r` | add, edit (or alias), delete (always asks), refresh (rescan, re-sync, re-fetch, relaunch) |
-| Space, Enter | toggle, open / do |
-| Esc | back: closes a popup, cancels an edit, else returns to the list on the left |
-| `1`-`9`, `[` `]` | the tab with that number (from anywhere), previous / next tab |
+| Space, Enter | toggle (or cycle), open / do |
+| `Tab` | the next section of a tab (run: profiles, apps, running; stories: work, agent) |
+| `1`-`7`, `[` `]` | the tab with that number (from anywhere), previous / next tab |
 | `?` `q` | the current tab's keys (type to filter them), quit |
 
-The projects list on the left is a folded tree: `j` / `k` go project
-to project and the tabs follow, `l` on a project opens its apps (and
-`j` / `k` walk them, `h` folds them again), Enter moves the keyboard
-into the tab and `h` brings it back. Only the pane with the keyboard
-shows a selection bar. The letters act on the row under the cursor: on
-a project row `a` browses for a repo to add, `o` onboards it (library,
-env file, GitHub, gitops), `e` gives the project an alias, `d` removes it, `r`
-rescans (and reads its gitops again) and Space turns every app
-on or off;
-on an app row Space turns that app on or off and `e` goes to its
-fields.
+Seven tabs, the four you work in and then the three you look things up
+in: `1 projects  2 run  3 env  4 stories │ 5 settings  6 store  7 logs`.
+Under the tab bar each of the four has a one-line legend: where the
+keyboard is (`run › profiles │ apps of orders-api │ running (0)`) and
+its main keys, ending in `? all keys`. `issei --projects`, `issei
+--classic` and the *layout* setting of earlier versions are accepted
+and change nothing (one line in the log says so).
 
 | Tab | What |
 |---|---|
-| **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
-| **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals. For a project onboarded with gitops: its env from the store, editable in place, every key × `local` and each environment, secrets masked, `- needs value` where a secret has none, where each value came from; `r` reads gitops again (your edits kept), `t` takes gitops's value for one marked `gitops differs`. Mass edit, one environment at a time: `E` opens the one under the cursor in your editor (the *editor command* setting, as for debugging): `KEY=value` lines, each secret with no value an empty `KEY=` under `# missing secret`, a filled secret `********` while masked (keep it to keep the value); save and close applies only what you changed (a line taken out removes its value), one line says what; `I` merges a file into it, `S` sets one key in one environment across apps. The columns follow *gitops: env order* (`local, dit, xq1`, the rest, `prod`) |
-| **3 run** | a one-line legend, then env and mode on top (`Space` cycles them: the env through the checked projects' real envs, `local → dit → xq1 → prod` for a gitops project, and that env is what the launch uses; mode run / debug / test), your run profiles (`Space` or Enter loads one, `p` saves the checked set as one with its env by name, `d` deletes the one under the cursor; the one-app profiles issei makes are not listed here), then every project's apps (`Space` checks one or a whole project; a loaded profile numbers its apps in their start order, and a set you checked by hand, which starts all at once, has no numbers; a long app id ends in `…`); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
-| **4 story** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
-| **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
-| **6 lint** | hygiene findings across every project; Enter jumps to the cell |
-| **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
-| **8 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
-| **9 logs** | issei's own log |
+| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type; `a` adds a project, `o` onboards it (library, env file, GitHub, gitops), `e` aliases, `d` removes, `r` rescans (and reads its gitops again). `l` / Enter opens the project's page on the right, four sections: **Apps** (each app's kind, role, port, on / off and its debug setup; Enter or `e` opens its fields, the classic editor in place (run, debug, venv, env policy …), `Space` turns it on or off, `v` makes it a service or a task), **Debug setups** (its VS Code launch configs, read only: each one with what it is folded into, `debug setup of web`, `imported as api`, or why it cannot run; Enter or `o` onboards again to import one), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Env** (`4 keys · 1 secret · 0 missing for local`; Enter opens this project in tab 3) |
+| **2 run** | three sections, `Tab` moves between them. **Profiles** on top: your run profiles (the one-app profiles issei makes stay hidden), with the env and mode each starts in; Enter starts one (`b`: all debugged), `Space` cycles its env through its projects' real envs, `m` its mode (both saved with it), `a` new (a name, then its apps), `e` rename, `d` delete, `l` its apps (`a` adds, `d` removes one, Enter / `b` runs / debugs one alone), `w` writes its apps' attach entries. **Apps of the selected project** in the middle, with the env they start in in the title (`env [local] dit  xq1  prod`): `Space` cycles the project's real envs, Enter runs the app, `b` debugs it (*break*: it starts under its debugger), `B` debugs it waiting for your editor to attach, `t` runs its test command, `p` shows another project's apps, `w` writes its attach entry. One key starts it: no picker and no second Enter; Issei's own warnings (an `.env.local` beside the `.env`) are a line under the apps, said as it starts. **Running** at the bottom: every app of the run, of whatever project (app, project, env, mode, port, state, uptime), the selected app's output under it; `x` stops, `r` relaunches, `l` scrolls the log, `y` / `w` copy / save it |
+| **3 env** | two faces, `m` switches them. **project**: the selected project's env, the grid of earlier versions (the project list on its left): for a project onboarded with gitops its env from the store, editable in place, every key × `local` and each environment, secrets masked, `- needs value` where a secret has none, where each value came from; `r` reads gitops again (your edits kept), `t` takes gitops's value for one marked `gitops differs`; `E` opens the env under the cursor in your editor (the *editor command* setting): `KEY=value` lines, each secret with no value an empty `KEY=` under `# missing secret`, a filled secret `********` while masked (keep it to keep the value); save and close applies only what you changed (a line taken out removes its value), one line says what; `I` merges a file into it, `S` sets one key in one environment across apps, `#` marks a secret, `*` reveals. A classic project's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor. The columns follow *gitops: env order* (`local, dit, xq1`, the rest, `prod`). **master**: every key across your onboarded projects × env, each one `common` (the value shown) or `differs` (`≠ 2 values`), `secret` where it is one, and the projects that use it; Enter lists each project's value of the key, Enter on one opens that cell in the project face; `h` / `l` pick the env column, `S` sets the key in that env across apps, `/` filters, `r` rebuilds the list. Secrets are masked in both faces until `*`. **Lint**: the legend counts the hygiene findings across every project (`lint 17 (8 err)`); `!` shows them in a list, Enter on one opens its cell, `!` again goes back |
+| **4 stories** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's page on the right with two panes, `Tab` switches them. **Work**: the story's text, your notes, state and repos; `s` picks it up (the Agent pane asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent pane, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done. **Agent**: the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
+| **5 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the stories tab |
+| **6 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
+| **7 logs** | issei's own log |
 
-### The project-first layout (opt-in)
-
-`issei --projects` opens the TUI with three screens in place of apps /
-env / run: **1 projects**, **2 profiles**, **3 running (N)**; tabs 4-9
-are the same story, agent, lint, settings, store and logs. To make it
-the one issei opens with: `issei settings set layout projects` (or the
-*layout* row at the end of Settings); `issei --classic` opens the
-classic tabs for one run whatever the setting says, and plain `issei`
-with the setting at its default (`classic`) is exactly as before.
-Everything behind the screens is the classic one: the same plan,
-pre-flight and start, the same profiles, the same env view.
-
-| Screen | What |
-|---|---|
-| **1 projects** | your projects on the left, most recently used first (this session, then by their last launch), `▶` on a running one; `/` filters as you type. `l` / Enter opens the project's page on the right: the **env** it runs in at the top (Space cycles it: `local, dit, xq1, prod` for a gitops project, in the *gitops: env order*), then **Apps** (name, kind, port, state, `[task]` on a task; Enter runs one, `b` debugs it, `b` for *break*: it starts under its debugger, `B` debugs it waiting for your editor to attach; `v` makes it a service or a task), **Env** (`42 keys · 6 secrets · 3 missing for xq1`; Enter opens the env view right there, `h` / Esc back), **Gitops** (where its envs are read from, which envs, when they were last read; Enter or `r` reads them again) and **Configs** (its VS Code launch configs: the imported ones with their app, the others with `o` to import). A pre-flight error (a Python app with no venv, say) is listed under Apps and nothing starts; warnings start on a second Enter. On the list, `a` adds a project, `o` onboards it, `e` aliases, `d` removes, `r` rescans |
-| **2 profiles** | your run profiles on the left; the selected one's apps (of any project, in start order) on the right with the env they start in (Space cycles it). Enter on a profile starts them all (`b`: all debugged); Enter / `b` on one app runs / debugs it alone. `a` new profile (a name, then its apps), `e` rename, `d` delete; on its apps `a` adds, `d` removes one. The same profiles as the classic Run tab and `issei launch --profile` |
-| **3 running** | every app of the run, of whatever project: app, project, env, mode, port, state, uptime; the selected app's output under it; `x` stops, `r` relaunches, `l` scrolls the log, `y` / `w` copy / save it |
-
-One row per thing you run: when an app found in the folder and an app
-imported from a launch config run the same program (same folder, and
-the same command, or the config's `program` / `module` / the target
-it hands `uvicorn` named in the folder app's command), the page shows
-them as one row, `folder + launch.json: <config>`: Enter runs the
-folder's command, `b` debugs as the launch config does. Anything it
-cannot tell apart stays two rows, `from folder` and `from launch.json:
-<config>`. The store is not changed; the classic tabs list both.
+One row per thing you run: an app found in the folder and the launch
+config that runs the same program are one app (6.0.0); the config is
+listed under the project page's *Debug setups* as that app's debug
+setup, and `b` on the app debugs as the config does.
 
 When an app fails while starting, its last lines (a traceback, a
-compiler error) are shown verbatim under issei's one-line reason, on
-the running screen and on the classic Run tab, with the app's own
-secret values masked.
+compiler error) are shown verbatim under issei's one-line reason in the
+run tab's running section, with the app's own secret values masked.
 
 `?` shows the keys of the current tab in the layout every klugutils
 product shares: **Type** (what you can type into from here, and the key
-that opens it), **Shared keys** (`?`, `1`-`9`, `[` `]`, `q`), then
+that opens it), **Shared keys** (`?`, `1`-`7`, `[` `]`, `q`), then
 **Issei keys** (this tab's, then the ones every tab has). Type to
 filter it (every word must match), Backspace edits, Esc clears the
 filter and then closes; the arrows and PgUp / PgDn scroll it when it
@@ -499,6 +471,7 @@ issei env relax --all --dry-run   # keys a store from before 5.0.0 made secret o
 issei env show widget-api --env xq1 --json   # the store env as the tab shows it; each row has its origin
 issei dbenv widget-api --env local   # what a launch would write, secrets masked
 issei master --env dit          # every key across onboarded projects: common or differing
+issei master --json --detail    # each row with "schema": 1 and "values": [{"project", "value"}] (masked as the row's value is)
 issei launch widget-api --db-env pac  # run against pac's values
 ```
 
@@ -506,7 +479,12 @@ The **master list** (`issei master`, the store tab's `master_env`) is
 every key of every onboarded project per environment (`*` for the
 secrets of a project with neither `local` nor `dit`),
 which projects have it and whether their values agree; it is kept up to
-date on every onboard and refresh, for filling env on the fly later.
+date on every onboard and refresh. The env tab's master face (`3`, then
+`m`) shows it, with each project's value one Enter away.
+`issei master --json` keeps its fields (`env`, `key`, `value`,
+`common`, `secret`, `projects`, `used_by`); `--detail` adds `"schema":
+1` and `"values"`, each project's value, masked when the row is secret
+exactly as the row's `value` is (there is no reveal flag for it).
 The run / debug configs issei detects are copied into the store with
 the env (`run_configs`), for the run / debug profiles that come next.
 
@@ -550,7 +528,7 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
   stays closed` and exits non-zero; it never makes a key it cannot keep,
   and there is no key file. The recovery key (`db-key.age`) works as on
   macOS.
-- **`y` on the Run tab** copies through the X11 clipboard (arboard); the
+- **`y` on the run tab** copies through the X11 clipboard (arboard); the
   copy stays pasteable while issei runs, or after it once a clipboard
   manager (Pluck) has taken it.
 - **`lsof`** is needed for debug mode (it sees a debugger's port
@@ -574,7 +552,7 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
    file kept line for line, the store's keys written over matching keys
    and added when missing) or `project-wins` (the repo's non-blank keys
    stay as they are, the store fills the missing and blank ones). Set it
-   per app (Apps tab, `issei app set … --env-policy`), as the *env
+   per app (the app's fields on the projects page, `issei app set … --env-policy`), as the *env
    policy* setting for every app without one, or for one launch with
    `launch --env-policy`; the flag wins over the app's, the app's over
    the setting. Under the merge policies the process env is the merged
@@ -589,7 +567,7 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
    `.venv`, so a uv workspace whose root sits above the project's is
    found; `UV_PROJECT_ENVIRONMENT` in issei's environment, relative to
    that directory or absolute, wins as it does for uv), or the one its
-   *venv* setting names (Apps tab; `issei app set <project> <app>
+   *venv* setting names (the app's fields; `issei app set <project> <app>
    --venv <path>|off|auto`; `[tool.issei] venv = "<path>"` or `false`
    in `pyproject.toml`), the way `source bin/activate` would:
    `VIRTUAL_ENV`, its `bin` first on `PATH`, no `PYTHONHOME`, for every
@@ -603,7 +581,7 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
    never syncs first: issei adds `--no-sync` (the venv is used as it
    is; a sync against a private index is yours to run).
 3. Services are probed on their port; tasks must exit 0. When everything
-   is up, the Run tab says *all up*. A profile's apps start in the
+   is up, the run tab says *all up*. A profile's apps start in the
    profile's order, each once the one before it is up (or, a task, has
    exited 0); any other set starts together. A task a profile waits for
    that answers on its own port, waits for its debugger
@@ -616,10 +594,10 @@ Since 3.4.0, issei runs on Linux (checked on Arch with X11 and dwm):
    `server.py` is a task unless its run command serves (uvicorn,
    gunicorn, hypercorn, daphne, granian, `http.server`, `runserver`,
    `flask run`, a `{port}`) or `[tool.issei] port_key` is set.
-4. The first failure, a `q`, or `x` in the Run tab sends SIGTERM to every
+4. The first failure, a `q`, or `x` in the run tab sends SIGTERM to every
    group, SIGKILL after the grace period, then restores the `.env` files.
 
-Commands are detected per app kind and editable on the Apps tab (debugger
+Commands are detected per app kind and editable in the app's fields on the projects page (debugger
 commands on the Debug tab).
 Placeholders: `{port}`, `{debug_port}`, `{env}`, `{app_dir}`, `{root}`,
 `{target_dir}`. A leading `KEY=value` token sets an environment variable,
@@ -643,7 +621,7 @@ pre-flight error, never a run without the debugger. `--debug-apps a,b`
 debugs those apps and runs the rest in one launch; `--debug-wait`
 holds a debugged app before its first line until a debugger attaches
 (debugpy `--wait-for-client`, node `--inspect-brk`). A debugged app's
-debugger is reported once it listens (the Run tab's line, the
+debugger is reported once it listens (the run tab's line, the
 `debug_ready` event), found without ever connecting to it.
 
 Entries are named `issei: <app> (<env>)` plus a compound `issei: all
@@ -667,7 +645,7 @@ require("dap.ext.vscode").load_launchjs(nil, {
 **VS Code.** Once a debugged app's debugger listens, issei has the
 configuration VS Code attaches with, with absolute paths so it works
 pasted anywhere (`.vscode/launch.json`'s `"configurations"`, your user
-settings' `"launch"`): `C` on the running screen copies every listening
+settings' `"launch"`): `C` in the run tab's running section copies every listening
 app's, the running log shows each one's on a line, `issei launch
 --mode debug` prints it under the debugger line, and `issei debug
 attach-config <slug> [app] [--json]` prints it while the run is up.
@@ -684,7 +662,7 @@ without `-c` and anything else are terminal ones); set it `true` or
 `false` and that wins, `auto` unsets it (`issei settings set
 editor-is-a-terminal-app auto`). Pluck reads the same answer to choose
 between a pane and a detached GUI editor. `B` on
-an app row of the project-first layout debugs it waiting for you to
+an app of the run tab debugs it waiting for you to
 attach first (`--debug-wait`), so an early breakpoint is not run past.
 debugpy takes one client: a second editor attaching is told the app is
 already being debugged.
@@ -740,7 +718,7 @@ first. It needs Jira itself (a key alone also goes through the story
 API); exit 3 means no Jira URL / token or Jira refused it.
 
 **Your Jira in the stories list.** With *jira url* and *jira token*
-set, the stories list (tabs 4 and 5) shows, under the stored stories,
+set, the stories list (tab 4) shows, under the stored stories,
 *your Jira*: the issues assigned to you that are not done
 (`story find @me`), newest updated first, minus the ones already
 stored, each with its status. It is asked in the background the first
@@ -751,7 +729,7 @@ the story API set nothing is asked and the group does not show; a
 refused token or any other failure is one dim line in the group.
 
 **Picking a story up.** `s` on the story (or the moment a fetched
-story lands) opens the Agent tab with the chat ready, and the steps
+story lands) opens the Agent pane with the chat ready, and the steps
 follow one at a time; the chat's title says which of four it is on.
 
 1. *Repos.* When a local model server answers, issei sends it the
@@ -768,14 +746,14 @@ follow one at a time; the chat's title says which of four it is on.
 2. *Four questions*, all required (an empty answer asks again): done
    when, where, do not touch, verify with. They are the questions a
    reviewer asks, and the answers head the plan file's Plan section.
-3. *The plan* is written and shown in the Agent tab's plan pane; `e`
+3. *The plan* is written and shown in the Agent pane's plan pane; `e`
    edits it there (Esc saves), `l` / `h` move between chat and plan.
 4. *The agent* waits: `the agent has not started — press s to start`.
    `s` starts it on the plan as it is on disk.
 
 No git is involved: issei never fetches, checks out or makes a branch,
 and a directory that is not a git repo is fine. When the story is ready
-to test, `b` on the story tab opens kludge's Git tab (`kludge --tab g`)
+to test, `b` on the stories tab opens kludge's Git tab (`kludge --tab g`)
 in the story's repo, asking which one when there are several, and the
 branch is made there; without kludge on `PATH` issei says so.
 
@@ -784,8 +762,8 @@ branch is made there; without kludge on `PATH` issei says so.
 notes from the chat, the repos, the rules, your *coding standards*,
 related code from kludge's index when there is one, and a **Plan**
 section headed by your answers to the planning questions. `w` on the
-story tab writes it (asking before it rewrites one; n shows it as it
-is) and shows it in the Agent tab, so you can lay out the steps
+stories tab writes it (asking before it rewrites one; n shows it as it
+is) and shows it in the Agent pane, so you can lay out the steps
 yourself before anything runs; `s` hands the agent the file as it is on
 disk, telling it to propose a plan in that section and wait for a yes
 when you left it empty, or to follow yours when you did not. The
@@ -869,7 +847,7 @@ installer refuses there: check out klugutils tag `last-migrate`, run
 | `issei.db` | the store: settings, projects, apps, env values, run profiles, run history, stories, their repos, agent transcripts |
 | `launch/<project>.json` | the last generated attach configs |
 | `logs/issei.log` | the tool's own log (`ISSEI_LOG=debug` for more) |
-| `logs/saved/` | app logs you saved with `w` on the Run tab (never swept) |
+| `logs/saved/` | app logs you saved with `w` in the run tab (never swept) |
 
 The *store* tab (`8`) shows every table in `issei.db` with its rows,
 secrets masked. The store is a 0600 file in a 0700 directory and prod

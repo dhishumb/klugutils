@@ -174,7 +174,7 @@ impl Db {
 
     /// When each project was last launched on its own (`runs` of one
     /// project; a launch spanning projects records none): project id →
-    /// `started_at`. Read only, for the project-first layout's order.
+    /// `started_at`. Read only, for the projects list's order.
     pub fn last_launched(&self) -> anyhow::Result<std::collections::HashMap<i64, String>> {
         let mut st = self.conn.prepare(
             "SELECT project_id, MAX(started_at) FROM runs

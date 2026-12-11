@@ -3,8 +3,9 @@
 //! (its pty master closed: the kernel's SIGHUP, then EIO), and a
 //! terminal lost that is not the controlling one (no SIGHUP at all: on
 //! macOS only a `poll` that asks for input sees the hang-up). Every case
-//! is a real `issei --projects` on a pty of its own, a run started from
-//! the profiles screen by keys, then the signal: the app's process is
+//! is a real `issei --projects` (the flag accepted and ignored: one
+//! layout) on a pty of its own, a run started from the run tab's
+//! profiles by keys, then the signal: the app's process is
 //! gone, its port closed, the `.env` back byte for byte with no backup
 //! left, the run journalled as ended, issei exited 0.
 
@@ -262,9 +263,9 @@ fn torn_down_by(end: End) {
 
     let controlling = !matches!(end, End::UncontrolledTerminalLost);
     let mut tui = Tui::start(&home, controlling);
-    until("the projects screen", 30, || tui.drew("profiles"));
+    until("the projects screen", 30, || tui.drew("projects ("));
     tui.keys("2");
-    until("the profiles screen", 10, || tui.drew("aaa svc"));
+    until("the run tab's profiles", 10, || tui.drew("aaa svc"));
     tui.keys("\r");
     until("the app up", 30, || port_open(port));
     assert_ne!(std::fs::read(&env).unwrap(), ORIGINAL, "the run's .env");

@@ -12,8 +12,8 @@ use crate::{
     gitops::{Read, input::RepoRef},
     model::{DebugKind, Mode},
     projenv::{
-        ALL_ENVS, EnvDiff, EnvFile, GithubSource, MasterRow, Onboarding, ProjectEnv, RefreshCounts,
-        RunConfig, StoredVar,
+        ALL_ENVS, EnvDiff, EnvFile, GithubSource, MasterRow, MasterValue, Onboarding, ProjectEnv,
+        RefreshCounts, RunConfig, StoredVar,
     },
 };
 
@@ -702,6 +702,27 @@ impl Db {
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .collect(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Each project's value under the master list (one environment or
+    /// all), by environment, key, then project: the rows
+    /// [`Db::rebuild_master`] wrote beside each master row. Read only.
+    pub fn master_env_values(&self, env: Option<&str>) -> anyhow::Result<Vec<MasterValue>> {
+        let mut st = self.conn.prepare(
+            "SELECT m.env, m.key, p.slug, m.value, m.secret
+             FROM master_env_projects m JOIN projects p ON p.id = m.project_id
+             WHERE ?1 IS NULL OR m.env = ?1 ORDER BY m.env = '*', m.env, m.key, p.slug",
+        )?;
+        let rows = st.query_map([env], |r| {
+            Ok(MasterValue {
+                env: r.get(0)?,
+                key: r.get(1)?,
+                project: r.get(2)?,
+                value: r.get(3)?,
+                secret: r.get::<_, i64>(4)? != 0,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

@@ -600,9 +600,66 @@ fn the_cli_onboards_refreshes_and_shows_without_printing_a_secret() {
         auth["used_by"],
         serde_json::json!(["gadget-web", "widget-api"])
     );
+    // The shape is unchanged without `--detail`: these seven fields.
+    let fields = |r: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        r.as_object().unwrap().keys().cloned().collect()
+    };
+    let plain: std::collections::BTreeSet<String> = [
+        "env", "key", "value", "common", "secret", "projects", "used_by",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert!(rows.iter().all(|r| fields(r) == plain), "{out}");
     let out = run(&["master", "--env", "dit"]);
     assert!(out.starts_with("ENV  KEY"), "{out}");
     assert!(out.contains("SHARED_TIMEOUT_MS"), "{out}");
+
+    // `--detail`: the same rows, each with `schema` 1 and each
+    // project's value; a secret row's values masked as its value is.
+    let out = run(&["master", "--json", "--detail"]);
+    let detail: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(detail.len(), rows.len());
+    let mut with = plain.clone();
+    with.extend(["schema".to_string(), "values".to_string()]);
+    for (d, r) in detail.iter().zip(&rows) {
+        assert_eq!(fields(d), with, "{d}");
+        assert_eq!(d["schema"], 1);
+        for f in &plain {
+            assert_eq!(d[f], r[f], "{f}");
+        }
+        let values = d["values"].as_array().unwrap();
+        assert_eq!(values.len() as u64, d["projects"].as_u64().unwrap(), "{d}");
+        let projects: Vec<&str> = values
+            .iter()
+            .map(|v| v["project"].as_str().unwrap())
+            .collect();
+        let used_by: Vec<&str> = d["used_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(projects, used_by, "{d}");
+        if d["secret"] == true {
+            assert!(values.iter().all(|v| v["value"] == "********"), "{d}");
+        }
+    }
+    let timeout: Vec<&serde_json::Value> = detail
+        .iter()
+        .filter(|r| r["env"] == "dit" && r["key"] == "SHARED_TIMEOUT_MS")
+        .collect();
+    assert_eq!(timeout[0]["common"], false);
+    assert_eq!(
+        timeout[0]["values"],
+        serde_json::json!([
+            {"project": "gadget-web", "value": "3000"},
+            {"project": "widget-api", "value": "5000"}
+        ])
+    );
+    let out = run(&["master", "--env", "dit", "--detail"]);
+    assert!(out.contains("    gadget-web: 3000\n"), "{out}");
+    assert!(out.contains("    widget-api: 5000\n"), "{out}");
 
     let out = run(&["dbenv", "widget-api"]);
     assert!(

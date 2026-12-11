@@ -710,7 +710,7 @@ impl View<Msg> for StoreEnvView {
             return;
         };
         if let Some((env, key)) = self.ws.borrow_mut().jump.take() {
-            if let Some(c) = g.col(env.as_str()) {
+            if let Some(c) = g.col(&env) {
                 self.col = c;
             }
             if let Some(r) = key.and_then(|k| g.row(&k)) {

@@ -707,6 +707,12 @@ impl<M: Send + 'static> App<M> {
         self.views.len()
     }
 
+    /// How many popups are open, help included (issei addition: a test
+    /// tells an overlay-free state from one with a popup).
+    pub fn overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
     fn status_hints(&self) -> Vec<(&'static str, &'static str)> {
         let Some(v) = self.focused() else {
             return keys::status().collect();
@@ -718,16 +724,32 @@ impl<M: Send + 'static> App<M> {
         hints
     }
 
-    fn tab_bar(&self) -> Line<'static> {
+    /// The tab bar at `width` columns. issei addition: when the spaced
+    /// bar would not fit, the gaps between tabs and around a divider go
+    /// (every digit and title stays).
+    fn tab_bar(&self, width: u16) -> Line<'static> {
         let t = &self.theme;
+        let title = format!(" {} ", self.title);
+        let full: usize = crate::tui::text::width(&title)
+            + self
+                .views
+                .iter()
+                .enumerate()
+                .map(|(n, v)| {
+                    let div = if self.tab_dividers.contains(&n) { 3 } else { 0 };
+                    div + 1 + crate::tui::text::width(&format!(" {} {} ", n + 1, v.title()))
+                })
+                .sum::<usize>();
+        let compact = full > width as usize;
         let mut spans = vec![Span::styled(
-            format!(" {} ", self.title),
+            title,
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         )];
         for (n, v) in self.views.iter().enumerate() {
             let i = n;
             if self.tab_dividers.contains(&n) {
-                spans.push(Span::styled("  │", Style::default().fg(t.muted)));
+                let div = if compact { "│" } else { "  │" };
+                spans.push(Span::styled(div, Style::default().fg(t.muted)));
             }
             let label = format!(" {} {} ", n + 1, v.title());
             let style = if i == self.active {
@@ -738,7 +760,9 @@ impl<M: Send + 'static> App<M> {
             } else {
                 Style::default().fg(t.muted)
             };
-            spans.push(Span::raw(" "));
+            if !compact {
+                spans.push(Span::raw(" "));
+            }
             spans.push(Span::styled(label, style));
         }
         Line::from(spans)
@@ -759,7 +783,7 @@ impl<M: Send + 'static> App<M> {
             Constraint::Length(1),
         ])
         .areas(area);
-        f.render_widget(Paragraph::new(self.tab_bar()), top);
+        f.render_widget(Paragraph::new(self.tab_bar(top.width)), top);
         if let Some(v) = self.views.get_mut(self.active) {
             v.render(f, body, &theme);
         }
@@ -1275,12 +1299,17 @@ mod tests {
         assert_eq!(app.active(), 4);
         app.handle(key('0'));
         assert_eq!(app.active(), 4, "0 and backtick do nothing");
-        let bar = format!("{}", app.tab_bar());
+        let bar = format!("{}", app.tab_bar(80));
         assert!(
             bar.contains(" 1 a ") && bar.contains(" 3 c ") && bar.contains(" 5 s "),
             "{bar}"
         );
         assert_eq!(bar.matches('│').count(), 2, "{bar}");
+        assert!(bar.contains("  │  3 c "), "spaced when it fits: {bar}");
+        // issei addition: too narrow for the spaced bar, the gaps go and
+        // every digit and title stays.
+        let narrow = format!("{}", app.tab_bar(30));
+        assert_eq!(narrow, " issei  1 a  2 b │ 3 c  4 d │ 5 s ", "{narrow}");
     }
 
     #[test]

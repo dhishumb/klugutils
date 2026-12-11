@@ -1,4 +1,4 @@
-//! What the project-first layout's Apps section lists for a project:
+//! What the run tab's Apps section lists for a project:
 //! one row per thing the owner runs.
 //!
 //! A project can hold an app detection found in its folder and an app

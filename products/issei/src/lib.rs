@@ -13,7 +13,7 @@
 //! - `storeenv`: that env as the Env tab and `issei env` see and edit it
 //!   (origins, placeholders, the edits).
 //! - `launch`: plan, pre-flight, orchestrator (all-or-nothing).
-//! - `runnables`: what the project-first layout lists as a project's
+//! - `runnables`: what the run tab lists as a project's
 //!   apps (a folder app and the launch config that runs the same
 //!   program as one row).
 //! - `debug`: `.vscode/launch.json` attach configs and the editor hook.

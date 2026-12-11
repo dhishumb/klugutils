@@ -749,37 +749,36 @@ fn assert_copied_on_x11(notice: &str, n: usize, want: &str) {
     }
 }
 
+/// The run tab's Apps section: one key checks and starts (no second
+/// Enter); Space cycles the env; digits stay the tab keys.
 #[test]
-fn launch_view_preflights_a_plan() {
-    use issei::tui::views::launch::LaunchView;
+fn the_run_tab_preflights_and_starts_with_one_key() {
+    use issei::tui::views::area_run::RunArea;
     let (_d, ws) = workspace();
     let bus: EventBus<Msg> = EventBus::new();
-    let mut v = LaunchView::new(ws.clone(), bus.sender());
-    let text = frame(&mut v, 120, 20);
-    assert!(text.contains("[x] web"), "{text}");
-    // Pre-flight: `npm` may or may not exist on this machine; either way a
-    // plan line appears.
+    let mut v = RunArea::new(ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Tab)); // the Apps section
+    let text = frame(&mut v, 120, 30);
+    assert!(text.contains("apps of node-single"), "{text}");
+    assert!(text.contains("web"), "{text}");
+    // Enter: the plan is built and checked at once. `npm` may or may
+    // not be on this machine: either it is refused (an error, said) or
+    // it starts, which with no engine in tests says so.
     v.on_key(code(KeyCode::Enter));
-    let text = frame(&mut v, 120, 20);
-    assert!(text.contains("plan: 1 app(s), local run"), "{text}");
-    // No engine in tests: starting reports that rather than panicking.
-    v.on_key(key('!'));
+    let plan = v.checked_plan().expect("a checked plan");
+    assert_eq!(plan.apps.len(), 1);
     let n = ws.borrow().notice.clone().unwrap_or_default();
-    assert!(
-        n.contains("engine") || n.contains("pre-flight has errors"),
-        "{n}"
-    );
-    // The env and mode rows sit on top: Space cycles them; digits
-    // stay the tab keys.
-    v.on_key(key('g'));
+    assert!(n.contains("engine") || n.contains("is not started"), "{n}");
+    // Space: the next env (a project without gitops: local, dev, qa,
+    // prod); digits are never taken.
     v.on_key(key(' '));
     v.on_key(key(' '));
-    v.on_key(key('j'));
-    v.on_key(code(KeyCode::Enter));
     assert!(matches!(v.on_key(key('3')), KeyOutcome::Pass));
-    let text = frame(&mut v, 120, 20);
-    assert!(text.contains("env   qa"), "{text}");
-    assert!(text.contains("mode  debug"), "{text}");
+    let text = frame(&mut v, 120, 30);
+    assert!(text.contains("[qa]"), "{text}");
+    // b: the same app, debugged.
+    v.on_key(key('b'));
+    assert_eq!(v.checked_plan().unwrap().mode, issei::model::Mode::Debug);
 }
 
 mod browse {
@@ -963,7 +962,7 @@ mod layout {
     use super::*;
     use issei::tui::{
         msg::ConfirmId,
-        views::{project_detail::ProjectView, run::RunTab, sidebar::ProjectTab},
+        views::{area_run::RunArea, project_detail::ProjectView, sidebar::ProjectTab},
     };
 
     /// node-single plus rust-ws onboarded; the Apps tab wrapped as the
@@ -1134,82 +1133,46 @@ mod layout {
         assert!(matches!(tab.on_key(key('a')), KeyOutcome::Overlay(_)));
     }
 
+    /// A profile across two projects is one plan, the ids prefixed by
+    /// project, in the profile's order (the old picker's set across
+    /// projects is a profile now).
     #[test]
-    fn launch_picker_checks_apps_across_projects_into_one_plan() {
-        use issei::tui::views::launch::LaunchView;
+    fn a_profile_across_projects_is_one_plan_in_its_order() {
         let (_d, ws, bus, _tab) = two_projects();
-        let mut v = LaunchView::new(ws.clone(), bus.sender());
-        let text = frame(&mut v, 120, 24);
-        // Every project is listed; only the selected one starts checked.
-        assert!(text.contains("node-single"), "{text}");
-        assert!(text.contains("rust-ws"), "{text}");
-        assert!(text.contains("[x] web"), "{text}");
-        assert!(text.contains("[ ] rust-ws"), "{text}");
-        // Down to the rust-ws header; Space checks all of its apps.
-        v.on_key(key('j'));
-        v.on_key(key('j'));
-        v.on_key(key(' '));
-        let text = frame(&mut v, 120, 24);
-        assert!(text.contains("[x] rust-ws"), "{text}");
-        // Enter: one plan across both, ids prefixed by project.
-        v.on_key(code(KeyCode::Enter));
-        let text = frame(&mut v, 120, 24);
-        assert!(text.contains("across 2 projects"), "{text}");
-        assert!(text.contains("node-single/web"), "{text}");
-        assert!(text.contains("rust-ws/"), "{text}");
-        // The sidebar's project moves the cursor, not the selection.
-        ws.borrow_mut().select_project(1);
-        v.on_key(key(' '));
-        let text = frame(&mut v, 120, 24);
-        assert!(text.contains("[ ] rust-ws"), "{text}");
-        assert!(text.contains("[x] web"), "{text}");
-        // h leaves for the sidebar.
-        assert!(matches!(v.on_key(key('h')), KeyOutcome::Pass));
-    }
-
-    #[test]
-    fn the_picker_s_set_keeps_the_order_apps_were_checked_in() {
-        use issei::tui::views::launch::LaunchView;
-        let (_d, ws, bus, _tab) = two_projects();
-        let mut v = LaunchView::new(ws.clone(), bus.sender());
-        frame(&mut v, 120, 24);
-        // Uncheck all (a: all, a: none), check rust-ws's apps, then
-        // web: web is last.
-        v.on_key(key('a'));
-        v.on_key(key('a'));
-        v.on_key(key('j'));
-        v.on_key(key('j'));
-        v.on_key(key(' '));
         let rust_apps: Vec<String> = ws.borrow().projects[1]
             .apps
             .iter()
             .map(|a| a.app_id.clone())
             .collect();
-        let n = rust_apps.len();
-        v.on_key(key('k'));
-        v.on_key(key(' '));
-        // A set checked by hand starts all at once: no order numbers.
-        let text = frame(&mut v, 120, 24);
-        assert!(text.contains("  [x] web"), "{text}");
-        assert!(!text.contains(" 1[x] "), "{text}");
-        // p saves the order it was checked in; the saved profile is
-        // loaded and starts in that order, so now it is numbered.
-        assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
-        v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("ord".into())));
-        let text = frame(&mut v, 120, 24);
-        assert!(
-            text.contains(&format!("{:>2}[x] web", n + 1)),
-            "web is number {}: {text}",
-            n + 1
-        );
-        assert!(text.contains(" 1[x] "), "{text}");
-        let p = ws.borrow().db.get_profile("ord").unwrap().unwrap();
-        let mut want: Vec<(String, String)> = rust_apps
+        // rust-ws's apps first, then web: the start order.
+        let mut apps: Vec<(String, String)> = rust_apps
             .iter()
             .map(|a| ("rust-ws".to_string(), a.clone()))
             .collect();
-        want.push(("node-single".into(), "web".into()));
-        assert_eq!(p.apps, want);
+        apps.push(("node-single".into(), "web".into()));
+        let mut p = issei::model::Profile {
+            id: None,
+            name: "both".into(),
+            env: EnvName::Local,
+            db_env: None,
+            mode: issei::model::Mode::Run,
+            apps: apps.clone(),
+            created_at: String::new(),
+            default: false,
+        };
+        ws.borrow().db.save_profile(&mut p).unwrap();
+        let mut v = RunArea::new(ws.clone(), bus.sender());
+        let text = frame(&mut v, 120, 30);
+        assert!(text.contains("profiles (1)"), "{text}");
+        assert!(text.contains("both"), "{text}");
+        v.on_key(code(KeyCode::Enter));
+        let plan = v.profile_plan().expect("a plan");
+        let ids: Vec<String> = plan.apps.iter().map(|a| a.app_id.clone()).collect();
+        let want: Vec<String> = apps.iter().map(|(s, a)| format!("{s}/{a}")).collect();
+        assert_eq!(ids, want);
+        assert!(plan.ordered);
+        // Digits pass; h on the list has nothing to the left.
+        assert!(matches!(v.on_key(key('4')), KeyOutcome::Pass));
     }
 
     #[test]
@@ -1224,8 +1187,11 @@ mod layout {
         assert_eq!(ws.borrow().projects.len(), 2);
     }
 
+    /// `w` writes the attach entries of what is under the cursor to the
+    /// project's `.vscode/launch.json` (and the store's copy), as the old
+    /// picker's `w` did: on an app of the Apps section, or on a profile.
     #[test]
-    fn run_picker_in_debug_mode_writes_launch_json() {
+    fn w_in_the_run_tab_writes_launch_json() {
         // A private copy of the fixture, so `w` writes nowhere shared.
         let repo = tempfile::tempdir().unwrap();
         let src = fixture("node-single");
@@ -1240,21 +1206,14 @@ mod layout {
         issei::onboard::onboard(&db, draft).unwrap();
         let ws = Workspace::with_db(db).unwrap().shared();
         let bus: EventBus<Msg> = EventBus::new();
-        let mut v = RunTab::new(ws.clone(), bus.sender());
-        let text = frame(&mut v, 130, 30);
+        let mut v = RunArea::new(ws.clone(), bus.sender());
+        assert!(v.hints().iter().any(|(k, _)| *k == "Tab"));
+        v.on_key(code(KeyCode::Tab)); // the Apps section
         assert!(
-            !text.contains("launch.json"),
-            "run mode says nothing: {text}"
+            v.hints()
+                .iter()
+                .any(|(k, w)| *k == "w" && w.contains("launch.json"))
         );
-        // g to the env row, j to mode, Space: run → debug; the panel
-        // explains the attach entries and w writes them into the repo.
-        v.on_key(key('g'));
-        v.on_key(key('j'));
-        v.on_key(key(' '));
-        let text = frame(&mut v, 130, 30);
-        assert!(text.contains("mode  debug"), "{text}");
-        assert!(text.contains("launch.json"), "{text}");
-        assert!(text.contains("w writes the attach entries"), "{text}");
         v.on_key(key('w'));
         let path = repo.path().join(".vscode/launch.json");
         assert!(path.exists(), "{:?}", ws.borrow().notice);
@@ -1263,18 +1222,36 @@ mod layout {
         assert_eq!(json["configurations"][0]["name"], "issei: web (local)");
         let slug = ws.borrow().project().unwrap().slug.clone();
         assert!(store.path().join(format!("launch/{slug}.json")).exists());
+        // On a profile: its apps' entries.
+        std::fs::remove_file(&path).unwrap();
+        let mut p = issei::model::Profile {
+            id: None,
+            name: "one".into(),
+            env: EnvName::Local,
+            db_env: None,
+            mode: issei::model::Mode::Debug,
+            apps: vec![(slug.clone(), "web".into())],
+            created_at: String::new(),
+            default: false,
+        };
+        ws.borrow().db.save_profile(&mut p).unwrap();
+        let mut v = RunArea::new(ws.clone(), bus.sender());
+        frame(&mut v, 120, 30);
+        v.on_key(key('w'));
+        assert!(path.exists(), "{:?}", ws.borrow().notice);
     }
 
+    /// The running set is the run tab's bottom section: empty, it says
+    /// how to start; with a run, the dashboard (and the quit guard).
     #[test]
-    fn run_tab_shows_the_picker_then_the_dashboard() {
+    fn the_run_tab_shows_the_running_set() {
         use issei::launch::{RunEvent, RunState};
         let (_d, ws) = workspace();
         let bus: EventBus<Msg> = EventBus::new();
-        let mut v = RunTab::new(ws.clone(), bus.sender());
-        let text = frame(&mut v, 120, 20);
-        assert!(text.contains("[x] web"), "{text}");
-        assert!(text.contains("Enter runs pre-flight"), "{text}");
-
+        let mut v = RunArea::new(ws.clone(), bus.sender());
+        let text = frame(&mut v, 120, 30);
+        assert!(text.contains("nothing running"), "{text}");
+        assert!(v.quit_guard().is_none());
         // A run appears (as the engine would report it).
         ws.borrow_mut().run = Some(RunState::new(
             "node-single".into(),
@@ -1283,25 +1260,13 @@ mod layout {
             100,
         ));
         v.on_msg(&Msg::Run(RunEvent::Planned { apps: vec![] }));
-        let text = frame(&mut v, 120, 20);
-        assert!(!text.contains("Enter runs pre-flight"), "{text}");
+        let text = frame(&mut v, 120, 30);
+        assert!(!text.contains("nothing running"), "{text}");
         assert!(v.quit_guard().is_some());
-        // n is refused while active; after the run ends it goes back.
-        v.on_key(key('n'));
-        let text = frame(&mut v, 120, 20);
-        assert!(!text.contains("Enter runs pre-flight"), "{text}");
-        v.on_msg(&Msg::Run(RunEvent::Stopped {
-            restored: 0,
-            errors: vec![],
-        }));
-        assert!(v.hints().iter().any(|(k, _)| *k == "n"));
-        v.on_key(key('n'));
-        let text = frame(&mut v, 120, 20);
-        assert!(text.contains("Enter runs pre-flight"), "{text}");
-        // Esc returns to the finished run.
-        v.on_key(code(KeyCode::Esc));
-        let text = frame(&mut v, 120, 20);
-        assert!(!text.contains("Enter runs pre-flight"), "{text}");
+        // Tab twice: the running set has the keyboard and its keys.
+        v.on_key(code(KeyCode::Tab));
+        v.on_key(code(KeyCode::Tab));
+        assert!(v.hints().iter().any(|(k, _)| *k == "x"), "{:?}", v.hints());
     }
 }
 
@@ -1619,35 +1584,37 @@ fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
 }
 
 #[test]
-fn the_pickers_profiles_are_yours_not_the_one_app_defaults() {
-    use issei::tui::views::launch::LaunchView;
+fn the_run_tab_s_profiles_are_yours_not_the_one_app_defaults() {
+    use issei::tui::views::area_run::RunArea;
     let (_d, ws) = workspace();
     // The store still makes one per app (`launch --profile web`, Pluck
-    // and the profiles screen use it) ...
+    // use it) ...
     let p = ws.borrow().db.get_profile("web").unwrap().unwrap();
     assert!(p.default);
     assert_eq!(p.apps, vec![("node-single".to_string(), "web".to_string())]);
-    // ... but the classic picker lists only the ones you saved (6.0.0):
-    // one row per app was a second copy of the app list.
+    // ... but the run tab lists only the ones you saved (6.0.0): one
+    // row per app was a second copy of the app list.
     let bus: EventBus<Msg> = EventBus::new();
-    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let mut v = RunArea::new(ws.clone(), bus.sender());
     let text = frame(&mut v, 120, 30);
-    assert!(!text.contains("app(s)"), "{text}");
-    assert!(text.contains("[x] web"), "{text}");
+    assert!(text.contains("profiles (0)"), "{text}");
+    assert!(!text.lines().any(|l| l.starts_with("│ web")), "{text}");
 }
 
-/// A long app id ends in `…` with a gap after it, in the rows and in
-/// the pre-flight findings; the legend is one line at the top.
+/// A long app id ends in `…` with a gap after it in the run tab's
+/// rows; the short one lines up with it.
 #[test]
-fn the_pickers_columns_have_gaps_and_long_ids_an_ellipsis() {
+fn the_run_tab_s_columns_have_gaps_and_long_ids_an_ellipsis() {
     use issei::{
         model::{App, AppKind, AppRole, Project},
-        tui::views::launch::{LEGEND, LaunchView},
+        tui::views::area_run::RunArea,
     };
     let (_d, ws) = workspace();
     let other = tempfile::tempdir().unwrap();
     {
         let w = ws.borrow();
+        let mut short = App::new("web", ".", AppKind::Custom);
+        short.run = vec!["true".into()];
         let mut a = App::new("an-app-id-far-longer-than-any-column", ".", AppKind::Custom);
         a.role = AppRole::Service;
         a.default_port = Some(3999);
@@ -1657,112 +1624,78 @@ fn the_pickers_columns_have_gaps_and_long_ids_an_ellipsis() {
             slug: "long".into(),
             name: "long".into(),
             root: other.path().to_path_buf(),
-            apps: vec![a],
+            apps: vec![short, a],
             added_at: String::new(),
         };
         w.db.insert_project(&mut p).unwrap();
     }
     ws.borrow_mut().reload().unwrap();
+    let i = ws
+        .borrow()
+        .projects
+        .iter()
+        .position(|p| p.slug == "long")
+        .unwrap();
+    ws.borrow_mut().select_project(i);
     let bus: EventBus<Msg> = EventBus::new();
-    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let mut v = RunArea::new(ws.clone(), bus.sender());
     let text = frame(&mut v, 160, 30);
-    assert!(text.contains(LEGEND), "{text}");
     let row = text
         .lines()
-        .find(|l| l.contains("an-app-id-far-longer"))
+        .find(|l| l.contains("an-app-id-far"))
         .unwrap_or_else(|| panic!("{text}"));
-    assert!(row.contains("an-app-id-far-longer-th…  custom "), "{row}");
-    assert!(!row.contains("columncustom"), "{row}");
-    // The short id lines up with it, with the same gap.
-    let web = text.lines().find(|l| l.contains("[x] web ")).unwrap();
+    assert!(row.contains("an-app-id-far-lon… custom "), "{row}");
+    let web = text.lines().find(|l| l.contains("│  web ")).unwrap();
     assert!(
-        web.contains(&format!("web{}  node ", " ".repeat(21))),
+        web.contains(&format!("web{} custom ", " ".repeat(15))),
         "{web}"
     );
-    // Pre-flight: the findings cut the id the same way. Space on the
-    // `long` project row checks its app.
-    v.on_key(key('g'));
+    // Its pre-flight: the program is not there, an error, nothing
+    // started, the reason said.
+    v.on_key(code(KeyCode::Tab));
     v.on_key(key('j'));
-    v.on_key(key('j'));
-    v.on_key(key(' '));
     v.on_key(code(KeyCode::Enter));
+    let n = ws.borrow().notice.clone().unwrap_or_default();
+    assert!(n.contains("is not started"), "{n}");
     let text = frame(&mut v, 160, 30);
-    let finding = text
-        .lines()
-        .find(|l| l.contains("error ") && l.contains("an-app-id"))
-        .unwrap_or_else(|| panic!("{text}"));
-    assert!(finding.contains("long/an-app-id-far-long…  "), "{finding}");
-}
-
-#[test]
-fn run_picker_saves_loads_and_deletes_profiles() {
-    use issei::{
-        model::EnvName,
-        tui::{msg::ConfirmId, views::launch::LaunchView},
-    };
-    let (_d, ws) = workspace();
-    // The app's default profile (its own test below) is out of the way
-    // here, so the rows and counts are the saved ones.
-    assert!(ws.borrow().db.delete_profile("web").unwrap());
-    let bus: EventBus<Msg> = EventBus::new();
-    let mut v = LaunchView::new(ws.clone(), bus.sender());
-    let text = frame(&mut v, 120, 30);
-    assert!(text.contains("p saves the set as a profile"), "{text}");
-    // p asks for a name; the checked set (node-single's enabled apps)
-    // is saved under it with the env and mode on top.
-    assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
-    v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("dev".into())));
-    let p = ws.borrow().db.get_profile("dev").unwrap().unwrap();
     assert!(
-        p.apps
-            .contains(&("node-single".to_string(), "web".to_string())),
-        "{:?}",
-        p.apps
-    );
-    assert_eq!(p.env, EnvName::Local);
-    let text = frame(&mut v, 120, 30);
-    assert!(text.contains("— profile dev"), "{text}");
-    assert!(text.contains("local  run    1 app(s)"), "{text}");
-    // Change the env, save again under the same name: replaced.
-    v.on_key(key('g'));
-    v.on_key(key(' '));
-    assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
-    v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("dev".into())));
-    assert_eq!(
-        ws.borrow().db.get_profile("dev").unwrap().unwrap().env,
-        EnvName::Dev
-    );
-    assert_eq!(ws.borrow().db.list_profiles().unwrap().len(), 1);
-    // Uncheck everything, then load the profile from its row: the apps
-    // and env come back.
-    v.on_key(key('a'));
-    v.on_key(key('a'));
-    let text = frame(&mut v, 120, 30);
-    assert!(!text.contains("— profile dev"), "{text}");
-    v.on_key(key('g'));
-    v.on_key(key('j'));
-    v.on_key(key('j'));
-    v.on_key(key(' '));
-    let text = frame(&mut v, 120, 30);
-    assert!(
-        text.contains("— profile dev") && text.contains("[x] web"),
+        text.lines()
+            .any(|l| l.contains("error ") && l.contains("definitely-not-a-program")),
         "{text}"
     );
-    assert!(
-        ws.borrow()
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("profile dev: 1 app(s), dev run"),
-        "{:?}",
-        ws.borrow().notice
-    );
-    // d on the row asks, then deletes.
-    assert!(matches!(v.on_key(key('d')), KeyOutcome::Overlay(_)));
-    v.on_msg(&Msg::Confirm(ConfirmId::DeleteProfile("dev".into()), true));
-    assert!(ws.borrow().db.list_profiles().unwrap().is_empty());
+}
+
+/// Space on a profile cycles its env and `m` its mode, both saved with
+/// it (what `issei launch --profile` and Pluck start).
+#[test]
+fn space_and_m_on_a_profile_save_its_env_and_mode() {
+    use issei::{model::Mode, tui::views::area_run::RunArea};
+    let (_d, ws) = workspace();
+    let mut p = issei::model::Profile {
+        id: None,
+        name: "dev".into(),
+        env: EnvName::Local,
+        db_env: None,
+        mode: Mode::Run,
+        apps: vec![("node-single".into(), "web".into())],
+        created_at: String::new(),
+        default: false,
+    };
+    ws.borrow().db.save_profile(&mut p).unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = RunArea::new(ws.clone(), bus.sender());
+    frame(&mut v, 120, 30);
+    let saved = |ws: &Shared| ws.borrow().db.get_profile("dev").unwrap().unwrap();
+    v.on_key(key(' '));
+    assert_eq!(saved(&ws).env, EnvName::Dev);
+    v.on_key(key(' '));
+    assert_eq!(saved(&ws).env, EnvName::Qa);
+    v.on_key(key('m'));
+    assert_eq!(saved(&ws).mode, Mode::Debug);
+    assert!(!saved(&ws).default);
     let text = frame(&mut v, 120, 30);
-    assert!(!text.contains("dev             "), "{text}");
+    let row = text.lines().find(|l| l.starts_with("│ dev ")).unwrap();
+    assert!(row.contains("qa") && row.contains("debug"), "{text}");
 }
 
 /// `issei fake story` (its Jira half): the child, killed on drop, and

@@ -22,19 +22,19 @@ use crate::{
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
-    /// Open the TUI in the project-first layout (projects, profiles,
-    /// running) for this run; `issei settings set layout projects`
-    /// makes it the one it opens with.
+    /// Accepted and ignored: the TUI has one layout (a log
+    /// line says so).
     #[arg(long, conflicts_with = "classic")]
     pub projects: bool,
-    /// Open the TUI in the classic layout for this run, whatever the
-    /// *layout* setting says.
+    /// Accepted and ignored: the TUI has one layout (a log
+    /// line says so).
     #[arg(long)]
     pub classic: bool,
 }
 
 impl Cli {
-    /// The layout the flags ask for; `None` = the *layout* setting's.
+    /// The layout the flags ask for (ignored by the TUI, which has one layout,
+    /// which only logs it); `None` = none asked.
     pub fn layout(&self) -> Option<crate::config::Layout> {
         use crate::config::Layout;
         match (self.projects, self.classic) {
@@ -79,6 +79,12 @@ pub enum Command {
         /// `[{"env","key","value","common","secret","projects","used_by"}]`.
         #[arg(long)]
         json: bool,
+        /// Each project's value under its row: with `--json`, each row
+        /// also has `"schema":1` and `"values":[{"project","value"}]`
+        /// (a secret row's values masked as its `value` is); in text, one
+        /// indented line per project.
+        #[arg(long)]
+        detail: bool,
     },
     /// The env a launch of an onboarded project writes, from the store:
     /// one environment (`local` = dev with the app's host and port
@@ -665,7 +671,7 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::Onboard(args)) => onboard_cmd(args),
         Some(Command::Refresh { slug, json }) => refresh_cmd(&slug, json),
-        Some(Command::Master { env, json }) => master_cmd(env.as_deref(), json),
+        Some(Command::Master { env, json, detail }) => master_cmd(env.as_deref(), json, detail),
         Some(Command::Dbenv {
             slug,
             env,
@@ -1140,20 +1146,44 @@ fn refresh_cmd(slug: &str, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn master_cmd(env: Option<&str>, json: bool) -> anyhow::Result<()> {
+/// The schema of `issei master --json --detail`'s rows (`"schema"` in
+/// each): 1 = the plain row's fields plus `values`.
+pub const MASTER_DETAIL_SCHEMA: u32 = 1;
+
+fn master_cmd(env: Option<&str>, json: bool, detail: bool) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     let rows = db.master_env(env)?;
+    let values = if detail {
+        db.master_env_values(env)?
+    } else {
+        Vec::new()
+    };
     // A secret's value is never shown; a value the projects disagree on
     // has none.
     let shown = |r: &crate::projenv::MasterRow| match (&r.value, r.secret) {
         (Some(_), true) => Some(crate::db::browse::MASK.to_string()),
         (v, _) => v.clone(),
     };
+    // A row's per-project values (`--detail`), masked as the row is.
+    let per = |r: &crate::projenv::MasterRow| -> Vec<(String, String)> {
+        values
+            .iter()
+            .filter(|v| v.env == r.env && v.key == r.key)
+            .map(|v| {
+                let value = if r.secret || v.secret {
+                    crate::db::browse::MASK.to_string()
+                } else {
+                    v.value.clone()
+                };
+                (v.project.clone(), value)
+            })
+            .collect()
+    };
     if json {
         let v: Vec<_> = rows
             .iter()
             .map(|r| {
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     "env": r.env,
                     "key": r.key,
                     "value": shown(r),
@@ -1161,7 +1191,19 @@ fn master_cmd(env: Option<&str>, json: bool) -> anyhow::Result<()> {
                     "secret": r.secret,
                     "projects": r.projects,
                     "used_by": r.used_by,
-                })
+                });
+                if detail {
+                    row["schema"] = serde_json::json!(MASTER_DETAIL_SCHEMA);
+                    row["values"] = serde_json::Value::Array(
+                        per(r)
+                            .into_iter()
+                            .map(|(project, value)| {
+                                serde_json::json!({"project": project, "value": value})
+                            })
+                            .collect(),
+                    );
+                }
+                row
             })
             .collect();
         print_json(&serde_json::Value::Array(v));
@@ -1191,6 +1233,11 @@ fn master_cmd(env: Option<&str>, json: bool) -> anyhow::Result<()> {
                 None => format!("({})", r.used_by.join(", ")),
             }
         );
+        if detail {
+            for (project, value) in per(r) {
+                println!("{:<ew$}  {:<kw$}    {project}: {value}", "", "");
+            }
+        }
     }
     Ok(())
 }

@@ -1,15 +1,20 @@
-//! The project-first layout's profiles screen: the saved run profiles
-//! on the left, the selected one's apps (of any project) on the right.
-//! Enter on a profile launches all its apps in its order; Enter / `b`
-//! on one app runs / debugs that app alone; the env at the top of the
-//! apps is the one they start in. `a` / `e` / `d` create, rename and
-//! delete a profile (on the list) or add / remove an app (on its apps).
+//! The run profiles, as the run tab (2) hosts them at its top: the
+//! saved profiles on the left (name, env, mode, apps), the selected
+//! one's apps (of any project) on the right. Enter on a profile starts
+//! all its apps in its order and its mode, `b` debugs them all; Space
+//! cycles its env and `m` its mode (run → debug → test), both saved with
+//! it, so `issei launch --profile` and Pluck start it the same way; `a` /
+//! `e` / `d` create, rename and delete a profile (on the list) or add /
+//! remove an app (on its apps, `l`), where Enter / `b` run / debug that
+//! app alone. The one-app profiles made for every app are not listed
+//! (6.0.0; `issei launch --profile` still takes them).
 //!
-//! The profiles are the Run tab's and `issei launch --profile`'s, stored
-//! as before (`db::profiles`): a rename is a save under the new name and
-//! a delete of the old one. The plan is built, checked and started as
-//! the project page's ([`super::projects::check`],
-//! [`super::launch::start_run`]).
+//! The profiles are `issei launch --profile`'s, stored as before
+//! (`db::profiles`): a rename is a save under the new name and a delete
+//! of the old one. The plan is built, checked and started as every TUI
+//! launch is ([`super::projects::check`], [`super::projects::start_run`]):
+//! one key starts it; a pre-flight error refuses (said, and listed
+//! under the apps), a warning is said and starts all the same.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -38,7 +43,7 @@ use crate::{
 
 use super::{
     Nav, dim_cursor, nav,
-    projects::{DEBUG_KEY, app_run, check},
+    projects::{DEBUG_KEY, NotStarted, app_run, check, findings_line, start_run},
     step, with_notice,
 };
 
@@ -59,8 +64,7 @@ enum Answer {
     RemoveApp(String, usize),
 }
 
-/// The last pre-flight: Enter again starts it when it had only
-/// warnings.
+/// The last pre-flight, shown under the apps.
 struct Checked {
     what: (String, Option<usize>, String, Mode),
     plan: LaunchPlan,
@@ -124,7 +128,15 @@ impl ProfilesView {
     fn load(&mut self) {
         if !self.loaded {
             self.loaded = true;
-            self.profiles = self.ws.borrow().db.list_profiles().unwrap_or_default();
+            self.profiles = self
+                .ws
+                .borrow()
+                .db
+                .list_profiles()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| !p.default)
+                .collect();
             self.sel = self.sel.min(self.profiles.len().saturating_sub(1));
         }
     }
@@ -241,13 +253,6 @@ impl ProfilesView {
         drop(ws);
         let mode = mode.unwrap_or(p.mode);
         let what = (p.name.clone(), one, env.clone(), mode);
-        if let Some(c) = &self.checked
-            && c.what == what
-            && !preflight::has_errors(&c.findings)
-        {
-            let plan = c.plan.clone();
-            return self.start(plan, &env, mode);
-        }
         let apps: Vec<(String, String)> = match one {
             Some(i) => p.apps.get(i).cloned().into_iter().collect(),
             None => p.apps.clone(),
@@ -282,14 +287,8 @@ impl ProfilesView {
                 KeyOutcome::Consumed
             }
             Ok((plan, findings)) => {
-                let errors = findings
-                    .iter()
-                    .filter(|f| f.level == preflight::Level::Error)
-                    .count();
-                let warnings = findings
-                    .iter()
-                    .filter(|f| f.level == preflight::Level::Warn)
-                    .count();
+                let said = findings_line(&findings);
+                let errors = preflight::has_errors(&findings);
                 self.checked = Some(Checked {
                     what,
                     plan: plan.clone(),
@@ -300,42 +299,52 @@ impl ProfilesView {
                 } else {
                     format!(" ({} app(s) no longer stored, skipped)", gone.len())
                 };
-                if errors > 0 {
-                    ws.error(format!(
-                        "pre-flight: {errors} error(s) — nothing started (below){skipped}"
-                    ));
-                    KeyOutcome::Consumed
-                } else if warnings > 0 {
-                    ws.notice(format!(
-                        "pre-flight: {warnings} warning(s) — the same key again starts anyway{skipped}"
-                    ));
-                    KeyOutcome::Consumed
-                } else {
-                    drop(ws);
-                    self.start(plan, &env, mode)
+                if errors {
+                    let why = said.map(|(_, t)| t).unwrap_or_default();
+                    ws.error(format!("nothing started{skipped}: {why}"));
+                    return KeyOutcome::Consumed;
                 }
+                drop(ws);
+                let warn = said.map(|(_, t)| format!(" — warning: {t}"));
+                self.start(
+                    plan,
+                    &env,
+                    mode,
+                    &format!("{skipped}{}", warn.unwrap_or_default()),
+                )
             }
         }
     }
 
-    fn start(&mut self, plan: LaunchPlan, env: &str, mode: Mode) -> KeyOutcome<Msg> {
+    fn start(&mut self, plan: LaunchPlan, env: &str, mode: Mode, also: &str) -> KeyOutcome<Msg> {
         let mut ws = self.ws.borrow_mut();
-        match super::launch::start_run(&mut ws, plan) {
+        match start_run(&mut ws, plan) {
             Ok(n) => {
-                ws.notice(format!("launching {n} app(s) ({env}, {mode})"));
-                drop(ws);
-                self.checked = None;
-                KeyOutcome::Goto(super::RUNNING)
+                ws.notice(format!("launching {n} app(s) ({env}, {mode}){also}"));
+                KeyOutcome::Goto(super::RUN)
             }
-            Err(super::launch::NotStarted::Active) => {
-                ws.error("a run is active — stop it on the running screen first (3, x)");
+            Err(NotStarted::Active) => {
+                ws.error("a run is active — stop it first (x in the running set below)");
                 KeyOutcome::Consumed
             }
-            Err(super::launch::NotStarted::NoEngine) => {
+            Err(NotStarted::NoEngine) => {
                 ws.error("the launch engine is not running");
                 KeyOutcome::Consumed
             }
         }
+    }
+
+    /// The profile under the cursor and the env it starts in (the run
+    /// tab's `w` writes its attach entries).
+    pub fn selected(&self) -> Option<(Profile, String)> {
+        let p = self.profile()?.clone();
+        let env = self.env_of(&self.ws.borrow(), &p);
+        Some((p, env))
+    }
+
+    /// Whether the keyboard is on the selected profile's apps.
+    pub fn on_apps(&self) -> bool {
+        self.pane
     }
 
     /// The plan the last pre-flight here built.
@@ -343,6 +352,7 @@ impl ProfilesView {
         self.checked.as_ref().map(|c| &c.plan)
     }
 
+    /// Space: the next env, saved with the profile (by its real name).
     fn cycle_env(&mut self) {
         let Some(p) = self.profile().cloned() else {
             return;
@@ -352,10 +362,27 @@ impl ProfilesView {
         let cur = self.env_of(&ws, &p);
         drop(ws);
         let i = names.iter().position(|n| *n == cur).unwrap_or(0);
-        if let Some(n) = names.get((i + 1) % names.len().max(1)) {
+        if let Some(n) = names.get((i + 1) % names.len().max(1)).cloned() {
             self.envs.insert(p.name.clone(), n.clone());
+            let mut saved = p.clone();
+            saved.set_env_name(&n);
+            self.save(&mut saved, format!("`{}` starts in {n}", p.name));
         }
         self.checked = None;
+    }
+
+    /// `m`: the next mode (run → debug → test), saved with the profile.
+    fn cycle_mode(&mut self) {
+        let Some(mut p) = self.profile().cloned() else {
+            return;
+        };
+        p.mode = match p.mode {
+            Mode::Run => Mode::Debug,
+            Mode::Debug => Mode::Test,
+            Mode::Test => Mode::Run,
+        };
+        let line = format!("`{}` starts in {} mode", p.name, p.mode);
+        self.save(&mut p, line);
     }
 
     fn ask_name(
@@ -551,6 +578,14 @@ impl ProfilesView {
         match key.code {
             KeyCode::Enter => self.launch(None, None),
             KeyCode::Char(DEBUG_KEY) => self.launch(None, Some(Mode::Debug)),
+            KeyCode::Char(' ') => {
+                self.cycle_env();
+                KeyOutcome::Consumed
+            }
+            KeyCode::Char('m') => {
+                self.cycle_mode();
+                KeyOutcome::Consumed
+            }
             KeyCode::Char('a') => self.ask_name("new profile: name", "", Answer::NewName),
             KeyCode::Char('e') => {
                 let Some(from) = self.profile().map(|p| p.name.clone()) else {
@@ -674,6 +709,7 @@ impl ProfilesView {
         let h = inner.height as usize;
         let skip = self.sel.saturating_sub(h.saturating_sub(1));
         let width = inner.width as usize;
+        let ws = self.ws.borrow();
         let lines: Vec<Line> = self
             .profiles
             .iter()
@@ -681,7 +717,18 @@ impl ProfilesView {
             .skip(skip)
             .take(h)
             .map(|(i, p)| {
-                let count = format!(" {}", p.apps.len());
+                // Its env and mode (when the list is wide enough: the
+                // page beside it says both), then how many apps.
+                let count = if width >= 34 {
+                    format!(
+                        " {:<5} {:<5} {}",
+                        crate::tui::text::truncate(&self.env_of(&ws, p), 5),
+                        p.mode.to_string(),
+                        p.apps.len()
+                    )
+                } else {
+                    format!(" {}", p.apps.len())
+                };
                 let name = crate::tui::text::truncate(
                     &p.name,
                     width.saturating_sub(1 + count.len()).max(1),
@@ -861,6 +908,10 @@ impl ProfilesView {
         }
         let cur_line = (if self.row == 0 { 1 } else { self.row + 4 }) as u16;
         let scroll = cur_line.saturating_sub(area.height.saturating_sub(2));
+        let lines: Vec<Line> = lines
+            .into_iter()
+            .map(|l| super::fit_line(l, area.width as usize))
+            .collect();
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), area);
     }
 }
@@ -874,10 +925,12 @@ impl View<Msg> for ProfilesView {
         if !self.pane {
             return vec![
                 ("j/k", "profile"),
-                ("Enter", "launch all"),
+                ("Enter", "start all, in its mode"),
                 ("b", "debug all (b = break)"),
+                ("Space", "next env (saved with it)"),
+                ("m", "mode: run, debug, test (saved with it)"),
                 ("l", "its apps"),
-                ("a", "new"),
+                ("a", "new: a name, then its apps"),
                 ("e", "rename"),
                 ("d", "delete"),
             ];
@@ -900,7 +953,7 @@ impl View<Msg> for ProfilesView {
             with_notice(f, area, &ws, theme)
         };
         let [list, right] = Layout::horizontal([
-            Constraint::Length(30.min(area.width / 3)),
+            Constraint::Length(36.min(area.width / 3)),
             Constraint::Min(10),
         ])
         .areas(area);

@@ -1,6 +1,6 @@
 //! The `?` overlay in the one klugutils layout
 //! (docs/plans/help-across-products.md): built from the shell's key table
-//! and each tab's `hints()`, on the real nine tabs, filtered as you type.
+//! and each tab's `hints()`, on the real seven tabs, filtered as you type.
 
 use std::path::Path;
 
@@ -22,7 +22,7 @@ use issei::{
 use klug_help::{Line, Section, expand_keys};
 use ratatui::{Terminal, backend::TestBackend};
 
-/// The app with its nine tabs over a store holding node-single and one
+/// The app with its seven tabs over a store holding node-single and one
 /// story.
 fn app() -> (tempfile::TempDir, App<Msg>, issei::tui::workspace::Shared) {
     let dir = tempfile::tempdir().unwrap();
@@ -94,7 +94,7 @@ fn help_box(app: &mut App<Msg>, w: u16, h: u16) -> String {
 #[test]
 fn help_sections_come_in_the_shared_order() {
     let (_d, mut app, _ws) = app();
-    assert_eq!(app.view_count(), 9);
+    assert_eq!(app.view_count(), 7);
     for i in 0..app.view_count() {
         app.select(i);
         let h = app.help();
@@ -169,7 +169,7 @@ fn typed_rows_belong_to_real_views() {
     for i in 0..app.view_count() {
         let title = app.view(i).unwrap().title();
         let own = TYPED.iter().filter(|t| t.on.contains(&title)).count();
-        if ["apps", "env", "run", "story", "agent", "settings"].contains(&title) {
+        if ["projects", "run", "env", "stories", "settings"].contains(&title) {
             assert!(own > 0, "{title}");
         }
     }
@@ -229,7 +229,7 @@ fn typing_filters_the_open_help() {
     assert_eq!(app.active(), 2);
 }
 
-/// The plain-text picture of the help on the Story tab, as the app draws
+/// The plain-text picture of the help on the stories tab, as the app draws
 /// it; with `KLUG_HELP_PICTURES` set it is written there for review, with
 /// one filtered picture.
 #[test]
@@ -241,7 +241,7 @@ fn help_picture() {
     assert!(full.contains("Type"), "{full}");
     assert!(full.contains("Shared keys"), "{full}");
     assert!(full.contains("Issei keys"), "{full}");
-    assert!(full.contains("  Story"), "{full}");
+    assert!(full.contains("  Stories"), "{full}");
     let t = full.find("Type").unwrap();
     let s = full.find("Shared keys").unwrap();
     let p = full.find("Issei keys").unwrap();

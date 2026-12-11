@@ -126,7 +126,7 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
-tag = "v6.1.0"
+tag = "v7.0.0"
 binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]

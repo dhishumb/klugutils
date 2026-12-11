@@ -2,17 +2,20 @@
 //! and a `UiSender<Msg>` for dialogs; none blocks.
 
 pub mod agent;
+pub mod area_env;
+pub mod area_projects;
+pub mod area_run;
+pub mod area_stories;
 pub mod browse;
 pub mod dashboard;
 pub mod draft_review;
 pub mod env_grid;
-pub mod launch;
 pub mod lint;
+pub mod master;
 pub mod pickup;
 pub mod profiles;
 pub mod project_detail;
 pub mod projects;
-pub mod run;
 pub mod running;
 pub mod settings;
 pub mod sidebar;
@@ -89,27 +92,127 @@ pub fn step(cursor: usize, n: usize, nav: Nav) -> Option<usize> {
     })
 }
 
-/// Tab indices, in the order the host pushes the views: the three
-/// project tabs (they carry the projects sidebar), the two story tabs
-/// (the stories sidebar), then the global ones. The tab bar is flat:
-/// every tab has its digit, always.
-pub const APPS: usize = 0;
-pub const ENV: usize = 1;
-pub const RUN: usize = 2;
-pub const STORY: usize = 3;
-pub const AGENT: usize = 4;
-pub const LINT: usize = 5;
-pub const SETTINGS: usize = 6;
-pub const STORE: usize = 7;
-pub const LOGS: usize = 8;
-/// How many leading tabs are project tabs.
-pub const PROJECT_TABS: usize = 3;
-/// The project-first layout's own three tabs (`issei --projects`); the
-/// story, agent, lint, settings, store and logs tabs keep the indices
-/// above in both layouts.
+/// Tab indices, in the order the host pushes them: the four areas (a
+/// project and its configs; runners and debuggers; env and secrets;
+/// stories), a divider, then the plumbing. The tab bar is flat: every
+/// tab has its digit, always, and no view consumes a digit.
 pub const PROJECTS: usize = 0;
-pub const PROFILES: usize = 1;
-pub const RUNNING: usize = 2;
+pub const RUN: usize = 1;
+pub const ENV: usize = 2;
+pub const STORIES: usize = 3;
+pub const SETTINGS: usize = 4;
+pub const STORE: usize = 5;
+pub const LOGS: usize = 6;
+/// How many tabs there are.
+pub const TABS: usize = 7;
+/// Not a tab: the stories tab's Agent pane. A story view that hands the
+/// keyboard to the agent asks for it (`KeyOutcome::Goto(AGENT)`, or
+/// `take_goto`) and the stories tab shows that pane instead; the shell
+/// never sees it (an index past the tabs selects nothing).
+pub const AGENT: usize = 100;
+
+/// The one-line legend an area draws on its top row: where you are
+/// (`place`: the area, then its parts, the one shown in the accent
+/// colour), then as many of `keys` as fit, `? all keys` always last.
+/// Returns what is left of `area` below it.
+pub fn legend(
+    f: &mut Frame,
+    area: Rect,
+    place: &[(&str, bool)],
+    keys: &[(&str, &str)],
+    theme: &Theme,
+) -> Rect {
+    if area.height < 2 {
+        return area;
+    }
+    let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    f.render_widget(
+        Paragraph::new(legend_line(place, keys, top.width as usize, theme)),
+        top,
+    );
+    rest
+}
+
+/// The legend's line at `width` columns (whole key pairs only).
+pub fn legend_line(
+    place: &[(&str, bool)],
+    keys: &[(&str, &str)],
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    use crate::tui::text::width as w;
+    let muted = Style::default().fg(theme.muted);
+    let key = Style::default().fg(theme.accent);
+    let on = Style::default()
+        .fg(theme.accent)
+        .add_modifier(ratatui::style::Modifier::BOLD);
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut used = 1;
+    for (i, (name, shown)) in place.iter().enumerate() {
+        let sep = match i {
+            0 => "",
+            1 => " › ",
+            _ => " │ ",
+        };
+        spans.push(Span::styled(sep.to_string(), muted));
+        let style = if i == 0 || *shown { on } else { muted };
+        spans.push(Span::styled(name.to_string(), style));
+        used += w(sep) + w(name);
+    }
+    let tail = "  ? all keys";
+    let mut first = true;
+    for (k, what) in keys {
+        let gap = if first { "    " } else { "  " };
+        let need = w(gap) + w(k) + 1 + w(what);
+        if used + need + w(tail) > width {
+            break;
+        }
+        spans.push(Span::raw(gap));
+        spans.push(Span::styled(k.to_string(), key));
+        spans.push(Span::styled(format!(" {what}"), muted));
+        used += need;
+        first = false;
+    }
+    if used + w(tail) <= width {
+        spans.push(Span::styled("  ", muted));
+        spans.push(Span::styled("?", key));
+        spans.push(Span::styled(" all keys", muted));
+    }
+    Line::from(spans)
+}
+
+/// `line` cut to `width` columns, ending in `…` where it was cut (its
+/// spans and styles kept): a narrow terminal shows that more is there.
+pub fn fit_line<'a>(line: Line<'a>, width: usize) -> Line<'a> {
+    let mut left = width;
+    let mut spans = Vec::new();
+    for s in line.spans {
+        if left == 0 {
+            break;
+        }
+        let t = crate::tui::text::truncate(&s.content, left);
+        left = left.saturating_sub(crate::tui::text::width(&t));
+        let cut = t != s.content;
+        spans.push(Span::styled(t, s.style));
+        if cut {
+            break;
+        }
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// Run `draw` with the workspace notice taken away, so a view hosted in
+/// one part of an area does not draw it in that part's bottom row: the
+/// area draws it once, on its own bottom row.
+pub fn without_notice<T>(ws: &Shared, draw: impl FnOnce() -> T) -> T {
+    let n = ws.borrow_mut().notice.take();
+    let out = draw();
+    let mut w = ws.borrow_mut();
+    if w.notice.is_none() {
+        w.notice = n;
+    }
+    out
+}
 
 /// Word-wrap `text` to `width` columns (paragraph breaks kept; a word
 /// longer than the width is cut).

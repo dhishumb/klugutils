@@ -1857,7 +1857,7 @@ fn mass_edit_through(view: &mut dyn View<Msg>) {
 /// with the summary line after it, and without it once it is gone.
 #[test]
 fn the_store_view_s_panes_end_on_one_row_before_and_after_a_mass_edit() {
-    use issei::tui::views::{projects::ProjectsView, sidebar::ProjectTab};
+    use issei::tui::views::{area_env::EnvArea, sidebar::ProjectTab};
     let w = world();
     set_editor(&w, sed("-e 's/^\\(WIDGET_LOG_LEVEL=\\).*/\\1warn/'"), &[]);
     let notice = |w: &World| w.ws.borrow().notice.clone();
@@ -1883,22 +1883,21 @@ fn the_store_view_s_panes_end_on_one_row_before_and_after_a_mass_edit() {
         before
     );
 
-    // Project-first: the projects list (30 wide) beside the page's env.
-    let mut page = ProjectsView::new(w.ws.clone(), bus.sender());
-    page.on_key(code(KeyCode::Enter)); // into the page
-    page.on_key(key('j')); // the app row
-    page.on_key(key('e')); // its env, on the page
-    let before = same_bottoms(&mut page, 30, "projects, before E");
-    page.on_key(key('g'));
-    page.on_key(key('l'));
-    page.on_key(key('l'));
-    mass_edit_through(&mut page);
+    // The env tab (3), its project face: the same tree and view under
+    // the tab's legend line.
+    let mut area = EnvArea::new(w.ws.clone(), bus.sender());
+    w.ws.borrow_mut().side.focus = false;
+    let before = same_bottoms(&mut area, 26, "env tab, before E");
+    area.on_key(key('g'));
+    area.on_key(key('l'));
+    area.on_key(key('l'));
+    mass_edit_through(&mut area);
     assert!(notice(&w).is_some_and(|n| !n.is_empty()), "E said nothing");
-    let with = same_bottoms(&mut page, 30, "projects, after E with its summary");
+    let with = same_bottoms(&mut area, 26, "env tab, after E with its summary");
     assert_eq!(with, before - 1);
     w.ws.borrow_mut().notice = None;
     assert_eq!(
-        same_bottoms(&mut page, 30, "projects, after E, no summary"),
+        same_bottoms(&mut area, 26, "env tab, after E, no summary"),
         before
     );
     w.untouched();
@@ -2154,15 +2153,13 @@ fn the_env_tab_names_the_old_rule_s_keys_and_r_relaxes_them_after_a_yes() {
     // Nothing left: R says so and asks nothing.
     assert!(matches!(v.on_key(key('R')), KeyOutcome::Consumed));
     w.untouched();
-    // The project-first layout's page hosts the same view.
+    // The env tab (3) hosts the same view in its project face.
     let w = old_world();
-    let mut page = issei::tui::views::projects::ProjectsView::new(w.ws.clone(), bus.sender());
-    page.on_key(code(KeyCode::Enter));
-    page.on_key(key('j'));
-    page.on_key(key('e'));
-    let text = masked_frame(&mut page, 220, 34);
+    let mut area = issei::tui::views::area_env::EnvArea::new(w.ws.clone(), bus.sender());
+    w.ws.borrow_mut().side.focus = false;
+    let text = masked_frame(&mut area, 220, 34);
     assert!(text.contains(notice), "{text}");
-    assert!(matches!(page.on_key(key('R')), KeyOutcome::Overlay(_)));
+    assert!(matches!(area.on_key(key('R')), KeyOutcome::Overlay(_)));
     w.untouched();
 }
 
@@ -2310,27 +2307,27 @@ fn issei_env_relax_lists_applies_and_never_prints_a_value() {
     assert_eq!(snapshot(&repo), before, "the project folder is untouched");
 }
 
-/// The classic run tab (3) cycles a gitops project's real envs, says
-/// them, launches with the one shown, and a profile keeps it by name.
+/// The run tab (2) cycles a gitops project's real envs, says them,
+/// launches with the one shown, and a profile keeps its env by name.
 #[test]
-fn the_classic_picker_cycles_the_real_envs_and_launches_with_the_one_shown() {
-    use issei::tui::views::launch::LaunchView;
+fn the_run_tab_cycles_the_real_envs_and_launches_with_the_one_shown() {
+    use issei::tui::views::area_run::RunArea;
     let w = world();
     let bus: EventBus<Msg> = EventBus::new();
-    let mut v = LaunchView::new(w.ws.clone(), bus.sender());
-    let text = masked_frame(&mut v, 160, 24);
-    assert!(
-        text.contains("env   local   Space cycles local → dit → xq1 → pac → prod"),
-        "{text}"
-    );
-    // g: the env row; Space twice: xq1.
-    v.on_key(key('g'));
+    let mut v = RunArea::new(w.ws.clone(), bus.sender());
+    v.on_key(code(KeyCode::Tab)); // the Apps section
+    let text = masked_frame(&mut v, 160, 30);
+    let title = text
+        .lines()
+        .find(|l| l.starts_with("┌ apps of "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(title.contains("env [local] dit  xq1  pac  prod"), "{title}");
+    // Space twice: xq1.
     v.on_key(key(' '));
     v.on_key(key(' '));
-    let text = masked_frame(&mut v, 160, 24);
-    assert!(text.contains("env   xq1 "), "{text}");
-    // Enter on the app (on the env row it is the next env).
-    v.on_key(key('G'));
+    let text = masked_frame(&mut v, 160, 30);
+    assert!(text.contains("[xq1]"), "{text}");
+    // Enter: that env's values.
     v.on_key(code(KeyCode::Enter));
     let plan = v
         .checked_plan()
@@ -2341,27 +2338,37 @@ fn the_classic_picker_cycles_the_real_envs_and_launches_with_the_one_shown() {
         "xq1's values, not dev's"
     );
     assert!(a.env_source.as_deref().unwrap_or_default().contains("xq1"));
-    // p saves the set with the env by its name; loading it brings it back.
-    assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
-    v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("on-xq1".into())));
+    // A profile: Space on it saves its env by name; it starts with it.
+    let app = w.project().apps[0].app_id.clone();
+    let mut p = issei::model::Profile {
+        id: None,
+        name: "on-xq1".into(),
+        env: issei::model::EnvName::Local,
+        db_env: None,
+        mode: issei::model::Mode::Run,
+        apps: vec![("widget-api".into(), app)],
+        created_at: String::new(),
+        default: false,
+    };
+    w.ws.borrow().db.save_profile(&mut p).unwrap();
+    let mut v = RunArea::new(w.ws.clone(), bus.sender());
+    masked_frame(&mut v, 160, 30);
+    v.on_key(key(' '));
+    v.on_key(key(' '));
     let p = w.ws.borrow().db.get_profile("on-xq1").unwrap().unwrap();
     assert_eq!(p.env_name(), "xq1");
-    let text = masked_frame(&mut v, 160, 24);
-    assert!(text.contains("on-xq1"), "{text}");
-    assert!(text.contains("xq1    run    1 app(s)"), "{text}");
-    // Back to local by hand (xq1 → pac → prod → local), then the
-    // profile's row: xq1 again.
-    v.on_key(key('g'));
-    v.on_key(key(' '));
-    v.on_key(key(' '));
-    v.on_key(key(' '));
-    let text = masked_frame(&mut v, 160, 24);
-    assert!(text.contains("env   local "), "{text}");
-    v.on_key(key('j'));
-    v.on_key(key('j'));
-    v.on_key(key(' '));
-    let text = masked_frame(&mut v, 160, 24);
-    assert!(text.contains("env   xq1 "), "{text}");
+    let text = masked_frame(&mut v, 160, 30);
+    let row = text.lines().find(|l| l.starts_with("│ on-xq1")).unwrap();
+    assert!(row.contains("xq1"), "{text}");
+    v.on_key(code(KeyCode::Enter));
+    let plan = v.profile_plan().expect("the profile's plan");
+    assert!(
+        plan.apps[0]
+            .env_source
+            .as_deref()
+            .unwrap_or_default()
+            .contains("xq1")
+    );
     w.untouched();
 }
 

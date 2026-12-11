@@ -395,7 +395,7 @@ impl DraftReview {
             }
             Ok(at) => {
                 if self.store(false, at).is_ok() {
-                    self.goto = Some(super::APPS);
+                    self.goto = Some(super::PROJECTS);
                 }
             }
             Err(e) => self.error = Some(e),
@@ -484,7 +484,7 @@ impl DraftReview {
         let typed = clean(self.gitops.text());
         if typed.is_empty() {
             return match self.store(false, Located::Empty) {
-                Ok(()) => KeyOutcome::Goto(super::APPS),
+                Ok(()) => KeyOutcome::Goto(super::PROJECTS),
                 Err(()) => KeyOutcome::Consumed,
             };
         }
@@ -1244,7 +1244,7 @@ impl DraftReview {
     /// `y` (or Enter with no apps) on the library step: stored now.
     fn library_now(&mut self) -> KeyOutcome<Msg> {
         match self.store(true, Located::Empty) {
-            Ok(()) => KeyOutcome::Goto(super::APPS),
+            Ok(()) => KeyOutcome::Goto(super::PROJECTS),
             Err(()) => KeyOutcome::Consumed,
         }
     }

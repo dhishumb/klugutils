@@ -246,8 +246,8 @@ impl DashboardView {
 
     /// The log pane alone (the selected app's output, or every app's
     /// merged), with a failed app's own last lines under its reason at
-    /// the bottom: the dashboard's right half, and the running screen
-    /// of the project-first layout.
+    /// the bottom: the dashboard's right half, and the run tab's running section
+    /// (one layout since the four areas).
     pub fn render_log(&mut self, f: &mut Frame, right: Rect, theme: &Theme) {
         let ws = self.ws.borrow();
         let Some(run) = &ws.run else {

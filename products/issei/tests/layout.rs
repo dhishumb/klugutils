@@ -1,7 +1,9 @@
-//! The project-first layout (`issei --projects`, `layout = projects`)
-//! next to the classic one: which one opens, the classic tabs as they
-//! were, the projects / profiles / running screens driven through the
-//! real app (`App::handle` / `App::step`, as the loop drives it).
+//! The one layout (projects, run, env, stories, then settings, store,
+//! logs): whatever `--projects`, `--classic` or the *layout* setting
+//! say, the same seven tabs open. The projects list and the run tab
+//! (profiles, the apps of a project, the running set) driven through the
+//! real app (`App::handle` / `App::step`, as the loop drives it), or
+//! the run tab's view alone.
 
 use std::{
     path::{Path, PathBuf},
@@ -21,7 +23,7 @@ use issei::{
         engine::Engine,
         host,
         msg::Msg,
-        views::{PROFILES, PROJECTS, RUNNING, launch::LaunchView, projects::ProjectsView},
+        views::{PROJECTS, RUN, area_run::RunArea},
         workspace::{Shared, Workspace},
     },
 };
@@ -70,7 +72,7 @@ struct Harness {
 
 impl Harness {
     /// `fill` stores what the test needs before the workspace opens.
-    fn new(flag: Option<Layout>, fill: impl FnOnce(&Db, &Path)) -> Self {
+    fn new(fill: impl FnOnce(&Db, &Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
         let db = Db::open(&path.join("store")).unwrap();
@@ -79,8 +81,7 @@ impl Harness {
         let bus: EventBus<Msg> = EventBus::new();
         let tx = bus.sender();
         let mut app = App::new(bus, Theme::default());
-        let layout = host::layout_for(flag, &ws.borrow().cfg);
-        host::push_layout(&mut app, &ws, &tx, layout);
+        host::push_tabs(&mut app, &ws, &tx);
         Self {
             _dir: dir,
             app,
@@ -172,145 +173,41 @@ impl Harness {
     }
 }
 
-fn onboard(db: &Db, root: &Path) {
-    let draft = detect::scan(root, &Config::default()).unwrap();
-    issei::onboard::onboard(db, draft).unwrap();
-}
-
-/// The classic tabs, as they have always been.
-const CLASSIC: [&str; 9] = [
-    "apps", "env", "run", "story", "agent", "lint", "settings", "store", "logs",
+/// The seven tabs.
+const TABS: [&str; 7] = [
+    "projects", "run", "env", "stories", "settings", "store", "logs",
 ];
 
+/// `--projects`, `--classic` and the *layout* setting all open the one
+/// layout; each ask is one log line, nothing else.
 #[test]
-fn classic_opens_by_default_and_with_classic_and_projects_only_when_asked() {
+fn the_flags_and_the_setting_open_the_one_layout() {
     let mut cfg = Config::default();
     assert_eq!(cfg.layout, "classic");
-    assert_eq!(host::layout_for(None, &cfg), Layout::Classic);
-    assert_eq!(
-        host::layout_for(Some(Layout::Projects), &cfg),
-        Layout::Projects
-    );
+    assert_eq!(host::ignored_layout(None, &cfg), None);
+    for flag in [Layout::Projects, Layout::Classic] {
+        let line = host::ignored_layout(Some(flag), &cfg).unwrap();
+        assert!(
+            line.contains(&format!("--{}", flag.as_str())) && line.contains("ignored"),
+            "{line}"
+        );
+    }
     cfg.layout = "projects".into();
-    assert_eq!(host::layout_for(None, &cfg), Layout::Projects);
-    // `--classic` wins over the setting.
-    assert_eq!(
-        host::layout_for(Some(Layout::Classic), &cfg),
-        Layout::Classic
-    );
-    // Anything unreadable is the classic one.
-    cfg.layout = "tiles".into();
-    assert_eq!(host::layout_for(None, &cfg), Layout::Classic);
-
-    // The setting is stored and read like any other.
-    let h = Harness::new(None, |db, _| {
-        let mut c = Config::load(db).unwrap();
-        c.layout = "classic".into();
-        c.save(db).unwrap();
-    });
-    assert_eq!(h.titles(), CLASSIC);
-    let h = Harness::new(None, |db, _| {
-        let mut c = Config::load(db).unwrap();
-        c.layout = "projects".into();
-        c.save(db).unwrap();
-    });
-    assert_eq!(
-        h.titles(),
-        [
-            "projects",
-            "profiles",
-            "running (0)",
-            "story",
-            "agent",
-            "lint",
-            "settings",
-            "store",
-            "logs"
-        ]
-    );
-    let h = Harness::new(Some(Layout::Classic), |db, _| {
-        let mut c = Config::load(db).unwrap();
-        c.layout = "projects".into();
-        c.save(db).unwrap();
-    });
-    assert_eq!(h.titles(), CLASSIC);
-}
-
-/// The classic layout built through the new selection is the classic
-/// app: every tab draws the same frame as `push_tabs` alone.
-#[test]
-fn the_classic_layout_renders_as_before_with_the_new_code_present() {
-    let fill = |db: &Db, _: &Path| onboard(db, &fixture("node-single"));
-    for flag in [None, Some(Layout::Classic)] {
-        let mut new = Harness::new(flag, fill);
-        // The same store, the old way.
-        let mut old = {
-            let bus: EventBus<Msg> = EventBus::new();
-            let tx = bus.sender();
-            let mut app = App::new(bus, Theme::default());
-            host::push_tabs(&mut app, &new.ws, &tx);
-            app
-        };
-        assert_eq!(new.titles(), CLASSIC);
-        for i in 0..9usize {
-            new.app.select(i);
-            old.select(i);
-            let a = new.screen(120, 36);
-            let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
-            term.draw(|f| old.render(f)).unwrap();
-            let buf = term.backend().buffer();
-            let b = (0..36u16)
-                .map(|y| {
-                    (0..120u16)
-                        .map(|x| buf[(x, y)].symbol().to_string())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_string()
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(a, b, "tab {i}");
-            assert!(!a.contains("projects ("), "tab {i}:\n{a}");
-        }
+    let line = host::ignored_layout(None, &cfg).unwrap();
+    assert!(line.contains("layout setting is ignored"), "{line}");
+    for layout in ["classic", "projects", "tiles"] {
+        let h = Harness::new(|db, _| {
+            let mut c = Config::load(db).unwrap();
+            c.layout = layout.into();
+            c.save(db).unwrap();
+        });
+        assert_eq!(h.titles(), TABS, "{layout}");
     }
-}
-
-#[test]
-fn the_projects_layout_s_digits_reach_every_screen() {
-    let mut h = Harness::new(Some(Layout::Projects), |db, _| {
-        onboard(db, &fixture("node-single"))
-    });
-    for d in 1..=9u32 {
-        h.key(char::from_digit(d, 10).unwrap());
-        assert_eq!(h.app.active(), (d - 1) as usize);
-    }
-    h.key('1');
-    let s = h.screen(120, 36);
-    let bar = s.lines().next().unwrap();
-    for t in [
-        "projects",
-        "profiles",
-        "running (0)",
-        "story",
-        "lint",
-        "logs",
-    ] {
-        assert!(bar.contains(t), "{bar}");
-    }
-    // On the page too: a digit is never taken.
-    h.code(KeyCode::Enter);
-    h.key('3');
-    assert_eq!(h.app.active(), RUNNING);
-    h.key('2');
-    assert_eq!(h.app.active(), PROFILES);
-    h.key('1');
-    assert_eq!(h.app.active(), PROJECTS);
-    println!("{}", h.screen(120, 36));
 }
 
 #[test]
 fn two_hundred_projects_filter_as_you_type_without_blocking() {
-    let mut h = Harness::new(Some(Layout::Projects), |db, path| {
+    let mut h = Harness::new(|db, path| {
         for i in 0..200 {
             let slug = format!("proj-{i:03}");
             let mut a = StoredApp::new("svc", ".", AppKind::Custom);
@@ -343,6 +240,7 @@ fn two_hundred_projects_filter_as_you_type_without_blocking() {
     // proj-190 … proj-199: ten.
     let listed: Vec<&str> = s
         .lines()
+        .skip(2) // the tab bar and the legend
         .filter_map(|l| l.split('│').nth(1))
         .filter(|c| c.trim_start().starts_with("proj-"))
         .collect();
@@ -367,7 +265,7 @@ fn two_hundred_projects_filter_as_you_type_without_blocking() {
 /// imported as an app, as a store from before 6.0.0 has it (6.0.0's
 /// onboarding makes a config running an app's program that app's debug
 /// setup instead, and its first open folds such twins: this is the
-/// shape the page still has to show when a twin is left).
+/// shape the run tab still has to show when a twin is left).
 fn vscode_project(db: &Db, path: &Path, folder_run: &[&str]) {
     let repo = path.join("vscode-mono");
     copy_dir(&fixture("vscode-mono"), &repo);
@@ -383,9 +281,11 @@ fn vscode_project(db: &Db, path: &Path, folder_run: &[&str]) {
     issei::onboard::onboard(db, draft).unwrap();
 }
 
-/// A projects view over `ws`, drawn until its launch configs are read.
-fn page_over(ws: &Shared, bus: &EventBus<Msg>) -> (ProjectsView, String) {
-    let mut v = ProjectsView::new(ws.clone(), bus.sender());
+/// The run tab over `ws`, its Apps section focused, drawn until the
+/// launch configs are read.
+fn apps_over(ws: &Shared, bus: &EventBus<Msg>) -> (RunArea, String) {
+    let mut v = RunArea::new(ws.clone(), bus.sender());
+    v.on_key(KeyEvent::from(KeyCode::Tab));
     let end = Instant::now() + Duration::from_secs(20);
     loop {
         v.poll();
@@ -406,21 +306,20 @@ fn store_with(fill: impl FnOnce(&Db, &Path)) -> (tempfile::TempDir, Shared) {
     (dir, Workspace::with_db(db).unwrap().shared())
 }
 
-/// The app ids and the mode of the plan the page's last pre-flight
+/// The app ids and the mode of the plan the Apps section's last key
 /// built.
-fn planned(v: &ProjectsView) -> (Vec<String>, Mode) {
+fn planned(v: &RunArea) -> (Vec<String>, Mode) {
     let p = v.checked_plan().expect("a checked plan");
     (p.apps.iter().map(|a| a.app_id.clone()).collect(), p.mode)
 }
 
-/// `v` on an Apps row flips its role, service ↔ task, in the store
-/// (both apps of a folder + launch.json row: one program); a task's row
-/// says so. The classic Project view edits it as the `role` field.
+/// `v` on an app of the projects page flips its role, service ↔ task,
+/// in the store (both apps of a folder + launch.json program: one
+/// program, one role); the run tab's row says so. The app's fields
+/// (Enter) edit it as the `role` field too.
 #[test]
-fn v_on_an_apps_row_flips_its_role() {
-    let (_d, ws) = store_with(|db, path| vscode_project(db, path, &["node", "src/index.js"]));
-    let bus: EventBus<Msg> = EventBus::new();
-    let (mut v, _) = page_over(&ws, &bus);
+fn v_on_an_app_of_the_page_flips_its_role() {
+    let mut h = Harness::new(|db, path| vscode_project(db, path, &["node", "src/index.js"]));
     let roles = |ws: &Shared| {
         let w = ws.borrow();
         let p = w.db.get_project("vscode-mono").unwrap().unwrap();
@@ -428,22 +327,31 @@ fn v_on_an_apps_row_flips_its_role() {
         let config = p.apps.iter().find(|a| a.name == "Widget web").unwrap().role;
         (folder, config)
     };
-    let (before, _) = roles(&ws);
+    let (before, _) = roles(&h.ws);
     let flipped = match before {
         AppRole::Service => AppRole::Task,
         AppRole::Task => AppRole::Service,
     };
-    v.on_key(KeyEvent::from(KeyCode::Enter)); // into the page
-    v.on_key(KeyEvent::from(KeyCode::Char('j'))); // the app row
-    v.on_key(KeyEvent::from(KeyCode::Char('v')));
-    assert_eq!(roles(&ws), (flipped, flipped));
-    let s = draw(&mut v);
+    // The configs are read on a thread: wait for the page's section.
+    h.until("the debug setups", |h| {
+        !h.screen(120, 36).contains("reading .vscode")
+    });
+    h.code(KeyCode::Enter); // into the page: its first app
+    h.key('v');
+    assert_eq!(roles(&h.ws), (flipped, flipped));
+    h.key('2');
+    h.code(KeyCode::Tab); // the Apps section
+    h.until("the run tab's rows", |h| {
+        !h.screen(120, 36).contains("reading .vscode")
+    });
+    let s = h.screen(120, 36);
     let row = s.lines().find(|l| l.contains("· stopped")).unwrap();
-    // At the row's end (the test frame cuts its last character).
-    assert_eq!(row.contains("[task"), flipped == AppRole::Task, "{s}");
-    v.on_key(KeyEvent::from(KeyCode::Char('v')));
-    assert_eq!(roles(&ws), (before, before));
-    assert!(v.hints().iter().any(|(k, _)| *k == "v"), "{:?}", v.hints());
+    assert_eq!(row.contains("[task]"), flipped == AppRole::Task, "{s}");
+    h.key('1');
+    h.key('v');
+    assert_eq!(roles(&h.ws), (before, before));
+    let hints = h.app.view(PROJECTS).unwrap().hints();
+    assert!(hints.iter().any(|(k, _)| *k == "v"), "{hints:?}");
 }
 
 #[test]
@@ -452,12 +360,11 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
     let stored = ws.borrow().projects[0].apps.len();
     assert_eq!(stored, 2);
     let bus: EventBus<Msg> = EventBus::new();
-    let (mut v, s) = page_over(&ws, &bus);
+    let (mut v, s) = apps_over(&ws, &bus);
     println!("{s}");
     let rows: Vec<&str> = s.lines().filter(|l| l.contains("· stopped")).collect();
     assert_eq!(rows.len(), 1, "{s}");
     assert!(rows[0].contains("folder + launch.json: Widget web"), "{s}");
-    assert!(s.contains("imported as"), "{s}");
     // Enter runs the folder's app, b debugs the config's (no engine:
     // the checked plan stays to look at).
     let (folder, config) = {
@@ -467,8 +374,6 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
         let c = p.apps.iter().find(|a| a.name == "Widget web").unwrap();
         (f.app_id.clone(), c.app_id.clone())
     };
-    v.on_key(KeyEvent::from(KeyCode::Enter)); // into the page
-    v.on_key(KeyEvent::from(KeyCode::Char('j'))); // the app row
     v.on_key(KeyEvent::from(KeyCode::Char('b')));
     assert_eq!(planned(&v), (vec![config.clone()], Mode::Debug));
     assert!(!v.checked_plan().unwrap().apps[0].debug_wait);
@@ -480,7 +385,10 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
     v.on_key(KeyEvent::from(KeyCode::Char('b')));
     assert!(!v.checked_plan().unwrap().apps[0].debug_wait);
     v.on_key(KeyEvent::from(KeyCode::Enter));
-    assert_eq!(planned(&v), (vec![folder], Mode::Run));
+    assert_eq!(planned(&v), (vec![folder.clone()], Mode::Run));
+    // `t`: its test command.
+    v.on_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_eq!(planned(&v), (vec![folder], Mode::Test));
     // Presentation only: the store still holds both apps.
     let db_apps = ws
         .borrow()
@@ -493,8 +401,27 @@ fn a_folder_app_and_the_launch_config_running_it_are_one_row() {
     assert_eq!(db_apps, 2);
 }
 
+/// The projects page lists each launch config and what it is: the
+/// imported twin says so.
+#[test]
+fn the_page_lists_the_debug_setups() {
+    let mut h = Harness::new(|db, path| vscode_project(db, path, &["node", "src/index.js"]));
+    h.until("the debug setups", |h| {
+        !h.screen(120, 36).contains("reading .vscode")
+    });
+    let s = h.screen(120, 36);
+    assert!(s.contains("Debug setups"), "{s}");
+    let line = s.lines().find(|l| l.contains("Widget web")).unwrap();
+    assert!(line.contains("imported as"), "{s}");
+    assert!(
+        s.lines()
+            .any(|l| l.contains("Attach gadget") && l.contains("cannot run")),
+        "{s}"
+    );
+}
+
 /// A folder app on :8101 and the launch config running the same program
-/// on :8103 (the rehearsal's shape): one row, and the page says which
+/// on :8103 (the rehearsal's shape): one row, and the run tab says which
 /// key uses which port; each key's plan has that port.
 #[test]
 fn a_merged_row_says_enter_runs_the_folder_s_port_and_b_the_config_s() {
@@ -508,7 +435,7 @@ fn a_merged_row_says_enter_runs_the_folder_s_port_and_b_the_config_s() {
     });
     ws.borrow_mut().reload().unwrap();
     let bus: EventBus<Msg> = EventBus::new();
-    let (mut v, s) = page_over(&ws, &bus);
+    let (mut v, s) = apps_over(&ws, &bus);
     let rows: Vec<&str> = s.lines().filter(|l| l.contains("· stopped")).collect();
     assert_eq!(rows.len(), 1, "{s}");
     assert!(rows[0].contains(":8101 b:8103"), "{s}");
@@ -519,10 +446,8 @@ fn a_merged_row_says_enter_runs_the_folder_s_port_and_b_the_config_s() {
         let c = p.apps.iter().find(|a| a.name == "Widget web").unwrap();
         (f.app_id.clone(), c.app_id.clone())
     };
-    let hint = format!("  {folder}: Enter runs :8101 (folder); b debugs :8103 via \"Widget web\"");
-    assert!(s.lines().any(|l| l.ends_with(&hint[2..])), "{s}");
-    v.on_key(KeyEvent::from(KeyCode::Enter)); // into the page
-    v.on_key(KeyEvent::from(KeyCode::Char('j'))); // the app row
+    let hint = format!("{folder}: Enter runs :8101 (folder); b debugs :8103 via \"Widget web\"");
+    assert!(s.lines().any(|l| l.contains(&hint)), "{s}");
     v.on_key(KeyEvent::from(KeyCode::Char('b')));
     let p = v.checked_plan().unwrap();
     assert_eq!(
@@ -546,11 +471,11 @@ fn a_merged_row_says_enter_runs_the_folder_s_port_and_b_the_config_s() {
         }
     }
     ws.borrow_mut().reload().unwrap();
-    let (_v, s) = page_over(&ws, &bus);
+    let (_v, s) = apps_over(&ws, &bus);
     let row = s.lines().find(|l| l.contains("· stopped")).unwrap();
     assert!(row.contains(":8101 ") && !row.contains(" b:"), "{s}");
-    let hint = format!("  {folder}: Enter runs :8101 (folder); b debugs :8101 via \"Widget web\"");
-    assert!(s.lines().any(|l| l.ends_with(&hint[2..])), "{s}");
+    let hint = format!("{folder}: Enter runs :8101 (folder); b debugs :8101 via \"Widget web\"");
+    assert!(s.lines().any(|l| l.contains(&hint)), "{s}");
 }
 
 #[test]
@@ -569,48 +494,17 @@ fn a_launch_config_that_cannot_be_told_apart_is_its_own_labelled_row() {
     });
     ws.borrow_mut().reload().unwrap();
     let bus: EventBus<Msg> = EventBus::new();
-    let (_v, s) = page_over(&ws, &bus);
+    let (_v, s) = apps_over(&ws, &bus);
     let rows: Vec<&str> = s.lines().filter(|l| l.contains("· stopped")).collect();
     assert_eq!(rows.len(), 2, "{s}");
-    assert!(rows[0].trim_end().ends_with("from folder"), "{s}");
+    assert!(
+        rows[0]
+            .trim_end_matches('│')
+            .trim_end()
+            .ends_with("from folder"),
+        "{s}"
+    );
     assert!(rows[1].contains("from launch.json: Widget web"), "{s}");
-}
-
-#[test]
-fn run_and_debug_from_the_page_build_the_run_tab_s_plan() {
-    let (_d, ws) = {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(dir.path()).unwrap();
-        onboard(&db, &fixture("node-single"));
-        (dir, Workspace::with_db(db).unwrap().shared())
-    };
-    let bus: EventBus<Msg> = EventBus::new();
-    for mode in [Mode::Run, Mode::Debug] {
-        // The classic Run tab: the project's app is checked; Enter
-        // pre-flights.
-        let mut run = LaunchView::new(ws.clone(), bus.sender());
-        draw(&mut run);
-        if mode == Mode::Debug {
-            run.on_key(KeyEvent::from(KeyCode::Char('g')));
-            run.on_key(KeyEvent::from(KeyCode::Char('j')));
-            run.on_key(KeyEvent::from(KeyCode::Char(' ')));
-        }
-        run.on_key(KeyEvent::from(KeyCode::Char('G')));
-        run.on_key(KeyEvent::from(KeyCode::Enter));
-        let classic = format!("{:?}", run.checked_plan().expect("a plan"));
-
-        let mut page = ProjectsView::new(ws.clone(), bus.sender());
-        draw(&mut page);
-        page.on_key(KeyEvent::from(KeyCode::Enter));
-        page.on_key(KeyEvent::from(KeyCode::Char('j')));
-        page.on_key(KeyEvent::from(if mode == Mode::Debug {
-            KeyCode::Char('b')
-        } else {
-            KeyCode::Enter
-        }));
-        let ours = format!("{:?}", page.checked_plan().expect("a plan"));
-        assert_eq!(classic, ours, "{mode}");
-    }
 }
 
 fn draw(v: &mut dyn View<Msg>) -> String {
@@ -651,17 +545,19 @@ fn gitops_project(db: &Db, path: &Path) {
     .unwrap();
 }
 
-/// The env names in the order a line shows them.
+/// The env names in the order the Apps section's title shows them.
 fn envs_on(line: &str) -> Vec<String> {
-    line.split_whitespace()
-        .skip(1)
+    let at = line.find(" env ").unwrap() + 5;
+    line[at..]
+        .split_whitespace()
+        .take_while(|w| !w.starts_with('─'))
         .map(|w| w.trim_matches(|c| c == '[' || c == ']').to_string())
         .collect()
 }
 
 #[test]
-fn the_page_and_the_profiles_screen_list_envs_local_dit_xq1_prod() {
-    let mut h = Harness::new(Some(Layout::Projects), |db, path| {
+fn the_run_tab_lists_envs_local_dit_xq1_prod_and_space_cycles_them() {
+    let mut h = Harness::new(|db, path| {
         gitops_project(db, path);
         let mut p = Profile {
             id: None,
@@ -678,32 +574,33 @@ fn the_page_and_the_profiles_screen_list_envs_local_dit_xq1_prod() {
         db.save_profile(&mut p).unwrap();
     });
     h.select("widget-api");
+    // The page's env line counts for local.
     let s = h.screen(120, 36);
-    let line = s
-        .lines()
-        .find_map(|l| {
-            l.split('│')
-                .nth(2)
-                .filter(|c| c.trim_start().starts_with("env "))
-        })
-        .unwrap_or_else(|| panic!("{s}"));
-    assert_eq!(envs_on(line), ["local", "dit", "xq1", "pac", "prod"], "{s}");
     assert!(s.contains("missing for local"), "{s}");
-    println!("{s}");
 
     h.key('2');
     let s = h.screen(120, 36);
+    println!("{s}");
     let line = s
         .lines()
-        .find_map(|l| {
-            l.split('│')
-                .nth(2)
-                .filter(|c| c.trim_start().starts_with("env "))
-        })
+        .find(|l| l.starts_with("┌ apps of widget-api"))
         .unwrap_or_else(|| panic!("{s}"));
     assert_eq!(envs_on(line), ["local", "dit", "xq1", "pac", "prod"], "{s}");
+    assert!(line.contains("[local]"), "{line}");
     // The profile's stored env (dev) is the store's dit.
-    assert!(line.contains("[dit]"), "{line}");
+    let row = s.lines().find(|l| l.starts_with("│ api only")).unwrap();
+    assert!(row.contains("dit"), "{s}");
+    // Space on the Apps section: the next real env.
+    h.code(KeyCode::Tab);
+    for want in ["dit", "xq1", "pac", "prod", "local"] {
+        h.key(' ');
+        let s = h.screen(120, 36);
+        let line = s
+            .lines()
+            .find(|l| l.starts_with("┌ apps of widget-api"))
+            .unwrap();
+        assert!(line.contains(&format!("[{want}]")), "{line}");
+    }
 }
 
 /// A project `slug` at `path/slug` with one service `svc` that listens
@@ -745,9 +642,9 @@ fn phase(h: &Harness) -> Option<issei::launch::Phase> {
 }
 
 #[test]
-fn a_profile_across_two_projects_starts_from_the_profiles_screen_and_stops_from_running() {
+fn a_profile_across_two_projects_starts_with_one_key_and_stops_from_the_running_set() {
     let (pa, pb) = (free_port(), free_port());
-    let mut h = Harness::new(Some(Layout::Projects), |db, path| {
+    let mut h = Harness::new(|db, path| {
         fake_project(db, path, "alpha", pa, None);
         fake_project(db, path, "beta", pb, None);
         let mut p = Profile {
@@ -771,8 +668,10 @@ fn a_profile_across_two_projects_starts_from_the_profiles_screen_and_stops_from_
     println!("{s}");
     assert!(s.contains("aaa both"), "{s}");
     assert!(s.contains("alpha") && s.contains("beta"), "{s}");
+    // The one-app profiles made for every app are not listed.
+    assert!(s.contains("profiles (1)"), "{s}");
     h.code(KeyCode::Enter);
-    assert_eq!(h.app.active(), RUNNING, "{}", h.notice());
+    assert_eq!(h.app.active(), RUN, "{}", h.notice());
     h.until("both apps up", |h| {
         phase(h) == Some(issei::launch::Phase::Ready)
     });
@@ -780,29 +679,31 @@ fn a_profile_across_two_projects_starts_from_the_profiles_screen_and_stops_from_
     let s = h.screen(120, 36);
     println!("{s}");
     assert!(s.contains("running (2)"), "{s}");
-    let rows: Vec<&str> = s.lines().filter(|l| l.contains("● up")).collect();
+    // The running set's table: one row per app.
+    let rows: Vec<&str> = s
+        .lines()
+        .filter(|l| l.starts_with("│svc ") && l.contains("● up"))
+        .collect();
     assert_eq!(rows.len(), 2, "{s}");
     assert!(rows[0].contains("alpha") && rows[1].contains("beta"), "{s}");
-    // The project page marks both running.
+    // The projects list marks both running.
     h.key('1');
     let s = h.screen(120, 36);
     assert_eq!(s.lines().filter(|l| l.starts_with("│▶ ")).count(), 2, "{s}");
-    // x on the running screen: the dashboard's stop, confirmed.
-    h.key('3');
+    // x in the running set: the dashboard's stop, confirmed.
+    h.key('2');
     h.key('x');
     h.code(KeyCode::Enter);
     h.until("the run stopped", |h| {
         phase(h) == Some(issei::launch::Phase::Stopped)
     });
     assert!(!port_open(pa) && !port_open(pb));
-    let s = h.screen(120, 36);
-    assert!(s.contains("running (0)"), "{s}");
     h.shutdown();
 }
 
 #[test]
-fn profiles_are_made_renamed_and_deleted_on_the_profiles_screen() {
-    let mut h = Harness::new(Some(Layout::Projects), |db, path| {
+fn profiles_are_made_renamed_and_deleted_in_the_run_tab() {
+    let mut h = Harness::new(|db, path| {
         fake_project(db, path, "alpha", 1, None);
         fake_project(db, path, "beta", 2, None);
     });
@@ -859,20 +760,21 @@ fn profiles_are_made_renamed_and_deleted_on_the_profiles_screen() {
         serde_json::json!([{"project": "alpha", "app": "svc"}, {"project": "beta", "app": "svc"}])
     );
     assert_eq!(smoke["default"], false);
-    // e: renamed (select it first: the list is in name order).
-    let names: Vec<String> =
-        h.ws.borrow()
-            .db
-            .list_profiles()
+    // m: its mode, saved with it (run → debug → test → run).
+    for want in ["debug", "test", "run"] {
+        h.key('m');
+        let v = list();
+        let p = v
+            .as_array()
             .unwrap()
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-    let at = names.iter().position(|n| n == "smoke").unwrap();
-    h.key('g');
-    for _ in 0..at {
-        h.key('j');
+            .iter()
+            .find(|p| p["name"] == "smoke")
+            .unwrap()
+            .clone();
+        assert_eq!(p["mode"], want, "{p}");
     }
+    // e: renamed (the only listed profile: the one-app ones are not).
+    h.key('g');
     h.key('e');
     for _ in 0.."smoke".len() {
         h.code(KeyCode::Backspace);
@@ -928,14 +830,11 @@ fn python_project(db: &Db, path: &Path, port: u16, venv: bool) {
 }
 
 #[test]
-fn a_python_app_with_no_venv_is_refused_on_the_page_and_nothing_starts() {
+fn a_python_app_with_no_venv_is_refused_in_the_run_tab_and_nothing_starts() {
     let port = free_port();
-    let mut h = Harness::new(Some(Layout::Projects), |db, path| {
-        python_project(db, path, port, false)
-    })
-    .with_engine();
-    h.code(KeyCode::Enter);
-    h.key('j');
+    let mut h = Harness::new(|db, path| python_project(db, path, port, false)).with_engine();
+    h.key('2');
+    h.code(KeyCode::Tab); // the Apps section
     h.code(KeyCode::Enter);
     let s = h.screen(120, 40);
     println!("{s}");
@@ -946,26 +845,24 @@ fn a_python_app_with_no_venv_is_refused_on_the_page_and_nothing_starts() {
     h.code(KeyCode::Enter);
     h.step();
     assert!(h.ws.borrow().run.is_none());
-    assert_eq!(h.app.active(), PROJECTS);
+    assert_eq!(h.app.active(), RUN);
     assert!(!port_open(port));
     h.shutdown();
 }
 
 #[test]
-fn a_python_app_with_a_venv_starts_from_the_page() {
+fn a_python_app_with_a_venv_starts_from_the_run_tab() {
     let port = free_port();
-    let mut h = Harness::new(Some(Layout::Projects), |db, path| {
-        python_project(db, path, port, true)
-    })
-    .with_engine();
+    let mut h = Harness::new(|db, path| python_project(db, path, port, true)).with_engine();
+    h.key('2');
+    h.code(KeyCode::Tab);
     h.code(KeyCode::Enter);
-    h.key('j');
-    h.code(KeyCode::Enter);
-    assert_eq!(h.app.active(), RUNNING, "{}", h.notice());
+    assert_eq!(h.app.active(), RUN, "{}", h.notice());
     h.until("the app up", |h| {
         phase(h) == Some(issei::launch::Phase::Ready)
     });
     assert!(port_open(port));
+    // The start moved the keyboard to the running set: x stops.
     h.key('x');
     h.code(KeyCode::Enter);
     h.until("stopped", |h| {
@@ -998,50 +895,34 @@ fn crashing_project(db: &Db, path: &Path, port: u16) {
 }
 
 #[test]
-fn a_failed_start_shows_the_app_s_own_last_lines_masked_in_both_layouts() {
-    for layout in [Layout::Projects, Layout::Classic] {
-        let port = free_port();
-        let mut h =
-            Harness::new(Some(layout), |db, path| crashing_project(db, path, port)).with_engine();
-        match layout {
-            Layout::Projects => {
-                h.code(KeyCode::Enter);
-                h.key('j');
-                h.code(KeyCode::Enter);
-                assert_eq!(h.app.active(), RUNNING, "{}", h.notice());
-            }
-            Layout::Classic => {
-                // The Run tab: its picker, the app checked; Enter checks,
-                // `!` starts.
-                h.key('3');
-                h.code(KeyCode::Tab);
-                h.key('G');
-                h.code(KeyCode::Enter);
-                h.key('!');
-            }
-        }
-        h.until("the failure", |h| {
-            matches!(
-                phase(h),
-                Some(issei::launch::Phase::Failed(_) | issei::launch::Phase::Stopped)
-            ) && h.ws.borrow().run.as_ref().is_some_and(|r| {
-                r.apps
-                    .iter()
-                    .any(|a| matches!(a.status, issei::launch::AppStatus::Failed(_)))
-            })
-        });
-        h.until("the teardown", |h| {
-            h.ws.borrow().run.as_ref().is_some_and(|r| !r.is_active())
-        });
-        let s = h.screen(120, 36);
-        println!("{layout:?}:\n{s}");
-        assert!(s.contains("svc failed — its last output"), "{s}");
-        assert!(s.contains("Traceback (most recent call last):"), "{s}");
-        assert!(s.contains("  File \"app.py\", line 3, in <module>"), "{s}");
-        assert!(s.contains("KeyError: bad token ********"), "{s}");
-        assert!(!s.contains(SECRET), "{s}");
-        h.shutdown();
-    }
+fn a_failed_start_shows_the_app_s_own_last_lines_masked() {
+    let port = free_port();
+    let mut h = Harness::new(|db, path| crashing_project(db, path, port)).with_engine();
+    h.key('2');
+    h.code(KeyCode::Tab);
+    h.code(KeyCode::Enter);
+    assert_eq!(h.app.active(), RUN, "{}", h.notice());
+    h.until("the failure", |h| {
+        matches!(
+            phase(h),
+            Some(issei::launch::Phase::Failed(_) | issei::launch::Phase::Stopped)
+        ) && h.ws.borrow().run.as_ref().is_some_and(|r| {
+            r.apps
+                .iter()
+                .any(|a| matches!(a.status, issei::launch::AppStatus::Failed(_)))
+        })
+    });
+    h.until("the teardown", |h| {
+        h.ws.borrow().run.as_ref().is_some_and(|r| !r.is_active())
+    });
+    let s = h.screen(120, 48);
+    println!("{s}");
+    assert!(s.contains("svc failed — its last output"), "{s}");
+    assert!(s.contains("Traceback (most recent call last):"), "{s}");
+    assert!(s.contains("  File \"app.py\", line 3, in <module>"), "{s}");
+    assert!(s.contains("KeyError: bad token ********"), "{s}");
+    assert!(!s.contains(SECRET), "{s}");
+    h.shutdown();
 }
 
 #[test]
