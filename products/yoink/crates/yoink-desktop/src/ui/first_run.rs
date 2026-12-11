@@ -11,6 +11,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+use crate::keys::Scope;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateStep {
     Password,
@@ -78,7 +80,7 @@ impl FirstRunState {
 
 pub const MENU_ITEMS: [&str; 2] = ["Create new vault", "Use existing vault"];
 
-pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState) {
+pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState, page: usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -114,11 +116,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState) {
         FirstRunStep::AdoptExisting(s) => render_adopt(f, chunks[1], s),
     }
 
-    let help = match &state.step {
-        FirstRunStep::Menu { .. } => "↑/↓ select  Enter open  Esc quit",
-        FirstRunStep::CreateNew(_) => "Enter next  Esc back",
-        FirstRunStep::AdoptExisting(_) => "Enter adopt  Esc back",
+    let scope = match &state.step {
+        FirstRunStep::Menu { .. } => Scope::FirstRun,
+        FirstRunStep::CreateNew(_) => Scope::FirstRunNew,
+        FirstRunStep::AdoptExisting(_) => Scope::FirstRunAdopt,
     };
+    let help = crate::keys::footer(scope, chunks[2].width as usize, page, None);
     f.render_widget(
         Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
         chunks[2],

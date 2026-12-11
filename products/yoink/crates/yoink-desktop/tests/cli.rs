@@ -536,6 +536,55 @@ fn the_revealed_value_is_never_in_argv_or_a_file() {
     }
 }
 
+/// `yoink keys` prints the TUI's key table, every row of it, as text,
+/// JSON or TSV, filtered by a query; it needs no vault and asks no
+/// keystore (here one that refuses), and a query that keeps nothing
+/// exits 1.
+#[test]
+fn keys_prints_the_whole_table_as_json_tsv_and_text() {
+    let s = Scratch::new();
+    let k = Keys::Refuse;
+    let all = yoink_desktop::keys::help().rows().len();
+
+    let o = s.run(&k, &["keys", "--json"], None);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(
+        (v["schema"].as_u64(), v["product"].as_str()),
+        (Some(1), Some("yoink"))
+    );
+    let rows = v["keys"].as_array().unwrap();
+    assert_eq!(rows.len(), all);
+    assert!(rows.len() >= 66);
+    for b in yoink_desktop::keys::BINDINGS {
+        assert!(
+            rows.iter()
+                .any(|r| r["what"] == b.what && r["topic"] == b.scope.title()),
+            "{:?} {} not in the JSON",
+            b.scope,
+            b.what
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|r| r["keys"] == "Tab" && r["topic"] == "List")
+    );
+
+    let o = s.run(&k, &["keys", "--tsv"], None);
+    assert_eq!(code(&o), 0);
+    assert_eq!(out(&o).lines().count(), all + 1, "a header, then every row");
+
+    let o = s.run(&k, &["keys", "lock", "the"], None);
+    assert_eq!(code(&o), 0);
+    assert!(out(&o).contains("lock the vault"), "{}", out(&o));
+    assert!(!out(&o).contains("copy the password"));
+
+    let o = s.run(&k, &["keys", "--json", "no-such-key-anywhere"], None);
+    assert_eq!(code(&o), 1);
+    assert!(out(&o).is_empty());
+    assert!(!s.dir.join("vault.db").exists(), "nothing written");
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         let p = e.path();

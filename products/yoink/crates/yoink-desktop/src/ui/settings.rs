@@ -147,7 +147,7 @@ pub struct MenuContext<'a> {
     pub custom_categories: &'a [String],
 }
 
-pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext) {
+pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext, page: usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -175,13 +175,11 @@ pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext
         }
     }
 
-    let help = match &state.view {
-        SettingsView::Menu { .. } => state
-            .status
-            .clone()
-            .unwrap_or_else(|| keys::footer(state.scope())),
-        _ => keys::footer(state.scope()),
+    let status = match &state.view {
+        SettingsView::Menu { .. } => state.status.as_deref(),
+        _ => None,
     };
+    let help = keys::footer(state.scope(), chunks[2].width as usize, page, status);
     let footer = Paragraph::new(help).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);
 }

@@ -49,7 +49,7 @@ impl UnlockState {
     }
 }
 
-pub fn render(f: &mut Frame, area: Rect, state: &UnlockState) {
+pub fn render(f: &mut Frame, area: Rect, state: &UnlockState, page: usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -131,7 +131,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &UnlockState) {
             .style(Style::default().fg(Color::Red));
         f.render_widget(msg, chunks[2]);
     } else {
-        let hint = Paragraph::new("press Enter to unlock, Esc to quit")
+        // The keys, from the table: the line itself (no padding), centred.
+        let keys =
+            crate::keys::footer_line(crate::keys::Scope::Unlock, chunks[2].width as usize, page);
+        let hint = Paragraph::new(keys.text)
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::DarkGray));
         f.render_widget(hint, chunks[2]);

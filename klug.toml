@@ -201,7 +201,7 @@ platforms = ["macos", "linux"]                   # linux: works on X11; needs a 
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = "v2.3.0"
+tag = "v2.4.0"
 # 2.0.0: scripts/install.sh builds, signs and installs ~/.local/bin/yoink
 # (no more `cargo install`), migrates a 1.x vault.yoink to vault.db +
 # vault.key on the way (the master password, twice), and removes the 1.x

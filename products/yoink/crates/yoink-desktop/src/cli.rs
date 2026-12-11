@@ -83,6 +83,9 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: PasswordCmd,
     },
+    /// The TUI's keys, from the table its help and footers are built from
+    /// (reads no vault and no key).
+    Keys(KeysArgs),
     /// Linux: the clipboard helper `--copy` and the TUI start, which
     /// serves a copy (the text on stdin) after yoink exits and clears it
     /// after `secs` (see `clipboard`). Not for people.
@@ -232,6 +235,44 @@ pub struct ImportArgs {
     pub delete: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct KeysArgs {
+    /// `{"schema":1,"product":"yoink","keys":[{keys, what, topic, section}]}`.
+    #[arg(long, conflicts_with = "tsv")]
+    pub json: bool,
+    /// `keys<TAB>what<TAB>topic<TAB>section`, a header line first.
+    #[arg(long)]
+    pub tsv: bool,
+    /// Keep the rows holding every word (any case; exit 1 when none do).
+    pub query: Vec<String>,
+}
+
+/// `yoink keys`: the rows `args` asks for, as text, JSON or TSV; `None`
+/// when a query keeps nothing.
+pub fn keys_out(args: &KeysArgs) -> Option<String> {
+    let help = crate::keys::help().filter(&args.query.join(" "));
+    if help.is_empty() {
+        return None;
+    }
+    Some(if args.json {
+        help.to_json("yoink") + "\n"
+    } else if args.tsv {
+        help.to_tsv()
+    } else {
+        help.render(usize::MAX)
+    })
+}
+
+fn keys(args: KeysArgs) -> Result<()> {
+    match keys_out(&args) {
+        Some(out) => {
+            print!("{out}");
+            Ok(())
+        }
+        None => Err(Error::NotFound),
+    }
+}
+
 /// How this call may get at the key: a `--json` call, or one with no
 /// terminal on stdin (Pluck's), is a program's and never asks.
 struct Ctx {
@@ -273,6 +314,7 @@ pub fn run(cmd: Cmd, password_stdin: bool) -> Result<()> {
         Cmd::Password {
             cmd: PasswordCmd::Change,
         } => change_password(),
+        Cmd::Keys(a) => keys(a),
         Cmd::ServeClipboard { secs } => clipboard::serve(secs),
     }
 }

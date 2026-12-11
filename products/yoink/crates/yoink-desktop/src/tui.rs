@@ -1,11 +1,12 @@
+#[cfg(not(test))]
+use crate::clipboard;
 use crate::{
-    clipboard,
     keys::{self, Scope},
     ops,
     session::{self, NoKey, Session, Via},
     storage::{Layout, State},
     ui::{
-        detail::{DetailState, EditMode as DetailEditMode, Mode as DetailMode},
+        detail::{DetailState, EditMode as DetailEditMode},
         first_run::{
             AdoptState, CreateState, CreateStep, FirstRunState, FirstRunStep,
             MENU_ITEMS as FIRST_RUN_MENU_ITEMS,
@@ -55,7 +56,32 @@ struct App {
     screen: Screen,
     /// The `?` help, open over `screen`.
     help: Option<HelpView>,
+    /// The footer's page ([`keys::PAGE_KEY`] turns it); back to the first
+    /// whenever the scope changes.
+    foot_page: usize,
     last_activity: Instant,
+}
+
+/// What a key did: no arm took it, an arm took it, or it quits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Did {
+    Ignored,
+    Used,
+    Quit,
+}
+
+/// A secret to the clipboard, cleared after `clear_after`.
+#[cfg(not(test))]
+fn copy_secret(text: &str, clear_after: Duration) -> Result<()> {
+    clipboard::copy_with_autoclear(text, clear_after)
+}
+
+/// Under test the TUI never reaches the system clipboard: a copy is
+/// counted, nothing else.
+#[cfg(test)]
+fn copy_secret(_text: &str, _clear_after: Duration) -> Result<()> {
+    tests::COPIES.with(|c| c.set(c.get() + 1));
+    Ok(())
 }
 
 impl App {
@@ -66,6 +92,7 @@ impl App {
             vault: Vault::new(),
             screen: Screen::Unlock(UnlockState::new(UnlockMode::Keystore)),
             help: None,
+            foot_page: 0,
             last_activity: Instant::now(),
         };
         app.start();
@@ -212,22 +239,23 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -
         }
         app.touch();
 
-        let exit = handle_key(&mut app, key.code, key.modifiers)?;
-        if exit {
+        if handle_key(&mut app, key.code, key.modifiers)? == Did::Quit {
             return Ok(());
         }
     }
 }
 
-/// The screen, and the help over it when open.
+/// The screen, and the help over it when open. The footer of the scope
+/// the keys go to gets the page [`keys::PAGE_KEY`] turned to.
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
+    let page = if app.help.is_some() { 0 } else { app.foot_page };
     match &mut app.screen {
-        Screen::FirstRun(s) => crate::ui::first_run::render(f, area, s),
-        Screen::Unlock(s) => crate::ui::unlock::render(f, area, s),
-        Screen::List(s) => crate::ui::list::render(f, area, &app.vault, s),
-        Screen::Detail(s) => crate::ui::detail::render(f, area, s),
-        Screen::Generator(s) => crate::ui::generator::render(f, area, s),
+        Screen::FirstRun(s) => crate::ui::first_run::render(f, area, s, page),
+        Screen::Unlock(s) => crate::ui::unlock::render(f, area, s, page),
+        Screen::List(s) => crate::ui::list::render(f, area, &app.vault, s, page),
+        Screen::Detail(s) => crate::ui::detail::render(f, area, s, page),
+        Screen::Generator(s) => crate::ui::generator::render(f, area, s, page),
         Screen::Settings(s) => {
             let vault_path = app.layout.db.display().to_string();
             let ctx = crate::ui::settings::MenuContext {
@@ -237,71 +265,152 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
                 custom_category_count: app.vault.settings.custom_categories.len(),
                 custom_categories: &app.vault.settings.custom_categories,
             };
-            crate::ui::settings::render(f, area, s, ctx);
+            crate::ui::settings::render(f, area, s, ctx, page);
         }
     }
     if let Some(view) = &mut app.help {
-        crate::ui::help::render(f, area, &keys::help(), view);
+        crate::ui::help::render(f, area, view, app.foot_page);
     }
 }
 
-/// Which rows of the key table apply on `screen`; none on the first-run
-/// and unlock screens, which are not in it.
-fn key_scope(screen: &Screen) -> Option<Scope> {
+/// Which rows of the key table apply on `screen`.
+fn key_scope(screen: &Screen) -> Scope {
     match screen {
-        Screen::FirstRun(_) | Screen::Unlock(_) => None,
-        Screen::List(s) => Some(s.scope()),
-        Screen::Detail(s) => Some(s.scope()),
-        Screen::Generator(_) => Some(Scope::Generator),
-        Screen::Settings(s) => Some(s.scope()),
+        Screen::FirstRun(s) => match s.step {
+            FirstRunStep::Menu { .. } => Scope::FirstRun,
+            FirstRunStep::CreateNew(_) => Scope::FirstRunNew,
+            FirstRunStep::AdoptExisting(_) => Scope::FirstRunAdopt,
+        },
+        Screen::Unlock(_) => Scope::Unlock,
+        Screen::List(s) => s.scope(),
+        Screen::Detail(s) => s.scope(),
+        Screen::Generator(_) => Scope::Generator,
+        Screen::Settings(s) => s.scope(),
     }
 }
 
-fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+/// The scope the next key goes to: the help when it is open.
+fn current_scope(app: &App) -> Scope {
+    if app.help.is_some() {
+        Scope::Help
+    } else {
+        key_scope(&app.screen)
+    }
+}
+
+/// A key as the table writes it (`j`, `Space`, `Shift+Tab`, `ctrl+u`,
+/// `F1`); `None` for keys the table has no name for.
+fn key_name(code: KeyCode, mods: KeyModifiers) -> Option<String> {
+    let base = match code {
+        KeyCode::Char(' ') => "Space".to_string(),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "Enter".into(),
+        KeyCode::Esc => "Esc".into(),
+        KeyCode::Tab => "Tab".into(),
+        KeyCode::BackTab => "Shift+Tab".into(),
+        KeyCode::Backspace => "Backspace".into(),
+        KeyCode::Up => "Up".into(),
+        KeyCode::Down => "Down".into(),
+        KeyCode::Left => "Left".into(),
+        KeyCode::Right => "Right".into(),
+        KeyCode::PageUp => "PageUp".into(),
+        KeyCode::PageDown => "PageDown".into(),
+        KeyCode::Home => "Home".into(),
+        KeyCode::End => "End".into(),
+        KeyCode::Delete => "Delete".into(),
+        KeyCode::Insert => "Insert".into(),
+        KeyCode::F(n) => format!("F{n}"),
+        _ => return None,
+    };
+    Some(if mods.contains(KeyModifiers::CONTROL) {
+        format!("ctrl+{base}")
+    } else if mods.contains(KeyModifiers::ALT) {
+        format!("alt+{base}")
+    } else {
+        base
+    })
+}
+
+fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Did> {
+    let before = current_scope(app);
+    let did = dispatch_key(app, code, mods);
+    if current_scope(app) != before {
+        app.foot_page = 0;
+    }
+    did
+}
+
+/// The global keys first (`F2` the footer's page, `F1` the help), then the
+/// help when it is open, `?` where the table binds it, and the screen.
+/// A key with Ctrl or Alt reaches a screen only where the table binds it
+/// (`ctrl+u` in the search), so a held modifier never types or acts.
+fn dispatch_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Did> {
+    let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if code == KeyCode::F(2) && plain {
+        app.foot_page = app.foot_page.wrapping_add(1);
+        return Ok(Did::Used);
+    }
     if let Some(view) = &mut app.help {
-        if handle_help(view, code, mods) {
+        if !plain {
+            return Ok(Did::Ignored);
+        }
+        if code == KeyCode::F(1) {
+            app.help = None;
+            return Ok(Did::Used);
+        }
+        let (did, close) = handle_help(view, code);
+        if close {
             app.help = None;
         }
-        return Ok(false);
+        return Ok(did);
     }
-    // `?` opens the help where the table binds it: never where it is text
-    // (a search, a field).
-    if code == KeyCode::Char('?')
-        && !mods.contains(KeyModifiers::CONTROL)
-        && key_scope(&app.screen).is_some_and(|s| keys::binds(s, "?"))
-    {
-        app.help = Some(HelpView::default());
-        return Ok(false);
+    let scope = key_scope(&app.screen);
+    if plain && (code == KeyCode::F(1) || (code == KeyCode::Char('?') && keys::binds(scope, "?"))) {
+        app.help = Some(HelpView::open(scope));
+        return Ok(Did::Used);
+    }
+    if !plain && !key_name(code, mods).is_some_and(|k| keys::binds(scope, &k)) {
+        return Ok(Did::Ignored);
     }
     match &mut app.screen {
         Screen::FirstRun(_) => handle_first_run(app, code, mods),
         Screen::Unlock(_) => handle_unlock(app, code),
         Screen::List(_) => handle_list(app, code, mods),
-        Screen::Detail(_) => handle_detail(app, code, mods),
+        Screen::Detail(_) => handle_detail(app, code),
         Screen::Generator(_) => handle_generator(app, code),
         Screen::Settings(_) => handle_settings(app, code, mods),
     }
 }
 
-/// A key while the help is open: printable keys filter it, Backspace
-/// takes one back, the arrows scroll, Esc clears the filter and then
-/// closes. True to close.
-fn handle_help(view: &mut HelpView, code: KeyCode, mods: KeyModifiers) -> bool {
+/// A key while the help is open ([`HelpNav`](klug_help::HelpNav)'s
+/// drill-down): printable keys filter across every topic, Backspace takes
+/// one back, Right / Left / Tab / Shift+Tab switch topic (wrapping), the
+/// arrows and PgUp / PgDn move, Esc clears the filter and then closes.
+/// The second value is true to close.
+fn handle_help(view: &mut HelpView, code: KeyCode) -> (Did, bool) {
+    let help = &view.help;
+    let nav = &mut view.nav;
     match code {
-        KeyCode::Esc => return view.escape(),
-        KeyCode::Backspace => view.pop(),
-        KeyCode::Down => view.down(1),
-        KeyCode::Up => view.up(1),
-        KeyCode::PageDown => view.down(10),
-        KeyCode::PageUp => view.up(10),
-        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => view.push(c),
-        _ => {}
+        KeyCode::Esc => {
+            let closed = nav.clear_or_close() == klug_help::Escape::Closed;
+            return (Did::Used, closed);
+        }
+        KeyCode::Backspace => nav.backspace(),
+        KeyCode::Right | KeyCode::Tab => nav.next_topic(help),
+        KeyCode::Left | KeyCode::BackTab => nav.prev_topic(help),
+        KeyCode::Down => nav.down(help, 1),
+        KeyCode::Up => nav.up(1),
+        KeyCode::PageDown => nav.page_down(help, 10),
+        KeyCode::PageUp => nav.page_up(10),
+        KeyCode::Char(c) => nav.type_char(c),
+        _ => return (Did::Ignored, false),
     }
-    false
+    (Did::Used, false)
 }
 
-fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Did> {
     enum Effect {
+        Ignored,
         None,
         Quit,
         CreateVault(String),
@@ -310,7 +419,7 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
 
     let effect = {
         let Screen::FirstRun(state) = &mut app.screen else {
-            return Ok(false);
+            return Ok(Did::Ignored);
         };
         let step = state.step.clone();
         match step {
@@ -335,7 +444,7 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
                     };
                     Effect::None
                 }
-                _ => Effect::None,
+                _ => Effect::Ignored,
             },
             FirstRunStep::CreateNew(mut cs) => match code {
                 KeyCode::Esc => {
@@ -377,7 +486,7 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
                     state.step = FirstRunStep::CreateNew(cs);
                     Effect::None
                 }
-                _ => Effect::None,
+                _ => Effect::Ignored,
             },
             FirstRunStep::AdoptExisting(mut a) => match code {
                 KeyCode::Esc => {
@@ -404,14 +513,15 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
                     state.step = FirstRunStep::AdoptExisting(a);
                     Effect::None
                 }
-                _ => Effect::None,
+                _ => Effect::Ignored,
             },
         }
     };
 
     match effect {
-        Effect::None => Ok(false),
-        Effect::Quit => Ok(true),
+        Effect::Ignored => Ok(Did::Ignored),
+        Effect::None => Ok(Did::Used),
+        Effect::Quit => Ok(Did::Quit),
         Effect::CreateVault(password) => {
             match ops::init(&app.layout, &password).and_then(|s| app.enter(s)) {
                 Ok(()) => {}
@@ -423,7 +533,7 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
                     }
                 }
             }
-            Ok(false)
+            Ok(Did::Used)
         }
         Effect::AdoptVault(path) => {
             match crate::storage::check_vault_file(&path) {
@@ -438,17 +548,17 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
                     }
                 }
             }
-            Ok(false)
+            Ok(Did::Used)
         }
     }
 }
 
-fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_unlock(app: &mut App, code: KeyCode) -> Result<Did> {
     let Screen::Unlock(state) = &mut app.screen else {
-        return Ok(false);
+        return Ok(Did::Ignored);
     };
     match code {
-        KeyCode::Esc => return Ok(true),
+        KeyCode::Esc => return Ok(Did::Quit),
         KeyCode::Enter => {
             let mode = state.mode.clone();
             let password = std::mem::take(&mut state.password);
@@ -460,11 +570,11 @@ fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
                     None => {
                         state.first = Some(zeroize::Zeroizing::new(password));
                         state.error = None;
-                        return Ok(false);
+                        return Ok(Did::Used);
                     }
                     Some(first) if *first != password => {
                         state.error = Some(ops::DIFFER.to_string());
-                        return Ok(false);
+                        return Ok(Did::Used);
                     }
                     Some(_) => {}
                 }
@@ -503,9 +613,9 @@ fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
             state.password.pop();
         }
         KeyCode::Char(c) if state.wants_password() => state.password.push(c),
-        _ => {}
+        _ => return Ok(Did::Ignored),
     }
-    Ok(false)
+    Ok(Did::Used)
 }
 
 /// [`App::password_screen`] without the app.
@@ -549,7 +659,7 @@ fn unlock_with(layout: &Layout, mode: &UnlockMode, password: &str) -> Result<Ses
     }
 }
 
-fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Did> {
     // Handle overlays first.
     if let Screen::List(state) = &mut app.screen
         && let Some(overlay) = state.overlay.clone()
@@ -561,7 +671,7 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
     let available_categories = app.vault.settings.available_categories();
 
     let Screen::List(state) = &mut app.screen else {
-        return Ok(false);
+        return Ok(Did::Ignored);
     };
     let mode = state.mode;
     let visible = state.visible(&app.vault);
@@ -571,7 +681,7 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
 
     match mode {
         ListMode::Normal => match code {
-            KeyCode::Esc | KeyCode::Char('q') => return Ok(true),
+            KeyCode::Esc | KeyCode::Char('q') => return Ok(Did::Quit),
             KeyCode::Char('/') => {
                 state.mode = ListMode::Search;
                 state.status = None;
@@ -600,7 +710,7 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
                 if let Some(id) = selected_id
                     && let Some(entry) = app.vault.get(id)
                 {
-                    clipboard::copy_with_autoclear(&entry.password, clip_dur)?;
+                    copy_secret(&entry.password, clip_dur)?;
                     state.status = Some(format!(
                         "copied {} (clears in {}s)",
                         entry.title,
@@ -611,11 +721,11 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
             KeyCode::Char('S') | KeyCode::Char('s') => {
                 app.screen = Screen::Settings(SettingsState::new());
             }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('\t') => {
-                state.move_down(visible_len)
-            }
+            // Tab was matched as Char('\t'), which crossterm never sends:
+            // it did nothing until 2.4.0.
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => state.move_down(visible_len),
             KeyCode::Up | KeyCode::Char('k') => state.move_up(),
-            _ => {}
+            _ => return Ok(Did::Ignored),
         },
         ListMode::Search => match code {
             KeyCode::Esc | KeyCode::Enter => {
@@ -636,13 +746,13 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
                 state.status = None;
                 state.selected_entry = 0;
             }
-            _ => {}
+            _ => return Ok(Did::Ignored),
         },
     }
-    Ok(false)
+    Ok(Did::Used)
 }
 
-fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Result<bool> {
+fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Result<Did> {
     match overlay {
         ListOverlay::Picker {
             mut selected,
@@ -674,7 +784,7 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
                 }
                 app.screen = Screen::Detail(DetailState::for_new(category));
             }
-            _ => {}
+            _ => return Ok(Did::Ignored),
         },
         ListOverlay::Delete { id, .. } => match code {
             KeyCode::Char('y') => {
@@ -692,7 +802,7 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
                     s.close_overlay();
                 }
             }
-            _ => {}
+            _ => return Ok(Did::Ignored),
         },
         ListOverlay::Detail { id } => match code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -705,7 +815,7 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
                 if let Some(entry) = app.vault.get(id) {
                     let pw = entry.password.clone();
                     let title = entry.title.clone();
-                    clipboard::copy_with_autoclear(&pw, clip_dur)?;
+                    copy_secret(&pw, clip_dur)?;
                     if let Screen::List(s) = &mut app.screen {
                         s.close_overlay();
                         s.status = Some(format!(
@@ -721,88 +831,66 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
                     app.screen = next;
                 }
             }
-            _ => {}
+            _ => return Ok(Did::Ignored),
         },
     }
-    Ok(false)
+    Ok(Did::Used)
 }
 
-fn handle_detail(app: &mut App, code: KeyCode, _mods: KeyModifiers) -> Result<bool> {
-    let clip_dur = app.clipboard_clear_duration();
+fn handle_detail(app: &mut App, code: KeyCode) -> Result<Did> {
     let Screen::Detail(state) = &mut app.screen else {
-        return Ok(false);
+        return Ok(Did::Ignored);
     };
-    match state.mode {
-        DetailMode::View => match code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+    match state.edit_mode {
+        DetailEditMode::Insert => match code {
+            KeyCode::Esc => state.edit_mode = DetailEditMode::Normal,
+            KeyCode::Tab | KeyCode::Down => state.move_down(),
+            KeyCode::Up | KeyCode::BackTab => state.move_up(),
+            KeyCode::Backspace => state.pop_char(),
+            KeyCode::Char(c) => state.push_char(c),
+            _ => return Ok(Did::Ignored),
+        },
+        DetailEditMode::Normal => match code {
+            // Esc is a no-op here (vim convention) — single Esc from
+            // INSERT lands you in NORMAL; a second Esc shouldn't suddenly
+            // exit. Use `q` to discard or `s` to save.
+            KeyCode::Char('q') => {
                 app.screen = Screen::List(ListScreenState::new());
             }
-            KeyCode::Char('e') => {
-                state.mode = DetailMode::Edit;
+            KeyCode::Char('i') | KeyCode::Char('a') => {
                 state.edit_mode = DetailEditMode::Insert;
             }
-            KeyCode::Char('y') => {
-                let pw = state
-                    .fields
-                    .iter()
-                    .find(|f| f.label == "password")
-                    .map(|f| f.value.clone());
-                if let Some(pw) = pw {
-                    clipboard::copy_with_autoclear(&pw, clip_dur)?;
-                    state.status = Some(format!("copied (clears in {}s)", clip_dur.as_secs()));
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => state.move_down(),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => state.move_up(),
+            // On a field that is not secret, r and g do nothing.
+            KeyCode::Char('r') => state.toggle_reveal(),
+            KeyCode::Char('g') => {
+                if state.current_is_secret() {
+                    state.set_current(gen_lib::generate(Spec::default()));
                 }
             }
-            _ => {}
-        },
-        DetailMode::Edit => match state.edit_mode {
-            DetailEditMode::Insert => match code {
-                KeyCode::Esc => state.edit_mode = DetailEditMode::Normal,
-                KeyCode::Tab | KeyCode::Down => state.move_down(),
-                KeyCode::Up | KeyCode::BackTab => state.move_up(),
-                KeyCode::Backspace => state.pop_char(),
-                KeyCode::Char(c) => state.push_char(c),
-                _ => {}
-            },
-            DetailEditMode::Normal => match code {
-                // Esc is a no-op here (vim convention) — single Esc from
-                // INSERT lands you in NORMAL; a second Esc shouldn't suddenly
-                // exit. Use `q` to discard or `s` to save.
-                KeyCode::Char('q') => {
-                    app.screen = Screen::List(ListScreenState::new());
+            KeyCode::Char('s') => {
+                let entry = state.to_entry();
+                let id = entry.id;
+                let new = state.original_id.is_none();
+                app.save_entry(&entry)?;
+                if new {
+                    app.vault.add(entry);
+                } else if let Some(existing) = app.vault.get_mut(id) {
+                    *existing = entry;
                 }
-                KeyCode::Char('i') | KeyCode::Char('a') => {
-                    state.edit_mode = DetailEditMode::Insert;
-                }
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => state.move_down(),
-                KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => state.move_up(),
-                KeyCode::Char('r') if state.current_is_secret() => state.toggle_reveal(),
-                KeyCode::Char('g') if state.current_is_secret() => {
-                    let pw = gen_lib::generate(Spec::default());
-                    state.set_current(pw);
-                }
-                KeyCode::Char('s') => {
-                    let entry = state.to_entry();
-                    let id = entry.id;
-                    let new = state.original_id.is_none();
-                    app.save_entry(&entry)?;
-                    if new {
-                        app.vault.add(entry);
-                    } else if let Some(existing) = app.vault.get_mut(id) {
-                        *existing = entry;
-                    }
-                    app.screen = Screen::List(ListScreenState::new());
-                }
-                _ => {}
-            },
+                app.screen = Screen::List(ListScreenState::new());
+            }
+            _ => return Ok(Did::Ignored),
         },
     }
-    Ok(false)
+    Ok(Did::Used)
 }
 
-fn handle_generator(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_generator(app: &mut App, code: KeyCode) -> Result<Did> {
     let clip_dur = app.clipboard_clear_duration();
     let Screen::Generator(state) = &mut app.screen else {
-        return Ok(false);
+        return Ok(Did::Ignored);
     };
     match code {
         KeyCode::Esc | KeyCode::Char('q') => {
@@ -817,15 +905,16 @@ fn handle_generator(app: &mut App, code: KeyCode) -> Result<bool> {
         KeyCode::Char('d') => state.toggle_digits(),
         KeyCode::Char('s') => state.toggle_symbols(),
         KeyCode::Char('y') => {
-            clipboard::copy_with_autoclear(&state.current, clip_dur)?;
+            copy_secret(&state.current, clip_dur)?;
             state.status = Some(format!("copied (clears in {}s)", clip_dur.as_secs()));
         }
-        _ => {}
+        _ => return Ok(Did::Ignored),
     }
-    Ok(false)
+    Ok(Did::Used)
 }
 
 enum SettingsEffect {
+    Ignored,
     None,
     Back,
     ChangePassword { current: String, new: String },
@@ -835,7 +924,7 @@ enum SettingsEffect {
     DeleteCategory(String),
 }
 
-fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Did> {
     let layout = app.layout.clone();
     let session_key = app.session.as_ref().map(|s| s.key.clone());
     let idle_secs = app.vault.settings.idle_lock_secs;
@@ -846,7 +935,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
 
     let effect: SettingsEffect = {
         let Screen::Settings(state) = &mut app.screen else {
-            return Ok(false);
+            return Ok(Did::Ignored);
         };
         let view = state.view.clone();
         match view {
@@ -895,7 +984,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                     }
                     SettingsEffect::None
                 }
-                _ => SettingsEffect::None,
+                _ => SettingsEffect::Ignored,
             },
             SettingsView::ChangePassword(mut pw_state) => match code {
                 KeyCode::Esc => {
@@ -951,7 +1040,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                     state.view = SettingsView::ChangePassword(pw_state);
                     SettingsEffect::None
                 }
-                _ => SettingsEffect::None,
+                _ => SettingsEffect::Ignored,
             },
             SettingsView::EditTimeout(mut t_state) => match code {
                 KeyCode::Esc => {
@@ -979,7 +1068,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                     state.view = SettingsView::EditTimeout(t_state);
                     SettingsEffect::None
                 }
-                _ => SettingsEffect::None,
+                _ => SettingsEffect::Ignored,
             },
             SettingsView::ManageCategories(mut m_state) => {
                 let overlay = m_state.overlay.clone();
@@ -1032,7 +1121,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                             state.view = SettingsView::ManageCategories(m_state);
                             SettingsEffect::None
                         }
-                        _ => SettingsEffect::None,
+                        _ => SettingsEffect::Ignored,
                     },
                     Some(CategoryOverlay::Delete { name }) => match code {
                         KeyCode::Char('y') => SettingsEffect::DeleteCategory(name),
@@ -1041,7 +1130,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                             state.view = SettingsView::ManageCategories(m_state);
                             SettingsEffect::None
                         }
-                        _ => SettingsEffect::None,
+                        _ => SettingsEffect::Ignored,
                     },
                     None => match code {
                         KeyCode::Esc | KeyCode::Char('q') => {
@@ -1076,7 +1165,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                             }
                             SettingsEffect::None
                         }
-                        _ => SettingsEffect::None,
+                        _ => SettingsEffect::Ignored,
                     },
                 }
             }
@@ -1084,6 +1173,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
     };
 
     match effect {
+        SettingsEffect::Ignored => return Ok(Did::Ignored),
         SettingsEffect::None => {}
         SettingsEffect::Back => {
             app.screen = Screen::List(ListScreenState::new());
@@ -1150,7 +1240,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
             }
         }
     }
-    Ok(false)
+    Ok(Did::Used)
 }
 
 fn expand_tilde(s: &str) -> std::path::PathBuf {
@@ -1163,11 +1253,17 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use std::cell::Cell;
     use std::path::Path;
     use yoink_core::key::Keystore;
+
+    thread_local! {
+        /// The TUI's copies on this test thread (`copy_secret`).
+        pub(crate) static COPIES: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// A scratch data folder with the 1.2.0 fixture vault, on a scratch
     /// test keystore (never the login keychain).
@@ -1202,27 +1298,133 @@ mod tests {
 
     fn screen_text(app: &App) -> String {
         let mut t = Terminal::new(TestBackend::new(110, 16)).unwrap();
-        t.draw(|f| crate::ui::unlock::render(f, f.area(), unlock_state(app)))
+        t.draw(|f| crate::ui::unlock::render(f, f.area(), unlock_state(app), 0))
             .unwrap();
         let buf = t.backend().buffer();
         buf.content().iter().map(|c| c.symbol()).collect()
     }
 
-    /// An empty vault's list (no entries, so nothing secret on screen), on
-    /// a scratch test keystore that is never asked.
-    fn list_app(root: &Path) -> App {
+    /// An empty scratch data folder on a scratch test keystore that is
+    /// never asked.
+    fn scratch_layout(root: &Path) -> Layout {
         let dir = root.join("data");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(root.join("keystore")).unwrap();
         let mut l = Layout::at_in(&klug_paths::System, dir).unwrap();
         l.keyring.store = Keystore::TestDir(root.join("keystore"));
-        let mut app = App::new(l);
+        l
+    }
+
+    /// An empty vault's list (no entries, so nothing secret on screen).
+    fn list_app(root: &Path) -> App {
+        let mut app = App::new(scratch_layout(root));
         app.screen = Screen::List(ListScreenState::new());
         app
     }
 
+    /// The list over a vault held in memory only (no session: a write is
+    /// refused as locked) with two logins and a custom category.
+    fn vault_app(layout: &Layout) -> App {
+        let mut vault = Vault::new();
+        for (t, pw) in [("alpha", "pw-alpha"), ("beta", "pw-beta")] {
+            let mut e = Entry::new(Category::Login, t);
+            e.password = pw.into();
+            vault.add(e);
+        }
+        vault.settings.custom_categories.push("ssh".into());
+        App {
+            layout: layout.clone(),
+            session: None,
+            vault,
+            screen: Screen::List(ListScreenState::new()),
+            help: None,
+            foot_page: 0,
+            last_activity: Instant::now(),
+        }
+    }
+
+    /// A fresh app in `scope`, its state as a user reaches it.
+    fn app_in(layout: &Layout, scope: Scope) -> App {
+        let mut app = vault_app(layout);
+        let entry = app.vault.entries[0].clone();
+        let mut list = ListScreenState::new();
+        let manage = |overlay| {
+            Screen::Settings(SettingsState {
+                view: SettingsView::ManageCategories(ManageCategoriesState { cursor: 0, overlay }),
+                status: None,
+            })
+        };
+        let settings = |view| Screen::Settings(SettingsState { view, status: None });
+        app.screen = match scope {
+            Scope::List => Screen::List(list),
+            Scope::ListSearch => {
+                list.mode = ListMode::Search;
+                Screen::List(list)
+            }
+            Scope::Popup => {
+                list.open_detail(entry.id);
+                Screen::List(list)
+            }
+            Scope::Picker => {
+                list.open_picker(app.vault.settings.available_categories());
+                Screen::List(list)
+            }
+            Scope::Delete => {
+                list.open_delete(entry.id, entry.title.clone());
+                Screen::List(list)
+            }
+            Scope::Insert => Screen::Detail(DetailState::for_edit(&entry)),
+            Scope::Normal => {
+                let mut d = DetailState::for_edit(&entry);
+                d.edit_mode = DetailEditMode::Normal;
+                Screen::Detail(d)
+            }
+            Scope::Generator => Screen::Generator(GeneratorState::new()),
+            Scope::Settings => Screen::Settings(SettingsState::new()),
+            Scope::SettingsPassword => {
+                settings(SettingsView::ChangePassword(PasswordChangeState::new()))
+            }
+            Scope::SettingsTimeout => settings(SettingsView::EditTimeout(TimeoutEditState {
+                which: WhichTimeout::IdleLock,
+                value: "300".into(),
+                error: None,
+            })),
+            Scope::Categories => manage(None),
+            Scope::CategoryAdd => manage(Some(CategoryOverlay::Add {
+                input: String::new(),
+                error: None,
+            })),
+            Scope::CategoryDelete => manage(Some(CategoryOverlay::Delete { name: "ssh".into() })),
+            Scope::FirstRun => Screen::FirstRun(FirstRunState::new("scratch".into())),
+            Scope::FirstRunNew => {
+                let mut s = FirstRunState::new("scratch".into());
+                s.step = FirstRunStep::CreateNew(CreateState::new());
+                Screen::FirstRun(s)
+            }
+            Scope::FirstRunAdopt => {
+                let mut s = FirstRunState::new("scratch".into());
+                s.step = FirstRunStep::AdoptExisting(AdoptState::default());
+                Screen::FirstRun(s)
+            }
+            Scope::Unlock => Screen::Unlock(UnlockState::new(UnlockMode::Password {
+                why: "test".into(),
+                store: false,
+            })),
+            Scope::Help => {
+                app.help = Some(HelpView::open(Scope::List));
+                Screen::List(list)
+            }
+        };
+        assert_eq!(current_scope(&app), scope);
+        app
+    }
+
     fn press(app: &mut App, code: KeyCode) {
-        assert!(!handle_key(app, code, KeyModifiers::NONE).unwrap(), "quit");
+        assert_ne!(
+            handle_key(app, code, KeyModifiers::NONE).unwrap(),
+            Did::Quit,
+            "quit"
+        );
     }
 
     fn type_keys(app: &mut App, text: &str) {
@@ -1245,6 +1447,11 @@ mod tests {
             .collect()
     }
 
+    /// The bottom row of the screen.
+    fn last_line(app: &mut App, w: u16, h: u16) -> String {
+        picture(app, w, h).lines().last().unwrap_or("").to_string()
+    }
+
     fn list_mode(app: &App) -> ListMode {
         match &app.screen {
             Screen::List(s) => s.mode,
@@ -1252,34 +1459,205 @@ mod tests {
         }
     }
 
-    /// `?` on the list opens the help; printable keys then filter it
-    /// (and do nothing else: `g` does not open the generator), Backspace
-    /// takes one back, Esc clears the filter and then closes.
+    fn help_view(app: &App) -> &HelpView {
+        app.help.as_ref().expect("the help is open")
+    }
+
+    /// A table key as crossterm sends it.
+    fn key_of(name: &str) -> (KeyCode, KeyModifiers) {
+        let none = KeyModifiers::NONE;
+        if let Some(c) = name.strip_prefix("ctrl+") {
+            return (
+                KeyCode::Char(c.chars().next().unwrap()),
+                KeyModifiers::CONTROL,
+            );
+        }
+        let code = match name {
+            "Space" => KeyCode::Char(' '),
+            "Enter" => KeyCode::Enter,
+            "Esc" => KeyCode::Esc,
+            "Tab" => KeyCode::Tab,
+            "Shift+Tab" => return (KeyCode::BackTab, KeyModifiers::SHIFT),
+            "Backspace" => KeyCode::Backspace,
+            "Up" => KeyCode::Up,
+            "Down" => KeyCode::Down,
+            "Left" => KeyCode::Left,
+            "Right" => KeyCode::Right,
+            "PageUp" => KeyCode::PageUp,
+            "PageDown" => KeyCode::PageDown,
+            f if f.starts_with('F') && f.len() > 1 => KeyCode::F(f[1..].parse().unwrap()),
+            c if c.chars().count() == 1 => KeyCode::Char(c.chars().next().unwrap()),
+            other => panic!("no key for {other}"),
+        };
+        (code, none)
+    }
+
+    /// Every key a handler could be sent: the printable characters, the
+    /// named keys, and Ctrl / Alt with letters and the named keys.
+    fn every_key() -> Vec<(KeyCode, KeyModifiers)> {
+        let named = [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Delete,
+            KeyCode::Insert,
+        ];
+        let mut out: Vec<(KeyCode, KeyModifiers)> = (' '..='~')
+            .map(|c| (KeyCode::Char(c), KeyModifiers::NONE))
+            .collect();
+        out.extend(named.iter().map(|k| (*k, KeyModifiers::NONE)));
+        out.push((KeyCode::BackTab, KeyModifiers::SHIFT));
+        out.extend((1..=12).map(|n| (KeyCode::F(n), KeyModifiers::NONE)));
+        for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            out.extend(('a'..='z').map(|c| (KeyCode::Char(c), m)));
+            out.extend(named.iter().map(|k| (*k, m)));
+        }
+        out
+    }
+
+    /// What one key does to a fresh app in `scope` (an error is an arm
+    /// that ran: a write refused as locked, say).
+    fn did(layout: &Layout, scope: Scope, code: KeyCode, mods: KeyModifiers) -> Did {
+        let mut app = app_in(layout, scope);
+        handle_key(&mut app, code, mods).unwrap_or(Did::Used)
+    }
+
+    /// The key table and the handlers agree, both ways: every row's every
+    /// key does something in its scope, and every key a handler takes in a
+    /// scope has a row there (or is a global key, or is typed text where
+    /// the scope types).
+    #[test]
+    fn the_key_table_and_the_handlers_agree() {
+        let root = tempfile::TempDir::new().unwrap();
+        let layout = scratch_layout(root.path());
+        let mut dead = Vec::new();
+        for b in keys::BINDINGS {
+            for k in b.keys {
+                let (code, mods) = key_of(k);
+                if did(&layout, b.scope, code, mods) == Did::Ignored {
+                    dead.push(format!("{:?} {k} ({})", b.scope, b.what));
+                }
+            }
+        }
+        for (k, _) in keys::GLOBAL {
+            let (code, mods) = key_of(k);
+            for s in Scope::ALL {
+                if did(&layout, s, code, mods) == Did::Ignored {
+                    dead.push(format!("{s:?} {k} (global)"));
+                }
+            }
+        }
+        assert!(
+            dead.is_empty(),
+            "rows no handler takes:\n{}",
+            dead.join("\n")
+        );
+
+        let mut unlisted = Vec::new();
+        for s in Scope::ALL {
+            for (code, mods) in every_key() {
+                if did(&layout, s, code, mods) == Did::Ignored {
+                    continue;
+                }
+                let name = key_name(code, mods).unwrap();
+                let typed = s.is_text()
+                    && matches!(code, KeyCode::Char(_))
+                    && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                if !keys::binds(s, &name) && !typed {
+                    unlisted.push(format!("{s:?} {name}"));
+                }
+            }
+        }
+        assert!(
+            unlisted.is_empty(),
+            "keys a handler takes with no row:\n{}",
+            unlisted.join("\n")
+        );
+        assert!(
+            COPIES.with(|c| c.get()) > 0,
+            "y copied, to the test's counter only"
+        );
+    }
+
+    /// Tab on the list moves to the next entry, as the USERGUIDE always
+    /// said (it matched Char('\t'), which crossterm never sends).
+    #[test]
+    fn tab_moves_to_the_next_entry() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut app = app_in(&scratch_layout(root.path()), Scope::List);
+        let selected = |app: &App| match &app.screen {
+            Screen::List(s) => s.selected_entry,
+            _ => panic!("not the list"),
+        };
+        assert_eq!(selected(&app), 0);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(selected(&app), 1);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(selected(&app), 1, "stops at the last");
+    }
+
+    /// A held Ctrl never types into a field (ctrl+u in INSERT used to type
+    /// a `u`); where the table binds it (the search's ctrl+u) it acts.
+    #[test]
+    fn ctrl_keys_act_only_where_the_table_binds_them() {
+        let root = tempfile::TempDir::new().unwrap();
+        let layout = scratch_layout(root.path());
+        let mut app = app_in(&layout, Scope::Insert);
+        let title = |app: &App| match &app.screen {
+            Screen::Detail(s) => s.fields[0].value.clone(),
+            _ => panic!("not the entry"),
+        };
+        let before = title(&app);
+        let did = handle_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL).unwrap();
+        assert_eq!((did, title(&app)), (Did::Ignored, before));
+
+        let mut app = app_in(&layout, Scope::ListSearch);
+        type_keys(&mut app, "al");
+        handle_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL).unwrap();
+        match &app.screen {
+            Screen::List(s) => assert_eq!(s.query, ""),
+            _ => panic!("not the list"),
+        }
+    }
+
+    /// `?` on the list opens the help on Here (the list's keys); printable
+    /// keys then filter it (and do nothing else: `g` does not open the
+    /// generator), Backspace takes one back, Esc clears the filter and
+    /// then closes.
     #[test]
     fn question_mark_opens_the_help_and_typing_filters_it() {
         let root = tempfile::TempDir::new().unwrap();
         let mut app = list_app(root.path());
         press(&mut app, KeyCode::Char('?'));
-        assert_eq!(app.help, Some(HelpView::default()));
+        assert_eq!(app.help, Some(HelpView::open(Scope::List)));
         type_keys(&mut app, "gen?q");
-        assert_eq!(app.help.as_ref().unwrap().query, "gen?q");
+        assert_eq!(help_view(&app).nav.filter, "gen?q");
         assert!(
             matches!(app.screen, Screen::List(_)),
             "keys went to the help"
         );
         press(&mut app, KeyCode::Backspace);
         press(&mut app, KeyCode::Backspace);
-        assert_eq!(app.help.as_ref().unwrap().query, "gen");
+        assert_eq!(help_view(&app).nav.filter, "gen");
         press(&mut app, KeyCode::Esc);
-        assert_eq!(app.help, Some(HelpView::default()), "Esc clears first");
+        assert!(help_view(&app).nav.filter.is_empty(), "Esc clears first");
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.help, None, "then closes");
         assert!(matches!(app.screen, Screen::List(_)));
         assert_eq!(list_mode(&app), ListMode::Normal);
     }
 
-    /// Where `?` is text (the search, a field in INSERT) it stays text;
-    /// in NORMAL it opens the help.
+    /// Where `?` is text (the search, a field in INSERT) it stays text and
+    /// F1 opens the help, on that screen's keys; in NORMAL `?` opens it.
     #[test]
     fn question_mark_is_text_where_you_type() {
         let root = tempfile::TempDir::new().unwrap();
@@ -1290,6 +1668,10 @@ mod tests {
             Screen::List(s) => assert_eq!((s.mode, s.query.as_str()), (ListMode::Search, "?")),
             _ => panic!("not the list"),
         }
+        press(&mut app, KeyCode::F(1));
+        assert_eq!(help_view(&app).nav.here.as_deref(), Some("List: searching"));
+        press(&mut app, KeyCode::F(1));
+        assert_eq!(app.help, None, "F1 closes it again");
 
         app.screen = Screen::Detail(DetailState::for_new(Category::Login));
         press(&mut app, KeyCode::Char('?'));
@@ -1300,48 +1682,134 @@ mod tests {
         }
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('?'));
-        assert!(app.help.is_some(), "NORMAL: the help");
+        assert_eq!(help_view(&app).nav.here.as_deref(), Some("Edit: NORMAL"));
     }
 
-    /// The help drawn over the list, narrowed through the overlay's own
-    /// filter: one word keeps its rows, a second narrows further, nonsense
-    /// leaves nothing. With KLUG_HELP_PICTURES set, the pictures are
-    /// written there for review.
+    /// The overlay is the shared drill-down: it opens on Here, Right /
+    /// Left / Tab switch topic and wrap, typing filters across every topic
+    /// and names each hit's topic, Esc clears and then closes. With
+    /// KLUG_HELP_PICTURES set, the pictures are written there for review.
     #[test]
-    fn the_help_picture_and_its_filter() {
+    fn the_help_opens_on_here_and_drills_down() {
         let root = tempfile::TempDir::new().unwrap();
-        let mut app = list_app(root.path());
+        let mut app = app_in(&scratch_layout(root.path()), Scope::Generator);
         press(&mut app, KeyCode::Char('?'));
-        let full = picture(&mut app, 100, 72);
-        let at = |s: &str| full.find(s).unwrap_or_else(|| panic!("{s} not in\n{full}"));
-        assert!(at("Type") < at("Shared keys") && at("Shared keys") < at("Yoink keys"));
-        for s in [
-            "search entries",
-            "this help (type to filter)",
-            "Edit: NORMAL",
-            "Generator",
-        ] {
-            at(s);
+        let full = picture(&mut app, 120, 40);
+        assert!(full.contains("Here: Generator"), "{full}");
+        assert!(
+            full.contains("next format: password, hex, base64, alnum"),
+            "{full}"
+        );
+        assert!(!full.contains("lock the vault"), "only Here's rows");
+        for s in Scope::ALL {
+            assert!(
+                full.contains(s.title()),
+                "{s:?} not whole in the topics\n{full}"
+            );
         }
-        assert!(full.contains("? help"), "the list's footer names it");
+        for t in ["Type", "Shared"] {
+            assert!(full.contains(t), "{t} not in the topics\n{full}");
+        }
+        assert!(full.contains("F1 close"), "the help's own footer\n{full}");
 
-        type_keys(&mut app, "generator");
-        let one = picture(&mut app, 100, 72);
-        assert!(one.contains("the password generator") && one.contains("a new one"));
-        assert!(!one.contains("lock the vault"));
-        type_keys(&mut app, " copy");
-        let two = picture(&mut app, 100, 72);
-        assert!(two.contains("copy it"));
-        assert!(!two.contains("a new one") && !two.contains("the password generator"));
+        let topic = |app: &App| {
+            let v = help_view(app);
+            let vis = v.nav.visible(&v.help);
+            vis.topics[vis.topic.unwrap()].title.clone()
+        };
+        press(&mut app, KeyCode::Right);
+        assert_eq!(topic(&app), "Type");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(topic(&app), "Shared");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(topic(&app), "Here: Generator");
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(topic(&app), "This help", "wraps to the last");
+
+        type_keys(&mut app, "copy");
+        let hits = picture(&mut app, 120, 40);
+        for t in ["[List]", "[Entry popup]", "[Generator]"] {
+            assert!(hits.contains(t), "{t} not named\n{hits}");
+        }
+        assert!(!hits.contains("lock the vault"));
         press(&mut app, KeyCode::Esc);
+        assert!(app.help.is_some(), "Esc cleared the filter");
+        assert_eq!(topic(&app), "This help", "back on its topic");
         type_keys(&mut app, "zzqx");
-        assert!(picture(&mut app, 100, 72).contains("nothing matches"));
+        assert!(picture(&mut app, 120, 40).contains("nothing matches"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.help, None);
+        assert!(matches!(app.screen, Screen::Generator(_)));
+
+        // Narrow: the topic is one line over the rows.
+        press(&mut app, KeyCode::Char('?'));
+        let narrow = picture(&mut app, 60, 24);
+        assert!(narrow.contains("< Here: Generator"), "{narrow}");
 
         if let Some(dir) = std::env::var_os("KLUG_HELP_PICTURES") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("yoink.txt"), &full).unwrap();
-            std::fs::write(dir.join("yoink-filtered.txt"), &one).unwrap();
+            std::fs::write(dir.join("yoink-filtered.txt"), &hits).unwrap();
+            std::fs::write(dir.join("yoink-narrow.txt"), &narrow).unwrap();
+        }
+    }
+
+    /// F2 turns the footer's page; a new scope starts on its first page;
+    /// the footer is never wider than the screen and ends in its tail.
+    #[test]
+    fn f2_pages_the_footer_and_a_new_screen_starts_on_page_one() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut app = app_in(&scratch_layout(root.path()), Scope::List);
+        let first = last_line(&mut app, 60, 20);
+        assert!(
+            first.contains("... 1/") && first.ends_with("? keys"),
+            "{first}"
+        );
+        press(&mut app, KeyCode::F(2));
+        let second = last_line(&mut app, 60, 20);
+        assert!(
+            second.contains("... 2/") && second.ends_with("? keys"),
+            "{second}"
+        );
+        assert_ne!(first, second);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.foot_page, 0, "the generator starts on its first page");
+        let g = last_line(&mut app, 60, 20);
+        assert!(g.ends_with("? keys") && g.chars().count() <= 60, "{g}");
+    }
+
+    /// Footers as drawn, for the report: three scopes at 60, 80 and 120.
+    /// With KLUG_HELP_PICTURES set they are written there.
+    #[test]
+    fn footer_pictures() {
+        let root = tempfile::TempDir::new().unwrap();
+        let layout = scratch_layout(root.path());
+        let mut out = String::new();
+        for s in [Scope::List, Scope::Insert, Scope::Generator] {
+            for w in [60u16, 80, 120] {
+                let mut app = app_in(&layout, s);
+                let mut seen = Vec::new();
+                for _ in 0..4 {
+                    let l = last_line(&mut app, w, 20);
+                    assert!(l.chars().count() <= w as usize);
+                    if seen.contains(&l) {
+                        break;
+                    }
+                    seen.push(l);
+                    press(&mut app, KeyCode::F(2));
+                }
+                for l in seen {
+                    out.push_str(&format!("{s:?} {w}: |{l}|\n"));
+                }
+            }
+        }
+        if let Some(dir) = std::env::var_os("KLUG_HELP_PICTURES") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("yoink-footers.txt"), &out).unwrap();
         }
     }
 

@@ -10,12 +10,6 @@ use uuid::Uuid;
 use yoink_core::model::{CardFields, Category, Entry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    View,
-    Edit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditMode {
     Insert,
     Normal,
@@ -31,7 +25,6 @@ pub struct FormField {
 
 #[derive(Debug, Clone)]
 pub struct DetailState {
-    pub mode: Mode,
     pub edit_mode: EditMode,
     pub category: Category,
     pub original_id: Option<Uuid>,
@@ -41,30 +34,23 @@ pub struct DetailState {
 }
 
 impl DetailState {
-    pub fn for_view(entry: &Entry) -> Self {
-        let fields = fields_for(entry);
+    /// An entry's screen, editing it in INSERT. (The read-only VIEW mode
+    /// went in 2.4.0: nothing ever opened it; the list's popup is the
+    /// read-only view.)
+    pub fn for_edit(entry: &Entry) -> Self {
         Self {
-            mode: Mode::View,
             edit_mode: EditMode::Insert,
             category: entry.category.clone(),
             original_id: Some(entry.id),
-            fields,
+            fields: fields_for(entry),
             cursor: 0,
             status: None,
         }
     }
 
-    pub fn for_edit(entry: &Entry) -> Self {
-        let mut s = Self::for_view(entry);
-        s.mode = Mode::Edit;
-        s.edit_mode = EditMode::Insert;
-        s
-    }
-
     pub fn for_new(category: Category) -> Self {
         let fields = fields_for_category(&category);
         Self {
-            mode: Mode::Edit,
             edit_mode: EditMode::Insert,
             category,
             original_id: None,
@@ -77,10 +63,9 @@ impl DetailState {
     /// Which rows of the key table apply now.
     pub fn scope(&self) -> crate::keys::Scope {
         use crate::keys::Scope;
-        match (self.mode, self.edit_mode) {
-            (Mode::View, _) => Scope::View,
-            (Mode::Edit, EditMode::Insert) => Scope::Insert,
-            (Mode::Edit, EditMode::Normal) => Scope::Normal,
+        match self.edit_mode {
+            EditMode::Insert => Scope::Insert,
+            EditMode::Normal => Scope::Normal,
         }
     }
 
@@ -327,7 +312,7 @@ fn apply_fields(entry: &mut Entry, fields: &[FormField]) {
     }
 }
 
-pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
+pub fn render(f: &mut Frame, area: Rect, state: &DetailState, page: usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -337,10 +322,9 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
         ])
         .split(area);
 
-    let (mode_label, mode_color) = match (state.mode, state.edit_mode) {
-        (Mode::View, _) => ("VIEW", Color::Yellow),
-        (Mode::Edit, EditMode::Insert) => ("INSERT", Color::Green),
-        (Mode::Edit, EditMode::Normal) => ("NORMAL", Color::Cyan),
+    let (mode_label, mode_color) = match state.edit_mode {
+        EditMode::Insert => ("INSERT", Color::Green),
+        EditMode::Normal => ("NORMAL", Color::Cyan),
     };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -404,10 +388,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
         }
     }
 
-    let help_line = state
-        .status
-        .clone()
-        .unwrap_or_else(|| crate::keys::footer(state.scope()));
+    let help_line = crate::keys::footer(
+        state.scope(),
+        chunks[2].width as usize,
+        page,
+        state.status.as_deref(),
+    );
     let footer = Paragraph::new(help_line).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);
 }

@@ -75,7 +75,7 @@ impl Default for GeneratorState {
     }
 }
 
-pub fn render(f: &mut Frame, area: Rect, state: &GeneratorState) {
+pub fn render(f: &mut Frame, area: Rect, state: &GeneratorState, page: usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -150,10 +150,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &GeneratorState) {
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(entropy, chunks[5]);
 
-    let help = state
-        .status
-        .clone()
-        .unwrap_or_else(|| crate::keys::footer(crate::keys::Scope::Generator));
+    let help = crate::keys::footer(
+        crate::keys::Scope::Generator,
+        chunks[6].width as usize,
+        page,
+        state.status.as_deref(),
+    );
     let footer = Paragraph::new(help).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[6]);
 }

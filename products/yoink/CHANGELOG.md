@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+## v2.4.0 (2026-12-11)
+
+- **The help drills down.** `?` (or `F1` anywhere, also where `?` is
+  text) opens on **Here**, the keys of the screen you are on, with every
+  topic beside it and its count: Type, Shared, and one per screen (the
+  list, the search, the popup, the editor's two modes, the generator,
+  each settings view, first run, unlock, the help itself). `Right` /
+  `Left` / `Tab` switch topic, typing filters across every topic and
+  names each hit's topic, `Esc` clears the filter, then closes. It is the
+  layout every klugutils product shares.
+- **Footers are never cut.** Each is one line from the key table, for the
+  screen you are on (now also first run, unlock, every settings view and
+  the help). When its keys do not fit it ends in `... 1/2`; `F2` shows
+  the next page. `? keys` (`F1 keys` where `?` is text) is always at its
+  right end, also next to a status message.
+- **`yoink keys [--json|--tsv] [query]`** prints the same table; it reads
+  no vault and no key.
+- **Fixed: `Tab` on the list moves to the next entry**, as the guide
+  always said; it did nothing.
+- **Fixed: a held Ctrl or Alt no longer types or acts.** `ctrl+u` in a
+  field typed a `u`, `ctrl+l` in the generator toggled lower case. A
+  Ctrl / Alt key now does something only where the table lists it (the
+  search's `ctrl+u`).
+- `?` now opens the help on the category picker, the delete confirm, the
+  generator, settings and its category list, and the first-run menu.
+- The entry popup no longer has a second key bar inside it; the footer
+  shows its keys.
+- The editor's unused VIEW mode is gone (nothing opened it); its keys are
+  out of the help.
+- A test holds the key table and the key handlers to each other both
+  ways, and the guide's key tables are generated from the same table.
+
 ## v2.3.0 (2026-12-06)
 
 - **`?` shows every key.** On the list, an entry's popup and the edit

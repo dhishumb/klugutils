@@ -164,7 +164,7 @@ fn build_rows<'a>(entries: &[&'a Entry]) -> (Vec<Row<'a>>, Vec<usize>) {
     (rows, entry_positions)
 }
 
-pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenState) {
+pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenState, page: usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -236,13 +236,14 @@ pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenSt
     }
     f.render_stateful_widget(list, chunks[1], &mut ls);
 
-    // The list's own keys, also under a popup (it has its own bar).
-    let footer_text = state.status.clone().unwrap_or_else(|| {
-        keys::footer(match state.mode {
-            ListMode::Normal => Scope::List,
-            ListMode::Search => Scope::ListSearch,
-        })
-    });
+    // The keys of whatever has them: the list, the search, or the popup,
+    // picker or delete over it.
+    let footer_text = keys::footer(
+        state.scope(),
+        chunks[2].width as usize,
+        page,
+        state.status.as_deref(),
+    );
     let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);
 
@@ -317,19 +318,6 @@ fn render_overlay(f: &mut Frame, area: Rect, overlay: &ListOverlay, vault: &Vaul
                 .border_style(Style::default().fg(Color::Magenta));
             let body_p = Paragraph::new(body).block(block);
             f.render_widget(body_p, popup);
-
-            // Help bar at the bottom of the popup.
-            let inner_height = popup.height.saturating_sub(2);
-            let help_rect = Rect {
-                x: popup.x + 1,
-                y: popup.y + inner_height,
-                width: popup.width.saturating_sub(2),
-                height: 1,
-            };
-            let help = Paragraph::new(keys::footer(Scope::Popup))
-                .style(Style::default().fg(Color::DarkGray))
-                .alignment(Alignment::Center);
-            f.render_widget(help, help_rect);
         }
     }
 }

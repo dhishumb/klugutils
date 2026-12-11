@@ -121,11 +121,7 @@ first-run menu with two options:
     adopt a vault.db from another machine (vault.key beside it; asks its transfer password)
 ```
 
-| Key             | Action                  |
-| --------------- | ----------------------- |
-| `↑` / `↓` / `j` / `k` | Move selection     |
-| `Enter`         | Open the selected item  |
-| `Esc` / `q`     | Quit yoink              |
+Keys: [First run](#first-run).
 
 **Create new vault** asks for a transfer password (twice). On success
 you're dropped straight into the (empty) list view. Same outcome as
@@ -152,7 +148,7 @@ straight to the list. You see this screen when:
   different answers change nothing and ask again.
 
 Press **Enter** to unlock; **Esc** quits. A wrong password shows a retry
-counter; Argon2id is the cost of each try.
+counter; Argon2id is the cost of each try. Keys: [Unlock](#unlock).
 
 ### List view
 
@@ -175,34 +171,16 @@ categories are sorted alphabetically). Within each group entries are
 alphabetical by title. The cursor moves entry-to-entry; headers are
 not selectable.
 
-**Normal-mode keys** (see the footer, or press `?` for every key):
-
-| Key             | Action                                            |
-| --------------- | ------------------------------------------------- |
-| `j` / `↓` / `Tab` | Next entry                                      |
-| `k` / `↑`       | Previous entry                                    |
-| `Enter`         | Open detail popup for the selected entry          |
-| `y`             | Yank (copy) the password with auto-clear          |
-| `a`             | Add a new entry (category picker opens first)     |
-| `e`             | Edit the selected entry                           |
-| `d`             | Delete the selected entry (with confirm)          |
-| `g`             | Open the secret generator screen                  |
-| `s` / `S`       | Open settings                                     |
-| `l`             | Lock the vault — back to the unlock screen        |
-| `/`             | Enter search mode                                 |
-| `q` / `Esc`     | Quit yoink                                        |
+The footer shows the list's keys (`F2` turns its page when they do not
+fit); `?` lists every key. The list's keys: [List](#list).
 
 ### Search mode
 
 Press `/` from the list to enter search mode. The search bar's border
-turns magenta to make this obvious. While in search mode:
-
-- Typing filters the list across **title, username, URL, and tags**.
-- `↑` / `↓` still navigate filtered results.
-- `Backspace` deletes a character.
-- `Ctrl+U` clears the query.
-- `Enter` or `Esc` returns to normal mode (the query is preserved so
-  you can keep browsing the filtered list).
+turns magenta to make this obvious. Typing filters the list across
+**title, username, URL, and tags**; `Enter` or `Esc` returns to normal
+mode with the query kept, so you can keep browsing the filtered list.
+The keys: [List: searching](#list-searching).
 
 Inside search mode none of the letter shortcuts above trigger — so `a`
 filters for "a" rather than opening the add picker.
@@ -214,13 +192,7 @@ masked: passwords show as `••••`, card numbers show as
 `•••• •••• •••• ••••` (or `••• •••••• •••••` for 15-digit Amex),
 CVV shows as `•••`.
 
-Inside the popup:
-
-| Key           | Action                                   |
-| ------------- | ---------------------------------------- |
-| `y`           | Yank password to clipboard (auto-clear)  |
-| `e`           | Open the edit screen (INSERT mode)       |
-| `Esc` / `q`   | Close popup                              |
+The popup's keys: [Entry popup](#entry-popup).
 
 ### Edit screen — INSERT and NORMAL modes
 
@@ -228,30 +200,14 @@ Yoink uses a vim-style modal editor. When you open the edit screen
 you start in **INSERT** mode (header label is green).
 
 **INSERT mode** — typing fills the focused field, just like a normal
-text input. Special keys:
+text input. You can type any character in any field while in INSERT —
+including `r`, `s`, `g` and `?` (`F1` is the help here). Keys:
+[Edit: INSERT](#edit-insert).
 
-| Key                         | Action               |
-| --------------------------- | -------------------- |
-| `Tab` / `↓`                 | Next field           |
-| `↑` / `Shift+Tab`           | Previous field       |
-| `Backspace`                 | Delete character     |
-| `Esc`                       | Switch to NORMAL     |
-
-You can type any character in any field while in INSERT — including
-`r`, `s`, `g`, etc.
-
-**NORMAL mode** — header turns cyan. Letter keys are commands:
-
-| Key             | Action                                                |
-| --------------- | ----------------------------------------------------- |
-| `i` / `a`       | Switch to INSERT                                      |
-| `j` / `↓` / `Tab` | Next field                                          |
-| `k` / `↑`       | Previous field                                        |
-| `r`             | Reveal/hide the focused secret field                  |
-| `g`             | Fill the focused secret field with a generated password |
-| `s`             | Save vault and return to the list                     |
-| `q`             | Discard changes and return to the list                |
-| `Esc`           | No-op (intentional — vim convention)                  |
+**NORMAL mode** — header turns cyan. Letter keys are commands: `s`
+saves, `q` discards, `r` and `g` reveal or generate into a secret field.
+`Esc` does nothing here (vim's convention). Keys:
+[Edit: NORMAL](#edit-normal).
 
 Field set depends on the category:
 
@@ -264,16 +220,8 @@ Field set depends on the category:
 ### Generator screen
 
 Press `g` from the list view to open the secret generator. Updates
-live; press `y` to copy the current value.
-
-| Key             | Action                                |
-| --------------- | ------------------------------------- |
-| `Tab`           | Cycle output format                   |
-| `+` / `-`       | Length up / down (range 4–128)        |
-| `Space` / `r`   | Regenerate                            |
-| `l` `u` `d` `s` | Toggle lower / UPPER / digit / symbol (password format only) |
-| `y`             | Copy the generated value              |
-| `Esc` / `q`     | Back to list                          |
+live; press `y` to copy the current value. The length runs from 4 to
+128. Keys: [Generator](#generator).
 
 Entropy in bits is shown below the value. When the format isn't
 `password`, the class toggles are inert and the line dims to remind
@@ -291,11 +239,7 @@ Open from the list with `s` or `S`. Menu:
   Vault location               (/path/to/vault.db)
 ```
 
-| Key             | Action                  |
-| --------------- | ----------------------- |
-| `↑` / `↓` / `j` / `k` | Move selection     |
-| `Enter`         | Open the selected item  |
-| `Esc` / `q`     | Back to the list        |
+Keys: [Settings](#settings).
 
 **Change transfer password.** Three-step prompt: current → new →
 confirm. The current one must unwrap `vault.key` to the key that opened
@@ -306,14 +250,10 @@ key is re-wrapped into `vault.key`; the database itself is unchanged.
 inside the encrypted vault. Accepted range: 10–86400 seconds. Changes
 apply immediately — no restart needed.
 
-**Manage categories.** A sub-list of your custom categories.
-
-| Key      | Action                                                   |
-| -------- | -------------------------------------------------------- |
-| `a`      | Add — text input modal, validated for empty/duplicate/builtin-collision |
-| `d`      | Delete (with confirm). **Refused** if any entry still uses this category |
-| `↑` / `↓` | Move selection                                          |
-| `Esc`    | Back to the settings menu                                |
+**Manage categories.** A sub-list of your custom categories: `a` adds
+one (a name that is empty, taken or a built-in's is refused), `d`
+deletes one after asking (**refused** while any entry uses it). Keys:
+[Settings: categories](#settings-categories).
 
 Custom category names are case-insensitive for collision purposes
 ("ssh keys" and "SSH Keys" can't both exist), but the original casing
@@ -516,6 +456,15 @@ Re-wrap the key under a new transfer password (current, then new twice).
 
 Print where the vault is (`vault.db`, or a 1.x `vault.yoink` not yet
 migrated) and check it is a yoink vault, without a key.
+
+### `yoink keys [--json|--tsv] [query]`
+
+Print the TUI's keys, the table its `?` help and footers are made from:
+`keys  what` grouped by topic, or `--json` (`{"schema":1,
+"product":"yoink","keys":[{keys, what, topic, section}]}`), or `--tsv`
+(`keys`, `what`, `topic`, `section` after a header line). Words after it
+keep the rows holding every one of them, in any case (`yoink keys copy`);
+none kept is exit 1. Reads no vault and no key.
 
 ### `yoink ls [--category <cat>] [--json]`
 
@@ -826,101 +775,224 @@ something else, you may be on an older binary; rebuild with
 
 ## Keymap cheat sheet
 
-Press `?` on the list, an entry's popup or the edit screen (in NORMAL)
-for the full, current key list: what you can type first, then the keys
-every screen shares, then each screen's own. Type to filter it; Esc
-clears the filter, then closes. The footers come from the same table.
+Press `?` on any screen where you are not typing, or `F1` anywhere, for
+the full, current key list. It opens on the keys of the screen you are
+on (**Here**), with every topic and its count beside it: `Right` /
+`Left` / `Tab` switch topic, typing filters across every topic (each hit
+names its topic), `Esc` clears the filter, then closes.
 
-### First-run screen
+Every footer is one line from the same table, never cut: when a
+screen's keys do not fit it ends in `... 1/2` and `F2` shows the next
+page; `? keys` (`F1 keys` where `?` is text) is always at its right
+end. `yoink keys [--json|--tsv] [query]` prints the same table.
 
-```
-↑ / ↓ / j / k  move selection
-Enter          open selected (create new / use existing)
-Esc / q        quit yoink
-```
+The tables below are that table: a test fails when they differ from
+`crates/yoink-desktop/src/keys.rs`
+(`YOINK_BLESS_DOCS=1 cargo test -p yoink-desktop userguide_keys_are_current`
+rewrites them).
 
-### List view (normal mode)
+<!-- keys: generated from crates/yoink-desktop/src/keys.rs -->
 
-```
-j / ↓ / Tab    next entry
-k / ↑          previous entry
-Enter          open detail popup
-y              copy password (auto-clear)
-a              add (opens category picker)
-e              edit selected entry
-d              delete selected entry (confirm)
-g              generator screen
-s / S          settings
-l              lock vault
-/              search mode
-q / Esc        quit yoink
-```
+### Type
 
-### List view (search mode)
+| Key | What it does |
+| --- | --- |
+| `/` | search entries: title, username, url, tags |
+| `Backspace` | delete the last character typed |
+| `i/a` | type into the entry's fields (INSERT; Esc for NORMAL) |
+| `Enter` | settings: open an item; type a password, timeout or name |
 
-```
-type           filter
-↑ / ↓          navigate filtered results
-Backspace      delete char
-Ctrl+U         clear query
-Enter / Esc    back to normal mode (keeps query)
-```
+### Shared
 
-### Detail popup
+| Key | What it does |
+| --- | --- |
+| `?/F1` | this help (type to filter) |
+| `F2` | the footer's next page, when it ends in ... 1/2 |
+| `j/k, Down/Up` | move down / up |
+| `Enter` | open / choose / confirm |
+| `Esc` | back / close / cancel |
+| `q` | quit (on the list); back elsewhere |
 
-```
-y              yank password
-e              edit (INSERT)
-Esc / q        close
-```
+### List
 
-### Edit screen — INSERT
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `/` | search entries: title, username, url, tags |
+| `Enter` | open the entry (a popup) |
+| `y` | copy the password (the clipboard clears itself) |
+| `a` | add an entry (pick its category) |
+| `e` | edit the entry (in INSERT) |
+| `d` | delete the entry (asks first) |
+| `g` | the password generator |
+| `s/S` | settings |
+| `l` | lock the vault |
+| `q/Esc` | quit yoink |
+| `j/k/Down/Up` | move down / up |
+| `Tab` | next entry |
 
-```
-type           fill field
-Tab / ↓        next field
-↑ / Shift+Tab  prev field
-Backspace      delete char
-Esc            → NORMAL
-```
+### List: searching
 
-### Edit screen — NORMAL
+| Key | What it does |
+| --- | --- |
+| `Up/Down` | move through the results |
+| `Enter/Esc` | stop typing (the search stays) |
+| `ctrl+u` | clear the search |
+| `Backspace` | delete the last character typed |
 
-```
-i / a          → INSERT
-j / ↓ / Tab    next field
-k / ↑          prev field
-r              reveal/hide focused secret
-g              generate password into focused secret field
-s              save and exit
-q              discard and exit
-Esc            no-op
-```
+### Entry popup
 
-### Generator screen
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `y` | copy the password (the clipboard clears itself) |
+| `e` | edit the entry (in INSERT) |
+| `Esc/q` | close |
 
-```
-Tab            cycle format (password / hex / base64 / alnum)
-+ / -          length up / down
-Space / r      regenerate
-l / u / d / s  toggle classes (password format only)
-y              copy
-Esc / q        back
-```
+### New entry: category
 
-### Settings menu
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `j/k/Down/Up` | move down / up |
+| `Enter` | a new entry of that category |
+| `Esc` | cancel |
 
-```
-↑ / ↓ / j / k  move selection
-Enter          open item
-Esc / q        back to list
-```
+### Delete an entry
 
-### Manage categories (in Settings)
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `y` | delete it |
+| `n/Esc` | keep it |
 
-```
-a              add (text input)
-d              delete (confirm; refused if in use)
-↑ / ↓          move selection
-Esc            back
-```
+### Edit: INSERT
+
+| Key | What it does |
+| --- | --- |
+| `Tab/Down` | next field |
+| `Up, Shift+Tab` | previous field |
+| `Esc` | to NORMAL (save, discard, reveal) |
+| `Backspace` | delete the last character typed |
+
+### Edit: NORMAL
+
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `i/a` | type into the entry's fields (INSERT; Esc for NORMAL) |
+| `j/k/Down/Up` | next / previous field |
+| `Tab, Shift+Tab` | next / previous field |
+| `r` | reveal / hide a secret field |
+| `g` | generate into a secret field |
+| `s` | save, back to the list |
+| `q` | discard the changes, back to the list |
+
+### Generator
+
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `Tab` | next format: password, hex, base64, alnum |
+| `+, =` | longer |
+| `-, _` | shorter |
+| `Space/r` | a new one |
+| `l/u/d/s` | toggle lower / upper / digits / symbols (password format) |
+| `y` | copy it (the clipboard clears itself) |
+| `Esc/q` | back to the list |
+
+### Settings
+
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `Up/Down/k/j` | move up / down |
+| `Enter` | settings: open an item; type a password, timeout or name |
+| `Esc/q` | back to the list |
+
+### Settings: transfer password
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | next step; the last one changes it |
+| `Esc` | cancel |
+| `Backspace` | delete the last character typed |
+
+### Settings: timeouts
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | save (10 to 86400 seconds) |
+| `Esc` | cancel |
+| `Backspace` | delete the last character typed |
+
+### Settings: categories
+
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `Up/Down/k/j` | move up / down |
+| `a` | add a category (type its name) |
+| `d` | delete the category (refused while entries use it) |
+| `Esc/q` | back to the settings |
+
+### Settings: new category
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | add it |
+| `Esc` | cancel |
+| `Backspace` | delete the last character typed |
+
+### Settings: delete a category
+
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `y` | delete it |
+| `n/Esc` | keep it |
+
+### First run
+
+| Key | What it does |
+| --- | --- |
+| `?` | this help (type to filter) |
+| `Up/Down/k/j` | move up / down |
+| `Enter` | open the item: a new vault, or one from another machine |
+| `Esc/q` | quit yoink |
+
+### First run: new vault
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | next step; the last one creates the vault |
+| `Esc` | back to the menu |
+| `Backspace` | delete the last character typed |
+
+### First run: adopt a vault
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | adopt the vault.db at that path (asks its transfer password) |
+| `Esc` | back to the menu |
+| `Backspace` | delete the last character typed |
+
+### Unlock
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | unlock (with the password typed, or the keystore's key) |
+| `Esc` | quit yoink |
+| `Backspace` | delete the last character typed |
+
+### This help
+
+| Key | What it does |
+| --- | --- |
+| `Right, Left, Tab, Shift+Tab` | next / previous topic (wraps) |
+| `Down/Up` | move down / up |
+| `PageDown/PageUp` | a page down / up |
+| `Backspace` | delete the last character typed |
+| `Esc` | clear the filter, then close |
+
+<!-- keys: end -->
