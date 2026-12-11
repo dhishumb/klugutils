@@ -13,13 +13,41 @@
 use klug_help::{Common, Help, Row, Section};
 use ply_palette::{Action, Direction};
 
+use crate::hint::InHint;
 use crate::keymap::{KeyChord, KeyName, Keymap};
 
 /// One key of a built-in mode, written once (Kludge's `HereKey`): the
 /// key spelled as keymap files spell chords and folded the way
-/// `klug_help` folds them, the word or two the one-line hint shows, and
-/// the line the help shows.
-pub type HereKey = (&'static str, &'static str, &'static str);
+/// `klug_help` folds them, the word or two the one-line hint shows, the
+/// line the help shows, and whether the hint's row shows it at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HereKey {
+    pub keys: &'static str,
+    pub short: &'static str,
+    pub full: &'static str,
+    pub hint: InHint,
+}
+
+/// A key the hint's row shows.
+const fn key(keys: &'static str, short: &'static str, full: &'static str) -> HereKey {
+    HereKey {
+        keys,
+        short,
+        full,
+        hint: InHint::Shown,
+    }
+}
+
+/// A key the hint's row leaves out (a vim user knows it); `?` and
+/// `ply keys` still list it.
+const fn assumed(keys: &'static str, short: &'static str, full: &'static str) -> HereKey {
+    HereKey {
+        keys,
+        short,
+        full,
+        hint: InHint::Assumed,
+    }
+}
 
 /// A run of a built-in mode's keys under one name: a topic of the hint
 /// (`crate::hint::builtin_level`).
@@ -40,7 +68,7 @@ pub struct BuiltinMode {
 }
 
 impl BuiltinMode {
-    /// Every key, in order: `(keys, short, full)`.
+    /// Every key, in order.
     pub fn keys(&self) -> impl Iterator<Item = &'static HereKey> {
         self.topics.iter().flat_map(|t| t.keys.iter())
     }
@@ -49,6 +77,11 @@ impl BuiltinMode {
 /// Copy mode's keys, which `copy_mode::copy_key` reads; a test there holds
 /// the two together both ways. The motions work the same with a selection
 /// up: the cursor is the end that moves.
+///
+/// The hint's row assumes the user knows vim: the cursor motions, `o` and
+/// Esc are left to `?` and `ply keys`, and what is Ply's own and can't be
+/// guessed (the diff and trash keys, then yank and leave) comes first, so
+/// the row is one page at 80 columns.
 pub static COPY_MODE: BuiltinMode = BuiltinMode {
     name: "copy mode",
     opened_by: Some(Action::CopyMode),
@@ -56,65 +89,67 @@ pub static COPY_MODE: BuiltinMode = BuiltinMode {
         KeyTopic {
             name: "move",
             keys: &[
-                (
+                assumed(
                     "h/j/k/l",
                     "move",
                     "move the cursor; with a selection up, extend it",
                 ),
-                ("left/down/up/right", "move", "move the cursor, as h/j/k/l"),
-                ("J/K", "move", "down / up, as j / k"),
-                ("w/b/e", "word", "word: next / back / end"),
-                (
+                assumed("left/down/up/right", "move", "move the cursor, as h/j/k/l"),
+                assumed("J/K", "move", "down / up, as j / k"),
+                assumed("w/b/e", "word", "word: next / back / end"),
+                assumed(
                     "W/B/E",
                     "WORD",
                     "WORD, split on spaces only: next / back / end",
                 ),
-                ("1-9", "count", "count before a motion (3j, 2w)"),
+                assumed("1-9", "count", "count before a motion (3j, 2w)"),
             ],
         },
         KeyTopic {
             name: "jump",
             keys: &[
-                ("0, ^, $", "line", "line start / first non-blank / line end"),
-                ("home, end", "line", "line start / line end"),
-                ("g/gg, G", "top/end", "top (oldest line) / bottom"),
-                ("H/M/L", "view", "top / middle / bottom of the view"),
-                ("{, }", "para", "paragraph: previous / next blank line"),
-                ("ctrl+u/d", "half page", "half page up / down"),
-                ("ctrl+b/f, pageup, pagedown", "page", "page up / down"),
-            ],
-        },
-        KeyTopic {
-            name: "select",
-            keys: &[
-                (
-                    "v",
-                    "chars",
-                    "visual: select characters (v again drops the selection)",
-                ),
-                ("V", "lines", "visual line: select whole lines"),
-                ("ctrl+v", "block", "visual block: select a rectangle"),
-                ("o", "swap ends", "swap the selection's ends"),
-                (
-                    "y, enter",
-                    "yank",
-                    "yank: copy the selection to the clipboard and leave",
-                ),
-            ],
-        },
-        KeyTopic {
-            name: "leave",
-            keys: &[
-                ("esc", "back", "drop the selection, or leave copy mode"),
-                ("q", "leave", "leave copy mode"),
+                assumed("0, ^, $", "line", "line start / first non-blank / line end"),
+                assumed("home, end", "line", "line start / line end"),
+                assumed("g/gg, G", "top/end", "top (oldest line) / bottom"),
+                assumed("H/M/L", "view", "top / middle / bottom of the view"),
+                assumed("{, }", "para", "paragraph: previous / next blank line"),
+                assumed("ctrl+u/d", "half page", "half page up / down"),
+                assumed("ctrl+b/f, pageup, pagedown", "page", "page up / down"),
             ],
         },
         KeyTopic {
             name: "file",
             keys: &[
-                ("d", "diff", "stage file for delta diff (twice = run)"),
-                ("c", "undiff", "cancel diff staging"),
-                ("t", "trash", "gtrash put file at cursor"),
+                key("d", "diff", "stage file for delta diff (twice = run)"),
+                key("c", "undiff", "cancel diff staging"),
+                key("t", "trash", "gtrash put file at cursor"),
+            ],
+        },
+        KeyTopic {
+            name: "leave",
+            keys: &[
+                key(
+                    "y, enter",
+                    "yank",
+                    "yank: copy the selection to the clipboard and leave",
+                ),
+                key("q", "leave", "leave copy mode"),
+                assumed("esc", "back", "drop the selection, or leave copy mode"),
+            ],
+        },
+        KeyTopic {
+            name: "visual",
+            keys: &[
+                // One word for the three: the hint folds them into
+                // `v,V,⌃v select`.
+                key(
+                    "v",
+                    "select",
+                    "visual: select characters (v again drops the selection)",
+                ),
+                key("V", "select", "visual line: select whole lines"),
+                key("ctrl+v", "select", "visual block: select a rectangle"),
+                assumed("o", "swap ends", "swap the selection's ends"),
             ],
         },
     ],
@@ -126,9 +161,9 @@ pub static SEARCH_MODE: BuiltinMode = BuiltinMode {
     topics: &[KeyTopic {
         name: "",
         keys: &[
-            ("type", "search", "search scrollback"),
-            ("enter, down", "older", "older match"),
-            ("shift+enter, up", "newer", "newer match"),
+            key("type", "search", "search scrollback"),
+            key("enter, down", "older", "older match"),
+            key("shift+enter, up", "newer", "newer match"),
         ],
     }],
 };
@@ -139,8 +174,8 @@ pub static CONFIRM_CLEAR: BuiltinMode = BuiltinMode {
     topics: &[KeyTopic {
         name: "",
         keys: &[
-            ("y, enter", "confirm", "confirm — destructive"),
-            ("n", "cancel", "cancel"),
+            key("y, enter", "confirm", "confirm — destructive"),
+            key("n", "cancel", "cancel"),
         ],
     }],
 };
@@ -151,8 +186,8 @@ pub static CONFIRM_CLIPBOARD: BuiltinMode = BuiltinMode {
     topics: &[KeyTopic {
         name: "",
         keys: &[
-            ("y", "allow", "allow clipboard reads for this session"),
-            ("n, esc", "refuse", "refuse them for this session"),
+            key("y", "allow", "allow clipboard reads for this session"),
+            key("n, esc", "refuse", "refuse them for this session"),
         ],
     }],
 };
@@ -293,8 +328,8 @@ pub fn build(km: &Keymap) -> Help {
             Some(e) => format!("{}  {e}", b.name),
             None => b.name.to_string(),
         };
-        for (keys, _, what) in b.keys() {
-            help.product(&group, keys, what);
+        for k in b.keys() {
+            help.product(&group, k.keys, k.full);
         }
         // Copy mode has no `/` of its own; whoever looks for one there
         // should find where searching the scrollback is.
@@ -825,8 +860,8 @@ mod tests {
                 }
             }
             for b in BUILTIN_MODES {
-                for (keys, _, _) in b.keys() {
-                    for k in klug_help::expand_keys(keys) {
+                for here in b.keys() {
+                    for k in klug_help::expand_keys(here.keys) {
                         assert!(help.covers(&k), "{preset}: {} {k}", b.name);
                     }
                 }

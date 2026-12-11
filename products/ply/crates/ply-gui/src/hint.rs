@@ -9,17 +9,26 @@
 //! * a **level** (⌘ held, a group such as `⌘g`, a mode such as copy
 //!   mode) has **topics**, each a list of **entries** (`key word`);
 //! * the hint shows the whole level on its one row when it fits;
-//! * when it doesn't, the first page is the level's **index** — the keys
-//!   that open another level (`p +panes`, Kludge's and doom's spelling of
-//!   a prefix) and the names of its topics — and each later page is
-//!   topics' keys, as many whole topics as fit, a long topic continued
-//!   on the next page under its name again;
+//! * when it doesn't, the pages are the keys that open another level
+//!   (`p +panes`, Kludge's and doom's spelling of a prefix) and then the
+//!   topics' keys under their names (`pane: d/P split →/↓ …`), as many
+//!   whole topics as fit a page, a long topic continued on the next page
+//!   under its name again;
 //! * the paging key (`Tab`, or whatever the level leaves free) walks
 //!   the pages, `?` opens the full list on this level's keys.
 //!
-//! An entry is never cut: pages break between entries. Everything here
-//! is a pure function of the keymap (or a built-in mode's table) and the
-//! width in cells, so the tests walk every level at every width.
+//! Every page is keys you can press. An index page of bare topic names
+//! (`move  jump  select …`) used to come first; it told you nothing you
+//! could do, so it is gone. What a vim or Mac user assumes (copy mode's
+//! cursor motions, the arrow twins of `h/j/k/l`, ⌘= for a bigger font)
+//! is marked [`InHint::Assumed`] and left to `?` and `ply keys`, which
+//! list every key; the row is for what you couldn't guess.
+//!
+//! An entry is never cut: pages break between entries. A wide window
+//! doesn't make a page one long run either: past [`MAX_ROW`] cells it
+//! pages as a 120-column window would. Everything here is a pure function
+//! of the keymap (or a built-in mode's table) and the width in cells, so
+//! the tests walk every level at every width.
 //!
 //! The data shape is Kludge's (`kludge-tab-api`'s `HereKey`: a key, the
 //! short word the hint shows, the full line the help shows); the fitter
@@ -40,16 +49,27 @@ pub enum Style {
     Word,
     /// `+panes`: the key opens another level.
     Prefix,
-    /// A topic's name, on the index or before its keys.
+    /// A topic's name with its colon, before its keys (`pane:`).
     Topic,
     Dim,
+}
+
+/// Whether the hint's row shows a key. The help (`?`) and `ply keys` list
+/// every key either way: this only decides what the one row spends its
+/// cells on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InHint {
+    Shown,
+    /// Left off the row: a vim or Mac user knows it (copy mode's `h/j/k/l`,
+    /// ⌘= font bigger), it is the twin of a key the row shows (`⇧←` beside
+    /// `h`), or the row's own tail names it (`⌘? all keys`).
+    Assumed,
 }
 
 /// One `key word` of the hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// As shown: `h/j/k/l`, `⇧←/↓/↑/→`, `?,/`, `1-9`. Empty for a topic's
-    /// name on the index.
+    /// As shown: `h/j/k/l`, `←/↓/↑/→`, `?`, `1-9`.
     pub keys: String,
     /// One or two words: `focus`, `split →/↓`, `+panes`.
     pub word: String,
@@ -62,17 +82,11 @@ pub struct Entry {
 
 impl Entry {
     pub fn text(&self) -> String {
-        if self.keys.is_empty() {
-            self.word.clone()
-        } else {
-            format!("{} {}", self.keys, self.word)
-        }
+        format!("{} {}", self.keys, self.word)
     }
 
     fn style(&self) -> Style {
-        if self.keys.is_empty() {
-            Style::Topic
-        } else if self.prefix {
+        if self.prefix {
             Style::Prefix
         } else {
             Style::Word
@@ -95,9 +109,11 @@ pub struct Level {
     /// Said instead when the title would crowd out the keys (a confirm's
     /// whole question).
     pub short_title: Option<String>,
-    /// Keys that open another level: the index's first entries.
+    /// Keys that open another level: the first page's first entries.
     pub groups: Vec<Entry>,
     pub topics: Vec<Topic>,
+    /// The keys the row leaves out ([`InHint::Assumed`]); `?` lists them.
+    pub assumed: Vec<Entry>,
     /// The key that turns the page, if the level has one free.
     pub more: Option<String>,
     /// The key that opens the full list, if the level has one free.
@@ -198,55 +214,32 @@ fn tail_width(level: &Level, tail: Tail, n: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// A run the packer places whole if it can: the index, or one topic.
+/// The widest row the fitter fills. A wider window pages the way a
+/// 120-column one does (the tail still sits at the right edge): a run of
+/// 200 cells of keys is searched, not read at a glance.
+pub const MAX_ROW: usize = 120;
+
+/// A run the packer places whole if it can: the groups, or one topic.
 struct Unit {
     label: Option<String>,
     entries: Vec<Entry>,
-    /// The index: pages of its own, topics start on the next.
-    alone: bool,
 }
 
-/// How the runs are laid out.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    /// Everything on the one row: the index is only the prefixes (every
-    /// topic is there under its own name).
-    Flat,
-    /// Pages, the index naming the topics the paging key walks to.
-    Named,
-    /// Pages, the index only the prefixes: the topic names didn't fit
-    /// on its one page (each topic's page still starts with its name).
-    Bare,
-}
-
-fn units(level: &Level, shape: Shape) -> Vec<Unit> {
-    let labelled = level
-        .topics
-        .iter()
-        .filter(|t| !t.entries.is_empty())
-        .count()
-        > 1;
+/// The groups, then each topic, named (`pane:`) when the level has more
+/// than one and `labels`.
+fn units(level: &Level, labels: bool) -> Vec<Unit> {
+    let labelled = labels
+        && level
+            .topics
+            .iter()
+            .filter(|t| !t.entries.is_empty())
+            .count()
+            > 1;
     let mut out = Vec::new();
-    let mut index: Vec<Entry> = level.groups.clone();
-    if labelled && shape == Shape::Named {
-        index.extend(
-            level
-                .topics
-                .iter()
-                .filter(|t| !t.entries.is_empty())
-                .map(|t| Entry {
-                    keys: String::new(),
-                    word: t.name.clone(),
-                    prefix: false,
-                    covers: Vec::new(),
-                }),
-        );
-    }
-    if !index.is_empty() {
+    if !level.groups.is_empty() {
         out.push(Unit {
             label: None,
-            entries: index,
-            alone: shape != Shape::Flat,
+            entries: level.groups.clone(),
         });
     }
     for t in &level.topics {
@@ -256,7 +249,6 @@ fn units(level: &Level, shape: Shape) -> Vec<Unit> {
         out.push(Unit {
             label: (labelled && !t.name.is_empty()).then(|| format!("{}:", t.name)),
             entries: t.entries.clone(),
-            alone: false,
         });
     }
     out
@@ -278,9 +270,6 @@ fn pack(units: &[Unit], avail: usize, strict: bool) -> Option<Vec<Body>> {
         }
     };
     for u in units {
-        if u.alone {
-            flush(&mut cur, &mut w, &mut pages);
-        }
         let label_w = u.label.as_deref().map_or(0, |l| cells(l) + 1);
         let unit_w = label_w
             + u.entries.iter().map(|e| cells(&e.text())).sum::<usize>()
@@ -318,16 +307,11 @@ fn pack(units: &[Unit], avail: usize, strict: bool) -> Option<Vec<Body>> {
                 cur.0.push((SEP.into(), Style::Dim));
             }
             w += lead_w(w, first) + ew;
-            if !e.keys.is_empty() {
-                cur.0.push((e.keys.clone(), Style::Key));
-                cur.0.push((" ".into(), Style::Dim));
-            }
+            cur.0.push((e.keys.clone(), Style::Key));
+            cur.0.push((" ".into(), Style::Dim));
             cur.0.push((e.word.clone(), e.style()));
             cur.1.push(e.clone());
             first = false;
-        }
-        if u.alone {
-            flush(&mut cur, &mut w, &mut pages);
         }
     }
     flush(&mut cur, &mut w, &mut pages);
@@ -385,18 +369,20 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 /// The level as rows of at most `width` cells: one when it fits (with
-/// the footer, if that fits too), else the index and then the topics.
+/// the footer, if that fits too), else the groups and then the topics
+/// under their names. The keys fill at most [`MAX_ROW`] cells of it.
 ///
 /// Pages say `Tab more (2/5)  ? all keys` when that costs no extra page,
-/// else `Tab 2/5  ? keys`; the index page says the long form whenever it
+/// else `Tab 2/5  ? keys`; the first page says the long form whenever it
 /// has the room, since it is the page that teaches the keys.
 pub fn pages(level: &Level, width: usize) -> Vec<Page> {
+    let fit = width.min(MAX_ROW);
     // The title gives way before any entry does: the short one, then cut,
     // then (a very narrow window) none at all.
     let mut titles: Vec<String> = vec![level.title.clone()];
     titles.extend(level.short_title.clone());
     let base = titles.last().cloned().unwrap_or_default();
-    titles.push(cut(&base, (width / 3).max(4)));
+    titles.push(cut(&base, (fit / 3).max(4)));
     titles.push(cut(&base, 6));
     titles.push(String::new());
     titles.dedup();
@@ -408,53 +394,43 @@ pub fn pages(level: &Level, width: usize) -> Vec<Page> {
         }
     };
 
-    // Everything on the one row.
-    let flat = units(level, Shape::Flat);
+    // Everything on the one row: under the topics' names if they fit,
+    // else without them (a name is worth less than a second page).
     for title in &titles {
-        for (tail, footer) in [
-            (Tail::Long, true),
-            (Tail::Long, false),
-            (Tail::Short, false),
-        ] {
-            let end = tail_segs(level, tail, 0, 1);
-            let mut end_w = segs_width(&end);
-            if footer && !level.footer.is_empty() {
-                end_w += cells(&level.footer) + if end.is_empty() { 0 } else { SEP.len() };
-            }
-            let end_w = if end_w > 0 { end_w + SEP.len() } else { 0 };
-            let Some(avail) = width.checked_sub(head(title) + end_w) else {
-                continue;
-            };
-            if let Some(mut bodies) = pack(&flat, avail, true)
-                && bodies.len() == 1
-            {
-                let footer = footer.then_some(level.footer.as_str());
-                return vec![assemble(title, bodies.remove(0), end, footer, width)];
+        for labels in [true, false] {
+            let flat = units(level, labels);
+            for (tail, footer) in [
+                (Tail::Long, true),
+                (Tail::Long, false),
+                (Tail::Short, false),
+            ] {
+                let end = tail_segs(level, tail, 0, 1);
+                let mut end_w = segs_width(&end);
+                if footer && !level.footer.is_empty() {
+                    end_w += cells(&level.footer) + if end.is_empty() { 0 } else { SEP.len() };
+                }
+                let end_w = if end_w > 0 { end_w + SEP.len() } else { 0 };
+                let Some(avail) = fit.checked_sub(head(title) + end_w) else {
+                    continue;
+                };
+                if let Some(mut bodies) = pack(&flat, avail, true)
+                    && bodies.len() == 1
+                {
+                    let footer = footer.then_some(level.footer.as_str());
+                    return vec![assemble(title, bodies.remove(0), end, footer, width)];
+                }
             }
         }
     }
 
-    // Pages: as many as it takes, the tail sized for their count.
-    let attempt = |title: &str, tail: Tail, shape: Shape, strict: bool| -> Option<Vec<Body>> {
-        let units = units(level, shape);
+    // Pages: as many as it takes, the tail sized for their count, each
+    // topic under its name.
+    let units = units(level, true);
+    let attempt = |title: &str, tail: Tail, strict: bool| -> Option<Vec<Body>> {
         let mut n = 2usize;
         for _ in 0..4 {
-            let avail = width.checked_sub(head(title) + tail_width(level, tail, n) + SEP.len())?;
+            let avail = fit.checked_sub(head(title) + tail_width(level, tail, n) + SEP.len())?;
             let bodies = pack(&units, avail, strict)?;
-            // The topic names are on the index only if all of it fits on
-            // its one page; otherwise each topic's page names it.
-            if shape == Shape::Named {
-                let index = units.first().filter(|u| u.alone)?;
-                let index_w = index
-                    .entries
-                    .iter()
-                    .map(|e| cells(&e.text()))
-                    .sum::<usize>()
-                    + SEP.len() * index.entries.len().saturating_sub(1);
-                if index_w > avail {
-                    return None;
-                }
-            }
             if bodies.len().to_string().len() <= n.to_string().len() {
                 return Some(bodies);
             }
@@ -465,7 +441,7 @@ pub fn pages(level: &Level, width: usize) -> Vec<Page> {
         if strict {
             return None;
         }
-        let avail = width.saturating_sub(head(title) + tail_width(level, tail, n * 10) + SEP.len());
+        let avail = fit.saturating_sub(head(title) + tail_width(level, tail, n * 10) + SEP.len());
         pack(&units, avail.max(1), false)
     };
     let finish = |title: &str, bodies: Vec<Body>, tail: Tail, indexed: bool| -> Vec<Page> {
@@ -474,12 +450,12 @@ pub fn pages(level: &Level, width: usize) -> Vec<Page> {
             .into_iter()
             .enumerate()
             .map(|(i, b)| {
-                // The index page teaches: the long words if they fit.
+                // The first page teaches: the long words if they fit.
                 let long = tail_segs(level, Tail::Long, i, total);
                 let tail = if tail == Tail::Short
                     && i == 0
                     && indexed
-                    && head(title) + segs_width(&b.0) + SEP.len() + segs_width(&long) <= width
+                    && head(title) + segs_width(&b.0) + SEP.len() + segs_width(&long) <= fit
                 {
                     long
                 } else {
@@ -491,22 +467,20 @@ pub fn pages(level: &Level, width: usize) -> Vec<Page> {
     };
     let indexed = !level.groups.is_empty() || level.topics.len() > 1;
     for title in &titles {
-        for shape in [Shape::Named, Shape::Bare] {
-            let short = attempt(title, Tail::Short, shape, true);
-            let long = attempt(title, Tail::Long, shape, true);
-            match (long, short) {
-                (Some(l), Some(s)) if l.len() <= s.len() => {
-                    return finish(title, l, Tail::Long, indexed);
-                }
-                (_, Some(s)) => return finish(title, s, Tail::Short, indexed),
-                (Some(l), None) => return finish(title, l, Tail::Long, indexed),
-                (None, None) => {}
+        let short = attempt(title, Tail::Short, true);
+        let long = attempt(title, Tail::Long, true);
+        match (long, short) {
+            (Some(l), Some(s)) if l.len() <= s.len() => {
+                return finish(title, l, Tail::Long, indexed);
             }
+            (_, Some(s)) => return finish(title, s, Tail::Short, indexed),
+            (Some(l), None) => return finish(title, l, Tail::Long, indexed),
+            (None, None) => {}
         }
     }
     // Narrower than the longest entry: it still gets a row of its own.
     let last = titles.last().map_or("", String::as_str);
-    attempt(last, Tail::Short, Shape::Bare, false)
+    attempt(last, Tail::Short, false)
         .map(|b| finish(last, b, Tail::Short, indexed))
         .unwrap_or_default()
 }
@@ -530,14 +504,29 @@ pub fn topic_of(a: &Action) -> &'static str {
         NewTab | CloseTab | NextTab | PrevTab | GoToTab(_) | RenameTab | SetTabName(_)
         | MoveTab(_) | ToggleSync => "tab",
         RenameSession(_) | NewSession(_) | ClearAllSessions => "session",
+        // The palette is where you type a command, beside the finders:
+        // with ⌘? and ⌘. in the row's tail it would be `help`'s only key.
         Files | Ripgrep | Sessions | Search | History | Dirs | CopyMode | PromptPrev
         | PromptNext | CopyLastOutput | ClearHistory | ScrollUp | ScrollDown | ScrollPageUp
-        | ScrollPageDown | ScrollHalfUp | ScrollHalfDown | ScrollBottom => "find",
+        | ScrollPageDown | ScrollHalfUp | ScrollHalfDown | ScrollBottom | Palette => "find",
         AiRight | AiDown | FixLast => "ai",
         ToggleDecorations | ToggleMaximize | ToggleFullscreen | Theme(_) | Themes | Fonts
         | Font(_) | FontSize(_) | Notify(_) | Quit => "window",
-        Help | WhichKey | Palette | ProbeKeys | InspectPane => "help",
+        Help | WhichKey | ProbeKeys | InspectPane => "help",
         _ => "other",
+    }
+}
+
+/// Whether the ⌘ level's row shows a direct chord that does `a`: the
+/// keys every Mac app has (⌘= ⌘- ⌘0 font size, ⌃⌘F full screen) a Mac
+/// user assumes, and ⌘? and ⌘. are the row's own tail (`⌘? all keys`,
+/// `⌘. more`). A key mode's letters are Ply's own, so this is the ⌘
+/// level's table only.
+pub fn top_hint(a: &Action) -> InHint {
+    use Action::*;
+    match a {
+        FontSize(_) | ToggleFullscreen | Help | WhichKey => InHint::Assumed,
+        _ => InHint::Shown,
     }
 }
 
@@ -845,22 +834,117 @@ impl Fold {
     }
 }
 
-/// A level's entries with the actions behind them, pairs merged.
-fn level_entries(km: &Keymap, mode: Option<&str>) -> Vec<(Vec<Action>, Entry)> {
+/// The key under the finger for a punctuation chord, US layout: with ⌘
+/// held macOS reports `?` as `/` and `+` as `=`, so a keymap binds both
+/// spellings of one press. `None` for a letter (⇧ makes it another key)
+/// or a named key.
+fn one_press(c: &KeyChord) -> Option<(bool, bool, bool, char)> {
+    let KeyName::Char(ch) = c.key else {
+        return None;
+    };
+    if ch.is_alphabetic() {
+        return None;
+    }
+    let base = match ch {
+        '?' => '/',
+        ':' => ';',
+        '+' => '=',
+        '<' => ',',
+        '>' => '.',
+        '_' => '-',
+        '"' => '\'',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        '~' => '`',
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        c => c,
+    };
+    Some((c.ctrl, c.alt, c.cmd, base))
+}
+
+/// Each fold with whether the row shows it. Left off: on the ⌘ level
+/// what [`top_hint`] marks, and the second spelling of one press
+/// (`cmd+/` beside `cmd+?`, split into a fold of its own); on any level
+/// the arrows of a direction the letters already say (`⇧←/↓/↑/→ focus`
+/// beside `h/j/k/l focus`). Arrows that are the only keys for their
+/// word (`←/↓/↑/→ resize`) stay.
+fn marked(folds: Vec<Fold>, top: bool) -> Vec<(Fold, InHint)> {
+    let letters = |f: &Fold| {
+        f.chords
+            .iter()
+            .all(|(c, _)| matches!(c.key, KeyName::Char(_)))
+    };
+    let lettered: Vec<String> = folds
+        .iter()
+        .filter_map(|f| match &f.kind {
+            Kind::Dir(w, _) if letters(f) => Some(w.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for mut f in folds {
+        let mark = match (&f.kind, f.actions.as_slice()) {
+            (_, [a]) if top && top_hint(a) == InHint::Assumed => InHint::Assumed,
+            (Kind::Dir(w, _), _) if !letters(&f) && lettered.contains(w) => InHint::Assumed,
+            _ => InHint::Shown,
+        };
+        let mut twins = Vec::new();
+        if top && mark == InHint::Shown && matches!(f.kind, Kind::Same(_)) {
+            let mut seen = Vec::new();
+            f.chords.retain(|&(c, r)| match one_press(&c) {
+                Some(k) if seen.contains(&k) => {
+                    twins.push((c, r));
+                    false
+                }
+                Some(k) => {
+                    seen.push(k);
+                    true
+                }
+                None => true,
+            });
+        }
+        let twin = (!twins.is_empty()).then(|| Fold {
+            kind: f.kind.clone(),
+            actions: f.actions.clone(),
+            chords: twins,
+        });
+        out.push((f, mark));
+        out.extend(twin.map(|t| (t, InHint::Assumed)));
+    }
+    out
+}
+
+/// A level's entries with the actions behind them, pairs merged: the ones
+/// the row shows, and the ones it leaves to `?`.
+type Entries = Vec<(Vec<Action>, Entry)>;
+
+fn level_entries(km: &Keymap, mode: Option<&str>) -> (Entries, Entries) {
     let strip = mode.is_none();
-    let folds = folds(km, mode);
-    let mut out: Vec<(Vec<Action>, Entry)> = Vec::new();
+    let folds = marked(folds(km, mode), strip);
+    let mut shown: Entries = Vec::new();
+    let mut assumed: Entries = Vec::new();
     let mut used = vec![false; folds.len()];
     for i in 0..folds.len() {
         if used[i] {
             continue;
         }
         used[i] = true;
-        let mut entry = folds[i].entry(strip);
-        if let Some(a) = folds[i].single() {
+        let (fold, mark) = &folds[i];
+        let mut entry = fold.entry(strip);
+        if let Some(a) = fold.single() {
             let partner = (0..folds.len()).find_map(|j| {
-                let b = folds[j].single()?;
-                if used[j] {
+                let b = folds[j].0.single()?;
+                if used[j] || folds[j].1 != *mark {
                     return None;
                 }
                 let same_mods = a.ctrl == b.ctrl
@@ -870,10 +954,10 @@ fn level_entries(km: &Keymap, mode: Option<&str>) -> Vec<(Vec<Action>, Entry)> {
                 if !same_mods {
                     return None;
                 }
-                if let Some(w) = pair_word(&folds[i].actions, &folds[j].actions) {
+                if let Some(w) = pair_word(&fold.actions, &folds[j].0.actions) {
                     Some((j, a, b, w))
                 } else {
-                    pair_word(&folds[j].actions, &folds[i].actions).map(|w| (j, b, a, w))
+                    pair_word(&folds[j].0.actions, &fold.actions).map(|w| (j, b, a, w))
                 }
             });
             if let Some((j, first, second, w)) = partner {
@@ -894,16 +978,20 @@ fn level_entries(km: &Keymap, mode: Option<&str>) -> Vec<(Vec<Action>, Entry)> {
                 };
             }
         }
-        out.push((folds[i].actions.clone(), entry));
+        let to = match mark {
+            InHint::Shown => &mut shown,
+            InHint::Assumed => &mut assumed,
+        };
+        to.push((fold.actions.clone(), entry));
     }
-    merge_same_words(out)
+    (merge_same_words(shown), merge_same_words(assumed))
 }
 
 const MERGED_KEYS: usize = 20;
 
 /// Entries that say the same word are one entry, their keys joined with
-/// `,` (either key does it): `h/j/k/l,⇧←/↓/↑/→ focus`. Kept where the
-/// first one was.
+/// `,` (either key does it): `v,V,⌃v select`. Kept where the first one
+/// was.
 fn merge_same_words<T>(entries: Vec<(T, Entry)>) -> Vec<(T, Entry)> {
     let mut out: Vec<(T, Entry)> = Vec::new();
     for (tag, e) in entries {
@@ -991,7 +1079,8 @@ fn mode_way_in(km: &Keymap, mode: &str) -> String {
 /// let go, so plain `Tab` / `?` are the hint's; while ⌘ is held only ⌘
 /// chords reach Ply (⌘Tab is the app switcher), so ⌘. turns the page.
 pub fn keymap_level(km: &Keymap, mode: Option<&str>, pinned: bool) -> Level {
-    let entries = level_entries(km, mode);
+    let (entries, assumed) = level_entries(km, mode);
+    let assumed: Vec<Entry> = assumed.into_iter().map(|(_, e)| e).collect();
     match mode {
         None => {
             let groups: Vec<Entry> = entries
@@ -1001,13 +1090,19 @@ pub fn keymap_level(km: &Keymap, mode: Option<&str>, pinned: bool) -> Level {
                 .collect();
             let topics = TOPICS
                 .iter()
-                .map(|t| Topic {
-                    name: t.to_string(),
-                    entries: entries
+                .map(|t| {
+                    let mut entries: Vec<Entry> = entries
                         .iter()
                         .filter(|(a, e)| !e.prefix && topic_of(&a[0]) == *t)
                         .map(|(_, e)| e.clone())
-                        .collect(),
+                        .collect();
+                    // `find: : palette` reads as one colon too many: a
+                    // key spelled `:` goes after the topic's other keys.
+                    entries.sort_by_key(|e| e.keys.starts_with(':'));
+                    Topic {
+                        name: t.to_string(),
+                        entries,
+                    }
                 })
                 .filter(|t| !t.entries.is_empty())
                 .collect();
@@ -1030,6 +1125,7 @@ pub fn keymap_level(km: &Keymap, mode: Option<&str>, pinned: bool) -> Level {
                 short_title: None,
                 groups,
                 topics,
+                assumed,
                 more,
                 help,
                 footer: if pinned {
@@ -1056,6 +1152,7 @@ pub fn keymap_level(km: &Keymap, mode: Option<&str>, pinned: bool) -> Level {
                     name: String::new(),
                     entries: entries.into_iter().map(|(_, e)| e).collect(),
                 }],
+                assumed,
                 more: mode_paging(km, m).0.map(|c| short(&c, false)),
                 help: mode_help_key(km, m).map(|c| short(&c, false)),
                 footer: if leaves {
@@ -1121,6 +1218,27 @@ pub fn builtin_level(
     footer: &str,
     help: bool,
 ) -> Level {
+    let entries = |mark: InHint, keys: &[crate::help::HereKey]| -> Vec<Entry> {
+        merge_same_words(
+            keys.iter()
+                .filter(|k| k.hint == mark)
+                .map(|k| {
+                    (
+                        (),
+                        Entry {
+                            keys: short_spelling(k.keys),
+                            word: k.short.to_string(),
+                            prefix: false,
+                            covers: klug_help::expand_keys(k.keys),
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .into_iter()
+        .map(|(_, e)| e)
+        .collect()
+    };
     Level {
         title,
         short_title,
@@ -1130,32 +1248,24 @@ pub fn builtin_level(
             .iter()
             .map(|t| Topic {
                 name: t.name.to_string(),
-                entries: merge_same_words(
-                    t.keys
-                        .iter()
-                        .map(|(k, w, _)| {
-                            (
-                                (),
-                                Entry {
-                                    keys: short_spelling(k),
-                                    word: (*w).to_string(),
-                                    prefix: false,
-                                    covers: klug_help::expand_keys(k),
-                                },
-                            )
-                        })
-                        .collect(),
-                )
-                .into_iter()
-                .map(|(_, e)| e)
-                .collect(),
+                entries: entries(InHint::Shown, t.keys),
             })
+            .filter(|t| !t.entries.is_empty())
+            .collect(),
+        assumed: b
+            .topics
+            .iter()
+            .flat_map(|t| entries(InHint::Assumed, t.keys))
             .collect(),
         more: Some("Tab".into()),
         help: help.then(|| "?".to_string()),
         footer: footer.to_string(),
     }
 }
+
+/// Copy mode's footer, said when the row has room. `q leave` is one of
+/// its keys on the row; Esc (drop the selection, then leave) is assumed.
+pub const COPY_FOOTER: &str = "Esc back";
 
 /// Where a key sequence typed from the terminal lands: a level with a
 /// hint, or the actions it runs. `ply hint` walks it.
@@ -1205,7 +1315,7 @@ pub fn walk_level(km: &Keymap, at: &Walk, pinned: bool) -> Option<Level> {
     Some(match at {
         Walk::Top => keymap_level(km, None, pinned),
         Walk::Mode(m) => keymap_level(km, Some(m), pinned),
-        Walk::Copy => builtin_level(&COPY_MODE, "copy mode".into(), None, "q leave", true),
+        Walk::Copy => builtin_level(&COPY_MODE, "copy mode".into(), None, COPY_FOOTER, true),
         Walk::Search => builtin_level(
             &SEARCH_MODE,
             "search:".into(),

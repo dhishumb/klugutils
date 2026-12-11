@@ -1072,7 +1072,13 @@ extends = "ply"
         assert_eq!(groups, ["p +panes", "t +tabs", "s +sessions", "g +go"]);
         assert!(top.groups.iter().all(|e| e.prefix));
         assert!(has(&top, "1-9", "tab"), "tab chords fold without the ⌘");
-        assert!(has(&top, "h/j/k/l,⇧←/↓/↑/→", "focus"));
+        // The arrows are focus too; the row leaves them to `?`.
+        assert!(has(&top, "h/j/k/l", "focus"));
+        assert!(
+            top.assumed
+                .iter()
+                .any(|e| e.keys == "⇧←/↓/↑/→" && e.word == "focus")
+        );
         assert!(has(&top, "[/]", "prev/next tab"));
         // The help spells chords the way keymap files do.
         assert!(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::help::{BUILTIN_MODES, COPY_MODE};
 
-const WIDTHS: [usize; 6] = [50, 80, 100, 120, 160, 200];
+const WIDTHS: [usize; 8] = [50, 60, 80, 100, 120, 160, 200, 240];
 
 fn c(s: &str) -> KeyChord {
     KeyChord::parse(s).expect("chord")
@@ -19,7 +19,7 @@ fn levels(km: &Keymap) -> Vec<(String, Level)> {
     }
     out.push((
         "copy".into(),
-        builtin_level(&COPY_MODE, "copy mode".into(), None, "q leave", true),
+        builtin_level(&COPY_MODE, "copy mode".into(), None, COPY_FOOTER, true),
     ));
     out.push((
         "search".into(),
@@ -87,15 +87,12 @@ fn every_level_is_one_row_at_every_width_and_drops_nothing() {
                         e.text()
                     );
                 }
-                // A paged level names its topics: on the index when all
-                // of it fits there, else at the start of each topic's run.
+                // A paged level names its topics, each before its keys.
                 if pages.len() > 1 && level.topics.len() > 1 {
-                    let index = pages[0].text();
                     for t in &level.topics {
-                        let named = index.contains(&format!("  {}", t.name))
-                            || pages
-                                .iter()
-                                .any(|p| p.text().contains(&format!("{}: ", t.name)));
+                        let named = pages
+                            .iter()
+                            .any(|p| p.text().contains(&format!("{}: ", t.name)));
                         assert!(named, "{preset} {name} {w}: {} unnamed", t.name);
                     }
                 }
@@ -104,16 +101,153 @@ fn every_level_is_one_row_at_every_width_and_drops_nothing() {
     }
 }
 
+/// The user's report: after `⌘g [` the first page was `move  jump
+/// select  leave  file`, and holding ⌘ at 120 columns `pane  move  tab
+/// …`: words with nothing to press. No page of any level says a topic's
+/// name except as the label of the keys right after it.
+#[test]
+fn no_page_has_a_topic_word_without_its_keys() {
+    for preset in ["ply", "zellij"] {
+        let km = Keymap::preset(preset);
+        for (name, level) in levels(&km) {
+            let topics: Vec<&str> = level.topics.iter().map(|t| t.name.as_str()).collect();
+            for w in [60, 80, 120, 200] {
+                for p in pages(&level, w) {
+                    let t = p.text();
+                    for e in &p.shown {
+                        assert!(!e.keys.is_empty(), "{preset} {name} {w}: {t}");
+                    }
+                    for (i, (s, style)) in p.segs.iter().enumerate() {
+                        // A word is drawn only right after its keys.
+                        if matches!(style, Style::Word | Style::Prefix) {
+                            assert!(
+                                i >= 2 && p.segs[i - 2].1 == Style::Key,
+                                "{preset} {name} {w}: `{s}` has no key: {t}"
+                            );
+                        }
+                        // A topic's name is a label: `name:` and then keys.
+                        if *style == Style::Topic {
+                            let bare = s.strip_suffix(':');
+                            assert!(
+                                bare.is_some_and(|n| topics.contains(&n)),
+                                "{preset} {name} {w}: topic `{s}`: {t}"
+                            );
+                            assert_eq!(
+                                p.segs.get(i + 2).map(|s| s.1),
+                                Some(Style::Key),
+                                "{preset} {name} {w}: `{s}` has no keys after it: {t}"
+                            );
+                        }
+                    }
+                    // And as text: no topic name stands alone between gaps.
+                    for n in topics.iter().filter(|n| !n.is_empty()) {
+                        assert!(
+                            !t.contains(&format!("  {n}  ")) && !t.ends_with(&format!("  {n}")),
+                            "{preset} {name} {w}: bare `{n}`: {t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A wide window pages as a 120-column one: the same entries on the
+/// same pages, the tail pushed to the right edge.
+#[test]
+fn wide_windows_page_like_120_columns() {
+    for preset in ["ply", "zellij"] {
+        let km = Keymap::preset(preset);
+        for (name, level) in levels(&km) {
+            let at = |w: usize| -> Vec<Vec<Entry>> {
+                pages(&level, w).into_iter().map(|p| p.shown).collect()
+            };
+            let base = at(120);
+            let base_w: Vec<usize> = pages(&level, 120).iter().map(Page::width).collect();
+            for w in [160, 200, 240] {
+                assert_eq!(at(w), base, "{preset} {name} at {w}");
+                // A row with a tail reaches the edge; one without (a
+                // passthrough mode's) is as long as at 120.
+                for (p, bw) in pages(&level, w).iter().zip(&base_w) {
+                    let want = if *bw == 120 { w } else { *bw };
+                    assert_eq!(p.width(), want, "{preset} {name} at {w}: {}", p.text());
+                }
+            }
+        }
+    }
+}
+
+/// Every key the row leaves out is still in the help (`?`) and in
+/// `ply keys --json`, which Pluck searches.
+#[test]
+fn assumed_keys_are_in_the_help_and_ply_keys() {
+    for preset in ["ply", "zellij"] {
+        let km = Keymap::preset(preset);
+        let help = crate::help::build(&km);
+        let json = crate::keys::render(
+            &help,
+            &crate::keys::Ask {
+                format: crate::keys::Format::Json,
+                query: String::new(),
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+        // (topic, every key the row names)
+        let exported: Vec<(String, Vec<String>)> = v["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["topic"].as_str().unwrap().to_string(),
+                    klug_help::expand_keys(r["keys"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        let mut assumed = 0;
+        for (name, level) in levels(&km) {
+            // Where the level's rows are: a key mode's and a built-in's
+            // under its own name, the ⌘ level's anywhere.
+            let topic = match name.as_str() {
+                "⌘ held" | "⌘ pinned" => "",
+                "copy" => "copy mode",
+                m => m,
+            };
+            for e in &level.assumed {
+                assert!(!e.covers.is_empty(), "{preset} {name}: {e:?}");
+                for k in &e.covers {
+                    assumed += 1;
+                    if topic.is_empty() || !km.mode_names().iter().any(|m| m == topic) {
+                        assert!(help.covers(k), "{preset} {name}: {k} not in the help");
+                    }
+                    let found = exported
+                        .iter()
+                        .any(|(t, keys)| t.starts_with(topic) && keys.contains(k));
+                    assert!(found, "{preset} {name}: {k} not in ply keys --json");
+                }
+            }
+        }
+        assert!(assumed > 20, "{preset}: only {assumed} keys left out");
+    }
+}
+
 /// Every binding of every level is behind some entry of that level's
-/// hint (and, by `help::tests::every_binding_is_in_the_help`, in `?`).
+/// hint, on the row or left to `?` (and, by
+/// `help::tests::every_binding_is_in_the_help`, in `?`).
 #[test]
 fn every_binding_is_reachable_in_its_levels_hint() {
+    let covered = |level: &Level| -> Vec<String> {
+        level
+            .entries()
+            .chain(&level.assumed)
+            .flat_map(|e| e.covers.clone())
+            .collect()
+    };
     for preset in ["ply", "zellij"] {
         let km = Keymap::preset(preset);
         let alias = crate::help::aliases(&km);
         let check = |mode: Option<&str>| {
-            let level = keymap_level(&km, mode, false);
-            let covered: Vec<String> = level.entries().flat_map(|e| e.covers.clone()).collect();
+            let covered = covered(&keymap_level(&km, mode, false));
             for (chord, acts) in km.bindings(mode) {
                 if alias.contains(&chord) || crate::help::doing(acts, mode).is_empty() {
                     continue;
@@ -132,23 +266,33 @@ fn every_binding_is_reachable_in_its_levels_hint() {
     }
     for b in BUILTIN_MODES {
         let level = builtin_level(b, b.name.into(), None, "", true);
-        let covered: Vec<String> = level.entries().flat_map(|e| e.covers.clone()).collect();
-        for (keys, short, _) in b.keys() {
+        let shown: Vec<String> = level.entries().flat_map(|e| e.covers.clone()).collect();
+        let covered = covered(&level);
+        for k in b.keys() {
             assert!(
-                cells(short) <= 12,
-                "{}: `{short}` is not a word or two",
-                b.name
+                cells(k.short) <= 12,
+                "{}: `{}` is not a word or two",
+                b.name,
+                k.short
             );
-            for k in klug_help::expand_keys(keys) {
-                assert!(covered.contains(&k), "{}: {k}", b.name);
+            for c in klug_help::expand_keys(k.keys) {
+                assert!(covered.contains(&c), "{}: {c}", b.name);
+                // On the row exactly when the table says so.
+                assert_eq!(
+                    shown.contains(&c),
+                    k.hint == InHint::Shown,
+                    "{}: {c}",
+                    b.name
+                );
             }
         }
     }
 }
 
-/// The user's report: `⌘g` then `[` drew copy mode's keys as seven
-/// rows of sentences cut mid-word. It is one row at every width, its
-/// first page names the topics, and every copy-mode key is on a page.
+/// The user's report: `⌘g` then `[` drew copy mode's keys as nine pages,
+/// most of them vim motions, the first only topic names. The row now
+/// assumes vim: one page at 80 columns, Ply's own keys first, no cursor
+/// motion; every copy-mode key is on the row or left to `?`.
 #[test]
 fn cmd_g_bracket_is_copy_mode_on_one_row() {
     let km = Keymap::preset("ply");
@@ -156,53 +300,71 @@ fn cmd_g_bracket_is_copy_mode_on_one_row() {
     let at = walk(&km, &[c("cmd+g"), c("[")]).unwrap();
     assert_eq!(at, Walk::Copy);
     let level = walk_level(&km, &at, false).unwrap();
-    for w in [80, 120] {
+    let at80 = pages(&level, 80);
+    assert_eq!(
+        at80.len(),
+        1,
+        "{:?}",
+        at80.iter().map(Page::text).collect::<Vec<_>>()
+    );
+    let row = at80[0].text();
+    assert!(
+        row.starts_with("copy mode  d diff  c undiff  t trash   y,⏎ yank  q leave"),
+        "{row}"
+    );
+    assert!(row.contains("v,V,⌃v select"), "{row}");
+    assert!(row.ends_with("? keys"), "{row}");
+    for w in [60, 80, 120, 200] {
         let pages = pages(&level, w);
-        assert!(pages.iter().all(|p| p.width() <= w));
-        let first = pages[0].text();
-        assert!(first.starts_with("copy mode  "), "{first}");
-        assert!(first.contains("move  jump  select  leave  file"), "{first}");
-        assert!(first.contains("… Tab more (1/"), "{first}");
-        assert!(first.ends_with("? all keys"), "{first}");
-        assert!(
-            pages[1].text().contains("move: h/j/k/l,←/↓/↑/→,J/K move"),
-            "{}",
-            pages[1].text()
-        );
-        let all: Vec<String> = pages
+        for p in &pages {
+            let t = p.text();
+            assert!(p.width() <= w, "{t}");
+            for motion in ["h/j/k/l", "w/b/e", "PgUp", "⌃u/d", "H/M/L", "swap ends"] {
+                assert!(!t.contains(motion), "{w}: {motion} in {t}");
+            }
+        }
+        let shown: Vec<String> = pages
             .iter()
             .flat_map(|p| p.shown.iter().flat_map(|e| e.covers.clone()))
             .collect();
-        for (keys, _, _) in COPY_MODE.keys() {
-            for k in klug_help::expand_keys(keys) {
-                assert!(all.contains(&k), "{w}: {k}");
+        let left: Vec<String> = level
+            .assumed
+            .iter()
+            .flat_map(|e| e.covers.clone())
+            .collect();
+        for k in COPY_MODE.keys() {
+            for c in klug_help::expand_keys(k.keys) {
+                assert!(shown.contains(&c) || left.contains(&c), "{w}: {c}");
             }
         }
     }
+    // Wide: the topics' names come back, and the way out.
+    let wide = pages(&level, 120);
+    assert_eq!(wide.len(), 1);
+    assert!(
+        wide[0]
+            .text()
+            .starts_with("copy mode  file: d diff  c undiff  t trash   leave: y,⏎ yank"),
+        "{}",
+        wide[0].text()
+    );
+    assert!(wide[0].text().ends_with("? all keys  Esc back"));
 }
 
-/// ⌘ held: the first page is the index — the four groups, spelled as
-/// Kludge spells a prefix, and the topics `.` (⌘.) pages to.
+/// ⌘ held: the first page starts with the four groups, spelled as Kludge
+/// spells a prefix; then the topics' keys under their names, which `.`
+/// (⌘.) pages through. What a Mac or vim user assumes is left to ⌘?.
 #[test]
-fn the_cmd_level_starts_with_its_groups_and_topics() {
+fn the_cmd_level_starts_with_its_groups() {
     let km = Keymap::preset("ply");
     let level = keymap_level(&km, None, false);
     let names: Vec<&str> = level.topics.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["pane", "move", "tab", "find", "ai", "window", "help"]
-    );
+    assert_eq!(names, ["pane", "move", "tab", "find", "ai", "window"]);
     for w in [80, 120, 200] {
         let p = pages(&level, w);
         let first = p[0].text();
         assert!(
             first.starts_with("⌘  p +panes  t +tabs  s +sessions  g +go"),
-            "{first}"
-        );
-        // From 100 cells the topic names fit on the index too.
-        assert_eq!(
-            first.contains("+go  pane  move  tab  find  ai  window  help"),
-            w >= 100,
             "{first}"
         );
         assert!(
@@ -211,21 +373,51 @@ fn the_cmd_level_starts_with_its_groups_and_topics() {
         );
         assert!(first.contains("⌘? "), "{first}");
         assert!(
-            p[1].text().starts_with("⌘  pane: d/P split →/↓"),
-            "{}",
-            p[1].text()
+            p.iter()
+                .any(|p| p.text().contains("pane: d/P split →/↓  w close")),
+            "{w}"
         );
     }
-    // The long words where there is room: 200 cells.
-    assert!(
-        pages(&level, 200)[0]
-            .text()
-            .ends_with("… ⌘. more (1/3)  ⌘? all keys")
-    );
+    // Eight pages at 80 before; the bare-word index and the assumed keys
+    // gone, six. Three at 120 and wider.
+    assert_eq!(pages(&level, 80).len(), 6);
+    assert_eq!(pages(&level, 120).len(), 3);
+    // Short forms: the letters say focus, the arrows are assumed; `?`
+    // and `:` without their unshifted twins (in the tail, or left out).
+    let text: Vec<String> = level.entries().map(Entry::text).collect();
+    assert!(text.contains(&"h/j/k/l focus".to_string()), "{text:?}");
+    assert!(text.contains(&"←/↓/↑/→ resize".to_string()), "{text:?}");
+    assert!(text.contains(&": palette".to_string()), "{text:?}");
+    let left: Vec<String> = level.assumed.iter().map(Entry::text).collect();
+    for e in [
+        "⇧←/↓/↑/→ focus",
+        "; palette",
+        "?,/ help",
+        ". keys",
+        "⌃f fullscreen",
+    ] {
+        assert!(left.contains(&e.to_string()), "{e} not assumed: {left:?}");
+    }
     // Pinned (⌘. then ⌘ let go): plain Tab pages, Esc closes.
     let pinned = keymap_level(&km, None, true);
     assert_eq!(pinned.more.as_deref(), Some("Tab"));
     assert_eq!(pinned.footer, "Esc close");
+}
+
+/// In a key mode the arrows of a direction the letters say are assumed
+/// too, but `=` and `+` are two presses there (no ⌘ held), so both show.
+#[test]
+fn key_modes_drop_arrow_twins_but_keep_shifted_keys() {
+    let km = Keymap::preset("ply");
+    let resize = keymap_level(&km, Some("resize"), false);
+    let text: Vec<String> = resize.entries().map(Entry::text).collect();
+    assert!(text.contains(&"h/j/k/l resize".to_string()), "{text:?}");
+    assert!(
+        resize.assumed.iter().any(|e| e.text() == "←/↓/↑/→ resize"),
+        "{:?}",
+        resize.assumed
+    );
+    assert!(text.contains(&"+,= grow".to_string()), "{text:?}");
 }
 
 /// A group that fits says everything on the row, the way out included.
@@ -332,17 +524,19 @@ fn the_fitter_breaks_between_entries() {
                 entries: vec![e("z", "last")],
             },
         ],
+        assumed: vec![],
         more: Some("Tab".into()),
         help: Some("?".into()),
         footer: "Esc back".into(),
     };
     let p = pages(&level, 60);
     assert!(p.len() >= 3);
-    assert_eq!(
-        p[0].text().split_whitespace().take(3).collect::<Vec<_>>(),
-        ["T", "one", "two"]
+    assert!(
+        p[0].text().starts_with("T  one: k0 word  k1 word"),
+        "{}",
+        p[0].text()
     );
-    for pg in &p[1..] {
+    for pg in &p {
         let t = pg.text();
         assert!(t.len() <= 60 * 4 && pg.width() <= 60, "{t}");
         assert!(t.contains("one:") || t.contains("two:"), "{t}");
@@ -354,11 +548,8 @@ fn the_fitter_breaks_between_entries() {
             .text()
             .ends_with(&format!("Tab {n}/{n}  ? keys"))
     );
-    // The index page has room for the long words.
-    assert!(
-        p[0].text()
-            .ends_with(&format!("… Tab more (1/{n})  ? all keys"))
-    );
+    // The first page is keys too, so it has no room for the long words.
+    assert!(p[0].text().ends_with(&format!("Tab 1/{n}  ? keys")));
     // Narrow: the short words everywhere, still nothing cut.
     let narrow = pages(&level, 40);
     assert!(narrow.iter().all(|pg| pg.width() <= 40));

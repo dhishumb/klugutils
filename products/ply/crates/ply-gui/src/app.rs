@@ -5232,7 +5232,7 @@ impl State {
                 &crate::help::COPY_MODE,
                 "copy mode".into(),
                 None,
-                "q leave",
+                crate::hint::COPY_FOOTER,
                 true,
             ),
             Mode::Search(st) => {

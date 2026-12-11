@@ -1041,7 +1041,7 @@ mod tests {
     fn the_help_table_and_the_keys_agree() {
         let listed: Vec<String> = crate::help::COPY_MODE
             .keys()
-            .flat_map(|(k, _, _)| klug_help::expand_keys(k))
+            .flat_map(|k| klug_help::expand_keys(k.keys))
             .collect();
         let named = [
             ("left", NamedKey::ArrowLeft),

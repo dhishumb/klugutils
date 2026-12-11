@@ -6,6 +6,21 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.25.1] — 2026-12-11
+
+### Changed
+
+- The hint row only shows keys you can press. The first page of bare topic
+  words (`move  jump  select …`) is gone; page 1 is keys.
+- Copy mode's hint assumes vim: the motions are left off, and the row is one
+  line at 80 columns (`d diff  c undiff  t trash  y,⏎ yank  q leave
+  v,V,⌃v select`). `?` and `ply keys` still list every key.
+- Arrow keys that repeat `h/j/k/l`, and the standard Mac keys (font size,
+  fullscreen), are left off the row. The ⌘ row is 6 pages at 80 columns
+  (was 8) and 3 at 120 (was 6).
+- A wide window no longer gets one giant row: a page holds at most what a
+  120-column window shows.
+
 ## [3.25.0] — 2026-12-11
 
 ### Added

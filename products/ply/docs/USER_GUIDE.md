@@ -298,21 +298,27 @@ it. `Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes.
 Alt is untouched.
 
 The hint is a drill-down. When a level's keys fit the row they are all
-there; when they don't, the first page is the level's index — the
-groups (`p +panes  t +tabs  s +sessions  g +go`) and the names of its
-topics (`pane  move  tab  find  ai  window  help`) — and each further
-page is a topic's keys, labelled (`pane: d/P split →/↓  w close …`).
-`Tab` turns the page (`⇧Tab` back; in the move mode, which binds `Tab`,
-`⇧Tab` turns forward) and the row ends with where you are: `… Tab more
-(1/4)  ? all keys`. Hold ⌘ alone for the direct chords' index; there,
-with ⌘ still down, `⌘.` turns the page (⌘Tab is the app switcher), and
-`⌘.` alone (`keys` in the palette) opens the hint and holds it, so you
-can let go of ⌘ and use `Tab`; `Esc` closes it. Copy mode (`⌘g [`)
-pages the same way through `move  jump  select  leave  file`. `?` from
+there; when they don't, every page is keys you can press: first the
+groups (`p +panes  t +tabs  s +sessions  g +go`), then each topic's
+keys under its name (`pane: d/P split →/↓  w close …`). `Tab` turns
+the page (`⇧Tab` back; in the move mode, which binds `Tab`, `⇧Tab`
+turns forward) and the row ends with where you are: `… Tab more (1/4)
+? all keys`. A wide window pages as a 120-column one would, rather than
+running one page across the screen. Hold ⌘ alone for the direct chords;
+there, with ⌘ still down, `⌘.` turns the page (⌘Tab is the app
+switcher), and `⌘.` alone (`keys` in the palette) opens the hint and
+holds it, so you can let go of ⌘ and use `Tab`; `Esc` closes it.
+
+The row assumes you know vim and the Mac: copy mode (`⌘g [`) shows
+Ply's own keys on one row (`d diff  c undiff  t trash  y,⏎ yank  q
+leave  v,V,⌃v select`) and leaves the cursor motions (`h/j/k/l`,
+`w/b/e`, `gg/G`, `⌃u/d` …) to `?`; holding ⌘ shows `h/j/k/l focus`
+without its arrow twins, and leaves out ⌘= / ⌘- / ⌘0 and ⌃⌘F. `?` from
 any level (a group, copy mode, the held ⌘ hint) opens the full list on
-that level's own keys with the filter empty: type what you want to do
-(`split`, `rename`, `copy`) to find its key. Every key still does
-exactly what it did; the hint only changes what is shown.
+that level's own keys, every one of them, with the filter empty: type
+what you want to do (`split`, `rename`, `copy`) to find its key. Every
+key still does exactly what it did; the hint only changes what is
+shown.
 `which_key_delay_ms` under `[keys]` sets the pause before it appears
 (300 by default, 0 for at once). `ply hint [chord…] --width N` prints
 every page of the hint after those keys (`ply hint cmd+g '['` is copy
