@@ -3,18 +3,31 @@
 //! is looking at. plyd decides that one should go up and sends it to one
 //! window; this puts it on the desktop.
 //!
-//! - **macOS:** `osascript`'s `display notification`. The text goes in as
-//!   arguments to a fixed script (`on run argv`), never spliced into the
-//!   script, so nothing a program prints can become AppleScript.
-//!   Notification Center lists these under Script Editor; macOS asks once
-//!   whether Script Editor may notify, the first time one is sent.
+//! - **macOS, in Plyterm.app:** Plyterm's own banner, through the
+//!   UserNotifications framework (`notify_macos`), so it carries
+//!   Plyterm's name and icon and is switched under Plyterm in System
+//!   Settings › Notifications. Up to 3.25 every notice went through
+//!   `osascript`, which posts as Script Editor: an app nobody had granted
+//!   or could find in Notifications, so macOS dropped them without a
+//!   word. Permission is asked the first time a notice is about to go up,
+//!   never at startup, and that notice waits for the answer (`route`).
+//!   The answer is kept for the process and read again at most once a
+//!   minute (`SETTINGS_EVERY`), so a later switch in System Settings
+//!   takes without a restart.
+//! - **macOS otherwise** (no bundle, the framework refused, permission
+//!   denied): `osascript`'s `display notification`, as before. The text
+//!   goes in as arguments to a fixed script (`on run argv`), never
+//!   spliced into the script, so nothing a program prints can become
+//!   AppleScript.
 //! - **Linux:** `notify-send`, when it is installed; nothing otherwise.
 //!
 //! Never in the way: the command runs on a thread of its own with its
 //! output thrown away, is killed if it hasn't finished in
 //! `RUN_TIMEOUT`, only `MAX_IN_FLIGHT` run at once, and at most
 //! `MAX_PER_MINUTE` go up a minute — the rest are dropped (their marks
-//! still show on the tabs). Any failure is logged and forgotten.
+//! still show on the tabs). The framework answers on threads of its own;
+//! the answers come back as `NoticeEvent`s through the event loop, and
+//! nothing here waits for them. Any failure is logged and forgotten.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -121,8 +134,9 @@ fn which(name: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// The three lines of a notice: title, where it happened, and the
-/// program's own words (empty for a finished command).
+/// The three lines of a notice: what happened in which tab, where
+/// exactly, and the details (what ran and for how long, or the
+/// program's own words).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text {
     pub title: String,
@@ -149,9 +163,11 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
-/// What a notice says: "✓ cargo test (3m 12s)" / "✗ cargo test — exit 1
-/// (3m 12s)", or "• Claude Code" with the program's text; and where:
-/// "work · tab 2 · pane 1", with the user's names when there are some.
+/// What a notice says, the tab first, as the tab bar names it: "build
+/// finished" / "build failed (exit 1)" / "build wants attention";
+/// where: "work · build · pane 1" ("tab 2" and "pane 1" without names);
+/// and what: "cargo test · ran 3m 12s", "claude · ran 4m 12s", or the
+/// program's own title and text.
 pub fn text(n: &Notice) -> Text {
     let tab_num = (n.tab + 1).to_string();
     let tab = if n.tab_name.is_empty() || n.tab_name == tab_num {
@@ -165,30 +181,303 @@ pub fn text(n: &Notice) -> Text {
         n.pane_name.clone()
     };
     let place = format!("{} · {tab} · {pane}", n.session);
+    let label = crate::app::tab_label(n.tab as usize, &n.tab_name);
+    // "cargo test · ran 3m 12s", or just the time when nothing says what
+    // ran.
+    let ran = |what: &str, secs: u64| {
+        let took = format!("ran {}", duration(secs));
+        match what.trim() {
+            "" => took,
+            w => format!("{} · {took}", cut(w, CMD_MAX)),
+        }
+    };
     let (title, body) = match &n.kind {
         NoticeKind::Done { exit, secs, cmd } => {
-            let what = if cmd.trim().is_empty() {
-                "command finished".to_string()
-            } else {
-                cut(cmd.trim(), CMD_MAX)
-            };
-            let took = duration(*secs);
             let title = match exit {
-                Some(c) if *c != 0 => format!("✗ {what} — exit {c} ({took})"),
-                _ => format!("✓ {what} ({took})"),
+                Some(c) if *c != 0 => format!("{label} failed (exit {c})"),
+                _ => format!("{label} finished"),
             };
-            (title, String::new())
+            (title, ran(cmd, *secs))
         }
+        NoticeKind::Quiet { process, secs } => (format!("{label} went quiet"), ran(process, *secs)),
         NoticeKind::Attention { title, body } => {
-            let t = if title.is_empty() {
-                if body.is_empty() { "Bell" } else { "Ply" }
-            } else {
-                title.as_str()
+            let words = match (title.trim(), body.trim()) {
+                ("", "") => "bell".to_string(),
+                (t, "") => t.to_string(),
+                ("", b) => b.to_string(),
+                (t, b) => format!("{t}: {b}"),
             };
-            (format!("• {t}"), body.clone())
+            (format!("{label} wants attention"), words)
         }
     };
     Text { title, place, body }
+}
+
+/// A macOS banner's three lines, the same for `osascript` and for
+/// Plyterm's own banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Banner {
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+}
+
+/// What a macOS banner shows of `t`: the place is the subtitle under the
+/// program's words, or the body when there are none (a banner with no
+/// body shows its title twice).
+pub fn banner(t: &Text) -> Banner {
+    if t.body.is_empty() {
+        Banner {
+            title: t.title.clone(),
+            subtitle: String::new(),
+            body: t.place.clone(),
+        }
+    } else {
+        Banner {
+            title: t.title.clone(),
+            subtitle: t.place.clone(),
+            body: t.body.clone(),
+        }
+    }
+}
+
+/// Plyterm's own banners (macOS): the permission they need, and the
+/// notices waiting for it. Elsewhere there is no such center, and none of
+/// this is built.
+#[cfg(any(target_os = "macos", test))]
+pub use banners::*;
+
+#[cfg(any(target_os = "macos", test))]
+mod banners {
+    use super::*;
+    use ply_protocol::PaneId;
+
+    /// How old the permission answer may get before it is read again.
+    pub(super) const SETTINGS_EVERY: Duration = Duration::from_secs(60);
+    /// How long notices wait for the permission prompt to be answered;
+    /// after that they go the old way until it is.
+    pub(super) const PENDING_MAX: Duration = Duration::from_secs(60);
+
+    const ID_PREFIX: &str = "ply.pane.";
+
+    /// The identifier of a pane's banner: one per pane, so a newer notice
+    /// from it replaces the banner of the older instead of stacking.
+    pub fn request_id(pane: PaneId) -> String {
+        format!("{ID_PREFIX}{}", pane.0)
+    }
+
+    /// The pane a banner's identifier names (the one a click goes to).
+    pub fn pane_of(id: &str) -> Option<PaneId> {
+        id.strip_prefix(ID_PREFIX)?.parse().ok().map(PaneId)
+    }
+
+    /// One notice on its way to Plyterm's banner.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Request {
+        pub id: String,
+        pub text: Text,
+        pub sound: bool,
+    }
+
+    /// What this process knows of Plyterm's notification permission.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Auth {
+        /// Not asked yet.
+        Unknown,
+        /// Asked at `since`; no answer yet.
+        Pending {
+            since: Instant,
+        },
+        /// The answer, as of `read`.
+        Granted {
+            read: Instant,
+        },
+        Denied {
+            read: Instant,
+        },
+    }
+
+    /// Where a notice goes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Route {
+        /// Plyterm's own banner.
+        Native,
+        /// `osascript`.
+        Fallback,
+        /// Ask for permission, and hold the notice for the answer.
+        Ask,
+        /// Hold the notice: the answer is on its way.
+        Hold,
+    }
+
+    /// Where a notice goes: `bundled` says Plyterm's banners can be
+    /// posted at all (in Plyterm.app, and the framework gave a center).
+    pub fn route(bundled: bool, auth: Auth, now: Instant) -> Route {
+        if !bundled {
+            return Route::Fallback;
+        }
+        match auth {
+            Auth::Unknown => Route::Ask,
+            Auth::Pending { since } if now.duration_since(since) < PENDING_MAX => Route::Hold,
+            // Nobody answered the prompt: the old way meanwhile.
+            Auth::Pending { .. } => Route::Fallback,
+            Auth::Granted { .. } => Route::Native,
+            Auth::Denied { .. } => Route::Fallback,
+        }
+    }
+
+    /// Is the answer old enough to read again (a switch in System
+    /// Settings since)?
+    pub fn stale(auth: Auth, now: Instant) -> bool {
+        match auth {
+            Auth::Granted { read } | Auth::Denied { read } => {
+                now.duration_since(read) >= SETTINGS_EVERY
+            }
+            Auth::Unknown | Auth::Pending { .. } => false,
+        }
+    }
+
+    /// What Plyterm's notification center says back, on a thread of its
+    /// own; the window hands each to `Notifier::event` on its own thread.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NoticeEvent {
+        /// Permission, asked for or read again: `None` when it is
+        /// undecided (never asked, or reset).
+        Authorized(Option<bool>),
+        /// The center refused to post this one.
+        Failed(Request),
+        /// A banner was clicked: the pane it came from.
+        Clicked(PaneId),
+    }
+
+    /// Where the center sends its `NoticeEvent`s.
+    #[cfg(target_os = "macos")]
+    pub type Sink = Arc<dyn Fn(NoticeEvent) + Send + Sync>;
+
+    /// Plyterm's notification center. Every call returns at once; the
+    /// answers come back as `NoticeEvent`s.
+    pub trait Native {
+        /// Ask for permission (alert and sound); `NoticeEvent::Authorized`.
+        fn ask(&self);
+        /// Read the permission again; `NoticeEvent::Authorized`.
+        fn read_settings(&self);
+        /// Post `r`, replacing its pane's banner; `NoticeEvent::Failed`
+        /// when refused.
+        fn post(&self, r: &Request);
+    }
+
+    /// Plyterm's banners in one window: the center, what is known of the
+    /// permission, and what waits for it.
+    pub struct Banners {
+        center: Box<dyn Native>,
+        pub(super) auth: Auth,
+        /// A settings read is on its way: don't start another.
+        reading: bool,
+        /// Notices waiting for the permission answer, one per pane.
+        pub(super) held: Vec<Request>,
+    }
+
+    impl Banners {
+        pub fn new(center: Box<dyn Native>) -> Self {
+            Self {
+                center,
+                auth: Auth::Unknown,
+                reading: false,
+                held: Vec::new(),
+            }
+        }
+
+        /// Would a notice now go the old way?
+        pub(super) fn falls_back(&self, now: Instant) -> bool {
+            route(true, self.auth, now) == Route::Fallback
+        }
+
+        /// Send `r` on: Plyterm's banner, held for the permission answer,
+        /// or `fallback`.
+        pub(super) fn notify(&mut self, r: Request, fallback: &Fallback, now: Instant) {
+            match route(true, self.auth, now) {
+                Route::Native => {
+                    self.center.post(&r);
+                    self.read_again(now);
+                }
+                Route::Fallback => {
+                    // The prompt went unanswered: what waited goes too.
+                    if matches!(self.auth, Auth::Pending { .. }) {
+                        for h in std::mem::take(&mut self.held) {
+                            fallback.show(&h.text, h.sound);
+                        }
+                    }
+                    fallback.show(&r.text, r.sound);
+                    self.read_again(now);
+                }
+                Route::Ask => {
+                    self.hold(r);
+                    self.auth = Auth::Pending { since: now };
+                    self.center.ask();
+                }
+                Route::Hold => self.hold(r),
+            }
+        }
+
+        /// What the center said back. Returns the pane to bring to the
+        /// front when a banner was clicked.
+        pub(super) fn event(
+            &mut self,
+            ev: NoticeEvent,
+            fallback: &Fallback,
+            now: Instant,
+        ) -> Option<PaneId> {
+            match ev {
+                NoticeEvent::Authorized(answer) => {
+                    self.reading = false;
+                    self.auth = match answer {
+                        Some(true) => Auth::Granted { read: now },
+                        Some(false) => Auth::Denied { read: now },
+                        None => Auth::Unknown,
+                    };
+                    tracing::debug!(?answer, "desktop notices: Plyterm's permission");
+                    for h in std::mem::take(&mut self.held) {
+                        if answer == Some(true) {
+                            self.center.post(&h);
+                        } else {
+                            fallback.show(&h.text, h.sound);
+                        }
+                    }
+                    None
+                }
+                NoticeEvent::Failed(r) => {
+                    fallback.show(&r.text, r.sound);
+                    // Refused after a yes: the yes is no longer news; ask
+                    // again with the next one (no prompt if it was decided).
+                    if matches!(self.auth, Auth::Granted { .. }) {
+                        self.auth = Auth::Unknown;
+                    }
+                    None
+                }
+                NoticeEvent::Clicked(pane) => Some(pane),
+            }
+        }
+
+        /// Hold `r` for the permission answer, in place of an older one
+        /// from its pane; never more than a minute's worth.
+        fn hold(&mut self, r: Request) {
+            self.held.retain(|h| h.id != r.id);
+            if self.held.len() >= MAX_PER_MINUTE {
+                self.held.remove(0);
+            }
+            self.held.push(r);
+        }
+
+        /// Read the permission again when the answer is old, one read at
+        /// a time.
+        fn read_again(&mut self, now: Instant) {
+            if self.reading || !stale(self.auth, now) {
+                return;
+            }
+            self.reading = true;
+            self.center.read_settings();
+        }
+    }
 }
 
 /// The program and arguments that show `t` on `platform`, `None` where
@@ -206,18 +495,8 @@ pub fn command(platform: Platform, t: &Text, sound: bool) -> Option<Vec<String>>
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-            // A banner with no text at all shows the title as its body.
-            let body = if t.body.is_empty() {
-                t.place.clone()
-            } else {
-                t.body.clone()
-            };
-            let subtitle = if t.body.is_empty() {
-                String::new()
-            } else {
-                t.place.clone()
-            };
-            args.extend([body, t.title.clone(), subtitle]);
+            let b = banner(t);
+            args.extend([b.body, b.title, b.subtitle]);
             Some(args)
         }
         Platform::NotifySend => {
@@ -237,12 +516,38 @@ pub fn command(platform: Platform, t: &Text, sound: bool) -> Option<Vec<String>>
     }
 }
 
-/// One window's notifier.
-pub struct Notifier {
+/// The old way: `osascript` on macOS, `notify-send` on Linux.
+pub struct Fallback {
     platform: Platform,
     program: Option<String>,
     runner: Box<dyn Runner>,
+}
+
+impl Fallback {
+    /// The program and arguments that show `t`, when there is one.
+    fn run_args(&self, t: &Text, sound: bool) -> Option<(&str, Vec<String>)> {
+        Some((self.program.as_deref()?, command(self.platform, t, sound)?))
+    }
+
+    fn can(&self, t: &Text, sound: bool) -> bool {
+        self.run_args(t, sound).is_some()
+    }
+
+    fn show(&self, t: &Text, sound: bool) {
+        if let Some((program, args)) = self.run_args(t, sound) {
+            self.runner.run(program, &args);
+        }
+    }
+}
+
+/// One window's notifier.
+pub struct Notifier {
+    fallback: Fallback,
     sent: VecDeque<Instant>,
+    /// Plyterm's own banners, when this process can post them (macOS,
+    /// in Plyterm.app).
+    #[cfg(any(target_os = "macos", test))]
+    native: Option<Banners>,
 }
 
 impl Notifier {
@@ -250,35 +555,62 @@ impl Notifier {
     pub fn system() -> Self {
         let (platform, program) = Platform::here();
         Self {
-            platform,
-            program,
-            runner: Box::new(SystemRunner {
-                in_flight: Arc::new(AtomicUsize::new(0)),
-                timeout: RUN_TIMEOUT,
-            }),
+            fallback: Fallback {
+                platform,
+                program,
+                runner: Box::new(SystemRunner {
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    timeout: RUN_TIMEOUT,
+                }),
+            },
             sent: VecDeque::new(),
+            #[cfg(any(target_os = "macos", test))]
+            native: None,
         }
+    }
+
+    /// Post as Plyterm from now on, when this process is Plyterm.app and
+    /// the framework gives a center; `sink` takes what it says back.
+    /// Otherwise nothing changes: notices go by `osascript`.
+    #[cfg(target_os = "macos")]
+    pub fn with_plyterm_banners(mut self, sink: Sink) -> Self {
+        self.native = crate::notify_macos::Center::new(sink).map(|c| Banners::new(Box::new(c)));
+        self
     }
 
     #[cfg(test)]
     pub fn with(platform: Platform, program: &str, runner: Box<dyn Runner>) -> Self {
         Self {
-            platform,
-            program: Some(program.into()),
-            runner,
+            fallback: Fallback {
+                platform,
+                program: Some(program.into()),
+                runner,
+            },
             sent: VecDeque::new(),
+            native: None,
         }
     }
 
+    /// Could a notice go up now at all?
+    fn can_show(&self, t: &Text, sound: bool, _now: Instant) -> bool {
+        #[cfg(any(target_os = "macos", test))]
+        if self.native.as_ref().is_some_and(|b| !b.falls_back(_now)) {
+            return true;
+        }
+        self.fallback.can(t, sound)
+    }
+
     /// Show `n`, unless `[notify]` says not to or too many went up in the
-    /// last minute. Returns whether it was handed to the notifier.
+    /// last minute. Returns whether it was handed on (to a notifier, or
+    /// held for the permission answer).
     pub fn notify(&mut self, n: &Notice, cfg: &ply_config::Notify, now: Instant) -> bool {
         if !cfg.enabled || !cfg.desktop {
             return false;
         }
-        let Some(program) = self.program.as_deref() else {
+        let t = text(n);
+        if !self.can_show(&t, cfg.sound, now) {
             return false;
-        };
+        }
         while self
             .sent
             .front()
@@ -290,12 +622,29 @@ impl Notifier {
             tracing::debug!("desktop notice dropped: {MAX_PER_MINUTE} this minute already");
             return false;
         }
-        let Some(args) = command(self.platform, &text(n), cfg.sound) else {
-            return false;
-        };
         self.sent.push_back(now);
-        self.runner.run(program, &args);
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(b) = &mut self.native {
+            let r = Request {
+                id: request_id(n.pane),
+                text: t,
+                sound: cfg.sound,
+            };
+            b.notify(r, &self.fallback, now);
+            return true;
+        }
+        self.fallback.show(&t, cfg.sound);
         true
+    }
+
+    /// What Plyterm's notification center said back. Returns the pane to
+    /// bring to the front when a banner was clicked.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn event(&mut self, ev: NoticeEvent, now: Instant) -> Option<ply_protocol::PaneId> {
+        match &mut self.native {
+            Some(b) => b.event(ev, &self.fallback, now),
+            None => None,
+        }
     }
 }
 
@@ -333,39 +682,141 @@ mod tests {
         }
     }
 
+    /// `(title, place, body)` of `kind`, in tab 2 named `tab_name`.
+    fn says(kind: NoticeKind, tab_name: &str) -> (String, String, String) {
+        let mut n = done(0, 0, "");
+        n.kind = kind;
+        n.tab_name = tab_name.into();
+        let t = text(&n);
+        (t.title, t.place, t.body)
+    }
+
+    fn strs(t: &(String, String, String)) -> (&str, &str, &str) {
+        (t.0.as_str(), t.1.as_str(), t.2.as_str())
+    }
+
+    /// Every kind leads with the tab: its name, or "Tab 2" as the tab
+    /// bar shows an unnamed one (which the daemon names by number).
     #[test]
-    fn what_a_notice_says() {
-        let t = text(&done(0, 192, "cargo test"));
-        assert_eq!(t.title, "✓ cargo test (3m 12s)");
-        assert_eq!(t.place, "work · tab 2 · pane 1");
-        assert_eq!(t.body, "");
-        let t = text(&done(101, 42, ""));
-        assert_eq!(t.title, "✗ command finished — exit 101 (42s)");
+    fn a_notice_leads_with_the_tab_and_says_what_happened() {
+        let kinds = |exit| {
+            [
+                NoticeKind::Done {
+                    exit,
+                    secs: 192,
+                    cmd: "cargo test".into(),
+                },
+                NoticeKind::Quiet {
+                    process: "claude".into(),
+                    secs: 252,
+                },
+                NoticeKind::Attention {
+                    title: "Claude Code".into(),
+                    body: "Claude is waiting for your input".into(),
+                },
+            ]
+        };
+        let named: Vec<_> = kinds(Some(0))
+            .into_iter()
+            .map(|k| says(k, "signals"))
+            .collect();
+        assert_eq!(
+            named.iter().map(strs).collect::<Vec<_>>(),
+            [
+                (
+                    "signals finished",
+                    "work · signals · pane 1",
+                    "cargo test · ran 3m 12s"
+                ),
+                (
+                    "signals went quiet",
+                    "work · signals · pane 1",
+                    "claude · ran 4m 12s"
+                ),
+                (
+                    "signals wants attention",
+                    "work · signals · pane 1",
+                    "Claude Code: Claude is waiting for your input"
+                ),
+            ]
+        );
+        for unnamed in ["2", ""] {
+            let said: Vec<_> = kinds(Some(2))
+                .into_iter()
+                .map(|k| says(k, unnamed))
+                .collect();
+            assert_eq!(
+                said.iter().map(strs).collect::<Vec<_>>(),
+                [
+                    (
+                        "Tab 2 failed (exit 2)",
+                        "work · tab 2 · pane 1",
+                        "cargo test · ran 3m 12s"
+                    ),
+                    (
+                        "Tab 2 went quiet",
+                        "work · tab 2 · pane 1",
+                        "claude · ran 4m 12s"
+                    ),
+                    (
+                        "Tab 2 wants attention",
+                        "work · tab 2 · pane 1",
+                        "Claude Code: Claude is waiting for your input"
+                    ),
+                ],
+                "tab_name {unnamed:?}"
+            );
+        }
+    }
+
+    /// What's missing is left out, never shown as a blank.
+    #[test]
+    fn a_notice_with_little_to_say() {
+        // No status from the shell is a finish; no command line, the time.
+        let t = says(
+            NoticeKind::Done {
+                exit: None,
+                secs: 42,
+                cmd: " ".into(),
+            },
+            "build",
+        );
+        assert_eq!(
+            strs(&t),
+            ("build finished", "work · build · pane 1", "ran 42s")
+        );
+        let t = says(
+            NoticeKind::Quiet {
+                process: String::new(),
+                secs: 12,
+            },
+            "",
+        );
+        assert_eq!(
+            (t.0.as_str(), t.2.as_str()),
+            ("Tab 2 went quiet", "ran 12s")
+        );
+        let attention = |title: &str, body: &str| {
+            says(
+                NoticeKind::Attention {
+                    title: title.into(),
+                    body: body.into(),
+                },
+                "build",
+            )
+            .2
+        };
+        assert_eq!(attention("", ""), "bell");
+        assert_eq!(attention("Claude Code", ""), "Claude Code");
+        assert_eq!(attention("", "done"), "done");
+        // A long command line is cut; a named pane says its name.
         let mut n = done(0, 3700, &"x".repeat(100));
         n.tab_name = "build".into();
         n.pane_name = "server".into();
         let t = text(&n);
-        assert!(
-            t.title.starts_with(&format!("✓ {}…", "x".repeat(59))),
-            "{}",
-            t.title
-        );
-        assert!(t.title.ends_with("(1h 1m)"));
+        assert_eq!(t.title, "build finished");
         assert_eq!(t.place, "work · build · server");
-        n.kind = NoticeKind::Attention {
-            title: "Claude Code".into(),
-            body: "Claude is waiting for your input".into(),
-        };
-        let t = text(&n);
-        assert_eq!(
-            (t.title.as_str(), t.body.as_str()),
-            ("• Claude Code", "Claude is waiting for your input")
-        );
-        n.kind = NoticeKind::Attention {
-            title: String::new(),
-            body: String::new(),
-        };
-        assert_eq!(text(&n).title, "• Bell");
+        assert_eq!(t.body, format!("{}… · ran 1h 1m", "x".repeat(59)));
     }
 
     /// The text rides as arguments to a fixed script: quotes, backslashes
@@ -388,13 +839,20 @@ mod tests {
                 "--",
             ]
         );
+        assert_eq!(args[7], r#"-rf "x"\ & do shell script "rm" · ran 12s"#);
+        assert_eq!(args[8], t.title);
+        assert_eq!(args[9], "a\"b · tab 2 · pane 1");
+        assert_eq!(args.len(), 10);
+        let bare = Text {
+            body: String::new(),
+            ..t.clone()
+        };
+        let args = command(Platform::MacOs, &bare, false).unwrap();
         assert_eq!(
-            args[7], "a\"b · tab 2 · pane 1",
+            (args[7].as_str(), args[9].as_str()),
+            ("a\"b · tab 2 · pane 1", ""),
             "no body: the place is the body"
         );
-        assert_eq!(args[8], t.title);
-        assert_eq!(args[9], "");
-        assert_eq!(args.len(), 10);
         let with_sound = command(Platform::MacOs, &t, true).unwrap();
         assert!(with_sound[3].ends_with(" sound name \"Glass\""));
     }
@@ -412,8 +870,8 @@ mod tests {
             vec![
                 "--app-name=Ply".to_string(),
                 "--".into(),
-                "• Claude Code".into(),
-                "--help me\nwork · tab 2 · pane 1".into(),
+                "Tab 2 wants attention".into(),
+                "Claude Code: --help me\nwork · tab 2 · pane 1".into(),
             ]
         );
         let args = command(Platform::NotifySend, &text(&n), true).unwrap();
@@ -458,18 +916,316 @@ mod tests {
     #[test]
     fn no_notifier_is_quiet() {
         let rec = Record::default();
-        let mut nf = Notifier {
-            platform: Platform::None,
-            program: None,
-            runner: Box::new(rec.clone()),
-            sent: VecDeque::new(),
-        };
+        let mut nf = Notifier::with(Platform::None, "", Box::new(rec.clone()));
+        nf.fallback.program = None;
         assert!(!nf.notify(
             &done(0, 30, "a"),
             &ply_config::Notify::default(),
             Instant::now()
         ));
         assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    /// What the fake native center was asked to do.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Ask,
+        Read,
+        Post(Request),
+    }
+
+    #[derive(Default, Clone)]
+    struct FakeCenter(Arc<Mutex<Vec<Call>>>);
+
+    impl Native for FakeCenter {
+        fn ask(&self) {
+            self.0.lock().unwrap().push(Call::Ask);
+        }
+        fn read_settings(&self) {
+            self.0.lock().unwrap().push(Call::Read);
+        }
+        fn post(&self, r: &Request) {
+            self.0.lock().unwrap().push(Call::Post(r.clone()));
+        }
+    }
+
+    impl FakeCenter {
+        fn take(&self) -> Vec<Call> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl Record {
+        fn take(&self) -> Vec<Run> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    /// A notifier in Plyterm.app (the fake center) with `osascript` behind.
+    fn bundled() -> (Notifier, FakeCenter, Record) {
+        let (center, rec) = (FakeCenter::default(), Record::default());
+        let mut nf = Notifier::with(Platform::MacOs, "/usr/bin/osascript", Box::new(rec.clone()));
+        nf.native = Some(Banners::new(Box::new(center.clone())));
+        (nf, center, rec)
+    }
+
+    impl Notifier {
+        fn banners(&mut self) -> &mut Banners {
+            self.native.as_mut().expect("bundled")
+        }
+    }
+
+    fn on(n: &mut Notice, pane: u64) -> &Notice {
+        n.pane = PaneId(pane);
+        n
+    }
+
+    fn posted(pane: u64) -> impl Fn(&Call) -> bool {
+        move |c| matches!(c, Call::Post(r) if r.id == request_id(PaneId(pane)))
+    }
+
+    #[test]
+    fn which_way_a_notice_goes() {
+        let t0 = Instant::now();
+        let later = t0 + PENDING_MAX;
+        let all = [
+            Auth::Unknown,
+            Auth::Pending { since: t0 },
+            Auth::Granted { read: t0 },
+            Auth::Denied { read: t0 },
+        ];
+        for auth in all {
+            assert_eq!(
+                route(false, auth, t0),
+                Route::Fallback,
+                "no bundle: {auth:?}"
+            );
+        }
+        assert_eq!(route(true, Auth::Unknown, t0), Route::Ask);
+        assert_eq!(route(true, Auth::Pending { since: t0 }, t0), Route::Hold);
+        assert_eq!(
+            route(true, Auth::Pending { since: t0 }, later),
+            Route::Fallback,
+            "an unanswered prompt stops holding"
+        );
+        assert_eq!(route(true, Auth::Granted { read: t0 }, t0), Route::Native);
+        assert_eq!(route(true, Auth::Denied { read: t0 }, t0), Route::Fallback);
+        // Read again once a minute, not before; nothing to read while
+        // undecided.
+        let minute = t0 + SETTINGS_EVERY;
+        assert!(!stale(
+            Auth::Granted { read: t0 },
+            minute - Duration::from_secs(1)
+        ));
+        assert!(stale(Auth::Granted { read: t0 }, minute));
+        assert!(stale(Auth::Denied { read: t0 }, minute));
+        assert!(!stale(Auth::Unknown, minute));
+        assert!(!stale(Auth::Pending { since: t0 }, minute));
+    }
+
+    #[test]
+    fn one_banner_per_pane() {
+        assert_eq!(request_id(PaneId(4)), "ply.pane.4");
+        assert_eq!(request_id(PaneId(4)), request_id(PaneId(4)));
+        assert_ne!(request_id(PaneId(4)), request_id(PaneId(40)));
+        assert_eq!(pane_of(&request_id(PaneId(1234))), Some(PaneId(1234)));
+        assert_eq!(pane_of("ply.pane."), None);
+        assert_eq!(pane_of("ply.pane.x"), None);
+        assert_eq!(pane_of("com.apple.something.4"), None);
+    }
+
+    /// Plyterm's banner says what the osascript one said, line for line.
+    #[test]
+    fn the_native_banner_has_the_osascript_text() {
+        let mut n = done(1, 12, "cargo test");
+        let mut attention = n.clone();
+        attention.kind = NoticeKind::Attention {
+            title: "Claude Code".into(),
+            body: "Claude is waiting for your input".into(),
+        };
+        for (n, sound) in [(&mut n, false), (&mut attention, true)] {
+            let t = text(n);
+            let args = command(Platform::MacOs, &t, sound).unwrap();
+            let (mut nf, center, _) = bundled();
+            nf.banners().auth = Auth::Granted {
+                read: Instant::now(),
+            };
+            let cfg = ply_config::Notify {
+                sound,
+                ..Default::default()
+            };
+            assert!(nf.notify(n, &cfg, Instant::now()));
+            let [Call::Post(r)] = &center.take()[..] else {
+                panic!("one post");
+            };
+            assert_eq!(r.sound, sound);
+            assert_eq!(r.id, request_id(n.pane));
+            let b = banner(&r.text);
+            // osascript: item 1 body, item 2 title, item 3 subtitle.
+            assert_eq!(
+                [&b.body, &b.title, &b.subtitle],
+                [&args[7], &args[8], &args[9]]
+            );
+        }
+        let b = banner(&text(&attention));
+        assert_eq!(b.subtitle, "work · tab 2 · pane 1");
+        let b = banner(&text(&n));
+        assert_eq!(
+            (b.body.as_str(), b.subtitle.as_str()),
+            ("cargo test · ran 12s", "work · tab 2 · pane 1")
+        );
+    }
+
+    /// Not in an app bundle: osascript, as before, and nothing is asked.
+    #[test]
+    fn unbundled_goes_by_osascript() {
+        let rec = Record::default();
+        let mut nf = Notifier::with(Platform::MacOs, "/usr/bin/osascript", Box::new(rec.clone()));
+        let cfg = ply_config::Notify::default();
+        assert!(nf.notify(&done(0, 30, "a"), &cfg, Instant::now()));
+        let runs = rec.take();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, "/usr/bin/osascript");
+        assert!(nf.native.is_none());
+        assert_eq!(
+            nf.event(NoticeEvent::Clicked(PaneId(1)), Instant::now()),
+            None
+        );
+    }
+
+    /// The first notice asks and waits; a yes posts what waited, natively,
+    /// and what comes after; the answer is read again after a minute.
+    #[test]
+    fn granted_goes_native_after_asking_once() {
+        let (mut nf, center, rec) = bundled();
+        let cfg = ply_config::Notify::default();
+        let t0 = Instant::now();
+        let mut n = done(0, 30, "a");
+        assert!(nf.notify(on(&mut n, 1), &cfg, t0));
+        assert_eq!(center.take(), vec![Call::Ask], "asked, nothing posted yet");
+        // Pending: held, not asked again. A newer one from pane 1
+        // replaces its older.
+        assert!(nf.notify(on(&mut n, 2), &cfg, t0));
+        n.kind = NoticeKind::Done {
+            exit: Some(1),
+            secs: 31,
+            cmd: "b".into(),
+        };
+        assert!(nf.notify(on(&mut n, 1), &cfg, t0));
+        assert!(center.take().is_empty());
+        assert_eq!(nf.banners().held.len(), 2);
+        assert_eq!(
+            nf.event(
+                NoticeEvent::Authorized(Some(true)),
+                t0 + Duration::from_secs(2)
+            ),
+            None
+        );
+        let calls = center.take();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls.iter().any(posted(2)));
+        let Some(Call::Post(r)) = calls.iter().find(|c| posted(1)(c)) else {
+            panic!("pane 1 posted");
+        };
+        assert!(
+            r.text.title.contains("failed"),
+            "the newer one: {}",
+            r.text.title
+        );
+        assert!(nf.banners().held.is_empty());
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(nf.notify(on(&mut n, 3), &cfg, t1));
+        assert!(matches!(&center.take()[..], [Call::Post(_)]), "no read yet");
+        // A minute on: post on the old answer, and read it once.
+        let t2 = t0 + Duration::from_secs(70);
+        assert!(nf.notify(on(&mut n, 3), &cfg, t2));
+        assert!(nf.notify(on(&mut n, 4), &cfg, t2));
+        let calls = center.take();
+        assert_eq!(
+            calls.iter().filter(|c| **c == Call::Read).count(),
+            1,
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 3);
+        assert!(rec.take().is_empty(), "osascript never ran");
+        // Switched off in System Settings since: osascript from now on.
+        nf.event(NoticeEvent::Authorized(Some(false)), t2);
+        assert!(nf.notify(on(&mut n, 5), &cfg, t2 + Duration::from_secs(1)));
+        assert!(center.take().is_empty());
+        assert_eq!(rec.take().len(), 1);
+    }
+
+    /// A no sends what waited, and what comes after, by osascript; a
+    /// later yes in System Settings is picked up on the next read.
+    #[test]
+    fn denied_goes_by_osascript_until_granted() {
+        let (mut nf, center, rec) = bundled();
+        let cfg = ply_config::Notify::default();
+        let t0 = Instant::now();
+        let mut n = done(0, 30, "a");
+        assert!(nf.notify(on(&mut n, 1), &cfg, t0));
+        assert_eq!(center.take(), vec![Call::Ask]);
+        assert!(rec.take().is_empty(), "held, not sent");
+        nf.event(NoticeEvent::Authorized(Some(false)), t0);
+        assert_eq!(rec.take().len(), 1, "the held one");
+        assert!(nf.notify(on(&mut n, 2), &cfg, t0 + Duration::from_secs(5)));
+        assert_eq!(rec.take().len(), 1);
+        assert!(center.take().is_empty(), "not asked again");
+        let t1 = t0 + Duration::from_secs(61);
+        assert!(nf.notify(on(&mut n, 2), &cfg, t1));
+        assert_eq!(rec.take().len(), 1);
+        assert_eq!(center.take(), vec![Call::Read]);
+        nf.event(NoticeEvent::Authorized(Some(true)), t1);
+        assert!(nf.notify(on(&mut n, 2), &cfg, t1 + Duration::from_secs(1)));
+        assert!(matches!(&center.take()[..], [Call::Post(_)]));
+        assert!(rec.take().is_empty());
+    }
+
+    /// Nobody answers the prompt: after `PENDING_MAX` what waited, and
+    /// what comes, goes by osascript; a late yes still takes.
+    #[test]
+    fn an_unanswered_prompt_does_not_hold_forever() {
+        let (mut nf, center, rec) = bundled();
+        let cfg = ply_config::Notify::default();
+        let t0 = Instant::now();
+        let mut n = done(0, 30, "a");
+        assert!(nf.notify(on(&mut n, 1), &cfg, t0));
+        assert_eq!(center.take(), vec![Call::Ask]);
+        assert!(nf.notify(on(&mut n, 2), &cfg, t0 + PENDING_MAX));
+        assert_eq!(rec.take().len(), 2, "the held one and the new one");
+        assert!(center.take().is_empty(), "not asked twice");
+        nf.event(NoticeEvent::Authorized(Some(true)), t0 + PENDING_MAX);
+        assert!(nf.notify(on(&mut n, 3), &cfg, t0 + PENDING_MAX));
+        assert!(matches!(&center.take()[..], [Call::Post(_)]));
+    }
+
+    /// A banner the center refused goes by osascript, and the next notice
+    /// asks again; a click names its pane.
+    #[test]
+    fn a_refused_banner_falls_back_and_a_click_names_the_pane() {
+        let (mut nf, center, rec) = bundled();
+        let cfg = ply_config::Notify::default();
+        let t0 = Instant::now();
+        nf.banners().auth = Auth::Granted { read: t0 };
+        let n = done(0, 30, "a");
+        assert!(nf.notify(&n, &cfg, t0));
+        let [Call::Post(r)] = &center.take()[..] else {
+            panic!("posted");
+        };
+        assert_eq!(nf.event(NoticeEvent::Failed(r.clone()), t0), None);
+        let runs = rec.take();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].1,
+            command(Platform::MacOs, &r.text, r.sound).unwrap()
+        );
+        assert_eq!(nf.banners().auth, Auth::Unknown);
+        assert!(nf.notify(&n, &cfg, t0));
+        assert_eq!(center.take(), vec![Call::Ask]);
+        assert_eq!(
+            nf.event(NoticeEvent::Clicked(PaneId(4)), t0),
+            Some(PaneId(4))
+        );
     }
 
     /// The real runner with a program that isn't there, and ones that

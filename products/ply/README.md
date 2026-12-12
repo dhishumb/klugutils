@@ -770,6 +770,7 @@ audible = false                # system alert sound
 [notify]                       # what finishes where you aren't looking
 enabled = true                 # ✓ ✗ • marks + desktop notices (`notify off`)
 min_seconds = 10               # a finished command notifies from this long
+quiet_seconds = 5              # a busy program this long silent has finished (0: off)
 desktop = true                 # false: marks only
 sound = false                  # the notification plays a sound
 

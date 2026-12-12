@@ -6,6 +6,22 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.26.0] — 2026-12-11
+
+### Added
+
+- **A tab that was busy and went quiet is reported.** Finished-task notices only knew a shell command ending at its prompt; a program that stays in the pane (Claude Code between turns, a REPL running a job) said nothing when it stopped. Now a pane running a program that printed for at least `[notify] min_seconds` (10) and then prints nothing for `[notify] quiet_seconds` (new, 5; 0 turns it off) marks its tab and puts up "signals went quiet", with "claude · ran 4m 12s". What a program prints within a second of a key you sent it is not work, so typing never triggers it; a command the prompt marks report is not reported twice; at most one per pane on the desktop every 30 seconds. It is a guess from the outside: a build silent for a while mid-way looks quiet too.
+
+### Changed
+
+- **macOS: banners are Plyterm's own.** They were posted with `osascript`, which Notification Center files under Script Editor, an app macOS silently dropped them for: the notice ran and nothing showed. A window running from Plyterm.app now posts through the UserNotifications framework: the banner carries Plyterm's name and icon, the first one asks for permission, they are switched in System Settings › Notifications › Plyterm, a newer notice from a pane replaces its older banner, a banner shows while Plyterm is in front on another tab, and clicking one goes to its pane. A window outside the app, a refusal or a failure falls back to `osascript` as before.
+- **A banner leads with the tab.** "signals finished", "signals failed (exit 2)", "signals wants attention", "signals went quiet"; then "work · signals · pane 1" and what ran and for how long.
+- Protocol 30 (`NoticeKind::Quiet`): open windows restart onto this build.
+
+### Fixed
+
+- A notice raised while no window was open used up the pane's rate-limit slot, so the first one after a window opened could be dropped.
+
 ## [3.25.1] — 2026-12-11
 
 ### Changed

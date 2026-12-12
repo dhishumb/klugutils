@@ -10,7 +10,26 @@ name = "ply"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
+# `exception`: `UNUserNotificationCenter` throws in a process with no
+# bundle; `notify_macos` catches it rather than abort the window.
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"] }
+# Desktop notices posted as Plyterm (`notify_macos`); the same objc2 0.6
+# line as the rest.
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationSettings",
+    "UNNotificationSound",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+block2 = "0.6"
 
 # The Vulkan surface's own X connection (`render::private_x11_surface`);
 # already in the tree through winit.

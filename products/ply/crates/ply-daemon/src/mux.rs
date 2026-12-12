@@ -156,6 +156,31 @@ fn drain_side_channels(t: &mut ply_term::Term) -> (Vec<ply_term::Notice>, bool) 
     (notices, bell)
 }
 
+type ActivitySlot = Arc<std::sync::Mutex<crate::notices::Activity>>;
+
+/// Stamp what a pane just did on its `Activity`: printed something (when
+/// `printed`), and finished a command if the shell said so.
+fn stamp_activity(
+    activity: &ActivitySlot,
+    now: std::time::Instant,
+    printed: bool,
+    notices: &[ply_term::Notice],
+) {
+    let done = notices
+        .iter()
+        .any(|n| matches!(n, ply_term::Notice::Done { .. }));
+    if !printed && !done {
+        return;
+    }
+    let mut a = activity.lock().unwrap_or_else(|p| p.into_inner());
+    if printed {
+        a.output(now);
+    }
+    if done {
+        a.done(now);
+    }
+}
+
 fn publish_notices(
     events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>,
     id: PaneId,
@@ -180,6 +205,7 @@ fn start_reader(
     seq: Arc<AtomicU64>,
     events: Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>,
     child_slot: ChildSlot,
+    activity: ActivitySlot,
 ) -> Result<()> {
     std::thread::Builder::new()
         .name(format!("plyd-pty-reader-{}", id.0))
@@ -220,6 +246,7 @@ fn start_reader(
                         };
                         t.feed(&chunk);
                         let (notices, bell) = drain_side_channels(&mut t);
+                        stamp_activity(&activity, std::time::Instant::now(), true, &notices);
                         let seq = seq.fetch_add(1, Ordering::AcqRel) + 1;
                         send_event(
                             &events,
@@ -276,6 +303,10 @@ pub struct Pane {
     /// AI sidecar). Only a shell can be `idle`. A pane adopted across a
     /// hot-swap is taken to be one; the manifest doesn't say.
     shell: bool,
+    /// When it last printed and was typed into, for telling that a busy
+    /// program has gone quiet (`notices::Activity`). Starts over at a
+    /// hot-swap: the manifest doesn't carry it.
+    activity: ActivitySlot,
 }
 
 impl Pane {
@@ -544,6 +575,7 @@ impl Pane {
         let child_slot: ChildSlot = Arc::new(std::sync::Mutex::new(Some(child)));
         let events = Arc::new(std::sync::Mutex::new(events_tx));
         let seq = Arc::new(AtomicU64::new(0));
+        let activity = ActivitySlot::default();
         start_reader(
             id,
             reader,
@@ -551,6 +583,7 @@ impl Pane {
             seq.clone(),
             events.clone(),
             child_slot.clone(),
+            activity.clone(),
         )?;
 
         Ok(Self {
@@ -562,6 +595,7 @@ impl Pane {
             events,
             seq,
             shell: !use_override,
+            activity,
         })
     }
 
@@ -620,6 +654,7 @@ impl Pane {
         }
         let child_slot: ChildSlot = Arc::new(std::sync::Mutex::new(child));
         let seq = Arc::new(AtomicU64::new(entry.seq));
+        let activity = ActivitySlot::default();
         start_reader(
             id,
             reader,
@@ -627,6 +662,7 @@ impl Pane {
             seq.clone(),
             events.clone(),
             child_slot.clone(),
+            activity.clone(),
         )?;
         Ok(Self {
             id,
@@ -637,6 +673,7 @@ impl Pane {
             events,
             seq,
             shell: true,
+            activity,
         })
     }
 
@@ -670,8 +707,52 @@ impl Pane {
             return false;
         }
         let (notices, bell) = drain_side_channels(&mut t);
+        stamp_activity(&self.activity, std::time::Instant::now(), false, &notices);
         publish_notices(&self.events, self.id, notices, bell);
         true
+    }
+
+    /// Whether a busy stretch is open on this pane (`Activity::pending`):
+    /// only then does the tick need `[notify]` and `check_quiet`.
+    pub fn busy(&self) -> bool {
+        self.activity.lock().map(|a| a.pending()).unwrap_or(false)
+    }
+
+    /// The session's tick: if this pane's busy stretch has ended in
+    /// quiet (`Activity::check`) and its foreground isn't the shell at
+    /// its prompt, publish `Happened::Quiet` for the supervisor to
+    /// decide on, like any other notice. Returns what it published.
+    pub fn check_quiet(
+        &self,
+        now: std::time::Instant,
+        cfg: &ply_config::Notify,
+    ) -> Option<crate::notices::Happened> {
+        let ran = self
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .check(now, cfg)?;
+        // Only now, once per stretch, ask the OS what is running. A shell
+        // in front is at its prompt — this pane's own (`idle`), or one
+        // started in it — and its commands are the prompt marks' to
+        // report. The name also covers `status` missing the terminal's
+        // lock, which reads as not idle.
+        let st = self.status();
+        if st.idle || is_shell(&st.process) {
+            return None;
+        }
+        let what = crate::notices::Happened::Quiet {
+            process: Some(st.process).filter(|p| !p.is_empty()),
+            ms: ran.as_millis() as u64,
+        };
+        send_event(
+            &self.events,
+            SessionEvent::Notice {
+                pane: self.id,
+                what: what.clone(),
+            },
+        );
+        Some(what)
     }
 
     /// `ply inspect`: the daemon's term state for this pane, and the
@@ -745,6 +826,11 @@ impl Pane {
         if let Ok(mut t) = self.term.try_lock() {
             t.note_typed(bytes);
         }
+        // What the program prints back now is an answer, not work.
+        self.activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .input(std::time::Instant::now());
         let mut w = self.writer.lock().await;
         // The PTY writer is a plain blocking fd. If the child has stopped
         // draining its input the write blocks; keep that off the async
@@ -1799,7 +1885,11 @@ impl Mux {
         // output, not just state from the last layout mutation.
         let flush_arc = arc.clone();
         let flush_storage = self.storage.clone();
-        tokio::spawn(periodic_flush(flush_arc, flush_storage));
+        tokio::spawn(periodic_flush(
+            flush_arc,
+            flush_storage,
+            self.notices.clone(),
+        ));
 
         arc
     }
@@ -2523,7 +2613,11 @@ fn replay_flush_interval() -> std::time::Duration {
 /// with recent output on screen instead of bare prompts. That half is
 /// gated on the panes' `Term` revisions: a session nobody has typed in
 /// costs one cheap comparison and no write.
-async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
+async fn periodic_flush(
+    session: Arc<Mutex<Session>>,
+    storage: Arc<Storage>,
+    notices: Arc<crate::notices::Notices>,
+) {
     let mut layout_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     layout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Start one period in, not immediately: tokio's first tick fires at
@@ -2537,7 +2631,10 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
     let mut last_revs: HashMap<PaneId, u64> = HashMap::new();
     // Held synchronized updates past their timeout (`Pane::
     // flush_expired_sync`). Cheap: one try per pane, and a pane holding
-    // nothing costs a lock and a comparison.
+    // nothing costs a lock and a comparison. The same tick notices a
+    // busy pane going quiet (`Pane::check_quiet`): a pane with no busy
+    // stretch open costs one more lock and comparison, and `[notify]`
+    // is read only when some pane has one.
     let mut sync_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -2550,8 +2647,14 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                     }
                     s.panes.values().cloned().collect()
                 };
+                let now = std::time::Instant::now();
+                let mut cfg = None;
                 for p in panes {
                     p.flush_expired_sync();
+                    if p.busy() {
+                        let cfg = cfg.get_or_insert_with(|| notices.config());
+                        p.check_quiet(now, cfg);
+                    }
                 }
             }
             _ = layout_tick.tick() => {
@@ -2620,7 +2723,6 @@ async fn on_notice(
     pane: PaneId,
     what: crate::notices::Happened,
 ) {
-    use crate::notices::Happened;
     let cfg = notices.config();
     if !cfg.enabled {
         return;
@@ -2632,15 +2734,21 @@ async fn on_notice(
         return;
     }
     let seen = s.seen(pane, notices);
-    let attention = !matches!(what, Happened::Done { .. });
-    let due =
-        attention && !seen && cfg.desktop && notices.attention_due(pane, std::time::Instant::now());
+    // Any open window shows it, whichever session it is on and whether
+    // or not it has the focus. With none open there is only the mark,
+    // which the next window to attach is sent.
+    let lead = notices.lead();
+    // Asked only when a notice could go up: asking starts the clock.
+    let due = !seen
+        && cfg.desktop
+        && lead.is_some()
+        && notices.due(&what, pane, std::time::Instant::now());
     let v = crate::notices::decide(&cfg, &what, seen, due);
     if let Some(m) = v.mark {
         notices.set_mark(pane, m);
     }
     if v.desktop
-        && let Some(to) = notices.lead()
+        && let Some(to) = lead
         && let Some(n) = s.notice_for(pane, what.kind())
     {
         notices.desktop(to, n);
@@ -5822,6 +5930,195 @@ mod tests {
         for c in [&mut cb, &mut co] {
             let _ = c.kill();
             let _ = c.wait();
+        }
+    }
+
+    /// A pane running `sleep 30`: a program, not the shell.
+    fn sleeper() -> SpawnOpts<'static> {
+        SpawnOpts {
+            argv_override: Some(vec!["/bin/sleep".into(), "30".into()]),
+            ..Default::default()
+        }
+    }
+
+    /// The desktop notices `rx` has been handed so far: to whom, and
+    /// from which session.
+    fn desktop_pushes(
+        rx: &mut broadcast::Receiver<crate::notices::Push>,
+    ) -> Vec<(u64, String, PaneId)> {
+        let mut v = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            if let crate::notices::Push::Desktop { to, notice } = p {
+                v.push((to, notice.session, notice.pane));
+            }
+        }
+        v
+    }
+
+    /// "No matter what tab or session I am on": a pane in a session no
+    /// window is attached to, or in another session than the focused
+    /// window's, or shown only by a window in the background, still goes
+    /// to the desktop through some open window; the focused one when
+    /// there is one. With no window open at all, the mark stays for the
+    /// next one and nothing else happens.
+    #[tokio::test]
+    async fn a_notice_from_any_session_reaches_an_open_window() {
+        use crate::notices::{Happened, Notices};
+        use ply_protocol::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let mut mux = Mux::new(storage, test_image())
+            .with_notices(Notices::pinned(ply_config::Notify::default()));
+        let here = mux.create_with("here", 24, 80, sleeper()).unwrap();
+        let away = mux.create_with("away", 24, 80, sleeper()).unwrap();
+        let here_pane = here.lock().await.focused();
+        let away_pane = away.lock().await.focused();
+        let notices = mux.notices();
+        let mut rx = notices.subscribe();
+        let quiet = || Happened::Quiet {
+            process: Some("claude".into()),
+            ms: 12_000,
+        };
+
+        // No window open: the mark, and no notice.
+        on_notice(&away, &notices, away_pane, quiet()).await;
+        assert_eq!(notices.mark_of(away_pane), Some(Mark::Done));
+        assert!(desktop_pushes(&mut rx).is_empty());
+
+        // One window, focused, on "here". "away" has no window: its pane
+        // goes to that one — and the empty-handed call above didn't use
+        // up the pane's turn.
+        notices.window_attached(1);
+        notices.set_focus(1, true);
+        here.lock().await.set_client_size(1, 80, 24);
+        on_notice(&away, &notices, away_pane, quiet()).await;
+        assert_eq!(
+            desktop_pushes(&mut rx),
+            vec![(1, "away".to_string(), away_pane)]
+        );
+
+        // The pane in front of it: nothing.
+        on_notice(&here, &notices, here_pane, quiet()).await;
+        assert_eq!(notices.mark_of(here_pane), None);
+        assert!(desktop_pushes(&mut rx).is_empty());
+
+        // The only window in the background: even the pane it shows.
+        notices.set_focus(1, false);
+        on_notice(&here, &notices, here_pane, quiet()).await;
+        assert_eq!(
+            desktop_pushes(&mut rx),
+            vec![(1, "here".to_string(), here_pane)]
+        );
+
+        // Two windows, the second on "away" and focused: "away"'s pane is
+        // in front of it, "here"'s goes to it although it is on another
+        // session.
+        notices.window_attached(2);
+        notices.set_focus(2, true);
+        away.lock().await.set_client_size(2, 80, 24);
+        notices.clear(&[here_pane, away_pane]);
+        on_notice(&away, &notices, away_pane, quiet()).await;
+        on_notice(&here, &notices, here_pane, quiet()).await;
+        assert_eq!(
+            desktop_pushes(&mut rx),
+            vec![(2, "here".to_string(), here_pane)]
+        );
+        assert_eq!(notices.mark_of(away_pane), None);
+        assert_eq!(notices.mark_of(here_pane), Some(Mark::Done));
+
+        for sess in [here, away] {
+            let mut s = sess.lock().await;
+            s.deleted = true;
+            for pane in s.panes.values() {
+                pane.kill();
+            }
+        }
+    }
+
+    /// The tick's half, on real panes with a made-up clock: a program
+    /// that printed for 12 s and went quiet is published once, named; a
+    /// shell at its prompt is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quiet_program_is_published_and_a_shell_at_its_prompt_is_not() {
+        use crate::notices::Happened;
+        let cfg = ply_config::Notify::default();
+        let (tx, mut rx) = broadcast::channel(64);
+        let t0 = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let busy = |p: &Pane| {
+            let mut a = p.activity.lock().unwrap();
+            for n in (0..=12_000).step_by(500) {
+                a.output(ms(n));
+            }
+        };
+
+        let prog = Pane::spawn_with(PaneId(1), 24, 80, tx.clone(), sleeper()).unwrap();
+        // Until it execs, the child is a copy of this test.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while prog.status().process != "sleep" {
+            assert!(std::time::Instant::now() < deadline, "sleep never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        busy(&prog);
+        assert!(prog.busy());
+        assert_eq!(prog.check_quiet(ms(16_000), &cfg), None, "not quiet yet");
+        let told = prog.check_quiet(ms(17_000), &cfg);
+        assert_eq!(
+            told,
+            Some(Happened::Quiet {
+                process: Some("sleep".into()),
+                ms: 12_000
+            })
+        );
+        assert!(!prog.busy());
+        assert_eq!(prog.check_quiet(ms(30_000), &cfg), None, "once");
+        let mut published = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionEvent::Notice { pane, what } = ev {
+                published.push((pane, what));
+            }
+        }
+        assert_eq!(published, vec![(PaneId(1), told.unwrap())]);
+
+        // `sh` with nothing to do: the shell at its prompt.
+        let mut sh = Pane::spawn_with(
+            PaneId(2),
+            24,
+            80,
+            tx.clone(),
+            SpawnOpts {
+                argv_override: Some(vec!["/bin/sh".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        sh.shell = true;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // At its prompt, and the prompt printed (its own output must not
+        // land among the made-up times).
+        while !sh.status().idle || sh.seq() == 0 {
+            assert!(std::time::Instant::now() < deadline, "sh never idle");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        busy(&sh);
+        let alone = sh.activity.lock().unwrap().clone().check(ms(17_000), &cfg);
+        assert!(alone.is_some(), "the times alone would tell it");
+        assert_eq!(sh.check_quiet(ms(17_000), &cfg), None);
+        assert!(!sh.busy(), "its stretch is over all the same");
+        // Not the pane's own shell (`ply run sh`, or a shell started in
+        // one), so never `idle`: a shell in front is still at a prompt.
+        sh.shell = false;
+        assert!(!sh.status().idle);
+        let later = |n: u64| ms(60_000 + n);
+        {
+            let mut a = sh.activity.lock().unwrap();
+            for n in (0..=12_000).step_by(500) {
+                a.output(later(n));
+            }
+        }
+        assert_eq!(sh.check_quiet(later(17_000), &cfg), None);
+        for p in [&prog, &sh] {
+            p.kill();
         }
     }
 }

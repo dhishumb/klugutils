@@ -849,16 +849,22 @@ in front of you never gets one.
   Ply's window back to the front. Marks survive plyd's in-place
   upgrades; they don't survive a restart.
 - **Desktop notices.** A command that ran at least `[notify]
-  min_seconds` (10) also puts up a notification: "✓ cargo test (3m
-  12s)" or "✗ cargo test — exit 1 (3m 12s)", under it "work · tab 2 ·
-  pane 1" (the tab's and pane's names when you gave them some). A bell
-  or a program's notification goes up whatever it took ("• Claude
-  Code", with the program's own text), at most once every 10 seconds
-  per pane. With several Ply windows open, one shows it. On macOS it is
-  `osascript`'s notification, which Notification Center files under
-  Script Editor: macOS may ask once whether Script Editor may send
-  notifications. On Linux it is `notify-send`, when installed; without
-  it there are only the marks.
+  min_seconds` (10) also puts up a notification. It leads with the tab,
+  named as the tab bar shows it: "build finished" or "build failed
+  (exit 1)", then "work · build · pane 1" and "cargo test · ran 3m
+  12s" ("Tab 2" and "pane 1" where you haven't named them). A program
+  going quiet says "build went quiet", with "claude · ran 4m 12s",
+  at most once every 30 seconds per pane. A bell or a program's
+  notification goes up whatever it took ("build wants attention", with
+  the program's own text), at most once every 10 seconds per pane. It
+  goes up whichever tab or session you are on, and with several Ply
+  windows open, one shows it; with none open there is only the mark. On
+  macOS the banners are Plyterm's own: the first one asks for
+  permission, and they are switched in System Settings › Notifications ›
+  Plyterm (a window started outside Plyterm.app, or refused permission,
+  falls back to `osascript`, which macOS files under Script Editor).
+  Clicking a banner goes to its pane. On Linux it is `notify-send`, when
+  installed; without it there are only the marks.
 
 Where they come from:
 
@@ -870,14 +876,23 @@ Where they come from:
   notification channel picks Ghostty's, `OSC 777`: when it finishes or
   waits for your permission or input in another tab, its tab gets a •
   and the desktop says what it said.
-
-Not covered yet: a full-screen program that emits none of these (vim,
-a TUI that never rings) gets nothing when it goes quiet.
+- **Going quiet:** a program that says none of these when it is done
+  (Claude Code between turns, a REPL running a job, a TUI). It counts
+  as finished when it printed for at least `min_seconds` (10), never
+  pausing longer than `quiet_seconds` (5), and then printed nothing
+  for `quiet_seconds`. What a program prints within a second of a key
+  you sent it is its answer to you, not work, so typing in a pane
+  never makes it busy. A shell at its prompt is left to the prompt
+  marks, and a command those marks report isn't reported twice. It is
+  a guess from the outside: a build that prints nothing for a while
+  mid-way looks finished too; raise `quiet_seconds` if that happens to
+  you, or set it to 0 to turn this off.
 
 ```toml
 [notify]
 enabled = true       # marks and desktop notices; `notify off` in the palette
 min_seconds = 10     # a finished command goes to the desktop from this long
+quiet_seconds = 5    # busy, then this long silent: finished (0: off)
 desktop = true       # false: marks only
 sound = false        # the notification plays the system sound
 ```

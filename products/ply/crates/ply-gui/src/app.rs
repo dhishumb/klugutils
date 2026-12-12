@@ -245,6 +245,10 @@ pub enum UserEvent {
     /// The window is shown: enter the fullscreen a re-exec carried
     /// (`State::pending_fullscreen`).
     EnterCarriedFullscreen,
+    /// Plyterm's notification center answered (macOS): permission, a
+    /// refused banner, a click (`notify::Notifier::event`).
+    #[cfg(target_os = "macos")]
+    Notice(crate::notify::NoticeEvent),
 }
 
 /// How long a daemon refusal stays on the tab bar (or its popup).
@@ -1405,7 +1409,19 @@ impl ApplicationHandler<UserEvent> for App {
             bell_audible: self.config.bell.audible,
             marks: crate::marks::Marks::new(),
             notify: self.config.notify.clone(),
-            notifier: crate::notify::Notifier::system(),
+            notifier: {
+                let notifier = crate::notify::Notifier::system();
+                // In Plyterm.app, notices are Plyterm's own banners; what
+                // the center says back comes in as `UserEvent::Notice`.
+                #[cfg(target_os = "macos")]
+                let notifier = {
+                    let proxy = self.proxy.clone();
+                    notifier.with_plyterm_banners(Arc::new(move |ev| {
+                        let _ = proxy.send_event(UserEvent::Notice(ev));
+                    }))
+                };
+                notifier
+            },
             scrollback_lines: self.config.scrollback.lines,
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
@@ -1954,6 +1970,24 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::Notice(n)) => {
                 state.notifier.notify(&n, &state.notify, Instant::now());
+            }
+            // A banner clicked: its pane to the front, as `ply
+            // focus-pane` does (plyd raises the windows on its session).
+            // On a connection of its own, off this thread.
+            #[cfg(target_os = "macos")]
+            UserEvent::Notice(ev) => {
+                if let Some(pane) = state.notifier.event(ev, Instant::now()) {
+                    std::thread::spawn(move || {
+                        let msg = ClientMsg::FocusPaneById {
+                            pane,
+                            session: None,
+                            name: None,
+                        };
+                        if let Err(e) = crate::cli::request_existing(msg, Duration::from_secs(3)) {
+                            tracing::debug!(error = %e, "notice click: pane not focused");
+                        }
+                    });
+                }
             }
             UserEvent::Server(ServerMsg::Raise) => {
                 if std::env::var_os("PLY_NO_FOCUS").is_none() {

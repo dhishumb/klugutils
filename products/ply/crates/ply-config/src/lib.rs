@@ -37,8 +37,14 @@ pub struct Notify {
     /// `notify on` / `notify off` set this.
     pub enabled: bool,
     /// A finished command goes to the desktop only if it ran at least
-    /// this long; shorter ones still mark their tab.
+    /// this long; shorter ones still mark their tab. Also how long a
+    /// program must keep printing to count as busy (`quiet_seconds`).
     pub min_seconds: u64,
+    /// A program other than the shell at its prompt (Claude Code, a REPL,
+    /// a TUI) that printed for at least `min_seconds` and then printed
+    /// nothing for this long has finished: its tab is marked ✓ and the
+    /// desktop told. 0 turns that off.
+    pub quiet_seconds: u64,
     /// Desktop notices at all (marks stay).
     pub desktop: bool,
     /// The desktop notice plays the system's notification sound.
@@ -50,6 +56,7 @@ impl Default for Notify {
         Self {
             enabled: true,
             min_seconds: 10,
+            quiet_seconds: 5,
             desktop: true,
             sound: false,
         }
@@ -664,6 +671,7 @@ struct RawBell {
 struct RawNotify {
     enabled: Option<bool>,
     min_seconds: Option<u64>,
+    quiet_seconds: Option<u64>,
     desktop: Option<bool>,
     sound: Option<bool>,
 }
@@ -865,6 +873,7 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     cfg.notify = Notify {
         enabled: n.enabled.unwrap_or(cfg.notify.enabled),
         min_seconds: n.min_seconds.unwrap_or(cfg.notify.min_seconds),
+        quiet_seconds: n.quiet_seconds.unwrap_or(cfg.notify.quiet_seconds),
         desktop: n.desktop.unwrap_or(cfg.notify.desktop),
         sound: n.sound.unwrap_or(cfg.notify.sound),
     };
@@ -1868,6 +1877,7 @@ preset = "zellij"
             Notify {
                 enabled: true,
                 min_seconds: 10,
+                quiet_seconds: 5,
                 desktop: true,
                 sound: false
             }
@@ -1877,19 +1887,25 @@ preset = "zellij"
         let path = d.join("config.toml");
         std::fs::write(
             &path,
-            "[notify]\nmin_seconds = 30 # long ones\nsound = true\n",
+            "[notify]\nmin_seconds = 30 # long ones\nquiet_seconds = 0\nsound = true\n",
         )
         .unwrap();
         let n = load(&path).notify;
         assert_eq!(
-            (n.enabled, n.min_seconds, n.desktop, n.sound),
-            (true, 30, true, true)
+            (
+                n.enabled,
+                n.min_seconds,
+                n.quiet_seconds,
+                n.desktop,
+                n.sound
+            ),
+            (true, 30, 0, true, true)
         );
         save_notify_enabled(&path, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# long ones"), "{text}");
         let n = load(&path).notify;
-        assert_eq!((n.enabled, n.min_seconds), (false, 30));
+        assert_eq!((n.enabled, n.min_seconds, n.quiet_seconds), (false, 30, 0));
         save_notify_enabled(&path, true).unwrap();
         assert!(load(&path).notify.enabled);
         std::fs::remove_dir_all(&d).unwrap();

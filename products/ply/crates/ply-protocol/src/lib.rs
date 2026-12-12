@@ -30,8 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `RenameWindowIn` / `CloseWindowIn` (a tab of any session). 28 =
 /// finished-task notices: `WindowFocus`, `Marks`, `Notice`. 29 =
 /// `InspectPane` / `PaneState` and the replicas' `InspectReplica` /
-/// `ReplicaState` (`ply inspect`).
-pub const PROTOCOL_VERSION: u32 = 29;
+/// `ReplicaState` (`ply inspect`). 30 = `NoticeKind::Quiet`.
+pub const PROTOCOL_VERSION: u32 = 30;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -687,6 +687,10 @@ pub enum NoticeKind {
     /// A program asked for attention: the bell (both empty) or a
     /// notification's own words.
     Attention { title: String, body: String },
+    /// A program other than the shell at its prompt printed for `secs`
+    /// and then went quiet: it has most likely finished and is waiting.
+    /// `process` is the pane's foreground program; empty when unknown.
+    Quiet { process: String, secs: u64 },
 }
 
 /// A desktop notice the daemon wants shown, with where it happened.
@@ -1026,7 +1030,22 @@ mod tests {
             },
         });
         assert_eq!(index(encode(&notice).unwrap()), 19);
-        for msg in [marks, notice] {
+        // `Quiet` came after `Done` and `Attention`: appended, so the two
+        // older kinds keep their indices.
+        let quiet = ServerMsg::Notice(Notice {
+            kind: NoticeKind::Quiet {
+                process: "claude".into(),
+                secs: 252,
+            },
+            ..match &notice {
+                ServerMsg::Notice(n) => n.clone(),
+                _ => unreachable!(),
+            }
+        });
+        let frame = encode(&quiet).unwrap();
+        let kind_at = frame.len() - 1 - "claude".len() - 1 - 2;
+        assert_eq!(frame[kind_at], 2, "Quiet is the third NoticeKind");
+        for msg in [marks, notice, quiet] {
             let frame = encode(&msg).unwrap();
             let back: ServerMsg = decode(&frame[4..]).unwrap();
             assert_eq!(format!("{back:?}"), format!("{msg:?}"));

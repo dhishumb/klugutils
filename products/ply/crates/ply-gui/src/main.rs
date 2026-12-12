@@ -24,6 +24,8 @@ mod locked;
 mod macos;
 mod marks;
 mod notify;
+#[cfg(target_os = "macos")]
+mod notify_macos;
 mod open_windows;
 mod osc52;
 mod palette;

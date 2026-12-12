@@ -353,14 +353,34 @@ floats only while their layer is up); "focused" comes from the window
 Marks clear when a focused window shows the pane (attach, focus, any
 `Layout` event) or the pane exits.
 
+Programs that report nothing (Claude Code between turns, a REPL, a TUI)
+are caught going quiet, like tmux's monitor-silence. Each `Pane` has a
+`notices::Activity`: the PTY reader stamps it once per chunk read and
+`write_input` once per write, and output within `ECHO` (1 s) of input
+is the program answering a keystroke and isn't counted. A busy stretch
+is counted output with no gap over `[notify] quiet_seconds`; once
+nothing has counted for `quiet_seconds`, the stretch ends, and if it
+ran `min_seconds`, no `Done` came within `quiet_seconds` of its end and
+the pane's foreground isn't the shell at its prompt, `Pane::check_quiet`
+publishes `Happened::Quiet` (mark ✓, desktop at most every 30 s per
+pane) through the same supervisor path. No timer of its own: the
+session's 500 ms `sync_tick` in `periodic_flush` asks each pane, reads
+`[notify]` only when a stretch is open, and calls `Pane::status` (two
+syscalls) only when one ends. `Activity` is not in the hot-swap
+manifest; a stretch open across a swap is simply not reported.
+
 Connections that attach (windows) get `ServerMsg::Marks` (every mark,
 whenever it changes) from `connection::pump_notices`; a desktop notice
 (`ServerMsg::Notice`) goes to one window only, the focused one or else
-the first attached, which runs `osascript` / `notify-send`
+the first attached, whatever session each is on (none open: the mark
+only, and the rate limit isn't spent), which posts it as Plyterm through
+the UserNotifications framework when it runs from Plyterm.app
+(`ply-gui::notify_macos`) and otherwise runs `osascript` / `notify-send`
 (`ply-gui::notify`, rate-limited, never blocking). One-shot CLI
-connections never attach and never see either. Protocol 28; the usual
-handshake keeps 27 and 28 from ever talking (a window follows the
-daemon to its build). Across a hot-swap each `HandoffPane` carries the
+connections never attach and never see either. Protocol 28 (30 added
+`NoticeKind::Quiet`); the usual handshake keeps a window and a daemon
+of different protocols from ever talking (a window follows the daemon
+to its build). Across a hot-swap each `HandoffPane` carries the
 running command's start and line and the pane's mark (appended fields;
 a 3.18 manifest decodes with neither, through `HandoffPaneV1`).
 
