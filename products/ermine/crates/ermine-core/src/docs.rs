@@ -403,7 +403,9 @@ pub fn settings_md() -> String {
         "Every setting, with qutebrowser's names, types and defaults (Ermine's start page \
          `ermine://start` is the one changed default). Settings marked **Ermine** are \
          Ermine's own. Write them in `~/.ermine/config.toml` or change them with `:set` \
-         (`docs/CONFIG.md`). Defaults are shown as TOML; `null` means unset.\n\n\
+         (`docs/CONFIG.md`). Defaults are shown as TOML; `null` means unset. \
+         `config.example.toml`, which Ermine keeps next to `config.toml`, lists the same \
+         settings commented out at their defaults, ready to copy.\n\n\
          Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, but \
          it does not act on all of them: those marked **No effect in Ermine** are accepted \
          and ignored (the `qt.*` settings and `backend` describe QtWebEngine; others are \

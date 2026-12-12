@@ -817,7 +817,9 @@ impl Shell {
     fn page_settings(&self) -> Page {
         let mut body = String::from(
             "<h1>Settings</h1><p class=\"desc\">Changed values are highlighted. Edit with \
-             <code>:set name value</code> or in <code>config.toml</code>.</p><table>\
+             <code>:set name value</code> or in <code>config.toml</code>; \
+             <code>config.example.toml</code> next to it lists every setting at its default, \
+             ready to copy.</p><table>\
              <tr><th>Setting</th><th>Value</th><th>Description</th></tr>",
         );
         for s in ermine_core::settings::SETTINGS.iter() {

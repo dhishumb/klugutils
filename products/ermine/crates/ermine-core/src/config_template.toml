@@ -1,14 +1,16 @@
-# Ermine configuration (~/.ermine/config.toml)
+# Ermine configuration: config.toml in Ermine's folder, ~/.klugutils/data/ermine
+# ($ERMINE_DIR when set)
 #
 # Everything below is commented out, so Ermine runs on its defaults. To use a line,
 # delete the "# " in front of it. :config-edit (⌘, on macOS, Alt-, on Linux) opens
 # this file and applies it when you save; :config-source applies it by hand.
 #
-# Every setting with its value: ermine://settings; :help NAME describes one.
+# These are the settings most worth knowing. config.example.toml next to this file
+# lists every setting Ermine accepts, each at its default with a line about it; Ermine
+# keeps it up to date at every start. ermine://settings shows every setting with its
+# value; :help NAME describes one.
 # :set NAME VALUE tries a value for this run and saves it to autoconfig.toml.
-# Ermine never changes this file again. config.example.toml next to it is this
-# template as the current Ermine writes it, kept up to date at every start: look there
-# for sections added since (plugins, new settings).
+# Ermine never changes this file again.
 #
 # TOML rule: the "name" = value lines must stay above the first [table] line
 # ([url.searchengines], [bindings.normal], [[pattern]] at the end).

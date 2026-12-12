@@ -9,6 +9,17 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.15.1] — 2026-12-11
+
+### Changed
+
+- **`config.example.toml` lists every setting.** It held the same 32 settings as the starter `config.toml`, so the other 357 were only in `ermine://settings` and the docs. It is now the starter followed by every setting Ermine accepts, each a commented line at its default with a line about it, grouped by section, with the accepted-but-ignored ones under their own heading. The list is generated from the settings table each time the file is written, so a new setting cannot be left out. Ermine still rewrites the example only when it differs and never touches your `config.toml`.
+- The starter config and the extras template give the real folder (`~/.klugutils/data/ermine`) in their headers.
+
+### Upgrading
+
+- `config.example.toml` is longer (about 820 lines) and uses multi-line lists and tables for long defaults. Nothing reads it; no action needed.
+
 ## [3.15.0] — 2026-12-11
 
 ### Changed

@@ -23,7 +23,7 @@ logs one line naming `~/.ermine` (moving it: check out klugutils tag `last-migra
 | Path | What | Written by Ermine |
 |---|---|---|
 | `config.toml` | the user's configuration (below) | never, but for a starter of commented-out examples when it is missing, and once (1.14.1) the starter's commented-out plugin section when it has none |
-| `config.example.toml` | that starter as this version writes it, never read | yes, at every start when it differs |
+| `config.example.toml` | that starter as this version writes it, then every setting commented out at its default (generated from the settings table); never read | yes, at every start when it differs |
 | `extras.toml` | the bundled `ermine-extras`' settings (`extras/README.md`) | once, every key commented out, when it is missing |
 | `autoconfig.toml` | `:set` / `:bind` overrides, loaded after `config.toml` | yes |
 | `store.db` | the encrypted store (2.0): browsing history in qutebrowser's tables and the sessions (below), SQLCipher 4 under a key in the Keychain / Secret Service; unreadable without it | yes |

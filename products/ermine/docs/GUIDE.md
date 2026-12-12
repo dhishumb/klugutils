@@ -655,7 +655,7 @@ on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 | `ermine://help` | help index: these docs, every command and setting (`:help`) |
 | `ermine://help/cheatsheet` | the [cheat sheet](CHEATSHEET.md); also `guide`, `config`, `qutebrowser`, `troubleshooting`, `sso` |
 | `ermine://bindings` | every key binding in effect |
-| `ermine://settings` | every setting with its value |
+| `ermine://settings` | every setting with its value (`config.example.toml` next to `config.toml` lists them all at their defaults, ready to copy) |
 | `ermine://configdiff` | settings you changed (`:config-diff`) |
 | `ermine://bookmarks` | quickmarks and bookmarks (`Sq`) |
 | `ermine://tabs` | tabs and their panes, as links |

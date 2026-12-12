@@ -1,4 +1,4 @@
-# ermine-extras configuration (~/.ermine/extras.toml)
+# ermine-extras configuration (extras.toml in Ermine's folder, ~/.klugutils/data/ermine)
 #
 # ermine-extras ships with Ermine and starts with it (extras.enabled in config.toml):
 # :jump (<Space>o) picks a tab, pane or bookmark, :pr (<Space>p) one of your open pull

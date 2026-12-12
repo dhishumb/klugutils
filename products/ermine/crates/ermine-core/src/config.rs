@@ -154,13 +154,21 @@ pub fn config_template(plugins: &str, bin: &str) -> String {
         .replace("{bin}", &startup_word(bin))
 }
 
-/// `config.example.toml`: [`config_template`] under a header that says what the file is.
+/// `config.example.toml`: under a header that says what the file is, [`config_template`]
+/// and then every setting at its default (`reference::settings_reference`, generated from
+/// the settings table, so a new setting is listed without anyone writing it here).
 pub fn config_example(plugins: &str, bin: &str) -> String {
     format!(
-        "# config.example.toml: the config.toml this Ermine would write for a new user. Ermine\n\
-         # rewrites this file at every start when it changes and never reads it; copy the lines\n\
-         # you want into config.toml.\n#\n{}",
-        config_template(plugins, bin)
+        "# config.example.toml: every setting Ermine accepts. Ermine rewrites this file at\n\
+         # every start when it changes and never reads it; copy the lines you want into\n\
+         # config.toml.\n\
+         #\n\
+         # First the config.toml this Ermine writes for a new user (the settings most worth\n\
+         # knowing, plugins, search engines, keys, per-site settings), then every setting at\n\
+         # its default with a line about it, grouped by section (\"Every setting\" below).\n\
+         #\n{}\n{}",
+        config_template(plugins, bin),
+        crate::reference::settings_reference()
     )
 }
 
@@ -194,7 +202,7 @@ pub fn plugin_section(plugins: &str, bin: &str) -> String {
     }
     out.push_str(
         "# (Added once by Ermine 1.14.1, every line commented out: delete it if you like, it\n\
-         # does not come back. config.example.toml next to this file is the whole template.)\n",
+         # does not come back. config.example.toml next to this file has every setting.)\n",
     );
     let body: Vec<&str> = lines.take_while(|l| !l.starts_with("# --- ")).collect();
     let end = body
@@ -1357,7 +1365,8 @@ mod tests {
         );
         let example = config_example("/p", "/b");
         assert!(example.starts_with("# config.example.toml"));
-        assert!(example.ends_with(&config_template("/p", "/b")));
+        assert!(example.contains(&config_template("/p", "/b")));
+        assert!(example.ends_with(&crate::reference::settings_reference()));
     }
 
     /// A plugin directory with spaces or quotes still makes one word of the script's

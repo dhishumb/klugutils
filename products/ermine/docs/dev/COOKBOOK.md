@@ -121,7 +121,8 @@ Do not cache it in the shell. The exceptions:
 3. Add a row to the settings table in `docs/INTERFACES.md` (the audit compares it with
    `EXTRA`).
 4. Read it at use time as above. `ermine://settings`, `:set` completion and validation
-   come from the `SettingSpec`.
+   come from the `SettingSpec`, and so does its line in the user's `config.example.toml`
+   (`reference.rs`; the description's first sentence is the line, so make it stand alone).
 
 ## Add a default binding
 

@@ -150,27 +150,35 @@ pub fn config_template() -> String {
     ermine_core::config::config_template(&plugins.to_string_lossy(), &bin.to_string_lossy())
 }
 
+/// The config files in Ermine's home directory, for this bundle ([`write_config_files`]).
+fn write_config_template() {
+    let (plugins, bin) = plugin_dirs();
+    write_config_files(&ermine_dir(), &plugins, &bin);
+}
+
 /// A first start (or one after an older Ermine left only its one-line header) gets a
 /// `config.toml` of commented-out examples to start from: every line is a comment, so
 /// nothing changes until the user uncomments one. A file with anything else in it is
-/// the user's and is never touched; `config.example.toml` is the current template for
-/// them, rewritten when it differs (a new version, a moved bundle). `extras.toml` gets
-/// the bundled ermine-extras' settings, commented out, when it is missing.
+/// the user's and is never touched; `config.example.toml` (the template, then every
+/// setting at its default) is rewritten when it differs (a new version, a moved bundle)
+/// and left alone otherwise. `extras.toml` gets the bundled ermine-extras' settings,
+/// commented out, when it is missing. A file that cannot be read or written is skipped:
+/// Ermine starts on its defaults.
 ///
 /// Since 1.14.1 a `config.toml` of the user's that predates the template's plugin section
 /// gets that section inserted once (`offer_plugin_section`: comments only, above the first
 /// table). `config-offered` in the home directory records that the offer was made (a line
 /// `plugins`), so a section the user deleted stays deleted.
-fn write_config_template() {
-    let dir = ermine_dir();
+fn write_config_files(dir: &std::path::Path, plugins: &std::path::Path, bin: &std::path::Path) {
     let path = dir.join("config.toml");
     let text = std::fs::read_to_string(&path).ok();
-    let (plugins, bin) = plugin_dirs();
+    let template =
+        || ermine_core::config::config_template(&plugins.to_string_lossy(), &bin.to_string_lossy());
     let offered_path = dir.join("config-offered");
     let offered = std::fs::read_to_string(&offered_path).unwrap_or_default();
     let already = offered.lines().any(|l| l == "plugins");
     let settled = if ermine_core::config::wants_template(text.as_deref()) {
-        std::fs::write(&path, config_template()).is_ok()
+        std::fs::write(&path, template()).is_ok()
     } else if let Some(text) = text.as_deref().filter(|_| !already) {
         use ermine_core::config::PluginOffer;
         match ermine_core::config::offer_plugin_section(
@@ -1066,6 +1074,7 @@ fn quit_on_signals() {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     #[test]
     fn home_is_private() {
@@ -1080,6 +1089,116 @@ mod tests {
         make_private_dir(&open).unwrap();
         assert_eq!(mode(&open), 0o700, "an existing readable home is tightened");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A scratch home directory for one config-files test.
+    fn config_home(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ermine-config-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mtime(p: &std::path::Path) -> std::time::SystemTime {
+        std::fs::metadata(p).unwrap().modified().unwrap()
+    }
+
+    /// Back-dates `p`, so a later write shows as a newer mtime.
+    fn age(p: &std::path::Path) -> std::time::SystemTime {
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        old
+    }
+
+    #[test]
+    fn config_files_first_start_and_after() {
+        let dir = config_home("first");
+        let (plugins, bin) = (Path::new("/P"), Path::new("/B"));
+        write_config_files(&dir, plugins, bin);
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(
+            read("config.toml"),
+            ermine_core::config::config_template("/P", "/B")
+        );
+        let example = ermine_core::config::config_example("/P", "/B");
+        assert_eq!(read("config.example.toml"), example);
+        assert_eq!(read("extras.toml"), ermine_core::config::EXTRAS_TEMPLATE);
+        for s in ermine_core::settings::SETTINGS {
+            assert!(
+                example.contains(&format!("# \"{}\" = ", s.name)),
+                "{}",
+                s.name
+            );
+        }
+
+        // The same version again: nothing is written, not even the same bytes.
+        let config_before = std::fs::read(dir.join("config.toml")).unwrap();
+        let old = age(&dir.join("config.example.toml"));
+        let old_config = age(&dir.join("config.toml"));
+        write_config_files(&dir, plugins, bin);
+        assert_eq!(mtime(&dir.join("config.example.toml")), old);
+        assert_eq!(mtime(&dir.join("config.toml")), old_config);
+        assert_eq!(
+            std::fs::read(dir.join("config.toml")).unwrap(),
+            config_before
+        );
+
+        // An older Ermine's example (or a moved bundle) is replaced.
+        std::fs::write(dir.join("config.example.toml"), "# old\n").unwrap();
+        write_config_files(&dir, plugins, bin);
+        assert_eq!(read("config.example.toml"), example);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_files_leave_the_users_config_alone() {
+        let dir = config_home("user");
+        let mine = "# mine\n\"tabs.show\" = \"always\"\nstartup = []\n\n[bindings.normal]\nx = \"tab-close\"\n";
+        std::fs::write(dir.join("config.toml"), mine).unwrap();
+        let old = age(&dir.join("config.toml"));
+        write_config_files(&dir, Path::new("/P"), Path::new("/B"));
+        write_config_files(&dir, Path::new("/P2"), Path::new("/B2"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml")).unwrap(),
+            mine
+        );
+        assert_eq!(mtime(&dir.join("config.toml")), old);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.example.toml")).unwrap(),
+            ermine_core::config::config_example("/P2", "/B2")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_files_in_an_unwritable_or_missing_dir_are_skipped() {
+        let dir = config_home("readonly");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        write_config_files(&dir, Path::new("/P"), Path::new("/B"));
+        assert!(!dir.join("config.example.toml").exists());
+        assert!(!dir.join("config.toml").exists());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A read-only example of an older version stays as it is; the start goes on.
+        std::fs::write(dir.join("config.example.toml"), "# old\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("config.example.toml"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        write_config_files(&dir, Path::new("/P"), Path::new("/B"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.example.toml")).unwrap(),
+            "# old\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        write_config_files(&dir.join("gone"), Path::new("/P"), Path::new("/B"));
+        assert!(!dir.exists());
     }
 
     #[test]

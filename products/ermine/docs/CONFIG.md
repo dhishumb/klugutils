@@ -2,7 +2,10 @@
 
 Everything is optional; Ermine runs with qutebrowser's defaults. Settings keep
 qutebrowser's names, types and values ([SETTINGS.md](reference/SETTINGS.md) lists all of
-them; `:help NAME` shows one in the browser).
+them; `:help NAME` shows one in the browser). Three places list every setting, so none
+is forgotten: `config.example.toml` next to your `config.toml` (each one commented out at
+its default with a line about it, ready to copy), `ermine://settings` (with the value in
+effect) and SETTINGS.md.
 
 ## The files
 
@@ -10,7 +13,7 @@ them; `:help NAME` shows one in the browser).
 |---|---|---|
 | `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine writes it once, as a file of commented-out examples, when there is none (or only the one-line header Ermine wrote before 1.8.0). A `config.toml` of yours without the plugin section gets that section once (1.14.1), every line a comment, above your first `[table]`; deleted, it stays deleted. Nothing else is ever changed. |
 | `~/.ermine/autoconfig.toml` | Ermine | what `:set` and `:bind` change, loaded after `config.toml` |
-| `~/.ermine/config.example.toml` | Ermine | the `config.toml` this Ermine would write for a new user, rewritten at every start when it differs (a new version adds sections, such as the plugin lines). Never read: copy what you want from it into `config.toml`. |
+| `~/.ermine/config.example.toml` | Ermine | every setting Ermine accepts: first the `config.toml` this Ermine would write for a new user, then every setting commented out at its default with a one-line description, grouped by section (generated from the settings table, so a new setting is always there), and last the qutebrowser settings Ermine accepts but ignores. Rewritten at start when it differs from what this version writes. Never read: copy what you want from it into `config.toml`. |
 | `~/.ermine/extras.toml` | you | the settings of the bundled `ermine-extras` (`:jump`, `:pr`, `:term`). Ermine writes it once, every key commented out at its default, when there is none. |
 
 `ERMINE_DIR` moves the whole directory. A value is looked up in this order: `:set -t`
