@@ -36,6 +36,7 @@ mod selection;
 mod sidebar;
 mod spawn_plyd;
 mod tabflash;
+mod toast;
 mod whichkey;
 mod wm_state;
 

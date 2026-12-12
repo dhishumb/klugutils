@@ -1,7 +1,9 @@
 //! Desktop notices: what a window does with `ServerMsg::Notice`, a
 //! command finishing or a program asking for attention in a pane nobody
 //! is looking at. plyd decides that one should go up and sends it to one
-//! window; this puts it on the desktop.
+//! window; `deliver` says whether that window draws it as its own toast
+//! (`crate::toast`, when it is in front), puts it on the desktop (when
+//! it isn't), or both; this module does the desktop half.
 //!
 //! - **macOS, in Plyterm.app:** Plyterm's own banner, through the
 //!   UserNotifications framework (`notify_macos`), so it carries
@@ -211,6 +213,41 @@ pub fn text(n: &Notice) -> Text {
         }
     };
     Text { title, place, body }
+}
+
+/// Where a notice shows, in the window plyd sent it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The window's own toast, now. No banner: the window is in front,
+    /// and a banner too would say it twice.
+    Toast,
+    /// A macOS / notify-send banner only (toasts are off).
+    Desktop,
+    /// A banner now, and a toast waiting for the window to come back to
+    /// the front, so it is there when the user is.
+    DesktopAndQueue,
+    /// Only the waiting toast (the desktop is off).
+    Queue,
+    Nothing,
+}
+
+/// Where a notice goes: `focused` is whether this window has the
+/// keyboard (plyd sends to the focused window if there is one, so an
+/// unfocused receiver means Plyterm is in the background). The macOS
+/// banner proved unreliable (allowed, and still nothing showed), so a
+/// window in front draws the notice itself and asks nothing of macOS.
+pub fn deliver(focused: bool, cfg: &ply_config::Notify) -> Delivery {
+    if !cfg.enabled {
+        return Delivery::Nothing;
+    }
+    let toasts = cfg.toast != ply_config::ToastMode::Off;
+    match (focused, toasts, cfg.desktop) {
+        (true, true, _) => Delivery::Toast,
+        (true, false, true) | (false, false, true) => Delivery::Desktop,
+        (false, true, true) => Delivery::DesktopAndQueue,
+        (false, true, false) => Delivery::Queue,
+        (_, false, false) => Delivery::Nothing,
+    }
 }
 
 /// A macOS banner's three lines, the same for `osascript` and for
@@ -877,6 +914,48 @@ mod tests {
         let args = command(Platform::NotifySend, &text(&n), true).unwrap();
         assert_eq!(args[1], "--hint=string:sound-name:complete");
         assert_eq!(command(Platform::None, &text(&n), false), None);
+    }
+
+    /// In front: the toast alone. Behind: the banner, and the toast
+    /// waiting for the window to come back. Each switch turns off only
+    /// its own half; `enabled = false` turns off both.
+    #[test]
+    fn which_way_a_notice_is_shown() {
+        use ply_config::{Notify, ToastMode};
+        let on = Notify::default();
+        assert_eq!(deliver(true, &on), Delivery::Toast);
+        assert_eq!(deliver(false, &on), Delivery::DesktopAndQueue);
+        let timed = Notify {
+            toast: ToastMode::Seconds(8),
+            ..on.clone()
+        };
+        assert_eq!(deliver(true, &timed), Delivery::Toast);
+        assert_eq!(deliver(false, &timed), Delivery::DesktopAndQueue);
+        let no_toast = Notify {
+            toast: ToastMode::Off,
+            ..on.clone()
+        };
+        assert_eq!(deliver(true, &no_toast), Delivery::Desktop);
+        assert_eq!(deliver(false, &no_toast), Delivery::Desktop);
+        let no_desktop = Notify {
+            desktop: false,
+            ..on.clone()
+        };
+        assert_eq!(deliver(true, &no_desktop), Delivery::Toast);
+        assert_eq!(deliver(false, &no_desktop), Delivery::Queue);
+        let neither = Notify {
+            desktop: false,
+            toast: ToastMode::Off,
+            ..on.clone()
+        };
+        assert_eq!(deliver(true, &neither), Delivery::Nothing);
+        assert_eq!(deliver(false, &neither), Delivery::Nothing);
+        let off = Notify {
+            enabled: false,
+            ..on
+        };
+        assert_eq!(deliver(true, &off), Delivery::Nothing);
+        assert_eq!(deliver(false, &off), Delivery::Nothing);
     }
 
     #[test]

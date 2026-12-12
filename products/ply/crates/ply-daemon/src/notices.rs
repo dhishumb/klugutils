@@ -14,7 +14,10 @@
 //!   sessions.
 //! - A **desktop notice** (`ServerMsg::Notice`), sent to one window only
 //!   — the focused one, else the first to attach — so several windows
-//!   don't each put up the same banner. For a finished command only when
+//!   don't each put up the same banner. That window shows it as its own
+//!   toast, a macOS / notify-send banner, or both (`ply-gui`'s
+//!   `notify::deliver`); it is sent while either is on
+//!   (`Notify::notices`). For a finished command only when
 //!   it ran `[notify] min_seconds`; for the bell and notifications always,
 //!   but at most once per `ATTENTION_EVERY` per pane: a program ringing
 //!   the bell in a loop must not flood the desktop.
@@ -210,6 +213,7 @@ impl Activity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verdict {
     pub mark: Option<Mark>,
+    /// Send the window a `ServerMsg::Notice` (a banner, a toast or both).
     pub desktop: bool,
 }
 
@@ -236,16 +240,16 @@ pub fn decide(
             } else {
                 Mark::Done
             }),
-            desktop: cfg.desktop && *ms >= cfg.min_seconds.saturating_mul(1000),
+            desktop: cfg.notices() && *ms >= cfg.min_seconds.saturating_mul(1000),
         },
         Happened::Bell | Happened::Message { .. } => Verdict {
             mark: Some(Mark::Attention),
-            desktop: cfg.desktop && attention_due,
+            desktop: cfg.notices() && attention_due,
         },
         // `Activity` only reports a stretch past `min_seconds`.
         Happened::Quiet { .. } => Verdict {
             mark: Some(Mark::Done),
-            desktop: cfg.desktop && attention_due,
+            desktop: cfg.notices() && attention_due,
         },
     }
 }
@@ -535,12 +539,26 @@ mod tests {
         };
         assert_eq!(decide(&off, &done(1, 600), false, true).mark, None);
         assert!(!decide(&off, &Happened::Bell, false, true).desktop);
+        // The desktop off still sends the window its notice, for the
+        // toast; toasts off too, and nothing goes.
+        let no_banner = ply_config::Notify {
+            desktop: false,
+            ..cfg()
+        };
+        let v = decide(&no_banner, &done(1, 600), false, true);
+        assert_eq!((v.mark, v.desktop), (Some(Mark::Failed), true));
         let quiet = ply_config::Notify {
             desktop: false,
+            toast: ply_config::ToastMode::Off,
             ..cfg()
         };
         let v = decide(&quiet, &done(1, 600), false, true);
         assert_eq!((v.mark, v.desktop), (Some(Mark::Failed), false));
+        let toasts_off = ply_config::Notify {
+            toast: ply_config::ToastMode::Off,
+            ..cfg()
+        };
+        assert!(decide(&toasts_off, &done(1, 600), false, true).desktop);
         let zero = ply_config::Notify {
             min_seconds: 0,
             ..cfg()
@@ -794,6 +812,7 @@ mod tests {
         );
         let quiet = ply_config::Notify {
             desktop: false,
+            toast: ply_config::ToastMode::Off,
             ..cfg()
         };
         assert_eq!(

@@ -187,6 +187,8 @@ ctrl_shift_alias = true
 "x" = ["fix last", "normal"]
 "r" = ["history", "normal"]
 "d" = ["dirs", "normal"]
+# The pane the newest notice came from; again, the one before.
+"n" = ["last notice", "normal"]
 
 # ---- Resize: hjkl / arrows push the divider; stays until Esc / Enter.
 

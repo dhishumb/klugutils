@@ -351,7 +351,14 @@ uses each attached connection's own tab (`Session::win_for`) and
 floats only while their layer is up); "focused" comes from the window
 (`ClientMsg::WindowFocus`, after every attach and on every change).
 Marks clear when a focused window shows the pane (attach, focus, any
-`Layout` event) or the pane exits.
+`Layout` event) or the pane exits. The window that gets the notice
+decides how it shows (`ply-gui` `notify::deliver`): in front, a toast
+it draws itself (`toast.rs`, laid out in cells by `render.rs`
+`compose_toasts`, one of the holes grid text is cut around); in the
+background, the desktop banner and a toast waiting for focus. A toast
+goes on Esc, a click, its pane coming on screen in a focused window, or
+its mark clearing; plyd sends notices while either kind is on
+(`Notify::notices`).
 
 Programs that report nothing (Claude Code between turns, a REPL, a TUI)
 are caught going quiet, like tmux's monitor-silence. Each `Pane` has a

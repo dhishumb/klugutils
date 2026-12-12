@@ -839,6 +839,12 @@ struct State {
     notify: ply_config::Notify,
     /// Puts `ServerMsg::Notice` on the desktop.
     notifier: crate::notify::Notifier,
+    /// The notices this window draws itself, top right, and the ones it
+    /// was given, for `last notice`.
+    toasts: crate::toast::Toasts,
+    /// The left button went down on a toast: its release is the toast's
+    /// too, not a selection's or a program's.
+    toast_press: bool,
     /// Applied to every new parser; see `new_term`.
     scrollback_lines: usize,
     default_cursor: ply_term::CursorStyle,
@@ -1422,6 +1428,8 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 notifier
             },
+            toasts: crate::toast::Toasts::new(),
+            toast_press: false,
             scrollback_lines: self.config.scrollback.lines,
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
@@ -1964,12 +1972,40 @@ impl ApplicationHandler<UserEvent> for App {
             // `ply run` started something here for the user to watch. A
             // `PLY_NO_FOCUS` scratch window never takes the keyboard.
             UserEvent::Server(ServerMsg::Marks(marks)) => {
-                state.marks = marks.into_iter().map(|m| (m.pane, m.mark)).collect();
+                let marks: crate::marks::Marks =
+                    marks.into_iter().map(|m| (m.pane, m.mark)).collect();
+                // A mark that went was seen, in this window or another
+                // focused one: so was its toast.
+                let old = std::mem::replace(&mut state.marks, marks);
+                let marks = &state.marks;
+                state
+                    .toasts
+                    .seen(|p| old.contains_key(&p) && !marks.contains_key(&p));
                 state.sync_sidebar();
                 state.window.request_redraw();
             }
+            // In front, the window draws the notice itself; behind, it
+            // goes on the desktop and waits as a toast for the user to
+            // come back (`notify::deliver`).
             UserEvent::Server(ServerMsg::Notice(n)) => {
-                state.notifier.notify(&n, &state.notify, Instant::now());
+                use crate::notify::Delivery;
+                let now = Instant::now();
+                let how = crate::notify::deliver(state.focused, &state.notify);
+                if how != Delivery::Nothing {
+                    state.toasts.remember(n.pane);
+                }
+                if matches!(how, Delivery::Desktop | Delivery::DesktopAndQueue) {
+                    state.notifier.notify(&n, &state.notify, now);
+                }
+                if matches!(
+                    how,
+                    Delivery::Toast | Delivery::DesktopAndQueue | Delivery::Queue
+                ) && state
+                    .toasts
+                    .push(&n, state.notify.toast, state.focused, now)
+                {
+                    state.window.request_redraw();
+                }
             }
             // A banner clicked: its pane to the front, as `ply
             // focus-pane` does (plyd raises the windows on its session).
@@ -1977,16 +2013,7 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "macos")]
             UserEvent::Notice(ev) => {
                 if let Some(pane) = state.notifier.event(ev, Instant::now()) {
-                    std::thread::spawn(move || {
-                        let msg = ClientMsg::FocusPaneById {
-                            pane,
-                            session: None,
-                            name: None,
-                        };
-                        if let Err(e) = crate::cli::request_existing(msg, Duration::from_secs(3)) {
-                            tracing::debug!(error = %e, "notice click: pane not focused");
-                        }
-                    });
+                    go_to_pane(pane);
                 }
             }
             UserEvent::Server(ServerMsg::Raise) => {
@@ -2235,6 +2262,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // shows, and clears what one does.
                 let _ = state.commands.send(ClientMsg::WindowFocus { focused: f });
                 if f {
+                    // What came while Plyterm was in the background shows
+                    // now, but not for a pane already on screen.
+                    state.toasts.focus_in(state.notify.toast, Instant::now());
+                    state.toasts_seen();
                     state.blink_anchor = Instant::now();
                     // Whatever happened while another client had the
                     // keyboard, a resize included, we draw at the
@@ -2363,6 +2394,26 @@ impl ApplicationHandler<UserEvent> for App {
                     let px = state.cursor_px.x as f32;
                     let py = state.cursor_px.y as f32;
 
+                    // A toast is on top of everything in the grid: a
+                    // click on one goes to its pane, on its hint line
+                    // takes them all down. Outside them the click is
+                    // the panes' as ever.
+                    if let Some(hit) = state.renderer.toast_at(px, py) {
+                        match hit {
+                            crate::render::ToastHit::Pane(pane) => {
+                                state.toasts.dismiss(pane);
+                                go_to_pane(pane);
+                            }
+                            crate::render::ToastHit::Dismiss => {
+                                state.toasts.dismiss_all();
+                            }
+                        }
+                        state.left_pressed = false;
+                        state.toast_press = true;
+                        state.window.request_redraw();
+                        return;
+                    }
+
                     // Session-tab click: topmost UI element, so check
                     // before any pane / divider hit-test. Sending Attach
                     // for the currently-attached session is harmless
@@ -2457,6 +2508,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 ElementState::Released => {
                     state.left_pressed = false;
+                    if std::mem::take(&mut state.toast_press) {
+                        return;
+                    }
                     if state.report_mouse_release(MouseButton::Left) {
                         return;
                     }
@@ -2625,6 +2679,13 @@ impl ApplicationHandler<UserEvent> for App {
                 want(probe.deadline(), &mut wake);
             }
         }
+        // A timed toast goes at its time; one that stays costs no wake-up.
+        if state.toasts.tick(now) {
+            state.window.request_redraw();
+        }
+        if let Some(due) = state.toasts.due() {
+            want(due, &mut wake);
+        }
         if let Some((_, Some(gone))) = state.notice {
             if now >= gone {
                 state.notice = None;
@@ -2665,6 +2726,23 @@ impl ApplicationHandler<UserEvent> for App {
             None => winit::event_loop::ControlFlow::Wait,
         });
     }
+}
+
+/// Bring `pane` to the front, wherever it is, as `ply focus-pane` does
+/// (plyd switches its window to the pane's tab and raises the windows on
+/// its session): a banner or a toast clicked, `last notice`. On a
+/// connection of its own, off this thread.
+fn go_to_pane(pane: PaneId) {
+    std::thread::spawn(move || {
+        let msg = ClientMsg::FocusPaneById {
+            pane,
+            session: None,
+            name: None,
+        };
+        if let Err(e) = crate::cli::request_existing(msg, Duration::from_secs(3)) {
+            tracing::debug!(error = %e, "notice: pane not focused");
+        }
+    });
 }
 
 /// A terminal's answer to its own query (DA, DSR, colours, OSC 52), for
@@ -2886,6 +2964,20 @@ impl State {
         self.focused_pane = Some(new_focus);
         self.layout_cols = snapshot.cols;
         self.layout_rows = snapshot.rows;
+        self.toasts_seen();
+    }
+
+    /// The toasts of panes this window shows while it has the keyboard
+    /// go: the user is looking at them, as plyd counts looking (its tab
+    /// on screen, not behind a zoom).
+    fn toasts_seen(&mut self) {
+        if !self.focused || !self.toasts.showing() {
+            return;
+        }
+        let layout = self.current_layout();
+        if self.toasts.seen(|p| layout.iter().any(|(id, _)| *id == p)) {
+            self.window.request_redraw();
+        }
     }
 
     fn draw_frame(&mut self) {
@@ -3181,7 +3273,19 @@ impl State {
         } else {
             Vec::new()
         };
+        let toasts: Vec<crate::render::ToastView> = self
+            .toasts
+            .shown()
+            .map(|t| crate::render::ToastView {
+                pane: t.pane,
+                title: &t.text.title,
+                place: &t.text.place,
+                body: &t.text.body,
+                tone: t.tone,
+            })
+            .collect();
         let window_render = WindowRender {
+            toasts: &toasts,
             marks: &all_marks,
             session: self.current_session.as_deref(),
             tabs: &tabs,
@@ -3872,10 +3976,22 @@ impl State {
                 self.key_probe = Some(probe);
                 self.window.request_redraw();
             }
+            Action::LastNotice => match self.toasts.go_back(Instant::now()) {
+                Some(pane) => {
+                    if self.toasts.dismiss(pane) {
+                        self.window.request_redraw();
+                    }
+                    go_to_pane(pane);
+                }
+                None => return Some("no notices yet".into()),
+            },
             Action::Notify(on) => {
                 // This window at once; plyd reads the file within seconds
                 // (and every other window when its watcher fires).
                 self.notify.enabled = on;
+                if !on {
+                    self.toasts.clear();
+                }
                 self.sync_sidebar();
                 let saved = ply_config::save_notify_enabled(&self.config_path, on);
                 let what = if on {
@@ -4843,6 +4959,14 @@ impl State {
             self.maybe_open_clipboard_prompt();
             return;
         }
+        // Esc takes the toasts down when nothing of Ply's own wants it,
+        // and is not typed: the pane may be Claude Code, where Esc stops
+        // the work.
+        if self.toasts.showing() && self.esc_dismisses_toasts(&event) {
+            self.toasts.dismiss_all();
+            self.window.request_redraw();
+            return;
+        }
         // Tab / ⇧Tab turn the hint's page and `?` opens the full list,
         // where the level leaves those keys free. Turning a page shows
         // the hint if its clock hadn't yet, and holds it.
@@ -4896,6 +5020,24 @@ impl State {
         // A query that arrived mid-palette, mid-chord or under another
         // question gets its prompt once the user is back at the terminal.
         self.maybe_open_clipboard_prompt();
+    }
+
+    /// Is this key a plain Esc that only the toasts would take
+    /// (`toast::esc_dismisses`)?
+    fn esc_dismisses_toasts(&self, event: &winit::event::KeyEvent) -> bool {
+        use winit::keyboard::{Key as WKey, NamedKey};
+        let plain_esc =
+            matches!(event.logical_key, WKey::Named(NamedKey::Escape)) && self.mods.is_empty();
+        crate::toast::esc_dismisses(crate::toast::EscContext {
+            plain_esc,
+            at_terminal: matches!(self.mode, Mode::Terminal),
+            key_group: self.key_mode.is_some(),
+            hint_held: self.which_key.pinned(),
+            bound: plain_esc
+                && KeyChord::from_event(event, self.mods)
+                    .is_some_and(|c| self.keymap.lookup(None, &c).is_some()),
+            toasts_showing: self.toasts.showing(),
+        })
     }
 
     /// `probe keys`: say what this key would do — a Ply binding, or the
@@ -6690,6 +6832,11 @@ impl State {
             self.notify = cfg.notify.clone();
             // `notify off` hides the marks at once; on shows them again.
             self.sync_sidebar();
+            if (!self.notify.enabled || self.notify.toast == ply_config::ToastMode::Off)
+                && self.toasts.clear()
+            {
+                self.window.request_redraw();
+            }
         }
         self.scrollback_lines = cfg.scrollback.lines;
         self.default_cursor = cursor_style_from_config(&cfg.cursor);

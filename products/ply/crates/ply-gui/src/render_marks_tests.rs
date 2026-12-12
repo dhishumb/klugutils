@@ -41,6 +41,7 @@ fn window<'a>(tabs: &'a [TabLabel], marks: &'a [(String, Mark)]) -> WindowRender
         sticky_mode: false,
         sidebar: None,
         marks,
+        toasts: &[],
     }
 }
 

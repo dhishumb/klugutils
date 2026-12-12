@@ -6,6 +6,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.27.0] — 2026-12-11
+
+### Added
+
+- **Ply shows a notice itself: a toast in the window.** A finished-task notice depended on a macOS banner, and on this Mac the banner did not reliably appear even after Plyterm was allowed to send notifications. Now the window that has the keyboard draws the notice in its top-right corner, over the panes: the tab and what happened ("signals went quiet", "signals failed (exit 2)"), where ("work · signals · pane 1") and what ran ("claude · ran 4m 12s"), up to three stacked, coloured as the tab marks are. It stays until Esc (one press clears them all and is not sent to the pane, so dismissing never interrupts the program in front of you), until you go to its pane, or until you click it, which goes there. Esc keeps its meaning first in copy mode, the search, the palette, help, a question or a pending key group. `[notify] toast = "stay"` is the default; a number is seconds (`toast = 8`); `"off"` for none. With Plyterm in the background the macOS banner is still tried and the toast waits for you in the window; in front, only the toast shows.
+- **`⌘g n` goes to the last notice's pane**; pressed again it walks back through the last ten. Palette: `last notice`.
+- The starter config a fresh install writes lists every `[notify]` key as a commented line with its default.
+
+### Changed
+
+- `[notify] desktop = false` turns off only the macOS / notify-send banner; toasts follow `toast`.
+
 ## [3.26.1] — 2026-12-11
 
 ### Fixed

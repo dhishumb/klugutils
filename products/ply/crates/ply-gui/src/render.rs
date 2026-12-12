@@ -558,6 +558,11 @@ pub struct Renderer {
     popup_last: String,
     badge_buffer: Buffer,
     badge_last: String,
+    /// The toast stack, reshaped only when its text or width changes,
+    /// and where each toast was drawn last frame, for `toast_at`.
+    toast_buffer: Buffer,
+    toast_last: String,
+    toast_bounds: Vec<(Option<PaneId>, [f32; 4])>,
     /// The tab sidebar, reshaped only when its text or size changes.
     sidebar_buffer: Buffer,
     sidebar_last: String,
@@ -811,6 +816,28 @@ pub struct WindowRender<'a> {
     /// Every pane mark in every session, counted (`marks::Tally::parts`):
     /// the corner badge shows them, whatever the bar.
     pub marks: &'a [(String, ply_protocol::Mark)],
+    /// The notices this window shows as toasts, newest first
+    /// (`crate::toast`): stacked top right over the panes.
+    pub toasts: &'a [ToastView<'a>],
+}
+
+/// One toast: a notice's three lines (`notify::text`) and the pane it
+/// came from, which a click on it goes to.
+pub struct ToastView<'a> {
+    pub pane: PaneId,
+    pub title: &'a str,
+    pub place: &'a str,
+    pub body: &'a str,
+    pub tone: crate::toast::Tone,
+}
+
+/// What a click on the toasts hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastHit {
+    /// A toast: go to its pane.
+    Pane(PaneId),
+    /// The `Esc dismiss` line: take them all down.
+    Dismiss,
 }
 
 /// One line of the sidebar's tree.
@@ -1256,6 +1283,7 @@ impl Renderer {
         let cursor_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let popup_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let badge_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let toast_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let sidebar_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
 
         Ok(Self {
@@ -1296,6 +1324,9 @@ impl Renderer {
             popup_last: String::new(),
             badge_buffer,
             badge_last: String::new(),
+            toast_buffer,
+            toast_last: String::new(),
+            toast_bounds: Vec::new(),
             sidebar_buffer,
             sidebar_last: String::new(),
             bg_cut: false,
@@ -1451,6 +1482,10 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        self.toast_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
         self.sidebar_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -1597,6 +1632,10 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        self.toast_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
         self.sidebar_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -1635,7 +1674,15 @@ impl Renderer {
         self.which_key_last.clear();
         self.popup_last.clear();
         self.badge_last.clear();
+        self.toast_last.clear();
         self.sidebar_last.clear();
+    }
+
+    /// Hit-test against the toasts drawn last frame: a toast (go to its
+    /// pane) or the hint line under them; `None` anywhere else, where the
+    /// click is the panes'.
+    pub fn toast_at(&self, px: f32, py: f32) -> Option<ToastHit> {
+        hit_toast(&self.toast_bounds, px, py)
     }
 
     /// Hit-test against the tabs drawn in the strip, top or bottom.
@@ -1897,9 +1944,48 @@ impl Renderer {
                 h,
             ]
         });
-        let mut hole_buf = [[0.0f32; 4]; 3];
+        // ---- The toasts: this window's notices, stacked top right over
+        // the panes (`compose_toasts`), clear of the sidebar and above
+        // the which-key sheet or the palette. Composed only while there
+        // are some: none costs one empty-slice check. Another hole the
+        // grid's text is cut around.
+        let toast_stack = if modal_covers_screen {
+            None
+        } else {
+            let (cols, rows) = self.grid_size();
+            let rows = match float_bottom {
+                Some(b) => rows.min(
+                    ((b - chrome.grid_top()) / self.line_height)
+                        .floor()
+                        .max(0.0) as u16,
+                ),
+                None => rows,
+            };
+            let min_left = sidebar_rect.map_or(0, |r| {
+                ((r[0] + r[2] - self.padding) / self.cell_width)
+                    .ceil()
+                    .max(0.0) as u16
+            });
+            compose_toasts(win.toasts, cols, rows, min_left)
+        };
+        self.toast_bounds = match &toast_stack {
+            Some(st) => toast_bounds(st, &chrome),
+            None => Vec::new(),
+        };
+        let toast_rect = toast_stack.as_ref().map(|st| {
+            [
+                self.padding + st.rect.x as f32 * self.cell_width,
+                chrome.grid_top() + st.rect.y as f32 * self.line_height,
+                st.rect.w as f32 * self.cell_width,
+                st.rect.h as f32 * self.line_height,
+            ]
+        });
+        let mut hole_buf = [[0.0f32; 4]; 4];
         let mut n_holes = 0;
-        for r in [sidebar_rect, popup_rect, badge_rect].into_iter().flatten() {
+        for r in [sidebar_rect, popup_rect, badge_rect, toast_rect]
+            .into_iter()
+            .flatten()
+        {
             hole_buf[n_holes] = r;
             n_holes += 1;
         }
@@ -1908,7 +1994,7 @@ impl Renderer {
         // either side of the holes it crosses.
         let row_bounds = |top: f32, bottom: f32| {
             if holes.is_empty() {
-                ([(0, bounds_w); 4], 1)
+                ([(0, bounds_w); 5], 1)
             } else {
                 row_gaps(holes, top, bottom, bounds_w)
             }
@@ -3167,6 +3253,118 @@ impl Renderer {
             });
         }
 
+        // ---- The toasts: the popup's card (the palette's glass, a
+        // hairline round it), each toast with a stripe down its left edge
+        // in its tone — the marks' green ✓, red ✗ and yellow • — and its
+        // title in the same colour; a hairline between two toasts.
+        if let (Some(st), Some([x, y, w, h])) = (toast_stack.as_ref(), toast_rect) {
+            let t = self.scale_factor.max(1.0).round();
+            self.rects.push(Rect {
+                x,
+                y,
+                w,
+                h,
+                color: self.theme.palette_bg,
+                alpha: self.theme.bg_opacity,
+            });
+            let edge = self.theme.border_inactive;
+            for (ex, ey, ew, eh) in [
+                (x, y, w, t),
+                (x, y + h - t, w, t),
+                (x, y, t, h),
+                (x + w - t, y, t, h),
+            ] {
+                self.rects.push(Rect {
+                    x: ex,
+                    y: ey,
+                    w: ew,
+                    h: eh,
+                    color: edge,
+                    ..Default::default()
+                });
+            }
+            for (i, (_, r, tone)) in st.boxes.iter().enumerate() {
+                let by = chrome.grid_top() + r.y as f32 * self.line_height;
+                let which = match tone {
+                    crate::toast::Tone::Done => 0,
+                    crate::toast::Tone::Failed => 1,
+                    crate::toast::Tone::Attention => 2,
+                };
+                self.rects.push(Rect {
+                    x,
+                    y: by,
+                    w: (t * 3.0).min(self.cell_width * 0.5),
+                    h: r.h as f32 * self.line_height,
+                    color: mark_rgb(&self.theme, which),
+                    ..Default::default()
+                });
+                if i > 0 {
+                    self.rects.push(Rect {
+                        x,
+                        y: by,
+                        w,
+                        h: t,
+                        color: edge,
+                        ..Default::default()
+                    });
+                }
+            }
+            let mut key = format!("{w}\u{0}{}\u{0}", st.text);
+            key.extend(st.spans.iter().map(|(_, k)| char::from(b'0' + k)));
+            if self.toast_last != key {
+                let fg = self.theme.palette_fg;
+                let dim = Color::rgba(fg[0], fg[1], fg[2], 0x80);
+                let base = Attrs::new().family(fam(&self.family));
+                let tone = |which: u8| {
+                    let c = mark_rgb(&self.theme, which);
+                    base.color(Color::rgb(c[0], c[1], c[2]))
+                        .weight(Weight::BOLD)
+                };
+                let attrs = [
+                    tone(0),
+                    tone(1),
+                    tone(2),
+                    base.color(dim),
+                    base.color(Color::rgb(fg[0], fg[1], fg[2])),
+                    base.color(dim),
+                ];
+                self.toast_buffer.set_size(
+                    &mut self.font_system,
+                    Some(w - self.cell_width * 2.0 + 1.0),
+                    Some(h),
+                );
+                self.toast_buffer
+                    .set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
+                let spans_iter = st
+                    .spans
+                    .iter()
+                    .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(5)]));
+                self.toast_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
+                self.toast_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.toast_last = key;
+            }
+            text_areas.push(TextArea {
+                buffer: &self.toast_buffer,
+                left: x + self.cell_width,
+                top: y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: x as i32,
+                    top: y as i32,
+                    right: (x + w) as i32,
+                    bottom: (y + h) as i32,
+                },
+                default_color,
+                custom_glyphs: &[],
+            });
+        }
+
         // ---- Help overlay: fixed-size modal — bordered card, search field
         // on top, category sidebar on the left, and the selected category's
         // entries (or the fuzzy matches across every category) on the right.
@@ -3486,6 +3684,10 @@ impl Renderer {
                 // Pictures draw above every quad: one under the sidebar
                 // would cover it, so it sits the sidebar out.
                 if sidebar_rect.is_some_and(|r| overlaps(r, x, y, w_px, h_px)) {
+                    continue;
+                }
+                // Nor over the toasts, the user's to read.
+                if toast_rect.is_some_and(|r| overlaps(r, x, y, w_px, h_px)) {
                     continue;
                 }
                 image_draws.push(ImageDraw {
@@ -4774,6 +4976,131 @@ fn compose_badge(win: &WindowRender, tab_bar: TabBar) -> Option<Badge> {
     Some((text, chips, marks))
 }
 
+/// The widest a toast gets, in cells, margins included: room for most
+/// notices without hiding much of the pane under it.
+const TOAST_MAX_COLS: u16 = 40;
+/// A grid smaller than this shows no toasts: a card that can't say
+/// anything legible would only hide the pane.
+const TOAST_MIN_GRID: (u16, u16) = (30, 6);
+/// A toast's lines: what happened, where, the details.
+const TOAST_LINES: u16 = 3;
+/// The stack's last line, dim, right-aligned.
+const TOAST_HINT: &str = "Esc dismiss";
+
+/// The toast stack, in grid cells: one card in the grid's top-right
+/// corner a cell in from the right edge, each toast three lines under
+/// the one before (newest on top), and the hint line under the last.
+/// The text is one string, a line per row, for one buffer.
+#[derive(Debug)]
+struct ToastStack {
+    /// The whole card.
+    rect: ply_mux::Rect,
+    /// Each toast's rows, the pane it came from and its tone, top down.
+    boxes: Vec<(PaneId, ply_mux::Rect, crate::toast::Tone)>,
+    /// The hint line.
+    footer: ply_mux::Rect,
+    text: String,
+    /// `(range, kind)`: 0 / 1 / 2 a done / failed / attention title, 3
+    /// the place, 4 the body, 5 the hint.
+    spans: Vec<(std::ops::Range<usize>, u8)>,
+}
+
+impl ToastStack {
+    /// The card's text, a line per row, as the cells show it.
+    #[cfg(test)]
+    fn lines(&self) -> Vec<&str> {
+        self.text.split('\n').collect()
+    }
+}
+
+/// Lay out `toasts` (newest first) on a `cols` × `rows` grid, keeping
+/// left of `min_left` clear (the tab sidebar). As wide as the longest
+/// line up to `TOAST_MAX_COLS`, never wider than the grid less a cell
+/// each side; longer lines are cut with `…`. As many toasts as fit
+/// above the hint line, newest first. `None` when there are none or the
+/// grid is too small to say anything.
+fn compose_toasts(toasts: &[ToastView], cols: u16, rows: u16, min_left: u16) -> Option<ToastStack> {
+    if toasts.is_empty() || cols < TOAST_MIN_GRID.0 || rows < TOAST_MIN_GRID.1 {
+        return None;
+    }
+    let hint = TOAST_HINT.chars().count();
+    // One cell of margin inside the card each side, and one outside it
+    // on the right and on the left (between it and the sidebar).
+    let room = cols.saturating_sub(min_left + 2) as usize;
+    let longest = toasts
+        .iter()
+        .flat_map(|t| [t.title, t.place, t.body])
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(hint);
+    let w = (longest + 2).min(TOAST_MAX_COLS as usize).min(room);
+    if w < hint + 2 {
+        return None;
+    }
+    let inner = w - 2;
+    let fit = ((rows - 1) / TOAST_LINES) as usize;
+    let n = toasts.len().min(fit);
+    let (w, x) = (w as u16, cols - 1 - w as u16);
+    let mut st = ToastStack {
+        rect: ply_mux::Rect::new(x, 0, w, n as u16 * TOAST_LINES + 1),
+        boxes: Vec::with_capacity(n),
+        footer: ply_mux::Rect::new(x, n as u16 * TOAST_LINES, w, 1),
+        text: String::new(),
+        spans: Vec::new(),
+    };
+    let push = |st: &mut ToastStack, s: &str, kind: u8| {
+        if !st.text.is_empty() {
+            st.text.push('\n');
+        }
+        let start = st.text.len();
+        st.text.push_str(&truncate_chars(s, inner));
+        st.spans.push((start..st.text.len(), kind));
+    };
+    for (i, t) in toasts[..n].iter().enumerate() {
+        let r = ply_mux::Rect::new(x, i as u16 * TOAST_LINES, w, TOAST_LINES);
+        st.boxes.push((t.pane, r, t.tone));
+        let title = match t.tone {
+            crate::toast::Tone::Done => 0,
+            crate::toast::Tone::Failed => 1,
+            crate::toast::Tone::Attention => 2,
+        };
+        push(&mut st, t.title, title);
+        push(&mut st, t.place, 3);
+        push(&mut st, t.body, 4);
+    }
+    push(&mut st, &format!("{TOAST_HINT:>inner$}"), 5);
+    Some(st)
+}
+
+/// Where each toast and the hint line are in the window, in physical
+/// px, for the click that lands on one: `(Some(pane), rect)` a toast,
+/// `(None, rect)` the hint line.
+fn toast_bounds(st: &ToastStack, chrome: &Chrome) -> Vec<(Option<PaneId>, [f32; 4])> {
+    let px = |r: ply_mux::Rect| {
+        [
+            chrome.padding + r.x as f32 * chrome.cell.0,
+            chrome.grid_top() + r.y as f32 * chrome.cell.1,
+            r.w as f32 * chrome.cell.0,
+            r.h as f32 * chrome.cell.1,
+        ]
+    };
+    st.boxes
+        .iter()
+        .map(|(p, r, _)| (Some(*p), px(*r)))
+        .chain(std::iter::once((None, px(st.footer))))
+        .collect()
+}
+
+/// What a click at `(px, py)` hits among `bounds`; `None` outside them
+/// all, where the click is the panes' as ever.
+fn hit_toast(bounds: &[(Option<PaneId>, [f32; 4])], px: f32, py: f32) -> Option<ToastHit> {
+    bounds
+        .iter()
+        .find(|(_, [x, y, w, h])| px >= *x && px < x + w && py >= *y && py < y + h)
+        .map(|(p, _)| p.map_or(ToastHit::Dismiss, ToastHit::Pane))
+}
+
 /// Columns of text the tab sidebar takes: as wide as its longest row,
 /// within these, so it fits what it holds without crowding the terminal
 /// it floats over.
@@ -5576,18 +5903,19 @@ fn window_bg_around(win: (f32, f32), g: &SidebarGeom, theme: &ThemeColors) -> Ve
 /// draw text in once the popup holes it crosses are cut out, left to
 /// right. Glyphs render after every quad, so a card can't simply cover
 /// the rows under it; cutting the row's bounds is what keeps them off.
-/// Three holes at most: the tab sidebar, the popup card and the badge.
-fn row_gaps(holes: &[[f32; 4]], top: f32, bottom: f32, right: i32) -> ([(i32, i32); 4], usize) {
-    let mut cuts = [(0i32, 0i32); 3];
+/// Four holes at most: the tab sidebar, the popup card, the badge and
+/// the toasts.
+fn row_gaps(holes: &[[f32; 4]], top: f32, bottom: f32, right: i32) -> ([(i32, i32); 5], usize) {
+    let mut cuts = [(0i32, 0i32); 4];
     let mut n = 0;
-    for h in holes.iter().take(3) {
+    for h in holes.iter().take(4) {
         if h[1] < bottom && h[1] + h[3] > top {
             cuts[n] = (h[0].floor() as i32, (h[0] + h[2]).ceil() as i32);
             n += 1;
         }
     }
     cuts[..n].sort_unstable();
-    let mut out = [(0i32, 0i32); 4];
+    let mut out = [(0i32, 0i32); 5];
     let mut m = 0;
     let mut x = 0;
     for c in &cuts[..n] {
@@ -5965,6 +6293,10 @@ mod dividers_tests;
 #[path = "render_marks_tests.rs"]
 mod marks_tests;
 
+#[cfg(test)]
+#[path = "render_toast_tests.rs"]
+mod toast_tests;
+
 /// The smallest `[x, y, w, h]` holding every rect; all zero for none.
 fn bounding(rects: &[[f32; 4]]) -> [f32; 4] {
     let Some(first) = rects.first() else {
@@ -6227,6 +6559,7 @@ mod tab_bar_tests {
             sticky_mode: false,
             sidebar: None,
             marks: &[],
+            toasts: &[],
         }
     }
 

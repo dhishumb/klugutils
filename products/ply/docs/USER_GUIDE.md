@@ -848,8 +848,8 @@ in front of you never gets one.
   the pane clears its mark: switch to its tab or session, or bring
   Ply's window back to the front. Marks survive plyd's in-place
   upgrades; they don't survive a restart.
-- **Desktop notices.** A command that ran at least `[notify]
-  min_seconds` (10) also puts up a notification. It leads with the tab,
+- **Notices.** A command that ran at least `[notify]
+  min_seconds` (10) also puts up a notice. It leads with the tab,
   named as the tab bar shows it: "build finished" or "build failed
   (exit 1)", then "work · build · pane 1" and "cargo test · ran 3m
   12s" ("Tab 2" and "pane 1" where you haven't named them). A program
@@ -858,13 +858,35 @@ in front of you never gets one.
   notification goes up whatever it took ("build wants attention", with
   the program's own text), at most once every 10 seconds per pane. It
   goes up whichever tab or session you are on, and with several Ply
-  windows open, one shows it; with none open there is only the mark. On
-  macOS the banners are Plyterm's own: the first one asks for
-  permission, and they are switched in System Settings › Notifications ›
-  Plyterm (a window started outside Plyterm.app, or refused permission,
-  falls back to `osascript`, which macOS files under Script Editor).
-  Clicking a banner goes to its pane. On Linux it is `notify-send`, when
-  installed; without it there are only the marks.
+  windows open, one shows it (the one with the keyboard); with none
+  open there is only the mark.
+- **Toasts.** With Ply's window in front, the notice is a toast Ply
+  draws itself, top right over the panes: its three lines in the
+  theme's colours, the title red for a failure and yellow for a
+  program that wants you, and `Esc dismiss` under the stack. Up to
+  three stack, newest on top; a newer notice from a pane replaces its
+  toast. A toast stays until you press **Esc** (every toast goes in
+  one press, and that Esc never reaches the pane: Claude Code, say,
+  won't be interrupted by it), go to its pane, or click it, which goes
+  to its pane. Esc keeps its usual meaning in Ply's own modes and
+  overlays (copy mode, help, the palette, a question, a pending ⌘p /
+  ⌘g group); with no toast up it goes to the pane as ever.
+  `toast = 8` makes them go after 8 seconds instead; `toast = "off"`
+  draws none. A window narrower than 30 columns or shorter than 6
+  rows draws none.
+- **Desktop banners.** With Ply's window in the background, the notice
+  is a desktop banner instead, and waits as a toast for when you come
+  back (timed toasts count their seconds from then). On macOS the
+  banners are Plyterm's own: the first one asks for permission, and
+  they are switched in System Settings › Notifications › Plyterm (a
+  window started outside Plyterm.app, or refused permission, falls
+  back to `osascript`, which macOS files under Script Editor). Clicking
+  a banner goes to its pane. On Linux it is `notify-send`, when
+  installed. `desktop = false` turns off only the banners.
+- **Going back.** **⌘g n** (`last notice` in the palette) goes to the
+  pane of the newest notice this window showed, its toast up or not;
+  pressed again within a few seconds, to the one before, back through
+  the last ten.
 
 Where they come from:
 
@@ -890,12 +912,16 @@ Where they come from:
 
 ```toml
 [notify]
-enabled = true       # marks and desktop notices; `notify off` in the palette
-min_seconds = 10     # a finished command goes to the desktop from this long
+enabled = true       # marks, toasts and banners; `notify off` in the palette
+toast = "stay"       # a notice stays in the window until Esc; a number is
+                     # seconds (toast = 8); "off" for none
+min_seconds = 10     # a finished command is reported from this long
 quiet_seconds = 5    # busy, then this long silent: finished (0: off)
-desktop = true       # false: marks only
-sound = false        # the notification plays the system sound
+desktop = true       # a banner while Ply is in the background
+sound = false        # the banner plays the system sound
 ```
+
+To go back to toasts that time out, one line: `toast = 8`.
 
 `notify on` / `notify off` in the palette switches it and saves it to
 `config.toml`. Every window and plyd follow an edit within seconds.

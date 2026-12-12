@@ -960,6 +960,25 @@ extends = "ply"
         }
     }
 
+    /// ⌘g n goes to the last notice's pane in both presets (zellij
+    /// inherits `go`), the hint row calls it "last notice", and the
+    /// help lists it.
+    #[test]
+    fn cmd_g_n_goes_to_the_last_notice() {
+        let normal = Action::Mode("normal".into());
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            assert_eq!(
+                km.lookup(Some("go"), &c("n")),
+                Some(&[Action::LastNotice, normal.clone()][..]),
+                "{preset}"
+            );
+            assert!(has(&hint(&km, Some("go")), "n", "last notice"), "{preset}");
+        }
+        let km = Keymap::preset("ply");
+        assert!(go_row(&km, "n", "go to the last notice's pane"));
+    }
+
     /// The help's `go` group has a row `key  label`.
     fn go_row(km: &Keymap, key: &str, label: &str) -> bool {
         crate::help::build(km)

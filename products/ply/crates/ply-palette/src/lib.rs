@@ -218,6 +218,9 @@ pub enum Action {
     /// desktop notices, for what finishes where you aren't looking.
     /// Saved to config.toml (`[notify] enabled`).
     Notify(bool),
+    /// `last notice`: go to the pane of the newest notice this window
+    /// showed; again, the one before, back through the last few.
+    LastNotice,
     Nop,
     /// `restart` — explains what `restart now` does, and does nothing.
     Restart,
@@ -352,6 +355,7 @@ impl Action {
             FontSize(self::FontSize::Reset) => "font reset".into(),
             Notify(true) => "notices on".into(),
             Notify(false) => "notices off".into(),
+            LastNotice => "go to the last notice's pane".into(),
             Nop => "nothing".into(),
             Restart => "restart (explain)".into(),
             RestartNow => "restart plyterm and its shells".into(),
@@ -630,6 +634,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["notify", "on"] | ["notices", "on"] => Notify(true),
         ["notify", "off"] | ["notices", "off"] => Notify(false),
         ["notify" | "notices", ..] => return Err(ParseError::BadNotify),
+        ["last", "notice"] | ["notice"] | ["go", "notice"] => LastNotice,
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),
@@ -688,6 +693,7 @@ history               every pane's commands, newest first (Enter types one, ⇧E
 dirs                  directories by frecency (Enter cds the pane there)
 clear history         forget the command history (sessions are untouched)
 notify on|off         marks (✓ ✗ •) on tabs and sessions, and desktop notices, for what finishes where you aren't looking (saved)
+last notice           go to the pane of the newest notice; again for the one before
 diff [staged|<rev>|<a> <b>|<file.patch>]   open a diff viewer pane (delta / bat / less)
 files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
@@ -746,6 +752,8 @@ mod tests {
         assert_eq!(parse("notices off").unwrap(), Action::Notify(false));
         assert_eq!(parse("notify"), Err(ParseError::BadNotify));
         assert_eq!(parse("notify maybe"), Err(ParseError::BadNotify));
+        assert_eq!(parse("last notice").unwrap(), Action::LastNotice);
+        assert_eq!(parse("notice").unwrap(), Action::LastNotice);
     }
 
     #[test]

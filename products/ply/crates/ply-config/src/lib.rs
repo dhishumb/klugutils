@@ -49,6 +49,19 @@ pub struct Notify {
     pub desktop: bool,
     /// The desktop notice plays the system's notification sound.
     pub sound: bool,
+    /// The window's own toast for a notice, drawn top right over the
+    /// panes: it stays until Esc, goes after a number of seconds, or
+    /// isn't drawn.
+    pub toast: ToastMode,
+}
+
+impl Notify {
+    /// Does a notice go to a window at all: a desktop banner, a toast,
+    /// or both. The daemon sends `ServerMsg::Notice` only when one of
+    /// them will show it.
+    pub fn notices(&self) -> bool {
+        self.enabled && (self.desktop || self.toast != ToastMode::Off)
+    }
 }
 
 impl Default for Notify {
@@ -59,6 +72,37 @@ impl Default for Notify {
             quiet_seconds: 5,
             desktop: true,
             sound: false,
+            toast: ToastMode::Stay,
+        }
+    }
+}
+
+/// `[notify] toast`: how long the window's own toast for a notice stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastMode {
+    /// Until Esc, a click on it, a visit to its pane, or three newer
+    /// ones push it out (`toast = "stay"`).
+    #[default]
+    Stay,
+    /// As `Stay`, and also gone after this many seconds (`toast = 8`).
+    Seconds(u64),
+    /// No toasts (`toast = "off"`).
+    Off,
+}
+
+impl ToastMode {
+    /// The config value: `"stay"`, `"off"` (any case), or a number of
+    /// seconds. `None` for anything else, a number under 1 included,
+    /// which the loader warns about and treats as `Stay`.
+    pub fn parse(v: &toml::Value) -> Option<Self> {
+        match v {
+            toml::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "stay" => Some(ToastMode::Stay),
+                "off" => Some(ToastMode::Off),
+                _ => None,
+            },
+            toml::Value::Integer(n) if *n > 0 => Some(ToastMode::Seconds(*n as u64)),
+            _ => None,
         }
     }
 }
@@ -674,6 +718,7 @@ struct RawNotify {
     quiet_seconds: Option<u64>,
     desktop: Option<bool>,
     sound: Option<bool>,
+    toast: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -876,6 +921,13 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
         quiet_seconds: n.quiet_seconds.unwrap_or(cfg.notify.quiet_seconds),
         desktop: n.desktop.unwrap_or(cfg.notify.desktop),
         sound: n.sound.unwrap_or(cfg.notify.sound),
+        toast: match &n.toast {
+            None => cfg.notify.toast,
+            Some(t) => ToastMode::parse(t).unwrap_or_else(|| {
+                tracing::warn!(toast = %t, "unknown notify.toast; keeping stay");
+                ToastMode::default()
+            }),
+        },
     };
     if let Some(s) = raw.cursor.shape.as_deref() {
         match s.to_ascii_lowercase().as_str() {
@@ -1879,7 +1931,8 @@ preset = "zellij"
                 min_seconds: 10,
                 quiet_seconds: 5,
                 desktop: true,
-                sound: false
+                sound: false,
+                toast: ToastMode::Stay,
             }
         );
         let d = std::env::temp_dir().join(format!("ply-cfg-notify-{}", std::process::id()));
@@ -1906,8 +1959,44 @@ preset = "zellij"
         assert!(text.contains("# long ones"), "{text}");
         let n = load(&path).notify;
         assert_eq!((n.enabled, n.min_seconds, n.quiet_seconds), (false, 30, 0));
+        assert!(!n.notices(), "off is off, toasts too");
         save_notify_enabled(&path, true).unwrap();
         assert!(load(&path).notify.enabled);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `toast` is one key: "stay" (the default), a number of seconds, or
+    /// "off"; anything else is the default. Off with the desktop off
+    /// means no notice goes to a window at all.
+    #[test]
+    fn the_toast_setting_is_stay_a_number_or_off() {
+        let d = std::env::temp_dir().join(format!("ply-cfg-toast-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.toml");
+        let toast = |line: &str| {
+            std::fs::write(&path, format!("[notify]\n{line}\n")).unwrap();
+            load(&path).notify.toast
+        };
+        assert_eq!(toast(""), ToastMode::Stay);
+        assert_eq!(toast("toast = \"stay\""), ToastMode::Stay);
+        assert_eq!(toast("toast = \"Off\""), ToastMode::Off);
+        assert_eq!(toast("toast = 8"), ToastMode::Seconds(8));
+        for bad in [
+            "toast = 0",
+            "toast = -3",
+            "toast = \"later\"",
+            "toast = true",
+        ] {
+            assert_eq!(toast(bad), ToastMode::Stay, "{bad}");
+        }
+        let mut n = Notify::default();
+        assert!(n.notices());
+        n.desktop = false;
+        assert!(n.notices(), "toasts still want them");
+        n.toast = ToastMode::Off;
+        assert!(!n.notices());
+        n.desktop = true;
+        assert!(n.notices());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

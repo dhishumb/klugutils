@@ -1648,6 +1648,15 @@ preset = "ply"              # "zellij" for Ctrl+p/t/n/h/s/o/g modes
 [shell]
 integration = true           # zsh prompt marks + cwd via a ZDOTDIR shim
 
+# What finishes in a pane you aren't looking at. Uncomment to change.
+# [notify]
+# toast = "stay"        # a notice stays in the window until Esc; a number is seconds (toast = 8); "off" for none
+# quiet_seconds = 5     # a busy program this long silent is reported (0: off)
+# min_seconds = 10      # a command that ran this long is reported
+# desktop = true        # also a macOS / notify-send banner while Plyterm is in the background
+# sound = false         # the banner plays the notification sound
+# enabled = true        # false: no marks, toasts or banners (notify off)
+
 [ai]
 default = "ollama"
 
