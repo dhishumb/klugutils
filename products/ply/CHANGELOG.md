@@ -6,6 +6,13 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.26.1] — 2026-12-11
+
+### Fixed
+
+- **Homebrew's download display left the pane writing over old lines.** Homebrew 7 saves and restores autowrap around its progress frames (`CSI ? 7 s` … `CSI ? 7 r`, xterm's XTSAVE / XTRESTORE). Ply took the restore for DECSTBM: a scroll region from row 7 and the cursor sent to the top-left, so everything after it (brew's own lines, sudo's `Password:`) was written from the top of the pane over what was there, and the region stayed. Both are now what they are: the listed DEC private modes are saved, and restored through the same path as `h` / `l`; a reattaching window gets the saved values too. A pane already affected is cleared by `reset` or `printf '\033[r'`.
+- **Other marked control sequences no longer run as their unmarked twin.** `CSI ? … m` was applied as colours and bold, `CSI ? … S` scrolled, `CSI $ r` reset the scroll region, `CSI SP @` / `SP A` inserted characters and moved the cursor, `CSI # P` deleted characters, and `CSI ? c` / `< c` answered as device attributes. They are ignored now. `CSI ! p` (soft reset) is implemented, and `CSI = c` answers as xterm does.
+
 ## [3.26.0] — 2026-12-11
 
 ### Added

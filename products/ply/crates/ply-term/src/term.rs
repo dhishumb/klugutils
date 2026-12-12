@@ -77,6 +77,10 @@ struct State {
     cursor: CursorState,
     saved_cursor: CursorState,
     mode: TermMode,
+    /// XTSAVE slots (`CSI ? Pm s`): DEC private mode number -> its value
+    /// when saved, for XTRESTORE (`CSI ? Pm r`) to put back. One slot per
+    /// mode, as in xterm. Ordered so a dump replays them deterministically.
+    saved_dec_modes: std::collections::BTreeMap<u16, bool>,
     /// Kitty keyboard protocol flag stacks (`CSI > flags u` pushes,
     /// `CSI < n u` pops). The spec keeps one stack per screen so an app
     /// that enables the protocol on the alt screen and crashes doesn't
@@ -1184,6 +1188,7 @@ impl Term {
                 cursor: CursorState::default(),
                 saved_cursor: CursorState::default(),
                 mode: TermMode::defaults(),
+                saved_dec_modes: std::collections::BTreeMap::new(),
                 kitty_kbd_main: Vec::new(),
                 kitty_kbd_alt: Vec::new(),
                 sync: None,
@@ -1307,6 +1312,20 @@ impl Term {
         let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
         // Reset everything, hide the cursor while we paint.
         out.extend_from_slice(b"\x1bc\x1b[?25l");
+        // XTSAVE slots, first, while the receiving screen is still blank:
+        // set each mode to its saved value, save it, put it back to what
+        // RIS (and the hidden cursor) left. A program that saved a mode
+        // before the attach restores it after, in the window as here.
+        // Done per mode, so mouse levels (exclusive) don't disturb each
+        // other; a saved alt screen flips a still-empty screen and back.
+        let painting = TermMode::defaults() | TermMode::CURSOR_HIDDEN;
+        for (&n, &v) in &st.saved_dec_modes {
+            let back = dec_mode_in(painting, n).unwrap_or(false);
+            let hl = |on: bool| if on { 'h' } else { 'l' };
+            out.extend_from_slice(
+                format!("\x1b[?{n}{}\x1b[?{n}s\x1b[?{n}{}", hl(v), hl(back)).as_bytes(),
+            );
+        }
         let on_alt = st.mode.contains(TermMode::ALT_SCREEN);
         let mut sgr = SgrState::default();
         self.dump_primary(&mut out, &mut sgr, DUMP_MAX_HISTORY_ROWS);
@@ -1834,6 +1853,19 @@ impl Term {
                 st.scroll_bottom + 1,
                 if full { " (full screen)" } else { "" }
             ),
+        );
+        put(
+            "saved DEC modes (XTSAVE)",
+            if st.saved_dec_modes.is_empty() {
+                "none".into()
+            } else {
+                let v: Vec<String> = st
+                    .saved_dec_modes
+                    .iter()
+                    .map(|(n, on)| format!("{n} {}", on_off(*on)))
+                    .collect();
+                v.join(", ")
+            },
         );
         // OSC 133: the newest prompt start on the screen, if any.
         let prompt_row = if on_alt {
@@ -3223,31 +3255,9 @@ impl State {
             .and_then(|s| s.first().copied())
             .unwrap_or(0);
         let pm: u8 = if private {
-            let flag = match ps {
-                1 => Some(TermMode::APPLICATION_CURSOR),
-                7 => Some(TermMode::AUTOWRAP),
-                9 => Some(TermMode::MOUSE_X10),
-                25 => Some(TermMode::CURSOR_HIDDEN), // inverted below
-                1000 => Some(TermMode::MOUSE_CLICK),
-                1002 => Some(TermMode::MOUSE_BUTTON),
-                1003 => Some(TermMode::MOUSE_MOTION),
-                1004 => Some(TermMode::FOCUS_REPORT),
-                1006 => Some(TermMode::MOUSE_SGR),
-                47 | 1047 | 1049 => Some(TermMode::ALT_SCREEN),
-                2004 => Some(TermMode::BRACKETED_PASTE),
-                _ => None,
-            };
-            match flag {
-                Some(f) => {
-                    let mut set = self.mode.contains(f);
-                    if ps == 25 {
-                        set = !set;
-                    }
-                    if set { 1 } else { 2 }
-                }
-                // 2026 is supported; a query can only ever be answered
-                // while no update is held, so it always reads "reset".
-                None if ps == 2026 => 2,
+            match self.dec_mode_value(ps) {
+                Some(true) => 1,
+                Some(false) => 2,
                 None => 0,
             }
         } else {
@@ -3258,12 +3268,95 @@ impl State {
             .extend_from_slice(format!("\x1b[{q}{ps};{pm}$y").as_bytes());
     }
 
+    /// Whether DEC private mode `n` is set, as `CSI ? n h` / `l` would
+    /// have left it; `None` for a mode `set_dec_mode` doesn't implement.
+    /// What DECRQM reports and what XTSAVE saves.
+    fn dec_mode_value(&self, n: u16) -> Option<bool> {
+        dec_mode_in(self.mode, n)
+    }
+
+    /// XTSAVE — `CSI ? Pm s`: remember the value of each listed DEC
+    /// private mode. Homebrew's download progress brackets its frames
+    /// with `CSI ? 7 s` … `CSI ? 7 r`; taken as DECSC and DECSTBM before,
+    /// the restore set a scroll region from row 7 and homed the cursor,
+    /// and everything printed after it overwrote the top of the screen.
+    fn xtsave(&mut self, params: &Params) {
+        for p in params.iter() {
+            let n = p.first().copied().unwrap_or(0);
+            if let Some(v) = self.dec_mode_value(n) {
+                self.saved_dec_modes.insert(n, v);
+            }
+        }
+    }
+
+    /// XTRESTORE — `CSI ? Pm r`: put each listed mode back to its saved
+    /// value, through `set_dec_mode` so every side effect (alt screen,
+    /// mouse levels) is exactly what `CSI ? n h` / `l` does. A mode never
+    /// saved is left as it is. The slot is kept, as xterm keeps it.
+    fn xtrestore(&mut self, params: &Params) {
+        for p in params.iter() {
+            let n = p.first().copied().unwrap_or(0);
+            if let Some(&v) = self.saved_dec_modes.get(&n) {
+                self.set_dec_mode(n, v);
+            }
+        }
+    }
+
+    /// DECSTR — `CSI ! p`, soft reset, as xterm does it: modes back to
+    /// their initial values (cursor shown, normal cursor keys and keypad,
+    /// origin mode off, autowrap on), the scroll region back to the full
+    /// screen, G0 to ASCII, SGR off and the DECSC slot back to home with
+    /// default attributes. The cursor stays where it is, and the screen,
+    /// mouse modes and alt screen are untouched (those are RIS's).
+    /// `tput reset` sends it (terminfo `rs2`).
+    fn soft_reset(&mut self) {
+        self.mode.remove(
+            TermMode::CURSOR_HIDDEN
+                | TermMode::APPLICATION_CURSOR
+                | TermMode::APPLICATION_KEYPAD
+                | TermMode::ORIGIN,
+        );
+        self.mode.insert(TermMode::AUTOWRAP);
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows.saturating_sub(1);
+        self.g0_charset = Charset::Ascii;
+        // SGR 0's reset; an OSC 8 link is not SGR and stays.
+        self.cursor.fg = Color::Default;
+        self.cursor.bg = Color::Default;
+        self.cursor.ul = Color::Default;
+        self.cursor.flags = Flags::empty();
+        self.saved_cursor = CursorState::default();
+    }
+
     fn restore_cursor(&mut self) {
         // DECSC saves xterm's wrap flag with the position, and DECRC
         // brings it back.
         self.cursor = self.saved_cursor;
         self.clamp_keep_wrap();
     }
+}
+
+/// Whether DEC private mode `n` reads as set in `mode`; `None` for a
+/// mode `set_dec_mode` doesn't implement.
+fn dec_mode_in(mode: TermMode, n: u16) -> Option<bool> {
+    let flag = match n {
+        1 => TermMode::APPLICATION_CURSOR,
+        7 => TermMode::AUTOWRAP,
+        9 => TermMode::MOUSE_X10,
+        25 => return Some(!mode.contains(TermMode::CURSOR_HIDDEN)),
+        1000 => TermMode::MOUSE_CLICK,
+        1002 => TermMode::MOUSE_BUTTON,
+        1003 => TermMode::MOUSE_MOTION,
+        1004 => TermMode::FOCUS_REPORT,
+        1006 => TermMode::MOUSE_SGR,
+        47 | 1047 | 1049 => TermMode::ALT_SCREEN,
+        2004 => TermMode::BRACKETED_PASTE,
+        // 2026 is supported, but a sequence is only ever parsed while no
+        // update is held, so it always reads "reset".
+        2026 => return Some(false),
+        _ => return None,
+    };
+    Some(mode.contains(flag))
 }
 
 fn named_from_offset(o: u16) -> NamedColor {
@@ -3485,46 +3578,97 @@ impl Perform for State {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        // DECSCUSR: CSI Ps SP q  (the space is in `intermediates`).
-        if action == 'q' && intermediates.first() == Some(&b' ') {
-            let p = params
-                .iter()
-                .next()
-                .and_then(|s| s.first().copied())
-                .unwrap_or(0);
-            self.cursor_style = if p == 0 {
-                self.default_cursor_style
-            } else {
-                CursorStyle::from_decscusr(p)
-            };
-            return;
-        }
-        // XTVERSION: CSI > q. Ask the terminal to identify itself.
-        // yazi (and recent kitten / chafa builds) sends this as a
-        // *secondary* check after env-sniffing — if the response
-        // doesn't say `ghostty`/`kitty`/etc, it concludes "no inline
-        // graphics" no matter what the env vars say. The response
-        // payload format is `DCS > | <name> <version> ST`, where DCS
-        // = ESC P and ST = ESC \. We claim to be `ghostty` for the
-        // same reason `TERM_PROGRAM` does — feature-parity with their
-        // Kitty graphics implementation, no kitten-specific extras.
-        if action == 'q' && intermediates.first() == Some(&b'>') {
-            let resp = concat!("\x1bP>|ghostty ", env!("CARGO_PKG_VERSION"), "\x1b\\",);
-            self.pending_response.extend_from_slice(resp.as_bytes());
-            return;
-        }
-        // DECRQM: the `$` intermediate with final `p`.
-        if action == 'p' && intermediates.contains(&b'$') {
-            self.report_mode(params, intermediates.first() == Some(&b'?'));
-            return;
-        }
-        // Private-marker sequences (`>` `<` `=`, and `?` + `u`). DA2
-        // (`CSI > c`) and the `?`-prefixed h/l/n arms stay in the main
-        // match below because they predate this router.
-        if let Some(&lead) = intermediates.first() {
-            let private = matches!(lead, b'>' | b'<' | b'=') && !matches!(action, 'c' | 'q');
-            if private || (lead == b'?' && action == 'u') {
+        // vte hands over the private marker (`<` `=` `>` `?`, only ever
+        // first) and the true intermediates (0x20..=0x2f: ` ` `!` `"`
+        // `$` `'` `*` …) in one slice. A marked or intermediate-carrying
+        // sequence is a different control from its bare final byte, so
+        // only the combinations named here may reach the bare handlers;
+        // everything else is ignored. Falling through used to run
+        // `CSI ? 7 r` (XTRESTORE) as DECSTBM, `CSI ? 4 m` (XTQMODKEYS)
+        // as SGR, `CSI ? S` (XTSMGRAPHICS) as a scroll, `CSI $ r`
+        // (DECCARA) as DECSTBM, `CSI # P` (XTPUSHCOLORS) as DCH and
+        // `CSI SP u` / `CSI SP @` / `CSI SP A` as DECRC / ICH / CUU.
+        let (marker, inter) = match intermediates.split_first() {
+            Some((&m @ (b'<' | b'=' | b'>' | b'?'), rest)) => (Some(m), rest),
+            _ => (None, intermediates),
+        };
+        match (marker, inter, action) {
+            // The bare sequences, and the `?` forms the main match below
+            // reads `intermediate_q` for: DECSET/DECRST, DECDSR, and
+            // DECSED/DECSEL (selective erase; nothing here sets DECSCA,
+            // so no cell is protected and they erase like ED/EL).
+            (None, [], _) | (Some(b'?'), [], 'h' | 'l' | 'n' | 'J' | 'K') => {}
+            // DECSCUSR: `CSI Ps SP q`.
+            (None, b" ", 'q') => {
+                let p = params
+                    .iter()
+                    .next()
+                    .and_then(|s| s.first().copied())
+                    .unwrap_or(0);
+                self.cursor_style = if p == 0 {
+                    self.default_cursor_style
+                } else {
+                    CursorStyle::from_decscusr(p)
+                };
+                return;
+            }
+            // XTVERSION: CSI > q. Ask the terminal to identify itself.
+            // yazi (and recent kitten / chafa builds) sends this as a
+            // *secondary* check after env-sniffing — if the response
+            // doesn't say `ghostty`/`kitty`/etc, it concludes "no inline
+            // graphics" no matter what the env vars say. The response
+            // payload format is `DCS > | <name> <version> ST`, where DCS
+            // = ESC P and ST = ESC \. We claim to be `ghostty` for the
+            // same reason `TERM_PROGRAM` does — feature-parity with their
+            // Kitty graphics implementation, no kitten-specific extras.
+            (Some(b'>'), [], 'q') => {
+                let resp = concat!("\x1bP>|ghostty ", env!("CARGO_PKG_VERSION"), "\x1b\\",);
+                self.pending_response.extend_from_slice(resp.as_bytes());
+                return;
+            }
+            // DECRQM: `CSI ? Ps $ p` (DEC private) or `CSI Ps $ p` (ANSI).
+            (None | Some(b'?'), b"$", 'p') => {
+                self.report_mode(params, marker.is_some());
+                return;
+            }
+            (None, b"!", 'p') => {
+                self.soft_reset();
+                return;
+            }
+            (Some(b'?'), [], 's') => {
+                self.xtsave(params);
+                return;
+            }
+            (Some(b'?'), [], 'r') => {
+                self.xtrestore(params);
+                // A restored 1049 moves the cursor like `CSI ? 1049 l`.
+                self.clamp_keep_wrap();
+                return;
+            }
+            // DA2: terminal type 0 (VT100), firmware version 276 (matches
+            // xterm), zero ROM cartridge.
+            (Some(b'>'), [], 'c') => {
+                self.pending_response.extend_from_slice(b"\x1b[>0;276;0c");
+                return;
+            }
+            // DA3 (tertiary): DECRPTUI with xterm's all-zero unit id.
+            // Answered with DA1 before, which a program waiting for a DCS
+            // reply misreads.
+            (Some(b'='), [], 'c') => {
+                self.pending_response
+                    .extend_from_slice(b"\x1bP!|00000000\x1b\\");
+                return;
+            }
+            (Some(lead @ (b'>' | b'<' | b'=')), [], _) | (Some(lead @ b'?'), [], 'u') => {
                 self.csi_private(lead, params, action);
+                return;
+            }
+            _ => {
+                tracing::debug!(
+                    action = %action,
+                    intermediates = ?intermediates,
+                    "unhandled CSI"
+                );
                 return;
             }
         }
@@ -3537,7 +3681,7 @@ impl Perform for State {
                 .filter(|v| *v != 0)
                 .unwrap_or(default)
         };
-        let intermediate_q = intermediates.first() == Some(&b'?');
+        let intermediate_q = marker == Some(b'?');
 
         match action {
             'A' => self.cursor_up(arg(0, 1)),
@@ -3620,18 +3764,11 @@ impl Perform for State {
                 self.cursor.col = 0;
             }
             'c' => {
-                // Device Attributes. `CSI c` / `CSI 0 c` => DA1 primary;
-                // `CSI > c` / `CSI > 0 c` => DA2 secondary. Programs like bat,
-                // less, nvim hang waiting on these — answer like xterm.
-                if intermediates.first() == Some(&b'>') {
-                    // DA2: terminal type 0 (VT100), firmware version 276
-                    // (matches xterm), zero ROM cartridge.
-                    self.pending_response.extend_from_slice(b"\x1b[>0;276;0c");
-                } else {
-                    // DA1: claim VT220 (62) with sixel (4), selective erase (6),
-                    // ANSI color (22). Programs use this to enable colour, etc.
-                    self.pending_response.extend_from_slice(b"\x1b[?62;4;6;22c");
-                }
+                // DA1 (`CSI c` / `CSI 0 c`): claim VT220 (62) with sixel
+                // (4), selective erase (6), ANSI color (22). Programs like
+                // bat, less, nvim hang waiting on it and use it to enable
+                // colour.
+                self.pending_response.extend_from_slice(b"\x1b[?62;4;6;22c");
             }
             'n' => {
                 // Device Status Report.
@@ -3748,6 +3885,10 @@ impl Perform for State {
                 self.cursor = CursorState::default();
                 self.saved_cursor = CursorState::default();
                 self.mode = TermMode::defaults();
+                // XTSAVE slots go too: every dump starts with RIS and then
+                // re-saves the slots it carries, so a resynced replica
+                // must not keep slots the daemon's term no longer has.
+                self.saved_dec_modes.clear();
                 self.saved_primary = None;
                 self.saved_primary_cursor = None;
                 self.g0_charset = Charset::Ascii;
@@ -3949,6 +4090,10 @@ impl Perform for State {
 #[cfg(test)]
 #[path = "term_xterm_tests.rs"]
 mod xterm_tests;
+
+#[cfg(test)]
+#[path = "term_marked_csi_tests.rs"]
+mod marked_csi_tests;
 
 #[cfg(test)]
 mod tests {
