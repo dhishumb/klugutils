@@ -118,6 +118,18 @@ pub fn display_doc(name: &str) -> String {
     }
 }
 
+/// The grid title's pointer, for a saved document, to the full commented
+/// default (a saved text is never rewritten, so it may list fewer keys):
+/// an overlay holds `config`'s keys.
+fn defaults_hint(name: &str) -> String {
+    match name {
+        doc::KEYMAPS | doc::DEBUG | doc::RULES => {
+            format!(" | every key: kludge config export --defaults {name}")
+        }
+        _ => " | every key: kludge config export --defaults".to_string(),
+    }
+}
+
 fn build_tree(overlays: &[String], profiles: &[String]) -> Vec<Node> {
     let mut t = vec![Node::Header("Config", 0)];
     t.extend(doc::FIXED.iter().map(|d| Node::Doc(d.to_string())));
@@ -1417,7 +1429,9 @@ impl SettingsTab {
             if l.dirty {
                 title.push_str(" [+]");
             }
-            if !l.stored {
+            if l.stored {
+                title.push_str(&defaults_hint(&l.name));
+            } else {
                 title.push_str(" (built-in default)");
             }
         } else {

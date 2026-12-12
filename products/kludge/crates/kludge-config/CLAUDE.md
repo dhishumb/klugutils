@@ -41,6 +41,24 @@ what `kludge config edit` starts from. `kludge init` (in `kludge-core`) reuses i
 mutates so the init wizard's output keeps all the inline docs +
 `[[agents]]` examples intact.
 
+**Every accepted key is in it**, live or as a commented line with its
+default and a few words; keys that parse but nothing reads sit under
+(or carry) "accepted, currently no effect". A saved document is never
+rewritten for this: `kludge config export --defaults [doc]` (kludge-core
+`config_cmd::defaults_text`) prints the built-in text whatever is saved.
+`template_tests.rs` holds it there: `every_accepted_key_is_in_default_toml`
+serializes a sample `Config` (the default plus struct literals with no
+`..Default::default()` for the `Option` / map / `[[...]]` parts, so a new
+field fails to compile until it is in the sample) and walks it to dotted
+paths, then scans the template (one leading `#` stripped, `[x]` / `[[x]]`
+headers tracked, `[[x]]` as `x[]`); `default_toml_lists_no_unknown_key` is
+the reverse; `default_toml_parses_to_the_default_config` (agents and
+routes compared by name / count). A prose line in the template must not
+start with `word =` - the scanner reads it as a key. A live empty header
+for a table whose container default differs from its own `Default`
+(`[coder.ship]`: `llm_derive_timeout_ms` 8000 vs 0) would change the
+parsed default - keep such headers commented.
+
 If you refactor `DEFAULT_TOML` lines that `init.rs::render_config`
 keys off (`backend    = "ollama"`, `model      = "nomic-embed-text"`,
 `# [profile]` block), update the anchor-line test in
@@ -301,8 +319,13 @@ no-op.
   `toml::from_str::<Config>` accepts it through `#[serde(alias =
   "env")]`. Not to be confused with `[profile]` (the config-overlay
   selector, below the "overlay" name in the UI).
-- `[network]` — proxy / ca_bundle / extra_headers shared across
-  every HTTP-style call (overridable per embedder / per agent).
+- `[network]` — proxy / ca_bundle / timeout_ms / extra_headers for the
+  CLI's HTTP calls: `kludge fetch-models` (with `[router.embeddings.
+  network]` laid over it), `kludge models`, `kludge slm`'s embedder. The
+  server's embedder reads only `[router.embeddings.network]`; agents read
+  neither (`AgentConfig` has no network field).
+- `[policy.roles.<role>]` — `RoleBinding { agent, model, confirm }`;
+  parsed, read by nothing (marked so in `DEFAULT_TOML`).
 
 ## Reload
 

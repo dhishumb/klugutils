@@ -20,13 +20,13 @@ pub struct Config {
     /// (or `$KLUDGE_PROFILE` is set) the named file under `profile.dir` is
     /// deep-merged on top of the base config at load time.
     pub profile: ProfileConfig,
-    /// Default network knobs (proxy, ca_bundle, extra_headers, timeout).
-    /// Per-agent / per-embedder `[network]` blocks override these.
+    /// Network knobs (proxy, ca_bundle, extra_headers, timeout) for the
+    /// CLI's HTTP calls (`fetch-models`, `models`, `slm`);
+    /// `[router.embeddings.network]` overrides them. Agents read neither
+    /// (`AgentConfig` has no `network`).
     pub network: NetworkConfig,
-    /// Cost-aware routing policy: which agent + model fills each role.
-    /// Top-level role bindings here override the per-agent default model
-    /// (i.e. `[policy.roles.review] agent = "claude" model = "opus"`
-    /// wins over `agents.claude.default_model`).
+    /// `[policy.roles.<role>]` bindings. Accepted, read by nothing yet
+    /// (`DEFAULT_TOML` says so).
     pub policy: PolicyConfig,
     pub chat: ChatConfig,
     pub router: RouterConfig,
@@ -1830,10 +1830,10 @@ impl ProfileConfig {
 
 fn expand_tilde(raw: &str) -> PathBuf {
     let p = raw.trim();
-    if let Some(rest) = p.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(p)
 }
@@ -2038,10 +2038,15 @@ impl Default for CoderIterationConfig {
 /// used by `kludge init` as the base it mutates). Exposed
 /// publicly so the init wizard can reuse the commented template
 /// instead of inventing a parallel one.
-pub const DEFAULT_TOML: &str = r##"# kludge config - see docs/AGENTS.md for details.
+pub const DEFAULT_TOML: &str = r##"# kludge config - every key kludge accepts, each with its default and a
+# few words; a commented line shows a default (or an example) without
+# setting it. docs/guides/config.md explains each table.
 # Stored in kludge's database as the `config` document: edit it with
 # `kludge config edit`, or `kludge config export` / `import`. Reload at
-# runtime with !reload.
+# runtime with !reload. A saved document is never rewritten for a new
+# release: `kludge config export --defaults` prints this full list
+# whatever you saved. Keys marked "accepted, currently no effect" parse
+# (older documents still load) but nothing reads them today.
 
 # Config overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
 # kludge deep-merges the `profile:<active>` document (the Settings tab
@@ -2054,23 +2059,38 @@ pub const DEFAULT_TOML: &str = r##"# kludge config - see docs/AGENTS.md for deta
 # active = "work"           # -> the profile:work document
 # dir    = ""               # set to read <dir>/<name>.toml files instead
 
-# Default HTTP plumbing shared by every embedder / agent that hits a
-# remote endpoint. Per-embedder / per-agent [network] blocks override
-# these. Empty fields fall back to env vars (HTTPS_PROXY,
-# SSL_CERT_FILE). Header values may interpolate `${VAR}` against the
-# process env.
+# HTTP plumbing (proxy, extra CA roots, timeout, headers) for the calls
+# kludge's CLI makes: `kludge fetch-models` (downloads, with
+# [router.embeddings.network] on top), `kludge models` (model discovery)
+# and `kludge slm`'s embedder. The server's embedder reads only
+# [router.embeddings.network]; the agents read neither, and there is no
+# per-agent [network] table. Empty fields fall back to env vars
+# (HTTPS_PROXY / HTTP_PROXY, SSL_CERT_FILE). Header values may
+# interpolate `${VAR}` against the process env. Defaults: all empty, 0.
 #
 # [network]
-# proxy      = "http://proxy.corp:8080"
-# ca_bundle  = "/etc/ssl/certs/corp-ca.pem"
-# timeout_ms = 30000
-# extra_headers = { "X-User-Email" = "${USER_EMAIL}" }
+# proxy      = "http://proxy.corp:8080"      # "" = HTTPS_PROXY / HTTP_PROXY
+# ca_bundle  = "/etc/ssl/certs/corp-ca.pem"  # "" = SSL_CERT_FILE / system roots
+# timeout_ms = 30000                         # per request; 0 = the backend's own
+# extra_headers = { "X-User-Email" = "${USER_EMAIL}" }  # added to every request
+
+# Role bindings - accepted, currently no effect: nothing routes by them
+# yet (the Git tab and the router pick agents by their `roles` lists).
+# Each would pin the agent (an [[agents]] name), the model on it (empty =
+# the agent's own) and an optional confirm for one role tag.
+#
+# [policy.roles.review]
+# agent   = "claude"
+# model   = "opus"
+# confirm = true
 
 [chat]
 default_routing  = "auto"     # "auto" | "broadcast" | "<agent name>"
+# Attach the tab in front's context (its `chat_context`) to every turn.
 attach_active_tab = true
-max_tokens       = 4096
-plan_temperature = 0.2
+# Accepted, currently no effect (nothing reads them):
+# max_tokens       = 4096
+# plan_temperature = 0.2
 # broadcast picks a winner from N parallel responses:
 #   "first-good" - accept first plan whose confidence >= broadcast_threshold
 #   "vote"       - wait for all, score them, pick highest
@@ -2083,6 +2103,12 @@ broadcast_threshold = 0.5
 # leave room for the question and the answer in an 8k-token window.
 rag_top_k         = 3
 rag_budget_tokens = 2000
+# Recency blended into the chunks' order: score = (1 - w) * relevance +
+# w * recency, w = `rag_recency_weight` (0..1; 0 = relevance only); a
+# file's recency halves every `rag_recency_half_life_days` since it
+# changed (0 = no recency boost).
+rag_recency_weight         = 0.25
+rag_recency_half_life_days = 14.0
 # `!design <question>` packs the code graph around the question (decision
 # notes, definitions, repo layouts, code) cheapest-first to
 # `design_budget_tokens`, shows the counts and sends on `y`;
@@ -2119,7 +2145,8 @@ fallback = "ollama"           # local 8B catches anything the rules miss
 #                     (Azure APIM / OpenAI / Voyage / vLLM). Configure
 #                     [router.embeddings.openai_compat] below.
 #   "bundled"       - In-process ONNX via fastembed. Needs the model
-#                     files under ~/.kludge/models/<model>/ (run
+#                     files under <model_dir>/<model>/ (default
+#                     ~/.klugutils/data/kludge/models; run
 #                     `kludge fetch-models` to download them). Compile
 #                     with --features bundled-embeddings (default-on).
 #   "disabled"      - Vector search off. Embed calls return an error;
@@ -2138,16 +2165,29 @@ top_k      = 1
 idle_unload_minutes = 5
 threads             = 4
 
+# The embedder's own HTTP plumbing (the ollama and openai_compat
+# backends, and `kludge fetch-models`' download), laid over the top-level
+# [network]: a non-empty field here wins, headers are merged. Same keys,
+# same defaults (empty, 0).
+#
+# [router.embeddings.network]
+# proxy         = ""
+# ca_bundle     = ""
+# timeout_ms    = 0
+# extra_headers = {}
+
 # OpenAI-compatible embedder. Used when backend = "openai_compat".
 # Works for Azure APIM (set deployment + api_version), OpenAI, Voyage,
 # and self-hosted vLLM. Auth: pick api_key_env (preferred) or api_key.
+# Defaults: every field empty except auth_header = "bearer".
 #
 # [router.embeddings.openai_compat]
 # endpoint    = "https://apim.corp.example.com/openai"
 # auth_header = "api_key"            # "bearer" (default) or "api_key" (Azure)
-# api_key_env = "AZURE_GW_KEY"
-# api_version = "2024-10-21"         # Azure only
-# deployment  = "text-embedding-3-small-prod"
+# api_key_env = "AZURE_GW_KEY"       # the env var holding the key
+# api_key     = ""                   # a literal key, used when api_key_env is unset; keep it out of shared configs
+# api_version = "2024-10-21"         # Azure only: ?api-version=
+# deployment  = "text-embedding-3-small-prod"  # Azure: <endpoint>/deployments/<this>/embeddings
 
 # Bundled-ONNX embedder. Used when backend = "bundled". The model files
 # live under <model_dir>/<model>/ - set `model` above to the dir name
@@ -2157,9 +2197,9 @@ threads             = 4
 # drop the files in manually.
 #
 # [router.embeddings.bundled]
-# model_dir     = "~/.kludge/models"  # or set $KLUDGE_MODELS_DIR
+# model_dir     = ""                   # "" = $KLUDGE_MODELS_DIR, else ~/.klugutils/data/kludge/models
 # sha256        = ""                   # optional: model.onnx's, checked on load
-# auto_fetch    = true                 # read by nothing (older documents)
+# auto_fetch    = true                 # accepted, currently no effect: nothing downloads by itself
 # release_repo  = "dhishumb/kludge"
 # release_tag   = "models-v1"          # pin per release
 # release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"
@@ -2169,7 +2209,9 @@ threads             = 4
 # default-on). Nothing loads until the first local turn, and the model is
 # dropped again after `idle_unload_minutes` without one (0 = keep it).
 # `kludge fetch-models --llm` downloads it into
-# ~/.kludge/models/llm/<model>/model.gguf; `path` names a GGUF directly
+# <models>/llm/<model>/model.gguf (<models>: [router.embeddings.bundled]
+# model_dir, by default ~/.klugutils/data/kludge/models); `path` names a
+# GGUF directly
 # instead. With no file there (or both empty) a local agent answers
 # "local: no model (kludge fetch-models --llm)" and the next holder of
 # the role drafts. The defaults name the trained model of the models-v3
@@ -2271,6 +2313,47 @@ kind    = "echo"
 roles   = ["debug"]
 weight  = 0.1
 
+# Every key an [[agents]] entry takes, with its default (an example
+# where there is none); only `name` is required. `[[agents.models]]` is
+# a catalogue of models the agent serves (default: none - `model` is used
+# as written): `!<agent> <id or alias> <prompt>` picks one, and a
+# multiplier over `[agents.policy] max_multiplier` is refused. The block
+# uncommented as a whole is a valid entry.
+#
+# [[agents]]
+# name          = "example"          # unique; what !<name>, routes and roles name
+# kind          = "echo"             # "acp" | "ollama" | "local" | "echo" (| "azure-oauth" in a build with it)
+# command       = []                 # acp: the argv to spawn, e.g. ["claude-code-acp"]
+# roles         = []                 # tags the rules / roles route by: "chat", "help", "commit", "pr_comment", ...
+# weight        = 1.0                # higher first among agents holding the same role; scales the embeddings router's score
+# description   = ""                 # what the embeddings router matches a prompt against, with the name and roles
+# endpoint      = "http://localhost:11434"  # ollama only (unset = this)
+# model         = "llama3.1:8b"      # ollama: the tag (required); local: a dir under <models>/llm/ or a .gguf path
+# timeout_ms    = 0                  # per turn; on expiry the prompt goes to [router] fallback; 0 = none
+# system_prompt = "Be brief."        # prepended to every turn (unset = none)
+# env           = { RUST_LOG = "info" }  # extra env for the spawned child, as written (default {})
+# help          = "full"             # a help-role agent's key reference: "full" | "retrieved" | "search"
+#                                    # (unset: "search" for kind = "local", "full" for the rest)
+# second_look       = 3              # local only: re-ask a refused help turn over the best N sections; 0 = off
+# second_look_guard = true           # local only: keep that answer only if its keys are in those sections
+# second_look_mode  = "force"        # local only: "force" | "insist" | "ask" (see [router.local] above)
+# default_model  = "opus"            # accepted, currently no effect (`kludge models` prints it); unset = `model`
+# fallback_model = "sonnet"          # accepted, currently no effect (`kludge models` prints it); unset = none
+# shim           = "my-shim"         # accepted, currently no effect; unset = none
+#
+# [[agents.models]]
+# id         = "opus"
+# multiplier = 1.0                   # cost units: 0 = free, 1 = standard, >1 premium
+# tier       = "standard"            # a label `kludge models` shows
+# aliases    = []                    # other names !<agent> <alias> accepts
+# confirm    = false                 # accepted, currently no effect (`kludge models` shows it)
+#
+# [agents.policy]
+# max_multiplier     = 0.0           # refuse a picked model above this multiplier; 0 = no cap
+# prefer_free        = false         # accepted, currently no effect
+# warn_above         = 0.0           # accepted, currently no effect
+# daily_budget_units = 0.0           # accepted, currently no effect
+
 # Commit messages and PR comments on the local model, the frontier for
 # large changes: list the `kind = "local"` agent FIRST on `commit` /
 # `pr_comment` and the frontier SECOND. The Git tab tries the holders in
@@ -2369,7 +2452,8 @@ weight  = 0.1
 # Coder layer - `!agent` decompose -> generate -> apply -> test -> review.
 # See docs/guides/coder.md for the full walkthrough.
 [coder]
-enabled    = true
+# Accepted, currently no effect (`!agent` runs either way):
+# enabled    = true
 # Index a project (a folder with .git / .kludge / .hg / .svn) the first
 # time the Editor opens a file in it; a file outside any project is never
 # indexed. `!index` and `kludge kg index` work either way.
@@ -2383,9 +2467,9 @@ step_top_k = 3
 # cheapest-first to these estimated-token budgets (0 = no cap).
 plan_budget_tokens = 2500
 step_budget_tokens = 1500
-# `multihop_retrieval` is still read and ignored since 5.0: every search
-# is hybrid (vectors + full text + the symbols a query names), which
-# covers what the second hop did.
+# Accepted, currently no effect: every search is hybrid (vectors + full
+# text + the symbols a query names), which covers what the second hop did.
+# multihop_retrieval = true
 
 [coder.roles]
 # Each role falls back to the chat default if unset.
@@ -2408,6 +2492,8 @@ exclude = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
 # Directory-tree lines in the `!agent` planner prompt (0 = no cap): a
 # big repo's whole tree would fill an 8k-token window on its own.
 max_dir_map_lines = 150
+# Directory-tree lines `!tree` prints in the chat (0 = no cap).
+max_dir_map_chat_lines = 1000
 # Roots `!index --all` covers besides the ones already indexed:
 # roots = ["~/src/api", "~/src/web"]
 roots = []
@@ -2422,12 +2508,30 @@ watch_git = true
 #   pyproject.toml  -> ["pytest"]
 #   go.mod          -> ["go", "test", "./..."]
 command    = []
-timeout_ms = 120000
+# Accepted, currently no effect (nothing times the test run out):
+# timeout_ms = 120000
 
 [coder.iteration]
-max_steps_total      = 12
-max_retries_per_step = 3
-fail_open            = true
+max_steps_total      = 12    # cap on the plan's steps
+max_retries_per_step = 3     # retries of a step whose tests fail
+fail_open            = true  # go on past a step that used up its retries
+
+# `!ship` and the Git tab's ship pipeline (its test / format / pre-commit
+# steps). `test` / `format` / `pre_commit` replace the command kludge
+# derives for that step (unset = derived from the repo; [] skips the
+# format / pre-commit step, and for `test` is the same as unset);
+# `draft_agent` drafts the commit message and PR text (unset = the chat's
+# default agent).
+#
+# [coder.ship]
+# test        = ["cargo", "test"]
+# format      = ["cargo", "fmt"]
+# pre_commit  = []
+# draft_agent = "claude"
+# mode                  = "fast"     # accepted, currently no effect
+# llm_derive_profile    = false      # accepted, currently no effect
+# llm_derive_timeout_ms = 8000       # accepted, currently no effect
+# prompt_template       = ""         # accepted, currently no effect
 
 # Git tab - lazygit-style browser. Each entry is either a repo itself
 # (if it has a `.git`) or a container whose subtree is walked up to 4
@@ -2593,8 +2697,8 @@ security_context = ""
 # Cloud tab - Valkey / S3 / DynamoDB / Vault / Lambda, with the active profile's
 # credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
 # CLOUD_LOGIN_CMD, a credential-process command; VALKEY_URL for Valkey;
-# `kludge cloud check` tests a profile). Read-only unless
-# allow_writes = true; every put / delete asks y/n even then.
+# `kludge cloud check` tests a profile). Read-only unless `allow_writes`
+# is true; every put / delete asks y/n even then.
 [cloud]
 allow_writes = false
 # The Valkey view's `?` searches the values of at most this many of the
@@ -2700,7 +2804,7 @@ tab_bar = false
 markdown_viewer = "mdx"
 # Once a day the server runs `git ls-remote --tags` against the checkout
 # you installed from (recorded by scripts/install.sh in
-# ~/.kludge/install.json) and, when a newer vX.Y.Z tag exists, shows the
+# ~/.klugutils/data/kludge/install.json) and, when a newer vX.Y.Z tag exists, shows the
 # upgrade command on the status row until dismissed (palette: "Dismiss
 # update notice"). No network: nothing is shown. `kludge --check-update`
 # asks now. false: never asks.
@@ -4181,3 +4285,6 @@ mod tests {
         assert_eq!(ex.chat.help_docs[0].name, "plyterm");
     }
 }
+
+#[cfg(test)]
+mod template_tests;

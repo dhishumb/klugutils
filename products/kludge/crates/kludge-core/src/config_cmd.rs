@@ -66,6 +66,15 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         print_help();
         return Ok(());
     }
+    // `export --defaults` reads no store: the built-in text only.
+    if sub == Some("export")
+        && let Some(text) = defaults_text(&args[1..])
+    {
+        let mut out = std::io::stdout().lock();
+        out.write_all(text?.as_bytes())?;
+        out.flush()?;
+        return Ok(());
+    }
     let cli = open_store()?;
     match (sub, &args[1..]) {
         (Some("list"), []) => {
@@ -273,6 +282,32 @@ pub(crate) fn export_text(store: &ConfigStore, name: &str) -> color_eyre::Result
     }
 }
 
+/// `config export --defaults [doc]` (the flag anywhere after `export`):
+/// the document's built-in commented default - every key it accepts -
+/// whatever is saved or overridden. `None`: no `--defaults` in `rest`.
+/// An overlay has no defaults of its own (its keys are `config`'s).
+pub(crate) fn defaults_text(rest: &[String]) -> Option<color_eyre::Result<&'static str>> {
+    if !rest.iter().any(|a| a == "--defaults") {
+        return None;
+    }
+    let names: Vec<&str> = rest
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--defaults")
+        .collect();
+    Some(match names.as_slice() {
+        [] => Ok(config_hub::default_text(doc::CONFIG)),
+        [name] if doc::FIXED.contains(name) => Ok(config_hub::default_text(name)),
+        [name] if is_valid_doc(name) => Err(eyre!(
+            "`{name}` is an overlay: it has no defaults of its own - its keys are config's (kludge config export --defaults)"
+        )),
+        [name] => Err(eyre!(
+            "unknown config document `{name}` (expected config, keymaps, debug or rules)"
+        )),
+        _ => Err(eyre!("usage: kludge config export --defaults [doc]")),
+    })
+}
+
 /// `config export` as the server loads the document (`config_hub`'s
 /// order): with an override file set for it (`$KLUDGE_CONFIG_PATH` /
 /// `$KLUDGE_DEBUG_CONFIG` / `$KLUDGE_RULES_PATH` in `ov`), that file's
@@ -395,7 +430,10 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "export",
         "kludge config export [doc]\n\
-         Print a document (default: config) as TOML.",
+         kludge config export --defaults [doc]\n\
+         Print a document (default: config) as TOML. --defaults prints its\n\
+         built-in commented default instead - every key, its default and a\n\
+         few words - whatever is saved.",
     ),
     (
         "import",
@@ -429,6 +467,7 @@ fn print_help() {
          USAGE:\n  \
              kludge config list                  Documents, last saved, size, history depth.\n  \
              kludge config export [doc]          Print a document (default: config).\n  \
+             kludge config export --defaults [doc]\n                                      Its built-in commented default: every\n                                      key with its default, whatever is saved.\n  \
              kludge config import <doc> <file>   Validate and save a file (`-` = stdin).\n  \
              kludge config edit [doc]            The Settings tab (server running), else\n                                      $VISUAL / $EDITOR; validate, save.\n  \
              kludge config bundle export <file|-> [--http]\n                                      Every document, overlay and profile\n                                      (secrets included!) in one TOML file;\n                                      --http adds the HTTP collections.\n  \
@@ -469,6 +508,51 @@ mod tests {
     fn store(tag: &str) -> (ConfigStore, std::path::PathBuf) {
         let (kv, dir) = crate::config_hub::tests::temp_store(tag);
         (ConfigStore::new(kv), dir)
+    }
+
+    /// `export --defaults [doc]`: the built-in commented default, whatever
+    /// is saved; the flag anywhere; an overlay, an unknown document or two
+    /// names refused; no `--defaults` is the plain export.
+    #[test]
+    fn export_defaults_prints_the_built_in_text_whatever_is_saved() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (s, dir) = store("cli-export-defaults");
+        let mine = "# mine\n[editor]\ntab_width = 4\n";
+        import_text(&s, "config", mine).unwrap();
+        assert_eq!(
+            export_text(&s, "config").unwrap(),
+            mine,
+            "export is the saved text"
+        );
+        for a in [
+            &["--defaults"][..],
+            &["--defaults", "config"],
+            &["config", "--defaults"],
+        ] {
+            assert_eq!(
+                defaults_text(&args(a)).unwrap().unwrap(),
+                kludge_config::DEFAULT_TOML,
+                "{a:?}"
+            );
+        }
+        for doc in ["keymaps", "debug", "rules"] {
+            assert_eq!(
+                defaults_text(&args(&["--defaults", doc])).unwrap().unwrap(),
+                config_hub::default_text(doc)
+            );
+        }
+        let err = |a: &[&str]| defaults_text(&args(a)).unwrap().unwrap_err().to_string();
+        assert!(err(&["--defaults", "profile:work"]).contains("is an overlay"));
+        assert!(err(&["--defaults", "bogus"]).contains("unknown config document `bogus`"));
+        assert!(err(&["--defaults", "config", "keymaps"]).starts_with("usage:"));
+        assert!(defaults_text(&args(&["config"])).is_none());
+        assert!(defaults_text(&[]).is_none());
+        let usage = VERBS.iter().find(|(v, _)| *v == "export").unwrap().1;
+        assert!(
+            usage.contains("kludge config export --defaults [doc]"),
+            "{usage}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Plan test 7 (config half): export / import round-trip a document,

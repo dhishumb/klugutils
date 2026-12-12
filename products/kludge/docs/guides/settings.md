@@ -14,7 +14,9 @@ The tree lists **Config** (`config`, `keymaps`, `debug`, `rules`),
 **Overlays** (shown as `overlay:<name>`) and **Profiles**; the profile
 this terminal uses is marked `*`. A document you never saved shows its
 built-in default and is titled `(built-in default)`; saving makes it a
-row. `j` and `k` move, `l`, `Enter` or `Right` opens the selection in
+row. A saved one is never rewritten when a release adds keys, so its
+title points at `kludge config export --defaults`, which prints every
+key with its default. `j` and `k` move, `l`, `Enter` or `Right` opens the selection in
 the grid, and opening another one with unsaved edits asks first.
 
 ## Change a setting in the grid
@@ -117,6 +119,7 @@ configured" screen lands here. See [profiles.md](profiles.md).
 kludge config edit                       # the tab, or $VISUAL / $EDITOR with no server
 kludge config list                       # documents, last saved, size
 kludge config export [doc]               # one document's text
+kludge config export --defaults [doc]    # its built-in text: every key, its default
 kludge config import <doc> <file|->      # validated, then saved
 kludge config bundle export setup.toml   # everything, one file
 ```

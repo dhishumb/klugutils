@@ -6,6 +6,20 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.17.0] — 2026-12-11
+
+Upgrading: `./klug update` installs it, then `kludge server restart`.
+No storage or protocol change. A saved config document is not rewritten.
+
+### Added
+
+- **`kludge config export --defaults [keymaps|debug|rules]`** prints the full commented default for a document whatever is saved. `kludge config export` shows your own text once you have saved one, so the complete list of options was out of reach from then on. The Settings tab's title for a saved document names the command.
+
+### Changed
+
+- **The commented default config lists every key Kludge accepts.** 39 were missing (`[[agents]]` and its models and policy, `[coder.ship]`, `[policy.roles]`, `[router.embeddings.network]`, the chat recency weights and others). A test now fails when a key the config structs accept is not in the template.
+- Keys that are accepted and currently do nothing are marked "accepted, currently no effect" instead of being described as working (`chat.max_tokens`, `chat.plan_temperature`, `coder.test.timeout_ms`, `[policy.roles]`, several `coder.ship` and agent policy keys). The per-agent `[network]` claim, the pointer to `docs/AGENTS.md` and the `~/.kludge` paths in the template and `docs/guides/config.md` are corrected.
+
 ## [8.16.0] — 2026-12-11
 
 Upgrading: `./klug update` installs it, then `kludge server restart`.

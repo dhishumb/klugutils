@@ -30,6 +30,7 @@ hand.
 kludge config list                   # documents, last saved (UTC), size, history depth
 kludge config edit [doc]             # the Settings tab (server running), else $VISUAL / $EDITOR on a copy
 kludge config export [doc] > f.toml  # default doc: config
+kludge config export --defaults [doc]  # the built-in text: every key, its default, a few words
 kludge config import <doc> f.toml    # `-` reads stdin
 ```
 
@@ -118,6 +119,15 @@ fresh store is empty, and `kludge config export` / `edit` start from
 the built-in text), so a later release's new defaults reach every
 document you never saved.
 
+**Every key, whatever you saved.** The built-in `config` text lists
+every key kludge accepts, each with its default and a few words, live or
+commented; keys that parse but do nothing yet are marked "accepted,
+currently no effect". A saved document is never rewritten when a
+release adds keys, so `kludge config export` shows only what you saved;
+`kludge config export --defaults [doc]` always prints the full built-in
+text of `config`, `keymaps`, `debug` or `rules` (an overlay's keys are
+`config`'s), and the Settings tab's title says so over a saved document.
+
 **What applies live on `!reload`:** the chat's agents, router and
 coder config; `[ui]` overlay background and `tab_bar`; keymaps; `[editor]`
 leader, which-key delay, line numbers, fold gutter and decorations (editor
@@ -177,8 +187,8 @@ work.toml` (or `kludge init` with a profile name).
 | -------------------- | ------ | -------------- | ------------------------------------------------------- |
 | `default_routing`    | string | `"auto"`       | `"auto"` · `"broadcast"` · `"<agent name>"`             |
 | `attach_active_tab`  | bool   | `true`         | Attach the active tab's `ChatContext` to each prompt    |
-| `max_tokens`         | int    | `4096`         | Suggested ceiling for agent replies (advisory)          |
-| `plan_temperature`   | float  | `0.2`          | Suggested temperature when extracting plans (advisory)  |
+| `max_tokens`         | int    | `4096`         | Accepted, currently no effect                           |
+| `plan_temperature`   | float  | `0.2`          | Accepted, currently no effect                           |
 | `broadcast_strategy` | string | `"first-good"` | `"first-good"` · `"vote"` · `"none"`                    |
 | `broadcast_threshold`| float  | `0.5`          | Minimum plan confidence for first-good                  |
 | `rag_top_k`          | int    | `3`            | Code-index hits attached to a `help` agent's turn (0 = no RAG) |
@@ -189,9 +199,6 @@ work.toml` (or `kludge init` with a profile name).
 | `why_explain_budget_tokens` | int | `2000`    | Cap on `!why --explain`'s pack |
 | `design_agent`       | string | `""`           | The agent `!design` asks; empty = routed like any turn |
 | `[[chat.help_docs]]` | tables | none           | Other tools' docs a `help = "retrieved"` agent also answers from ([local-model.md](local-model.md)) |
-
-`max_tokens` and `plan_temperature` are forwarded to the agent shim
-when the protocol supports them; they're intentionally generic.
 
 `rag_top_k` and `rag_budget_tokens` are sized for an 8k-token agent
 window: three item-shaped chunks and room for the question and the
@@ -223,7 +230,8 @@ search, notes and the `?` modal's related keys all use it.
 `"bearer"` or `"api_key"`, `api_key_env`, `api_key`, `api_version`,
 `deployment`) configures the OpenAI-compatible backend, and
 `[router.embeddings.bundled]` (`model_dir`, default `$KLUDGE_MODELS_DIR`
-else `~/.kludge/models`) the bundled one. A `[router.embeddings.network]`
+else `~/.klugutils/data/kludge/models`) the bundled one; its `auto_fetch`
+is accepted, currently no effect (nothing downloads by itself). A `[router.embeddings.network]`
 block overrides `[network]` for the embedder.
 
 The `bundled` model is never loaded at startup. The first call that needs
@@ -342,8 +350,9 @@ fallback when the router can't decide. Samples are in [agents.md](agents.md).
 | `command`       | array    | `[]`       | Argv for `kind = "acp"`. First entry is the binary           |
 | `endpoint`      | string?  | Ollama's   | `ollama` only: the server URL (`http://localhost:11434`)     |
 | `model`         | string?  | (none)     | `ollama`: the model tag (required). `local`: a model directory name or `.gguf` path overriding `[router.local]` |
-| `models`, `default_model`, `fallback_model` | table / strings | none | Catalogue of models the agent serves (`id`, `multiplier`, `tier`, `aliases`, `confirm`) and which to use by default or as fallback |
-| `policy`        | table    | none       | `max_multiplier`, `prefer_free`, `warn_above`, `daily_budget_units` cost caps |
+| `models`        | tables   | none       | `[[agents.models]]`: the models the agent serves (`id`, `multiplier`, `tier`, `aliases`, `confirm`); `!<agent> <id or alias> <prompt>` picks one. `tier` and `confirm` are only shown by `kludge models` |
+| `default_model`, `fallback_model` | string? | none | Accepted, currently no effect (`kludge models` prints them; no turn uses them) |
+| `policy`        | table    | none       | `[agents.policy]`: `max_multiplier` refuses a picked model above it (`0.0` = no cap); `prefer_free`, `warn_above`, `daily_budget_units` are accepted, currently no effect |
 | `help`          | string?  | by kind    | How a `help`-role agent gets the key reference: `"full"`, `"retrieved"`, `"search"` (the default for `local`) |
 | `second_look`, `second_look_guard`, `second_look_mode` | | `3`, `true`, `"force"` | `local` only; see [local-model.md](local-model.md) |
 | `roles`         | array    | `[]`       | Free-form tags used by the rule + role tiebreakers           |
@@ -352,7 +361,7 @@ fallback when the router can't decide. Samples are in [agents.md](agents.md).
 | `system_prompt` | string?  | (none)     | Prepended to every outgoing prompt                           |
 | `timeout_ms`    | int      | `0`        | Per-turn timeout in ms; 0 disables. On expiry: cancel + try `router.fallback` once |
 | `env`           | table    | `{}`       | Extra env vars for the spawned child, passed exactly as written (no `${VAR}` expansion) |
-| `shim`          | string?  | (none)     | Reserved for per-agent ACP shims                             |
+| `shim`          | string?  | (none)     | Accepted, currently no effect                                |
 
 ### Built-in `echo`
 
@@ -424,7 +433,7 @@ test runner, iteration limits). See the [coder guide](coder.md) for usage.
 
 | Setting | Type   | Default | Effect                                                |
 | -------------- | ------ | ------- | ----------------------------------------------------- |
-| `enabled`      | bool   | `true`  | Master gate for `!agent` / `!index` / `!search`       |
+| `enabled`      | bool   | `true`  | Accepted, currently no effect                         |
 | `auto_index`   | bool   | `true`  | The Editor indexes a project (a folder with `.git` / `.kludge` / `.hg` / `.svn`) the first time it opens a file in it; a file outside any project is never indexed. `!index` / `kludge kg index` work either way |
 | `top_k`        | int    | `6`     | Retrieval count for the decomposer and `!search`      |
 | `step_top_k`   | int    | `3`     | Focused retrieval per step                            |
@@ -473,7 +482,7 @@ Auto-detected from project markers when `command` is empty:
 | Setting | Type    | Default | Effect                                          |
 | ------------- | ------- | ------- | ----------------------------------------------- |
 | `command`     | array   | `[]`    | Override the auto-detected command              |
-| `timeout_ms`  | int     | `120000`| Hard cutoff for the test run                    |
+| `timeout_ms`  | int     | `120000`| Accepted, currently no effect (nothing times the run out) |
 
 ### `[coder.ship]`
 
@@ -710,8 +719,10 @@ the `env/profiles` table. See [profiles.md](profiles.md).
 
 ## `[network]`
 
-Proxy and TLS for the HTTP calls agents and the embedder make; an agent's
-or embedder's own `network` block overrides it.
+Proxy and TLS for the HTTP calls the CLI makes: `kludge fetch-models`,
+`kludge models` and `kludge slm`'s embedder. `[router.embeddings.network]`
+(the same keys) is laid over it, and is what the server's embedder reads;
+the agents read neither, and there is no per-agent `network` table.
 
 | Setting | Type | Default | Effect |
 | --- | --- | --- | --- |
@@ -722,9 +733,8 @@ or embedder's own `network` block overrides it.
 
 ## `[policy]`
 
-`[policy.roles.<role>]` pins both the agent and the model for a role:
-`agent`, `model` and an optional `confirm`. It wins over an agent's own
-default model.
+`[policy.roles.<role>]` (`agent`, `model`, an optional `confirm`) is
+accepted, currently no effect: nothing routes by it yet.
 
 ```toml
 [policy.roles.review]

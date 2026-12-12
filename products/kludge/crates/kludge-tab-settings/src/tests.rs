@@ -439,6 +439,29 @@ fn a_never_saved_document_shows_its_default_and_saves_nothing_until_edited() {
     assert_eq!(f.store.load(doc::CONFIG).unwrap(), None);
 }
 
+/// A saved document may list fewer keys than the built-in default (a save
+/// is never rewritten), so its title points at the full list.
+#[test]
+fn a_saved_document_points_at_the_full_default() {
+    let mut f = fx(Some(DOC));
+    let s = screen(&mut f.tab);
+    assert!(
+        s.contains("every key: kludge config export --defaults "),
+        "{s}"
+    );
+    assert!(!s.contains("(built-in default)"), "{s}");
+    assert_eq!(
+        defaults_hint(doc::KEYMAPS),
+        " | every key: kludge config export --defaults keymaps"
+    );
+    assert_eq!(
+        defaults_hint("profile:work"),
+        " | every key: kludge config export --defaults"
+    );
+    let mut g = fx(None);
+    assert!(!screen(&mut g.tab).contains("every key:"));
+}
+
 #[test]
 fn the_tree_opens_documents_and_environments() {
     let kv: KvHandle = Arc::new(MemKv::default());
