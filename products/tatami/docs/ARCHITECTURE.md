@@ -148,7 +148,12 @@ tatamid (all of the above)    tatami (protocol, config)
   so every rule is tested with string actions and a fake clock.
 - **config**: `config.toml` and the presets (`keymaps/tatami.toml` is
   embedded); builds `Keymap<Action>` once. A bad binding is a warning
-  and is skipped; a TOML error keeps the config already loaded.
+  and is skipped; a TOML error keeps the config already loaded. The
+  template (`config.toml` in the crate) names every key the parser
+  accepts, tested against the structs' serde fields and `[keys]`'s
+  match arms; tatamid and the installer keep it, under a header, as
+  `config.example.toml` beside the user's file, which is never
+  rewritten for it.
 - **state**: the `state.json` schema, atomic save/load, profile and
   desk paths and the window matcher. Knows files, not trees.
 - **core**: tree, layout, workspace model, parking, the `Platform`

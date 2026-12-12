@@ -1,10 +1,14 @@
-# tatami configuration — ~/.config/tatami/config.toml
+# tatami configuration — ~/.klugutils/data/tatami/config/config.toml
 #
-# Every line here is the built-in default, so the file changes nothing
-# until you edit it. Delete what you don't care about; a missing field
-# falls back to its default. Saved changes are picked up at once (the
-# daemon watches the file); a mistake is logged and the previous config
-# stays in force. `tatami reload-config` reloads by hand.
+# Every option tatami reads is in this file: a live line is the built-in
+# default, so the file changes nothing until you edit it; a line behind
+# `#` is an example whose live form would change something. Delete what
+# you don't care about; a missing field falls back to its default. Saved
+# changes are picked up at once (the daemon watches the file); a mistake
+# is logged and the previous config stays in force. `tatami reload-config`
+# reloads by hand. Tatami never rewrites this file on its own: the
+# current template, every option of the version installed, is kept in
+# config.example.toml beside it.
 
 [general]
 which_key_delay_ms = 300     # hold Alt alone this long and the key sheet opens (0: at once)
@@ -71,7 +75,9 @@ one_window_each = "laptop"
 # into it, and it stays (no spread splits it); move it to any monitor
 # (alt+w then an arrow). `tatami rule add <app>` adds one; [[rules]] win.
 app_workspaces = []
-# Shared model only, AeroSpace's syntax: pin a workspace to a monitor.
+# Shared model only, AeroSpace's syntax: pin a workspace to a monitor
+# ("main", "secondary", a number from the left, or part of its name; the
+# first one present wins).
 # [workspaces.monitor-force-assignment]
 # "1" = "main"
 # "6" = ["secondary", "DELL"]
@@ -96,26 +102,30 @@ refresh_ms = 1000            # and runs it again this often while the sheet is o
 # Rules are checked in order, yours before app_workspaces and the
 # built-in ones (System Settings, Calculator, Archive Utility, Installer,
 # Digital Color Meter and any browser's "Picture in Picture" window
-# float). Match on app (a plain name, as in app_workspaces), app_id (the
-# bundle id on macOS, `tatami list-apps`; the WM_CLASS class on Linux,
-# `xprop WM_CLASS`), app_name_regex or title_regex; then float = true,
-# workspace = "<name>" or ignore = true (leave the window entirely alone).
-# A workspace rule sends every new window of the app to the workspace of
-# that name, quietly (you stay where you are; follow = true takes you
-# there); the first such window makes the workspace when none has the
-# name. `tatami rule add|list|remove` edits these for you.
+# float). A rule needs at least one matcher and one effect; every matcher
+# it has must match. A workspace rule sends every new window of the app
+# to the workspace of that name, quietly; the first such window makes
+# the workspace when none has the name. `tatami rule add|list|remove`
+# edits these for you. A regex here is a case-insensitive substring that
+# ^ and $ can anchor (no other regex syntax). Every key a rule takes:
 # [[rules]]
-# app = "chrome"                   # or app_id = "com.google.Chrome" (Linux: "Google-chrome")
-# workspace = "web"
-# follow = true
-#
-# [[rules]]
-# title_regex = "^Picture in Picture$"
-# float = true
+# app = "chrome"                   # matcher: a plain app name (or its id), as in app_workspaces
+# app_id = "com.google.Chrome"     # matcher: the bundle id (`tatami list-apps`); Linux: the WM_CLASS class (`xprop WM_CLASS`), "Google-chrome"
+# app_name_regex = "^Google Chrome$"   # matcher: the app's name
+# title_regex = "^Picture in Picture$" # matcher: the window's title
+# workspace = "web"                # effect: new windows of the app go to this workspace
+# follow = true                    # with workspace: show it and focus the window (default false: you stay where you are)
+# float = true                     # effect: the window floats instead of tiling
+# ignore = true                    # effect: tatami leaves the window entirely alone
 
 [keys]
 preset = "tatami"            # `tatami keymap` prints it; copy to keymaps/<name>.toml beside this file to edit
-# Overrides, in the preset's own shape:
+# extends = "tatami"         # the same as preset (a keymap file's spelling); give one, not both
+passthrough = []             # modes whose unbound keys reach the app instead of being swallowed
+# Overrides, in the preset's own shape; a chord set to [] is unbound:
 # "alt+enter" = "exec-and-forget open -a Ghostty"
-# [keys.modes.resize]
+# "alt+f" = []
+# [keys.modes.resize]          # single keys inside a mode (a new name makes a new mode)
 # "x" = ["balance-sizes", "normal"]
+# [keys.modes."*"]             # keys bound into every mode
+# "q" = "normal"

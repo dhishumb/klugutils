@@ -42,7 +42,10 @@ What the installer does, in full mode:
   the Mac has it, else `tatami-codesign`, which the first run creates
   (macOS asks for your password once; [CODE_SIGNING.md](CODE_SIGNING.md));
   `TATAMI_SKIP_CODESIGN=1` skips;
-- writes `config.toml` if there isn't one (never touched afterwards);
+- writes `config.toml` if there isn't one (never touched afterwards),
+  and `config.example.toml` beside it, every option of the version
+  installed (rewritten when it differs, on every install and upgrade and
+  whenever tatamid starts);
   `tatami paths` prints where it and everything else is ([Where tatami
   keeps its files](#where-tatami-keeps-its-files));
 - installs a launchd agent so `tatamid` starts at login and is
@@ -216,7 +219,7 @@ few more are built in) or by `alt+t`; every other window is a tile.
 ## Keys
 
 Bindings come from a preset plus your overrides in
-`~/.config/tatami/config.toml`. `tatami keymap` prints the active preset
+`config.toml`. `tatami keymap` prints the active preset
 to copy and edit; `tatami keys` prints what is bound now, your changes
 applied (see [The key sheet](#the-key-sheet)).
 
@@ -1121,11 +1124,17 @@ tatami desk spread                # this monitor's tiles one per workspace (by a
 
 ## Configuration recipes
 
-`~/.config/tatami/config.toml`, hot-reloaded on save (also `alt+s r` or
-`tatami reload-config`). Every key is optional. `tatami config-template`
-prints the whole file with every option at its default and a comment
-each; the installer seeds a missing config with it and "Edit config…"
-writes it before opening the editor.
+`~/.klugutils/data/tatami/config/config.toml` (`tatami paths` prints
+it), hot-reloaded on save (also `alt+s r` or `tatami reload-config`).
+Every key is optional. `tatami config-template` prints the whole file
+with every option at its default and a comment each; the installer seeds
+a missing config with it and "Edit config…" writes it before opening the
+editor. Your `config.toml` is never rewritten after that, so an option a
+later version adds is not in it: `config.example.toml` beside it is the
+template of the version installed under a two-line header, rewritten by
+the installer and by tatamid at start whenever it differs (`tatami
+config-template --example` prints it). Copy lines from it; edits to it
+are lost.
 
 Change the gaps and the default layout:
 

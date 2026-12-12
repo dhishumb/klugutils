@@ -1,11 +1,15 @@
 //! tatami's configuration: `config.toml` and the keymap presets.
 //!
-//! `~/.config/tatami/config.toml` (or `$XDG_CONFIG_HOME/tatami/…`, or
-//! `$TATAMI_CONFIG`) is read once at start and on `reload-config`. A
+//! `~/.klugutils/data/tatami/config/config.toml` (or `$TATAMI_CONFIG`;
+//! [`config_path`]) is read once at start and on `reload-config`. A
 //! missing file is all defaults; a TOML error is a `ConfigError` naming
 //! the file, so the daemon can keep the config it already has. Keys are
 //! more forgiving still: a bad binding is a warning and is skipped, never
 //! a failed load.
+//!
+//! The user's file is never rewritten to keep it complete: every option,
+//! as this version knows them, is in `config.example.toml` beside it
+//! ([`write_example`]), never read.
 
 mod keys;
 pub mod legacy;
@@ -73,7 +77,21 @@ pub const WHICH_KEY_DELAY_MS: u64 = 300;
 /// The starter `config.toml`: every option at its default, commented. The
 /// installer seeds a missing config with it and `edit-config` writes it
 /// before opening the editor, so there is always something to edit.
+/// Every key the parser accepts is in it (tested).
 pub const CONFIG_TEMPLATE: &str = include_str!("../config.toml");
+
+/// The file beside `config.toml` that keeps [`CONFIG_EXAMPLE`].
+pub const EXAMPLE_FILE: &str = "config.example.toml";
+
+/// `config.example.toml`: the template under a header that says whose
+/// file it is. A config written by an older version lacks the options
+/// added since; this one always has them all.
+pub const CONFIG_EXAMPLE: &str = concat!(
+    "# config.example.toml: every option of this Tatami, rewritten by Tatami whenever its\n",
+    "# template changes. Edits here are lost: copy what you want into config.toml beside it.\n",
+    "\n",
+    include_str!("../config.toml")
+);
 
 impl Default for General {
     fn default() -> Self {
@@ -777,6 +795,61 @@ fn config_path_in(env: &dyn klug_paths::Env) -> PathBuf {
         .join("config.toml")
 }
 
+/// Where [`write_example`] puts the example for the config at `config`.
+pub fn example_path(config: &Path) -> PathBuf {
+    config
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .join(EXAMPLE_FILE)
+}
+
+/// Write [`CONFIG_EXAMPLE`] beside the config at `config` when the file
+/// there is missing or differs; `Ok(true)` when it wrote. The config
+/// itself is never opened for writing: an example path that is the config
+/// (`TATAMI_CONFIG` naming a `config.example.toml`, or a link to it) is
+/// refused. The write is a temporary file renamed over the old one, so a
+/// link at the example's path is replaced, not followed.
+pub fn write_example(config: &Path) -> std::io::Result<bool> {
+    let path = example_path(config);
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || matches!(
+                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                (Ok(x), Ok(y)) if x == y
+            )
+    };
+    if same(&path, config) {
+        return Err(std::io::Error::other(format!(
+            "{} is the config itself; not written",
+            path.display()
+        )));
+    }
+    if std::fs::read(&path).ok().as_deref() == Some(CONFIG_EXAMPLE.as_bytes()) {
+        return Ok(false);
+    }
+    let tmp = path.with_file_name(format!(".{EXAMPLE_FILE}.{}", std::process::id()));
+    let written = tatami_protocol::private::write(&tmp, CONFIG_EXAMPLE.as_bytes())
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| true)
+}
+
+/// [`write_example`], said in the log and otherwise ignored: an example
+/// that cannot be written costs nothing but the example.
+pub fn refresh_example(config: &Path) {
+    match write_example(config) {
+        Ok(true) => tracing::info!("wrote {}", example_path(config).display()),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(
+            "{}: {e}; the example config is not updated",
+            example_path(config).display()
+        ),
+    }
+}
+
 /// `keymaps/` beside `config.toml`, wherever that resolved to.
 pub fn keymaps_dir() -> PathBuf {
     config_path()
@@ -910,6 +983,302 @@ mod tests {
         let cfg = parse(CONFIG_TEMPLATE);
         assert_eq!(cfg, Config::default());
         assert!(cfg.warnings.is_empty());
+    }
+
+    /// The field names serde hands the deserializer for `T`, a
+    /// `#[derive(Deserialize)]` struct: what its parser accepts, so a field
+    /// added to the struct is in this list without anyone adding it.
+    fn fields_of<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+        #[derive(Debug)]
+        struct Stop;
+        impl std::fmt::Display for Stop {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("stop")
+            }
+        }
+        impl std::error::Error for Stop {}
+        impl serde::de::Error for Stop {
+            fn custom<M: std::fmt::Display>(_: M) -> Self {
+                Stop
+            }
+        }
+        struct Grab<'a>(&'a mut &'static [&'static str]);
+        impl<'de> serde::Deserializer<'de> for Grab<'_> {
+            type Error = Stop;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Stop> {
+                Err(Stop)
+            }
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Stop> {
+                *self.0 = fields;
+                Err(Stop)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+        let mut fields: &'static [&'static str] = &[];
+        let _ = T::deserialize(Grab(&mut fields));
+        assert!(
+            !fields.is_empty(),
+            "{} is not a serde struct",
+            std::any::type_name::<T>()
+        );
+        fields
+    }
+
+    /// The template's mentions: every `key = …` line, live or behind `#`,
+    /// as (section, key), and every table header, live or behind `#`.
+    fn template_mentions(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let is_key = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        let (mut keys, mut headers) = (Vec::new(), Vec::new());
+        let mut section = String::new();
+        for line in text.lines() {
+            let t = line.trim_start();
+            let t = t.strip_prefix('#').unwrap_or(t).trim_start();
+            if let Some(rest) = t.strip_prefix('[') {
+                // A header is `[a.b]` or `[[a]]` and nothing but a comment
+                // after it; prose that opens with a bracket is not.
+                let rest = rest.strip_prefix('[').unwrap_or(rest);
+                if let Some(end) = rest.find(']') {
+                    let name = &rest[..end];
+                    let after = rest[end..].trim_start_matches(']').trim_start();
+                    if !name.is_empty()
+                        && name.chars().all(|c| is_key(c) || ".\"*".contains(c))
+                        && (after.is_empty() || after.starts_with('#'))
+                    {
+                        section = name.to_string();
+                        headers.push(section.clone());
+                    }
+                }
+                continue;
+            }
+            let key: String = t.chars().take_while(|&c| is_key(c)).collect();
+            if !key.is_empty() && t[key.len()..].trim_start().starts_with('=') {
+                keys.push((section.clone(), key));
+            }
+        }
+        (keys, headers)
+    }
+
+    /// The words `[keys]` reads as options rather than chords: the string
+    /// patterns of `from_table`'s match arms in keys.rs, read from the
+    /// source so an arm added there is an option the template must name.
+    fn keys_table_words() -> Vec<String> {
+        let src = include_str!("keys.rs");
+        let body = &src[src.find("fn from_table(").expect("from_table in keys.rs")..];
+        let body = &body[body.find("match k.as_str() {").expect("its match")..];
+        let body = &body[..body.find("_ =>").expect("its catch-all arm")];
+        let mut words = Vec::new();
+        for line in body.lines() {
+            let Some((pat, _)) = line.split_once("=>") else {
+                continue;
+            };
+            let pat = pat.trim();
+            if !pat.starts_with('"') {
+                continue;
+            }
+            for alt in pat.split('|') {
+                words.push(alt.trim().trim_matches('"').to_string());
+            }
+        }
+        words
+    }
+
+    #[test]
+    fn every_key_the_parser_takes_is_in_the_template() {
+        // `[keys]` is read by hand (keys::from_table): its option words,
+        // checked against the parser's match arms. Everything else is a
+        // chord, which the template shows as commented examples.
+        let keys_words = ["extends", "preset", "passthrough", "modes"];
+        let mut arms = keys_table_words();
+        arms.sort();
+        let mut want: Vec<String> = keys_words.iter().map(|w| w.to_string()).collect();
+        want.sort();
+        assert_eq!(
+            arms, want,
+            "keys.rs from_table's match arms and this list disagree: add the new word here and to the template"
+        );
+        for w in keys_words {
+            let f = keys::parse_keymap_file(&format!("{w} = []\n")).unwrap();
+            assert!(f.direct.is_empty(), "`{w}` is read as a chord: {f:?}");
+        }
+
+        // Every section of Config, each with the keys its parser accepts.
+        let sections: Vec<(&str, &[&str])> = vec![
+            ("general", fields_of::<General>()),
+            ("gaps", fields_of::<Gaps>()),
+            ("layout", fields_of::<LayoutConfig>()),
+            ("workspaces", fields_of::<Workspaces>()),
+            ("restore", fields_of::<Restore>()),
+            ("desks", fields_of::<Desks>()),
+            ("profiles", fields_of::<Profiles>()),
+            ("info", fields_of::<Info>()),
+            ("rules", fields_of::<Rule>()),
+            ("keys", &keys_words),
+        ];
+        for top in fields_of::<Config>() {
+            assert!(
+                sections.iter().any(|(s, _)| s == top),
+                "Config has a section `{top}` this test does not know: add it, with its struct, to `sections`"
+            );
+        }
+
+        let (mentioned, headers) = template_mentions(CONFIG_TEMPLATE);
+        let mut missing = Vec::new();
+        for (section, fields) in &sections {
+            assert!(
+                headers.iter().any(|h| h == section),
+                "the template has no [{section}] (nor # [{section}])"
+            );
+            for key in *fields {
+                let dotted = format!("{section}.{key}");
+                let named = mentioned.iter().any(|(s, k)| s == section && k == key)
+                    || headers
+                        .iter()
+                        .any(|h| *h == dotted || h.starts_with(&format!("{dotted}.")));
+                if !named {
+                    missing.push(dotted);
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "accepted by the parser but not a line in config.toml (live, or behind # when a live line would change something): {missing:?}"
+        );
+
+        // `outer`'s sides (an untagged enum, not a struct) and the every-mode
+        // table are named by hand.
+        for side in ["top", "bottom", "left", "right"] {
+            let cfg = parse(&format!("[gaps]\nouter = {{ {side} = 1 }}\n"));
+            assert_ne!(cfg.gaps.outer, Outer::default(), "{side}");
+            assert!(
+                CONFIG_TEMPLATE.contains(&format!("{side} = 8")),
+                "outer's side `{side}` is not in the template"
+            );
+        }
+        assert!(
+            headers.iter().any(|h| h == "keys.modes.\"*\""),
+            "[keys.modes.\"*\"] is not in the template"
+        );
+    }
+
+    #[test]
+    fn the_example_file_is_the_template_and_only_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("example");
+        let config = dir.join("config.toml");
+        let example = dir.join(EXAMPLE_FILE);
+        let mine = "[gaps]\ninner = 3   # mine\n";
+        std::fs::write(&config, mine).unwrap();
+        let config_bytes = || std::fs::read(&config).unwrap();
+
+        // Missing: written, the template under its two-line header.
+        assert!(write_example(&config).unwrap());
+        let text = std::fs::read_to_string(&example).unwrap();
+        assert_eq!(text, CONFIG_EXAMPLE);
+        let (head, rest) = text.split_at(text.find("\n\n").unwrap() + 2);
+        assert_eq!(head.trim_end().lines().count(), 2, "{head}");
+        assert!(head.contains("rewritten by Tatami") && head.contains("config.toml"));
+        assert_eq!(rest, CONFIG_TEMPLATE);
+        assert_eq!(parse(&text), Config::default(), "the example parses too");
+        assert_eq!(
+            std::fs::metadata(&example).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Equal: untouched (not even rewritten with the same bytes).
+        let before = std::fs::metadata(&example).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!write_example(&config).unwrap());
+        assert_eq!(
+            std::fs::metadata(&example).unwrap().modified().unwrap(),
+            before
+        );
+
+        // Stale (an older version's, or edited): rewritten.
+        std::fs::write(&example, "# an older template\n[gaps]\ninner = 8\n").unwrap();
+        assert!(write_example(&config).unwrap());
+        assert_eq!(std::fs::read_to_string(&example).unwrap(), CONFIG_EXAMPLE);
+
+        // A link at the example's path is replaced, not written through.
+        let elsewhere = dir.join("elsewhere.toml");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::fs::remove_file(&example).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &example).unwrap();
+        assert!(write_example(&config).unwrap());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(&example).unwrap().is_symlink());
+        assert_eq!(config_bytes(), mine.as_bytes());
+
+        // A config that is the example's path, or a link to it: refused,
+        // and the file is untouched.
+        let odd = dir.join("odd");
+        std::fs::create_dir_all(&odd).unwrap();
+        let odd_config = odd.join(EXAMPLE_FILE);
+        std::fs::write(&odd_config, mine).unwrap();
+        assert!(write_example(&odd_config).is_err());
+        assert_eq!(std::fs::read(&odd_config).unwrap(), mine.as_bytes());
+        std::os::unix::fs::symlink(&odd_config, odd.join("config.toml")).unwrap();
+        assert!(
+            write_example(&odd.join("config.toml")).is_err(),
+            "config.toml a link to config.example.toml"
+        );
+        assert_eq!(std::fs::read(&odd_config).unwrap(), mine.as_bytes());
+
+        // An unwritable folder: an error from write_example, a log line from
+        // refresh_example, nothing else; no stray temporary file.
+        let ro = dir.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(ro.join("config.toml"), mine).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(write_example(&ro.join("config.toml")).is_err());
+        refresh_example(&ro.join("config.toml"));
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&ro)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["config.toml"]);
+        assert_eq!(
+            std::fs::read(ro.join("config.toml")).unwrap(),
+            mine.as_bytes()
+        );
+
+        // A config named with no folder (a bare TATAMI_CONFIG): beside it.
+        assert_eq!(
+            example_path(Path::new("t.toml")),
+            Path::new(".").join(EXAMPLE_FILE)
+        );
+        assert_eq!(config_bytes(), mine.as_bytes());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_installers_new_window_migration_ends_on_a_line_that_means_it() {
+        // install.sh's migrate_config moves the 2.0/2.1 starter line
+        // (`own-workspace`, the default of those days, unedited) to today's
+        // default. The line it writes must say that default and parse
+        // without the old starter's warning on every load after.
+        let script = include_str!("../../../scripts/install.sh");
+        let sed = script
+            .lines()
+            .find(|l| l.contains("s|^new_window = \"own-workspace\""))
+            .expect("migrate_config's new_window rewrite");
+        let replacement = sed.split('|').nth(2).expect("s|pattern|replacement|");
+        assert!(
+            replacement.starts_with("new_window = \"ask\""),
+            "{replacement}"
+        );
+        let cfg = parse(&format!("[workspaces]\n{replacement}\n"));
+        assert_eq!(cfg.workspaces.new_window, NewWindow::Ask, "{replacement}");
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
     }
 
     #[test]

@@ -160,7 +160,14 @@ edge), the pointer comes along, so the keys and the rule agree.
 
 ## Config
 
-`~/.config/tatami/config.toml` (hot-reloaded). Everything is optional:
+`~/.klugutils/data/tatami/config/config.toml` (`$TATAMI_CONFIG` overrides;
+`tatami paths` prints it), hot-reloaded. Everything is optional. The
+installer writes a starter with every option at its default and never
+touches it again; `config.example.toml` beside it is always the current
+list of every option, one line and a comment each (`tatami
+config-template --example` prints it), rewritten by the installer and by
+tatamid at start whenever it differs, so options added by an upgrade show
+up there, not in your file. A shortened sample:
 
 ```toml
 [general]
@@ -207,7 +214,7 @@ workspace = "web"              # every new window goes to web, quietly; the firs
 follow = true                  # and takes you there
 
 [keys]
-preset = "tatami"              # built-in, or ~/.config/tatami/keymaps/<name>.toml
+preset = "tatami"              # built-in, or keymaps/<name>.toml beside config.toml
 "alt+enter" = "exec-and-forget open -a Ghostty"
 [keys.modes.resize]
 "x" = ["balance-sizes", "normal"]

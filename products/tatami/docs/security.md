@@ -12,7 +12,7 @@ process, so a scanner's finding can be checked against it.
 |---|---|---|
 | `~/.local/state/tatami/` (`$TATAMI_STATE_DIR`, `$XDG_STATE_HOME/tatami`) | `state.json`, `desks/*.json`, `profiles/*.json`: the layout, with each window's bundle id and **title** (titles match windows back to their tiles after a restart) | dirs `0700`, files `0600` |
 | `~/.local/state/tatami/log/tatamid.log` | the daemon's log (launchd's stdout and stderr), the last hour only (warnings, errors and panics: the last day); the daemon cuts older lines on start and every 5 minutes | `0600` |
-| `~/.config/tatami/` (`$XDG_CONFIG_HOME/tatami`, `$TATAMI_CONFIG`) | `config.toml`, `keymaps/` | dirs `0700`, files `0600` |
+| `~/.config/tatami/` (`$XDG_CONFIG_HOME/tatami`, `$TATAMI_CONFIG`) | `config.toml`, `config.example.toml` (every option, rewritten by tatami), `keymaps/` | dirs `0700`, files `0600` |
 | `~/.tatami/run/` (`$XDG_RUNTIME_DIR/tatami`, `$TATAMI_SOCK`) | `sock` (the control socket), `swap-status`, the hot-swap manifest (a layout, for the one image it is handed to, then deleted) | dir `0700`, files `0600` |
 
 Since the move (`scripts/install.sh --migrate`, which ended with klugutils

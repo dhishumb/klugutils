@@ -35,10 +35,20 @@ fn main() -> ExitCode {
             print!("{}", paths());
             ExitCode::SUCCESS
         }
-        Some("config-template") => {
-            print!("{}", tatami_config::CONFIG_TEMPLATE);
-            ExitCode::SUCCESS
-        }
+        Some("config-template") => match args.get(1).map(String::as_str) {
+            None => {
+                print!("{}", tatami_config::CONFIG_TEMPLATE);
+                ExitCode::SUCCESS
+            }
+            // What the installer writes to config.example.toml.
+            Some("--example") => {
+                print!("{}", tatami_config::CONFIG_EXAMPLE);
+                ExitCode::SUCCESS
+            }
+            Some(other) => fail(&format!(
+                "config-template: unknown argument `{other}` (only --example)"
+            )),
+        },
         Some("keymap") => keymap(args.get(1).map(String::as_str)),
         // Bare, it asks the daemon to open the key help on screen, as it
         // always has; with a format or a query it prints, without one.
@@ -304,7 +314,7 @@ fn subscribe(args: Vec<String>) -> ExitCode {
     }
 }
 
-/// Print a preset (built-in, `~/.config/tatami/keymaps/<name>.toml`, or a
+/// Print a preset (built-in, `keymaps/<name>.toml` beside the config, or a
 /// path) so it can be copied and edited.
 fn keymap(name: Option<&str>) -> ExitCode {
     let name = name.unwrap_or(tatami_config::DEFAULT_PRESET);
@@ -375,7 +385,12 @@ usage: tatami <command> [args...]      send a command to the running daemon
        tatami paths                    print where the config, the state and the socket are
        tatami service enable|disable   start tatamid at login (the launchd agent), or not
        tatami service start|stop|restart|status   the daemon through launchd
-       tatami config-template          print the commented default config
+       tatami config-template [--example]
+                                       print the commented default config, every
+                                       option at its default (--example: as kept in
+                                       config.example.toml beside your config, which
+                                       tatamid and the installer refresh; your
+                                       config.toml is never rewritten)
        tatami rule add <app> [--workspace <name>] [--follow]
                                        new windows of <app> (zoom, chrome) open on
                                        a workspace named after it, or <name>

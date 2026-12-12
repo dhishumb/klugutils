@@ -24,6 +24,8 @@
 #             daemon onto the new build, and stop. No launchd changes; the
 #             config is touched only to move a template-default line along
 #             with a changed built-in default (migrate_config).
+#             config.example.toml beside it, every option of the new
+#             build, is rewritten when it differs (both modes).
 #
 #   --rollback (macOS) Back to what the last install replaced, kept beside
 #             it: the previous Tatami.app ($APP_DIR/.Tatami.app.prev), or,
@@ -1249,17 +1251,56 @@ migrate_config() {
         sed_inplace -E 's|^attach = "master" +# .*|attach = "stack"             # a new window goes to the top of the stack, the master stays; "master" makes it the master (dwm)|' "$f"
         changed=1
     fi
+    # The 2.0/2.1 starter's line: own-workspace was the default of those
+    # days, so an unedited line takes today's, written as today's line
+    # (the pre-2.0 `tile` starter line it used to become is read as "ask"
+    # anyway, with a warning on every load).
     if grep -qE '^new_window = "own-workspace" +# .*"tile" opens it beside' "$f"; then
-        sed_inplace -E 's|^new_window = "own-workspace" +# .*|new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own|' "$f"
+        sed_inplace -E 's|^new_window = "own-workspace" +# .*|new_window = "ask"            # the first window of a program gets a workspace of its own and a chooser; "own-workspace" or "tile" (config.example.toml says more)|' "$f"
         changed=1
     fi
     if (( changed )); then
-        ok "moved $f to the current defaults (h_master, attach = \"stack\", new_window = \"tile\"); edit it back for i3"
+        ok "moved $f to the current defaults (h_master, attach = \"stack\", new_window = \"ask\"); edit it back for i3"
+    fi
+}
+
+# config.example.toml beside the config: the template of the build just
+# installed, under a header saying Tatami rewrites it (`tatami
+# config-template --example`). Written only when it differs; the config
+# itself is never touched for it, and a failure is said and ignored.
+write_config_example() {
+    local cli="$1" config="$2" dir ex tmp
+    dir="$(dirname "$config")"
+    ex="$dir/config.example.toml"
+    tmp="$dir/.config.example.toml.$$"
+    # TATAMI_CONFIG naming a config.example.toml (or a link to it) is the
+    # user's config: never replaced.
+    if [[ "$ex" == "$config" || "$ex" -ef "$config" ]]; then
+        warn "$ex is the config itself; no example written"
+        return 0
+    fi
+    if ! { (umask 077 && "$cli" config-template --example >"$tmp"); } 2>/dev/null; then
+        rm -f "$tmp"
+        warn "could not write $ex (the template from \`tatami config-template --example\`); skipped"
+        return 0
+    fi
+    if cmp -s "$tmp" "$ex"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if mv -f "$tmp" "$ex" 2>/dev/null; then
+        ok "wrote $ex (every option, at its default)"
+    else
+        rm -f "$tmp"
+        warn "could not write $ex; skipped"
     fi
 }
 
 finish_upgrade() {
     migrate_config "$CONFIG_FILE"
+    if [[ -d "$CONFIG_DIR" ]]; then
+        write_config_example "$BIN_DIR/tatami" "$CONFIG_FILE"
+    fi
     restart_daemon
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -1364,6 +1405,7 @@ else
     "$BIN_DIR/tatami" config-template > "$CONFIG_FILE"
     ok "wrote default config to $CONFIG_FILE"
 fi
+write_config_example "$BIN_DIR/tatami" "$CONFIG_FILE"
 
 # 7 (Linux). The X session starts tatamid; a running one is swapped.
 if [[ "$LINUX" == "1" ]]; then
@@ -1392,12 +1434,13 @@ Next steps:
                      Hold Alt for the key sheet. Alt and the left button
                      drag a window, Alt and the right button resize it.
   - All keys:        tatami keymap
-  - Config:          $CONFIG_FILE    (hot-reloaded; every option is in it, commented)
+  - Config:          $CONFIG_FILE    (hot-reloaded; yours, never rewritten;
+                     config.example.toml beside it has every option, current)
   - Upgrades:        ./scripts/install.sh --upgrade swaps a running tatamid
                      in place (alt+s u does it by hand), every window kept.
 
 Layout (\`tatami paths\` prints it):
-  $CONFIG_FILE      config (+ keymaps/ for your own presets)
+  $CONFIG_FILE      config (+ keymaps/ for your own presets, config.example.toml)
   $STATE_DIR/state.json   live layout, saved a second after every change
   $STATE_DIR/x11-commands how each app was started, to bring them back after a crash
 
@@ -1457,8 +1500,9 @@ Next steps:
                      key sheet. Everything acts on the monitor under the
                      mouse.
   - All keys:        tatami keymap
-  - Config:          $CONFIG_FILE    (hot-reloaded; every option is in
-                     it, commented; \`tatami edit-config\` or the menu opens it)
+  - Config:          $CONFIG_FILE    (hot-reloaded; yours, never
+                     rewritten; config.example.toml beside it has every
+                     option, current; \`tatami edit-config\` or the menu opens it)
   - Menu bar:        the grid icon lists workspaces per monitor and the
                      profiles, and the service actions (reload, edit
                      config, enable, start at login, hot-swap, quit)
@@ -1468,7 +1512,7 @@ Next steps:
                      or undock; tatami desk list, or the menu
 
 Layout (\`tatami paths\` prints it):
-  $CONFIG_FILE      config (+ keymaps/ for your own presets)
+  $CONFIG_FILE      config (+ keymaps/ for your own presets, config.example.toml)
   $STATE_DIR/state.json   live layout, saved a second after every change
   $STATE_DIR/profiles/    named layouts; desks/ one layout per set of monitors
   $STATE_DIR/log/tatamid.log

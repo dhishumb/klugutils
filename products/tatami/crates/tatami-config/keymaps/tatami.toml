@@ -1,7 +1,8 @@
 # tatami's default keymap — the "tatami" preset.
 #
-# Copy this file to ~/.config/tatami/keymaps/<name>.toml, edit it, and set
-# `[keys] preset = "<name>"` in ~/.config/tatami/config.toml. Or keep the
+# Copy this file to keymaps/<name>.toml beside config.toml (`tatami paths`
+# prints where that is), edit it, and set `[keys] preset = "<name>"` in
+# config.toml. Or keep the
 # preset and just override a few chords in the `[keys]` table of
 # config.toml.
 #

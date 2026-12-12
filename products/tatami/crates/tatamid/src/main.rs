@@ -165,6 +165,9 @@ fn main() {
     let config_path = tatami_config::config_path();
     let (config, config_error) = load_config(&config_path);
     let watcher = watch::start(&config_path, tx.clone(), wake.clone());
+    // Every option of this build, beside the user's config (which is never
+    // rewritten for it); the watcher only reloads for config.toml itself.
+    tatami_config::refresh_example(&config_path);
 
     let state_path = tatami_state::state_path();
     let mut enabled = true;

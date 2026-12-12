@@ -6,6 +6,28 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.1.2] - 2026-12-11
+
+### Added
+
+- `config.example.toml`, beside your `config.toml`: every option of the
+  installed Tatami with its default and a few words, rewritten by Tatami
+  (the daemon at start, the installer on install and upgrade) whenever the
+  template changes. Your `config.toml` is never rewritten for this.
+  `tatami config-template --example` prints it.
+
+### Changed
+
+- The config template lists every key the parser takes: each `[[rules]]`
+  key, `[keys] passthrough`, `extends`, and examples for modes. A test now
+  fails when a new option is not in the template. The header gives the real
+  path.
+
+### Fixed
+
+- The installer's migration of the old 2.0 starter `new_window` line wrote
+  a line that then warned on every load. It writes `new_window = "ask"`.
+
 ## [3.1.1] - 2026-12-11
 
 ### Changed
