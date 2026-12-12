@@ -1,0 +1,157 @@
+# Plyterm configuration: ~/.klugutils/data/ply/config.toml
+# (PLY_CONFIG names another file; with XDG_CONFIG_HOME set it is
+# $XDG_CONFIG_HOME/ply/config.toml).
+#
+# Every option Ply reads is below, behind `#`, at its built-in default:
+# remove the `#` and change the value to use one. A missing option or
+# section takes its default. A saved change applies at once, except
+# [keys] (the next window) and [shell] (the next pane). Lines indented
+# after the `#` are examples, not defaults.
+#
+# Ply never rewrites this file on its own: the theme and font pickers,
+# `font size` and `notify on` / `off` in the palette change only their
+# own line, when you choose. Every option of the version installed is
+# kept in config.example.toml beside this file (`ply config-template
+# --example` prints it); a new option shows up there, never here.
+
+[font]
+# size = 14.0                  # points
+# line_height = 18.0           # pixels per row; left out, it follows size (14 → 18)
+# family = ""                  # an installed monospace face ("JetBrains Mono"); "" is the system's. One with the icons you use skips a slow fallback scan
+# ligatures = true             # shape every row with HarfBuzz (=> !=); false: only rows with non-ASCII text
+
+[theme]
+# preset = "ply"               # the whole look: ply, dracula, one_dark, Tokyo Night, Nord, … (`themes` in the palette), any Ghostty theme name, a file in themes/ beside this file, or a path
+# bg_opacity = 0.92            # 0.0 clear .. 1.0 opaque; crossing 1.0 takes a new window
+# The colors below are the ply preset's. One set here overrides the
+# preset's own; left out, each comes from the preset.
+# bg = "#21222c"               # background
+# fg = "#f8f8f2"               # text
+# cursor = "#ff9e64"
+# selection = "#ff9e64"
+# border_active = "#ff9e64"    # the focused pane's border
+# border_inactive = "#292e42"  # the other panes' borders
+# ansi0 = "#15161e"            # black
+# ansi1 = "#f7768e"            # red
+# ansi2 = "#9ece6a"            # green
+# ansi3 = "#e0af68"            # yellow
+# ansi4 = "#7aa2f7"            # blue
+# ansi5 = "#bb9af7"            # magenta
+# ansi6 = "#7dcfff"            # cyan
+# ansi7 = "#a9b1d6"            # white
+# ansi8 = "#414868"            # bright black
+# ansi9 = "#ff9e64"            # bright red
+# ansi10 = "#b9e788"           # bright green
+# ansi11 = "#ffd98c"           # bright yellow
+# ansi12 = "#9ec5fa"           # bright blue
+# ansi13 = "#d7b8ff"           # bright magenta
+# ansi14 = "#a5e8ff"           # bright cyan
+# ansi15 = "#f5efdf"           # bright white
+
+[cursor]
+# shape = "block"              # block | bar | underline; a program may set its own
+# blink = true                 # a program may turn it off
+# blink_ms = 500               # half a blink, in milliseconds
+
+[window]
+# decorations = false          # the title bar; off, the panes start at the top edge (`decorations` in the palette toggles it)
+# titlebar = "transparent"     # with decorations (macOS): traffic lights over Ply's canvas; "native": the plain system bar
+# tab_bar = "sidebar"          # ⌘t / ⌘s open a list on the left; "hidden": a popup instead; "bottom" / "top": an always-on strip
+# fullscreen = "native"        # ⌃⌘f gets a Space of its own; "overlay" covers the screen in this Space (macOS)
+# maximized = false            # open filling the screen
+# blur = 0                     # macOS blur behind a translucent window, 0 (off) to 64; 20 is Ghostty's look
+# padding = 4.0                # logical px between the window's sides and the grid (0..64)
+# padding_y = 0.0              # logical px above and below the grid (0..64)
+# cols = 100                   # starting grid width when not maximized (20..500)
+# rows = 32                    # starting grid height (5..200)
+
+[mouse]
+# enabled = true               # drag-select, double / triple click, click to focus, divider drag; programs' own mouse use is unaffected
+
+[shell]
+# program = ""                 # what new panes run; "" is $SHELL, then /bin/sh
+# login = true                 # start it with -l; true on macOS, false on Linux
+# integration = true           # zsh hooks for prompt marks and the cwd (a ZDOTDIR shim)
+# history = true               # keep the commands panes run (encrypted) for ⌘g r / ⌘g d; false records nothing
+
+[scrollback]
+# lines = 10000                # rows of history per pane (100..200000)
+
+[bell]
+# visual = true                # flash a border round the window
+# audible = false              # play the system alert sound
+
+[notify]
+# enabled = true               # ✓ ✗ • marks, toasts and banners; `notify off` in the palette sets false
+# toast = "stay"               # the window's toast stays until Esc; a number is seconds (toast = 8); "off": none
+# min_seconds = 10             # a finished command this long goes to the desktop (shorter ones still mark their tab)
+# quiet_seconds = 5            # a busy program this long silent has finished (0: off)
+# desktop = true               # a macOS / notify-send banner while Plyterm is in the background
+# sound = false                # the banner plays the notification sound
+
+[keys]
+# preset = "ply"               # "ply": ⌘ chords; "zellij": Ctrl+p/t/n/h/s/o/g modes; or a file in keymaps/ beside this file (`ply keymaps`)
+# which_key_delay_ms = 300     # how long a held prefix waits before the key panel opens (0: at once)
+# option_space = "space"       # Option+Space types a space; "escape": ESC SP (xterm's Alt+Space)
+# Any other line here binds a chord to palette actions, over the
+# preset's; a [keys.modes.<name>] table binds keys inside a mode
+# (`ply keys` lists what is bound). Examples:
+#   "cmd+d" = "split down"
+#   "cmd+y" = ["zoom", "normal"]
+#   [keys.modes.panes]
+#   "z" = ["zoom", "normal"]
+
+[clipboard]
+# osc52_read = "ask"           # a program's OSC 52 clipboard query: "ask" once per session (y / n), "allow", or "deny" (an empty clipboard)
+
+[layout]
+# tiling = "master"            # a new tab tiles dwm-style from its first split (⌘p t toggles it per tab); "manual": panes stay where you split them
+# new_pane = "stack"           # a new pane joins the bottom of the stack; "master": it takes the master spot
+# masters = 1                  # master panes a tab starts with (⌘p = / ⌘p - per tab)
+
+[ai]
+# The ⌘i sidecar (ply-ai). With no provider below it uses a local
+# Ollama at http://localhost:11434 and whichever model you pulled.
+# default = "ollama"           # the provider used when no profile picks one
+# Profiles pick a provider per machine (ply-ai --profile, or
+# PLY_AI_PROFILE). Examples:
+#   default_profile = "home"   # used when neither is given (none by default)
+#   [ai.profiles.home]
+#   default = "claude"
+#   [ai.profiles.work]
+#   default = "copilot"
+# The built-in provider, spelled out (uncomment its table line too):
+# [ai.providers.ollama]
+# kind = "ollama"              # ollama | anthropic (or claude) | openai | copilot | aalpaca
+# url = "http://localhost:11434"
+# model = ""                   # "" picks from the models you pulled (`ollama list`)
+# More providers, each with its kind's defaults. Examples:
+#   [ai.providers.claude]
+#   kind = "anthropic"
+#   model = "claude-sonnet-4-6"
+#   max_tokens = 4096                    # anthropic only
+#   url = "https://api.anthropic.com"
+#   api_key_env = "ANTHROPIC_API_KEY"    # the variable the key is read from (OPENAI_API_KEY for openai)
+#   api_key = "<secret>"                 # a secret: better left out of this file, in the variable above
+#
+#   [ai.providers.gpt]
+#   kind = "openai"                      # or any OpenAI-compatible server, by url
+#   model = "gpt-4o"
+#   url = "https://api.openai.com/v1"
+#
+#   [ai.providers.copilot]
+#   kind = "copilot"                     # GitHub Copilot through a logged-in gh CLI
+#   model = "gpt-4o-mini"
+#   url = "https://api.githubcopilot.com"
+#   gh_bin = "gh"
+#   token_exchange_url = "https://api.github.com/copilot_internal/v2/token"
+#   editor_version = "ply/<version>"     # the Editor-Version header; this Ply's version by default
+#   integration_id = "vscode-chat"       # the Copilot-Integration-Id header
+#
+#   [ai.providers.aalpaca]
+#   kind = "aalpaca"                     # local, policy-gated, Ollama-compatible
+#   url = "http://127.0.0.1:11435"
+#   model = ""
+#   bin = "aalpaca"                      # started when the server isn't up
+#   config = "/path/to/aalpaca.toml"     # its --config (none by default)
+#   tier = "<tier>"                      # the x-aalpaca-workload-tier header, if its policy uses tiers (none by default)

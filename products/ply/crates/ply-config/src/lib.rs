@@ -1,17 +1,19 @@
 // Plyterm user configuration.
 //
-// `~/.ply/config.toml` (or `$XDG_CONFIG_HOME/ply/config.toml`) optionally
-// overrides font dimensions and theme colors. Missing fields fall back to
-// hardcoded defaults that match the historical look.
+// `config.toml` in ply's folder (`paths::config_path` says which file)
+// optionally overrides any of the defaults below. Missing fields fall back
+// to them. `config.toml` beside this file is the template that lists every
+// option (`template`).
 
 pub mod paths;
 pub mod private;
+pub mod template;
 
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font: Font,
     pub theme: Theme,
@@ -149,7 +151,7 @@ impl Default for Layout {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
     /// What an OSC 52 clipboard *query* (`ESC ] 52 ; c ; ?`) gets back.
     /// neovim's OSC 52 provider pastes over ssh this way, but any program
@@ -178,7 +180,7 @@ pub enum Osc52Read {
 /// `[(chord, actions)]` for one key mode.
 pub type ModeBinds = Vec<(String, Vec<String>)>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Keys {
     /// `"ply"` (⌘ chords, default) or `"zellij"` (Ctrl-p/t/n/… modes).
     pub preset: String,
@@ -310,7 +312,7 @@ pub fn parse_keymap_file(text: &str) -> Result<KeymapFile, ConfigError> {
     Ok(f)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Scrollback {
     /// Rows of history kept per pane (in the GUI parser).
     pub lines: usize,
@@ -322,7 +324,7 @@ impl Default for Scrollback {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bell {
     /// Flash a border round the window's edges on BEL.
     pub visual: bool,
@@ -347,7 +349,7 @@ pub enum CursorShape {
     Underline,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shell {
     /// Program to run in new panes. `None` = `$SHELL`, then `/bin/sh`.
     pub program: Option<String>,
@@ -374,7 +376,7 @@ impl Default for Shell {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Mouse {
     /// Master toggle for mouse-driven UI: drag-select + copy-on-release,
     /// double/triple-click word/line, click-to-focus pane, drag pane
@@ -466,7 +468,7 @@ impl Fullscreen {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Window {
     /// Show the OS-level window decorations (title bar, traffic lights).
     /// Off by default: a tiler places the window, and the title bar is
@@ -495,7 +497,7 @@ pub struct Window {
     pub rows: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Font {
     pub size: f32,
     pub line_height: f32,
@@ -510,7 +512,7 @@ pub struct Font {
     pub ligatures: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
     pub bg: [u8; 3],
     pub fg: [u8; 3],
@@ -526,7 +528,7 @@ pub struct Theme {
     pub ansi: [[u8; 3]; 16],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Cursor {
     pub blink_ms: u64,
     pub shape: CursorShape,
@@ -765,9 +767,8 @@ struct RawTheme {
     border_active: Option<String>,
     border_inactive: Option<String>,
     bg_opacity: Option<f32>,
-    /// Preset name: "dracula" (default), "one_dark". Wins over individual
-    /// ansi0..ansi15 entries only as the starting point — explicit overrides
-    /// still apply on top.
+    /// Theme name ("ply" is the default look). Only the starting point:
+    /// explicit colors and ansi0..ansi15 still apply on top.
     preset: Option<String>,
     ansi0: Option<String>,
     ansi1: Option<String>,
@@ -829,8 +830,13 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     if !path.exists() {
         return Ok(Config::default());
     }
-    let text = std::fs::read_to_string(path)?;
-    let raw: RawConfig = toml::from_str(&text)?;
+    parse(&std::fs::read_to_string(path)?)
+}
+
+/// A config file's text, as [`load`] reads it (without the fallback to
+/// defaults on an error).
+pub fn parse(text: &str) -> Result<Config, ConfigError> {
+    let raw: RawConfig = toml::from_str(text)?;
     let mut cfg = Config::default();
     if let Some(s) = raw.font.size {
         cfg.font.size = s;

@@ -60,8 +60,12 @@ What the installer does:
   Recording, Automation, Documents, …) is given once and survives
   upgrades. `PLY_NO_APP=1` installs bare binaries instead;
   `PLY_SKIP_CODESIGN=1` skips signing;
-- in full mode, creates `~/.ply/` with a starter `config.toml`.
-  An existing config is never touched.
+- in full mode, creates ply's folder (`~/.klugutils/data/ply/`) with a
+  starter `config.toml`: every option, commented at its default
+  (`ply config-template` prints it). An existing config is never
+  touched;
+- in both modes, writes `config.example.toml` beside the config when
+  this version's list of options differs from the one there.
 
 The installer never ends a running shell (run it from inside plyterm
 if you like). If the daemon is unchanged it relaunches just the window
@@ -1122,8 +1126,11 @@ ply-ai --help
 
 ## Configuration recipes
 
-`~/.ply/config.toml`; every section optional. The README's
-[Configuration](../README.md#configuration) block lists every key.
+`~/.klugutils/data/ply/config.toml`; every section optional. Every
+option Ply reads is in `config.example.toml` beside it, commented at
+its default (`ply config-template --example` prints it): Ply keeps that
+file current and never rewrites your `config.toml` for it. See the
+README's [Configuration](../README.md#configuration).
 
 ### Look like Ghostty with Dracula at 85% and blur
 

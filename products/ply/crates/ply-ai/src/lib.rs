@@ -69,7 +69,9 @@ multiplexer, written in Rust. What it has:
   decorations (off by default), cols/rows, maximized), [cursor], \
   [scrollback], [bell], \
   [mouse], [shell], [clipboard], [keys], [ai] (providers: ollama, \
-  aalpaca, anthropic, openai, copilot; profiles).
+  aalpaca, anthropic, openai, copilot; profiles). Every option, \
+  commented at its default, is in config.example.toml beside it \
+  (`ply config-template --example` prints it).
 * Kitty graphics and OSC 8 hyperlinks work; ply advertises as \
   TERM_PROGRAM=ghostty so image previews enable themselves.
 * Inside this pane: `/models` lists / switches models, `/reset` \

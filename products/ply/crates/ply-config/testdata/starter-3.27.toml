@@ -1,0 +1,66 @@
+# ply configuration. Every section is optional — missing fields
+# fall back to baked-in defaults. See docs/USER_GUIDE.md for the
+# full reference.
+
+[font]
+size        = 14.0
+line_height = 18.0
+# family    = "Iosevka"      # an installed monospace face; skips the fallback scan
+
+[theme]
+preset      = "dracula"      # "ply", "one_dark", or any Ghostty theme name
+bg_opacity  = 0.92
+
+[window]
+decorations = false          # no title bar; true brings it back (Cmd+b toggles)
+maximized   = false
+# blur      = 20             # macOS blur behind a translucent window
+# cols = 100                 # initial grid size when not maximized
+# rows = 32
+
+[cursor]
+blink_ms = 500
+
+[keys]
+preset = "ply"              # "zellij" for Ctrl+p/t/n/h/s/o/g modes
+# "cmd+d" = "split down"     # any chord → palette action(s)
+
+[shell]
+integration = true           # zsh prompt marks + cwd via a ZDOTDIR shim
+
+# What finishes in a pane you aren't looking at. Uncomment to change.
+# [notify]
+# toast = "stay"        # a notice stays in the window until Esc; a number is seconds (toast = 8); "off" for none
+# quiet_seconds = 5     # a busy program this long silent is reported (0: off)
+# min_seconds = 10      # a command that ran this long is reported
+# desktop = true        # also a macOS / notify-send banner while Plyterm is in the background
+# sound = false         # the banner plays the notification sound
+# enabled = true        # false: no marks, toasts or banners (notify off)
+
+[ai]
+default = "ollama"
+
+[ai.providers.ollama]
+kind  = "ollama"
+url   = "http://localhost:11434"
+# model = "llama3.2"   # omit to auto-detect from `ollama list`
+
+# Uncomment to wire up paid providers:
+#
+# [ai.providers.claude]
+# kind        = "anthropic"
+# api_key_env = "ANTHROPIC_API_KEY"
+# model       = "claude-sonnet-4-6"
+#
+# [ai.providers.gpt]
+# kind        = "openai"
+# api_key_env = "OPENAI_API_KEY"
+# model       = "gpt-4o"
+#
+# [ai.providers.copilot]
+# kind  = "copilot"          # GitHub Copilot via a logged-in gh CLI
+# model = "gpt-4o-mini"
+#
+# [ai.providers.aalpaca]
+# kind = "aalpaca"           # local, policy-gated, Ollama-compatible
+# url  = "http://127.0.0.1:11435"

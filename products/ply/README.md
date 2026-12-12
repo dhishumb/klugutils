@@ -725,15 +725,26 @@ as context for your next question.
 
 ## Configuration
 
-`~/.ply/config.toml`. Every section is optional — missing fields
-fall back to baked-in defaults that match the in-app look.
+`~/.klugutils/data/ply/config.toml` (`PLY_CONFIG` names another file;
+with `XDG_CONFIG_HOME` set it is `$XDG_CONFIG_HOME/ply/config.toml`).
+Every option is optional: a missing one takes its built-in default.
+
+The complete list is `config.example.toml` beside it: every option Ply
+reads, commented at its default with a few words on each. Ply rewrites
+that file when a new version changes the list (the window at start, and
+the installer, only when it differs); your `config.toml` is never
+rewritten for it, so copy across what you want. `ply config-template
+--example` prints the same list. A fresh install's `config.toml` is that
+list too (`ply config-template`), with one line live: `preset =
+"dracula"`, the theme every starter has set since 0.1.0 (the built-in
+look is `ply`).
+
+The ones people reach for first:
 
 ```toml
 [font]
-size        = 14.0
-line_height = 18.0             # optional: follows size (14 → 18) when left out
-family      = "Iosevka"        # any installed face; default = system monospace
-ligatures   = true             # HarfBuzz shaping for every row
+family      = "JetBrains Mono" # any installed face; default = system monospace
+size        = 14.0             # the line height follows it unless you set one
 
 [theme]
 preset      = "dracula"        # built in: ply, dracula, one_dark, Tokyo Night
@@ -743,68 +754,18 @@ preset      = "dracula"        # built in: ply, dracula, one_dark, Tokyo Night
                                # Everforest Dark, GitHub Dark / Light, Ayu Mirage,
                                # Night Owl, Snazzy, Material Ocean — spelling and
                                # case don't matter ("tokyo-night"). Also any Ghostty
-                               # theme name, a file in ~/.ply/themes/, or a path.
+                               # theme name, a file in themes/ beside config.toml, or a path.
 bg_opacity  = 0.92
 
 [window]
-decorations = false            # no title bar (default): the panes start at the top
-                               # edge and a tiler places the window. true brings it back
-titlebar    = "transparent"    # with decorations: traffic lights float over plyterm's
-                               # canvas (Ghostty style); "native" for the plain system bar
-tab_bar     = "sidebar"        # ⌘t / ⌘s open a searchable list on the left;
-                               # "hidden" for the bottom popup instead,
-                               # "bottom" or "top" for an always-on strip
-fullscreen  = "native"         # Control+Command+f: a Space of its own; "overlay"
-                               # covers the screen in this Space, desktop showing through
-maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
-padding     = 4                # logical px between the window's sides and the grid
-padding_y   = 0                # logical px above and below it (default 0: no bands)
-cols        = 100              # initial grid size when not maximized
-rows        = 32
+tab_bar     = "sidebar"        # "hidden", "bottom" or "top"
 
-[cursor]
-blink_ms = 500
-shape    = "block"             # block | bar | underline (apps may override via DECSCUSR)
-blink    = true
+[keys]
+preset      = "ply"            # "zellij" for Ctrl+p/t/n/h/s/o/g modes
 
-[scrollback]
-lines = 10000
-
-[bell]
-visual  = true                 # flash a border round the window
-audible = false                # system alert sound
-
-[notify]                       # what finishes where you aren't looking
-enabled = true                 # ✓ ✗ • marks, toasts, banners (`notify off`)
-toast = "stay"                 # a notice stays in the window until Esc;
-                               # a number is seconds (toast = 8); "off" for none
-min_seconds = 10               # a finished command notifies from this long
-quiet_seconds = 5              # a busy program this long silent has finished (0: off)
-desktop = true                 # a banner while Plyterm is in the background
-sound = false                  # the banner plays a sound
-
-[mouse]
-enabled = true                 # drag-select, click-to-focus, divider drag
-
-[clipboard]
-osc52_read = "ask"             # OSC 52 clipboard queries (nvim paste over ssh):
-                               # y / n once per session; "allow" = always,
-                               # "deny" = reply with an empty clipboard
-
-[shell]
-# program = "/opt/homebrew/bin/fish"   # default: $SHELL
-login = true                   # `-l`; default true on macOS, false elsewhere
-history = true                 # record commands for ⌘g r / ⌘g d (encrypted)
-
-[layout]                       # dwm tiling (⌘p t toggles it per tab)
-tiling = "master"              # "manual": new tabs split freely, as before 2.4.0
-new_pane = "stack"             # "master": a new pane takes the master spot
-masters = 1                    # master panes a tab starts with (⌘p = / ⌘p -)
-
-[ai]
-default = "ollama"
-# [ai.providers.<name>] — see AI sidecar section.
+[notify]
+toast       = "stay"           # a notice stays in the window until Esc; seconds; "off"
 ```
 
 Per-launch override via env:

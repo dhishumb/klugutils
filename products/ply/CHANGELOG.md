@@ -6,6 +6,17 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.28.0] — 2026-12-11
+
+### Added
+
+- **`config.example.toml`, beside your `config.toml`, lists every option.** The only list was the starter a fresh install wrote (about a quarter of the options) and a README block that had fallen behind, so an option added later was nowhere you would look. Ply now has one template with every option it reads as a commented line at its default with a few words, `[ai]` and its providers included. The window writes it as `config.example.toml` at start and the installer on install and upgrade, only when it differs; your `config.toml` is never rewritten for it. A fresh install's `config.toml` is the same template. `ply config-template [--example]` prints it. A test fails when the parser takes a key the template does not name.
+
+### Changed
+
+- A fresh install's starter keeps `preset = "dracula"` as its one live line (the built-in default is the ply theme); every other line it used to set was a default and is now commented, with the same effect.
+- The installer never replaces a `config.toml` that is a symlink.
+
 ## [3.27.0] — 2026-12-11
 
 ### Added

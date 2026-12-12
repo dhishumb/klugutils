@@ -81,9 +81,10 @@ fn main() -> Result<()> {
         args.remove(1);
     }
     // After flag handling so `--version` / `--help` never touch $HOME.
+    // Nor does `config-template`: the installer runs it to write a config.
     if !matches!(
         args.get(1).map(|s| s.as_str()),
-        Some("--version" | "-V" | "--help" | "-h")
+        Some("--version" | "-V" | "--help" | "-h" | "config-template")
     ) {
         // Files never moved to ~/.klugutils/data/ply: say where they are,
         // once, and carry on with the new folder (nothing is moved here).
@@ -218,6 +219,21 @@ fn main() -> Result<()> {
             }
         }
         Some("hint") => hint::run(&args[2..]),
+        // Prints and touches nothing: no window, no plyd, no file.
+        Some("config-template") => match args.get(2).map(String::as_str) {
+            None => {
+                print!("{}", ply_config::template::starter());
+                Ok(())
+            }
+            Some("--example") if args.len() == 3 => {
+                print!("{}", ply_config::template::CONFIG_EXAMPLE);
+                Ok(())
+            }
+            Some(other) => {
+                eprintln!("ply config-template: unknown argument `{other}` (only --example)");
+                std::process::exit(2);
+            }
+        },
         // Reads the config and prints: no window, no plyd.
         Some("keys") => std::process::exit(keys::run(&args[2..])),
         Some("help") | Some("--help") | Some("-h") => {
@@ -389,6 +405,9 @@ fn print_help() {
     );
     println!(
         "    ply keys [--json|--tsv] [query]  every key of your keymap ([keys] applied) and the built-in modes, as cmd+? lists them; a query keeps rows holding every word (none: exit 1)"
+    );
+    println!(
+        "    ply config-template [--example]  print the config.toml a fresh install writes: every option, commented at its default (--example: config.example.toml, which ply keeps beside your config)"
     );
     println!("    ply help                 show this help");
 }
@@ -829,7 +848,17 @@ pub enum StartupMode {
 }
 
 fn run_gui_with_mode(launch: client::Launch, _mode: StartupMode) -> Result<()> {
-    let config = Arc::new(ply_config::load(&ply_config::default_path()));
+    let config_path = ply_config::default_path();
+    let config = Arc::new(ply_config::load(&config_path));
+    // config.example.toml beside the config, when this build's template
+    // differs from it: once per window process, on a thread of its own so
+    // the first frame never waits on the disk. A failure is a log line.
+    if let Err(e) = std::thread::Builder::new()
+        .name("ply-config-example".into())
+        .spawn(move || ply_config::template::refresh_example(&config_path))
+    {
+        tracing::warn!(error = %e, "config.example.toml not refreshed");
+    }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         followed = follow::inherited().is_follow(),

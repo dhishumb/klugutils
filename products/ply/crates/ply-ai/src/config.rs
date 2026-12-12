@@ -12,6 +12,13 @@ use std::path::PathBuf;
 
 use crate::Provider;
 
+/// The config file as ply-ai sees it: the `[ai]` table, the rest ignored.
+#[derive(Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    ai: AiConfig,
+}
+
 /// Top-level `[ai]` config block. Every field is optional — without
 /// a config file we fall back to a single ollama provider at the
 /// stock localhost endpoint.
@@ -216,13 +223,13 @@ impl AiConfig {
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read config {}", path.display()))?;
-        #[derive(Deserialize)]
-        struct Wrapper {
-            #[serde(default)]
-            ai: AiConfig,
-        }
-        let parsed: Wrapper =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
+    /// The `[ai]` block of a config file's text, as [`AiConfig::load`]
+    /// reads it: no provider means the stock ollama one.
+    pub fn parse(text: &str) -> Result<Self> {
+        let parsed: ConfigFile = toml::from_str(text)?;
         let mut ai = parsed.ai;
         if ai.providers.is_empty() {
             ai = Self::with_default_ollama();
@@ -406,6 +413,159 @@ mod tests {
         let cfg = AiConfig::with_providers(providers);
         // Empty-profile sentinel doesn't trip the lookup; a real name does.
         assert!(cfg.pick(None, Some("nope")).is_err());
+    }
+
+    use ply_config::template::{
+        CONFIG_TEMPLATE, Mentions, serde_fields, starter, uncomment_defaults,
+    };
+
+    /// What a config does: the picks, the profiles, and each provider as
+    /// it is built (URL, model and key defaults applied).
+    type Effect = (
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+        Vec<(String, String)>,
+    );
+
+    fn effect(ai: &AiConfig) -> Effect {
+        let mut profiles: Vec<String> = ai.profiles.keys().cloned().collect();
+        profiles.sort();
+        let mut providers: Vec<(String, String)> = ai
+            .providers
+            .iter()
+            .map(|(n, p)| (n.clone(), format!("{:?}", p.build().unwrap())))
+            .collect();
+        providers.sort();
+        (
+            ai.default.clone(),
+            ai.default_profile.clone(),
+            profiles,
+            providers,
+        )
+    }
+
+    #[test]
+    fn every_ai_key_is_in_the_template() {
+        let m = Mentions::of(CONFIG_TEMPLATE);
+        assert_eq!(serde_fields::<ConfigFile>(), ["ai"]);
+        assert!(
+            m.headers.iter().any(|h| h == "ai"),
+            "no [ai] in config.toml"
+        );
+        let top = serde_fields::<AiConfig>();
+        let profile = serde_fields::<ProfileConfig>();
+        let provider = serde_fields::<ProviderConfig>();
+        assert!(!top.is_empty() && !profile.is_empty() && !provider.is_empty());
+        // `profiles` and `providers` are tables of tables, named by a
+        // profile's or provider's header; their fields are named in one.
+        let in_some = |prefix: &str, key: &str| {
+            m.keys
+                .iter()
+                .any(|(s, k)| s.starts_with(prefix) && k == key)
+        };
+        let mut missing: Vec<String> = top
+            .iter()
+            .filter(|k| !m.names("ai", k))
+            .map(|k| format!("ai.{k}"))
+            .collect();
+        missing.extend(
+            profile
+                .iter()
+                .filter(|k| !in_some("ai.profiles.", k))
+                .map(|k| format!("ai.profiles.<name>.{k}")),
+        );
+        missing.extend(
+            provider
+                .iter()
+                .filter(|k| !in_some("ai.providers.", k))
+                .map(|k| format!("ai.providers.<name>.{k}")),
+        );
+        assert!(
+            missing.is_empty(),
+            "accepted by ply-ai but not a line in config.toml: {missing:?}"
+        );
+        // The other way: nothing under [ai] the parser would ignore.
+        for (section, key) in m.keys.iter().filter(|(s, _)| s.starts_with("ai")) {
+            let fields = if section == "ai" {
+                top
+            } else if section.starts_with("ai.profiles.") {
+                profile
+            } else if section.starts_with("ai.providers.") {
+                provider
+            } else {
+                panic!("config.toml has a table [{section}] ply-ai doesn't read");
+            };
+            assert!(
+                fields.contains(&key.as_str()),
+                "config.toml names {section}.{key}, which ply-ai ignores"
+            );
+        }
+        // Every kind `build` takes has an example.
+        for kind in ["ollama", "anthropic", "openai", "copilot", "aalpaca"] {
+            assert!(
+                CONFIG_TEMPLATE.contains(&format!("kind = \"{kind}\"")),
+                "no provider of kind {kind} in config.toml"
+            );
+        }
+    }
+
+    #[test]
+    fn the_template_s_ai_lines_are_the_built_in_defaults() {
+        let stock = effect(&AiConfig::with_default_ollama());
+        // As written, and with every default line made live: the stock
+        // ollama provider.
+        assert_eq!(effect(&AiConfig::parse(CONFIG_TEMPLATE).unwrap()), stock);
+        let live = uncomment_defaults(CONFIG_TEMPLATE);
+        let ai = AiConfig::parse(&live).unwrap();
+        assert_eq!(ai.providers.len(), 1, "the ollama table is a default line");
+        assert_eq!(effect(&ai), stock);
+
+        // Each example provider states its kind's defaults: built from the
+        // template's lines, it is the provider built from its kind alone.
+        // Placeholders (`<…>`) and settings with no default are left out.
+        let ai_part = &CONFIG_TEMPLATE[CONFIG_TEMPLATE.find("\n[ai]\n").unwrap()..];
+        let mut examples = String::new();
+        for line in ai_part.lines() {
+            let t = line.trim_start_matches(['#', ' ']);
+            let key: String = t
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let assignment = !key.is_empty() && t[key.len()..].trim_start().starts_with('=');
+            if t.starts_with("[ai.providers.") || (assignment && !t.contains('<')) {
+                if ["config", "default", "default_profile"].contains(&key.as_str()) {
+                    continue;
+                }
+                examples.push_str(t);
+                examples.push('\n');
+            }
+        }
+        let parsed: HashMap<String, ProviderConfig> =
+            toml::from_str::<HashMap<String, HashMap<String, ProviderConfig>>>(
+                &examples.replace("[ai.providers.", "[providers."),
+            )
+            .unwrap_or_else(|e| panic!("{e}\n{examples}"))
+            .remove("providers")
+            .unwrap();
+        assert_eq!(parsed.len(), 5, "{examples}");
+        for (name, p) in &parsed {
+            assert_eq!(
+                format!("{:?}", p.build().unwrap()),
+                format!("{:?}", empty_provider(&p.kind).build().unwrap()),
+                "[ai.providers.{name}] in config.toml says another default than ply-ai's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fresh_install_s_ai_config_is_what_it_was() {
+        // The installer's starter up to 3.27.0 spelled the ollama provider
+        // out; the template leaves it to the default. Same effect.
+        let old = include_str!("../../ply-config/testdata/starter-3.27.toml");
+        let was = AiConfig::parse(old).unwrap();
+        assert_eq!(was.providers.len(), 1);
+        assert_eq!(effect(&AiConfig::parse(&starter()).unwrap()), effect(&was));
     }
 
     #[test]

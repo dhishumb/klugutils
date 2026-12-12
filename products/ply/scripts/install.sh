@@ -8,9 +8,11 @@
 #   default   Full install — build (or reuse) release binaries, install
 #             them, and ensure ~/.klugutils/data/ply/ exists. Safe to re-run.
 #
-#   --upgrade Binary-only — install the binaries and stop. No config
-#             touched. Use this when ply's folder is already set up and
-#             you just want fresher binaries on $PATH.
+#   --upgrade Binary-only — install the binaries and stop. config.toml
+#             is never touched; config.example.toml beside it (every
+#             option, at its default) is refreshed when it differs. Use
+#             this when ply's folder is already set up and you just want
+#             fresher binaries on $PATH.
 #
 #   --migrate Ended: it refuses at once, changing nothing, and says
 #             "ply: moving files from the old folder ended with klugutils
@@ -1585,10 +1587,66 @@ klug_restart_check() {
     exit 1
 }
 
-# 3. Upgrade mode stops here — leave config alone (but still refresh the
-# Linux desktop entry).
+# A fresh install's config.toml: `ply config-template`, the template of
+# the build just installed with the starter's few live lines. Written
+# through a temporary file, so a failure leaves no half a config (ply
+# runs on its defaults without one); said and ignored.
+write_starter_config() {
+    local cli="$1" config="$2" tmp
+    tmp="$(dirname "$config")/.config.toml.new.$$"
+    rm -f "$tmp"
+    if { (umask 077 && set -o noclobber && "$cli" config-template >"$tmp"); } 2>/dev/null \
+        && [[ -s "$tmp" ]] && mv -f "$tmp" "$config" 2>/dev/null; then
+        ok "wrote default config to $config"
+    else
+        rm -f "$tmp"
+        warn "could not write $config (\`ply config-template\` prints it); ply runs on its defaults without one"
+    fi
+}
+
+# config.example.toml beside the config: the template of the build just
+# installed, under a header saying Ply rewrites it (`ply config-template
+# --example`). Written only when it differs; the config itself is never
+# touched for it, and a failure is said and ignored.
+write_config_example() {
+    local cli="$1" config="$2" dir ex tmp
+    dir="$(dirname "$config")"
+    ex="$dir/config.example.toml"
+    tmp="$dir/.config.example.toml.$$"
+    # PLY_CONFIG_DIR's config.toml a link to a config.example.toml is
+    # the user's config: never replaced.
+    if [[ "$ex" == "$config" || "$ex" -ef "$config" ]]; then
+        warn "$ex is the config itself; no example written"
+        return 0
+    fi
+    rm -f "$tmp"
+    if ! { (umask 077 && set -o noclobber && "$cli" config-template --example >"$tmp"); } 2>/dev/null; then
+        rm -f "$tmp"
+        warn "could not write $ex (the template from \`ply config-template --example\`); skipped"
+        return 0
+    fi
+    if cmp -s "$tmp" "$ex"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if mv -f "$tmp" "$ex" 2>/dev/null; then
+        ok "wrote $ex (every option, at its default)"
+    else
+        rm -f "$tmp"
+        warn "could not write $ex; skipped"
+    fi
+}
+
+CONFIG_FILE="$CONFIG_DIR/config.toml"
+
+# 3. Upgrade mode stops here — config.toml is left alone (the example
+# beside it is refreshed, and the Linux desktop entry).
 if [[ "$MODE" == "upgrade" ]]; then
     maybe_install_desktop_entry
+    # Only beside a config folder that exists: an upgrade makes none.
+    if [[ -d "$CONFIG_DIR" ]]; then
+        write_config_example "$BIN_DIR/ply" "$CONFIG_FILE"
+    fi
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
         *)
@@ -1607,86 +1665,20 @@ if [[ "$MODE" == "upgrade" ]]; then
     exit 0
 fi
 
-# 4. Seed config dir (empty by default — ply falls back to baked-in
-# defaults when config.toml is missing, so we just create the dir
-# and leave a stub the user can edit).
+# 4. Seed config dir. ply runs on its built-in defaults without a
+# config.toml; the starter (`ply config-template`: every option
+# commented at its default) is there to be edited.
 mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/ai_history"
 ok "ensured $CONFIG_DIR exists"
 
-CONFIG_FILE="$CONFIG_DIR/config.toml"
-if [[ -f "$CONFIG_FILE" ]]; then
+# A link (a dotfiles repo's, even one that points nowhere yet) is the
+# user's config too.
+if [[ -f "$CONFIG_FILE" || -L "$CONFIG_FILE" ]]; then
     info "$CONFIG_FILE already exists — leaving it alone"
 else
-    cat > "$CONFIG_FILE" <<EOF
-# ply configuration. Every section is optional — missing fields
-# fall back to baked-in defaults. See docs/USER_GUIDE.md for the
-# full reference.
-
-[font]
-size        = 14.0
-line_height = 18.0
-# family    = "Iosevka"      # an installed monospace face; skips the fallback scan
-
-[theme]
-preset      = "dracula"      # "ply", "one_dark", or any Ghostty theme name
-bg_opacity  = 0.92
-
-[window]
-decorations = false          # no title bar; true brings it back (Cmd+b toggles)
-maximized   = false
-# blur      = 20             # macOS blur behind a translucent window
-# cols = 100                 # initial grid size when not maximized
-# rows = 32
-
-[cursor]
-blink_ms = 500
-
-[keys]
-preset = "ply"              # "zellij" for Ctrl+p/t/n/h/s/o/g modes
-# "cmd+d" = "split down"     # any chord → palette action(s)
-
-[shell]
-integration = true           # zsh prompt marks + cwd via a ZDOTDIR shim
-
-# What finishes in a pane you aren't looking at. Uncomment to change.
-# [notify]
-# toast = "stay"        # a notice stays in the window until Esc; a number is seconds (toast = 8); "off" for none
-# quiet_seconds = 5     # a busy program this long silent is reported (0: off)
-# min_seconds = 10      # a command that ran this long is reported
-# desktop = true        # also a macOS / notify-send banner while Plyterm is in the background
-# sound = false         # the banner plays the notification sound
-# enabled = true        # false: no marks, toasts or banners (notify off)
-
-[ai]
-default = "ollama"
-
-[ai.providers.ollama]
-kind  = "ollama"
-url   = "http://localhost:11434"
-# model = "llama3.2"   # omit to auto-detect from \`ollama list\`
-
-# Uncomment to wire up paid providers:
-#
-# [ai.providers.claude]
-# kind        = "anthropic"
-# api_key_env = "ANTHROPIC_API_KEY"
-# model       = "claude-sonnet-4-6"
-#
-# [ai.providers.gpt]
-# kind        = "openai"
-# api_key_env = "OPENAI_API_KEY"
-# model       = "gpt-4o"
-#
-# [ai.providers.copilot]
-# kind  = "copilot"          # GitHub Copilot via a logged-in gh CLI
-# model = "gpt-4o-mini"
-#
-# [ai.providers.aalpaca]
-# kind = "aalpaca"           # local, policy-gated, Ollama-compatible
-# url  = "http://127.0.0.1:11435"
-EOF
-    ok "wrote default config to $CONFIG_FILE"
+    write_starter_config "$BIN_DIR/ply" "$CONFIG_FILE"
 fi
+write_config_example "$BIN_DIR/ply" "$CONFIG_FILE"
 
 # 4b. The desktop entry (Linux; Plyterm.app is installed with the binaries).
 maybe_install_desktop_entry
@@ -1712,7 +1704,8 @@ Next steps:
   - Try it:                 ply        (macOS: open -a Plyterm)
   - Help overlay:           ⌘?  inside ply — the live key bindings
   - Edit your config:       \$EDITOR $CONFIG_FILE
-                            (zellij keys: [keys] preset = "zellij")
+                            (every option is in it, commented at its default;
+                            zellij keys: [keys] preset = "zellij")
   - Optional helpers (auto-detected):
       fd · rg               — \`⌘e\` / \`⌘f\` finder backends
       ollama                — local AI sidecar (\`⌘i\` inside ply):
@@ -1724,6 +1717,8 @@ Next steps:
 
 Layout under $CONFIG_DIR:
   config.toml          live config (theme/font reload live; keys on relaunch)
+  config.example.toml  every option at its default, for this version (rewritten
+                       by ply and the installer; edits belong in config.toml)
   state.db             sessions, encrypted (key in the login keychain, or the Secret Service
                        on Linux; ply store status)
   shell/               zsh integration shim (written by the daemon)
