@@ -46,6 +46,10 @@ pub struct Placement {
 /// A window's minimum size, if its app has shown it has one.
 pub type MinOf<'a> = &'a dyn Fn(WindowId) -> Option<Size>;
 
+/// A window's maximum size per dimension (0: none), if its app has shown
+/// it has one.
+pub type MaxOf<'a> = &'a dyn Fn(WindowId) -> Option<Size>;
+
 /// Everything a layout pass needs besides the tree.
 pub struct Params<'a> {
     /// The monitor's visible frame; outer gaps are applied inside it.
@@ -56,6 +60,7 @@ pub struct Params<'a> {
     /// A master container's split until it is resized.
     pub master_ratio: f64,
     pub min: MinOf<'a>,
+    pub max: MaxOf<'a>,
 }
 
 struct Ctx<'a> {
@@ -64,6 +69,7 @@ struct Ctx<'a> {
     pad: f64,
     ratio: f64,
     min: MinOf<'a>,
+    max: MaxOf<'a>,
 }
 
 /// The least length `node` can take along `axis`: a window's known minimum;
@@ -103,26 +109,67 @@ fn min_len(tree: &Tree, node: NodeId, axis: Axis, inner: f64, min: MinOf<'_>) ->
     }
 }
 
+/// The most length `node` can use along `axis` (infinite: no limit): a
+/// window's known maximum; for tiles along the same axis the children's
+/// maximums plus gaps, else the largest child's, since each of them clamps
+/// to its own inside the shared length.
+fn max_len(tree: &Tree, node: NodeId, axis: Axis, inner: f64, max: MaxOf<'_>) -> f64 {
+    match &tree.node(node).kind {
+        NodeKind::Leaf(Leaf::Window(w)) => max(*w)
+            .map(|s| match axis {
+                Axis::H => s.w,
+                Axis::V => s.h,
+            })
+            .filter(|&l| l > 0.0)
+            .unwrap_or(f64::INFINITY),
+        NodeKind::Leaf(Leaf::Pending(_)) => f64::INFINITY,
+        NodeKind::Container {
+            layout, children, ..
+        } => {
+            if children.is_empty() {
+                return f64::INFINITY;
+            }
+            let mut kids = children.iter().map(|&c| max_len(tree, c, axis, inner, max));
+            if layout.is_master() && children.len() > 1 {
+                let master = kids.next().unwrap_or(f64::INFINITY);
+                if layout.axis() == axis {
+                    master + inner + kids.fold(0.0, f64::max)
+                } else {
+                    master.max(kids.sum::<f64>() + inner * (children.len() - 2) as f64)
+                }
+            } else if !layout.is_accordion() && layout.axis() == axis {
+                kids.sum::<f64>() + inner * (children.len() - 1) as f64
+            } else {
+                kids.fold(0.0, f64::max)
+            }
+        }
+    }
+}
+
 /// Where each child of a tiles container goes along its axis: `(start, len)`
 /// per child, plus whether they overlap. Water-fill: a child whose share
 /// would fall below its floor keeps the floor, and the rest share what is
 /// left in their weight ratios, until stable. A child's floor is its known
 /// minimum; a child the user grew (weight above the row's mean) also keeps
 /// its weighted share, so a resize is never capped by a neighbour's
-/// minimum: the default-weight neighbours give way first. Only when the
-/// floors alone exceed the space do the children overlap, each at the
-/// larger of its floor and its share, spaced so the first starts at the
-/// leading edge and the last ends at the trailing one; `place` raises the
-/// focused one.
+/// minimum: the default-weight neighbours give way first. A child whose
+/// share would pass its known maximum (its cap) keeps the cap and the
+/// others share the rest, so no space is given to a window that cannot
+/// use it while a neighbour could; when every child is capped, the last
+/// one's span takes what is left and its window sits in the corner of
+/// it. Only when the floors alone exceed the space do the children
+/// overlap, each at the larger of its floor and its share, spaced so the
+/// first starts at the leading edge and the last ends at the trailing
+/// one; `place` raises the focused one.
 fn tile_spans(
     tree: &Tree,
     kids: &[NodeId],
     axis: Axis,
     start: f64,
     len: f64,
-    inner: f64,
-    min: MinOf<'_>,
+    ctx: &Ctx,
 ) -> (Vec<(f64, f64)>, bool) {
+    let (inner, min) = (ctx.inner, ctx.min);
     let n = kids.len();
     let avail = (len - inner * (n - 1) as f64).max(0.0);
     let weights: Vec<f64> = kids.iter().map(|&c| weight(tree, c)).collect();
@@ -159,37 +206,56 @@ fn tile_spans(
         }
         return (out, true);
     }
-    let mut fixed = vec![false; n];
+    // A cap below the floor is no cap: the minimum wins. Whole points, cut
+    // down so a window is never asked past its maximum.
+    let cap: Vec<f64> = kids
+        .iter()
+        .zip(&floor)
+        .map(|(&c, &f)| max_len(tree, c, axis, inner, ctx.max).floor().max(f))
+        .collect();
+    // `Some(len)`: held at its floor or its cap; the rest share what is left.
+    let mut fixed: Vec<Option<f64>> = vec![None; n];
     let (mut left, mut free_w) = (avail, wsum);
     loop {
+        // Floors first: a child below its floor takes space from the
+        // others, which can push another below its own.
         let mut more = false;
         for i in 0..n {
-            if !fixed[i] && left * weights[i] / free_w < floor[i] {
-                fixed[i] = true;
+            if fixed[i].is_none() && left * weights[i] / free_w < floor[i] {
+                fixed[i] = Some(floor[i]);
                 more = true;
+            }
+        }
+        if !more {
+            for i in 0..n {
+                if fixed[i].is_none() && left * weights[i] / free_w > cap[i] {
+                    fixed[i] = Some(cap[i]);
+                    more = true;
+                }
             }
         }
         if !more {
             break;
         }
-        left = avail - (0..n).filter(|&i| fixed[i]).map(|i| floor[i]).sum::<f64>();
-        free_w = (0..n).filter(|&i| !fixed[i]).map(|i| weights[i]).sum();
+        left = avail - fixed.iter().flatten().sum::<f64>();
+        free_w = (0..n)
+            .filter(|&i| fixed[i].is_none())
+            .map(|i| weights[i])
+            .sum();
         if free_w <= 0.0 {
             break;
         }
     }
     // Whole points: a floor rounds up so it is never cut, a share to the
-    // nearest, and the last child still sharing absorbs the difference.
+    // nearest, and the last child still sharing absorbs the difference
+    // (the last one at all when every child is held).
     let mut lens: Vec<f64> = (0..n)
-        .map(|i| {
-            if fixed[i] {
-                floor[i].ceil()
-            } else {
-                (left * weights[i] / free_w).round()
-            }
+        .map(|i| match fixed[i] {
+            Some(l) => l.ceil(),
+            None => (left * weights[i] / free_w).round(),
         })
         .collect();
-    let absorb = (0..n).rev().find(|&i| !fixed[i]).unwrap_or(n - 1);
+    let absorb = (0..n).rev().find(|&i| fixed[i].is_none()).unwrap_or(n - 1);
     lens[absorb] = (lens[absorb] + avail - lens.iter().sum::<f64>()).max(0.0);
     let mut cum = 0.0;
     for (i, &l) in lens.iter().enumerate() {
@@ -241,7 +307,8 @@ fn weight(tree: &Tree, id: NodeId) -> f64 {
 /// minimums exceed the length, each keeps its minimum anyway, the master
 /// at the leading edge and the stack at the trailing one, and they
 /// overlap by the shortfall: cut to the length, the stack's window kept
-/// its minimum and ran off the monitor.
+/// its minimum and ran off the monitor. While the minimums fit, a side
+/// that cannot use its share (its maximum) gives the rest to the other.
 fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect, bool) {
     let layout = tree.layout_of(id);
     let axis = layout.axis();
@@ -261,7 +328,21 @@ fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect, 
         let stack = with_span(rect, axis, start + len - s_len, s_len);
         return (master, stack, true);
     }
-    let m_len = (avail * ratio).round().min(avail - s_min).max(m_min);
+    let m_cap = max_len(tree, kids[0], axis, ctx.inner, ctx.max).floor();
+    let s_cap = kids[1..]
+        .iter()
+        .map(|&c| max_len(tree, c, axis, ctx.inner, ctx.max))
+        .fold(0.0, f64::max)
+        .floor();
+    // The master's length lies within its bounds and leaves the stack
+    // within its own; a maximum that would cut into a minimum gives way.
+    let (lo, hi) = (m_min.max(avail - s_cap), m_cap.min(avail - s_min));
+    let (lo, hi) = if lo <= hi {
+        (lo, hi)
+    } else {
+        (m_min, avail - s_min)
+    };
+    let m_len = (avail * ratio).round().min(hi).max(lo);
     let master = with_span(rect, axis, start, m_len);
     let stack = with_span(
         rect,
@@ -325,6 +406,7 @@ pub fn compute(tree: &Tree, root: NodeId, p: &Params<'_>, out: &mut Vec<Placemen
         pad: p.accordion_padding,
         ratio: p.master_ratio,
         min: p.min,
+        max: p.max,
     };
     place(tree, root, p.gaps.outer.apply(p.area), 0, &ctx, out);
 }
@@ -391,7 +473,7 @@ fn place_row(
 ) {
     let axis = row_axis(tree.layout_of(container));
     let (start, len) = span(&rect, axis);
-    let (spans, overlap) = tile_spans(tree, kids, axis, start, len, ctx.inner, ctx.min);
+    let (spans, overlap) = tile_spans(tree, kids, axis, start, len, ctx);
     // Overlapping tiles stack like an accordion: the focused one (or the
     // container's most recent) on top.
     let raised = if overlap {
@@ -429,6 +511,7 @@ pub fn node_rect(tree: &Tree, root: NodeId, prm: &Params<'_>, node: NodeId) -> O
         pad: prm.accordion_padding,
         ratio: prm.master_ratio,
         min: prm.min,
+        max: prm.max,
     };
     let layout = tree.layout_of(p);
     let kids = tree.children(p);
@@ -452,10 +535,10 @@ pub fn node_rect(tree: &Tree, root: NodeId, prm: &Params<'_>, node: NodeId) -> O
         }
         let axis = row_axis(layout);
         let (start, len) = span(&stack, axis);
-        let (pos, l) = tile_spans(tree, &kids[1..], axis, start, len, ctx.inner, ctx.min).0[i - 1];
+        let (pos, l) = tile_spans(tree, &kids[1..], axis, start, len, &ctx).0[i - 1];
         return Some(with_span(stack, axis, pos, l));
     }
-    let (pos, l) = tile_spans(tree, kids, axis, start, len, ctx.inner, ctx.min).0[i];
+    let (pos, l) = tile_spans(tree, kids, axis, start, len, &ctx).0[i];
     Some(with_span(pr, axis, pos, l))
 }
 
@@ -490,6 +573,7 @@ mod tests {
             accordion_padding: pad,
             master_ratio: 0.55,
             min: &|_| None,
+            max: &|_| None,
         };
         compute(t, root, &p, &mut out);
         out
@@ -529,6 +613,7 @@ mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.55,
             min,
+            max: &|_| None,
         };
         let mut out = Vec::new();
         compute(&t, root, &p, &mut out);
@@ -631,6 +716,7 @@ mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.55,
             min: &min,
+            max: &|_| None,
         };
         compute(&t, root, &p, &mut out);
         let r = |w: WindowId| out.iter().find(|p| p.window == w).unwrap().rect;
@@ -863,7 +949,8 @@ mod tests {
                         focused: None,
                         accordion_padding: 0.0,
                         master_ratio: 0.55,
-                        min: &|_| None
+                        min: &|_| None,
+                        max: &|_| None
                     },
                     leaf
                 ),
@@ -881,6 +968,7 @@ mod tests {
                 accordion_padding: 0.0,
                 master_ratio: 0.55,
                 min: &|_| None,
+                max: &|_| None,
             },
             v,
         )
@@ -943,6 +1031,7 @@ mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.55,
             min: &|_| None,
+            max: &|_| None,
         };
         for pl in run(&t, root, area, &g, None, 0.0) {
             let leaf = t.leaf_of_window(root, pl.window).unwrap();
@@ -988,12 +1077,42 @@ mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.6,
             min: &min,
+            max: &|_| None,
         };
         let mut out = Vec::new();
         compute(&t, root, &p, &mut out);
         assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 550.0, 600.0));
         assert_eq!(out[1].rect, Rect::new(550.0, 0.0, 450.0, 300.0));
         assert!(out.iter().all(|p| p.z == 0));
+    }
+
+    #[test]
+    fn a_side_that_cannot_use_its_share_gives_it_to_the_other() {
+        // The master stops at 400 wide: the stack takes the 600 left.
+        // Then the stack's windows stop at 200: the master takes the rest,
+        // though its own ratio is smaller.
+        let (t, root, _, ws) = master(3, Layout::HMaster);
+        let g = gaps(0.0, 0.0);
+        let run = |max: &dyn Fn(WindowId) -> Option<Size>| {
+            let p = Params {
+                area: Rect::new(0.0, 0.0, 1000.0, 600.0),
+                gaps: &g,
+                focused: None,
+                accordion_padding: 0.0,
+                master_ratio: 0.55,
+                min: &|_| None,
+                max,
+            };
+            let mut out = Vec::new();
+            compute(&t, root, &p, &mut out);
+            out
+        };
+        let out = run(&|w| (w == ws[0]).then_some(Size { w: 400.0, h: 0.0 }));
+        assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 400.0, 600.0));
+        assert_eq!(out[1].rect, Rect::new(400.0, 0.0, 600.0, 300.0));
+        let out = run(&|w| (w != ws[0]).then_some(Size { w: 200.0, h: 0.0 }));
+        assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert_eq!(out[1].rect, Rect::new(800.0, 0.0, 200.0, 300.0));
     }
 
     #[test]
@@ -1018,6 +1137,7 @@ mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.55,
             min: &min,
+            max: &|_| None,
         };
         let mut out = Vec::new();
         compute(&t, root, &p, &mut out);

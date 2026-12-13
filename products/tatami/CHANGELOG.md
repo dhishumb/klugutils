@@ -6,6 +6,35 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- A floating window stays floating across a hot swap and a restart.
+  Tailscale's window floated (it called itself a dialog when it opened);
+  a day later the hot swap to 3.1.2 asked it again, it now said it was an
+  ordinary window, and the restore tiled it, alone on the 2560 monitor it
+  could not fill. The saved layout now says when a float was settled
+  (`stays`), and such a window floats again whatever it says of itself.
+  Layouts saved before this release do not say so and keep the old rule
+  (a saved float comes back a tile when the window says it is one), since
+  layouts from before 1.0 recorded launch-time floats.
+- Windows with a minimum or maximum size settle once and stay put.
+  Tatami forgot every refused size after half a minute and asked again,
+  so Podman and Tailscale side by side moved back and forth every half
+  minute with nobody touching anything. A minimum the window resized to,
+  or one shown by a window managed longer than half a minute, is now kept
+  for as long as the window is open; only a new window that did not move
+  at all (an app still launching) is asked once more.
+- A window that cannot grow is no longer taken for one that cannot
+  shrink. Asked for 2544 wide, Tailscale stopped at 1280; that was
+  recorded as a minimum of 1280, so on the next monitor its neighbour was
+  squeezed below its own minimum and the two overlapped. A window that
+  stops well short of the size asked now has a maximum: it sits in the
+  top-left corner of its tile, its neighbours take the space it cannot
+  use, and it is never asked to grow past it. A small shortfall (a
+  terminal rounding to whole cells) is not taken for a maximum.
+- Drag a window to a size its learned limits ruled out (or its app
+  resizes it there) and the limits are forgotten.
+
 ## [3.1.2] - 2026-12-11
 
 ### Added

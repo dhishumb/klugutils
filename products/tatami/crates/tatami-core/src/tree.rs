@@ -1240,6 +1240,7 @@ pub(crate) mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.55,
             min: &|_| None,
+            max: &|_| None,
         };
         crate::layout::compute(&t, root, &p, &mut out);
         let frames = |w: WindowId| out.iter().find(|p| p.window == w).map(|p| p.rect);
@@ -1354,6 +1355,7 @@ pub(crate) mod tests {
             accordion_padding: 0.0,
             master_ratio: 0.55,
             min: &|_| None,
+            max: &|_| None,
         };
         crate::layout::compute(&t, root, &p, &mut out);
         let frames = |w: WindowId| out.iter().find(|p| p.window == w).map(|p| p.rect);

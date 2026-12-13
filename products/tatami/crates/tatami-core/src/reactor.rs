@@ -25,7 +25,9 @@ use slotmap::SlotMap;
 use tatami_config::Config;
 use tatami_help::tables::{OverviewAct, overview_act};
 use tatami_keymap::{KeyChord, KeyInput, KeyName, KeyState, Keymap, Level, OverlayChange};
-use tatami_protocol::{Action, IpcEvent, Layout, MonitorTarget, Rect, Response, WindowHandle};
+use tatami_protocol::{
+    Action, IpcEvent, Layout, MonitorTarget, Rect, Response, Size, WindowHandle,
+};
 use tatami_state::SavedState;
 
 use crate::ids::{MonitorId, NodeId, WindowId, WorkspaceId};
@@ -185,9 +187,12 @@ const ERROR_RETRY: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
 ];
-/// A refused size is a minimum for this long, then tried again: an app
-/// that ignored writes while launching would otherwise keep its launch
-/// size as a minimum for the daemon's life.
+/// A minimum learned from a write the window did not move for at all is
+/// held this long, then tried once more: an app that ignored writes while
+/// launching would otherwise keep its launch size as a minimum for the
+/// window's life. Refused the same way again, or by a window that changed
+/// size on the write, or one managed longer than this, a minimum is kept
+/// (`Learned`).
 const STUBBORN_FOR: Duration = Duration::from_secs(30);
 /// A window floated on its own word (modal, or fixed-size with no zoom)
 /// is asked again on every rescan for this long and tiled as soon as it
@@ -230,6 +235,10 @@ const LATE_VERIFY: Duration = Duration::from_millis(800);
 /// dropped, and the sweep's rewrite lands it; two is an app that ignores
 /// writes, and asking every few seconds for ever would only churn.
 const SLOT_TRIES: u8 = 2;
+/// The most a window rounding its size to its own grid (a terminal's
+/// cells) falls short of the size asked. A window that resized on a write
+/// and stopped further short than this has a maximum (`Ceiling`).
+const SNAP_AT_MOST: f64 = 64.0;
 /// A frame request is skipped when the window is already this close.
 const SKIP_EPS: f64 = 1.0;
 /// A reported frame counts as the one we asked for within this.
@@ -245,6 +254,9 @@ struct FrameTx {
     /// changed no size from this is the sign of a minimum; the live
     /// `frame` is no measure, a move echo has already changed it.
     before: Rect,
+    /// The frame from before the first write: whether the window changed
+    /// size at all for this transaction (`Learned`).
+    origin: Rect,
     /// 1-based.
     attempt: u8,
     /// Writes in a row that returned an AX error (`ERROR_RETRY`).
@@ -265,11 +277,11 @@ struct Managed {
     leaf: Option<NodeId>,
     /// Floating window's frame from before it was parked.
     float_frame: Option<Rect>,
-    /// Until when `w.stubborn` holds (`STUBBORN_FOR`).
-    stubborn_until: Option<Instant>,
-    /// The size last refused, so the re-probe every `STUBBORN_FOR` does
-    /// not warn about the same refusal again.
-    last_refused: Option<tatami_protocol::Size>,
+    /// The minimum its refusals taught (`w.stubborn` is kept in step).
+    learned: Learned,
+    /// When it was adopted: a window this young may belong to an app still
+    /// launching, whose ignored writes prove nothing (`STUBBORN_FOR`).
+    adopted_at: Instant,
     /// Floated on the window's own word; asked again until then.
     shape_until: Option<Instant>,
     /// Rescans in a row that found it off screen (`HIDDEN_AFTER`).
@@ -307,6 +319,44 @@ struct Managed {
     /// Minimised by us because it would not hide (`shelve`): shown
     /// again with its workspace.
     shelved: bool,
+}
+
+/// The minimum a window's refusals taught, per dimension (0: none). Its
+/// maximum is learned on the window itself (`Ceiling`).
+///
+/// A window asked for less than it took has a minimum. It is proven, and
+/// kept for the window's life, when the window changed size on the write
+/// (it answered and stopped at its minimum), when the window has been
+/// managed `STUBBORN_FOR` already, or when the same refusal comes back
+/// after a hold. A window that did not move at all, young, may only be an
+/// app still launching that drops every write: that minimum is held for
+/// `STUBBORN_FOR` and asked once more. Kept, it is asked again only when
+/// the window is seen smaller than it (`relax`), which a minimum cannot.
+/// Never on a clock: a relayout every half minute asking a size the
+/// window refuses moved it and its neighbours back and forth for good.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Learned {
+    min: tatami_protocol::Size,
+    /// Unproven, held until `until`.
+    soft: tatami_protocol::Size,
+    until: Option<Instant>,
+    /// The last held minimum, kept past its hold: the same refusal
+    /// again proves it.
+    last_soft: tatami_protocol::Size,
+}
+
+impl Learned {
+    /// The minimum the layout plans for: proven, and held while it holds.
+    fn min_now(&self) -> Option<tatami_protocol::Size> {
+        let s = match self.until {
+            Some(_) => tatami_protocol::Size {
+                w: self.min.w.max(self.soft.w),
+                h: self.min.h.max(self.soft.h),
+            },
+            None => self.min,
+        };
+        (s.w > 0.0 || s.h > 0.0).then_some(s)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -624,15 +674,134 @@ fn satisfied(w: &Window, frame: &Rect, target: &Rect, eps: f64) -> bool {
     if frame.approx_eq(target, eps) {
         return true;
     }
-    w.insists().is_some_and(|s| {
-        let fits = |got: f64, want: f64, insist: f64| {
-            (got - want).abs() <= eps || (insist > 0.0 && (got - insist).abs() <= eps)
-        };
-        (frame.x - target.x).abs() <= eps
-            && (frame.y - target.y).abs() <= eps
-            && fits(frame.w, target.w, s.w)
-            && fits(frame.h, target.h, s.h)
-    })
+    let ins = w.insists().unwrap_or_default();
+    let c = &w.ceiling;
+    if ins == tatami_protocol::Size::default() && *c == crate::window::Ceiling::default() {
+        return false;
+    }
+    // Per dimension: as asked; at its minimum; at its maximum when asked
+    // for more; or where it stopped short of this very size before.
+    let fits = |got: f64, want: f64, insist: f64, max: f64, short: f64, short_of: f64| {
+        (got - want).abs() <= eps
+            || (insist > 0.0 && (got - insist).abs() <= eps)
+            || (max > 0.0 && want > max && (got - max).abs() <= eps)
+            || (short > 0.0 && (got - short).abs() <= eps && (want - short_of).abs() <= eps)
+    };
+    (frame.x - target.x).abs() <= eps
+        && (frame.y - target.y).abs() <= eps
+        && fits(frame.w, target.w, ins.w, c.max.w, c.short.w, c.short_of.w)
+        && fits(frame.h, target.h, ins.h, c.max.h, c.short.h, c.short_of.h)
+}
+
+/// What a window seen at `r` proves wrong about its learned sizes: a
+/// minimum it is now smaller than, a maximum it is now larger than, a stop
+/// it is now past. Those are forgotten, so the next layout asks again
+/// (a user's drag, an app resizing itself, a limit an app lifted).
+/// Whether anything was forgotten.
+fn relax(m: &mut Managed, r: Rect) -> bool {
+    let before = (m.learned, m.w.ceiling);
+    let e = MATCH_EPS;
+    let l = &mut m.learned;
+    for (seen, min, soft) in [
+        (r.w, &mut l.min.w, &mut l.soft.w),
+        (r.h, &mut l.min.h, &mut l.soft.h),
+    ] {
+        if *min > 0.0 && seen < *min - e {
+            *min = 0.0;
+        }
+        if *soft > 0.0 && seen < *soft - e {
+            *soft = 0.0;
+        }
+    }
+    if l.soft == tatami_protocol::Size::default() {
+        l.until = None;
+    }
+    let c = &mut m.w.ceiling;
+    for (seen, max, short, short_of) in [
+        (r.w, &mut c.max.w, &mut c.short.w, &mut c.short_of.w),
+        (r.h, &mut c.max.h, &mut c.short.h, &mut c.short_of.h),
+    ] {
+        if *max > 0.0 && seen > *max + e {
+            *max = 0.0;
+        }
+        if *short > 0.0 && seen > *short + e {
+            *short = 0.0;
+            *short_of = 0.0;
+        }
+    }
+    m.w.stubborn = m.learned.min_now();
+    (m.learned, m.w.ceiling) != before
+}
+
+/// Take in the minimum a refusal showed (`min`, per dimension, 0: none
+/// refused there), for a write made from `origin`. See `Learned`.
+fn learn_min(l: &mut Learned, min: Size, origin: Rect, now: Instant, old: bool) {
+    let mut held = false;
+    for (got, from, proven, soft, last) in [
+        (min.w, origin.w, &mut l.min.w, &mut l.soft.w, l.last_soft.w),
+        (min.h, origin.h, &mut l.min.h, &mut l.soft.h, l.last_soft.h),
+    ] {
+        if got <= 0.0 {
+            continue;
+        }
+        let moved = (got - from).abs() > MATCH_EPS;
+        let again = last > 0.0 && (got - last).abs() <= MATCH_EPS;
+        if moved || old || again {
+            *proven = got;
+            *soft = 0.0;
+        } else {
+            *soft = got;
+            held = true;
+        }
+    }
+    if held {
+        l.until = Some(now + STUBBORN_FOR);
+    } else if l.soft == Size::default() {
+        l.until = None;
+    }
+}
+
+/// Take in where a window stopped short of the size asked (`short`, per
+/// dimension, 0: none) when asked for `want` from `origin`. See `Ceiling`.
+fn learn_short(c: &mut crate::window::Ceiling, short: Size, want: Rect, origin: Rect) {
+    for (got, asked, from, max, s, s_of) in [
+        (
+            short.w,
+            want.w,
+            origin.w,
+            &mut c.max.w,
+            &mut c.short.w,
+            &mut c.short_of.w,
+        ),
+        (
+            short.h,
+            want.h,
+            origin.h,
+            &mut c.max.h,
+            &mut c.short.h,
+            &mut c.short_of.h,
+        ),
+    ] {
+        if got <= 0.0 {
+            continue;
+        }
+        let moved = (got - from).abs() > MATCH_EPS;
+        if (moved && asked - got > SNAP_AT_MOST)
+            || (*s > 0.0 && (got - *s).abs() <= MATCH_EPS && (asked - *s_of).abs() > MATCH_EPS)
+        {
+            // It resized on the write and stopped further short than any
+            // grid rounds, or it stopped at the same size for another
+            // size asked: a maximum.
+            *max = got;
+            *s = 0.0;
+            *s_of = 0.0;
+        } else if *max > 0.0 && (got - *max).abs() <= MATCH_EPS {
+            // At its known maximum already.
+        } else {
+            *s = got;
+            *s_of = asked;
+        }
+    }
 }
 
 /// Workspace factory for `WorkspaceModel` callbacks.
@@ -1525,7 +1694,7 @@ impl<P: Platform> Reactor<P> {
             self.chooser_due(),
             self.settle_until.filter(|_| !self.away.any()),
             self.reassert_at.filter(|_| !self.session_held()),
-            self.wins.values().filter_map(|m| m.stubborn_until).min(),
+            self.wins.values().filter_map(|m| m.learned.until).min(),
             Some(self.next_app_scan),
         ]
         .into_iter()
@@ -4348,7 +4517,8 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Lay every workspace out again from what the window server says,
-    /// with every give-up forgotten: a minimum learned (`stubborn`), a
+    /// with every give-up forgotten: a minimum held but not proven
+    /// (`Learned`; a proven one is the app's and stays), a
     /// slot given up on (`missed`, `relay`), a hide given up on, and a
     /// hold for an app's own full screen unless it was taken up in calm
     /// and the window still covers its own monitor. A window its app
@@ -4390,12 +4560,13 @@ impl<P: Platform> Reactor<P> {
                     freed += 1;
                 }
             }
-            if m.stubborn_until.is_some() || m.w.stubborn.is_some() {
+            if m.learned.until.is_some() {
                 forgot += 1;
             }
-            m.stubborn_until = None;
-            m.w.stubborn = None;
-            m.last_refused = None;
+            m.learned.until = None;
+            m.learned.soft = Size::default();
+            m.learned.last_soft = Size::default();
+            m.w.stubborn = m.learned.min_now();
             m.missed = 0;
             m.relay = false;
             m.hide_tries = 0;
@@ -5894,8 +6065,8 @@ impl<P: Platform> Reactor<P> {
             ws,
             leaf: None,
             float_frame: None,
-            stubborn_until: None,
-            last_refused: None,
+            learned: Learned::default(),
+            adopted_at: self.now,
             shape_until: on_word.then(|| self.now + SHAPE_RECHECK_FOR),
             off_screen: 0,
             slot: None,
@@ -6665,20 +6836,12 @@ impl<P: Platform> Reactor<P> {
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
         // A window that has refused a size, or whose platform declared a
-        // minimum, gets at least that size from the layout itself; weights
-        // are never touched for it.
+        // minimum, gets at least that size from the layout itself, and no
+        // more than a maximum it has shown; weights are never touched for
+        // it.
         let wins = &self.wins;
-        let now = self.now;
-        let min = |w: WindowId| {
-            wins.get(w).and_then(|m| {
-                let learned = m
-                    .stubborn_until
-                    .is_some_and(|t| t > now)
-                    .then_some(m.w.stubborn)
-                    .flatten();
-                crate::window::larger(m.w.declared_min, learned)
-            })
-        };
+        let min = |w: WindowId| wins.get(w).and_then(|m| m.w.insists());
+        let max = |w: WindowId| wins.get(w).and_then(|m| m.w.max());
         let params = layout::Params {
             area,
             gaps: &self.gaps,
@@ -6686,6 +6849,7 @@ impl<P: Platform> Reactor<P> {
             accordion_padding: self.pad,
             master_ratio: self.master_ratio,
             min: &min,
+            max: &max,
         };
         layout::compute(&self.tree, root, &params, &mut out);
         let mut changed = false;
@@ -6697,6 +6861,9 @@ impl<P: Platform> Reactor<P> {
                 p.rect
             };
             overlapping |= p.z > 0;
+            // The size it takes, in the slot's corner: asked for more, a
+            // window with a maximum would be asked again on every layout.
+            let rect = self.wins.get(p.window).map_or(rect, |m| m.w.fit(rect));
             let mut target = rect;
             if let Some(m) = self.wins.get_mut(p.window) {
                 if m.slot != Some(rect) {
@@ -6781,8 +6948,7 @@ impl<P: Platform> Reactor<P> {
         let m = &mut self.wins[id];
         // A declared minimum is enforced by the platform itself, so its
         // writes land as asked: one check is all they need too.
-        let stubborn = !parking
-            && (m.stubborn_until.is_some_and(|t| t > self.now) || m.w.declared_min.is_some());
+        let stubborn = !parking && (m.w.insists().is_some() || m.w.ceiling != Default::default());
         let t0 = Instant::now();
         // Position first, then size, then position again: an app that clamps
         // the window to the screen (Chrome) would otherwise refuse a grow from
@@ -6813,6 +6979,7 @@ impl<P: Platform> Reactor<P> {
             win: id,
             target: rect,
             before,
+            origin: before,
             // A known minimum: this is the last attempt, so the one
             // verify ends it.
             attempt: if stubborn && !errored {
@@ -6860,15 +7027,18 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
-    /// Minimums learned `STUBBORN_FOR` ago are forgotten and their
-    /// workspaces laid out again, so the size is asked for once more.
+    /// Minimums held `STUBBORN_FOR` without proof are dropped and their
+    /// workspaces laid out again, so the size is asked for once more; a
+    /// proven minimum stays.
     fn expire_stubborn(&mut self) {
         let now = self.now;
         let mut again: Vec<WorkspaceId> = Vec::new();
         for m in self.wins.values_mut() {
-            if m.stubborn_until.is_some_and(|t| t <= now) {
-                m.stubborn_until = None;
-                m.w.stubborn = None;
+            if m.learned.until.is_some_and(|t| t <= now) {
+                m.learned.until = None;
+                m.learned.last_soft = m.learned.soft;
+                m.learned.soft = Size::default();
+                m.w.stubborn = m.learned.min_now();
                 // Asked for while the minimum held, the slot may be one
                 // the window never reached; kept, the expectation would
                 // skip the write that asks again.
@@ -7027,48 +7197,64 @@ impl<P: Platform> Reactor<P> {
                 t.deadline = (tx.started + LATE_VERIFY).max(now);
                 i += 1;
             } else {
-                // Only the refused dimension is a minimum; the other one was
-                // accepted and must stay free to shrink (a column of two).
-                let refused = |got: f64, want: f64| {
-                    if (got - want).abs() > MATCH_EPS {
-                        got
-                    } else {
-                        0.0
-                    }
+                // Only a refused dimension teaches anything; the other one
+                // was accepted and must stay free to change (a column of
+                // two). Larger than asked is a minimum, smaller a stop
+                // short (`Ceiling`).
+                let over = |got: f64, want: f64| {
+                    if got - want > MATCH_EPS { got } else { 0.0 }
                 };
-                let min = tatami_protocol::Size {
-                    w: refused(actual.w, tx.target.w),
-                    h: refused(actual.h, tx.target.h),
+                let under = |got: f64, want: f64| {
+                    if want - got > MATCH_EPS { got } else { 0.0 }
+                };
+                let min = Size {
+                    w: over(actual.w, tx.target.w),
+                    h: over(actual.h, tx.target.h),
+                };
+                let short = Size {
+                    w: under(actual.w, tx.target.w),
+                    h: under(actual.h, tx.target.h),
                 };
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);
-                if min.w == 0.0 && min.h == 0.0 {
+                if min == Size::default() && short == Size::default() {
                     m.missed = m.missed.saturating_add(1);
                     // The size landed and the position did not: nothing
-                    // about a minimum, and a window marked stubborn for it
+                    // about a size, and a window marked stubborn for it
                     // would have its next writes checked only once. Left
                     // to the next layout or the sweep.
                     tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, got = ?actual, "window did not move");
                     continue;
                 }
-                if m.last_refused == Some(min) {
-                    tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, "still refuses its frame");
-                } else {
+                let was = (m.learned, m.w.ceiling, m.w.stubborn, m.w.max());
+                let old = now.saturating_duration_since(m.adopted_at) >= STUBBORN_FOR;
+                learn_min(&mut m.learned, min, tx.origin, now, old);
+                learn_short(&mut m.w.ceiling, short, tx.target, tx.origin);
+                m.w.stubborn = m.learned.min_now();
+                // Said once per new minimum or maximum; a stop short (a
+                // terminal's cells, maybe) and the same refusal again are
+                // only debug.
+                if (m.w.stubborn, m.w.max()) != (was.2, was.3) {
                     tracing::warn!(
                         app = %m.w.app_label(),
                         window = ?m.w.handle,
                         wanted = ?tx.target,
                         got = ?actual,
+                        min = ?m.learned.min_now(),
+                        max = ?m.w.max(),
+                        held = m.learned.until.is_some(),
                         "window refuses its frame; keeping its size"
                     );
+                } else {
+                    tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, "still refuses its frame");
                 }
-                m.last_refused = Some(min);
-                m.stubborn_until = Some(now + STUBBORN_FOR);
-                // The layout changes only for a new minimum; the same one
-                // again would only write this window again, and a window
-                // that ignores every write would be written for ever.
-                if m.w.stubborn.replace(min) != Some(min) && !regrow.contains(&m.ws) {
+                // The layout changes only for a new minimum or maximum;
+                // the same one again would only write this window again,
+                // and a window that ignores every write would be written
+                // for ever. A stop short changes no layout: that size is
+                // only not asked for again.
+                if (m.w.stubborn, m.w.max()) != (was.2, was.3) && !regrow.contains(&m.ws) {
                     regrow.push(m.ws);
                 }
                 // At its insisted size in the right place is in its slot;
@@ -7164,6 +7350,19 @@ impl<P: Platform> Reactor<P> {
         let unchanged = m.w.frame.approx_eq(&r, MATCH_EPS);
         m.w.frame = r;
         let kind = m.w.kind;
+        // Seen at a size its learned limits say it cannot take: they were
+        // wrong, or its app changed them. Not while parked (macOS cuts a
+        // window to a small screen) and not in a full screen of any kind.
+        if matches!(kind, WindowKind::Tiled | WindowKind::Floating)
+            && !m.app_full
+            && (m.w.stubborn.is_some() || m.w.ceiling != Default::default())
+        {
+            let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
+            let m = &mut self.wins[id];
+            if !parking::is_parked(&r, &mons) && relax(m, r) {
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, at = ?r, "window took a size its learned limits ruled out; forgetting them");
+            }
+        }
         if !self.enabled {
             return;
         }

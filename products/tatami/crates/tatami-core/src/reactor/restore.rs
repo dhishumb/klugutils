@@ -32,6 +32,8 @@ pub(super) struct Spec {
     /// The placeholder leaf of a tiled spec; `None` for a floating one.
     leaf: Option<NodeId>,
     float: Option<Rect>,
+    /// A floating spec whose float was settled (`SavedFloating::stays`).
+    stays: bool,
     /// The saved workspace's focused window.
     focus: bool,
     /// Bundle id, or app name for apps without one.
@@ -248,6 +250,9 @@ impl<P: Platform> Reactor<P> {
                 SavedFloating {
                     window: self.saved_window(id),
                     frame: m.float_frame.unwrap_or(m.w.frame),
+                    // Floated on its own word and still being asked again:
+                    // a launch-time answer, not yet the window's kind.
+                    stays: m.shape_until.is_none_or(|t| t <= self.now),
                 }
             })
             .collect();
@@ -256,6 +261,7 @@ impl<P: Platform> Reactor<P> {
                 sp.float.map(|frame| SavedFloating {
                     window: sp.saved.clone(),
                     frame,
+                    stays: sp.stays,
                 })
             }));
         }
@@ -409,6 +415,7 @@ impl<P: Platform> Reactor<P> {
                         ws,
                         leaf: Some(leaf),
                         float: None,
+                        stays: false,
                         focus: focus == Some(*idx),
                         key: spec_key(window),
                         held: None,
@@ -564,6 +571,7 @@ impl<P: Platform> Reactor<P> {
                             ws,
                             leaf: None,
                             float: Some(f.frame),
+                            stays: f.stays,
                             focus: false,
                             key: spec_key(&f.window),
                             held: None,
@@ -855,15 +863,29 @@ impl<P: Platform> Reactor<P> {
                 self.wins[id].w.kind = WindowKind::Tiled;
                 self.attach(id, ws, false);
             }
-            // Saved floating, but a tile now (a rule or the user's own
-            // `alt+t` would have it floating already): tiled. Layouts
-            // saved before 1.0 recorded windows floated on a launch-time
-            // answer, and honouring them re-floated a whole desk.
-            None if self.wins[id].w.kind != WindowKind::Floating => {
+            // Saved floating, but a tile now, from a file that does not
+            // say the float was settled: tiled. Layouts saved before 1.0
+            // recorded windows floated on a launch-time answer, and
+            // honouring them re-floated a whole desk.
+            None if self.wins[id].w.kind != WindowKind::Floating && !spec.stays => {
                 self.wins[id].w.kind = WindowKind::Tiled;
                 self.attach(id, ws, false);
             }
             None => {
+                // Saved floating as its settled kind: it floats again,
+                // whatever the window says of itself today. A hot swap or
+                // a restart must not change what a window is (Tailscale,
+                // 2026-12-13: floating on its word for a day, tiled by the
+                // swap onto a monitor it could not fill).
+                let m = &mut self.wins[id];
+                if m.w.kind != WindowKind::Floating {
+                    tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "restore: floating again, as it was saved");
+                    m.w.kind = WindowKind::Floating;
+                }
+                if spec.stays {
+                    // Its float is settled; no recheck tiles it.
+                    m.shape_until = None;
+                }
                 let area = self
                     .monitors
                     .get(self.ws_monitor(ws))

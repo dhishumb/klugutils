@@ -319,22 +319,30 @@ child arrives.
 
 **Layout** (`layout::compute(tree, root, &Params, &mut out)`). One
 pass into the caller's reused vector. `Params` holds the visible area,
-gaps, focused leaf, accordion padding, the default master ratio and
-`min: MinOf` (each window's known minimum size). A master container
+gaps, focused leaf, accordion padding, the default master ratio,
+`min: MinOf` and `max: MaxOf` (each window's known minimum and maximum
+size). A master container
 splits its length by the ratio (the master never below its minimum, the
-stack keeping its own when both fit) and tiles the stack across the
+stack keeping its own when both fit, and a side that cannot use its
+share, by its maximum, giving the rest to the other) and tiles the stack across the
 split like any row; if the master's and the stack's minimums exceed the
 length, each keeps its minimum, master at the leading edge and stack at
 the trailing one, and the side on the focus path is raised. Tiles share
 their length by weight, water-filling: a child that would fall below its
 floor is clamped there and the rest share what is left, until stable;
-whole points, floors rounded up, the last unclamped child absorbing the
-rounding. A child's floor is its minimum, and for a child the user grew
+then a child whose share would pass its cap (its maximum) is held at it
+the same way; whole points, floors rounded up, caps down, the last
+unclamped child absorbing the rounding (the last child when every one
+is held: its span is larger than its window). A child's floor is its minimum, and for a child the user grew
 (weight above the row's mean) also its weighted share, so a resize is
 never capped by a neighbour's minimum. If the floors alone exceed the
 space, each child takes the larger of its floor and its share and they
 overlap evenly, first at the left edge, last at the right, so nothing
-leaves the monitor. Minimums never touch weights. Accordions offset by `accordion_padding`, stack by `z`.
+leaves the monitor. Minimums and maximums never touch weights. The
+reactor asks each window for its span cut to what it takes
+(`Window::fit`: no larger than its maximum, no smaller than its
+minimum, top-left corner kept), so a window smaller than its span sits
+in the span's corner and the write lands as asked. Accordions offset by `accordion_padding`, stack by `z`.
 
 **Liveness.** The workspace's terminate notification misses a quit and
 relaunch of the same bundle and a re-exec, and the rescans only add,
@@ -391,16 +399,30 @@ a mismatch; a second answer whose size is unchanged from the frame
 before that write (`FrameTx::before`, not the live `frame` a move echo
 has already changed) at the right position stops early. Before giving
 up, one more read at `LATE_VERIFY` (800 ms after the first write): a
-slow app resizes long after it moves. On giving up, `stubborn` records
-only the refused dimension (the other stays free to shrink) and, for a
-new minimum, the workspace is laid out again with it; a window whose
-size landed and position did not learns no minimum. `satisfied`
-compares per dimension: a refused one may sit at its insisted size,
-the other must be the asked one. Stubborn holds for `STUBBORN_FOR`
-(30 s); its writes are verified once, with no rewrite (a write into or
-out of parking gets the full retries). `expire_stubborn` then forgets
-it, clears `expected`, and lays the workspace out again, so a size
-ignored while the app was launching is asked for once more. A platform
+slow app resizes long after it moves. On giving up, only a refused
+dimension teaches anything (the other stays free to change); a window
+whose size landed and position did not learns nothing. Larger than
+asked is a minimum (`Learned`): proven, and kept for the window's life,
+when the window changed size on the write (`FrameTx::origin`, the frame
+before the first write), when it has been managed `STUBBORN_FOR` (30 s)
+already, or when the same refusal comes back after a hold; otherwise (a
+young window that did not move at all, as an app still launching drops
+writes) it is held for `STUBBORN_FOR`, then `expire_stubborn` drops it,
+clears `expected` and lays the workspace out again, so the size is
+asked for once more. Smaller than asked is a stop short (`Ceiling`):
+a maximum when the window resized on the write and stopped more than
+`SNAP_AT_MOST` (64 pt) short, or when it stops at the same size for a
+different size asked; otherwise (a terminal rounding to its cells, or a
+window that did not move) only that size asked is not asked again. A
+new minimum or maximum lays the workspace out again. Nothing learned is
+forgotten on a clock: a window seen at a size its limits rule out (a
+drag, its app resizing it) forgets them (`relax`), and `reassert`
+drops held minimums but keeps proven ones. `satisfied` compares per
+dimension: a refused one may sit at its minimum, at its maximum when
+asked for more, or where it stopped short of this very size; the other
+must be the asked one. A window with anything learned has its writes
+verified once, with no rewrite (a write into or out of parking gets
+the full retries). A platform
 that knows a window's minimum before any write, and enforces it itself
 (`Platform::min_size`: X11's `WM_NORMAL_HINTS`, which the window
 manager applies), gives it once at adopt as `Window::declared_min`: the
@@ -864,9 +886,12 @@ A restored root that is a flat row of tiles takes the config default
 when that is a master layout (`restored_root_layout`): layouts saved
 before the master default convert on restore. A window that floats by
 rule stays floating even when saved in a tiled
-slot, and a window saved floating comes back as a tile unless it floats
-now (by rule, or the user's `alt+t` within the session): layouts saved
-before 1.0 recorded launch-time floats. A snapshot taken mid-session
+slot. A window saved floating with `stays` (its float was settled: a
+rule's, the user's, or its own word past the shape recheck) floats
+again whatever it now says of itself, so a hot swap or a restart never
+turns a float into a tile; one saved without it (files before 3.2)
+comes back as a tile unless it floats now: layouts saved before 1.0
+recorded launch-time floats. A snapshot taken mid-session
 keeps the pending specs.
 Profiles are the same schema in `profiles/<name>.json` (`auto-<secs>`
 when unnamed), handled by the daemon: the CLI path is answered there

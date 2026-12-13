@@ -985,9 +985,16 @@ with `alt+e`, or move one to another workspace. A meeting window, a
 pop-out or a compose window is a tile like any other; `alt+t` floats
 it.
 
-A tile whose app ignores or refuses a size is logged
-(`window refuses its frame`) and remembered for that dimension for
-half a minute. An app that resizes its own tile is put back in its
+Apps with a **maximum size** (Tailscale's window, some settings
+panes) are never asked to grow past it: the window sits in the top-left
+corner of its tile and its neighbours take the width it cannot use.
+
+A tile whose app refuses a size is logged (`window refuses its frame`)
+and its minimum or maximum is remembered for as long as the window is
+open, so the layout settles once and stays settled. A window that did
+not move at all while it was new (an app still launching) is asked once
+more half a minute later. Drag such a window to a size its app allows
+and what was remembered is forgotten. An app that resizes its own tile is put back in its
 slot (within three seconds when it sends no event), and only a drag
 with the mouse button held swaps two tiles.
 

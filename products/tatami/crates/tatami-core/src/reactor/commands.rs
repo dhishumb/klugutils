@@ -1034,12 +1034,10 @@ impl<P: Platform> Reactor<P> {
         let mut sizes: Vec<(NodeId, f64)> = Vec::new();
         let mut cur = Some(leaf);
         let wins = &self.wins;
-        let now = self.now;
-        let min = |w: WindowId| {
-            wins.get(w)
-                .filter(|m| m.stubborn_until.is_some_and(|t| t > now))
-                .and_then(|m| m.w.stubborn)
-        };
+        // What the layout plans with (`relayout`), so the lengths measured
+        // here are the ones on screen.
+        let min = |w: WindowId| wins.get(w).and_then(|m| m.w.insists());
+        let max = |w: WindowId| wins.get(w).and_then(|m| m.w.max());
         let params = layout::Params {
             area,
             gaps: &self.gaps,
@@ -1047,6 +1045,7 @@ impl<P: Platform> Reactor<P> {
             accordion_padding: self.pad,
             master_ratio: self.master_ratio,
             min: &min,
+            max: &max,
         };
         while let Some(n) = cur {
             if let Some(r) = layout::node_rect(&self.tree, root, &params, n) {

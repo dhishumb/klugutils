@@ -469,6 +469,42 @@ mod tests {
     }
 
     #[test]
+    fn a_main_thread_stuck_in_a_hung_call_never_holds_the_keyboard() {
+        // The main thread in one AX call to a hung app (up to the
+        // messaging timeout, and a frame write is several calls) while
+        // keys arrive: each key is answered within the budget, the first
+        // after waiting it out, the rest at once, and none is acted on
+        // late when the main thread comes back.
+        let (mut asker, mut server, seen, _) = counted();
+        let budget = Duration::from_millis(50);
+        // The tap thread types for a second and a half.
+        let tap = thread::spawn(move || {
+            let mut slowest = Duration::ZERO;
+            let t = Instant::now();
+            let mut keys = 0;
+            while t.elapsed() < Duration::from_millis(1500) {
+                let k = Instant::now();
+                assert_eq!(asker.ask(K, budget), KeyDisposition::Pass);
+                slowest = slowest.max(k.elapsed());
+                keys += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            (keys, slowest)
+        });
+        // This thread is the main one, in the hung call: it serves
+        // nothing for two seconds.
+        thread::sleep(Duration::from_secs(2));
+        let (keys, slowest) = tap.join().unwrap();
+        server.serve();
+        assert!(keys > 50, "keys kept flowing: {keys}");
+        assert!(
+            slowest < Duration::from_millis(250),
+            "no key waited past its budget: {slowest:?}"
+        );
+        assert_eq!(seen.load(Ordering::Relaxed), 0, "nothing acted on late");
+    }
+
+    #[test]
     fn a_late_answer_is_not_taken_for_the_next_key() {
         let s = Arc::new(AtomicU64::new(0));
         let s2 = s.clone();

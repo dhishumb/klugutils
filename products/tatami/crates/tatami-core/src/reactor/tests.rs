@@ -461,9 +461,50 @@ fn a_window_whose_app_errors_on_frame_writes_stays_a_tile_and_lands_later() {
 }
 
 #[test]
-fn a_refused_size_is_a_minimum_for_half_a_minute_then_asked_again() {
+fn a_new_window_that_ignores_writes_is_held_to_its_size_then_asked_again() {
     // An app that ignored writes while launching kept its launch size as
-    // a minimum for the daemon's life; now it is asked again later.
+    // a minimum for the daemon's life; a young window that did not move
+    // at all is held to it for half a minute and then asked again.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            Win {
+                bundle: "com.b",
+                title: "b",
+                frame: r(300.0, 0.0, 700.0, H),
+            },
+        ],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            ignore_frames: true,
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start_logged(f, cfg(), None);
+    let id = t.r.by_handle[&h[1]];
+    assert_eq!(t.frame(h[1]).w, 700.0);
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, 300.0, H),
+        "a makes room meanwhile"
+    );
+    assert!(t.r.wins[id].learned.until.is_some(), "held, not proven");
+    t.fake().set_behaviour(h[1], Behaviour::default());
+    t.elapse(Duration::from_secs(31));
+    t.settle();
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn a_minimum_the_window_resized_to_is_kept_and_never_asked_below_again() {
+    // Podman at home: asked for 616, it went to 640. A minimum learned
+    // like that is the app's; forgotten every half minute, the layout
+    // asked 616 again, the window refused, and the neighbours moved back
+    // and forth for good.
     let (f, h) = fake_with(
         vec![mon("m1", 0.0)],
         &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
@@ -476,12 +517,26 @@ fn a_refused_size_is_a_minimum_for_half_a_minute_then_asked_again() {
         },
     );
     let mut t = start_logged(f, cfg(), None);
-    assert_eq!(t.frame(h[1]).w, 700.0);
+    assert_eq!(t.frame(h[1]), r(300.0, 0.0, 700.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 300.0, H));
+    t.calls();
+    for _ in 0..10 {
+        t.elapse(Duration::from_secs(31));
+        t.settle();
+    }
+    assert!(
+        !t.calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::SetFrame { .. })),
+        "nothing is asked again"
+    );
+    // Seen narrower than its minimum (its app lifted it, or the user
+    // dragged it): the minimum is forgotten.
     t.fake().set_behaviour(h[1], Behaviour::default());
-    t.elapse(Duration::from_secs(31));
+    t.fake().user_set_frame(h[1], r(300.0, 0.0, 600.0, H));
     t.settle();
-    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    let id = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[id].w.stubborn, None);
 }
 
 #[test]
@@ -905,7 +960,11 @@ fn window_ignoring_frames_goes_stubborn_after_three_attempts() {
         ]
     );
     let id = t.r.by_handle[&h[0]];
-    assert_eq!(t.r.wins[id].w.stubborn, Some(Size { w: 300.0, h: 300.0 }));
+    // Smaller than asked in both: where it stopped, for that size asked.
+    let c = t.r.wins[id].w.ceiling;
+    assert_eq!(c.short, Size { w: 300.0, h: 300.0 });
+    assert_eq!(c.short_of, Size { w: W, h: H });
+    assert_eq!(t.r.wins[id].w.max(), None, "one stop is no maximum");
     assert!(!t.r.tx_pending(), "no transaction left running");
     t.ok("balance-sizes");
     assert!(
@@ -3777,7 +3836,9 @@ fn restore_keeps_a_rule_floated_window_floating_even_from_a_tiled_slot() {
 #[test]
 fn a_window_saved_floating_comes_back_tiled_unless_it_floats_now() {
     // A desk filed before 1.0 had every window floating on a launch-time
-    // answer; restoring it re-floated the whole desk at work.
+    // answer; restoring it re-floated the whole desk at work. A file
+    // from before 3.2 does not say whether a float was settled
+    // (`stays`), so it keeps this rule.
     let (f, h) = fake_with(
         vec![mon("m1", 0.0)],
         &[win("com.term", "shell", 0.0), win("com.b", "b", 500.0)],
@@ -3790,6 +3851,7 @@ fn a_window_saved_floating_comes_back_tiled_unless_it_floats_now() {
     ws.floating.push(tatami_state::SavedFloating {
         window: saved_win("com.b", "b"),
         frame: r(100.0, 100.0, 300.0, 300.0),
+        stays: false,
     });
     let mut t = start(f, cfg(), Some(saved));
     t.settle();
@@ -3797,6 +3859,80 @@ fn a_window_saved_floating_comes_back_tiled_unless_it_floats_now() {
     assert_eq!(t.r.wins[b].w.kind, WindowKind::Tiled);
     assert_eq!(t.frame(h[0]).w, 500.0);
     assert_eq!(t.frame(h[1]).w, 500.0);
+}
+
+/// Tailscale's window as the home Mac had it: floated on its own word at
+/// launch, then, a day later, an ordinary resizable window.
+fn floated_then_ordinary() -> (FakePlatform, Vec<WindowHandle>) {
+    let f = FakePlatform::new(vec![mon("m1", 0.0)]);
+    let a = f.add_app("com.term", "term");
+    let ts = f.add_app("io.tailscale.ipn.macsys", "Tailscale");
+    let term = f.add_window(a, "shell", r(0.0, 0.0, 300.0, 300.0));
+    let dialog = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: Some(false),
+    };
+    let tw = f.add_window_with(ts, "", r(500.0, 100.0, 300.0, 200.0), dialog);
+    f.take_events();
+    (f, vec![term, tw])
+}
+
+#[test]
+fn a_floating_window_stays_floating_across_a_hot_swap_and_a_restart() {
+    // Tailscale at home: it floated under 3.1.1 (it called itself a
+    // dialog at launch). A day later the hot swap to 3.1.2 asked it again,
+    // it said it was an ordinary window, and the restore tiled it: its own
+    // workspace, stretched over a monitor it could not fill. What a window
+    // is must cross a swap and a restart.
+    let (f, h) = floated_then_ordinary();
+    let mut t = start(f, cfg(), None);
+    let id = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
+    // The recheck ends with it still a dialog: its float is settled.
+    for _ in 0..5 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
+    let float_at = t.frame(h[1]);
+    let saved = t.r.snapshot();
+    assert!(saved.monitors[0].workspaces[0].floating[0].stays);
+    // A day later it is an ordinary window. The swap's manifest is this
+    // snapshot (`handoff`), a restart's is `state.json`; both arrive here
+    // with the same windows still open (same pids and window ids).
+    for (launch, how) in [(false, "hot swap"), (true, "restart")] {
+        let (f, h2) = floated_then_ordinary();
+        assert_eq!(h2, h);
+        f.set_shape(h[1], Shape::document());
+        f.move_silently(h[1], float_at);
+        let now = t.now;
+        f.set_now(now);
+        let mut t2 = T {
+            r: Reactor::new_with(f, cfg(), Some(saved.clone()), now, launch),
+            now,
+            out: Vec::new(),
+        };
+        t2.settle();
+        let id = t2.r.by_handle[&h[1]];
+        assert_eq!(
+            t2.r.wins[id].w.kind,
+            WindowKind::Floating,
+            "{how}: still floating"
+        );
+        assert_eq!(t2.frame(h[1]), float_at, "{how}: where it floated");
+        assert_eq!(
+            t2.frame(h[0]),
+            r(0.0, 0.0, W, H),
+            "{how}: the tile has the monitor"
+        );
+        // And no recheck tiles it later.
+        for _ in 0..5 {
+            t2.elapse(super::APP_SCAN_EVERY);
+            t2.settle();
+        }
+        assert_eq!(t2.r.wins[id].w.kind, WindowKind::Floating, "{how}: settled");
+    }
 }
 
 #[test]
@@ -4052,6 +4188,13 @@ fn a_lock_and_unlock_is_not_a_screen_change() {
         },
     );
     let mut t = start(f, cfg(), None);
+    // b's slot is asked for again by a sweep or two before it is given
+    // up on (`SLOT_TRIES`); that is not the lock's doing.
+    for _ in 0..2 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    t.calls();
     t.out.clear();
     t.replug(vec![]);
     t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
@@ -5803,7 +5946,7 @@ fn a_window_with_a_known_minimum_is_still_checked_when_hidden() {
     // for a size and wrong for a hide.
     let (mut t, h) = two_and_one();
     let id = t.r.by_handle[&h[2]];
-    t.r.wins[id].stubborn_until = Some(t.now + super::STUBBORN_FOR);
+    t.r.wins[id].learned.min = Size { w: W, h: 0.0 };
     t.r.wins[id].w.stubborn = Some(Size { w: W, h: 0.0 });
     t.fake().set_behaviour(
         h[2],
@@ -6773,7 +6916,9 @@ fn a_window_that_snaps_its_width_is_where_it_was_asked_to_be() {
     );
     let mut t = start_logged(f, cfg(), None);
     let id = t.r.by_handle[&h[1]];
-    assert_eq!(t.r.wins[id].w.stubborn, Some(Size { w: 496.0, h: 0.0 }));
+    assert_eq!(t.r.wins[id].w.stubborn, None, "no minimum");
+    assert_eq!(t.r.wins[id].w.max(), None, "a cell is no maximum");
+    assert_eq!(t.r.wins[id].w.ceiling.short.w, 496.0);
     assert_eq!(t.frame(h[1]), r(500.0, 0.0, 496.0, H));
     assert_eq!(
         set_frames(&t.calls(), h[1]).len(),
@@ -6785,6 +6930,10 @@ fn a_window_that_snaps_its_width_is_where_it_was_asked_to_be() {
         t.settle();
     }
     assert!(set_frames(&t.calls(), h[1]).is_empty(), "left alone");
+    // Its slot grows: it is asked for the new width, and takes it.
+    t.fake().remove_window(h[0]);
+    t.settle();
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H));
 }
 
 // ---- named workspaces: layouts from before them, spread, pictures ----------
@@ -9787,4 +9936,231 @@ fn ask_never_for_a_burst_a_rule_a_float_a_notification_a_restore_or_a_lock() {
     session(&mut t, crate::platform::SessionEvent::Locked);
     let _o = open_app(&mut t, "com.o", "o", "o");
     assert!(asking(&t).is_none(), "away");
+}
+
+// ---- size-limited windows in a tiled layout --------------------------------
+
+/// The home Mac's left monitor: 1920x1080 at (-1920, 163).
+fn zowie() -> MonitorInfo {
+    MonitorInfo {
+        uuid: "zowie".into(),
+        name: "ZOWIE RL LCD (2)".into(),
+        frame: r(-1920.0, 163.0, 1920.0, 1080.0),
+        visible: r(-1920.0, 163.0, 1920.0, 1080.0),
+        is_main: false,
+        builtin: false,
+    }
+}
+
+/// The home Mac's middle monitor: 2560x1440 at the origin.
+fn cq32() -> MonitorInfo {
+    MonitorInfo {
+        uuid: "cq32".into(),
+        name: "CQ32G4".into(),
+        frame: r(0.0, 0.0, 2560.0, 1440.0),
+        visible: r(0.0, 0.0, 2560.0, 1440.0),
+        is_main: true,
+        builtin: false,
+    }
+}
+
+/// The shipped layout and gaps (`h_master`, 0.55, 8 inside and out),
+/// windows tiled where they open.
+fn cfg_shipped(layout: Layout) -> Config {
+    let mut c = Config::default();
+    c.layout.default = layout;
+    c.workspaces.new_window = tatami_config::NewWindow::Tile;
+    c.workspaces.one_window_each = tatami_config::OneWindowEach::Never;
+    c
+}
+
+/// Tailscale's window: no narrower than 890, no larger than 1280x1024.
+fn tailscale_limits() -> Behaviour {
+    Behaviour {
+        min_size: Some(Size { w: 890.0, h: 0.0 }),
+        max_size: Some(Size {
+            w: 1280.0,
+            h: 1024.0,
+        }),
+        ..Behaviour::default()
+    }
+}
+
+/// Podman Desktop (no narrower than 640) and Tailscale, Tailscale
+/// opening at `tailscale`.
+fn podman_and_tailscale(tailscale: Rect) -> (FakePlatform, Vec<WindowHandle>) {
+    let f = FakePlatform::new(vec![zowie()]);
+    let p = f.add_app("io.podmandesktop.PodmanDesktop", "Podman Desktop");
+    let t = f.add_app("io.tailscale.ipn.macsys", "Tailscale");
+    let pw = f.add_window(p, "Podman Desktop", r(-1912.0, 171.0, 1904.0, 1064.0));
+    let tw = f.add_window(t, "", tailscale);
+    f.set_behaviour(
+        pw,
+        Behaviour {
+            min_size: Some(Size { w: 640.0, h: 0.0 }),
+            ..Behaviour::default()
+        },
+    );
+    f.set_behaviour(tw, tailscale_limits());
+    f.take_events();
+    (f, vec![pw, tw])
+}
+
+/// Ten minutes of a desk nobody touches: rescans, sweeps, every clock.
+/// The frames asked for meanwhile.
+fn quiet_ten_minutes(t: &mut T) -> Vec<Rect> {
+    for _ in 0..200 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    t.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            FakeCall::SetFrame { rect, .. } => Some(rect),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn two_size_limited_windows_fill_the_monitor_and_stay_put() {
+    // Tailscale moved onto the left monitor beside Podman: a hole between
+    // them, and every half minute the forgotten minimums were asked for
+    // again, the windows refused, and both moved back and forth for good
+    // with nobody touching anything.
+    for layout in [Layout::HMaster, Layout::HTiles] {
+        let (f, h) = podman_and_tailscale(r(-1300.0, 171.0, 1280.0, 1024.0));
+        let mut t = start(f, cfg_shipped(layout), None);
+        let (p, ts) = (t.frame(h[0]), t.frame(h[1]));
+        assert!(p.w >= 640.0 && ts.w >= 890.0, "{layout:?}: {p:?} {ts:?}");
+        // Gaps and both frames cover the width exactly: no hole, no
+        // overlap.
+        assert_eq!(p.x, -1912.0, "{layout:?}");
+        assert_eq!(p.x + p.w + 8.0, ts.x, "{layout:?}: no hole, no overlap");
+        assert_eq!(ts.x + ts.w, -8.0, "{layout:?}: to the right edge");
+        assert_eq!((p.y, ts.y), (171.0, 171.0), "{layout:?}");
+        assert!(ts.h <= 1024.0, "{layout:?}");
+        let again = quiet_ten_minutes(&mut t);
+        assert!(again.is_empty(), "{layout:?}: asked again {again:?}");
+        assert_eq!((t.frame(h[0]), t.frame(h[1])), (p, ts), "{layout:?}");
+    }
+}
+
+#[test]
+fn the_home_macs_left_monitor_settles_where_it_should() {
+    // The numbers from the log: master 0.55 of 1896 is 1043, which leaves
+    // Tailscale 853; it takes no less than 890, so Podman gets 1006.
+    let (f, h) = podman_and_tailscale(r(-1300.0, 171.0, 1280.0, 1024.0));
+    let mut t = start(f, cfg_shipped(Layout::HMaster), None);
+    assert_eq!(t.frame(h[0]), r(-1912.0, 171.0, 1006.0, 1064.0));
+    assert_eq!(t.frame(h[1]), r(-898.0, 171.0, 890.0, 1024.0));
+    assert!(quiet_ten_minutes(&mut t).is_empty());
+}
+
+#[test]
+fn a_window_already_at_its_minimum_is_asked_once_more_then_left_alone() {
+    // Tailscale opening at exactly 890: asked for 853 it does not move at
+    // all, which an app still launching also does. Held for half a
+    // minute, asked once more, refused the same way: kept for good.
+    let (f, h) = podman_and_tailscale(r(-1300.0, 171.0, 890.0, 566.0));
+    let mut t = start(f, cfg_shipped(Layout::HMaster), None);
+    let settled = (t.frame(h[0]), t.frame(h[1]));
+    assert_eq!(settled.1.w, 890.0);
+    assert_eq!(settled.0.x + settled.0.w + 8.0, settled.1.x, "no hole");
+    let again = quiet_ten_minutes(&mut t);
+    let narrower = again
+        .iter()
+        .filter(|r| r.w < 890.0 && r.x > -1300.0)
+        .count();
+    assert!(narrower <= 1, "one more ask at most: {again:?}");
+    // From then on nothing at all.
+    assert!(quiet_ten_minutes(&mut t).is_empty());
+    assert_eq!((t.frame(h[0]), t.frame(h[1])), settled);
+}
+
+#[test]
+fn a_window_smaller_than_its_monitor_is_placed_once_and_never_asked_to_grow() {
+    // Tailscale alone on the 2560x1440 monitor: asked for 2544x1424 it
+    // stopped at 1280x1024. It sits in the corner of its slot and is not
+    // asked to grow again.
+    let f = FakePlatform::new(vec![cq32()]);
+    let a = f.add_app("io.tailscale.ipn.macsys", "Tailscale");
+    let tw = f.add_window(a, "", r(835.0, 227.0, 890.0, 566.0));
+    f.set_behaviour(tw, tailscale_limits());
+    f.take_events();
+    let mut t = start_logged(f, cfg_shipped(Layout::HMaster), None);
+    assert_eq!(t.frame(tw), r(8.0, 8.0, 1280.0, 1024.0));
+    let first = set_frames(&t.calls(), tw).len();
+    assert!((1..=3).contains(&first), "one transaction: {first} writes");
+    let id = t.r.by_handle[&tw];
+    assert_eq!(
+        t.r.wins[id].w.max(),
+        Some(Size {
+            w: 1280.0,
+            h: 1024.0
+        }),
+        "it grew on the write and stopped far short: a maximum"
+    );
+    assert!(quiet_ten_minutes(&mut t).is_empty());
+    t.ok("balance-sizes");
+    assert!(
+        set_frames(&t.calls(), tw).is_empty(),
+        "a layout asks nothing"
+    );
+}
+
+#[test]
+fn a_neighbour_takes_the_space_a_window_cannot_use() {
+    // A window that stops at 800 wide in a 1264 slot left a hole beside
+    // it; its neighbour takes the space instead.
+    let f = FakePlatform::new(vec![cq32()]);
+    let a = f.add_app("com.a", "a");
+    let b = f.add_app("com.b", "b");
+    let aw = f.add_window(a, "a", r(8.0, 8.0, 400.0, 400.0));
+    let bw = f.add_window(b, "b", r(900.0, 8.0, 400.0, 400.0));
+    f.set_behaviour(
+        aw,
+        Behaviour {
+            max_size: Some(Size {
+                w: 800.0,
+                h: 2000.0,
+            }),
+            ..Behaviour::default()
+        },
+    );
+    f.take_events();
+    let mut t = start(f, cfg_shipped(Layout::HTiles), None);
+    assert_eq!(t.frame(aw), r(8.0, 8.0, 800.0, 1424.0));
+    assert_eq!(t.frame(bw), r(816.0, 8.0, 1736.0, 1424.0));
+    assert!(quiet_ten_minutes(&mut t).is_empty());
+}
+
+#[test]
+fn minimums_that_cannot_fit_overlap_at_fixed_places_and_stay_put() {
+    // Two windows that will not go narrower than 1200 on a 1920 monitor:
+    // they overlap, the first from the left edge, the last to the right
+    // edge, and nothing moves after.
+    for layout in [Layout::HMaster, Layout::HTiles] {
+        let f = FakePlatform::new(vec![zowie()]);
+        let a = f.add_app("com.a", "a");
+        let b = f.add_app("com.b", "b");
+        let aw = f.add_window(a, "a", r(-1912.0, 171.0, 1300.0, 1064.0));
+        let bw = f.add_window(b, "b", r(-1300.0, 171.0, 1300.0, 1064.0));
+        for w in [aw, bw] {
+            f.set_behaviour(
+                w,
+                Behaviour {
+                    min_size: Some(Size { w: 1200.0, h: 0.0 }),
+                    ..Behaviour::default()
+                },
+            );
+        }
+        f.take_events();
+        let mut t = start(f, cfg_shipped(layout), None);
+        let (fa, fb) = (t.frame(aw), t.frame(bw));
+        assert_eq!((fa.x, fa.w), (-1912.0, 1200.0), "{layout:?}");
+        assert_eq!((fb.x + fb.w, fb.w), (-8.0, 1200.0), "{layout:?}");
+        assert!(quiet_ten_minutes(&mut t).is_empty(), "{layout:?}");
+        assert_eq!((t.frame(aw), t.frame(bw)), (fa, fb), "{layout:?}");
+    }
 }

@@ -80,6 +80,14 @@ fn one() -> f32 {
 pub struct SavedFloating {
     pub window: SavedWindow,
     pub frame: Rect,
+    /// Floating was the window's settled kind when saved (a rule's, the
+    /// user's, or the window's own word that stood past its recheck): it
+    /// comes back floating even if the window now says it could be a
+    /// tile. Absent from files before 3.2, whose floats may be the
+    /// launch-time answers layouts recorded before 1.0; those come back
+    /// tiled when the window says so.
+    #[serde(default)]
+    pub stays: bool,
 }
 
 /// Enough to recognise a window again. `pid`/`cg_id` only help across a
