@@ -8,6 +8,7 @@ mod color;
 mod command;
 mod config;
 mod crypto;
+mod display;
 mod editing;
 mod focus;
 mod fullscreen;
@@ -189,6 +190,12 @@ fn run_daemon() {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
+    // Linux: no display yet (systemd started us at login, before X): wait
+    // for the session's under the unit, else exit `NO_DISPLAY_EXIT`. Before
+    // the store key and the clipboard watcher, which would panic without
+    // one (`display`).
+    #[cfg(target_os = "linux")]
+    display::ensure(launchagent::launched_by_agent());
     // Files never moved to ~/.klugutils/data/pluck: named, never moved;
     // Pluck carries on with the new folder.
     if let Some(line) = paths::unmigrated_line() {
@@ -306,6 +313,14 @@ fn run_daemon() {
     );
     if let Err(e) = result {
         say!("event loop failed: {e}");
+        // Linux: a failure exits nonzero, so the unit's `Restart=on-failure`
+        // applies (an exit 0 left Pluck dead for the session). macOS is as
+        // it was: launchd's KeepAlive restarts whatever the status.
+        #[cfg(target_os = "linux")]
+        {
+            log::flush();
+            std::process::exit(display::EVENT_LOOP_EXIT);
+        }
     }
     // The log pump writes from a thread of its own: returning from here ends
     // the process at once, and the last lines - the reason above (no X

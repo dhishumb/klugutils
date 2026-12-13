@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [3.52.1] — 2026-12-14
+
+### Fixed
+
+- **Linux: Pluck no longer stays dead when the session starts X after login.** On a machine that logs in on a console and starts X afterwards (xinit, or a display manager that never starts `graphical-session.target`), systemd started `pluck daemon` before there was a `DISPLAY`. It panicked in the clipboard watcher, the event loop failed, and it exited with status 0. `Restart=on-failure` does not restart a clean exit, so Pluck stayed down for the whole session: no hotkeys, no clipboard history, and nothing said so. Now the daemon checks for a display before it starts the clipboard watcher. Started by the unit with no display, it logs one line ("no display yet (…); waiting for the session's DISPLAY") and waits. It looks every 1, 2, 3, 4, then 5 s (never longer) at the user manager's environment (`systemctl --user show-environment`). Once the session has imported `DISPLAY` and the X server answers on it, it logs one more line and starts again in place with that `DISPLAY` and `XAUTHORITY`. It never gives up and logs nothing more while it waits, however long you stay at the console. A `pluck daemon` run by hand with no display says so in one line and exits with status 75. An event loop that fails for any other reason now exits 1, so systemd restarts it within the unit's start limit.
+- **`pluck status`, `pluck daemon status` and `pluck doctor` say why the daemon is not up** (Linux), using the last run's own line from `pluck.log`: `why: no display yet (…)`, `event loop failed: …`, or the panic.
+
+*Upgrading:* nothing to run. The systemd unit is unchanged, so it is not rewritten. After the update, a Pluck waiting at the console comes up by itself once X imports `DISPLAY`. macOS is unchanged.
+
 ## [3.52.0] — 2026-12-14
 
 ### Changed

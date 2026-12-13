@@ -2429,6 +2429,13 @@ differs from macOS:
   chord another program already holds is not taken; `pluck.log` names it
   ("FAILED to register global shortcut Alt+p: another program already
   holds this chord").
+
+  **A hotkey does nothing?** Check that the daemon is up: `pluck status`
+  (its `why:` line says why it is not), `systemctl --user status pluck`,
+  and `pluck.log` in the data folder. "no display yet … waiting for the
+  session's DISPLAY" means it started before X and is waiting: it comes
+  up by itself within 5 s of the session importing `DISPLAY` (see **The
+  daemon** below).
 - **Pasting into a terminal.** After you pick a clip the panel hides,
   the window you were in gets the focus back, and Pluck types Ctrl+Shift+v
   when that window is a terminal (by its `WM_CLASS`: Ply, st, alacritty,
@@ -2451,11 +2458,17 @@ differs from macOS:
   values there too.
 - **The daemon** is the systemd user unit `pluck.service`: `pluck daemon
   install|start|stop|restart|status`, Settings › Launch at login, or
-  `systemctl --user status pluck`. It restarts 5 s after it exits. It
+  `systemctl --user status pluck`. It restarts 5 s after it fails. It
   needs `DISPLAY` in the user manager: display managers such as ly put
   it there; with `startx`, add `systemctl --user import-environment
-  DISPLAY XAUTHORITY` to `~/.xinitrc`. Its log is `pluck.log` in the
-  data folder (and `systemd.log`, the unit's own stderr).
+  DISPLAY XAUTHORITY` to `~/.xinitrc`. Started at login before X is up,
+  it logs "no display yet" once and waits, looking every few seconds (5 s
+  at most) for the session's `DISPLAY`, then starts on it by itself,
+  however long you stay at the console; `pluck status` says "not
+  running" with that line as its `why:` meanwhile. A `pluck daemon` run
+  by hand with no display says so and exits (status 75). Its log is
+  `pluck.log` in the data folder (and `systemd.log`, the unit's own
+  stderr).
 - **Not on Linux:** Tatami (its windows source is macOS's), the
   Accessibility grant (XTest needs none), and Wayland (the hotkeys and the
   paste are X11's).

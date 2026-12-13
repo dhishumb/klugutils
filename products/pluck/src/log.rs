@@ -730,6 +730,39 @@ pub fn starts() -> Option<Starts> {
     Some(starts_in(&String::from_utf8_lossy(&bytes)))
 }
 
+/// What the lines that say why a daemon is not up start with, after the
+/// `pluck: ` prefix.
+const STOP_LINES: [&str; 4] = [
+    crate::display::NO_DISPLAY_LINE,
+    crate::display::REEXEC_FAILED_LINE,
+    "event loop failed",
+    "ERROR panic",
+];
+
+/// Why the last run is not up, as its last line saying so (`STOP_LINES`)
+/// since the last `pluck: starting`, without the timestamp and the
+/// prefix: `no display yet (…); waiting …`. None when that run said
+/// nothing of the sort (a Quit, a kill). Pure.
+pub fn last_stop_in(text: &str) -> Option<String> {
+    let prefix = concat!(cli_name!(), ": ");
+    let from = text.rfind(START_MARKER).unwrap_or(0);
+    text[from..].lines().rev().find_map(|l| {
+        let at = l.find(prefix)?;
+        let rest = &l[at + prefix.len()..];
+        STOP_LINES
+            .iter()
+            .any(|s| rest.starts_with(s))
+            .then(|| rest.trim_end().to_string())
+    })
+}
+
+/// `last_stop_in` over `pluck.log`.
+pub fn last_stop() -> Option<String> {
+    let path = crate::paths::file(FILE_NAME)?;
+    let bytes = fs::read(path).ok()?;
+    last_stop_in(&String::from_utf8_lossy(&bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,6 +783,41 @@ mod tests {
 
     fn keep(text: &str, untimed: Age) -> String {
         String::from_utf8(retained(text.as_bytes(), &cut(), untimed, MAX_BYTES)).unwrap()
+    }
+
+    /// `pluck status` / `pluck doctor` say why the daemon is not up: the
+    /// last run's own words, never an older run's.
+    #[test]
+    fn the_last_runs_reason_is_read_from_the_log() {
+        let observed = "2026-12-12 09:00:00.001 pluck: starting (build 3.51.0, pid 7)\n\
+                        2026-12-12 09:00:00.002 pluck: clipboard watcher started\n\
+                        2026-12-12 09:00:00.003 pluck: ERROR panic: Failed to create X server context at x11.rs:743:44 (thread clipboard-watch)\n\
+                        2026-12-12 09:00:00.040 pluck: event loop failed: winit EventLoopError: neither WAYLAND_DISPLAY nor DISPLAY is set\n";
+        assert_eq!(
+            last_stop_in(observed).as_deref(),
+            Some(
+                "event loop failed: winit EventLoopError: neither WAYLAND_DISPLAY nor DISPLAY is set"
+            )
+        );
+        let waiting = format!(
+            "{observed}2026-12-12 09:05:00.000 pluck: starting (build 3.52.0, pid 8)\n\
+             2026-12-12 09:05:00.001 pluck: no display yet (DISPLAY, WAYLAND_DISPLAY and \
+             WAYLAND_SOCKET are not set); waiting for the session's DISPLAY\n"
+        );
+        assert_eq!(
+            last_stop_in(&waiting).as_deref(),
+            Some(
+                "no display yet (DISPLAY, WAYLAND_DISPLAY and WAYLAND_SOCKET are not set); \
+                 waiting for the session's DISPLAY"
+            )
+        );
+        // A later run that said nothing of the sort (Quit): nothing.
+        let quit = format!(
+            "{waiting}2026-12-12 09:10:00.000 pluck: starting (build 3.52.0, pid 9)\n\
+             2026-12-12 09:10:00.001 pluck: quit_now\n"
+        );
+        assert_eq!(last_stop_in(&quit), None);
+        assert_eq!(last_stop_in(""), None);
     }
 
     #[test]

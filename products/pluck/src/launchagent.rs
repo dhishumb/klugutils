@@ -59,6 +59,13 @@
 //! and starts it; `uninstall` disables and removes it. `KLUG_SCRATCH=1`
 //! runs no `systemctl` at all.
 //!
+//! No display at login (X started later by xinit or a display manager
+//! that never activates `graphical-session.target`): the unit's copy waits
+//! in place for the user manager to get `DISPLAY`, then starts again on it
+//! (`display::ensure`); a copy with no display anywhere else exits 75, an
+//! event loop that fails exits 1. Before, both exited 0 and
+//! `Restart=on-failure` left Pluck dead for the session.
+//!
 //! Other platforms: every operation returns "unsupported on this
 //! platform"; the daemon controls that only need the socket still try it.
 
@@ -1166,6 +1173,21 @@ mod tests {
         for gone in ["Restart=always", "StartLimitIntervalSec=0"] {
             assert!(!t.lines().any(|l| l == gone), "{gone} in:\n{t}");
         }
+        // No display at login (X started later, `graphical-session.target`
+        // never active): the unit still starts, the daemon waits in place
+        // for the session's DISPLAY (`display::ensure`, no start used up),
+        // and its no-display exit, 75, stays a failure systemd restarts.
+        for gone in [
+            "SuccessExitStatus=",
+            "RestartPreventExitStatus=",
+            "Requires=graphical-session.target",
+            "BindsTo=graphical-session.target",
+            "PartOf=graphical-session.target",
+            "WantedBy=graphical-session.target",
+        ] {
+            assert!(!t.lines().any(|l| l.starts_with(gone)), "{gone} in:\n{t}");
+        }
+        assert_eq!(crate::display::NO_DISPLAY_EXIT, 75);
         let service = t.find("[Service]").unwrap();
         assert!(t.find("StartLimitBurst=5").unwrap() < service, "{t}");
         assert!(

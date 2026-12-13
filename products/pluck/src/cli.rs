@@ -1073,14 +1073,14 @@ fn agent(a: AgentCmd) -> Result<(), String> {
             if let Some(p) = la::plist_path() {
                 println!("plist {}", p.display());
             }
-            println!(
-                "daemon {}",
-                if la::daemon_status().is_some() {
-                    "answering"
-                } else {
-                    "not running"
+            if la::daemon_status().is_some() {
+                println!("daemon answering");
+            } else {
+                match stop_reason() {
+                    Some(why) => println!("daemon not running: {why}"),
+                    None => println!("daemon not running"),
                 }
-            );
+            }
             return Ok(());
         }
         AgentCmd::Install => {
@@ -1140,10 +1140,24 @@ fn accessibility_line(trusted: Option<bool>) -> Option<&'static str> {
     })
 }
 
+/// Why the daemon is not up, from its log (`log::last_stop`): Linux only,
+/// where a daemon can be waiting for a display or have failed without
+/// one. None elsewhere, and when the last run said nothing of the sort.
+pub fn stop_reason() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        crate::log::last_stop()
+    } else {
+        None
+    }
+}
+
 fn status() -> Result<(), String> {
     let r = ipc::request(&Request::Status);
     if matches!(&r, Err(e) if e == ipc::DAEMON_NOT_RUNNING) {
         println!("not running");
+        if let Some(why) = stop_reason() {
+            println!("why: {why}");
+        }
         print_supervision();
     }
     match r {

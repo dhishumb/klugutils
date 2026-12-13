@@ -2493,6 +2493,37 @@ was.
   daemon spawned alive across a restart; the unit's own copy stops
   itself with `--no-block`. `KLUG_SCRATCH=1` runs no systemctl.
   `scripts/install-linux.sh` is the installer (`install.sh` execs it).
+- **No display at start** (`display.rs`, `display::ensure`, called in
+  `run_daemon` after the log is up and before the store key and the
+  clipboard watcher). The unit is `WantedBy=default.target`, so on a
+  machine that logs in on a tty and starts X later (xinit, or a display
+  manager that never activates `graphical-session.target`) systemd starts
+  the daemon with no `DISPLAY`; the variables reach the user manager only
+  once X runs (`import-environment` in `~/.xinitrc`). It used to panic in
+  clipboard-rs, fail the event loop and exit 0, which
+  `Restart=on-failure` ignores: dead for the session. Now `display::find`
+  (pure, tested on every platform) decides from `WAYLAND_SOCKET`,
+  `WAYLAND_DISPLAY` and `DISPLAY` whether a display answers (a local X
+  display's socket, file or abstract, must take a connection; a remote
+  one is taken as there). None: the unit's copy (`launched_by_agent`)
+  logs one line and waits, `poll_delay` 1, 2, 3, 4, then 5 s, asking
+  `systemctl --user show-environment` (and its own environment again,
+  for an X that comes back on the same `DISPLAY`); when one answers it
+  logs one line and `exec`s itself with the manager's `DISPLAY`,
+  `XAUTHORITY` and `WAYLAND_DISPLAY` (same pid: systemd sees no restart,
+  the start limit is not used; fd 2 goes back to `systemd.log`, since
+  the log pipe's reader dies with the exec). It never gives up, and logs
+  nothing per look. A copy not run by the unit exits
+  `display::NO_DISPLAY_EXIT` (75) after one line; a failed `exec` too,
+  and `Restart=on-failure` then starts one with the manager's
+  environment. An event loop that fails for any other reason exits 1
+  (Linux; macOS unchanged, KeepAlive restarts whatever the status). The
+  unit text did not change for this, so an installed unit is not
+  rewritten. `pluck status`, `pluck daemon status` and `pluck doctor`
+  give the last run's reason when the daemon does not answer
+  (`log::last_stop_in`: its last "no display yet", "event loop failed"
+  or "ERROR panic" line since the last start). `tests/no_display.rs`
+  runs a real scratch daemon with no display (Linux).
 - **Tests:** the three clipboard-writing app tests use `assert_copied`,
   which accepts the clipboard's refusal when `DISPLAY` is unset (and
   prints why); run `cargo test` under a scratch Xvfb to check them in

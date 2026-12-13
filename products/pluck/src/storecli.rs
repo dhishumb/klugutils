@@ -1096,7 +1096,10 @@ pub fn doctor(json: bool) -> i32 {
                 }
             }
         }
-        _ => println!("daemon: not running"),
+        _ => match crate::cli::stop_reason() {
+            Some(why) => println!("daemon: not running: {why}"),
+            None => println!("daemon: not running"),
+        },
     }
     0
 }
