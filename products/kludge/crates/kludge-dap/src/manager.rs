@@ -3627,3 +3627,7 @@ mod debugpy_tests {
 #[cfg(test)]
 #[path = "direct_attach_tests.rs"]
 mod direct_attach_tests;
+
+#[cfg(test)]
+#[path = "live_attach_tests.rs"]
+mod live_attach_tests;

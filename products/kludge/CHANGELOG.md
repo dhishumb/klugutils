@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.18.0] — 2026-12-14
+
+### Fixed
+
+- **A debug set's console shows the program's output.** Kludge's debugpy attach now asks for `redirectOutput`. Without it debugpy sent none of the program's output, so the console stayed empty while the program printed. `print` and `sys.stderr` writes now reach the console, and the program's own pane still gets every line, because debugpy copies the output rather than taking it. A logging handler the program built before Kludge attached is not copied, so those lines show only in the program's own pane. Node already sent `console.log` / `console.error`, and `process.stdout.write` shows only in the program's own pane.
+- **Zoom always does something.** `<leader> d z` with no pane focused now focuses the Output pane and zooms it, instead of "focus a pane first". In a debug set with no file open, zoom makes the pane fill the whole body; before, it did nothing there. Every press says on the status line what it did, and the next press restores. Every pane's title says `f zoom`. The Output pane zooms on `f` because its `z` is the viewer's `zz` / `za`. The guide no longer says `z` zooms in every pane.
+- A debug set's program output no longer goes to the status line. A server's log stream there hid every other message.
+
+### Changed
+
+- **A debug set opened with no file looks like a debugger.** A short note on top says where the app is and how to open a file, and the debug panel fills the rest of the body: the console, with Variables beside it when there is room. Before, the debug panel was a strip under an empty page. The console has the keys, so `f` zooms, `/` searches and `Esc` gives the keys to the explorer. `=` / `-` say why they change nothing while the panel fills the body. While the console has the keys, `q`, `Tab` and the digits are its keys too: `q` gives them to the explorer instead of asking to end the session, and `Tab` walks the panes instead of the tabs. With an entry file (`--entry`), the file keeps the keys as before.
+- In a debug set the console's title names the front app (`api console`). Switching apps shows that app's output so far, kept while it ran in the background.
+
 ## [8.17.0] — 2026-12-11
 
 Upgrading: `./klug update` installs it, then `kludge server restart`.

@@ -647,6 +647,18 @@ enum DapPaneFocus {
     Watches,
 }
 
+impl DapPaneFocus {
+    /// The pane's name on the status line.
+    fn name(self) -> &'static str {
+        match self {
+            DapPaneFocus::Stack => "Stack",
+            DapPaneFocus::Variables => "Variables",
+            DapPaneFocus::Watches => "Watches",
+            DapPaneFocus::Output | DapPaneFocus::None => "Output",
+        }
+    }
+}
+
 /// One row in the watches pane. The DAP `evaluate` round-trip
 /// either lands a value or an error string; the renderer shows
 /// the error in red. `value` is `None` between firing the
@@ -2553,12 +2565,20 @@ impl Tab for EditorTab {
             }
             // A debug set shows its debug panel with no buffer open too
             // (8.15): the waiting state is the debug view, not a gray page.
+            // With no file to look at, the panel is the view: it takes the
+            // body under a short note of where the app is; zoomed, the
+            // pane takes all of it.
             let panel = self.debug_set.is_some() && self.dap_panel_open && self.dap.is_some();
-            if panel {
+            let zoomed = self.dap_pane_max && self.dap_pane_focus != DapPaneFocus::None;
+            if panel && zoomed {
                 self.dap_body_rows = v[1].height;
-                let rows = self.dap_panel_rows().min(v[1].height.saturating_sub(4));
+                render_explorer(self, frame, v[1], v[1]);
+                self.render_dap_panel(frame, right_of_explorer(v[1]));
+            } else if panel {
+                self.dap_body_rows = v[1].height;
+                let note = SET_NOTE_ROWS.min(v[1].height / 3);
                 let m =
-                    Layout::vertical([Constraint::Fill(1), Constraint::Length(rows)]).split(v[1]);
+                    Layout::vertical([Constraint::Length(note), Constraint::Fill(1)]).split(v[1]);
                 render_explorer(self, frame, m[0], m[1]);
                 self.render_empty(frame, right_of_explorer(m[0]));
                 self.render_dap_panel(frame, right_of_explorer(m[1]));
@@ -2674,6 +2694,11 @@ impl Tab for EditorTab {
             || self.explorer_focused
             || self.dap_picker.is_some()
             || self.dap_exception_picker.is_some()
+            // A focused debug pane on screen (a debug set with no file
+            // open): `q`, `Tab` and the digits are its keys too.
+            || (self.dap_pane_focus != DapPaneFocus::None
+                && self.dap_panel_open
+                && self.dap.is_some())
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -2943,17 +2968,8 @@ impl Tab for EditorTab {
                         self.dap_exception_picker = Some(ExceptionPicker { cursor: 0 });
                     }
                 }
-                KeyCode::Char('z') => {
-                    // Maximize the focused pane. No-op without focus.
-                    if !matches!(self.dap_pane_focus, DapPaneFocus::None) {
-                        self.dap_pane_max = !self.dap_pane_max;
-                    } else {
-                        self.set_status(
-                            "<space>dz: focus a pane first with v or t".into(),
-                            StatusKind::Info,
-                        );
-                    }
-                }
+                // Zoom the focused pane; with none focused, the Output pane.
+                KeyCode::Char('z') => self.dap_toggle_zoom(),
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
                     format!(
@@ -3593,7 +3609,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("d f", "focus call stack"),
     ("d w", "focus watches"),
     ("d x", "exception filters"),
-    ("d z", "zoom focused pane"),
+    ("d z", "zoom pane (Output if none)"),
     ("d d", "debugger on / off (set)"),
     ("d g", "go to the other stop"),
     ("r n", "rename symbol"),
@@ -4008,34 +4024,37 @@ impl EditorTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // A debug set: where its front app is, and what to do (8.15).
+        // A debug set: where its front app is, and what to do (8.15). A
+        // short note over the panel, which has the rest of the body.
         if let Some(set) = self.debug_set.as_ref() {
             let app = &set.apps[set.front];
-            let mut lines = vec![
-                Line::raw(""),
-                Line::from(Span::styled(
-                    format!("debug set {}: {}", set.name, app.cfg.app),
-                    Style::default().fg(Color::Gray),
-                )),
-            ];
+            let mut head = vec![Span::styled(
+                format!("debug set {}: {}", set.name, app.cfg.app),
+                Style::default().fg(Color::Gray),
+            )];
             if let Some(note) = self.debug_set_front_note() {
-                lines.push(Line::from(Span::styled(
+                head.push(Span::styled(" - ", Style::default().fg(Color::DarkGray)));
+                head.push(Span::styled(
                     note,
                     Style::default().fg(match app.link {
                         debug_set::Link::Ended(_) | debug_set::Link::Failed(_) => Color::LightRed,
                         _ => Color::Gray,
                     }),
-                )));
+                ));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                format!("no file open: {}", debug_set::OPEN_A_FILE),
-                Style::default().fg(Color::DarkGray),
-            )));
-            frame.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }),
-                centered(inner, 80, 80),
-            );
+            let lines = vec![
+                Line::from(head),
+                Line::from(Span::styled(
+                    format!("no file open: {}", debug_set::OPEN_A_FILE),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            let pad = Rect {
+                x: inner.x.saturating_add(1),
+                width: inner.width.saturating_sub(2),
+                ..inner
+            };
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pad);
             return;
         }
 
@@ -4744,6 +4763,10 @@ fn parse_grep_args(args: &str) -> (Option<String>, &str) {
     (None, args.trim())
 }
 
+/// Rows of a debug set's note over its panel when no file is open: the
+/// border and four lines (the app and where it is, how to open a file;
+/// each may wrap once in a narrow pane).
+const SET_NOTE_ROWS: u16 = 6;
 
 /// The status line when a launch opens the debug panel: nothing about
 /// it is hidden.
@@ -5960,7 +5983,7 @@ impl EditorTab {
                 // `f` zooms every pane; `z` too outside the Output pane,
                 // where it is the viewer's `zz` / `za` chord prefix.
                 KeyCode::Char('f') => {
-                    self.dap_pane_max = !self.dap_pane_max;
+                    self.dap_toggle_zoom();
                     return true;
                 }
                 // `:` in the Output pane: the REPL line.
@@ -5986,7 +6009,7 @@ impl EditorTab {
                 true
             }
             KeyCode::Char('z') => {
-                self.dap_pane_max = !self.dap_pane_max;
+                self.dap_toggle_zoom();
                 true
             }
             // Stack-specific: navigate frames, Enter re-targets
@@ -6137,6 +6160,35 @@ impl EditorTab {
         self.dap_pane_focus = DapPaneFocus::None;
         self.dap_pane_max = false;
         self.dap_output_reset();
+        // With no buffer open the file tree is "the buffer" (a debug set
+        // opened without a file).
+        self.explorer_takes_empty();
+    }
+
+    /// `f` in any focused pane, `z` outside the Output pane, `<leader> d
+    /// z`: the pane fills the editor body (the area beside the explorer:
+    /// no buffers, no other column, no set's note); again: back. With no
+    /// pane focused it focuses the Output pane first (and shows the
+    /// panel). Each press says what it did.
+    fn dap_toggle_zoom(&mut self) {
+        if self.dap_pane_max {
+            self.dap_pane_max = false;
+            self.set_status("debug panel: zoom off".into(), StatusKind::Info);
+            return;
+        }
+        if self.dap_pane_focus == DapPaneFocus::None {
+            self.dap_panel_open = true;
+            self.dap_pane_focus = DapPaneFocus::Output;
+            self.explorer_focused = false;
+        }
+        self.dap_pane_max = true;
+        self.set_status(
+            format!(
+                "debug panel: {} fills the body - f (or <leader> d z) again restores",
+                self.dap_pane_focus.name()
+            ),
+            StatusKind::Info,
+        );
     }
 
     /// Hide the debug panel by any route (`<leader> o`, `<leader> d p`):
@@ -6177,6 +6229,14 @@ impl EditorTab {
 
     /// `=` / `-`: grow / shrink the panel by `by` rows (this session).
     fn dap_resize_panel(&mut self, by: i16) {
+        // A debug set with no file open: the panel already takes the body.
+        if self.layout.is_none() && self.debug_set.is_some() {
+            self.set_status(
+                "debug panel: it fills the body until a file is open (f zooms one pane)".into(),
+                StatusKind::Info,
+            );
+            return;
+        }
         let rows = self.dap_panel_rows() as i16 + by;
         self.dap_panel_height = rows.max(DAP_PANEL_MIN_ROWS as i16) as u16;
         self.dap_panel_height = self.dap_panel_rows();
@@ -6432,7 +6492,7 @@ impl EditorTab {
                 " Watches | type expression | Enter save | Esc cancel ".to_string()
             } else {
                 format!(
-                    "{title_text} | n new | e edit | d delete | y yank | = - height | Tab | Esc"
+                    "{title_text} | n new | e edit | d delete | y yank | f zoom | = - height | Tab | Esc"
                 )
             }
         } else {
@@ -6534,9 +6594,11 @@ impl EditorTab {
         let title_text = format!(" Stack ({}){} ", self.dap_stack.len(), thread_label);
         let title = if focused {
             if self.dap_threads.len() > 1 {
-                format!("{title_text} | Enter select | [ ] thread | = - height | Tab | Esc")
+                format!(
+                    "{title_text} | Enter select | [ ] thread | f zoom | = - height | Tab | Esc"
+                )
             } else {
-                format!("{title_text} | Enter select | = - height | Tab | Esc")
+                format!("{title_text} | Enter select | f zoom | = - height | Tab | Esc")
             }
         } else {
             format!("{title_text}{tail}")

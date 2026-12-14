@@ -89,6 +89,10 @@ fn screen_at(tab: &mut EditorTab, w: u16, h: u16) -> Vec<String> {
         .collect()
 }
 
+fn status(tab: &EditorTab) -> String {
+    tab.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+}
+
 /// The row holding the Output pane's title (the panel's top border).
 fn panel_top(rows: &[String]) -> usize {
     rows.iter()
@@ -132,7 +136,7 @@ fn the_output_pane_answers_the_viewer_vocabulary() {
     let rows = screen_at(&mut fx.tab, 200, 40);
     let top = &rows[panel_top(&rows)];
     assert!(
-        top.contains("debug | idle | console | t protocol | read-only | / v y f = - Tab q"),
+        top.contains("debug | idle | console | f zoom | t protocol | read-only | / v y = - Tab q"),
         "{top}"
     );
     // Following: the cursor sits on the tail.
@@ -198,7 +202,10 @@ fn the_output_pane_answers_the_viewer_vocabulary() {
     assert_eq!(fx.tab.dap_view, DapView::Protocol);
     let rows = screen_at(&mut fx.tab, 200, 40);
     let top = &rows[panel_top(&rows)];
-    assert!(top.contains("| protocol | t console | read-only"), "{top}");
+    assert!(
+        top.contains("| protocol | f zoom | t console | read-only"),
+        "{top}"
+    );
     assert!(
         fx.doc_line(0).ends_with("!! note    alpha one"),
         "{}",
@@ -520,8 +527,66 @@ fn hiding_the_panel_drops_its_focus() {
     assert!(rows.iter().any(|r| r.contains('/')), "the modeline shows /");
 }
 
-/// The focused title reads at 80 columns: the state short, the view and
-/// `t`; the mode and the key list need 70 columns of pane.
+/// Zoom does something on every press. `<leader> d z` with no pane
+/// focused focuses the Output pane and zooms it (it used to say "focus a
+/// pane first"); the pane then fills the body - the buffer bar and the
+/// buffers go - at 120 columns and under 80, where the one pane shown
+/// was only the panel's height. A second press restores; `f` zooms from
+/// the Output pane, `z` from another, each saying what it did.
+#[test]
+fn zoom_works_from_anywhere_and_a_second_press_restores() {
+    let mut fx = fixture("zoom");
+    fx.log("hello");
+    fx.tab.dap_panel_open = true;
+    assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None);
+    for width in [120u16, 70] {
+        let rows = screen_at(&mut fx.tab, width, 40);
+        assert_eq!(panel_top(&rows), 39 - 14, "{width}: the panel's 14 rows");
+
+        feed(&mut fx.tab, " dz");
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output);
+        assert!(fx.tab.dap_pane_max);
+        assert_eq!(
+            status(&fx.tab),
+            "debug panel: Output fills the body - f (or <leader> d z) again restores"
+        );
+        let rows = screen_at(&mut fx.tab, width, 40);
+        assert_eq!(panel_top(&rows), 0, "{width}: the whole body: {rows:#?}");
+        assert!(rows[panel_top(&rows)].contains("f zoom"), "{width}");
+
+        feed(&mut fx.tab, " dz");
+        assert!(!fx.tab.dap_pane_max);
+        assert_eq!(status(&fx.tab), "debug panel: zoom off");
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output, "still focused");
+        let rows = screen_at(&mut fx.tab, width, 40);
+        assert_eq!(panel_top(&rows), 39 - 14, "{width}: restored");
+
+        // `f` in the Output pane (its `z` is the viewer's `zz` / `za`).
+        feed(&mut fx.tab, "f");
+        assert!(fx.tab.dap_pane_max);
+        feed(&mut fx.tab, "f");
+        assert!(!fx.tab.dap_pane_max);
+        // `z` in another pane.
+        press(&mut fx.tab, KeyCode::Tab);
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Stack);
+        feed(&mut fx.tab, "z");
+        assert!(fx.tab.dap_pane_max);
+        assert_eq!(
+            status(&fx.tab),
+            "debug panel: Stack fills the body - f (or <leader> d z) again restores"
+        );
+        let rows = screen_at(&mut fx.tab, width, 40);
+        assert!(rows[0].contains("Stack (0)"), "{width}: {rows:#?}");
+        feed(&mut fx.tab, "z");
+        assert!(!fx.tab.dap_pane_max);
+        // Leaving the panel unzooms and unfocuses it.
+        press(&mut fx.tab, KeyCode::Esc);
+        assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None);
+    }
+}
+
+/// The focused title reads at 80 columns: the state short, the view,
+/// `f zoom` and `t`; the mode and the key list need 70 columns of pane.
 #[test]
 fn the_title_reads_in_a_narrow_pane() {
     let mut fx = fixture("narrow");
@@ -530,14 +595,17 @@ fn the_title_reads_in_a_narrow_pane() {
     feed(&mut fx.tab, " dt");
     let rows = screen_at(&mut fx.tab, 80, 40);
     let top = &rows[panel_top(&rows)];
-    assert!(top.contains("debug | idle | console | t protocol"), "{top}");
-    assert!(!top.contains("/ v y f"), "{top}");
+    assert!(
+        top.contains("debug | idle | console | f zoom | t protocol"),
+        "{top}"
+    );
+    assert!(!top.contains("/ v y"), "{top}");
     assert_eq!(
         fx.tab.dap_panel_title_at(true, 48),
-        "debug | idle | console | t protocol"
+        "debug | idle | console | f zoom | t protocol"
     );
     let rows = screen_at(&mut fx.tab, 200, 40);
-    assert!(rows[panel_top(&rows)].contains("| / v y f = - Tab q"));
+    assert!(rows[panel_top(&rows)].contains("| / v y = - Tab q"));
 }
 
 /// At 200, 120 and 70 columns the panel draws four, two and one

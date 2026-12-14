@@ -30,6 +30,8 @@ struct Shared {
     /// Connections kludge closed (the fake read EOF on a connection it
     /// had not dropped itself) - 8.15, D1.
     closed: usize,
+    /// Every `attach` request's arguments, in order.
+    attach_args: Vec<serde_json::Value>,
 }
 
 impl Shared {
@@ -109,6 +111,7 @@ fn serve(shared: &Mutex<Shared>, stream: TcpStream, id: u64) {
                 serde_json::json!({"supportsConfigurationDoneRequest": true}),
             ),
             "attach" => {
+                s.attach_args.push(req["arguments"].clone());
                 s.respond(&req, serde_json::json!({}));
                 s.event("initialized", serde_json::json!({}));
             }
@@ -237,6 +240,20 @@ impl DapFake {
     /// and keeps the connection (and its port) until the client closes.
     fn terminated(&self) {
         self.lock().event("terminated", serde_json::json!({}));
+    }
+
+    /// The program writes `text` to `category` (`stdout` / `stderr`), as
+    /// debugpy forwards it under `redirectOutput`.
+    fn output(&self, category: &str, text: &str) {
+        self.lock().event(
+            "output",
+            serde_json::json!({"category": category, "output": text}),
+        );
+    }
+
+    /// The last `attach` request's arguments.
+    fn last_attach(&self) -> Option<serde_json::Value> {
+        self.lock().attach_args.last().cloned()
     }
 
     /// Connections kludge closed.
@@ -645,3 +662,6 @@ mod ended_tests;
 
 #[path = "debug_set_close_tests.rs"]
 mod close_tests;
+
+#[path = "debug_set_output_tests.rs"]
+mod output_tests;

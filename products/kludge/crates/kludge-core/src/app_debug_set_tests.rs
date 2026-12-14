@@ -65,6 +65,34 @@ fn the_set_opens_and_its_keys_work_through_the_shell() {
         "{}",
         row(&mut app, 0)
     );
+    // No file open: the console has the keys from the start, through the
+    // shell too - `f` zooms it and restores it, `Tab` walks the panes
+    // instead of the tabs, `q` leaves the console instead of quitting.
+    let screen = |app: &mut App| {
+        let buf = snapshot(app, 120, 30);
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let tab = app.active;
+    keys(&mut app, "f");
+    assert!(
+        screen(&mut app).contains("debug panel: Output fills the body"),
+        "{}",
+        screen(&mut app)
+    );
+    keys(&mut app, "f");
+    assert!(screen(&mut app).contains("debug panel: zoom off"));
+    press(&mut app, KeyCode::Tab, NONE);
+    assert_eq!(app.active, tab, "Tab stays in the debug panel");
+    press(&mut app, KeyCode::Char('q'), NONE);
+    assert!(!app.quit, "q leaves the console, it does not quit");
+    assert_eq!(app.active, tab);
     // Twice off and on, from the explorer-only workspace.
     keys(&mut app, " dd");
     assert!(

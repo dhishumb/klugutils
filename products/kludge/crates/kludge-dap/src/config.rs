@@ -159,6 +159,14 @@ impl LaunchConfig {
     /// port (`connect = { host, port }`; kludge-dap spawns nothing) -,
     /// `node = true` is `node --inspect=<port>` through vscode-js-debug
     /// (a `pwa-node` attach on 127.0.0.1). `cwd` is the app's root.
+    ///
+    /// The debugpy attach asks for `redirectOutput`: without it debugpy
+    /// sends none of the program's output, only telemetry (debugpy
+    /// 1.8.22, observed). With it pydevd wraps `sys.stdout` / `sys.stderr`
+    /// in a tee (`IORedirector`): the original stream still gets every
+    /// write, so the launcher's pipe (Issei's pane) loses nothing. A
+    /// logging handler built before the attach holds the original
+    /// stream object and stays out of the console.
     pub fn attach_to_port(name: String, node: bool, port: u16, cwd: String) -> Self {
         let mut extra: HashMap<String, toml::Value> = HashMap::new();
         let adapter = if node {
@@ -174,6 +182,7 @@ impl LaunchConfig {
                     ("port".to_string(), toml::Value::Integer(port.into())),
                 ])),
             );
+            extra.insert("redirectOutput".into(), toml::Value::Boolean(true));
             "debugpy"
         };
         Self {

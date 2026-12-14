@@ -499,7 +499,7 @@ impl EditorTab {
             };
             format!(
                 "{title_text} | l expand | h collapse{set} | a watch | y copy | Y all{scope_hint} \
-                 | z zoom | = - height | Tab | Esc"
+                 | f zoom | = - height | Tab | Esc"
             )
         } else {
             format!("{title_text}{tail}")

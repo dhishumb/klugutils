@@ -690,8 +690,19 @@ impl EditorTab {
         // waiting state, the front app's entry file open when known.
         self.dap_panel_open = true;
         let entry = self.debug_set_open_entry(named_entry);
-        // Nothing to show: the explorer has the keys (`l` / Enter opens).
-        self.explorer_takes_empty();
+        // No file to show: the panel is the view, and the console has the
+        // keys - the first key acts on what is on screen (`f` zooms, `/`
+        // searches). `Esc` hands them to the explorer (`l` / Enter opens).
+        // A file shown keeps them: `F9` sets a breakpoint on its cursor
+        // line, and the F-keys pass through a focused pane anyway.
+        let console = self.layout.is_none();
+        if console {
+            self.dap_pane_focus = DapPaneFocus::Output;
+            self.dap_pane_max = false;
+            self.explorer_focused = false;
+        } else {
+            self.explorer_takes_empty();
+        }
         for i in enabled {
             self.debug_set_attach(i);
         }
@@ -709,10 +720,12 @@ impl EditorTab {
                 open.name
             ),
             EntryOpened::Missing(file) => format!(
-                "debug set {}: entry file {file} not found - {OPEN_A_FILE}",
+                "debug set {}: entry file {file} not found - {CONSOLE_HAS_KEYS}; {OPEN_A_FILE}",
                 open.name
             ),
-            EntryOpened::Unknown => format!("debug set {}: {OPEN_A_FILE}", open.name),
+            EntryOpened::Unknown => {
+                format!("debug set {}: {CONSOLE_HAS_KEYS}; {OPEN_A_FILE}", open.name)
+            }
         };
         self.set_status(msg, StatusKind::Info);
     }
@@ -1086,6 +1099,12 @@ impl EditorTab {
                     app.slot.caps.set_variable = set_variable;
                 }
             }
+            // The program's own output (`redirectOutput`, js-debug's
+            // console calls) is in the console, from the trace; a server's
+            // log stream echoed on the status line would bury every
+            // message there, so the front app's stays off it too.
+            DapEvent::Output { category, .. }
+                if matches!(category.as_str(), "stdout" | "stderr") => {}
             // The front app's everything else is the editor's single
             // session code; a background app's output is in its trace.
             ev if front => self.apply_dap_event(ev),
@@ -1883,6 +1902,9 @@ const NO_SET: &str = "no debug set open - kludge debug --set <name> opens one";
 /// state).
 pub(crate) const OPEN_A_FILE: &str = "open a file (l / Enter in the explorer, or :e <path>), then F9 (<leader> d b) sets a \
      breakpoint on the cursor line";
+
+/// A set opened with no file: the console has the keys.
+pub(crate) const CONSOLE_HAS_KEYS: &str = "the console has the keys (f zoom, Esc the explorer)";
 
 /// What [`EditorTab::debug_set_open_entry`] did.
 enum EntryOpened {

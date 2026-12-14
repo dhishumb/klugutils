@@ -130,6 +130,29 @@ js-debug `pwa-node` attach on `127.0.0.1:<port>`. Tests:
 `direct_attach_tests` (the address rule, a fake listener answering
 `initialize` / `attach`, a closed port, `attach_to_port`).
 
+**The program's output on an attach.** `attach_to_port`'s debugpy attach
+carries `redirectOutput: true`. Observed with debugpy 1.8.22: without it
+debugpy sends only `telemetry` `output` events, none of the program's.
+With it, pydevd wraps `sys.stdout` / `sys.stderr` in an `IORedirector`,
+which writes to the original stream and also sends `output` events
+(`stdout` / `stderr`), so the launcher's pipe loses nothing. A
+reattach doubles nothing: the wrapper stays installed across a
+`disconnect` and is not added twice. A logging handler built before the
+attach holds the original stream object and is not redirected. A
+handler built after it is, so an attach made before the program sets up
+logging gets its logs too. js-debug's `pwa-node` attach needs no
+setting: `console.log` arrives as `stdout`, `console.error` as
+`stderr`; `process.stdout.write` does not arrive, since js-debug sees
+the inspector, not the pipe. **Never probe a `debugpy --listen` port
+with a bare connect:** a connect-and-close before the real client
+leaves debugpy unable to answer the next attach (observed: no events at
+all). Issei checks the port with `lsof` for that reason. Live tests
+(`live_attach_tests`, `#[ignore]`d; `KLUDGE_LIVE_PYTHON=<python with
+debugpy>`, `KLUG_HOME=<root holding data/kludge/dap/js-debug>`; without
+them they print `skipped`):
+`live_debugpy_attach_streams_the_programs_output`,
+`live_node_attach_streams_console_calls`.
+
 **The connection closing is an event (8.0).** The reader sends `(id,
 None)` after its last message (same channel, so it comes after them);
 the bootstrap connection's (id 0) ends the actor with

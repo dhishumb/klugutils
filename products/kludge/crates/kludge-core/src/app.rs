@@ -6777,7 +6777,7 @@ mod glyph_guard_tests {
         }
         let buf = snapshot(&mut app, W, H);
         assert!(
-            screen_text(&buf).contains("debug | idle | console | t protocol"),
+            screen_text(&buf).contains("debug | idle | console | f zoom | t protocol"),
             "{}",
             screen_text(&buf)
         );
@@ -6798,7 +6798,7 @@ mod glyph_guard_tests {
         press(&mut app, KeyCode::Char('t'), NONE);
         let buf = snapshot(&mut app, W, H);
         assert!(
-            screen_text(&buf).contains("debug | idle | protocol | t console")
+            screen_text(&buf).contains("debug | idle | protocol | f zoom | t console")
                 && screen_text(&buf).contains("!! debug   kludge-dap manager init"),
             "{}",
             screen_text(&buf)

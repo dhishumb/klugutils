@@ -425,10 +425,15 @@ program and `<leader> d r` restarts with the same configuration.
 
 `<leader> d t` focuses Output, `<leader> d v` Variables, `<leader> d f`
 the call stack and `<leader> d w` Watches; the same chord again goes
-back to the buffer. `Tab` walks the panes. `f`, `z` or `<leader> d z`
-fills the editor body with the pane; `=` and `-` make the panel taller
-or shorter (`[editor] debug_panel_height`, 14 rows). `Esc` or `q`
-returns to the buffer, `<leader> o` hides the panel.
+back to the buffer. `Tab` walks the panes. `f` in any focused pane
+fills the editor body with it, and `f` again puts it back; the pane's
+title says `f zoom`. In the Output pane `z` starts the viewer's `zz` and
+`za`, so there only `f` zooms; in the other panes `z` works too.
+`<leader> d z` zooms from anywhere: with no pane focused it focuses the
+Output pane first. The status line says what each press did. `=` and
+`-` make the panel taller or shorter (`[editor] debug_panel_height`, 14
+rows). `Esc` or `q` returns to the buffer, `<leader> o` hides the
+panel.
 
 ## The call stack pane
 
@@ -447,6 +452,14 @@ notes dimmed after `--`, and errors after `!!`. `t` switches to the
 protocol view, every debug-adapter message stamped; `t` again returns.
 Output follows new lines while the cursor is on the last one; `G`
 follows again. The console keeps 5000 lines, the protocol view 2000.
+
+A program you attach to rather than launch shows its output too. Kludge
+asks debugpy to send `print` and `sys.stderr` writes (`redirectOutput`);
+the program's own terminal or log pane still gets every line. A logging
+handler the program set up before the debugger attached writes past the
+debugger, so those lines appear only in the program's own pane. Node
+sends `console.log` and `console.error` through the inspector;
+`process.stdout.write` appears only in the program's own pane.
 
 ## Search and copy debug output
 
@@ -577,10 +590,14 @@ Python with `python -m debugpy --listen 5678 app.py` and Node with
 `--entry api=app.py` (once per app; absolute, or relative to the app's
 root) opens the front app on that file, coloured as `:e` opens it, so
 `F9` sets a breakpoint at once. Without one the set opens on the
-explorer at the app's root, with the debug panel below and a line
-saying what to do: open a file with `l` / `Enter` or `:e <path>`, then
-`F9` (`<leader> d b`). An app still starting shows `[waiting]` and the
-panel reads `waiting for api to listen on 127.0.0.1:5678`.
+explorer at the app's root, a short note saying where the app is and
+how to open a file, and the debug panel filling the rest: the console
+with the app's output, and Variables beside it when there is room. The
+console has the keys, so `f` zooms it, `/` searches it, and `Esc`
+gives the keys to the explorer: open a file with `l` / `Enter` or
+`:e <path>`, then `F9` (`<leader> d b`). An app still starting shows
+`[waiting]` and the note reads `waiting for api to listen on
+127.0.0.1:5678`.
 
 ## When an app ends
 
@@ -612,6 +629,12 @@ too, the status line says `also stopped: app at file:line` and
 `<leader> d g` goes there. `<leader> d d` turns this app's debugger off
 (the app keeps running, breakpoints kept) and on again. Breakpoints go
 to the app whose root holds the file.
+
+The console is the front app's, and its title names the app, such as
+`api console`. Each app keeps its own output while it runs in the
+background, so switching with `<leader> w 2` shows that app's output so
+far. A program's output goes to the console, never the status line, so
+a busy server does not hide what the status line says.
 
 ## Debug sets are remembered
 

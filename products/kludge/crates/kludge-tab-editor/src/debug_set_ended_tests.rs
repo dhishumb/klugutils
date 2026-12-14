@@ -105,41 +105,62 @@ fn a_missing_entry_file_is_named_and_the_set_still_opens() {
     assert_eq!(
         status(&fx.tab),
         format!(
-            "debug set demo: entry file {} not found - {}",
+            "debug set demo: entry file {} not found - {}; {}",
             gone.display(),
+            debug_set::CONSOLE_HAS_KEYS,
             debug_set::OPEN_A_FILE
         )
     );
 }
 
-/// No entry known: the explorer at the app's root, the debug panel in
-/// its waiting state (never the gray `no buffer open` page) and one line
-/// naming the real keys.
+/// No entry known (Pluck's first look): the explorer at the app's root,
+/// a short note of where the app is and how to open a file, and under it
+/// the debug panel filling the rest of the body (never the gray `no
+/// buffer open` page, never a strip under an empty page). The console
+/// has the keys, so the first key acts on what is on screen; `Esc` hands
+/// them to the explorer (`l` / Enter opens a file).
 #[test]
-fn with_no_entry_the_explorer_the_panel_and_the_hint_show() {
+fn with_no_entry_the_panel_fills_the_body_and_the_console_has_the_keys() {
     let mut fx = fixture("no-entry");
     let dir = fx.dir.clone();
     let port = closed_port();
     open_set(&mut fx.tab, "demo", vec![arg(&dir, "api", port)]);
     assert_eq!(
         status(&fx.tab),
-        "debug set demo: open a file (l / Enter in the explorer, or :e <path>), then F9 \
-         (<leader> d b) sets a breakpoint on the cursor line"
+        "debug set demo: the console has the keys (f zoom, Esc the explorer); open a file (l / \
+         Enter in the explorer, or :e <path>), then F9 (<leader> d b) sets a breakpoint on the \
+         cursor line"
     );
     assert!(fx.tab.layout.is_none() && fx.tab.explorer.is_some());
+    assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output);
+    assert!(!fx.tab.explorer_focused, "one thing has the keys");
+    // The shell hands it `q`, `Tab` and the digits too (no global keys).
+    assert!(fx.tab.captures_input());
     wait(&mut fx.tab, "waiting", |t| header(t) == "1 api [waiting]");
     let rows = screen(&mut fx.tab);
     for want in [
         "1 api [waiting]",
-        "debug set demo: api",
+        "debug set demo: api - waiting for api to listen on 127.0.0.1",
         "no file open",
-        "debug | waiting for api to listen",
+        "api console | f zoom | t protocol",
     ] {
         assert!(shows(&rows, want), "{want}: {rows:#?}");
     }
     assert!(!shows(&rows, "no buffer open"), "{rows:#?}");
-    // The explorer has the keys (`l` / Enter opens a file).
+    // The panel starts right under the note and ends over the status line.
+    let panel = rows.iter().position(|r| r.contains("api console")).unwrap();
+    assert!(panel <= 1 + 6, "the panel starts under the note: {rows:#?}");
+    assert!(
+        rows[rows.len() - 2].contains('\u{2518}'),
+        "the panel reaches the status line: {rows:#?}"
+    );
+    // `Esc` gives the keys to the explorer, `<leader> d t` takes them back.
+    fx.tab
+        .handle_event(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::None);
     assert!(fx.tab.explorer_focused);
+    feed(&mut fx.tab, " dt");
+    assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output);
 }
 
 /// The three states on the header, the panel and the status line:
@@ -200,10 +221,13 @@ fn waiting_attached_then_ended_with_its_reason_and_no_retry() {
         )
     );
     let rows = screen(&mut fx.tab);
+    // The note over the panel gives the whole reason; the focused
+    // console's narrow title the state in a word.
     assert!(
-        shows(&rows, "debug | api ended: api: exited 1"),
+        shows(&rows, "debug set demo: api - api ended: api: exited 1"),
         "{rows:#?}"
     );
+    assert!(shows(&rows, "debug | ended | api console"), "{rows:#?}");
 
     // The port listens again and every retry is due: nothing attaches,
     // the state and the line stay.

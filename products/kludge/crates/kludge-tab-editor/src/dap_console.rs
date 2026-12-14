@@ -560,8 +560,8 @@ impl EditorTab {
     }
 
     /// The Output pane's title for a pane `width` columns wide: the state,
-    /// the view and the way to the other one; focused, the mode and the
-    /// keys too (dropped under `DAP_TITLE_FULL_WIDTH`).
+    /// the view and the way to the other one; focused, `f zoom`, the mode
+    /// and the keys too (under `DAP_TITLE_FULL_WIDTH` only `f zoom`).
     pub(crate) fn dap_panel_title_at(&self, focused: bool, width: u16) -> String {
         let base = match &self.dap_state {
             // A run (picker `r`): `run: <name>`, then how it ended.
@@ -592,19 +592,28 @@ impl EditorTab {
                 line.map(|l| format!(" :{l}")).unwrap_or_default()
             ),
         };
-        let view = self.dap_view.name();
+        // In a debug set the console is the front app's: say whose.
+        let view = match self.debug_set.as_ref() {
+            Some(set) => format!("{} {}", set.apps[set.front].cfg.app, self.dap_view.name()),
+            None => self.dap_view.name().to_string(),
+        };
         let other = self.dap_view.other().name();
+        // `z` is the viewer's `zz` / `za` here, so the zoom is `f`; it comes
+        // early, where a cut title still shows it.
         if focused && self.dap_repl.is_some() {
             format!("{base} | repl | Enter eval | Up Down history | Esc")
         } else if focused && width >= DAP_TITLE_FULL_WIDTH {
             format!(
-                "{base} | {view} | t {other} | {} | / v y f = - Tab q",
+                "{base} | {view} | f zoom | t {other} | {} | / v y = - Tab q",
                 self.dap_view_pane().view.mode_label()
             )
         } else if focused {
             // Narrow (the two-column layout under ~115 columns): the
-            // state short, so the view and its key still read.
-            format!("debug | {} | {view} | t {other}", self.dap_state_short())
+            // state short, so the view and its keys still read.
+            format!(
+                "debug | {} | {view} | f zoom | t {other}",
+                self.dap_state_short()
+            )
         } else {
             // Unfocused panels still need an obvious way in and out.
             // Most users panic the first time the panel pops up,

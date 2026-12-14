@@ -470,7 +470,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `<leader> o / <leader> d p` - Show / hide the debug panel (a launch opens it; focus stays in the buffer)
 - `<leader> d t` - Focus the debug output (again: back to the buffer)
 - `<leader> d v / d f / d w` - Focus the variables / the call stack / the watches (again: back to the buffer)
-- `<leader> d z` - The focused pane fills the editor body / back
+- `<leader> d z` - The focused pane fills the editor body (with none focused: the Output pane); again: back
 ### Editor - breakpoints and debug commands
 - `:bpcond <expr>` - The breakpoint on the cursor line stops only when <expr> is true; :bpcond alone clears it (F9 sets the breakpoint first)
 - `:bphit <expr>` - Stop only when the hit count matches <expr> (>= 5, for one); :bphit alone clears it
@@ -480,7 +480,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `:daps / :dapb` - Stop debugging / toggle the breakpoint on the cursor line (:ds :db too)
 ### Editor - debug sets (kludge debug --set)
 - `<leader> d d` - In a debug set: this app's debugger off (disconnected; the app keeps running, its breakpoints are kept) / on (attached again). The header lists every app: 1 api [attached]  2 web [stopped]  3 worker [off]; [waiting] until the app listens, [ended: <reason>] once its launcher says it ended - then nothing attaches by itself, and d d twice attaches again after a new launch
-- `<leader> d g` - Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint
+- `<leader> d g` - Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint. With no file open the debug panel fills the body and its console has the keys (f zooms it, Esc gives the keys to the explorer). The console is the front app's output - prints and stderr (debugpy), console.log / console.error (node); <leader> w N shows that app's
 ### Editor - no buffer open
 - `:e <path>` - Open a file (created on :w when missing)
 - `:enew` - A new unnamed buffer (:w <path> saves it)
@@ -570,7 +570,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `v / V then y` - Select characters / lines and copy them (the system clipboard; "a names a register)
 - `yy / Y` - Copy the line / the whole output
 - `:` - A one-line prompt: Enter evaluates the expression in the stopped frame and the value appends here
-- `f` - The pane fills the editor body (again: back)
+- `f` - The pane fills the editor body (again: back); z here is the viewer's zz / za
 - `= / -` - Grow / shrink the debug panel by 2 rows ([editor] debug_panel_height is where it starts)
 - `Tab` - Focus the next pane: Stack, Variables, Watches, Output (a narrow panel shows only the focused one)
 - `Esc / q` - Back to the buffer (Esc drops a selection or search first)

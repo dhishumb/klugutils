@@ -830,7 +830,18 @@ Columns by the panel's width (`dap_panel_columns`): 140+ Stack | Output
 | Watches | Variables; 80..139 Output | the focused side pane
 (Variables when none; 40% clamped 30..60; its title says `Tab next pane`
 while a pane has the keys); under 80 the focused pane alone (Output when
-none). `<leader> d z` / `z` (`f` in the Output pane) zooms. **The
+none). **Zoom** (`dap_toggle_zoom`, the one path): `f` in any focused
+pane, `z` outside the Output pane, `<leader> d z` from anywhere - with
+no pane focused it opens the panel and focuses Output first (it used to
+say "focus a pane first"). The pane fills the body beside the explorer
+(no buffer bar / buffers; in a set with no file, no note); each press
+says `debug panel: <Pane> fills the body - f (or <leader> d z) again
+restores` / `debug panel: zoom off`; leaving the panel unzooms. Every
+focused pane's title says `f zoom`. Under 80 columns zoom still changes
+the view (the strip or the panel under the note becomes the whole
+body), so there is no "nothing to zoom" case. Tests:
+`dap_panel_tests::zoom_works_from_anywhere_and_a_second_press_restores`
+(120 and 70 columns), `debug_set_output_tests::zoom_fills_the_whole_body_in_a_set_with_no_file`. **The
 Output pane has two views (5.0.1, `dap_console.rs`), each a stock
 viewer** (`ViewerPane`, `DocView::wrap` on - `dap_log_pane`): the
 **console** (`dap_console`, the default) and the **protocol** trace
@@ -893,9 +904,10 @@ a REPL line resumes both (`dap_follow_tail`). Protocol colours:
 `dap_trace_segs`. `z` is the viewer's chord prefix (`zz`, `za`) and `y`
 its operator (`yy`), so the Output pane zooms on `f` and copies
 everything on `Y`. Titles (`dap_panel_title_at(focused, width)`): focused
-`debug | <state> | console | t protocol | <mode> | / v y f = - Tab q`;
-under 70 columns of pane `debug | <short state> | console | t protocol`
-(`stopped :42`, `exception :42`); unfocused `debug | <state> | console |
+`debug | <state> | console | f zoom | t protocol | <mode> | / v y = - Tab q`;
+under 70 columns of pane `debug | <short state> | console | f zoom | t
+protocol` (`stopped :42`, `exception :42`); in a debug set the view word
+names the front app (`api console`, `api protocol`); unfocused `debug | <state> | console |
 <leader> d t focus | <leader> o hide`. **Hiding the panel drops its
 focus**: `<leader> o` and `<leader> d p` go through `dap_toggle_panel` ->
 `dap_hide_panel` (`dap_leave_panel` first), and the key gate in
@@ -1070,7 +1082,20 @@ to it (and `TabAction::ActivateTab("Editor")`) unless the front is
 stopped or the previous stop was within `STOP_COALESCE` (250 ms) - then
 `also_stopped` and `also stopped: <app> at <file relative to its
 root>:<line> - <leader> d g goes there`. `Output` of a background app is
-only in its trace.
+only in its trace (its console when it comes to the front: the switch's
+`dap_panel_reset` rebuilds the console from that manager's ring).
+`stdout` / `stderr` `Output` of the front app is not put on the status
+line (`debug_set_event` drops it before `apply_dap_event`): it is in the
+console, and a server's log stream would bury every status. What
+arrives: the debugpy attach sends `redirectOutput: true`
+(`attach_to_port`; observed with debugpy 1.8.22: no program output at
+all without it; with it prints, `sys.stderr` writes and logging handlers
+made after the attach, teed - the program's pipe keeps every line); a
+handler made before the attach holds the original stream and is not
+redirected. js-debug's attach sends `console.log` (stdout) /
+`console.error` (stderr) on its own, not `process.stdout.write`. Tests:
+`debug_set_output_tests::the_attach_asks_for_the_output_and_each_apps_console_keeps_its_own`,
+kludge-dap `live_attach_tests` (ignored; real debugpy / node).
 
 **Links** (`Link`): `Attaching` (connecting / handshake) -> `Attached`
 (`Initialized`; `attached: <app> (127.0.0.1:<port>)` in its console);
@@ -1145,15 +1170,28 @@ through `open_or_focus` - the `:e` path, `open_buffer` -> `prep_buffer`,
 so the same grammar and theme - and the keys move to it (`Opened`, status
 `debug set <s>: <file> open - F9 (<leader> d b) sets a breakpoint on the
 cursor line; <leader> w 1..N switches apps`); a file not there is
-`Missing` (`... entry file <f> not found - <OPEN_A_FILE>`), none
-`Unknown` (`debug set <s>: <OPEN_A_FILE>`); without a file
-`explorer_takes_empty` gives the explorer the keys. With no buffer and a
-set open, `render` splits the area right of the explorer into the empty
-state and the debug panel (`render_dap_panel`), and `render_empty` draws
-`debug set <s>: <app>`, the front's `AppDbg::note()` (`waiting for api
-to listen on 127.0.0.1:<port>` / `api ended: <reason>` / `api: <why>` /
-`api: debugger off - <leader> d d attaches`) and `no file open:
-<OPEN_A_FILE>` - never `no buffer open`. The panel's title, the Stack
+`Missing` (`... entry file <f> not found - <CONSOLE_HAS_KEYS>;
+<OPEN_A_FILE>`), none `Unknown` (`debug set <s>: <CONSOLE_HAS_KEYS>;
+<OPEN_A_FILE>`); without a file the **Output pane has the keys**
+(`dap_pane_focus = Output`, `explorer_focused = false`: the first key
+acts on the panel; `Esc` / `q` -> `dap_leave_panel`, which calls
+`explorer_takes_empty`, so the explorer has them; `<leader> d t` takes
+them back). `captures_input` is true while a debug pane is focused and
+on screen, so with no layout the shell's `q` / `Tab` / digits reach the
+pane too (without it `Tab` cycled the tabs and `q` asked to quit;
+kludge-core `app_debug_set_tests` checks it through `App`). With no buffer and a set open, `render` splits the area
+right of the explorer into a note of `SET_NOTE_ROWS` (6, at most a third
+of the body) and the debug panel filling the rest (`render_dap_panel`;
+zoomed, the pane takes it all); `render_empty` draws, unpadded and not
+centred, `debug set <s>: <app> - <the front's AppDbg::note()>`
+(`waiting for api to listen on 127.0.0.1:<port>` / `api ended:
+<reason>` / `api: <why>` / `api: debugger off - <leader> d d attaches`)
+and `no file open: <OPEN_A_FILE>` - never `no buffer open`. `=` / `-`
+there say `debug panel: it fills the body until a file is open (f zooms
+one pane)`. Why the console and Variables (not Stack): before a stop
+both are empty, and at a stop the file opens at the line, so the stack's
+top is on screen already; the variables are what is looked at next. The
+panel's title, the Stack
 and Variables placeholders say the same note while the front is Idle or
 retrying (`debug_set_front_note`), so the title does not flicker
 between `attaching...` and `waiting` on each retry.
@@ -1238,7 +1276,7 @@ stopped at one line and `<leader> d g`),
 (8.15, a child of `debug_set_roots_tests`, the same Rust fakes):
 `an_entry_file_opens_coloured_with_the_panel_waiting` (spans equal to a
 plain `:e` of the file), `a_missing_entry_file_is_named_and_the_set_still_opens`,
-`with_no_entry_the_explorer_the_panel_and_the_hint_show`,
+`with_no_entry_the_panel_fills_the_body_and_the_console_has_the_keys`,
 `waiting_attached_then_ended_with_its_reason_and_no_retry` (the clock
 two hours on, the port listening: no attach; `d d` twice attaches),
 `the_board_tells_only_the_session_with_the_set`; `debug_set::tests::

@@ -954,7 +954,7 @@ pub(crate) const DEBUG: HelpTable = HelpTable {
         (
             "<leader> d z",
             "zoom",
-            "The focused pane fills the editor body / back",
+            "The focused pane fills the editor body (with none focused: the Output pane); again: back",
         ),
     ],
 };
@@ -1004,7 +1004,7 @@ pub(crate) const DEBUG_SETS: HelpTable = HelpTable {
         (
             "<leader> d g",
             "other stop",
-            "Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint",
+            "Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint. With no file open the debug panel fills the body and its console has the keys (f zooms it, Esc gives the keys to the explorer). The console is the front app's output - prints and stderr (debugpy), console.log / console.error (node); <leader> w N shows that app's",
         ),
     ],
 };
@@ -1338,7 +1338,11 @@ pub(crate) const DAP_OUTPUT: HelpTable = HelpTable {
             "repl",
             "A one-line prompt: Enter evaluates the expression in the stopped frame and the value appends here",
         ),
-        ("f", "zoom", "The pane fills the editor body (again: back)"),
+        (
+            "f",
+            "zoom",
+            "The pane fills the editor body (again: back); z here is the viewer's zz / za",
+        ),
         (
             "= / -",
             "height",

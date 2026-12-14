@@ -56,13 +56,15 @@ fn a_debugpy_attach_with_connect_connects_directly() {
     assert_eq!(direct_connect_addr(&custom), None);
 }
 
+/// A failed write is kludge having closed the connection (the answer to
+/// its `disconnect` can race the close): the peer's next read then sees
+/// EOF and says so, where a panic here lost it.
 async fn write_msg(w: &mut tokio::net::tcp::OwnedWriteHalf, v: Value) {
     let body = serde_json::to_vec(&v).unwrap();
-    w.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-        .await
-        .unwrap();
-    w.write_all(&body).await.unwrap();
-    w.flush().await.unwrap();
+    let head = format!("Content-Length: {}\r\n\r\n", body.len());
+    if w.write_all(head.as_bytes()).await.is_ok() && w.write_all(&body).await.is_ok() {
+        let _ = w.flush().await;
+    }
 }
 
 /// The next event; 60 s catches a hang, it is not the assertion.
@@ -172,6 +174,8 @@ fn attach_to_port_per_adapter() {
     assert_eq!(args["request"], "attach");
     assert_eq!(args["connect"]["port"], 5678);
     assert!(args.get("program").is_none(), "{args}");
+    // Without it debugpy sends none of the program's output.
+    assert_eq!(args["redirectOutput"], true, "{args}");
     let n = LaunchConfig::attach_to_port("demo/web".into(), true, 9229, "/r/web".into());
     assert_eq!(n.adapter, "js-debug");
     assert_eq!(direct_connect_addr(&n), None);
@@ -179,6 +183,8 @@ fn attach_to_port_per_adapter() {
     assert_eq!(args["type"], "pwa-node");
     assert_eq!(args["port"], 9229);
     assert_eq!(args["address"], "127.0.0.1");
+    // js-debug takes `console.*` over the inspector on its own.
+    assert!(args.get("redirectOutput").is_none(), "{args}");
 }
 
 /// A program listening as `debugpy --listen` does, for the close tests:
