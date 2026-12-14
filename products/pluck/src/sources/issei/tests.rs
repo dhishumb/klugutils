@@ -5122,6 +5122,291 @@ fn focus_running(kludge: &'static str) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ───────── Kludge 8.19.1: the Kludge route is one tab ─────────
+
+/// `ply ls` once Kludge's one tab runs: pane 1 of session demo (the
+/// fixture's `ply run` answer), Kludge in it.
+const LS_ONE_TAB: &str = r#"[{"name":"demo","live":true,"tabs":[{"index":1,"panes":[{"id":1,"name":"debug - demo-shop","process":"kludge","idle":false}]}]}]"#;
+
+/// Debug started on demo-shop with every app chosen, the source and its
+/// fakes; Issei, Kludge at these versions, `after` what `ply ls` says
+/// once a `ply run` went.
+/// Kludge 8.19.1 for the one tab: `--version`, and `--stop`: the first
+/// finds nothing running (the pre-step before the tab opens), the next
+/// stops it. Every `--stop` kept.
+#[derive(Default)]
+struct StopKludge {
+    version: &'static str,
+    stops: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl Runner for StopKludge {
+    fn run(
+        &self,
+        args: &[String],
+        _timeout: Duration,
+        _cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let ok = |text: String| {
+            (
+                Some(0),
+                Ok(Output {
+                    text,
+                    truncated: false,
+                    stderr: String::new(),
+                }),
+            )
+        };
+        if args.last().map(String::as_str) != Some("--stop") {
+            return ok(self.version.into());
+        }
+        let mut stops = self.stops.lock().unwrap();
+        stops.push(args.to_vec());
+        if stops.len() == 1 {
+            return (
+                Some(1),
+                Err(Failure::Exit(
+                    "kludge: debug: nothing is running for project demo-shop (env local)\n".into(),
+                )),
+            );
+        }
+        ok(
+            "debug project demo-shop (env local): stopped - every app down, .env files restored\n"
+                .into(),
+        )
+    }
+}
+
+fn one_tab_debug(
+    issei: &'static str,
+    kludge: &'static str,
+    after: Option<&str>,
+    tag: &str,
+) -> (
+    IsseiSource,
+    Arc<Fake>,
+    Arc<crate::ply::tests::FakePly>,
+    Arc<StopKludge>,
+) {
+    let (mut k, f, p) = debug_source(issei, kludge, "ply 3.23.0\n", PLY_LS, tag);
+    let kl = Arc::new(StopKludge {
+        version: kludge,
+        ..StopKludge::default()
+    });
+    k.kludge = Some((PathBuf::from("/x/kludge"), kl.clone()));
+    *p.ls_after_run.lock().unwrap() = after.map(str::to_string);
+    let r = shop(&mut k);
+    k.debug(node_of_row(&r), &waker());
+    let rows = level(&mut k, &[2, CHOOSE]);
+    let Action::Issei(Op::DebugStart { row }) = k.activate(&rows[0]) else {
+        panic!("Enter starts")
+    };
+    assert_eq!(k.debug_start(row, &waker()), DebugGo::Started);
+    (k, f, p, kl)
+}
+
+/// The first `ply run`, waited for.
+fn first_run(p: &crate::ply::tests::FakePly) -> Vec<String> {
+    let t = Instant::now();
+    loop {
+        if let Some(c) = ply_runs(p).into_iter().next() {
+            return c;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "no ply run");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Kludge 8.19.1 and Issei 5: Debug is one `ply run` of `kludge debug
+/// --project` carrying the launch's options; no events, no split, no
+/// Issei started by Pluck; the row says Kludge runs it, and Ctrl+k stops
+/// the launch through Kludge (`--stop`), its tab then gone.
+#[test]
+fn kludge_8_19_1_debugs_in_one_tab() {
+    let (mut k, f, p, kl) =
+        one_tab_debug("issei 5.0.0\n", "kludge 8.19.1", Some(LS_ONE_TAB), "onetab");
+    let tab = first_run(&p);
+    let dash = tab.iter().position(|a| a == "--").unwrap();
+    let mut head: Vec<&str> = vec![
+        "run",
+        "issei",
+        "--new",
+        "--tab",
+        "--cwd",
+        "/Users/me",
+        "--title",
+        "debug - demo-shop",
+        "--tab-title",
+        "debug - demo-shop",
+    ];
+    if crate::ply::no_window() {
+        head.push("--no-window");
+    }
+    head.push("--json");
+    assert_eq!(tab[..dash], head[..]);
+    assert_eq!(
+        tab[dash + 1..],
+        [
+            "/x/kludge",
+            "debug",
+            "--project",
+            "demo-shop",
+            "--env",
+            "local",
+            "--debug-apps",
+            "api,web"
+        ]
+    );
+    let env = p.envs.lock().unwrap().last().unwrap().clone();
+    let path = &env.iter().find(|(k, _)| k == "PATH").unwrap().1;
+    assert!(path.starts_with("/x:"), "Pluck's Issei first: {path}");
+    status_with(&mut k, "Ctrl+k stops them");
+    assert_eq!(ply_runs(&p).len(), 1, "one call: {:?}", p.calls());
+    assert!(!tab.iter().any(|a| a == "--events" || a == "--keep"));
+    assert!(!calls(&f).iter().any(|c| c[0] == "launch"));
+    let dir = k.events_dir.clone().unwrap();
+    assert_eq!(
+        std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0),
+        0,
+        "no events file"
+    );
+    // Stop: through Kludge (`--stop`, the env the launch got); its pane
+    // gone by itself, so Pluck closes nothing.
+    let i = k
+        .ply_runs
+        .iter()
+        .position(|r| r.title == "debug - demo-shop")
+        .unwrap();
+    let stop: Vec<String> = [
+        "debug",
+        "--project",
+        "demo-shop",
+        "--env",
+        "local",
+        "--stop",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(k.ply_runs[i].kludge_stop.as_ref(), Some(&stop));
+    assert!(
+        k.ply_runs[i].tag().starts_with("in Kludge"),
+        "{}",
+        k.ply_runs[i].tag()
+    );
+    let id = PLY_ID | i as u64;
+    *p.ls_after_run.lock().unwrap() = Some("[]".into());
+    assert_eq!(k.stop(id, &waker()).as_deref(), Some("stopping…"));
+    let said = status_with(&mut k, "Kludge's tab closed");
+    assert_eq!(
+        said,
+        "debug - demo-shop: debug project demo-shop (env local): stopped - every app down, .env files restored; Kludge's tab closed"
+    );
+    assert!(!p.calls().iter().any(|c| c[0] == "close-pane"));
+    // The pre-step (nothing still running) and Ctrl+k: both `--stop`.
+    assert_eq!(*kl.stops.lock().unwrap(), [stop.clone(), stop]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Kludge 8.19.0 or older (or Issei 4): the two-pane flow, unchanged,
+/// and the footer says why. 8.19.0 has `debug --project` but no `--stop`,
+/// and its pane closed by hand left the apps running.
+#[test]
+fn an_older_kludge_or_issei_debugs_beside_issei() {
+    for (issei, kludge, why) in [
+        (
+            "issei 5.0.0\n",
+            "kludge 8.18.0",
+            "Kludge 8.19.1 debugs in one tab (this is 8.18.0); Kludge goes beside Issei",
+        ),
+        (
+            "issei 5.0.0\n",
+            "kludge 8.19.0",
+            "Kludge 8.19.1 debugs in one tab (this is 8.19.0); Kludge goes beside Issei",
+        ),
+        (
+            "issei 4.2.0\n",
+            "kludge 8.19.1",
+            "Kludge's one tab needs Issei 5.0.0 (this is 4.2.0); Kludge goes beside Issei",
+        ),
+    ] {
+        let (mut k, _f, p, _kl) = one_tab_debug(issei, kludge, None, "twopane");
+        let (tab, _events) = debug_tab(&p);
+        assert!(tab.contains(&"--keep".into()), "{tab:?}");
+        assert!(!tab.iter().any(|a| a.ends_with("kludge")), "{tab:?}");
+        assert_eq!(
+            status_with(&mut k, "Kludge goes beside Issei"),
+            format!("debug - demo-shop: {why}")
+        );
+        let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+    }
+}
+
+/// `kludge debug --project` exiting at once (exit 1: Issei missing on
+/// its PATH; exit 2): the two-pane flow runs after it, the footer naming
+/// the line to run.
+#[test]
+fn kludge_debug_exiting_at_once_falls_back_to_two_panes() {
+    let (mut k, _f, p, _kl) = one_tab_debug("issei 5.0.0\n", "kludge 8.19.1", None, "fallback");
+    let one = first_run(&p);
+    assert!(one.contains(&"--project".into()), "{one:?}");
+    // ONE_TAB_CHECK (1.5 s) later, the two-pane flow's tab.
+    let t = Instant::now();
+    let tab = loop {
+        if let Some(c) = ply_runs(&p)
+            .into_iter()
+            .find(|c| c.contains(&"--events".into()))
+        {
+            break c;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", p.calls());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(tab.contains(&"--keep".into()), "{tab:?}");
+    let said = status_with(&mut k, "exited at once");
+    assert!(
+        said.starts_with("debug - demo-shop: kludge debug --project exited at once, so Kludge goes beside Issei; to see why, run in a terminal: cd /Users/me && /x/kludge debug --project demo-shop"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+/// Debug again while Kludge's one tab runs: gone to, nothing started.
+#[test]
+fn debug_again_goes_to_the_running_one_tab() {
+    let ls = r#"[{"name":"issei","live":true,"tabs":[{"index":0,"panes":[{"id":7,"name":"debug - demo-shop","process":"kludge","idle":false}]}]}]"#;
+    let (mut k, _f, p) = debug_source(
+        "issei 5.0.0\n",
+        "kludge 8.19.1",
+        "ply 3.23.0\n",
+        ls,
+        "again",
+    );
+    let r = shop(&mut k);
+    k.debug(node_of_row(&r), &waker());
+    k.debug_start(node_of_row(&r), &waker());
+    let want = crate::ply::focus_args("issei", 7, "debug - demo-shop");
+    let t = Instant::now();
+    while !p.calls().contains(&want) {
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", p.calls());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    status_with(&mut k, "Ctrl+k stops them");
+    assert!(ply_runs(&p).is_empty(), "no second launch: {:?}", p.calls());
+    let run = k
+        .ply_runs
+        .iter()
+        .find(|r| r.title == "debug - demo-shop")
+        .unwrap();
+    assert_eq!(
+        run.kludge_stop
+            .as_ref()
+            .and_then(|s| s.last())
+            .map(String::as_str),
+        Some("--stop")
+    );
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
 // ───────── 3.47.0: the debug flow says why it cannot go on ─────────
 
 /// Append `text` to the events file, as Issei does.

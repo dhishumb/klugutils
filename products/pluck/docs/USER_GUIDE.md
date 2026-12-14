@@ -2097,6 +2097,77 @@ that tab (3.52.0; 3.50.0 to 3.51.0 gave Kludge a tab of its own). With an
 older one the footer names what needs updating (`Debug needs Kludge
 8.0.0 (this is 7.7.0)`) and nothing runs.
 
+**Where a Debug lands with Kludge 8.19.1** (unreleased). With Kludge
+8.19.1 or later and Issei 5.0.0 or later, a Debug on the Kludge route
+opens one tab, `debug - <name>`, with Kludge alone in it. Kludge starts
+the apps itself through Issei, attaches to them, and shows their output.
+Pluck makes one call and reads no events:
+
+```text
+ply run issei --new --tab --cwd <root> --title "debug - <name>"
+    --tab-title "debug - <name>" --json --
+    kludge debug --project <slug> [--env e] [--apps a,b] [--debug-apps a,b] [--env-policy p]
+```
+
+A profile uses `--profile <name>` instead. Every option the launch would
+get is passed to Kludge, and the Issei Pluck uses is first on the pane's
+PATH. A `UV_PROJECT_ENVIRONMENT` Pluck sets goes in front (`env
+UV_PROJECT_ENVIRONMENT=… kludge debug …`); Kludge passes it on to
+Issei. No split, no `--keep`: the tab closes when Kludge exits.
+
+- **A launch left running is stopped first.** If Kludge still runs the
+  apps of that project or profile with no tab (you detached with
+  `<leader> d l` and then closed the tab), Pluck runs `kludge debug
+  --project <slug> [--env e] --stop` before it opens the new tab, so
+  the two launches do not clash over ports. The footer says `debug -
+  <name>: stopped the launch of it Kludge still ran (…)`. When nothing
+  runs (the usual case) it says nothing; this costs about 2 s while
+  Kludge makes sure.
+
+- **Debug again** while it runs goes to that tab and starts nothing.
+- **The row** says `in Kludge 3 m` while Kludge's pane runs, then
+  `ended`.
+- **`Ctrl+k`** stops the apps through Kludge: `kludge debug --project
+  <slug> [--env e] --stop` (or `--profile <name>`), with the env the
+  launch got (none for a profile at its saved env, which stops every env
+  of it). Kludge gives Issei one SIGTERM and waits until every app is
+  down and each `.env` is put back. It works from the moment the tab
+  opens, before any debugger attaches. The footer says what happened:
+  - `debug - <name>: debug project shop (env local): stopped - every app
+    down, .env files restored; Kludge's tab closed`. Kludge's tab
+    normally goes by itself. If it is still open 10 s later, Pluck
+    closes it and says `…; Kludge's tab was still open, so Pluck closed
+    it`.
+  - `debug - <name>: Kludge has nothing running for it (its apps are not
+    running); Kludge's tab closed`. In the launch's first 5 s Pluck asks
+    again once, 3 s later, before saying this: Kludge starts Issei a
+    moment after its tab opens.
+  - `debug - <name>: not stopped: <Kludge's line>`: Kludge is still
+    stopping after 30 s, Issei ended without saying every app was down
+    (run `issei restore` for any `.env` it left), or the Kludge server
+    is another version (`kludge server restart`). The tab is left
+    open.
+
+  A second `Ctrl+k` while it stops says `stopping…` and sends nothing
+  more.
+- **Closing the tab stops the apps too** (Kludge 8.19.1): only `<leader>
+  d l` in Kludge detaches and leaves them running.
+- **Layouts left by the two-pane Debug** of that name are closed once
+  the tab is open: an ended Issei pane and the Kludge pane beside it, or
+  a Kludge pane in a tab of its own.
+- **The two-pane flow below** runs instead, and the footer says why,
+  when:
+  - Kludge or Issei is older (`Kludge 8.19.1 debugs in one tab (this is
+    8.19.0); Kludge goes beside Issei`). 8.19.0 has `kludge debug
+    --project` but no `--stop`, and closing its tab left the apps
+    running;
+  - the launch has an option `kludge debug` has no flag for;
+  - `kludge debug` exits as soon as it starts (Issei missing from its
+    PATH or too old, a usage error). In this case the footer also gives
+    the command to run in a terminal to see why.
+- **A profile named like a project** has its own tab (`debug - shop
+  (profile)`) and, in Kludge 8.19.1, its own set (`profile-shop`).
+
 **Where a Debug lands** (3.48.0). With Kludge or any terminal editor,
 everything is in the one Ply session `issei` (3.49.0, beside the Run
 tabs): one tab per thing you debug, named `debug - <project>` or
@@ -2132,7 +2203,9 @@ open, Ply opens one.
   with `--events <file>`: Issei shows its usual text in the pane and
   writes its events to a 0600 file of Pluck's, removed when the launch
   ends (or at Pluck's next start). On prod, `Shift+Enter` asks twice.
-- **Kludge beside Issei.** Once every debugged app's debugger listens (or
+- **Kludge beside Issei** (the two-pane flow: before Kludge 8.19.1, or
+  when the one tab cannot be used, see above). Once every debugged app's
+  debugger listens (or
   failed), `ply run issei --split left --size 65% --at <Issei pane>
   --at-title "debug - <name>" --title "kludge: <name>" -- kludge debug
   --set <name> --app <app>=<dir>:<port>:<adapter>…` (refused: `ply run
@@ -2199,7 +2272,11 @@ open, Ply opens one.
   the launch every other app it attached to is told the launch ended
   (naming what failed), so its tabs stop waiting. An older Kludge gets
   the same arguments as before.
-- **One Kludge per project** (3.48.0, Kludge 8.15.0). Stop a debug
+- **One Kludge per project** (3.48.0, Kludge 8.15.0; the two-pane flow.
+  With Kludge 8.19.1's one tab, Kludge's own session holds the project:
+  Debug again goes to it, and the next Debug after it ends opens a new
+  tab. Before opening it, Pluck stops any launch of it Kludge still
+  runs with `--stop`, such as one left by `<leader> d l`). Stop a debug
   launch (or let it end) and Debug the project again: the Kludge pane
   you had stays, in its tab, with its open files and breakpoints. The
   old Issei pane, if kept, is closed first; the new Issei pane opens

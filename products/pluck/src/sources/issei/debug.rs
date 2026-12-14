@@ -14,6 +14,36 @@
 //! checks by `--at-title`), or, for a Debug again, the tab of the Kludge
 //! pane it kept from the target's last run (`split_beside`).
 //!
+//! Kludge 8.19.1 (`docs/plans/kludge-debug-one-tab.md`): on the Kludge
+//! route a Debug is one tab with Kludge alone in it. Kludge runs `issei
+//! launch … --events` itself and shows the apps' output, so Pluck makes
+//! one call, carrying over every option the launch below would get
+//! (`project_flags`), and reads no events:
+//!
+//! ```text
+//! ply run issei --new --tab --cwd <root> --title "debug - <name>"
+//!     [--tab-title "debug - <name>"] [--no-window] --json --
+//!     kludge debug (--project <slug> | --profile <p>) [--env e] [--apps a,b]
+//!         [--debug-apps a,b] [--env-policy p]
+//! ```
+//!
+//! The pane's PATH puts Pluck's Issei folder first, because Kludge runs
+//! the `issei` it finds on PATH; `UV_PROJECT_ENVIRONMENT` goes as `env
+//! K=V` in front of Kludge, which carries both to Issei. There is no
+//! `--keep`: the tab goes when Kludge exits. Before it opens, a launch
+//! of the target Kludge still runs (left by `<leader> d l`) is stopped
+//! with `kludge debug <target> [--env e] --stop`. A Debug again while it
+//! runs goes to it (`one_tab_running`). Ctrl+k runs the same `--stop`
+//! (`stop_one_tab`): Kludge gives Issei one SIGTERM and waits for
+//! `down`; the tab then goes, or is closed after `StopWaits::pane_wait`
+//! (closing it stops the apps too). Once the tab opens, the two-pane
+//! layout's leftovers of the name are closed (`close_others`). The
+//! two-pane flow below still runs, and the footer says why, when:
+//! - Kludge is older than 8.19.1 or Issei than 5.0.0 (`one_tab_versions`);
+//! - an option has no `kludge debug` flag;
+//! - Pluck's Issei is not named `issei`;
+//! - `kludge debug` exits within `ONE_TAB_CHECK` (`run_one_tab`).
+//!
 //! ```text
 //! ply run issei --new --tab --tiling manual --cwd <root>
 //!     --title "debug - <name>" [--tab-title "debug - <name>"] --keep --json --
@@ -845,6 +875,568 @@ pub fn close_set_args(name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The first Kludge whose `kludge debug --project` / `--profile` the
+/// one-tab route uses (8.19.1, `docs/plans/kludge-debug-one-tab.md`):
+/// Kludge alone in the tab starts the apps through Issei itself, carries
+/// the client's `PATH` and `UV_PROJECT_ENVIRONMENT` to Issei, stops the
+/// apps when its pane closes, and has `--stop` for Pluck's `Ctrl+k`.
+/// 8.19.0 had none of the last three.
+pub const KLUDGE_PROJECT: (u32, u32, u32) = (8, 19, 1);
+/// The oldest Issei `kludge debug --project` drives (an older one: it
+/// exits 1 at once).
+pub const ISSEI_FOR_KLUDGE: (u32, u32, u32) = (5, 0, 0);
+/// How long after Ply opened it Kludge's one tab must still run, else
+/// `kludge debug --project` exited at once (exit 1: Issei missing or too
+/// old, or the running server another version; exit 2: a usage error)
+/// and the two-pane flow runs instead.
+pub const ONE_TAB_CHECK: Duration = Duration::from_millis(1500);
+
+/// The one-tab route (Kludge 8.19.1): one tab `debug - <name>` holding
+/// Kludge only, which runs `issei launch … --events` itself and shows
+/// the apps' output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OneTab {
+    /// `[env K=V…] <kludge> debug (--project <slug> | --profile <p>)
+    /// [--env <e>] [--apps a,b] [--debug-apps a,b] [--env-policy <p>]`:
+    /// `env` in front when Pluck hands the pane a variable
+    /// (`ply::pane_vars`; Ply passes on PATH only), which Kludge carries
+    /// to Issei.
+    pub argv: Vec<String>,
+    /// The pane's PATH: the folder of Pluck's Issei first, so Kludge (it
+    /// runs the `issei` on its PATH) starts the Issei Pluck would have.
+    pub path: String,
+    /// `debug (--project <slug> | --profile <p>) [--env <e>] --stop`: what
+    /// stops this launch, from anywhere (`stop_one_tab`; the env the
+    /// launch got, none when it got none).
+    pub stop: Vec<String>,
+}
+
+/// A value `kludge debug --project` takes: not empty, not `-` first, no
+/// control character (else Kludge exits 2).
+fn kludge_value(flag: &str, v: &str) -> Result<String, String> {
+    if v.trim().is_empty() || v.starts_with('-') || v.chars().any(char::is_control) {
+        return Err(format!("`{flag} {v}` is no value kludge debug takes"));
+    }
+    Ok(v.to_string())
+}
+
+/// `kludge debug`'s flags for the Debug's `issei launch …` (the words
+/// after Issei's binary, before `--events`), each option carried over:
+/// the slug as `--project`, `--profile`, `--env`, `--apps`,
+/// `--debug-apps`, `--env-policy`. `--mode debug` is Kludge's own
+/// default (no `--debug-apps`: every app debugged) and `--force` it
+/// always passes. Anything else (another mode, a word Kludge has no flag
+/// for, a value it refuses, a flag twice) is Err, said in the footer: the
+/// two-pane flow runs then, nothing is dropped. Ok: the flags in
+/// Kludge's order, and the words that stop that launch
+/// (`OneTab::stop`).
+pub fn project_flags(launch: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    if launch.first().map(String::as_str) != Some("launch") {
+        return Err("not an issei launch".into());
+    }
+    let mut project: Option<String> = None;
+    let mut got: BTreeMap<&str, String> = BTreeMap::new();
+    let mut i = 1;
+    while i < launch.len() {
+        let w = launch[i].as_str();
+        match w {
+            "--force" => i += 1,
+            "--profile" | "--env" | "--apps" | "--debug-apps" | "--env-policy" | "--mode" => {
+                let v = launch
+                    .get(i + 1)
+                    .ok_or_else(|| format!("`{w}` has no value"))?;
+                let v = kludge_value(w, v)?;
+                if got.insert(w, v).is_some() {
+                    return Err(format!("`{w}` given twice"));
+                }
+                i += 2;
+            }
+            w if !w.starts_with('-') && project.is_none() => {
+                project = Some(kludge_value("--project", w)?);
+                i += 1;
+            }
+            w => return Err(format!("`{w}` has no kludge debug flag")),
+        }
+    }
+    if let Some(m) = got.remove("--mode")
+        && m != "debug"
+    {
+        return Err(format!(
+            "`--mode {m}`: kludge debug --project debugs every app, or the --debug-apps"
+        ));
+    }
+    let profile = got.remove("--profile");
+    let (flag, name) = match (project, profile) {
+        (Some(s), None) => ("--project", s),
+        (None, Some(p)) => ("--profile", p),
+        (None, None) => return Err("no project and no profile".into()),
+        (Some(_), Some(_)) => return Err("a project and a profile".into()),
+    };
+    if flag == "--profile" && got.contains_key("--apps") {
+        return Err("`--apps` with a profile".into());
+    }
+    for list in ["--apps", "--debug-apps"] {
+        if got
+            .get(list)
+            .is_some_and(|v| v.split(',').any(|a| a.trim().is_empty()))
+        {
+            return Err(format!("`{list}` names an empty app"));
+        }
+    }
+    let mut stop = vec!["debug".to_string(), flag.to_string(), name.clone()];
+    if let Some(e) = got.get("--env") {
+        stop.extend(["--env".to_string(), e.clone()]);
+    }
+    stop.push("--stop".into());
+    let mut a = vec![flag.to_string(), name];
+    for f in ["--env", "--apps", "--debug-apps", "--env-policy"] {
+        if let Some(v) = got.remove(f) {
+            a.extend([f.to_string(), v]);
+        }
+    }
+    Ok((a, stop))
+}
+
+/// The one-tab route for a Debug whose `issei launch` is `launch` (after
+/// the binary `issei`): Kludge at `kludge`, the pane's PATH `path` with
+/// Issei's folder put first, `pane_vars` (`ply::pane_vars`:
+/// `UV_PROJECT_ENVIRONMENT`) as `env K=V` in front of Kludge, which
+/// carries them to Issei (8.19.1). Err (said in the footer; the two-pane
+/// flow runs): an Issei not named `issei` (Kludge runs the one on PATH),
+/// or `project_flags`'s reason.
+pub fn one_tab(
+    kludge: &Path,
+    issei: &Path,
+    launch: &[String],
+    path: &str,
+    pane_vars: &[(String, String)],
+) -> Result<OneTab, String> {
+    if issei.file_name().and_then(|n| n.to_str()) != Some("issei") {
+        return Err(format!(
+            "Kludge runs the `issei` on PATH, and Pluck's is {}",
+            issei.display()
+        ));
+    }
+    let (flags, stop) = project_flags(launch)?;
+    let path = match issei.parent().map(|d| d.to_string_lossy().into_owned()) {
+        Some(d) if !d.is_empty() && path.split(':').next() != Some(d.as_str()) => {
+            if path.is_empty() {
+                d
+            } else {
+                format!("{d}:{path}")
+            }
+        }
+        _ => path.to_string(),
+    };
+    let mut argv = vec![kludge.to_string_lossy().into_owned(), "debug".into()];
+    argv.extend(flags);
+    Ok(OneTab {
+        argv: ply::with_pane_env(argv, pane_vars),
+        path,
+        stop,
+    })
+}
+
+/// The one-tab route's versions: Kludge `KLUDGE_PROJECT` or later (it has
+/// `debug --project` and `--stop`) and Issei `ISSEI_FOR_KLUDGE` or later
+/// (Kludge drives no older one). Err: which one is too old, for the
+/// footer.
+pub fn one_tab_versions(
+    kludge: Option<(u32, u32, u32)>,
+    issei: Option<(u32, u32, u32)>,
+) -> Result<(), String> {
+    if !kludge.is_some_and(|v| v >= KLUDGE_PROJECT) {
+        return Err(format!(
+            "Kludge {} debugs in one tab ({})",
+            dotted(KLUDGE_PROJECT),
+            have(kludge)
+        ));
+    }
+    if !issei.is_some_and(|v| v >= ISSEI_FOR_KLUDGE) {
+        return Err(format!(
+            "Kludge's one tab needs Issei {} ({})",
+            dotted(ISSEI_FOR_KLUDGE),
+            have(issei)
+        ));
+    }
+    Ok(())
+}
+
+/// `ply run issei --new --tab --cwd <root> --title "debug - <name>"
+/// [--tab-title "debug - <name>"] [--no-window] --json -- <kludge> debug
+/// …` (`OneTab::argv`): the one tab, Kludge alone in it. No `--keep`:
+/// Kludge is a TUI, its tab goes when it exits (as the Kludge pane beside
+/// Issei did); no `--tiling`, no split.
+pub fn one_tab_args(job: &Job, one: &OneTab) -> Vec<String> {
+    let title = tab_title(&job.name);
+    let mut a: Vec<String> = ["run", SESSION, "--new", "--tab"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.extend([
+        "--cwd".into(),
+        job.cwd.to_string_lossy().into_owned(),
+        "--title".into(),
+        title.clone(),
+    ]);
+    if job.tab_named {
+        a.extend(["--tab-title".into(), title]);
+    }
+    if ply::no_window() {
+        a.push("--no-window".into());
+    }
+    a.extend(["--json".into(), "--".into()]);
+    a.extend(one.argv.iter().cloned());
+    a
+}
+
+/// How long `kludge debug … --stop` may take: Kludge waits up to 2 s for
+/// the launch to appear, then up to 30 s for Issei's `down`.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(40);
+/// A `--stop` this soon after the launch began may come before Kludge's
+/// client has started Issei ("nothing is running"): asked once more,
+/// `STOP_RETRY_AFTER` later.
+pub const STOP_RETRY_WITHIN: Duration = Duration::from_secs(5);
+/// How long to wait before that second `--stop`.
+pub const STOP_RETRY_AFTER: Duration = Duration::from_secs(3);
+/// How long Kludge's pane may stay once its apps are down before Pluck
+/// closes it (closing it stops nothing more: the apps are down).
+pub const STOP_PANE_WAIT: Duration = Duration::from_secs(10);
+
+/// When `ctrl_k_one_tab` waits, and on what (the consts in production,
+/// short in tests).
+#[derive(Clone, Copy, Debug)]
+pub struct StopWaits {
+    pub retry_within: Duration,
+    pub retry_after: Duration,
+    pub pane_wait: Duration,
+}
+
+impl Default for StopWaits {
+    fn default() -> Self {
+        StopWaits {
+            retry_within: STOP_RETRY_WITHIN,
+            retry_after: STOP_RETRY_AFTER,
+            pane_wait: STOP_PANE_WAIT,
+        }
+    }
+}
+
+/// Whether Kludge's `--stop` said nothing runs for the target.
+fn nothing_running(f: &crate::command::Failure) -> bool {
+    matches!(f, crate::command::Failure::Exit(e) if e.contains("nothing is running"))
+}
+
+/// Run `stop` (`OneTab::stop`) once: the exit and Kludge's line (stdout
+/// on 0, its stderr line else).
+fn run_stop(
+    kludge: &dyn Runner,
+    stop: &[String],
+) -> (Option<i32>, Result<String, crate::command::Failure>) {
+    let (code, got) = kludge.run_in(stop, None, STOP_TIMEOUT, None);
+    (code, got.map(|o| o.text.trim().to_string()))
+}
+
+/// `Ctrl+k` on the one-tab route's row titled `title` (Kludge 8.19.1),
+/// whose Kludge runs in `session`'s pane `pane` and began `age` ago:
+/// `kludge debug (--project | --profile) <name> [--env e] --stop`
+/// (`OneTab::stop`), which sends Issei one SIGTERM and waits for its
+/// `down`. Asked again once `waits.retry_after` later when it says
+/// nothing runs within `waits.retry_within` of the launch (Kludge's
+/// client may not have started Issei yet). Then:
+/// - exit 0: the apps are down; Kludge's pane should go by itself, and is
+///   closed when it is still there `waits.pane_wait` later. Ok.
+/// - exit 1, nothing running for it: its apps are not running; Kludge's
+///   pane is closed (Kludge 8.19.1 stops a launch when its pane closes,
+///   so nothing is lost). Ok.
+/// - exit 1 otherwise (no server, still stopping after 30 s, Issei ended
+///   without `down`), 3 (another server version), anything else: Err,
+///   Kludge's own line; the pane is left alone.
+pub fn stop_one_tab(
+    kludge: &dyn Runner,
+    ply: &dyn Runner,
+    log: &str,
+    (title, session, pane): (&str, &str, u64),
+    stop: &[String],
+    age: Duration,
+    waits: StopWaits,
+) -> Result<String, String> {
+    let mut got = run_stop(kludge, stop);
+    if let (Some(1), Err(f)) = &got
+        && nothing_running(f)
+        && age < waits.retry_within
+    {
+        say!("issei: {title}: Ctrl+k: nothing running yet; asking again");
+        std::thread::sleep(waits.retry_after);
+        got = run_stop(kludge, stop);
+    }
+    // The pane, once nothing in it is needed: gone by itself within
+    // `wait`, else closed (checked by session and title). A shell Ply
+    // left in its slot (the session's last pane) is closed at once.
+    let pane_goes = |wait: Duration| -> &'static str {
+        let deadline = Instant::now() + wait;
+        loop {
+            let Ok(all) = ply::list(ply, log) else {
+                return "";
+            };
+            let launch = all
+                .iter()
+                .filter(|s| s.live && s.name == session)
+                .flat_map(|s| &s.tabs)
+                .flat_map(|t| &t.panes)
+                .find(|p| p.id == pane && p.name == title)
+                .map(is_launch);
+            match launch {
+                None => return "Kludge's tab closed",
+                Some(false) => {
+                    ply::close(ply, log, session, pane, title, true);
+                    return "Kludge's tab closed";
+                }
+                Some(true) if Instant::now() >= deadline => {
+                    ply::close(ply, log, session, pane, title, true);
+                    return "Kludge's tab was still open, so Pluck closed it";
+                }
+                Some(true) => std::thread::sleep(Duration::from_millis(250)),
+            }
+        }
+    };
+    let joined = |what: String, tab: &str| {
+        if tab.is_empty() {
+            format!("{title}: {what}")
+        } else {
+            format!("{title}: {what}; {tab}")
+        }
+    };
+    match got {
+        (Some(0), Ok(line)) => {
+            say!("issei: {title}: Ctrl+k: kludge --stop: {line}");
+            let what = if line.is_empty() {
+                "stopped - every app down".to_string()
+            } else {
+                line
+            };
+            Ok(joined(what, pane_goes(waits.pane_wait)))
+        }
+        (Some(1), Err(f)) if nothing_running(&f) => {
+            say!("issei: {title}: Ctrl+k: Kludge has nothing running for it");
+            Ok(joined(
+                "Kludge has nothing running for it (its apps are not running)".into(),
+                pane_goes(Duration::ZERO),
+            ))
+        }
+        (Some(KLUDGE_MISMATCH), Err(f)) => {
+            let line = kludge_said(&f);
+            say!("issei: {title}: Ctrl+k: Kludge: {line}");
+            Err(format!("{title}: not stopped: {line}"))
+        }
+        (Some(1), Err(f)) => {
+            let line = kludge_said(&f);
+            say!("issei: {title}: Ctrl+k: {line}");
+            Err(format!("{title}: not stopped: {line}"))
+        }
+        (c, got) => {
+            let why = format!(
+                "{}: exit {}{}",
+                stop.join(" "),
+                c.map_or("-".into(), |c| c.to_string()),
+                got.err()
+                    .map(|f| format!(": {}", kludge_said(&f)))
+                    .unwrap_or_default()
+            );
+            say!("issei: {title}: Ctrl+k: kludge {why}");
+            Err(format!("{title}: not stopped: kludge {why}"))
+        }
+    }
+}
+
+/// Whether pane `pane` (a running `debug - <name>`, `found`) is the
+/// one-tab route's Kludge: its process is not Issei (`issei`, or the file
+/// name of Pluck's Issei, `issei_name`) and no `kludge: <name>` or
+/// `editor: <name>` pane is beside it anywhere (`left_closed`). An Issei
+/// pane whose Kludge was closed by hand is not one; nor is a pane whose
+/// process Ply could not name.
+pub fn one_tab_running(sessions: &[ply::Session], name: &str, pane: u64, issei_name: &str) -> bool {
+    let process = sessions
+        .iter()
+        .filter(|s| s.live && s.name == SESSION)
+        .flat_map(|s| &s.tabs)
+        .flat_map(|t| &t.panes)
+        .find(|p| p.id == pane)
+        .map(|p| p.process.as_str());
+    let Some(process) = process else {
+        return false;
+    };
+    !process.is_empty()
+        && process != "issei"
+        && process != issei_name
+        && left_closed(sessions, name, pane)
+}
+
+/// How the one-tab route went (`run_one_tab`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OneTabEnd {
+    /// Kludge's tab is open (`Said::Started`, `Said::OneTab`).
+    Opened,
+    /// Ply did not open it (said).
+    Failed,
+    /// `kludge debug --project` exited at once: the two-pane flow runs
+    /// instead; why, for the footer.
+    Fallback(String),
+}
+
+/// Once `name`'s new debug tab is open in pane `opened`, the other panes
+/// of the name a new Debug replaces are closed, each added to `closed`:
+/// every `leftovers_with_kludge` (with the Kludge or editor pane beside
+/// it), every `old_side_tabs` pane, every `stray_kludges` pane. Pane
+/// `keep` (the reused one) never is.
+fn close_others(
+    ply: &dyn Runner,
+    log: &str,
+    name: &str,
+    opened: u64,
+    keep: Option<u64>,
+    closed: &mut Vec<u64>,
+) {
+    let title = tab_title(name);
+    let ktitle = kludge_title(name);
+    let Ok(all) = ply::list(ply, log) else {
+        return;
+    };
+    // The reused pane is never closed, nor named a stray.
+    let mut paired: Vec<u64> = keep.into_iter().chain(closed.clone()).collect();
+    let gone_first = closed.clone();
+    for (p, side) in leftovers_with_kludge(&all, name, opened, keep)
+        .into_iter()
+        .filter(|(p, _)| !gone_first.contains(p))
+    {
+        match side {
+            Some((k, kt)) => {
+                say!(
+                    "issei: {title}: pane {p} has this tab's name but no launch in it; closing it and the {kt} pane beside it (pane {k})"
+                );
+                paired.push(k);
+                ply::close(ply, log, SESSION, k, &kt, true);
+                closed.push(k);
+            }
+            None => {
+                say!("issei: {title}: pane {p} has this tab's name but no launch in it; closing it")
+            }
+        }
+        ply::close(ply, log, SESSION, p, &title, true);
+        closed.push(p);
+    }
+    for (k, kt) in old_side_tabs(&all, name, opened) {
+        if paired.contains(&k) {
+            continue;
+        }
+        say!(
+            "issei: {title}: pane {k} ({kt}) is in a tab of its own (Pluck 3.50); closing it, a new one opens beside Issei"
+        );
+        ply::close(ply, log, SESSION, k, &kt, true);
+        paired.push(k);
+        closed.push(k);
+    }
+    for k in stray_kludges(&all, name, opened, &paired) {
+        say!("issei: {title}: Kludge pane {k} of this set is no one's; closing it");
+        ply::close(ply, log, SESSION, k, &ktitle, true);
+        closed.push(k);
+    }
+}
+
+/// The one-tab route's worker (Kludge 8.19.1, module docs): a launch of
+/// the target still running in Kludge with no tab of it (one `<leader> d
+/// l` left running, whose ports the new one would clash with) is stopped
+/// first (`OneTab::stop`; exit 1, nothing running, is the usual answer);
+/// one `ply run` opens the tab, Kludge alone in it
+/// (`one_tab_args`, PATH `OneTab::path`); `check` later the pane must
+/// still run Kludge, else `kludge debug --project` exited at once and
+/// `OneTabEnd::Fallback` says so (nothing else changed: the two-pane flow
+/// runs as before). Then the panes of the name the two-pane layout left
+/// (an ended Issei pane and the `kludge: <name>` beside it, a Kludge pane
+/// in a tab of its own, a stray one) are closed (`close_others`), and
+/// the tab said (`Said::Started`, `Said::OneTab`). No events file, no
+/// tail: Kludge reads Issei's events. Blocking; its own thread.
+pub fn run_one_tab(
+    ply: &dyn Runner,
+    log: &str,
+    job: &Job,
+    one: &OneTab,
+    kludge: Option<&dyn Runner>,
+    check: Duration,
+    said: &dyn Fn(Said),
+) -> OneTabEnd {
+    let title = tab_title(&job.name);
+    if let Some(k) = kludge {
+        match run_stop(k, &one.stop) {
+            (Some(0), Ok(line)) => {
+                say!("issei: {title}: a launch of it was still running in Kludge: {line}");
+                said(Said::Line(if line.is_empty() {
+                    format!("{title}: stopped the launch of it Kludge still ran")
+                } else {
+                    format!("{title}: stopped the launch of it Kludge still ran ({line})")
+                }));
+            }
+            (Some(1), Err(f)) if nothing_running(&f) => {}
+            (c, got) => say!(
+                "issei: {title}: kludge {}: exit {}{}",
+                one.stop.join(" "),
+                c.map_or("-".into(), |c| c.to_string()),
+                got.err()
+                    .map(|f| format!(": {}", kludge_said(&f)))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+    say!("issei: {title}: Kludge starts the apps itself, in one tab");
+    let env = vec![("PATH".to_string(), one.path.clone())];
+    let mut started = match ply::run_given(ply, log, &one_tab_args(job, one), &env, "Kludge's tab")
+    {
+        Ok(s) => s,
+        Err(e) => {
+            said(Said::Line(format!("{title}: Ply did not open it: {e}")));
+            return OneTabEnd::Failed;
+        }
+    };
+    if !check.is_zero() {
+        std::thread::sleep(check);
+    }
+    // By its id (Ply's ids are its daemon's, not a session's) and title.
+    let runs = ply::list(ply, log).map(|all| {
+        all.iter()
+            .filter(|s| s.live)
+            .flat_map(|s| &s.tabs)
+            .flat_map(|t| &t.panes)
+            .any(|p| p.id == started.pane && p.name == title && is_launch(p))
+    });
+    if runs == Ok(false) {
+        let by_hand = format!(
+            "cd {} && {}",
+            crate::terminal::shell_quote(&job.cwd.to_string_lossy()),
+            crate::terminal::shell_line(&one.argv)
+        );
+        say!(
+            "issei: {title}: kludge debug exited at once (pane {}); Kludge beside Issei instead",
+            started.pane
+        );
+        return OneTabEnd::Fallback(format!(
+            "kludge debug {} exited at once, so Kludge goes beside Issei; to see why, run in a terminal: {by_hand}",
+            one.argv.get(2).map_or("", String::as_str)
+        ));
+    }
+    let mut closed = Vec::new();
+    close_others(ply, log, &job.name, started.pane, None, &mut closed);
+    if !closed.is_empty()
+        && let Ok(all) = ply::list(ply, log)
+        && let ply::PaneState::Running { tab } | ply::PaneState::Held { tab } =
+            ply::pane_state(&all, &started.session, started.pane, &title)
+    {
+        started.tab = tab_after_closing(&all, &started.session, tab, &closed);
+    }
+    said(Said::Started(started.clone()));
+    said(Said::OneTab(one.stop.clone()));
+    OneTabEnd::Opened
+}
+
 /// Kludge's exit for "the running server speaks another protocol" (its
 /// one stderr line says what to run).
 pub const KLUDGE_MISMATCH: i32 = 3;
@@ -1236,6 +1828,9 @@ pub enum Said {
     Note(Option<String>),
     /// The launch is over (`down`, or its pane gone or a shell).
     Over,
+    /// The one-tab route's tab is open (Kludge 8.19.1): the words that
+    /// stop its launch (`OneTab::stop`), what Ctrl+k runs.
+    OneTab(Vec<String>),
     /// The flow ended, or stopped waiting, without Kludge (or the launch
     /// failed): why, each `fail` with its app's last lines (none when
     /// Issei said none), and whether the launch is over too.
@@ -2117,47 +2712,7 @@ pub fn run_routed(
         ply::close(ply, log, SESSION, k, &lt, true);
         closed.push(k);
     }
-    if let Ok(all) = ply::list(ply, log) {
-        // The reused pane is never closed, nor named a stray.
-        let mut paired: Vec<u64> = keep.into_iter().chain(closed.clone()).collect();
-        let gone_first = closed.clone();
-        for (p, side) in leftovers_with_kludge(&all, &job.name, started.pane, keep)
-            .into_iter()
-            .filter(|(p, _)| !gone_first.contains(p))
-        {
-            match side {
-                Some((k, kt)) => {
-                    say!(
-                        "issei: {title}: pane {p} has this tab's name but no launch in it; closing it and the {kt} pane beside it (pane {k})"
-                    );
-                    paired.push(k);
-                    ply::close(ply, log, SESSION, k, &kt, true);
-                    closed.push(k);
-                }
-                None => say!(
-                    "issei: {title}: pane {p} has this tab's name but no launch in it; closing it"
-                ),
-            }
-            ply::close(ply, log, SESSION, p, &title, true);
-            closed.push(p);
-        }
-        for (k, kt) in old_side_tabs(&all, &job.name, started.pane) {
-            if paired.contains(&k) {
-                continue;
-            }
-            say!(
-                "issei: {title}: pane {k} ({kt}) is in a tab of its own (Pluck 3.50); closing it, a new one opens beside Issei"
-            );
-            ply::close(ply, log, SESSION, k, &kt, true);
-            paired.push(k);
-            closed.push(k);
-        }
-        for k in stray_kludges(&all, &job.name, started.pane, &paired) {
-            say!("issei: {title}: Kludge pane {k} of this set is no one's; closing it");
-            ply::close(ply, log, SESSION, k, &ktitle, true);
-            closed.push(k);
-        }
-    }
+    close_others(ply, log, &job.name, started.pane, keep, &mut closed);
     // One tab number for every footer of the run: where the tab is now
     // that the old ones are closed (closing a tab shifts the later ones).
     // G-1: a listing that still holds a closed pane (Ply not done closing
@@ -3072,6 +3627,25 @@ impl super::IsseiSource {
         // Ply passes on PATH only; the rest goes through `env`.
         let path = self.launch_path();
         let env = vec![("PATH".to_string(), path.clone())];
+        // Kludge 8.19.1 (module docs): the Kludge route is one tab where
+        // Kludge starts the apps, carrying this launch's options over;
+        // else (an older Kludge or Issei, an option it has no flag for)
+        // the two-pane flow, and the footer says why.
+        let issei_v = match &self.version {
+            super::Version::Known(Ok(Some(v)), _) => Some(*v),
+            _ => None,
+        };
+        let kv = (*self.lock_kv()).flatten();
+        let one = one_tab_versions(kv, issei_v)
+            .and_then(|()| one_tab(&kludge, &self.bin, &issei[1..], &path, &ply::pane_vars()))
+            .map_err(|e| format!("{e}; Kludge goes beside Issei"));
+        // How Ctrl+k stops this target through Kludge 8.19.1 (`--stop`).
+        let stop_args = project_flags(&issei[1..]).ok().map(|(_, s)| s);
+        let issei_name = self
+            .bin
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         // The editor route's facts (3.47.0), read here, used by the
         // worker only if Issei's editor is not Kludge: the project of a
         // bare app id, and each project's root.
@@ -3132,7 +3706,7 @@ impl super::IsseiSource {
                 };
                 match editor::decide(&over, &get) {
                     Decided::Kludge(why) => {
-                        say!("issei: {title}: Kludge opens left of Issei ({why})");
+                        say!("issei: {title}: the Kludge route ({why})");
                         Route::Kludge
                     }
                     Decided::Editor(ed) => {
@@ -3163,6 +3737,30 @@ impl super::IsseiSource {
             // closes the leftover once the new tab is open (`leftovers`).
             if let Ok(all) = ply::list(&*ply, TOOL.log) {
                 match found(&all, &name) {
+                    // Kludge 8.19.1's one tab runs it: gone to, nothing
+                    // opened (Kludge holds the apps; a second would start
+                    // them again).
+                    Found::Running(pane) if one_tab_running(&all, &name, pane, &issei_name) => {
+                        crate::outside::remove(&job.events);
+                        say!(
+                            "issei: {title}: Kludge's tab runs it already (pane {pane}); going to it"
+                        );
+                        let got = ply::focus(&*ply, TOOL.log, SESSION, pane, &title);
+                        send(Payload::Focused {
+                            session: SESSION.into(),
+                            pane,
+                            title: title.clone(),
+                            got,
+                            already: true,
+                        });
+                        if let Some(stop) = stop_args {
+                            send(Payload::DebugNote {
+                                title: title.clone(),
+                                note: Note::OneTab(stop),
+                            });
+                        }
+                        return;
+                    }
                     Found::Running(pane) => {
                         crate::outside::remove(&job.events);
                         say!("issei: {title}: running already (pane {pane}); going to it");
@@ -3207,62 +3805,83 @@ impl super::IsseiSource {
             }
             let route = decide_route();
             let ended: Option<&dyn Runner> = kludge_new.then_some(&*kludge_r);
-            run_routed(
-                &*ply,
-                TOOL.log,
-                &job,
-                &route,
-                ended,
-                alive,
-                quiet,
-                &|said| {
-                    send(match said {
-                        Said::Started(st) => Payload::PlyStarted {
-                            title: title.clone(),
-                            track: true,
-                            got: Ok(ply::Went {
-                                started: st,
-                                instead: None,
-                            }),
-                        },
-                        Said::Kludge(st, None) => Payload::Status(format!(
-                            "{}: attached, left of Issei (Ply {} · tab {})",
-                            kludge_title(&name),
-                            st.session,
-                            st.tab + 1
-                        )),
-                        // 3.52.0: Ply refused the split: a tab of its own,
-                        // and why.
-                        Said::Kludge(st, Some(why)) => Payload::Status(format!(
-                            "{}: attached, in a tab of its own, {why} (Ply {} · tab {})",
-                            kludge_title(&name),
-                            st.session,
-                            st.tab + 1
-                        )),
-                        Said::Line(l) => Payload::Status(l),
-                        Said::Route(editor) => Payload::DebugNote {
-                            title: title.clone(),
-                            note: Note::Route(editor),
-                        },
-                        Said::Attach(a) => Payload::DebugNote {
-                            title: title.clone(),
-                            note: Note::Attach(a),
-                        },
-                        Said::Over => Payload::DebugNote {
-                            title: title.clone(),
-                            note: Note::Over,
-                        },
-                        Said::Note(n) => Payload::DebugNote {
-                            title: title.clone(),
-                            note: Note::Says(n),
-                        },
-                        Said::Failed { why, fails, over } => Payload::DebugNote {
-                            title: title.clone(),
-                            note: Note::Failed { why, fails, over },
-                        },
-                    })
-                },
-            );
+            let tell = |said| {
+                send(match said {
+                    Said::Started(st) => Payload::PlyStarted {
+                        title: title.clone(),
+                        track: true,
+                        got: Ok(ply::Went {
+                            started: st,
+                            instead: None,
+                        }),
+                    },
+                    Said::Kludge(st, None) => Payload::Status(format!(
+                        "{}: attached, left of Issei (Ply {} · tab {})",
+                        kludge_title(&name),
+                        st.session,
+                        st.tab + 1
+                    )),
+                    // 3.52.0: Ply refused the split: a tab of its own,
+                    // and why.
+                    Said::Kludge(st, Some(why)) => Payload::Status(format!(
+                        "{}: attached, in a tab of its own, {why} (Ply {} · tab {})",
+                        kludge_title(&name),
+                        st.session,
+                        st.tab + 1
+                    )),
+                    Said::Line(l) => Payload::Status(l),
+                    Said::Route(editor) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Route(editor),
+                    },
+                    Said::Attach(a) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Attach(a),
+                    },
+                    Said::Over => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Over,
+                    },
+                    Said::Note(n) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Says(n),
+                    },
+                    Said::Failed { why, fails, over } => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::Failed { why, fails, over },
+                    },
+                    Said::OneTab(stop) => Payload::DebugNote {
+                        title: title.clone(),
+                        note: Note::OneTab(stop),
+                    },
+                })
+            };
+            // Kludge 8.19.1: one tab, Kludge alone; the two-pane flow
+            // below when it is older (said) or exited at once (said).
+            if matches!(route, Route::Kludge) {
+                match &one {
+                    Ok(o) => match run_one_tab(
+                        &*ply,
+                        TOOL.log,
+                        &job,
+                        o,
+                        kludge_new.then_some(&*kludge_r),
+                        ONE_TAB_CHECK,
+                        &tell,
+                    ) {
+                        OneTabEnd::Opened | OneTabEnd::Failed => {
+                            crate::outside::remove(&job.events);
+                            return;
+                        }
+                        OneTabEnd::Fallback(why) => tell(Said::Line(format!("{title}: {why}"))),
+                    },
+                    Err(why) => {
+                        say!("issei: {title}: two panes: {why}");
+                        tell(Said::Line(format!("{title}: {why}")));
+                    }
+                }
+            }
+            run_routed(&*ply, TOOL.log, &job, &route, ended, alive, quiet, &tell);
         });
         DebugGo::Started
     }
@@ -4228,7 +4847,12 @@ mod tests {
                 String::from_utf8_lossy(input.unwrap_or_default()).into_owned(),
             ));
             if let Some(seq) = &self.seq {
-                seq.lock().unwrap().push(format!("kludge {}", args[3]));
+                let flag = if args.last().is_some_and(|a| a == "--stop") {
+                    "--stop"
+                } else {
+                    args[3].as_str()
+                };
+                seq.lock().unwrap().push(format!("kludge {flag}"));
             }
             match self
                 .answers
@@ -4279,6 +4903,19 @@ mod tests {
                 self.seq.lock().unwrap().push(said);
             }
             self.ply.run(args, timeout, cancel)
+        }
+
+        fn run_env(
+            &self,
+            args: &[String],
+            env: &[(String, String)],
+            timeout: Duration,
+        ) -> (
+            Option<i32>,
+            Result<crate::command::Output, crate::command::Failure>,
+        ) {
+            self.ply.envs.lock().unwrap().push(env.to_vec());
+            self.run(args, timeout, None)
         }
     }
 
@@ -6059,6 +6696,674 @@ mod tests {
         );
     }
 
+    fn words(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Kludge 8.19.1's one tab: every option the Debug's `issei launch`
+    /// gets is carried over as `kludge debug`'s flag, in Kludge's order;
+    /// `--mode debug` and `--force` are Kludge's own. The stop words name
+    /// the target and the env the launch got.
+    #[test]
+    fn each_launch_option_becomes_its_kludge_debug_flag() {
+        // A project, its env, its twins (`--apps`), the apps chosen and
+        // the env policy said once.
+        let (flags, stop) = project_flags(&words(&[
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--apps",
+            "api,web,worker",
+            "--debug-apps",
+            "api,web",
+            "--env-policy",
+            "keep",
+            "--force",
+        ]))
+        .unwrap();
+        assert_eq!(
+            flags,
+            words(&[
+                "--project",
+                "demo-shop",
+                "--env",
+                "local",
+                "--apps",
+                "api,web,worker",
+                "--debug-apps",
+                "api,web",
+                "--env-policy",
+                "keep"
+            ])
+        );
+        assert_eq!(
+            stop,
+            words(&[
+                "debug",
+                "--project",
+                "demo-shop",
+                "--env",
+                "local",
+                "--stop"
+            ])
+        );
+        // Every app debugged: `--mode debug`, Kludge's default.
+        let (flags, _) = project_flags(&words(&[
+            "launch",
+            "demo-shop",
+            "--env",
+            "dit",
+            "--mode",
+            "debug",
+            "--force",
+        ]))
+        .unwrap();
+        assert_eq!(flags, words(&["--project", "demo-shop", "--env", "dit"]));
+        // A profile, with and without the env.
+        let (flags, stop) = project_flags(&words(&[
+            "launch",
+            "--profile",
+            "shop-local",
+            "--mode",
+            "debug",
+            "--force",
+        ]))
+        .unwrap();
+        assert_eq!(flags, words(&["--profile", "shop-local"]));
+        // No env given (the profile's saved one): none in the stop either.
+        assert_eq!(stop, words(&["debug", "--profile", "shop-local", "--stop"]));
+        let (flags, stop) = project_flags(&words(&[
+            "launch",
+            "--profile",
+            "shop-local",
+            "--env",
+            "xq1",
+            "--debug-apps",
+            "api",
+            "--force",
+        ]))
+        .unwrap();
+        assert_eq!(
+            flags,
+            words(&[
+                "--profile",
+                "shop-local",
+                "--env",
+                "xq1",
+                "--debug-apps",
+                "api"
+            ])
+        );
+        assert_eq!(
+            stop,
+            words(&["debug", "--profile", "shop-local", "--env", "xq1", "--stop"])
+        );
+    }
+
+    /// What `kludge debug` has no flag for, or would refuse, is never
+    /// dropped: Err, and the two-pane flow runs.
+    #[test]
+    fn an_option_kludge_debug_lacks_is_said_not_dropped() {
+        for (a, want) in [
+            (&["launch", "demo-shop", "--mode", "run"][..], "--mode run"),
+            (&["launch", "demo-shop", "--wait"][..], "`--wait`"),
+            (&["launch", "demo-shop", "extra"][..], "`extra`"),
+            (&["launch", "demo-shop", "--env"][..], "has no value"),
+            (&["launch", "demo-shop", "--env", "-x"][..], "`--env -x`"),
+            (
+                &["launch", "demo-shop", "--env", "a", "--env", "b"][..],
+                "twice",
+            ),
+            (&["launch", "--profile", "p", "--apps", "a"][..], "--apps"),
+            (
+                &["launch", "--profile", "p", "demo-shop"][..],
+                "a project and a profile",
+            ),
+            (&["launch", "--force"][..], "no project"),
+            (&["launch", "s", "--debug-apps", "a,,b"][..], "empty app"),
+            (&["run", "demo-shop"][..], "not an issei launch"),
+        ] {
+            let e = project_flags(&words(a)).unwrap_err();
+            assert!(e.contains(want), "{a:?}: {e}");
+        }
+    }
+
+    /// The exact `ply run` of the one tab: no `--keep`, no `--tiling`, no
+    /// split; Kludge alone after `--`; its PATH with Pluck's Issei first.
+    #[test]
+    fn the_argv_of_the_one_tab() {
+        let j = job();
+        let launch = &j.issei[1..];
+        let one = one_tab(
+            Path::new("/x/kludge"),
+            Path::new("/opt/issei/bin/issei"),
+            launch,
+            "/usr/bin:/bin",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(one.path, "/opt/issei/bin:/usr/bin:/bin");
+        assert_eq!(
+            one.stop,
+            words(&[
+                "debug",
+                "--project",
+                "demo-shop",
+                "--env",
+                "local",
+                "--stop"
+            ])
+        );
+        let mut want = words(&[
+            "run",
+            "issei",
+            "--new",
+            "--tab",
+            "--cwd",
+            "/Users/me/src/demo-shop",
+            "--title",
+            "debug - demo-shop",
+        ]);
+        if j.tab_named {
+            want.extend(words(&["--tab-title", "debug - demo-shop"]));
+        }
+        if ply::no_window() {
+            want.push("--no-window".into());
+        }
+        want.extend(words(&[
+            "--json",
+            "--",
+            "/x/kludge",
+            "debug",
+            "--project",
+            "demo-shop",
+            "--env",
+            "local",
+        ]));
+        assert_eq!(one_tab_args(&j, &one), want);
+        let named = Job {
+            tab_named: true,
+            ..job()
+        };
+        let a = one_tab_args(&named, &one);
+        let at = a.iter().position(|w| w == "--tab-title").unwrap();
+        assert_eq!(a[at + 1], "debug - demo-shop");
+        assert!(
+            !a.iter()
+                .any(|w| w == "--keep" || w == "--tiling" || w == "--split")
+        );
+        // Issei's folder already first: PATH unchanged.
+        let same = one_tab(
+            Path::new("/x/kludge"),
+            Path::new("/opt/issei/bin/issei"),
+            launch,
+            "/opt/issei/bin:/bin",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(same.path, "/opt/issei/bin:/bin");
+        // Kludge 8.19.1 carries `UV_PROJECT_ENVIRONMENT` to Issei: handed to
+        // Kludge as `env K=V` in front, as the two-pane flow hands it to
+        // Issei (Ply passes on PATH only).
+        let uv = one_tab(
+            Path::new("/x/kludge"),
+            Path::new("/x/issei"),
+            launch,
+            "/bin",
+            &[("UV_PROJECT_ENVIRONMENT".into(), "/v/.venv".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            uv.argv,
+            words(&[
+                "env",
+                "UV_PROJECT_ENVIRONMENT=/v/.venv",
+                "/x/kludge",
+                "debug",
+                "--project",
+                "demo-shop",
+                "--env",
+                "local"
+            ])
+        );
+        let a = one_tab_args(&j, &uv);
+        let dash = a.iter().position(|w| w == "--").unwrap();
+        assert_eq!(
+            a[dash + 1..dash + 3],
+            ["env", "UV_PROJECT_ENVIRONMENT=/v/.venv"]
+        );
+        // Kludge runs `issei` on PATH: another name is not it.
+        let e = one_tab(
+            Path::new("/x/kludge"),
+            Path::new("/x/issei-dev"),
+            launch,
+            "/bin",
+            &[],
+        )
+        .unwrap_err();
+        assert!(e.contains("issei-dev"), "{e}");
+    }
+
+    /// Kludge 8.19.1 (its `--stop`, and a closed pane stopping the apps)
+    /// and Issei 5.0.0 or later, both, else why not. 8.19.0 has `debug
+    /// --project` but not those: the two-pane flow.
+    #[test]
+    fn the_one_tab_needs_kludge_8_19_1_and_issei_5() {
+        assert_eq!(one_tab_versions(Some((8, 19, 1)), Some((5, 0, 0))), Ok(()));
+        assert_eq!(one_tab_versions(Some((9, 0, 0)), Some((6, 2, 1))), Ok(()));
+        assert_eq!(
+            one_tab_versions(Some((8, 19, 0)), Some((6, 0, 0))),
+            Err("Kludge 8.19.1 debugs in one tab (this is 8.19.0)".into())
+        );
+        assert_eq!(
+            one_tab_versions(Some((8, 18, 9)), Some((6, 0, 0))),
+            Err("Kludge 8.19.1 debugs in one tab (this is 8.18.9)".into())
+        );
+        assert!(
+            one_tab_versions(None, Some((6, 0, 0)))
+                .unwrap_err()
+                .starts_with("Kludge 8.19.1 debugs in one tab (")
+        );
+        assert_eq!(
+            one_tab_versions(Some((8, 19, 1)), Some((4, 9, 0))),
+            Err("Kludge's one tab needs Issei 5.0.0 (this is 4.9.0)".into())
+        );
+    }
+
+    /// The one-tab worker against a fake Ply: `before` until it runs,
+    /// `after` from then on; Kludge answering `answers`.
+    fn one_tab_run(
+        before: serde_json::Value,
+        after: serde_json::Value,
+        answers: Vec<(&'static str, i32, &'static str)>,
+    ) -> (OneTabEnd, Reran) {
+        let seq = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fake = ply::tests::FakePly::new("ply 3.23.0\n", &before.to_string());
+        *fake.ls_after_run.lock().unwrap() = Some(after.to_string());
+        let ply = SeqPly {
+            ply: fake,
+            seq: seq.clone(),
+        };
+        // Nothing still running for the target, unless a test says.
+        let answers = if answers.is_empty() {
+            vec![("--stop", 1, NOTHING_RUNNING)]
+        } else {
+            answers
+        };
+        let kludge = EndedKludge {
+            answers,
+            seq: Some(seq.clone()),
+            ..EndedKludge::default()
+        };
+        let j = job();
+        let one = one_tab(
+            Path::new("/x/kludge"),
+            Path::new("/x/issei"),
+            &j.issei[1..],
+            "/bin",
+            &[],
+        )
+        .unwrap();
+        let said = std::sync::Mutex::new(Vec::new());
+        let end = run_one_tab(
+            &ply,
+            "test",
+            &j,
+            &one,
+            Some(&kludge),
+            Duration::ZERO,
+            &|s| said.lock().unwrap().push(s),
+        );
+        let envs = ply.ply.envs.lock().unwrap().clone();
+        assert!(
+            envs.iter()
+                .any(|e| e.contains(&("PATH".to_string(), "/x:/bin".to_string()))),
+            "{envs:?}"
+        );
+        let seq = seq.lock().unwrap().clone();
+        (
+            end,
+            Reran {
+                said: said.into_inner().unwrap(),
+                kludge: kludge.calls.into_inner().unwrap(),
+                ply: ply.ply.calls(),
+                seq,
+            },
+        )
+    }
+
+    /// What Kludge 8.19.1's `--stop` says when nothing runs for the target.
+    const NOTHING_RUNNING: &str =
+        "kludge: debug: nothing is running for project demo-shop (env local)\n";
+
+    /// One call opens the tab: a launch of the target Kludge still runs
+    /// is stopped first (`--stop`; nothing running is the usual answer),
+    /// then one `ply run`, nothing split, no events, no second pane; the
+    /// tab said with its stop words.
+    #[test]
+    fn the_one_tab_is_one_ply_run() {
+        let after = debug_ls(vec![vec![pane(1, ISSEI_PANE, "kludge")]]);
+        let (end, r) = one_tab_run(
+            debug_ls(vec![]),
+            after.clone(),
+            vec![("--stop", 1, NOTHING_RUNNING)],
+        );
+        assert_eq!(end, OneTabEnd::Opened);
+        assert_eq!(r.seq, ["kludge --stop", "ply run"]);
+        let stop = words(&[
+            "debug",
+            "--project",
+            "demo-shop",
+            "--env",
+            "local",
+            "--stop",
+        ]);
+        assert_eq!(r.kludge[0].0, stop);
+        let runs: Vec<_> = r.ply.iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs.len(), 1);
+        let dash = runs[0].iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            runs[0][dash + 1..],
+            words(&[
+                "/x/kludge",
+                "debug",
+                "--project",
+                "demo-shop",
+                "--env",
+                "local"
+            ])
+        );
+        assert!(
+            !runs[0]
+                .iter()
+                .any(|a| a == "--keep" || a == "--events" || a == "--split")
+        );
+        assert!(matches!(r.said[0], Said::Started(ref s) if s.pane == 1));
+        assert_eq!(r.said[1], Said::OneTab(stop));
+        assert_eq!(r.said.len(), 2);
+        // A launch Kludge still ran (`<leader> d l`, its tab gone): stopped
+        // before the new one, and said.
+        let (end, r) = one_tab_run(debug_ls(vec![]), after, vec![("--stop", 0, "")]);
+        assert_eq!(end, OneTabEnd::Opened);
+        assert_eq!(r.seq, ["kludge --stop", "ply run"]);
+        assert!(
+            matches!(&r.said[0], Said::Line(l) if l.starts_with("debug - demo-shop: stopped the launch of it Kludge still ran")),
+            "{:?}",
+            r.said
+        );
+    }
+
+    /// The two-pane layout's leftovers go once the one tab is open: the
+    /// ended Issei pane and the Kludge pane beside it, a Kludge pane in a
+    /// tab of its own (Pluck 3.50), never the new pane.
+    #[test]
+    fn the_two_pane_leftovers_are_closed() {
+        let after = debug_ls(vec![
+            vec![pane(5, KLUDGE_PANE, "kludge"), pane(6, ISSEI_PANE, "zsh")],
+            vec![pane(1, ISSEI_PANE, "kludge")],
+        ]);
+        let (end, r) = one_tab_run(debug_ls(vec![]), after, Vec::new());
+        assert_eq!(end, OneTabEnd::Opened);
+        let closed: Vec<&str> = r
+            .seq
+            .iter()
+            .filter_map(|s| s.strip_prefix("ply close-pane "))
+            .collect();
+        assert_eq!(closed, ["5", "6"], "{:?}", r.seq);
+        let side = debug_ls(vec![
+            vec![pane(9, KLUDGE_PANE, "kludge")],
+            vec![pane(1, ISSEI_PANE, "kludge")],
+        ]);
+        let (_, r) = one_tab_run(debug_ls(vec![]), side, Vec::new());
+        assert!(
+            r.seq.contains(&"ply close-pane 9".to_string()),
+            "{:?}",
+            r.seq
+        );
+        assert!(!r.seq.contains(&"ply close-pane 1".to_string()));
+    }
+
+    /// `kludge debug --project` exiting at once (the pane gone, or a shell
+    /// in its slot): Fallback with the line to run by hand, nothing
+    /// closed, nothing said (the two-pane flow follows).
+    #[test]
+    fn kludge_exiting_at_once_falls_back() {
+        for after in [
+            debug_ls(vec![vec![pane(5, KLUDGE_PANE, "kludge")]]),
+            debug_ls(vec![vec![pane(1, ISSEI_PANE, "zsh")]]),
+        ] {
+            let (end, r) = one_tab_run(debug_ls(vec![]), after, Vec::new());
+            let OneTabEnd::Fallback(why) = end else {
+                panic!("{end:?}")
+            };
+            assert!(
+                why.starts_with(
+                    "kludge debug --project exited at once, so Kludge goes beside Issei"
+                ),
+                "{why}"
+            );
+            assert!(
+                why.contains(
+                    "cd /Users/me/src/demo-shop && /x/kludge debug --project demo-shop --env local"
+                ),
+                "{why}"
+            );
+            assert!(!r.seq.iter().any(|s| s.starts_with("ply close-pane")));
+            assert!(r.said.is_empty(), "{:?}", r.said);
+        }
+    }
+
+    /// A Ply that will not open it: said, and no fallback (the two-pane
+    /// flow would fail the same way).
+    #[test]
+    fn ply_refusing_the_one_tab_is_said() {
+        let fake = ply::tests::FakePly {
+            run_err: Some("no daemon"),
+            ..ply::tests::FakePly::new("ply 3.23.0\n", &debug_ls(vec![]).to_string())
+        };
+        let j = job();
+        let one = one_tab(
+            Path::new("/x/kludge"),
+            Path::new("/x/issei"),
+            &j.issei[1..],
+            "/bin",
+            &[],
+        )
+        .unwrap();
+        let said = std::sync::Mutex::new(Vec::new());
+        let end = run_one_tab(&fake, "test", &j, &one, None, Duration::ZERO, &|s| {
+            said.lock().unwrap().push(s)
+        });
+        assert_eq!(end, OneTabEnd::Failed);
+        let said = said.into_inner().unwrap();
+        assert!(
+            matches!(&said[..], [Said::Line(l)] if l.starts_with("debug - demo-shop: Ply did not open it")),
+            "{said:?}"
+        );
+    }
+
+    /// A running `debug - <name>` is the one tab's Kludge when its process
+    /// is not Issei and nothing of the two-pane layout is beside it.
+    #[test]
+    fn a_running_one_tab_is_told_from_an_issei_pane() {
+        let one = debug_ls(vec![vec![pane(1, ISSEI_PANE, "kludge")]]);
+        let all: Vec<ply::Session> = serde_json::from_value(one).unwrap();
+        assert!(one_tab_running(&all, "demo-shop", 1, "issei"));
+        // A stand-in Kludge run by an interpreter: still not Issei.
+        let py = debug_ls(vec![vec![pane(1, ISSEI_PANE, "Python")]]);
+        let all: Vec<ply::Session> = serde_json::from_value(py).unwrap();
+        assert!(one_tab_running(&all, "demo-shop", 1, "issei"));
+        for ls in [
+            debug_ls(vec![vec![pane(1, ISSEI_PANE, "issei")]]),
+            debug_ls(vec![vec![pane(1, ISSEI_PANE, "issei-dev")]]),
+            debug_ls(vec![vec![pane(1, ISSEI_PANE, "")]]),
+            debug_ls(vec![vec![
+                pane(5, KLUDGE_PANE, "kludge"),
+                pane(1, ISSEI_PANE, "python3"),
+            ]]),
+        ] {
+            let all: Vec<ply::Session> = serde_json::from_value(ls.clone()).unwrap();
+            assert!(!one_tab_running(&all, "demo-shop", 1, "issei-dev"), "{ls}");
+        }
+    }
+
+    /// A Kludge answering each call with the next `(exit, stdout,
+    /// stderr)`, every call kept.
+    struct Answers {
+        next: std::sync::Mutex<Vec<(i32, &'static str, &'static str)>>,
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Answers {
+        fn new(a: Vec<(i32, &'static str, &'static str)>) -> Answers {
+            Answers {
+                next: std::sync::Mutex::new(a),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Runner for Answers {
+        fn run(
+            &self,
+            args: &[String],
+            _timeout: Duration,
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> (
+            Option<i32>,
+            Result<crate::command::Output, crate::command::Failure>,
+        ) {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let (code, out, err) = self.next.lock().unwrap().remove(0);
+            if code == 0 {
+                (
+                    Some(0),
+                    Ok(crate::command::Output {
+                        text: out.into(),
+                        truncated: false,
+                        stderr: String::new(),
+                    }),
+                )
+            } else {
+                (Some(code), Err(crate::command::Failure::Exit(err.into())))
+            }
+        }
+    }
+
+    /// Every call of a fake, its argv.
+    type Calls = Vec<Vec<String>>;
+
+    /// `Ctrl+k` on the one tab against these Kludge answers, the tab's
+    /// pane (1, session issei) in `ls` or not, launched `age` ago: the
+    /// result, Kludge's calls and Ply's.
+    fn ctrl_k(
+        answers: Vec<(i32, &'static str, &'static str)>,
+        pane_there: bool,
+        age: Duration,
+    ) -> (Result<String, String>, Calls, Calls) {
+        let ls = if pane_there {
+            debug_ls(vec![vec![pane(1, ISSEI_PANE, "kludge")]])
+        } else {
+            debug_ls(vec![])
+        };
+        let ply = ply::tests::FakePly::new("ply 3.23.0\n", &ls.to_string());
+        let k = Answers::new(answers);
+        let stop = words(&[
+            "debug",
+            "--project",
+            "demo-shop",
+            "--env",
+            "local",
+            "--stop",
+        ]);
+        let got = stop_one_tab(
+            &k,
+            &ply,
+            "test",
+            (ISSEI_PANE, "issei", 1),
+            &stop,
+            age,
+            StopWaits {
+                retry_within: Duration::from_secs(5),
+                retry_after: Duration::ZERO,
+                pane_wait: Duration::ZERO,
+            },
+        );
+        let calls = k.calls.into_inner().unwrap();
+        assert!(calls.iter().all(|c| c == &stop), "{calls:?}");
+        (got, calls, ply.calls())
+    }
+
+    /// Kludge 8.19.1: `Ctrl+k` on the one tab is `kludge debug --project
+    /// <slug> --env <env> --stop`; each exit gets a footer that says what
+    /// happened, and the pane is closed only once nothing in it is needed.
+    #[test]
+    fn ctrl_k_stops_the_launch_through_kludge() {
+        let closes = |ply: &[Vec<String>]| ply.iter().filter(|c| c[0] == "close-pane").count();
+        const STOPPED: &str =
+            "debug project demo-shop (env local): stopped - every app down, .env files restored\n";
+        // Stopped, and the pane went by itself.
+        let (got, calls, ply) = ctrl_k(vec![(0, STOPPED, "")], false, Duration::from_secs(60));
+        assert_eq!(
+            got.unwrap(),
+            "debug - demo-shop: debug project demo-shop (env local): stopped - every app down, .env files restored; Kludge's tab closed"
+        );
+        assert_eq!((calls.len(), closes(&ply)), (1, 0));
+        // Stopped, the pane still there after the wait: closed, checked.
+        let (got, _, ply) = ctrl_k(vec![(0, STOPPED, "")], true, Duration::from_secs(60));
+        assert!(
+            got.unwrap()
+                .ends_with("; Kludge's tab was still open, so Pluck closed it")
+        );
+        assert_eq!(closes(&ply), 1, "{ply:?}");
+        // Nothing running in the launch's first seconds: asked again once.
+        let (got, calls, _) = ctrl_k(
+            vec![(1, "", NOTHING_RUNNING), (0, STOPPED, "")],
+            false,
+            Duration::from_secs(1),
+        );
+        assert!(got.unwrap().contains("stopped - every app down"));
+        assert_eq!(calls.len(), 2);
+        // Nothing running later (or again): said, and the tab closed.
+        let (got, calls, ply) = ctrl_k(
+            vec![(1, "", NOTHING_RUNNING)],
+            true,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            got.unwrap(),
+            "debug - demo-shop: Kludge has nothing running for it (its apps are not running); Kludge's tab was still open, so Pluck closed it"
+        );
+        assert_eq!((calls.len(), closes(&ply)), (1, 1));
+        // Not stopped: Kludge's own line, the pane left alone.
+        for (code, err, want) in [
+            (
+                1,
+                "kludge: debug: project demo-shop (env local): still stopping after 30 s (issei has its SIGTERM)\n",
+                "still stopping after 30 s",
+            ),
+            (
+                1,
+                "kludge: debug: nothing is running for project demo-shop (no kludge server)\n",
+                "",
+            ),
+            (3, MISMATCH, "kludge server restart"),
+            (2, "kludge: debug: usage", "exit 2"),
+        ] {
+            let (got, _, ply) = ctrl_k(vec![(code, "", err)], true, Duration::from_secs(60));
+            if want.is_empty() {
+                // No server: nothing runs for it either.
+                assert!(got.unwrap().contains("nothing running for it"));
+                continue;
+            }
+            let e = got.unwrap_err();
+            assert!(e.starts_with("debug - demo-shop: not stopped: "), "{e}");
+            assert!(e.contains(want), "{e}");
+            assert_eq!(closes(&ply), 0, "{ply:?}");
+        }
+    }
+
     /// The real `ply` at a path, every call kept (the argv as sent).
     struct Recorded {
         bin: crate::sources::cli::Bin,
@@ -6643,6 +7948,296 @@ mod tests {
         });
         std::fs::write(
             dir.join("landing.json"),
+            serde_json::to_string_pretty(&out).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Kludge 8.19.1's one tab, live, against a real headless Ply: the
+    /// two-pane layout's leftovers of the name (an ended Issei pane kept,
+    /// a `kludge: <name>` pane in a tab of its own) are there first; one
+    /// `ply run` opens `debug - <name>` with a stand-in Kludge alone in it,
+    /// which records its argv, PATH, `UV_PROJECT_ENVIRONMENT`, cwd and the
+    /// `issei` its PATH finds; the leftovers are closed; Debug again finds
+    /// it running (`one_tab_running` on Ply's own `process`); `Ctrl+k`
+    /// (`stop_one_tab`: the stand-in's `--stop` ends the waiting stand-in,
+    /// as Kludge's server stops the launch) and its tab goes (no `--keep`;
+    /// a shell Ply leaves in the slot closed). Again: nothing running, said.
+    /// Then a Kludge that exits 1 at once: `OneTabEnd::Fallback`.
+    ///
+    /// The same isolation as `live_debug_landing_on_a_headless_ply`:
+    /// refused unless PLUCK_PLY_NO_WINDOW=1 and HOME, XDG_RUNTIME_DIR,
+    /// PLY_STATE_DIR and PLUCK_LIVE_DIR are scratch dirs; `PLUCK_LIVE_PLY`
+    /// and `PLUCK_LIVE_PYTHON`; the caller stops the plyd. Writes each
+    /// step to `$PLUCK_LIVE_DIR/one-tab.json`.
+    #[test]
+    #[ignore]
+    fn live_one_tab_on_a_headless_ply() {
+        use std::sync::Mutex;
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let scratch = |v: &str| {
+            !v.is_empty()
+                && (v.starts_with(&tmp)
+                    || v.starts_with("/tmp/")
+                    || v.starts_with("/private/tmp/")
+                    || v.starts_with("/private/var/folders/"))
+        };
+        assert_eq!(std::env::var("PLUCK_PLY_NO_WINDOW").as_deref(), Ok("1"));
+        for v in ["HOME", "XDG_RUNTIME_DIR", "PLY_STATE_DIR", "PLUCK_LIVE_DIR"] {
+            let got = std::env::var(v).unwrap_or_default();
+            assert!(scratch(&got), "{v} must be a scratch dir, is {got:?}");
+        }
+        let dir = PathBuf::from(std::env::var("PLUCK_LIVE_DIR").unwrap());
+        let ply = Recorded {
+            bin: crate::sources::cli::Bin(PathBuf::from(
+                std::env::var("PLUCK_LIVE_PLY").expect("PLUCK_LIVE_PLY"),
+            )),
+            calls: Mutex::new(Vec::new()),
+        };
+        let python = std::env::var("PLUCK_LIVE_PYTHON").expect("PLUCK_LIVE_PYTHON");
+        let script = |at: &Path, body: &str| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, format!("#!{python} -I\n{body}")).unwrap();
+            std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            at.to_path_buf()
+        };
+        let bin = dir.join("issei-bin");
+        let issei = script(&bin.join("issei"), "import sys\nprint('stand-in issei')\n");
+        // The stand-in Kludge: `debug --project|--profile …` records what
+        // it got and waits (its pid in a file); `debug --project N … --stop`
+        // ends that waiting one and waits for it to go, as Kludge's server
+        // stops the launch and waits for `down`.
+        let kludge = script(
+            &dir.join("kludge-bin").join("kludge"),
+            &format!(
+                "import sys, os, json, time, shutil, signal\n\
+                 d = {dir:?}\n\
+                 a = sys.argv[1:]\n\
+                 name = a[a.index('--project') + 1] if '--project' in a else a[a.index('--profile') + 1]\n\
+                 p = os.path.join(d, 'kludge-' + name + '.pid')\n\
+                 if '--stop' in a:\n    \
+                 if not os.path.exists(p):\n        print('kludge: debug: nothing is running for project', name, file=sys.stderr); sys.exit(1)\n    \
+                 pid = int(open(p).read()); os.kill(pid, signal.SIGTERM); os.remove(p)\n    \
+                 while True:\n        \
+                 try:\n            os.kill(pid, 0); time.sleep(0.1)\n        \
+                 except ProcessLookupError:\n            break\n    \
+                 print('debug project', name + ': stopped - every app down, .env files restored'); sys.exit(0)\n\
+                 json.dump({{'argv': a, 'path': os.environ.get('PATH'), 'uv': os.environ.get('UV_PROJECT_ENVIRONMENT'), 'cwd': os.getcwd(), 'issei': shutil.which('issei')}}, open(os.path.join(d, 'kludge-ran-' + name + '.json'), 'w'))\n\
+                 open(p, 'w').write(str(os.getpid()))\n\
+                 print('stand-in kludge', ' '.join(a), flush=True)\n\
+                 while True:\n    time.sleep(3600)\n"
+            ),
+        );
+        let fails = script(
+            &dir.join("kludge-old").join("kludge"),
+            "import sys\nprint('kludge: debug: issei 4.2.0 is too old (5.0.0 or later)', file=sys.stderr)\nsys.exit(1)\n",
+        );
+        let waits = script(
+            &dir.join("waits"),
+            "import time\nwhile True:\n    time.sleep(3600)\n",
+        );
+        let ls = || -> Vec<ply::Session> { ply::list(&ply.bin, "live").expect("ply ls") };
+        let raw = || -> serde_json::Value {
+            let (_, out) = ply.bin.run(
+                &["ls".to_string(), "--json".into()],
+                Duration::from_secs(10),
+                None,
+            );
+            serde_json::from_str(&out.unwrap().text).unwrap()
+        };
+        let panes = |all: &[ply::Session], title: &str| -> Vec<(u64, String, bool)> {
+            all.iter()
+                .filter(|s| s.live && s.name == SESSION)
+                .flat_map(|s| &s.tabs)
+                .flat_map(|t| &t.panes)
+                .filter(|p| p.name == title)
+                .map(|p| (p.id, p.process.clone(), is_launch(p)))
+                .collect()
+        };
+        let wait = |what: &str, ok: &dyn Fn(&[ply::Session]) -> bool| {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let v = ls();
+                if ok(&v) {
+                    return v;
+                }
+                assert!(Instant::now() < until, "never: {what}\n{:#}", raw());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let steps = Mutex::new(Vec::<serde_json::Value>::new());
+        let step = |name: &str| {
+            steps.lock().unwrap().push(serde_json::json!({
+                "step": name,
+                "ply_calls": std::mem::take(&mut *ply.calls.lock().unwrap()),
+                "ls": raw(),
+            }));
+        };
+        let name = "shop";
+        let root = dir.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let title = tab_title(name);
+        let ktitle = kludge_title(name);
+        // The two-pane layout's leftovers: an ended Issei pane kept by
+        // `--keep`, and a Kludge pane in a tab of its own (Pluck 3.50).
+        let path_env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let old = |t: &str, keep: bool, argv: &[&str]| {
+            let mut a: Vec<String> = ["run", SESSION, "--new", "--tab", "--cwd"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            a.extend([
+                root.to_string_lossy().into_owned(),
+                "--title".into(),
+                t.into(),
+            ]);
+            if keep {
+                a.push("--keep".into());
+            }
+            a.extend(["--no-window".into(), "--json".into(), "--".into()]);
+            a.extend(argv.iter().map(|s| s.to_string()));
+            ply::run_given(&ply, "live", &a, &path_env, "a leftover").unwrap()
+        };
+        old(&title, true, &["/bin/sh", "-c", "exit 0"]);
+        old(&ktitle, false, &[&waits.to_string_lossy()]);
+        wait("the leftovers", &|all| {
+            panes(all, &title).iter().any(|p| !p.2) && panes(all, &ktitle).len() == 1
+        });
+        step("leftovers");
+        // The one tab.
+        let job = Job {
+            name: name.into(),
+            cwd: root.clone(),
+            issei: words(&[
+                &issei.to_string_lossy(),
+                "launch",
+                name,
+                "--env",
+                "local",
+                "--debug-apps",
+                "api,web",
+                "--force",
+            ]),
+            kludge: kludge.clone(),
+            env: Vec::new(),
+            events: dir.join("unused-events.jsonl"),
+            by_hand: String::new(),
+            kludge_new: true,
+            tab_named: true,
+            debugged: Vec::new(),
+        };
+        let venv = dir.join("venv").to_string_lossy().into_owned();
+        let one = one_tab(
+            &kludge,
+            &issei,
+            &job.issei[1..],
+            "/usr/bin:/bin",
+            &[("UV_PROJECT_ENVIRONMENT".to_string(), venv.clone())],
+        )
+        .unwrap();
+        let said = Mutex::new(Vec::new());
+        let kl = crate::sources::cli::Bin(kludge.clone());
+        let end = run_one_tab(&ply, "live", &job, &one, Some(&kl), ONE_TAB_CHECK, &|s| {
+            said.lock().unwrap().push(s)
+        });
+        assert_eq!(end, OneTabEnd::Opened, "{:#}", raw());
+        let all = wait("only the one tab", &|all| {
+            panes(all, &ktitle).is_empty() && panes(all, &title).len() == 1
+        });
+        step("one tab");
+        let (pane, process, launch) = panes(&all, &title)[0].clone();
+        assert!(launch, "Kludge runs in it: {process}");
+        let ran: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("kludge-ran-{name}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ran["argv"],
+            serde_json::json!([
+                "debug",
+                "--project",
+                "shop",
+                "--env",
+                "local",
+                "--debug-apps",
+                "api,web"
+            ])
+        );
+        assert_eq!(
+            ran["path"].as_str().unwrap(),
+            format!("{}:/usr/bin:/bin", bin.display())
+        );
+        assert_eq!(ran["issei"].as_str().unwrap(), issei.to_string_lossy());
+        assert_eq!(ran["uv"].as_str().unwrap(), venv);
+        assert_eq!(
+            std::fs::canonicalize(ran["cwd"].as_str().unwrap()).unwrap(),
+            std::fs::canonicalize(&root).unwrap()
+        );
+        // Debug again: running, the one tab's (Ply names its process).
+        assert!(
+            matches!(found(&all, name), Found::Running(p) if p == pane),
+            "{:#}",
+            raw()
+        );
+        assert!(one_tab_running(&all, name, pane, "issei"), "{process}");
+        // Ctrl+k: the launch stopped through Kludge, its tab gone.
+        let line = stop_one_tab(
+            &kl,
+            &ply,
+            "live",
+            (&title, SESSION, pane),
+            &one.stop,
+            Duration::from_secs(60),
+            StopWaits::default(),
+        )
+        .unwrap();
+        assert!(line.contains("stopped - every app down"), "{line}");
+        assert!(line.ends_with("; Kludge's tab closed"), "{line}");
+        wait("the one tab gone", &|all| panes(all, &title).is_empty());
+        step("stopped");
+        // Ctrl+k with nothing running for it: said.
+        let again = stop_one_tab(
+            &kl,
+            &ply,
+            "live",
+            (&title, SESSION, pane),
+            &one.stop,
+            Duration::from_secs(60),
+            StopWaits::default(),
+        )
+        .unwrap();
+        assert!(again.contains("nothing running for it"), "{again}");
+        // A Kludge that exits 1 at once: the fallback.
+        let old_kludge = one_tab(&fails, &issei, &job.issei[1..], "/usr/bin:/bin", &[]).unwrap();
+        let job2 = Job {
+            name: "shop2".into(),
+            ..job
+        };
+        let end = run_one_tab(
+            &ply,
+            "live",
+            &job2,
+            &old_kludge,
+            None,
+            ONE_TAB_CHECK,
+            &|s| said.lock().unwrap().push(s),
+        );
+        let OneTabEnd::Fallback(why) = end else {
+            panic!("{end:?}")
+        };
+        assert!(why.contains("exited at once"), "{why}");
+        step("fallback");
+        let out = serde_json::json!({
+            "steps": steps.into_inner().unwrap(),
+            "said": format!("{:?}", said.into_inner().unwrap()),
+            "stop_line": line,
+            "stop_again": again,
+            "process": process,
+            "kludge_ran": ran,
+        });
+        std::fs::write(
+            dir.join("one-tab.json"),
             serde_json::to_string_pretty(&out).unwrap(),
         )
         .unwrap();

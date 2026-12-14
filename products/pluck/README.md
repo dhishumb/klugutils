@@ -274,7 +274,13 @@ short-lived clients that talk to it over a private Unix socket
   once; 3.49.0: in the Ply session `issei`, the tab `debug - <name>`;
   3.50.0: Kludge or a terminal editor in a tab of its own; 3.52.0: one
   tab, two panes again, Kludge left of Issei, split only in the tab the
-  Debug opened, a tab of its own only when Ply refuses the split):
+  Debug opened, a tab of its own only when Ply refuses the split;
+  unreleased, with Kludge 8.19.1 and Issei 5.0.0: one tab with Kludge
+  alone in it. Kludge starts the apps and shows their output
+  (`kludge debug --project <slug> …`), and `Ctrl+k` stops them
+  (`kludge debug --project <slug> --stop`), as closing the tab does.
+  With an older Kludge or Issei, or when `kludge debug`
+  exits at once, the two panes as before, and the footer says why):
   3.49.0, Run works like Debug: with Ply, `Enter` runs it in the Ply
   session `issei` (made when missing), in its own tab `run - <name>`
   (`test - <name>` for `Ctrl+t`; a profile named like a project is

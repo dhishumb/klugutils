@@ -26,6 +26,14 @@
 //! `tail`, masked by Issei) in its detail; with several apps failed,
 //! the detail has each app's whole reason and lines, app by app.
 //!
+//! Kludge 8.19.1's one tab (`debug::run_one_tab`): Kludge alone in the
+//! tab, starting the apps itself, so Pluck reads no events and the row
+//! says only what `ply ls` shows: `in Kludge 3 m` while Kludge's pane
+//! runs, `ended` once it is gone. `Ctrl+k` on it runs `kludge debug
+//! (--project | --profile) <name> [--env e] --stop` (`debug::stop_one_tab`):
+//! Issei gets one SIGTERM, Kludge waits for its `down`, and Kludge's pane
+//! goes (closed by Pluck if it is still there 10 s later).
+//!
 //! On the editor route (3.47.0, `super::editor`) the row says where to
 //! attach once the apps settled: `running, attach from your editor` as
 //! its tag, each app's debugger (and the VS Code configuration to paste,
@@ -76,6 +84,9 @@ pub struct PlyRun {
     pub editor: Option<String>,
     /// Where to attach from it, once the apps settled.
     pub attach: Option<Attach>,
+    /// Kludge 8.19.1's one tab: the words that stop its launch
+    /// (`debug::OneTab::stop`, run by `Ctrl+k`).
+    pub kludge_stop: Option<Vec<String>>,
 }
 
 /// What a debug tab's worker says of its row.
@@ -97,6 +108,12 @@ pub enum Note {
     Route(String),
     /// Where to attach from the editor (no Kludge).
     Attach(Attach),
+    /// Kludge 8.19.1's one tab: the words that stop its launch.
+    OneTab(Vec<String>),
+    /// `Ctrl+k` on a one-tab row: Kludge stopped the launch, or had none
+    /// running (Ok, the footer line), or did not stop it (Err, Kludge's
+    /// line: the row runs on).
+    Stopped(Result<String, String>),
 }
 
 impl Note {
@@ -106,6 +123,10 @@ impl Note {
             Note::Says(n) => n.as_ref().map(|n| format!("{title}: {n}")),
             Note::Over | Note::Route(_) => None,
             Note::Attach(a) => Some(format!("{title}: {}", a.said)),
+            Note::OneTab(_) => Some(format!(
+                "{title}: Kludge starts the apps in its tab and shows their output · Ctrl+k stops them"
+            )),
+            Note::Stopped(Ok(l) | Err(l)) => Some(l.clone()),
             Note::Failed { why, fails, .. } => {
                 // The footer names the reason; a long path in it is cut
                 // to its last parts (the whole is the row's detail).
@@ -140,6 +161,7 @@ impl PlyRun {
             fails: Vec::new(),
             editor: None,
             attach: None,
+            kludge_stop: None,
         }
     }
 
@@ -162,6 +184,10 @@ impl PlyRun {
                 self.note = None;
                 self.attach = Some(a);
             }
+            Note::OneTab(stop) => self.kludge_stop = Some(stop),
+            // Not ended: the row runs on, and Ctrl+k can be pressed again.
+            Note::Stopped(Err(_)) => self.stop_at = None,
+            Note::Stopped(Ok(_)) => {}
         }
     }
 
@@ -239,6 +265,10 @@ impl PlyRun {
         }
         match (&self.state, self.stop_at) {
             (PaneState::Running { .. }, Some(_)) => "stopping…".into(),
+            // Kludge 8.19.1's one tab: what Pluck sees is Kludge's pane.
+            (PaneState::Running { .. }, None) if self.kludge_stop.is_some() => {
+                format!("in Kludge {}", took(self.since.elapsed()))
+            }
             (PaneState::Running { .. }, None) => {
                 format!("running {}", took(self.since.elapsed()))
             }
@@ -264,6 +294,12 @@ impl PlyRun {
             t.push_str(&format!("tab         {}\n", tab + 1));
         }
         t.push_str(match self.state {
+            PaneState::Running { .. } if self.kludge_stop.is_some() => {
+                "\nKludge runs the apps in this tab (Issei in the background) and shows their \
+                 output.\nCtrl+k stops them (kludge debug ... --stop): Issei gets one SIGTERM, \
+                 stops the apps and puts each .env back, and Kludge's tab closes. Closing the \
+                 tab stops them too.\n"
+            }
             PaneState::Running { .. } => {
                 "\nCtrl+k stops it: Ply sends its pane SIGHUP, and Issei stops the apps and puts \
                  each .env back.\n"

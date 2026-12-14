@@ -1887,6 +1887,86 @@ each:
     kept. A project row leaves the twin out of the chooser and the
     launch (`--apps <kept>`; `--mode debug` alone would start it) and
     says so; a profile row is refused (`twins_refused`).
+
+    **Kludge 8.19.1: the Kludge route is one tab** (unreleased,
+    `docs/plans/kludge-debug-one-tab.md`). `debug_start` builds the
+    `issei launch …` argv exactly as before. It also computes
+    `Result<OneTab, String>`:
+    - `one_tab_versions`: Kludge `KLUDGE_PROJECT` 8.19.1 and Issei
+      `ISSEI_FOR_KLUDGE` 5.0.0, both or Err. 8.19.0 is refused: it has
+      no `--stop`, and a closed pane only detached its session.
+    - `one_tab(kludge, issei bin, launch words, PATH, pane_vars)`:
+      `project_flags` maps the words after the binary to `kludge debug`'s
+      flags in Kludge's order. The slug becomes `--project`; `--profile`,
+      `--env`, `--apps`, `--debug-apps` and `--env-policy` carry over;
+      `--mode debug` and `--force` are dropped, being Kludge's own.
+      Another mode, any other word, a flag twice, or a value Kludge
+      refuses (empty, `-`-led, a control character, an empty app) is Err.
+      Nothing is dropped silently.
+    - `project_flags` also returns the stop words, `debug (--project
+      <slug> | --profile <name>) [--env <e>] --stop`: `--env` only when
+      the launch had one, so a profile at its saved env stops every env
+      of it.
+    - `OneTab::argv` is `ply::with_pane_env`: `ply::pane_vars()`
+      (`UV_PROJECT_ENVIRONMENT`) as `env K=V` in front of Kludge, since
+      Ply passes on PATH only. Kludge 8.19.1's client carries PATH,
+      `UV_PROJECT_ENVIRONMENT`, `ISSEI_HOME` and `KLUG_HOME` to Issei.
+      `one_tab` is Err when the bin is not named `issei`: Kludge runs
+      `find_program("issei")` on its PATH. `OneTab::path` is the launch
+      PATH with the bin's folder first.
+
+    On `Route::Kludge` with Ok, the worker calls `run_one_tab`. The
+    editor route and `land` (Run, make, sync) are untouched; their argv
+    tests are unchanged. `run_one_tab` steps:
+    1. `kludge <stop words>` (`run_stop`, 40 s), to stop a launch of the
+       target Kludge still runs with no tab, e.g. after `<leader> d l`;
+       its ports would clash with the new one. Exit 0 is said in the
+       footer; exit 1 "nothing is running" (the usual answer, about 2 s:
+       Kludge's `LAUNCH_APPEARS`) is silent; anything else is logged and
+       the tab opens anyway.
+    2. One `ply run` (`one_tab_args`: `new_tab_args` without `--keep` or
+       `--tiling`, `-- [env K=V] <kludge> debug …`, PATH
+       `OneTab::path`).
+    3. After `ONE_TAB_CHECK` (1.5 s), `ply ls` must show that pane (by
+       id and title) still `is_launch`. If not, `OneTabEnd::Fallback`:
+       the footer gets the `cd <root> && <kludge argv>` to run, and
+       `run_routed` follows unchanged.
+    4. `close_others` closes the name's leftovers. It is the cleanup
+       block `run_routed` had (`leftovers_with_kludge`, `old_side_tabs`,
+       `stray_kludges`), moved out so both call it.
+    5. `Said::Started` then `Said::OneTab(stop words)` →
+       `Note::OneTab` → `PlyRun::kludge_stop`. No events file, no tail.
+
+    On a Debug again, `Found::Running(pane)` with `one_tab_running`
+    (its `process`, from Ply's `tcgetpgrp` + `proc_name`, is neither
+    `issei` nor the bin's file name, and no `kludge:`/`editor:` pane of
+    the name is anywhere) is focused with `already: true` and the
+    `Note::OneTab`. There is no `reopen_left`. An unknown or empty
+    process counts as the old layout.
+
+    `Ctrl+k` on a row with `kludge_stop` calls `stop_one_tab` on the
+    source's thread, with the row's age and `StopWaits::default()`:
+    - Exit 1 "nothing is running" while the launch is younger than
+      `retry_within` (5 s): asked once more after `retry_after` (3 s).
+      Kludge's client starts Issei only a moment after the pane opens.
+    - Exit 0: `Ok("<title>: <Kludge's stdout line>; <tab>")`. Kludge
+      sent Issei one SIGTERM and saw `down`. `<tab>` is from polling
+      `ply ls` for up to `pane_wait` (10 s): "Kludge's tab closed" once
+      the pane is gone (a shell Ply left in its slot is closed at once),
+      else `ply::close` (checked by session and title) and "Kludge's
+      tab was still open, so Pluck closed it". Closing is safe: with
+      8.19.1 a closed pane stops the apps, never detaches.
+    - Exit 1 "nothing is running" otherwise: `Ok("<title>: Kludge has
+      nothing running for it (its apps are not running); <tab>")`,
+      the pane checked once with no wait.
+    - Exit 1 for any other reason (still stopping after 30 s, Issei
+      ended without `down`), exit 3 (`kludge_said`: the mismatch), or
+      anything else (`kludge <words>: exit N: <line>`):
+      `Err("<title>: not stopped: …")`, `stop_at` cleared, the pane
+      left.
+    A second `Ctrl+k` while it runs says "stopping…" and sends nothing.
+    Row state is what Pluck can see: `in Kludge <t>` while the pane
+    runs, `ended` when `ply ls` no longer has it.
 44. **Browser as a jump list, pull requests (3.28.0, `browser.rs`,
     `github.rs`).** The top's children are fixed indices (`TOP_PRS` 0,
     `TOP_MARKS` 1), not row positions: the jump rows before them vary.

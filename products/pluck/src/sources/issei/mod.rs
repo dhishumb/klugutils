@@ -5009,11 +5009,44 @@ impl IsseiSource {
         if r.state == ply::PaneState::Gone {
             return Some(format!("{}: it has ended", r.title));
         }
+        if r.running() && r.stop_at.is_some() && r.kludge_stop.is_some() {
+            return Some(format!(
+                "{}: stopping… (Kludge is stopping the apps; Pluck sends nothing more)",
+                r.title
+            ));
+        }
         if r.running() && r.stop_at.is_some() {
             return Some(format!(
                 "{}: stopping… (SIGHUP sent; Pluck sends nothing more)",
                 r.title
             ));
+        }
+        // Kludge 8.19.1's one tab: `kludge debug … --stop`, which stops
+        // the launch from anywhere and waits for Issei's `down`.
+        if let Some(stop) = r.kludge_stop.clone() {
+            let Some((_, kludge)) = self.kludge.clone() else {
+                return Some(format!("{}: Kludge is not installed", r.title));
+            };
+            r.stop_at = Some(Instant::now());
+            let (title, session, pane) = (r.title.clone(), r.session.clone(), r.pane);
+            let age = r.since.elapsed();
+            self.ply_poll = None;
+            self.spawn_with(kludge, Target::Status, wake, move |k| {
+                let got = debug::stop_one_tab(
+                    k,
+                    &*ply,
+                    TOOL.log,
+                    (&title, &session, pane),
+                    &stop,
+                    age,
+                    debug::StopWaits::default(),
+                );
+                Payload::DebugNote {
+                    note: inply::Note::Stopped(got),
+                    title,
+                }
+            });
+            return Some("stopping…".into());
         }
         r.stop_at = Some(Instant::now());
         let (session, pane, title) = (r.session.clone(), r.pane, r.title.clone());
