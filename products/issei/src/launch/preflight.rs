@@ -94,12 +94,8 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
         // launch impossible, or is Issei's own business, is checked.
         for argv in std::iter::once(&a.argv).chain(a.pre.iter()) {
             if let Some(prog) = argv.first() {
-                let extra = a
-                    .env
-                    .iter()
-                    .find(|(k, _)| k == "PATH")
-                    .map(|(_, v)| v.as_str());
-                if !program_exists(prog, &a.cwd, extra) {
+                let path = a.path();
+                if !program_exists(prog, &a.cwd, path.as_deref()) {
                     out.push(Finding::error(&a.app_id, format!("`{prog}` not found")));
                 }
             }
@@ -253,6 +249,8 @@ mod tests {
             cwd: std::env::temp_dir(),
             env: Vec::new(),
             env_unset: Vec::new(),
+            base: Default::default(),
+            origins: Default::default(),
             venv: None,
             env_target: std::env::temp_dir().join(".env"),
             env_source: None,

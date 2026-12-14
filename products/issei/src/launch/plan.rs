@@ -37,8 +37,15 @@ pub struct AppLaunch {
     pub pre: Option<Vec<String>>,
     pub argv: Vec<String>,
     pub cwd: PathBuf,
-    /// Overlaid on the parent environment.
+    /// The user's login shell's environment where it differs from
+    /// issei's own ([`super::shellenv`]): applied first, `env` over it.
+    /// Never written anywhere (it holds the user's secrets).
+    pub base: super::shellenv::Layer,
+    /// Overlaid on the parent environment (and on `base`).
     pub env: Vec<(String, String)>,
+    /// Where each key of `env` came from, in words (`imported: gitops`,
+    /// `command`, `issei: venv`): what `issei env diff` says.
+    pub origins: std::collections::BTreeMap<String, String>,
     /// Taken out of the parent environment first (a Python app in a
     /// venv runs without `PYTHONHOME`, as `bin/activate` does).
     pub env_unset: Vec<String>,
@@ -95,6 +102,7 @@ impl AppLaunch {
     pub fn secret_values(&self) -> Vec<String> {
         self.env
             .iter()
+            .chain(self.base.set.iter())
             .filter(|(k, v)| {
                 !v.is_empty()
                     && (self.secret_keys.contains(k) || crate::envfile::is_secret_pair(k, v))
@@ -116,6 +124,58 @@ impl AppLaunch {
             Some(v) => v.wrap(argv),
             None => argv.to_vec(),
         }
+    }
+
+    /// The PATH the app's commands are looked up on: its env's, else the
+    /// login shell's, else issei's own.
+    pub fn path(&self) -> Option<String> {
+        self.env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .or_else(|| self.base.path().map(str::to_string))
+            .or_else(|| std::env::var("PATH").ok())
+    }
+
+    /// What [`super::child::spawn`] is given: the pairs to set over
+    /// issei's own (`base`'s, then `env`'s, which win) and the keys to
+    /// take out first (`base`'s and the app's own `env_unset`, which
+    /// also keeps a `base` value of that key out).
+    pub fn spawn_env(&self) -> (Vec<(String, String)>, Vec<String>) {
+        let set = self
+            .base
+            .set
+            .iter()
+            .filter(|(k, _)| !self.env_unset.contains(k))
+            .chain(self.env.iter())
+            .cloned()
+            .collect();
+        let mut unset = self.base.unset.clone();
+        unset.extend(self.env_unset.iter().cloned());
+        (set, unset)
+    }
+
+    /// The environment the app's process gets, given issei's own
+    /// (`ours`): `base` then `env` over it, the unset keys out. What
+    /// `issei env diff` compares; [`super::child::spawn`] does the same.
+    pub fn process_env(
+        &self,
+        ours: impl Iterator<Item = (String, String)>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut m: std::collections::BTreeMap<String, String> = ours.collect();
+        for k in &self.base.unset {
+            m.remove(k);
+        }
+        for (k, v) in &self.base.set {
+            m.insert(k.clone(), v.clone());
+        }
+        for k in &self.env_unset {
+            m.remove(k);
+        }
+        for (k, v) in &self.env {
+            m.insert(k.clone(), v.clone());
+        }
+        m
     }
 }
 
@@ -257,6 +317,9 @@ pub struct Opts {
     /// onboarded project's apps take their env from, over the one the
     /// launch's env maps to.
     pub db_env: Option<String>,
+    /// The base environment under every app's own values: the login
+    /// shell's ([`super::shellenv::base`]); default = issei's own.
+    pub base: super::shellenv::Base,
 }
 
 /// [`build_many`] with every launch option.
@@ -330,6 +393,10 @@ pub fn build_many_opts(
         };
         // Stable: apps the order does not name keep their place after it.
         launches.sort_by_key(|l| pos(l));
+    }
+    // Where the base environment came from: said once per launch.
+    if let (Some(n), Some(l)) = (&opts.base.note, launches.first_mut()) {
+        l.notes.insert(0, n.clone());
     }
 
     let first = selection[0].0;
@@ -407,11 +474,18 @@ fn build_app(
     // (as it always was), a secret with no value is not in the env, a
     // path is passed as it is. Nothing here reads which keys the app
     // marks required, and nothing about the values is a finding.
-    let (vars, env_source) =
+    let (vars, env_source, meta) =
         match crate::projenv::for_launch(db, cfg, project, app, env, opts.db_env.as_deref())? {
-            Some(r) => (r.vars, Some(r.label)),
-            None => (db.env_list(id, env)?, None),
+            Some(r) => (r.vars, Some(r.label), r.meta),
+            None => (db.env_list(id, env)?, None, Default::default()),
         };
+    let layer = &opts.base.layer;
+    // The PATH the app would have without a value of its own: the login
+    // shell's, else issei's own.
+    let own_path = layer
+        .path()
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATH").ok());
     let app_dir = project.root.join(&app.dir);
     let cwd = if app.dir.as_os_str() == "." {
         project.root.clone()
@@ -524,6 +598,7 @@ fn build_app(
         }
     };
     // Leading KEY=value tokens are env, like `env`.
+    let mut from_command: Vec<String> = Vec::new();
     while let Some(first) = argv.first() {
         let Some((k, v)) = first.split_once('=') else {
             break;
@@ -533,6 +608,7 @@ fn build_app(
         }
         env_pairs.retain(|(key, _)| key != k);
         env_pairs.push((k.to_string(), v.to_string()));
+        from_command.push(k.to_string());
         argv.remove(0);
     }
     // The *launch PATH* setting stands in for ours when set (an issei
@@ -542,7 +618,7 @@ fn build_app(
     if app.kind == AppKind::Node {
         let path = launch_path
             .clone()
-            .or_else(|| std::env::var("PATH").ok())
+            .or_else(|| own_path.clone())
             .unwrap_or_default();
         let bins = format!(
             "{}:{}:{path}",
@@ -582,8 +658,8 @@ fn build_app(
                 .iter()
                 .find(|(k, _)| k == "PATH")
                 .map(|(_, p)| p.clone())
-                .or(launch_path)
-                .or_else(|| std::env::var("PATH").ok())
+                .or(launch_path.clone())
+                .or_else(|| own_path.clone())
                 .unwrap_or_default();
             v.apply(&mut env_pairs, &mut env_unset, &base);
         }
@@ -710,6 +786,33 @@ fn build_app(
         (AppRole::Task, _) => ReadyCheck::Exit0,
     };
     let _ = cfg;
+    // Where each value came from, for `issei env diff`.
+    let origins = env_pairs
+        .iter()
+        .map(|(k, _)| {
+            let from_vars = vars.iter().any(|v| &v.key == k && !v.value.is_empty());
+            let why = if from_command.contains(k) {
+                "command".to_string()
+            } else if (k == "PATH" || k == "VIRTUAL_ENV") && venv.is_some() {
+                "issei: venv".to_string()
+            } else if k == "PATH" && app.kind == AppKind::Node {
+                "issei: node_modules/.bin".to_string()
+            } else if k == "PATH" && launch_path.is_some() && !from_vars {
+                "issei: launch PATH setting".to_string()
+            } else if from_vars {
+                match meta.get(k) {
+                    Some(m) => format!("imported: {}", m.origin.label()),
+                    None if env_source.is_some() => "imported".to_string(),
+                    None => "imported: issei env".to_string(),
+                }
+            } else if store_pairs.iter().any(|(s, _)| s == k) {
+                "issei: port".to_string()
+            } else {
+                "app's env file".to_string()
+            };
+            (k.clone(), why)
+        })
+        .collect();
     let secret_keys: Vec<String> = vars
         .iter()
         .filter(|v| v.secret || crate::envfile::is_secret_pair(&v.key, &v.value))
@@ -724,7 +827,9 @@ fn build_app(
         pre,
         argv,
         cwd,
+        base: layer.clone(),
         env: env_pairs,
+        origins,
         env_unset,
         venv,
         env_target,

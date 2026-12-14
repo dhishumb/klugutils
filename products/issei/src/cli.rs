@@ -517,6 +517,32 @@ pub enum EnvCmd {
         #[arg(long)]
         json: bool,
     },
+    /// How the environment a launch gives each app differs from this
+    /// shell's, key by key, and where each value comes from: `shell`
+    /// (your login shell's startup files, when issei runs without
+    /// them), `imported: gitops` / `.env` / `edited` / `derived` (the
+    /// store), `command`, `issei: venv` / `launch PATH setting`. The
+    /// launch is planned exactly as `issei launch` plans it; nothing is
+    /// started or written. Secret values are masked (a key is a secret
+    /// by its name, its value or its mark).
+    Diff {
+        slug: String,
+        /// One app only.
+        #[arg(long)]
+        app: Option<String>,
+        /// The env, as `issei launch --env` takes it (default local).
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+        /// The mode, as `issei launch --mode` (default run).
+        #[arg(long)]
+        mode: Option<crate::model::Mode>,
+        /// Every key, the ones passed on as they are too (`=`).
+        #[arg(long)]
+        all: bool,
+        /// `[{"app","key","change","source","value","was","secret"}]`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove keys from one env of an app (of the project, for one
     /// onboarded with gitops), all or nothing.
     Unset {
@@ -1841,6 +1867,80 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        EnvCmd::Diff {
+            slug,
+            app,
+            env,
+            mode,
+            all,
+            json,
+        } => {
+            use crate::launch::{plan, shellenv};
+            let cfg = Config::load(&db)?;
+            let apps: Vec<String> = app.into_iter().collect();
+            let projects = launch_selection(&db, std::slice::from_ref(&slug), None, &apps)?;
+            let selection: Vec<(&crate::model::Project, &[String])> = projects
+                .iter()
+                .map(|(p, ids)| (p, ids.as_slice()))
+                .collect();
+            let refs: Vec<&crate::model::Project> = projects.iter().map(|(p, _)| p).collect();
+            let env_name = match env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(e) => checked_env_name(&db, &cfg, &refs, e)?,
+                None => "local".to_string(),
+            };
+            let (env, db_env) = crate::projenv::env_choice(&db, &cfg, &refs, &env_name);
+            let base = shellenv::base(cfg.shell_env, shellenv::WAIT);
+            let opts = plan::Opts {
+                db_env,
+                base: base.clone(),
+                ..plan::Opts::default()
+            };
+            // Ports are not probed: nothing starts.
+            let plan = plan::build_many_opts(
+                &db,
+                &cfg,
+                &selection,
+                env,
+                mode.unwrap_or(crate::model::Mode::Run),
+                &opts,
+                &|_| true,
+            )?;
+            let ours: std::collections::BTreeMap<String, String> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
+            let rows: Vec<cli_out::EnvDiffRow> = plan
+                .apps
+                .iter()
+                .flat_map(|a| cli_out::env_diff(a, &ours, all))
+                .collect();
+            if json {
+                print_json(&serde_json::to_value(&rows)?);
+                return Ok(());
+            }
+            if let Some(n) = &base.note {
+                eprintln!("issei: {n}");
+            }
+            for a in &plan.apps {
+                println!(
+                    "{}  (env {}{})",
+                    a.app_id,
+                    a.env_source.clone().unwrap_or_else(|| plan.env.to_string()),
+                    a.venv
+                        .as_ref()
+                        .map(|v| format!("; {}", v.line()))
+                        .unwrap_or_default()
+                );
+                let mine: Vec<&cli_out::EnvDiffRow> =
+                    rows.iter().filter(|r| r.app == a.app_id).collect();
+                if mine.is_empty() {
+                    println!("  no difference from this shell");
+                }
+                for r in mine {
+                    println!("{}", cli_out::env_diff_line(r));
+                }
+            }
+            Ok(())
+        }
         EnvCmd::Unset {
             slug,
             app,
@@ -2944,6 +3044,9 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         // before it is up.
         order: profile.as_ref().map(|p| p.apps.clone()),
         db_env: db_env.filter(|s| !s.trim().is_empty()),
+        // The login shell's environment under the apps' own values;
+        // waited for (5 s at most), else issei's own and one line.
+        base: crate::launch::shellenv::base(cfg.shell_env, crate::launch::shellenv::WAIT),
     };
     let plan = plan::build_many_opts(&db, &cfg, &selection, env, mode, &opts, &ports::is_free)?;
     let unknown: Vec<&String> = debug_apps

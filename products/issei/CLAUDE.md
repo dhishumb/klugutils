@@ -149,10 +149,19 @@ never add a bare name that could match a module or a fixture.
   file is read only under a merge env policy (`plan::merge`:
   `issei-wins` / `project-wins`; the flag > the app's > the setting);
   the default `replace` never reads it, and the process env is always
-  the written file's pairs plus PATH and the command's `KEY=value`
-  tokens (the app's venv on top, `launch::venv`: `VIRTUAL_ENV`, its
+  the user's login shell's (`launch::shellenv`: `$SHELL -l -i`, read
+  whole once per process and again when a startup file changes, 5 s at
+  most, in memory only, never logged; `AppLaunch::base`, never in
+  `launch.json`; off by the *shell env* setting or an empty
+  `ISSEI_LOGIN_SHELL`, which `.cargo/config.toml` sets for every test)
+  with the written file's pairs plus PATH and the command's `KEY=value`
+  tokens over it (the app's venv on top, `launch::venv`: `VIRTUAL_ENV`, its
   `bin` first on PATH, `PYTHONHOME` removed, or the command through its
-  `bin/activate`; a Node app's `node_modules/.bin`).
+  `bin/activate`; a Node app's `node_modules/.bin`). A broken or slow
+  shell never stops a launch: issei's own env and one pre-flight line.
+  The TUI never waits for the read (started at TUI start); the CLI waits
+  `shellenv::WAIT`. `issei env diff` shows the result per key with its
+  source (`AppLaunch::origins`).
 - The TUI tears down on every way out (`host::run_tui`): `q`, SIGHUP /
   SIGTERM (a handler that only sets `STOP_SIGNAL`; `RunOpts::stop` ends
   the loop), a terminal that hung up (`hung_up`: stdin and stdout, when

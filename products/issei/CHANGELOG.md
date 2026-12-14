@@ -7,6 +7,16 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [7.3.0] — 2026-12-14
+
+### Changed
+- **Apps start with your login shell's environment.** A launch reads what `$SHELL -l -i` exports (`.zprofile` and `.zshrc` alike: a CA bundle in `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`, the proxy and `NO_PROXY`, PATH; the whole environment, not a list of names) and starts every app with it, the app's own values over it (the store's, its command's `KEY=value`, the venv, the *launch PATH* setting). Before, an app had issei's own environment: from Pluck (a launchd agent) or a Ply pane, launchd's, with none of the shell's exports, so an app that worked as `python server.py` in a terminal failed its TLS handshakes to internal services under issei. The shell is read once per issei process and again when a startup file changes, in its own session (no terminal), at most 5 s, its printed noise ignored; a shell that hangs, fails or prints no environment leaves the launch with issei's own and one pre-flight line. In memory only: never written, never logged. The TUI reads it at start on a thread and never waits; a CLI launch waits at most 7 s. A pre-flight info line says where the base came from.
+- **`local`'s port key is a key with `PORT` as a word.** A gitops dev env with no usual port name made the first key *containing* the letters (`REPORT_SERVICE_URL`, `SUPPORT_…`, `TRANSPORT`, `IMPORT_…`) the app's port key, and `local` then had the app's port in place of that value. Such a key now keeps its value.
+
+### Added
+- **`issei env diff <slug> [--app] [--env] [--mode] [--all] [--json]`**: how the environment a launch gives each app differs from the shell it is typed in, key by key (`+` added, `~` changed, `-` removed, `=` with `--all`), with each value's source: `shell`, `imported: gitops` / `.env` / `edited` / `derived` / `issei env`, `app's env file`, `command`, `issei: venv` / `node_modules/.bin` / `launch PATH setting` / `port`, `yours`. Planned as `issei launch` plans; nothing starts or is written. Secrets (by name, value or mark) masked.
+- **The *shell env* setting** (`shell-env`, Settings tab's *launch* group, default on): off = apps start with issei's own environment. `ISSEI_LOGIN_SHELL=<path>` reads another shell; set empty it turns the read off. The shell being read has `ISSEI_SHELL_ENV=1`, so a startup file can skip what only a terminal wants.
+
 ## [7.2.0] — 2026-12-11
 
 The same drill-down key help as the other products: one table per place, read by the status bar, `?`, `issei keys` and docs/keys.md. *Upgrading:* nothing to run (no schema change).

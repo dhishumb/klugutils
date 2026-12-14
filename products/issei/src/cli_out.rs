@@ -764,6 +764,106 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
     }
 }
 
+/// One key of `issei env diff`: how the app's process environment
+/// differs from the caller's (the shell `issei env diff` was typed in).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EnvDiffRow {
+    pub app: String,
+    pub key: String,
+    /// `added`, `changed`, `removed`, or `same` (with `--all` only).
+    pub change: &'static str,
+    /// Where the app's value comes from: `shell` (the login shell's
+    /// startup files), `imported: gitops` / `.env` / `edited` /
+    /// `derived` / `issei env`, `app's env file`, `command`, `issei:
+    /// venv` / `node_modules/.bin` / `launch PATH setting` / `port`,
+    /// `yours` (this shell's, passed on as it is).
+    pub source: String,
+    /// The app's value (`None` when removed); a secret's is the mask.
+    pub value: Option<String>,
+    /// This shell's value (`None` when it has none); masked alike.
+    pub was: Option<String>,
+    pub secret: bool,
+}
+
+/// The app's environment against `ours` (the caller's), key by key:
+/// what is added, changed or removed and where each comes from; `all`
+/// keeps the keys passed on as they are too. A key secret by its name
+/// or value (either side), or marked so in the store, shows the mask.
+pub fn env_diff(
+    a: &crate::launch::AppLaunch,
+    ours: &BTreeMap<String, String>,
+    all: bool,
+) -> Vec<EnvDiffRow> {
+    let theirs = a.process_env(ours.clone().into_iter());
+    let keys: std::collections::BTreeSet<&String> = theirs.keys().chain(ours.keys()).collect();
+    let mut rows = Vec::new();
+    for k in keys {
+        let (now, before) = (theirs.get(k), ours.get(k));
+        let change = match (now, before) {
+            (Some(n), Some(b)) if n == b => "same",
+            (Some(_), Some(_)) => "changed",
+            (Some(_), None) => "added",
+            (None, _) => "removed",
+        };
+        if change == "same" && !all {
+            continue;
+        }
+        let source = if let Some(o) = a.origins.get(k).filter(|_| now.is_some()) {
+            o.clone()
+        } else if a.env_unset.contains(k) {
+            if a.venv.is_some() {
+                "issei: venv".into()
+            } else {
+                "issei".into()
+            }
+        } else if a.base.set.iter().any(|(s, _)| s == k) || a.base.unset.contains(k) {
+            "shell".into()
+        } else {
+            "yours".into()
+        };
+        let secret = a.secret_keys.contains(k)
+            || now.is_some_and(|v| crate::envfile::is_secret_pair(k, v))
+            || before.is_some_and(|v| crate::envfile::is_secret_pair(k, v));
+        let shown = |v: Option<&String>| {
+            v.map(|v| {
+                if secret && !v.is_empty() {
+                    MASK.to_string()
+                } else {
+                    v.clone()
+                }
+            })
+        };
+        rows.push(EnvDiffRow {
+            app: a.app_id.clone(),
+            key: k.clone(),
+            change,
+            source,
+            value: shown(now),
+            was: shown(before),
+            secret,
+        });
+    }
+    rows
+}
+
+/// [`env_diff`]'s rows as text, one line each: `+ KEY=value  [source]`,
+/// `~ KEY: was → value  [source]`, `- KEY  [source]`, `= KEY=value`.
+pub fn env_diff_line(r: &EnvDiffRow) -> String {
+    let v = |o: &Option<String>| o.clone().unwrap_or_default();
+    match r.change {
+        "added" => format!("  + {}={}  [{}]", r.key, v(&r.value), r.source),
+        "changed" => format!(
+            "  ~ {}: {} → {}  [{}]",
+            r.key,
+            v(&r.was),
+            v(&r.value),
+            r.source
+        ),
+        "removed" => format!("  - {}  [{}]", r.key, r.source),
+        _ => format!("  = {}={}  [{}]", r.key, v(&r.value), r.source),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

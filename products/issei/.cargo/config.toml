@@ -24,3 +24,9 @@ DHISHUMB_RECOVERY_PUB = { value = "tests/fixtures/recovery.pub", relative = true
 # under cargo it is empty (= unset) whatever the developer's shell has,
 # so a fixture's venv is the one found. A test that wants it sets it.
 UV_PROJECT_ENVIRONMENT = { value = "", force = true }
+# A launch starts apps under the user's login shell's environment
+# (launch::shellenv: `$SHELL -l -i`). Under cargo it is never read:
+# empty = off, whatever the developer's shell is, so no test runs the
+# developer's startup files. A test that wants it sets this to a shell
+# with fixture startup files.
+ISSEI_LOGIN_SHELL = { value = "", force = true }

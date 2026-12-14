@@ -237,6 +237,7 @@ issei token test PAY-12         # the token, then one story (Jira: /myself witho
 issei settings get jira-url     # any Settings-tab field by key (get alone lists them; secrets masked; --json)
 issei settings set token-client-id my-client      # set one; a secret: printf '%s' "$S" | issei settings set token-client-secret -
 issei env show payments --app api --env qa     # values, secrets masked; --reveal shows them
+issei env diff payments --env qa               # what a launch gives each app that this shell lacks, and from where
 printf '%s' 'sk-live' | issei env set payments api qa STRIPE_KEY   # the value on stdin, never argv
 issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 ```
@@ -323,6 +324,42 @@ file says what was done to it, `outcome`, and why it failed,
 `last_error`, which the next dry run still shows). A program that runs issei
 outside a login shell sets the *launch PATH* setting once, and apps
 and pre-flight see that PATH instead of the system's.
+
+**The environment an app starts with** is your login shell's: a launch
+reads what `$SHELL -l -i` exports (`.zshenv`, `.zprofile`, `.zshrc`: a
+corporate CA bundle in `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`, the
+proxy and `NO_PROXY`, PATH, anything else, read whole), and the app's
+own values go over it: the store's (or the app's env file's, under a
+merge policy), its command's `KEY=value`, the venv, the *launch PATH*
+setting. So an app started from Pluck (a launchd agent) or a Ply pane
+sees what it sees when you type `python server.py` in a new terminal.
+The shell is read once per issei process (the TUI reads it on a thread
+at start and never waits for it; a CLI launch waits at most 7 s), again
+when one of its startup files changes (a file they source is not
+watched: restart issei), in its own session with no terminal, stdin
+`/dev/null`; output a startup file prints is ignored, and
+`ISSEI_SHELL_ENV=1` is set in it so a startup file can skip what only a
+terminal wants. A shell that takes over 5 s, fails or prints no
+environment is given up (its process group killed): the launch goes on
+with issei's own environment and pre-flight says so once. The values
+stay in memory: never written, never logged. The *shell env* setting
+(`issei settings set shell-env false`) turns it off;
+`ISSEI_LOGIN_SHELL=<path>` names another shell, set empty it turns it
+off too. To see the difference without guessing:
+
+```sh
+issei env diff payments --env dit          # what each app gets that this shell does not, and from where
+issei env diff payments --app api --all --json
+```
+
+Each key is `+` added, `~` changed or `-` removed against the shell you
+type it in (`=` the same, with `--all`), with its source: `shell` (your
+login shell's startup files), `imported: gitops` / `.env` / `edited` /
+`derived` (the store), `app's env file`, `command`, `issei: venv` /
+`node_modules/.bin` / `launch PATH setting` / `port`, `yours`. A secret
+(by its name, its value or its mark) shows as `********`. The launch
+is planned exactly as `issei launch` plans it; nothing starts and
+nothing is written.
 
 ## Onboarding: GitHub, gitops and the env in the store
 

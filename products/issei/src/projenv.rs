@@ -1980,6 +1980,27 @@ mod tests {
     }
 
     #[test]
+    fn local_leaves_an_infra_url_spelling_port_inside_a_word_alone() {
+        // Before the fix `REPORT_SERVICE_URL` (the first key holding the
+        // letters PORT) was taken for the app's port key and `local`
+        // got the app's port in place of the infra URL.
+        let dev = vec![
+            var("REPORT_SERVICE_URL", "https://report.dit.example.test"),
+            var("SVC_PORT", "3017"),
+            var("KAFKA_BOOTSTRAP", "kafka.dit.example.test:9093"),
+        ];
+        let mut app = App::new("svc", ".", crate::model::AppKind::Python);
+        app.default_port = Some(8000);
+        let shared: BTreeSet<String> = dev.iter().map(|v| v.key.clone()).collect();
+        let (local, changed) = derive_local(&dev, &shared, Some(&app));
+        let get = |k: &str| local.iter().find(|v| v.key == k).unwrap().value.clone();
+        assert_eq!(get("REPORT_SERVICE_URL"), "https://report.dit.example.test");
+        assert_eq!(get("KAFKA_BOOTSTRAP"), "kafka.dit.example.test:9093");
+        assert_eq!(get("SVC_PORT"), "8000");
+        assert_eq!(changed, vec!["SVC_PORT"]);
+    }
+
+    #[test]
     fn local_is_dev_with_the_app_s_host_and_port_local() {
         let dev = vec![
             var("SVC_PORT", "3017"),

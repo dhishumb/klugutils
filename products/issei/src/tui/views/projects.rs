@@ -240,6 +240,10 @@ pub(crate) fn check(
             .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
         picked.push((p, ids.as_slice()));
     }
+    // The login shell's environment as the base: read at start on a
+    // thread, never waited for here (a read still going is one line).
+    let mut opts = opts;
+    opts.base = crate::launch::shellenv::base(ws.cfg.shell_env, std::time::Duration::ZERO);
     let plan = plan::build_many_opts(&ws.db, &ws.cfg, &picked, env, mode, &opts, &ports::is_free)?;
     let findings = preflight::check(&plan, &ports::is_free);
     Ok((plan, findings))

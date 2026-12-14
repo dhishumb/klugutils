@@ -82,6 +82,8 @@ fn launch(slug: &str, id: &str, root: &Path, kind: DebugKind, port: u16) -> AppL
         cwd: root.to_path_buf(),
         env: Vec::new(),
         env_unset: Vec::new(),
+        base: Default::default(),
+        origins: Default::default(),
         venv: None,
         env_target: root.join(format!("{id}.env")),
         env_source: None,

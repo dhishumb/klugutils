@@ -27,6 +27,11 @@ pub struct Config {
     /// issei that a launcher's daemon runs outside a login shell, where
     /// PATH is the system's and `npm` is not on it.
     pub launch_path: String,
+    /// Start apps with the user's login shell's environment (`$SHELL -l
+    /// -i`, read once and again when its startup files change) under
+    /// their own values (`launch::shellenv`); off = issei's own
+    /// environment, whatever started issei.
+    pub shell_env: bool,
     /// What a launch does with an app's own env file when the app has
     /// no policy of its own: `replace`, `issei-wins` or `project-wins`
     /// (see `model::EnvPolicy`).
@@ -381,6 +386,7 @@ impl Default for Config {
             rust_launch_fallback: false,
             browse_dir: String::new(),
             launch_path: String::new(),
+            shell_env: true,
             env_policy: "replace".into(),
             gitops: GitopsConfig::default(),
             work: WorkConfig::default(),

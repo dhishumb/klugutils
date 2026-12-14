@@ -56,6 +56,8 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         cwd: dir.to_path_buf(),
         env: Vec::new(),
         env_unset: Vec::new(),
+        base: Default::default(),
+        origins: Default::default(),
         venv: None,
         env_target: dir.join(format!("{id}.env")),
         env_source: None,

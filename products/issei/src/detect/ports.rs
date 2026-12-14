@@ -47,7 +47,10 @@ pub fn port_key_from_keys(keys: &[&str]) -> Option<String> {
     keys.iter()
         .find(|k| {
             let upper = k.to_ascii_uppercase();
-            upper.contains("PORT")
+            // `PORT` as a word: `REPORT_SERVICE_URL`, `SUPPORT_EMAIL`,
+            // `TRANSPORT` and `IMPORT_BUCKET` hold no port (a launch's
+            // `local` would have put the app's port in their place).
+            upper.split(['_', '-', '.']).any(|w| w == "PORT")
                 && !NOT_OURS
                     .iter()
                     .any(|p| upper.starts_with(p) && !p.ends_with('_') || upper.starts_with(p))
@@ -103,6 +106,25 @@ mod tests {
         );
         assert_eq!(port_key_from_keys(&["VITE_PORT"]), None, "client-side var");
         assert_eq!(port_key_from_keys(&[]), None);
+    }
+
+    #[test]
+    fn port_is_a_word_not_part_of_one() {
+        // A work-shaped env with no usual port name: the infra URL that
+        // spells `PORT` inside a word is never the app's port key (local
+        // derivation would have written the app's port over it).
+        assert_eq!(
+            port_key_from_keys(&["REPORT_SERVICE_URL", "SUPPORT_EMAIL", "SVC_PORT"]).as_deref(),
+            Some("SVC_PORT")
+        );
+        assert_eq!(
+            port_key_from_keys(&["TRANSPORT", "IMPORT_BUCKET", "PORTAL_URL"]),
+            None
+        );
+        assert_eq!(
+            port_key_from_keys(&["svc-port"]).as_deref(),
+            Some("svc-port")
+        );
     }
 
     #[test]

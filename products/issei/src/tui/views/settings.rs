@@ -333,6 +333,16 @@ pub const FIELDS: &[Field] = &[
         },
     },
     Field {
+        label: "shell env",
+        kind: Kind::Bool,
+        help: "start apps with your login shell's environment ($SHELL -l -i: what .zprofile and .zshrc export, a CA bundle, the proxy) under their own values; read once, again when a startup file changes, 5 s at most, else issei's own. Off = issei's own environment, whatever started issei",
+        get: |c| c.shell_env.to_string(),
+        set: |c, v| {
+            c.shell_env = bool_of(v);
+            Ok(())
+        },
+    },
+    Field {
         label: "env policy",
         kind: Kind::Text,
         help: "what a launch does with an app's own env file unless the app says: replace (issei's values only, the original backed up) | issei-wins (the file kept, issei's keys written over it) | project-wins (its non-blank keys kept, issei fills the rest)",

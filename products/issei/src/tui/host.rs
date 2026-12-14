@@ -219,6 +219,11 @@ pub fn run_tui(flag: Option<Layout>) -> anyhow::Result<()> {
         if let Some(e) = &w.engine {
             e.kludge_roots(w.cfg.work.clone());
         }
+        // The login shell's environment, read on a thread now, so the
+        // first launch finds it ready and the UI never waits for it.
+        if w.cfg.shell_env {
+            crate::launch::shellenv::prefetch();
+        }
         // Once: kludge's agents become the agent settings.
         if let Some(lines) = crate::work::kludge::import_once(&mut w.cfg.work) {
             let saved = w.cfg.save(&w.db);

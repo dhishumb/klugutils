@@ -540,12 +540,7 @@ fn debug_ready(r: &Running, a: &AppLaunch) -> RunEvent {
 /// reason: the venv the app ran in (or none), the `python` its PATH
 /// resolves to, and the setting that points it elsewhere.
 fn import_hint(a: &AppLaunch, line: &str) -> String {
-    let path = a
-        .env
-        .iter()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var("PATH").ok());
+    let path = a.path();
     let python = ["python", "python3"]
         .into_iter()
         .find_map(|p| which::which_in(p, path.as_ref(), &a.cwd).ok())
@@ -807,7 +802,8 @@ fn spawn_one(
         (cfg.timeouts.task_secs > 0).then(|| Duration::from_secs(cfg.timeouts.task_secs));
     let interval = Duration::from_millis(cfg.timeouts.probe_interval_ms.max(20));
     let itx = r.itx.clone();
-    let mut ch = child::spawn(&a.exec_argv(&a.argv), &a.cwd, &a.env, &a.env_unset)
+    let (set, unset) = a.spawn_env();
+    let mut ch = child::spawn(&a.exec_argv(&a.argv), &a.cwd, &set, &unset)
         .map_err(|e| format!("spawn: {e}"))?;
     let pid = ch.id().unwrap_or(0);
     if let (Some(db), Some(id)) = (&r.db, r.run_id) {
@@ -1048,7 +1044,8 @@ async fn run_pre(
     timeout: Duration,
     itx: &mpsc::UnboundedSender<Internal>,
 ) -> bool {
-    let mut ch = match child::spawn(&a.exec_argv(pre), &a.cwd, &a.env, &a.env_unset) {
+    let (set, unset) = a.spawn_env();
+    let mut ch = match child::spawn(&a.exec_argv(pre), &a.cwd, &set, &unset) {
         Ok(c) => c,
         Err(e) => {
             let _ = itx.send(Internal::Output(

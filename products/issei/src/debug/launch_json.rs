@@ -335,6 +335,8 @@ mod tests {
             cwd: PathBuf::from("/repo").join(dir),
             env: vec![("PORT".into(), "1".into())],
             env_unset: Vec::new(),
+            base: Default::default(),
+            origins: Default::default(),
             venv: None,
             env_target: PathBuf::from("/repo/.env"),
             env_source: None,
