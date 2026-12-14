@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.1.3] - 2026-12-14
+
 ### Fixed
 
 - A floating window stays floating across a hot swap and a restart.

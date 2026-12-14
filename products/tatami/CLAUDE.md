@@ -69,8 +69,8 @@ scripts/migrate-test.sh       # --migrate has ended: the installer's refusals in
   `current_exe`.
 - A minimum the platform enforces itself (X11's size hints) is declared
   through `Platform::min_size`, not learned through `stubborn`: learned,
-  it is forgotten every `STUBBORN_FOR` and the neighbour is covered
-  until the late verify learns it again.
+  it costs one refused write and a relayout before the neighbour is
+  right.
 - On X11 `mouse_down` is the leader drag being under way; nothing else
   moves a tile the core did not ask to move.
 - Scratch tests on a shared Linux box: a free display (never `:0`), the
@@ -218,8 +218,12 @@ scripts/migrate-test.sh       # --migrate has ended: the installer's refusals in
   to them; silence from AX is therefore never evidence, and a window
   floated on its word is asked again for `SHAPE_RECHECK_FOR` and tiled
   the moment it says otherwise. Errors are retried on a slow clock
-  (`ERROR_RETRY`) with the window a tile throughout; a refused size is
-  a minimum for `STUBBORN_FOR`, not for life.
+  (`ERROR_RETRY`) with the window a tile throughout; a minimum the
+  window resized to, or one refused by a window managed 30 s or more,
+  is kept for its life; a young window that did not move at all is held
+  `STUBBORN_FOR` and asked once more. A window that stops well short of
+  its slot has a maximum, learned separately; nothing is re-asked on a
+  clock.
 - Hidden workspaces park windows with exactly 1pt still on their own
   monitor (`parking.rs`); the corner is chosen so nothing peeks onto a
   neighbour. On quit/SIGTERM everything is un-parked. After a `kill -9`
