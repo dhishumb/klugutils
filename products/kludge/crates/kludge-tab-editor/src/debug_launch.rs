@@ -73,6 +73,87 @@ pub struct DebugProjectOpen {
     /// the session's child env `PATH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issei: Option<String>,
+    /// The invoking client's environment for Issei (8.19.1): the values of
+    /// [`CLIENT_ENV_KEYS`] where `kludge debug --project` ran. A server
+    /// starts Issei with its own environment; these replace it, so Issei
+    /// sees what the pane had (the profile's `[env]` part still goes on
+    /// top, as it would over a standalone Kludge's). Empty (the picker, an
+    /// older client): the server's environment as it is.
+    #[serde(default, skip_serializing_if = "ClientEnv::is_empty")]
+    pub client_env: ClientEnv,
+}
+
+/// The variables `kludge debug --project` carries from its own
+/// environment to Issei (8.19.1). `PATH`: the programs Issei and the apps
+/// find (uv, python, node). `UV_PROJECT_ENVIRONMENT`: the venv Issei's
+/// `uv run` and its venv lookup use (Pluck sets it per launch).
+/// `ISSEI_HOME` / `KLUG_HOME`: which Issei store Issei opens (a pane on a
+/// scratch home must launch from that store, as its own `issei` calls do).
+pub const CLIENT_ENV_KEYS: [&str; 4] =
+    ["PATH", "UV_PROJECT_ENVIRONMENT", "ISSEI_HOME", "KLUG_HOME"];
+
+/// [`DebugProjectOpen::client_env`]: each key with its value, `None` when
+/// it was unset in the client (then removed for Issei). Its `Debug` names
+/// the keys only: a value is never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClientEnv(pub Vec<(String, Option<String>)>);
+
+impl ClientEnv {
+    /// This process's values of [`CLIENT_ENV_KEYS`]; a value that is not
+    /// UTF-8 is left out (the server's then stays).
+    pub fn capture() -> Self {
+        Self::from_lookup(|k| std::env::var_os(k))
+    }
+
+    /// [`ClientEnv::capture`] over `get` (tests).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        Self(
+            CLIENT_ENV_KEYS
+                .iter()
+                .filter_map(|k| match get(k) {
+                    None => Some((k.to_string(), None)),
+                    Some(v) => v.into_string().ok().map(|v| (k.to_string(), Some(v))),
+                })
+                .collect(),
+        )
+    }
+
+    /// Nothing carried.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Set (or remove) each carried variable on `cmd`; anything but
+    /// [`CLIENT_ENV_KEYS`] is ignored.
+    pub(crate) fn apply(&self, cmd: &mut Command) {
+        for (k, v) in &self.0 {
+            if !CLIENT_ENV_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
+    }
+}
+
+impl std::fmt::Debug for ClientEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<String> = self
+            .0
+            .iter()
+            .map(|(k, v)| {
+                if v.is_some() {
+                    k.clone()
+                } else {
+                    format!("-{k}")
+                }
+            })
+            .collect();
+        write!(f, "ClientEnv({})", keys.join(" "))
+    }
 }
 
 impl DebugProjectOpen {
@@ -600,6 +681,9 @@ impl IsseiLaunch {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0);
+        // The client's environment first (what a standalone Kludge in
+        // that pane would have had), the session's profile over it.
+        open.client_env.apply(&mut cmd);
         kludge_tab_api::apply_env(&mut cmd, env);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -646,14 +730,83 @@ impl IsseiLaunch {
     /// Ask Issei to stop the apps: one SIGTERM, never a second, never
     /// after it wrote `down` or was reaped. True when one went now.
     pub(crate) fn stop(&self) -> bool {
-        let mut g = lock(&self.log);
-        if g.terms > 0 || g.exited.is_some() || g.down() || g.pid <= 0 {
+        stop_log(&self.log)
+    }
+
+    /// A handle on this launch for the server (`DebugSetBoard`): it can
+    /// stop it and see it end from any thread, whoever holds the launch.
+    pub(crate) fn handle(&self) -> LaunchHandle {
+        LaunchHandle(self.log.clone())
+    }
+}
+
+/// The one SIGTERM ([`IsseiLaunch::stop`]).
+fn stop_log(log: &Mutex<LaunchLog>) -> bool {
+    let mut g = lock(log);
+    if g.terms > 0 || g.exited.is_some() || g.down() || g.pid <= 0 {
+        return false;
+    }
+    g.terms += 1;
+    // SAFETY: a pid this process spawned and has not reaped (the reap is
+    // recorded under this lock).
+    unsafe { libc::kill(g.pid, libc::SIGTERM) == 0 }
+}
+
+/// A running launch as the server sees it (8.19.1): `kludge debug
+/// --project <slug> --stop`, the server's own stop and the session's end
+/// reach it through this, from the moment Issei starts - whether a
+/// session shows it, a detach left it on the board, or no debugger ever
+/// attached.
+#[derive(Clone)]
+pub struct LaunchHandle(Arc<Mutex<LaunchLog>>);
+
+impl LaunchHandle {
+    /// [`IsseiLaunch::stop`]: one SIGTERM, never a second.
+    pub fn stop(&self) -> bool {
+        stop_log(&self.0)
+    }
+
+    /// Issei wrote `down`: every app stopped, the `.env` files restored.
+    pub fn is_down(&self) -> bool {
+        lock(&self.0).down()
+    }
+
+    /// Issei exited (and was reaped): how (`exit 0`, `signal 9`).
+    pub fn exited(&self) -> Option<String> {
+        lock(&self.0).exited.clone()
+    }
+
+    /// Neither `down` nor exited: its apps may be running.
+    pub fn is_live(&self) -> bool {
+        let g = lock(&self.0);
+        g.exited.is_none() && !g.down()
+    }
+
+    /// SIGTERMs sent so far (tests: never more than one).
+    pub fn terms(&self) -> u32 {
+        lock(&self.0).terms
+    }
+}
+
+impl std::fmt::Debug for LaunchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = lock(&self.0);
+        write!(f, "LaunchHandle(pid {}, down {})", g.pid, g.down())
+    }
+}
+
+/// Wait until every one of `launches` wrote `down` or exited, at most
+/// `wait`. True when all did.
+pub fn wait_down(launches: &[LaunchHandle], wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if launches.iter().all(|l| !l.is_live()) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
             return false;
         }
-        g.terms += 1;
-        // SAFETY: a pid this process spawned and has not reaped (the
-        // reap is recorded under this lock).
-        unsafe { libc::kill(g.pid, libc::SIGTERM) == 0 }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -722,6 +875,74 @@ fn tail(file: std::fs::File, path: &Path, log: &Mutex<LaunchLog>, mut child: Chi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 8.19.1: the client's variables are the allowlist only, an unset
+    /// one is carried as a removal, they survive the JSON, and neither the
+    /// open's `Debug` nor the env's shows a value.
+    #[test]
+    fn the_client_env_is_the_allowlist_and_its_debug_names_keys_only() {
+        let env = ClientEnv::from_lookup(|k| match k {
+            "PATH" => Some("/secret/bin:/usr/bin".into()),
+            "UV_PROJECT_ENVIRONMENT" => Some("/venvs/v".into()),
+            "HOME" => Some("/Users/x".into()),
+            _ => None,
+        });
+        assert_eq!(
+            env.0,
+            [
+                ("PATH".to_string(), Some("/secret/bin:/usr/bin".to_string())),
+                ("UV_PROJECT_ENVIRONMENT".into(), Some("/venvs/v".into())),
+                ("ISSEI_HOME".into(), None),
+                ("KLUG_HOME".into(), None),
+            ]
+        );
+        let open = DebugProjectOpen {
+            project: Some("acme".into()),
+            client_env: env.clone(),
+            ..Default::default()
+        };
+        let back: DebugProjectOpen =
+            serde_json::from_str(&serde_json::to_string(&open).unwrap()).unwrap();
+        assert_eq!(back, open);
+        let shown = format!("{open:?}");
+        assert!(
+            shown.contains("ClientEnv(PATH UV_PROJECT_ENVIRONMENT -ISSEI_HOME -KLUG_HOME)"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("/secret/bin") && !shown.contains("/venvs/v"),
+            "{shown}"
+        );
+        // An older client's JSON (no field): nothing carried.
+        let old: DebugProjectOpen = serde_json::from_str(r#"{"project":"acme"}"#).unwrap();
+        assert!(old.client_env.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("client_env"));
+
+        // Applied: set, removed, and a key off the list ignored.
+        let mut cmd = Command::new("/bin/true");
+        ClientEnv(vec![
+            ("UV_PROJECT_ENVIRONMENT".into(), Some("/venvs/v".into())),
+            ("ISSEI_HOME".into(), None),
+            ("LD_PRELOAD".into(), Some("/evil.so".into())),
+        ])
+        .apply(&mut cmd);
+        let set: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            set,
+            [
+                ("ISSEI_HOME".to_string(), None),
+                ("UV_PROJECT_ENVIRONMENT".into(), Some("/venvs/v".into())),
+            ]
+        );
+    }
 
     #[test]
     fn the_launch_line_mirrors_issei() {

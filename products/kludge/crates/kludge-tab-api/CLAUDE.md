@@ -402,12 +402,23 @@ tab crates don't have to learn the whole app shell to compile.
   regex), which is why this crate depends on it; `kludge-storage`
   (SQLite) and `kludge-buffer` (a cycle: it depends on this crate) stay
   out, so raw mode's vim buffer is the hosts'.
+- **`Tab::session_ending()`** (8.19.1) — the session's loop is ending
+  (a quit, `--end`, the server's stop): called on every built tab before
+  `checkpoint_session`; a tab that started an outside process stops it
+  and may wait a bounded time (the editor: its `issei launch`, up to
+  10 s for `down`). Default no-op.
 - **`Tab::client_detached()` / `Tab::client_attached()`** (8.15) — the
   session's last client went away / one is back (`App::tick_attach`,
   on every built tab; `client_attached` before `activated`). Default
   no-op. Not for a debugger: a client may come back (`--attach`), so a
   debug set keeps its connections (K5; the editor only notes the detach
-  in its trace).
+  in its trace). A switch to another session is a detach too.
+- **`Tab::client_gone()`** (8.19.1) — no client can come back on its
+  own: the connection of the client that last showed the session ended
+  (a pane closed, a client killed, crashed or quit) with none attached,
+  or a client that switched away from it ended with nobody on it. After
+  `client_detached`; a switch away alone never calls it. Stop what would
+  be orphaned (the editor's `issei launch`). Default no-op.
 - **`Tab::shed_caches()`** — drop render-only caches that rebuild on
   the next draw. The shell calls it once a session has been detached for
   `[editor] detached_shed_minutes` (`App::tick_attach`). Default no-op;

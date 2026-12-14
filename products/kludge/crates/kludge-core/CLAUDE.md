@@ -47,13 +47,52 @@ Both helper threads are replaced wholesale on re-attach, so the session
 thread only ever sees `SessionInput` and doesn't care how many clients
 have been through. A detached session keeps ticking but skips rendering.
 
+**A detach is not a client gone (8.19.1).** The reader posts
+`SessionInput::Detached` both when its connection ends and when its
+client moves to another session (`ClientMsg::Switch` -> `hand_over`);
+`App::tick_attach` calls `Tab::client_detached` either way. Only a
+connection's end can orphan what the session started, so that alone
+adds `SessionInput::ClientGone` -> `Frontend::take_client_gone` ->
+`App::client_gone` -> `Tab::client_gone` (the editor stops its `issei
+launch`). Each connection's reader carries the sessions its client
+switched away from (`left_after_switch`, handed on by
+`try_attach_client`), and each session counts the connections still
+alive that left it (`SessionHandle::away`, raised before the hand-over,
+lowered when one switches back or ends). A connection's end posts
+`ClientGone` to its own session when `away` is 0, and to each session it
+left when it was the last of them (`away_ended`); the session acts on
+it only while nobody is attached (an attach clears it). Both readers
+queue `Detached` before the session shows as free, so a switch back's
+`Attached` always follows it. Tests:
+`server::debug_project_stop_tests::{a_switch_away_keeps_the_apps_and_the_switched_clients_end_stops_them,
+a_switched_clients_end_leaves_a_session_another_client_is_on}`,
+`server::session::tests`. The `ws_list_tests` `Live` client blanks its
+mirror on `ServerMsg::Redraw`, as the real client does.
+
 Each session runs under `catch_unwind` — one tab panicking closes that
 client's session, not the other nine.
 
 `kludge server stop` sends SIGTERM; the handler is installed **without**
 `SA_RESTART` so the parked `accept()` returns `EINTR` and the loop
 notices. Sessions then get up to five seconds to run
-`checkpoint_session` before the socket is removed.
+`checkpoint_session` before the socket is removed. Then (8.19.1)
+`DebugSetBoard::stop_every_launch(SHUTDOWN_LAUNCH_WAIT 10 s)`: every
+`issei launch` this server started and still live - a session's that is
+still stopping, one `<leader> d l` left on the board - gets its SIGTERM
+and the server waits for `down` (`kludge server: stopped N issei
+launch(es)` in the log). A session's own end already ran
+`Tab::session_ending` (the editor's 10 s wait). There is no hot swap:
+`kludge server restart` is a stop then a start. A server killed outright
+runs none of this; Issei's own parent watch stops the apps then.
+`ClientMsg::DebugProjectStop` (protocol 28, `kludge debug --project
+<slug> --stop`) is `server::debug_project_stop` over
+`DebugSetBoard::stop_launches` (`LAUNCH_APPEARS` 2 s, `STOP_WAIT` 30 s);
+`debug_cmd::run_project_stop` prints the line or goes through
+`control_failed`. Test: `server::debug_project_stop_tests` (two live
+sessions over socket pairs with a fake issei: A's client leaves -> one
+SIGTERM, `down`, A detached; B's profile of the same name runs on until
+`DebugProjectStop { profile: true }`; the client's
+`UV_PROJECT_ENVIRONMENT` reached A's Issei).
 
 The session thread ends by writing `ServerMsg::Quit { code }` to an
 attached client: `App::exit_code()` (0, or what `TabAction::EndSession`
@@ -290,7 +329,10 @@ server restart`, parsed from the server's `(kludge X)`; an older
 wording names the protocol, or only that it refused); `main` wraps
 `run_main` and prints any `Mismatch` in the error's chain
 (`mismatch_of`) as `kludge: <line>`, exit 1. **Detach**: `App::tick_attach`
-calls `Tab::client_detached` on the first detached tick and
+calls `Tab::client_detached` on the first detached tick (a switch away
+too; 8.19.1: a `kludge debug --project` launch is stopped only on
+`Tab::client_gone` - "A detach is not a client gone" above - and
+`<leader> d l` keeps it even then) and
 `Tab::client_attached` on reattach; a debug set keeps its debuggers
 attached through both (K5: the editor only notes the detach).
 **`--join`** (E-1): `SetCmd::Join(SetArgs)`, `JOIN_USAGE`; with a server

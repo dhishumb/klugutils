@@ -293,6 +293,7 @@ mod tests {
                 detached: vec![4],
                 attached: vec![7],
             },
+            ServerMsg::DebugProjectStopped { launches: 2 },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -430,6 +431,11 @@ mod tests {
             },
             ClientMsg::DebugSetClose { set: "demo".into() },
             ClientMsg::DebugSetJoin { set: "demo".into() },
+            ClientMsg::DebugProjectStop {
+                profile: true,
+                name: "web".into(),
+                env: Some("dit".into()),
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -787,10 +793,33 @@ mod tests {
     /// providers save`) are 25; `HttpFlowsAdopt` / `HttpFlowsAdopted` (8.9,
     /// `kludge http flows adopt`) are 26; `DebugSetEnded` both ways (8.15,
     /// `kludge debug --set <s> --ended <app>`), and `DebugSetRelaunch` /
-    /// `DebugSetClose` with their replies (8.15, still unreleased) are 27.
+    /// `DebugSetClose` with their replies (8.15, still unreleased) are 27;
+    /// `DebugProjectStop` / `DebugProjectStopped` (8.19.1, `kludge debug
+    /// --project <slug> --stop`) are 28.
     #[test]
-    fn the_protocol_is_27() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 27);
+    fn the_protocol_is_28() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 28);
+    }
+
+    /// A `debug-project:` target carries the client's `PATH` and the
+    /// like (8.19.1): `OpenTab`'s `Debug` shows its length, never the
+    /// text; other targets as they are.
+    #[test]
+    fn an_open_tab_debug_hides_the_debug_project_target() {
+        let shown = format!(
+            "{:?}",
+            ClientMsg::OpenTab {
+                name: "editor".into(),
+                targets: vec![
+                    "pin:dev".into(),
+                    "debug-project:{\"client_env\":[[\"PATH\",\"/secret/bin\"]]}".into(),
+                ],
+            }
+        );
+        assert!(shown.contains("pin:dev"), "{shown}");
+        assert!(shown.contains("debug-project:<"), "{shown}");
+        assert!(!shown.contains("/secret/bin"), "{shown}");
+        assert!(!shown.contains("PATH"), "{shown}");
     }
 
     /// A launcher's reason may quote the app's output: the hand-off's

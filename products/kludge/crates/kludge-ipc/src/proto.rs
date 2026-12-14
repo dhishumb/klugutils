@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -693,6 +693,19 @@ pub enum ClientMsg {
     DebugSetJoin {
         set: String,
     },
+    /// Stop a project's (or profile's) `issei launch` this server started
+    /// (control connection only; protocol 28, 8.19.1): `kludge debug
+    /// --project <slug> [--env e] --stop` / `--profile <name> ... --stop`.
+    /// Reaches the launch from the moment it starts - shown in a session,
+    /// left running by `<leader> d l`, or with no debugger attached yet.
+    /// `profile` keeps a project and a profile of one name apart; no `env`
+    /// stops every env of it. The server waits for Issei's `down`.
+    /// [`ServerMsg::DebugProjectStopped`] or `Refused { reason }`.
+    DebugProjectStop {
+        profile: bool,
+        name: String,
+        env: Option<String>,
+    },
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -804,10 +817,31 @@ pub enum ServerMsg {
         detached: Vec<SessionId>,
         attached: Vec<SessionId>,
     },
+    /// Reply to [`ClientMsg::DebugProjectStop`]: this many launches
+    /// stopped, each one's apps down and `.env` files restored.
+    DebugProjectStopped { launches: u32 },
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
 struct Len(usize);
+
+/// `OpenTab`'s targets in a `Debug`: a `debug-project:` target carries the
+/// client's environment (8.19.1: `PATH`, `UV_PROJECT_ENVIRONMENT`...), so
+/// it shows as its prefix and length; the others as they are.
+struct Targets<'a>(&'a [String]);
+
+impl std::fmt::Debug for Targets<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut l = f.debug_list();
+        for t in self.0 {
+            match t.strip_prefix("debug-project:") {
+                Some(rest) => l.entry(&format_args!("debug-project:{:?}", Len(rest.len()))),
+                None => l.entry(t),
+            };
+        }
+        l.finish()
+    }
+}
 
 impl std::fmt::Debug for Len {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -963,7 +997,7 @@ impl std::fmt::Debug for ClientMsg {
             ClientMsg::OpenTab { name, targets } => f
                 .debug_struct("OpenTab")
                 .field("name", name)
-                .field("targets", targets)
+                .field("targets", &Targets(targets))
                 .finish(),
             ClientMsg::OpenFiles { targets } => f
                 .debug_struct("OpenFiles")
@@ -1002,6 +1036,12 @@ impl std::fmt::Debug for ClientMsg {
             ClientMsg::DebugSetClose { set } => {
                 f.debug_struct("DebugSetClose").field("set", set).finish()
             }
+            ClientMsg::DebugProjectStop { profile, name, env } => f
+                .debug_struct("DebugProjectStop")
+                .field("profile", profile)
+                .field("name", name)
+                .field("env", env)
+                .finish(),
         }
     }
 }
@@ -1104,6 +1144,10 @@ impl std::fmt::Debug for ServerMsg {
                 .debug_struct("DebugSetHolders")
                 .field("detached", detached)
                 .field("attached", attached)
+                .finish(),
+            ServerMsg::DebugProjectStopped { launches } => f
+                .debug_struct("DebugProjectStopped")
+                .field("launches", launches)
                 .finish(),
         }
     }

@@ -17,7 +17,7 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -41,8 +41,14 @@ enum SessionInput {
     Client(ClientMsg),
     /// A new client bound to this session.
     Attached(TermCaps),
-    /// The current client went away; keep running, stop rendering.
+    /// The current client went away - its connection ended, or it moved
+    /// to another session; keep running, stop rendering.
     Detached,
+    /// No client can come back on its own (8.19.1): after `Detached`
+    /// when the connection ended (not a switch) and no client that
+    /// switched away from here is still connected, or when the last such
+    /// client disconnects. Acted on only while nobody is attached.
+    ClientGone,
     /// End the session for good (`kludge --end`). The loop exits, the
     /// `App` — tabs, buffers, debug session — is dropped, and an
     /// attached client is told to quit.
@@ -77,6 +83,9 @@ pub struct SessionHandle {
     /// The registry, for a reader handing its client to another session
     /// (`ClientMsg::Switch`). Weak: the registry holds this handle.
     registry: Weak<Registry>,
+    /// Client connections that switched away from this session and are
+    /// still connected: any of them can switch back (8.19.1).
+    away: Arc<AtomicUsize>,
 }
 
 impl SessionHandle {
@@ -115,17 +124,19 @@ impl SessionHandle {
     /// for a brand-new session and for a re-attach.
     pub fn attach_client(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps) {
         self.attached.store(true, Ordering::Relaxed);
-        self.bind(reader, writer, caps);
+        self.bind(reader, writer, caps, Vec::new());
     }
 
     /// [`SessionHandle::attach_client`] only when no client is attached
     /// (checked and claimed in one step); else the streams come back.
+    /// `left`: the sessions this client switched away from (8.19.1).
     #[allow(clippy::result_large_err)]
     pub fn try_attach_client(
         &self,
         reader: UnixStream,
         writer: UnixStream,
         caps: TermCaps,
+        left: Vec<SessionId>,
     ) -> Result<(), (UnixStream, UnixStream)> {
         if self
             .attached
@@ -134,11 +145,22 @@ impl SessionHandle {
         {
             return Err((reader, writer));
         }
-        self.bind(reader, writer, caps);
+        self.bind(reader, writer, caps, left);
         Ok(())
     }
 
-    fn bind(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps) {
+    /// A client that switched away from here is back on this session
+    /// (`gone: false`), or its connection ended (`gone: true`: when it was
+    /// the last such client and nobody is attached, no client can come
+    /// back - the session hears `ClientGone`).
+    fn away_ended(&self, gone: bool) {
+        let prev = drop_one(&self.away);
+        if gone && prev == 1 && !self.attached() {
+            let _ = self.input_tx.send(SessionInput::ClientGone);
+        }
+    }
+
+    fn bind(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps, left: Vec<SessionId>) {
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         let _ = self.input_tx.send(SessionInput::Attached(caps.clone()));
 
@@ -146,6 +168,7 @@ impl SessionHandle {
         let attached = self.attached.clone();
         let out = self.out.clone();
         let registry = self.registry.clone();
+        let away = self.away.clone();
         let id = self.id;
         std::thread::Builder::new()
             .name(format!("kludge-session-{}-reader", self.id))
@@ -157,15 +180,30 @@ impl SessionHandle {
                     match kludge_ipc::read_msg::<_, ClientMsg>(&mut reader) {
                         Ok(ClientMsg::Bye) | Ok(ClientMsg::Detach) => break,
                         Ok(ClientMsg::Switch(to)) => {
-                            match hand_over(&registry, id, to, reader, &out, &caps) {
+                            // Counted before the hand-over: the client may
+                            // be gone from `to` before this line runs again.
+                            away.fetch_add(1, Ordering::AcqRel);
+                            let next = left_after_switch(&left, id, to);
+                            match hand_over(&registry, id, to, reader, &out, &caps, next) {
                                 // The client is the other session's now;
-                                // this one carries on detached.
+                                // this one carries on detached - a switch,
+                                // so the client may come back: no
+                                // `ClientGone`.
                                 Ok(()) => {
-                                    attached.store(false, Ordering::Relaxed);
+                                    // Queued before the session shows as
+                                    // free, so a switch back's `Attached`
+                                    // always follows it.
                                     let _ = tx.send(SessionInput::Detached);
+                                    attached.store(false, Ordering::Release);
+                                    if left.contains(&to)
+                                        && let Some(h) = registry.upgrade().and_then(|r| r.get(to))
+                                    {
+                                        h.away_ended(false);
+                                    }
                                     return;
                                 }
                                 Err((back, reason)) => {
+                                    drop_one(&away);
                                     reader = back;
                                     let _ = tx.send(SessionInput::SwitchRefused(reason));
                                 }
@@ -186,19 +224,53 @@ impl SessionHandle {
                         Err(_) => break,
                     }
                 }
-                attached.store(false, Ordering::Relaxed);
+                // The writer cleared and `Detached` queued before the
+                // session shows as free: a client attaching next keeps its
+                // writer, and its `Attached` follows.
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = tx.send(SessionInput::Detached);
+                attached.store(false, Ordering::Release);
+                // The connection ended. Nothing comes back here unless a
+                // client that switched away is still connected.
+                if away.load(Ordering::Acquire) == 0 {
+                    let _ = tx.send(SessionInput::ClientGone);
+                }
+                // ... and the sessions this client left can no longer
+                // see it come back.
+                if let Some(reg) = registry.upgrade() {
+                    for s in left {
+                        if let Some(h) = reg.get(s) {
+                            h.away_ended(true);
+                        }
+                    }
+                }
             })
             .ok();
     }
+}
+
+/// Take one from a count, never below zero; the count before.
+fn drop_one(n: &AtomicUsize) -> usize {
+    n.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
+        .unwrap_or(0)
+}
+
+/// The sessions a client has switched away from after it moves from
+/// `from` to `to`: `from` joins, `to` leaves (it is the client's now).
+fn left_after_switch(left: &[SessionId], from: SessionId, to: SessionId) -> Vec<SessionId> {
+    let mut next: Vec<SessionId> = left.iter().copied().filter(|&s| s != to).collect();
+    if !next.contains(&from) {
+        next.push(from);
+    }
+    next
 }
 
 /// `ClientMsg::Switch(to)` read by session `from`'s reader: give this
 /// client (`reader` and the write half in `out`) to session `to`, exactly
 /// as `--attach` binds one - `Attached { session_id }`, then the target's
 /// full repaint. Refused (the reader back, and why) when `to` is gone,
-/// is `from`, or has a client already.
+/// is `from`, or has a client already. `left`: the sessions the client
+/// will have switched away from, for its reader there.
 fn hand_over(
     registry: &Weak<Registry>,
     from: SessionId,
@@ -206,6 +278,7 @@ fn hand_over(
     reader: UnixStream,
     out: &Arc<Mutex<Option<UnixStream>>>,
     caps: &TermCaps,
+    left: Vec<SessionId>,
 ) -> Result<(), (UnixStream, String)> {
     let Some(target) = registry.upgrade().and_then(|r| r.get(to)) else {
         return Err((reader, format!("no session {to}")));
@@ -222,7 +295,7 @@ fn hand_over(
     if kludge_ipc::write_msg(&mut writer, &ServerMsg::Attached { session_id: to }).is_err() {
         return Err((reader, "this client is gone".into()));
     }
-    match target.try_attach_client(reader, writer, caps.clone()) {
+    match target.try_attach_client(reader, writer, caps.clone(), left) {
         Ok(()) => {
             eprintln!("kludge server: a client moved from session {from} to session {to}");
             Ok(())
@@ -265,6 +338,7 @@ pub fn spawn_session(
         active_tab: active_tab.clone(),
         buffers: buffers.clone(),
         registry: Arc::downgrade(&registry),
+        away: Arc::new(AtomicUsize::new(0)),
     });
 
     // Writer thread: drains rendered frames and writes them to
@@ -388,6 +462,7 @@ fn run_session(
         control,
         caps: last_caps,
         session_note: None,
+        client_gone: false,
     };
     app.run(&mut fe)?;
     Ok(app.exit_code())
@@ -460,6 +535,9 @@ struct WireFrontend {
     caps: TermCaps,
     /// A refused switch, for the switcher.
     session_note: Option<String>,
+    /// `SessionInput::ClientGone` came while nobody was attached; taken
+    /// by `take_client_gone`.
+    client_gone: bool,
 }
 
 impl WireFrontend {
@@ -477,6 +555,8 @@ impl WireFrontend {
             }
             SessionInput::Attached(caps) => {
                 self.attached.store(true, Ordering::Relaxed);
+                // A client is here: nothing is orphaned.
+                self.client_gone = false;
                 self.caps = caps.clone();
                 eprintln!(
                     "kludge server: session {} glyph widths: {}",
@@ -495,6 +575,14 @@ impl WireFrontend {
             }
             SessionInput::Detached => {
                 self.attached.store(false, Ordering::Relaxed);
+                None
+            }
+            // A client may have attached since it was sent (`attached` is
+            // set by the attach path before its `Attached` arrives).
+            SessionInput::ClientGone => {
+                if !self.attached.load(Ordering::Acquire) {
+                    self.client_gone = true;
+                }
                 None
             }
             SessionInput::End => {
@@ -549,7 +637,8 @@ impl WireFrontend {
                 | ClientMsg::DebugSetEnded { .. }
                 | ClientMsg::DebugSetRelaunch { .. }
                 | ClientMsg::DebugSetClose { .. }
-                | ClientMsg::DebugSetJoin { .. },
+                | ClientMsg::DebugSetJoin { .. }
+                | ClientMsg::DebugProjectStop { .. },
             ) => None,
         }
     }
@@ -707,6 +796,10 @@ impl Frontend for WireFrontend {
         std::mem::take(&mut self.redraw_pending)
     }
 
+    fn take_client_gone(&mut self) -> bool {
+        std::mem::take(&mut self.client_gone)
+    }
+
     fn take_open_tab(&mut self) -> Option<(String, Vec<String>)> {
         self.open_tab.take()
     }
@@ -793,5 +886,31 @@ impl Frontend for WireFrontend {
     fn leave(&mut self) -> io::Result<()> {
         eprintln!("kludge server: session {} closed", self.id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client's trail of sessions it switched away from: the one it
+    /// leaves joins, the one it lands on drops out, nothing twice.
+    #[test]
+    fn the_sessions_left_follow_each_switch() {
+        let a_to_b = left_after_switch(&[], 1, 2);
+        assert_eq!(a_to_b, vec![1]);
+        let b_to_c = left_after_switch(&a_to_b, 2, 3);
+        assert_eq!(b_to_c, vec![1, 2]);
+        let c_to_a = left_after_switch(&b_to_c, 3, 1);
+        assert_eq!(c_to_a, vec![2, 3]);
+        assert_eq!(left_after_switch(&c_to_a, 1, 2), vec![3, 1]);
+    }
+
+    #[test]
+    fn drop_one_never_goes_below_zero() {
+        let n = AtomicUsize::new(1);
+        assert_eq!(drop_one(&n), 1);
+        assert_eq!(drop_one(&n), 0);
+        assert_eq!(n.load(Ordering::Acquire), 0);
     }
 }

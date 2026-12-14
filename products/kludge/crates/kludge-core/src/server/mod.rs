@@ -18,6 +18,8 @@
 
 mod accept_backoff;
 #[cfg(test)]
+mod debug_project_stop_tests;
+#[cfg(test)]
 mod debug_set_ended_tests;
 pub mod session;
 #[cfg(test)]
@@ -252,11 +254,56 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
             debug_set_close(&services.debug_sets, registry, &set, SET_APPEARS)
         }
         ClientMsg::DebugSetJoin { set } => debug_set_holders(&services.debug_sets, registry, &set),
+        ClientMsg::DebugProjectStop { profile, name, env } => debug_project_stop(
+            &services.debug_sets,
+            &kludge_tab_editor::debug_set::LaunchTarget { profile, name, env },
+            LAUNCH_APPEARS,
+            STOP_WAIT,
+        ),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded / DebugSetRelaunch / DebugSetClose / DebugSetJoin)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd / DebugSetEnded / DebugSetRelaunch / DebugSetClose / DebugSetJoin / DebugProjectStop)"
                     .into(),
         },
+    }
+}
+
+/// How long `DebugProjectStop` waits for the launch to appear: the
+/// launcher may ask right after `kludge debug --project` returned to it,
+/// before the new session's Editor has started Issei.
+const LAUNCH_APPEARS: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long `DebugProjectStop` waits for Issei's `down` (a SIGTERM per
+/// app group, its grace, then SIGKILL).
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the server's end waits for its launches' `down`, after the
+/// sessions' own (bounded) wait.
+const SHUTDOWN_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `ClientMsg::DebugProjectStop` (8.19.1): `kludge debug --project <slug>
+/// [--env e] --stop`. Every live launch of `target` this server started -
+/// a session's, one `<leader> d l` left on the board, one with no
+/// debugger yet - gets its one SIGTERM; the reply waits for each one's
+/// `down`. A session showing it sees `down` as after `<leader> d q`. The
+/// log names the target and the count.
+fn debug_project_stop(
+    board: &kludge_tab_editor::DebugSetBoard,
+    target: &kludge_tab_editor::debug_set::LaunchTarget,
+    appear: std::time::Duration,
+    wait: std::time::Duration,
+) -> ServerMsg {
+    match board.stop_launches(target, appear, wait) {
+        Ok(n) => {
+            eprintln!(
+                "kludge server: debug {}: stopped {n} launch(es) - apps down",
+                target.label()
+            );
+            ServerMsg::DebugProjectStopped {
+                launches: u32::try_from(n).unwrap_or(u32::MAX),
+            }
+        }
+        Err(reason) => ServerMsg::Refused { reason },
     }
 }
 
@@ -1480,6 +1527,20 @@ pub fn serve() -> color_eyre::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while registry.len() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Every `issei launch` this server started - a session's still
+    // stopping, one `<leader> d l` left running - stops before the server
+    // goes: Issei puts the `.env` files back on its clean stop (8.19.1).
+    let (n, all) = services.debug_sets.stop_every_launch(SHUTDOWN_LAUNCH_WAIT);
+    if n > 0 {
+        eprintln!(
+            "kludge server: stopped {n} issei launch(es){}",
+            if all {
+                ""
+            } else {
+                " (some still stopping; issei finishes on its own)"
+            }
+        );
     }
 
     let _ = std::fs::remove_file(&sock_path);

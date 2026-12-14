@@ -49,6 +49,10 @@ pub(crate) const JOIN_USAGE: &str = "kludge debug --set <name> --join [--app <ap
 /// `kludge debug --project` / `--profile`'s usage (8.19).
 pub(crate) const PROJECT_USAGE: &str = "kludge debug (--project <slug> [--apps a,b] | --profile <name>) [--env <env>] [--debug-apps a,b] [--env-policy <policy>]";
 
+/// `kludge debug --project ... --stop`'s usage (8.19.1).
+pub(crate) const PROJECT_STOP_USAGE: &str =
+    "kludge debug (--project <slug> | --profile <name>) [--env <env>] --stop";
+
 /// The most of stdin `--reason -` reads; the reason itself is cut to
 /// `debug_set::REASON_MAX` after.
 const REASON_READ_MAX: u64 = 64 * 1024;
@@ -116,16 +120,62 @@ fn print_help() {
          \x20                           each one listens. --apps: which apps run (default: the\n\
          \x20                           enabled ones); --debug-apps: these under the debugger, the\n\
          \x20                           rest run (default: all). <leader> d q stops the apps,\n\
-         \x20                           <leader> d l leaves them running. Needs Issei 5.0.0+ on\n\
-         \x20                           PATH; without it, attach with --set --app instead."
+         \x20                           <leader> d l leaves them running; closing the pane (or\n\
+         \x20                           the client going away) stops them. Issei gets this\n\
+         \x20                           shell's PATH, UV_PROJECT_ENVIRONMENT, ISSEI_HOME and\n\
+         \x20                           KLUG_HOME. Needs Issei 5.0.0+ on PATH; without it,\n\
+         \x20                           attach with --set --app instead.\n\
+         kludge debug (--project <slug> | --profile <name>) [--env <env>] --stop\n\
+         \x20                           Stop that launch (every env of it without --env) from\n\
+         \x20                           anywhere, from the moment it starts: one SIGTERM to\n\
+         \x20                           issei, then wait for its down (apps stopped, .env files\n\
+         \x20                           restored). Exit 0 stopped, 1 nothing running for it (or\n\
+         \x20                           no server, or not down in 30 s), 2 usage, 3 the running\n\
+         \x20                           server is another version. Never starts a server."
     );
 }
 
 /// The `--project` forms' flags (also `--project=x`).
 fn is_project_flag(a: &str) -> bool {
-    PROJECT_FLAGS
-        .iter()
-        .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+    a == "--stop"
+        || PROJECT_FLAGS
+            .iter()
+            .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+}
+
+/// The two forms of `kludge debug --project` / `--profile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectCmd {
+    /// Launch and debug it in a new session (8.19).
+    Open(kludge_tab_editor::debug_launch::DebugProjectOpen),
+    /// `--stop` (8.19.1): stop the launch this server started for it.
+    Stop(kludge_tab_editor::debug_set::LaunchTarget),
+}
+
+/// `kludge debug --project ...` / `--profile ...` with or without
+/// `--stop` (pure).
+pub(crate) fn parse_project_cmd(args: &[String]) -> Result<ProjectCmd, String> {
+    let stops = args.iter().filter(|a| *a == "--stop").count();
+    if stops > 1 {
+        return Err("--stop given twice".into());
+    }
+    let rest: Vec<String> = args.iter().filter(|a| *a != "--stop").cloned().collect();
+    let open = parse_project(&rest)?;
+    if stops == 0 {
+        return Ok(ProjectCmd::Open(open));
+    }
+    if !open.apps.is_empty() || !open.debug_apps.is_empty() || open.env_policy.is_some() {
+        return Err(format!(
+            "--stop takes --project or --profile and --env only - {PROJECT_STOP_USAGE}"
+        ));
+    }
+    Ok(ProjectCmd::Stop(
+        kludge_tab_editor::debug_set::LaunchTarget {
+            profile: open.profile.is_some(),
+            name: open.name(),
+            env: open.env,
+        },
+    ))
 }
 
 const PROJECT_FLAGS: [&str; 6] = [
@@ -249,13 +299,17 @@ fn issei_checked() -> Result<PathBuf, String> {
 }
 
 fn run_project(args: &[String]) -> color_eyre::Result<()> {
-    let mut open = match parse_project(args) {
-        Ok(o) => o,
+    let mut open = match parse_project_cmd(args) {
+        Ok(ProjectCmd::Open(o)) => o,
+        Ok(ProjectCmd::Stop(target)) => return run_project_stop(&target),
         Err(why) => {
             eprintln!("kludge: debug: {why}");
             return crate::cli_out::exit(crate::cli_out::EXIT_USAGE);
         }
     };
+    // What Issei sees is what this shell has (8.19.1): the server starts
+    // it with its own environment otherwise.
+    open.client_env = kludge_tab_editor::debug_launch::ClientEnv::capture();
     match issei_checked() {
         Ok(p) => open.issei = Some(p.display().to_string()),
         Err(why) => {
@@ -269,6 +323,41 @@ fn run_project(args: &[String]) -> color_eyre::Result<()> {
         "editor".into(),
         vec![target],
     )))
+}
+
+/// `kludge debug --project <slug> [--env e] --stop` (8.19.1): the
+/// running server stops the launch it started for the target and waits
+/// for Issei's `down`. Exit 0 `debug project <slug>: stopped - every app
+/// down, .env files restored`, 1 nothing running for it / no server / not
+/// down in time, 3 a protocol mismatch. Never starts a server.
+fn run_project_stop(target: &kludge_tab_editor::debug_set::LaunchTarget) -> color_eyre::Result<()> {
+    if !crate::server::server_running() {
+        eprintln!(
+            "kludge: debug: nothing is running for {} (no kludge server)",
+            target.label()
+        );
+        return crate::cli_out::exit(crate::cli_out::EXIT_FAILED);
+    }
+    match crate::client::debug_project_stop(target.profile, &target.name, target.env.as_deref()) {
+        Ok(n) => {
+            println!("{}", stopped_line(target, n));
+            Ok(())
+        }
+        Err(e) => control_failed(&e),
+    }
+}
+
+/// `--stop`'s stdout line.
+fn stopped_line(target: &kludge_tab_editor::debug_set::LaunchTarget, n: u32) -> String {
+    let what = if n > 1 {
+        format!(" ({n} launches)")
+    } else {
+        String::new()
+    };
+    format!(
+        "debug {}: stopped{what} - every app down, .env files restored",
+        target.label()
+    )
 }
 
 /// `--set` / `--app` / `--entry` / `--ended` / `--reason` (also
@@ -929,6 +1018,68 @@ mod tests {
         assert!(super::is_project_flag("--project=x"));
         assert!(super::is_project_flag("--profile"));
         assert!(!super::is_project_flag("--set"));
+    }
+
+    /// 8.19.1: `--stop` (anywhere on the line) names the target - a
+    /// profile apart from a project of the same name, the env when given;
+    /// the launch flags and a second `--stop` are usage errors.
+    #[test]
+    fn stop_parses_its_target_and_refuses_launch_flags() {
+        use kludge_tab_editor::debug_set::LaunchTarget;
+        let stop = |v: &[&str]| super::parse_project_cmd(&s(v));
+        assert_eq!(
+            stop(&["--stop", "--project", "acme"]),
+            Ok(ProjectCmd::Stop(LaunchTarget {
+                profile: false,
+                name: "acme".into(),
+                env: None,
+            }))
+        );
+        assert_eq!(
+            stop(&["--profile", "acme", "--env=dit", "--stop"]),
+            Ok(ProjectCmd::Stop(LaunchTarget {
+                profile: true,
+                name: "acme".into(),
+                env: Some("dit".into()),
+            }))
+        );
+        assert!(matches!(
+            stop(&["--project", "acme"]),
+            Ok(ProjectCmd::Open(o)) if o.client_env.is_empty()
+        ));
+        for (bad, why) in [
+            (
+                vec!["--project", "a", "--apps", "x", "--stop"],
+                "--stop takes",
+            ),
+            (
+                vec!["--project", "a", "--debug-apps", "x", "--stop"],
+                "--stop takes",
+            ),
+            (
+                vec!["--project", "a", "--env-policy", "p", "--stop"],
+                "--stop takes",
+            ),
+            (
+                vec!["--project", "a", "--stop", "--stop"],
+                "--stop given twice",
+            ),
+            (vec!["--stop"], "--project or --profile is needed"),
+            (vec!["--project", "a", "--stop=1"], "unknown argument"),
+        ] {
+            let err = stop(&bad).unwrap_err();
+            assert!(err.contains(why), "{bad:?}: {err}");
+        }
+        assert!(super::is_project_flag("--stop"));
+        let t = LaunchTarget {
+            profile: false,
+            name: "acme".into(),
+            env: None,
+        };
+        assert_eq!(
+            super::stopped_line(&t, 1),
+            "debug project acme: stopped - every app down, .env files restored"
+        );
     }
 
     use super::*;

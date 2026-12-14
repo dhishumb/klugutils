@@ -83,6 +83,14 @@ pub trait Frontend {
         true
     }
 
+    /// True once after the client's connection ended (a pane closed, a
+    /// client killed or quit) - not a switch to another session - or after
+    /// a client that switched away from here disconnected while nobody is
+    /// on this session (8.19.1). Clears on read; an attach clears it too.
+    fn take_client_gone(&mut self) -> bool {
+        false
+    }
+
     /// True once when a full repaint is owed — after a client attaches
     /// or the terminal resized — so the shell draws even if nothing
     /// else changed. Clears on read.

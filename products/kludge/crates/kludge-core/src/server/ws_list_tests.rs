@@ -102,6 +102,13 @@ impl Live {
                 if let ServerMsg::Quit { code } = msg {
                     *q.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
                 }
+                // A full repaint follows (an attach, a switch landing, a
+                // resize): blank the mirror as the client does.
+                if let ServerMsg::Redraw = msg {
+                    for row in s.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+                        row.iter_mut().for_each(|c| *c = " ".to_string());
+                    }
+                }
                 if let ServerMsg::Frame { cells, .. } = msg {
                     let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
                     for (x, y, cell) in cells {

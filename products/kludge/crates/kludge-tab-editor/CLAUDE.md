@@ -1222,7 +1222,9 @@ alone; the row saved. `Close` goes through `debug_set_park`: every
 session dropped (so every socket closed), live links back to
 `Waiting`, `parked` set - `poll_debug_set` attaches nothing while
 parked (a `--relaunch` clears it). **A client leaving parks nothing
-(K5)**: `Tab::client_detached` only notes `no client attached; the
+(K5)** - a `kludge debug --project` launch is stopped when no client
+can come back (`Tab::client_gone`, 8.19.1, "Debug a project");
+`Tab::client_detached` only notes `no client attached; the
 debuggers stay attached until the app ends` in the trace. 8.15.0 first
 parked there, and debugpy's adapter exits on a `disconnect`, so nothing
 listened any more and a client back (`kludge --attach`, a pane on the
@@ -1370,7 +1372,45 @@ closing the tab or ending the session stops the apps. `<leader> d l`
 later open with the same key (`project:<slug>@<env>` /
 `profile:<name>@<env>`) takes it back (`take_launch`), replays its log
 from the start and attaches again. No board (standalone): refused, `d q`
-named. A kept launch dies with the server. `<leader> d k` pins the side
+named. `<leader> d k` pins the side
+column.
+
+**Closing stops the apps (8.19.1).** `Tab::client_gone` ->
+`debug_project_client_gone`: a project with a live launch (not after
+`<leader> d l`, which moved it to the board) gets its one SIGTERM, the
+status `debug <name>: its client went away - stopping the apps ...`;
+the session stays, detached, and polls on, so `down` lands and the
+header reads `[stopped]`. The shell calls `client_gone` when the
+client's connection ends (a closed pane, a killed or crashed client)
+with nobody on the session, and when a client that switched away from
+it ends with nobody on it (kludge-core "A detach is not a client
+gone"). A `Switch` to another session is only `client_detached`, which
+stops nothing: the client can switch back. Only `<leader> d l` keeps
+the apps through a client's end. `Tab::session_ending` (from `App::run`'s end: a quit,
+`--end`, `--set --close`, the server's stop) -> `debug_project_end`:
+the SIGTERM and up to `END_WAIT` (10 s) for `down` (`wait_down`).
+**The board knows every launch from its start** (`DebugSetBoard`
+`running: Vec<RunningLaunch>`, `track_launch` at the spawn, keyed by
+kind + name + env; `LaunchHandle` = a clone of the launch's
+`Arc<Mutex<LaunchLog>>`: `stop` (the one SIGTERM, shared with the
+session's `d q`), `is_down`, `exited`, `is_live`, `terms`).
+`stop_launches(LaunchTarget, appear, wait)` is `kludge debug --project
+<slug> [--env e] --stop`'s server side: waits up to `appear` for a live
+match, SIGTERMs each, waits for `down`, drops kept ones that ended;
+`Err` `nothing is running for project acme` / `... still stopping after
+N s` / `... issei ended (<how>) before writing down`.
+`stop_every_launch` is the server's end. A project and a profile of
+one name are two keys and two sets (`project_set_name`: a profile's is
+`profile-<name>`). Events files go under `set_events_base` when a test
+server sets it. **The client's environment** (`DebugProjectOpen::
+client_env`, `ClientEnv`: `CLIENT_ENV_KEYS` = `PATH`,
+`UV_PROJECT_ENVIRONMENT`, `ISSEI_HOME`, `KLUG_HOME`, captured by the
+CLI, an unset one carried as a removal) is applied to Issei's command
+before the session's child env, so the profile's `[env]` still wins;
+its `Debug` names keys only. If Kludge is killed outright, Issei's own
+parent watch (getppid every 500 ms) stops the apps and restores the
+`.env` files; the events file left behind is swept at the next start.
+`<leader> d k` pins the side
 column; `<leader> w N` brings app N to the front (a set app) or shows
 its output.
 
@@ -1388,7 +1428,15 @@ with `stopping` + `down`, the in-process `DapFake`s):
 `detach_without_a_server_is_refused`, `the_layout_at_three_widths`
 (200 / 120 / 80 columns), `the_picker_lists_issei_projects_and_starts_one`,
 `a_refused_launch_brings_the_issei_tab_forward`,
-`a_failed_service_teardown_keeps_its_status_through_down`, and the
+`a_failed_service_teardown_keeps_its_status_through_down`, 8.19.1's
+`the_last_client_going_sends_one_sigterm_and_down_lands`,
+`an_explicit_detach_then_the_client_going_sends_none`,
+`stop_from_outside_before_debug_ready`,
+`stop_from_outside_with_no_debuggable_app`,
+`a_project_and_a_profile_of_one_name_are_kept_apart`,
+`the_client_env_reaches_issei_and_the_profile_goes_on_top`,
+`the_sessions_end_stops_the_apps_and_waits_for_down`, the ignored
+`live_issei_the_client_going_stops_the_apps_and_restores_the_env`, and the
 ignored live pair `live_issei_launch_shows_the_startup_line_and_stops`
 (attach after the start-up lines, a stop in `tick`, `<leader> d q` ->
 `down`, Issei exit 0, the events file gone, no app pid alive, `.env`

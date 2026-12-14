@@ -2503,12 +2503,35 @@ impl Tab for EditorTab {
     /// frees the program's port is its end (`terminated` / `exited`,
     /// `--ended`), `--close` and the session's end, all of which a
     /// detached session still processes; this only notes the detach.
+    ///
+    /// A project this tab launched keeps running too: a switch to another
+    /// session comes here, and the client can switch back.
+    /// [`Tab::client_gone`] is where it stops.
     fn client_detached(&mut self) {
         if self.debug_set.is_some()
             && let Some(t) = self.dap_trace()
         {
             t.log_note("no client attached; the debuggers stay attached until the app ends");
         }
+    }
+
+    /// A project this tab launched (`kludge debug --project`, 8.19.1):
+    /// its client's connection ended with nobody on the session, so its
+    /// apps stop - the launch was this view's, and nothing on screen would
+    /// show them. Only `<leader> d l` leaves them running (it hands the
+    /// launch to the server first, so nothing is left here to stop).
+    fn client_gone(&mut self) {
+        if self.debug_project_client_gone()
+            && let Some(t) = self.dap_trace()
+        {
+            t.log_note("no client left; stopping the apps (issei launch)");
+        }
+    }
+
+    /// The session ends: a launched project's apps stop, waited for up to
+    /// [`debug_project::END_WAIT`] (8.19.1).
+    fn session_ending(&mut self) {
+        self.debug_project_end(debug_project::END_WAIT);
     }
 
     /// Live: the leader, line numbers, fold gutter and the reading-aid

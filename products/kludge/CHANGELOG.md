@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.19.1] — 2026-12-14
+
+### Fixed
+
+- **Closing the pane stops the apps.** A `kludge debug --project` session whose last client goes away (the pane or the Ply tab closed, the client killed or crashed) now sends Issei its one SIGTERM, and Issei stops the apps and puts the `.env` files back. Before, the session, Issei and the apps kept running with their ports taken and nothing on screen. Only `<leader> d l` leaves the apps running. Moving the terminal to another session with the switcher does not stop them: the apps run on and the debug is there when you switch back. If that terminal then closes while no other terminal is on the debug session, the apps stop then. The session itself stays, detached, showing the apps stopped.
+- **Ending the session or the server waits for `down`.** A quit, `kludge --end`, `--set ... --close` and `kludge server stop` / `restart` now stop the session's launch and wait up to 10 s for Issei's `down`. A launch left running with `<leader> d l` is stopped when the server stops. Before, a server stop could exit first and leave the apps running. If Kludge is killed and cannot run any code, Issei notices its parent is gone and stops the apps itself.
+- **Issei gets the pane's environment.** Through the server, Issei used to start with the server's environment, so `UV_PROJECT_ENVIRONMENT` given to `kludge debug --project` was lost. The client now sends `PATH`, `UV_PROJECT_ENVIRONMENT`, `ISSEI_HOME` and `KLUG_HOME` from its own environment, and Issei starts with them. A variable unset in the pane is unset for Issei too. The profile's `[env]` part still goes on top. The values are never logged.
+- A project and a profile with the same name no longer share a debug set: the profile's set is `profile-<name>`.
+
+### Added
+
+- **`kludge debug (--project <slug> | --profile <name>) [--env <env>] --stop`** stops a launch from outside, from the moment it starts, also before any debugger attaches and for a launch with no debuggable app. It sends Issei its SIGTERM, waits for `down` and prints `debug project <slug>: stopped - every app down, .env files restored`. Without `--env` it stops every env of that project or profile. Exit 0 when every launch wrote `down`; 1 when nothing is running for it, no server runs, or it did not end within 30 s; 2 for a usage error; 3 when the running server is another version. It never starts a server (protocol 28).
+
 ## [8.19.0] — 2026-12-14
 
 ### Added

@@ -1298,6 +1298,14 @@ impl App {
         due
     }
 
+    /// The client's connection ended with nobody on this session (8.19.1;
+    /// never a switch away): every built tab hears [`Tab::client_gone`].
+    pub(crate) fn client_gone(&mut self) {
+        for tab in self.built_mut() {
+            tab.client_gone();
+        }
+    }
+
     /// Drop what a detached session can rebuild: every tab's render
     /// caches (`Tab::shed_caches`) and the search modal with its preview
     /// cache. The image `Picker` stays — it is a capability snapshot of a
@@ -1785,6 +1793,11 @@ impl App {
         let mut last_draw = Instant::now();
         while !self.quit && !fe.finished() {
             self.tick_attach(fe.attached(), Instant::now());
+            // 8.19.1: no client can come back on its own (its connection
+            // ended, not a switch away): after `client_detached` above.
+            if fe.take_client_gone() && !fe.attached() {
+                self.client_gone();
+            }
             if let Some(term) = self.terminal.as_mut() {
                 let (output, exited) = term.pump();
                 if output {
@@ -1875,6 +1888,12 @@ impl App {
             if self.service_session_switch(fe) {
                 last_change = std::time::Instant::now();
             }
+        }
+        // What the session started that must not outlive it (the
+        // editor's `issei launch`: apps stopped, `.env` restored) ends
+        // first, waited for boundedly (8.19.1).
+        for tab in self.built_mut() {
+            tab.session_ending();
         }
         // Last-mile session checkpoint. Done after the loop exits so
         // any in-flight tab actions on the final tick have settled.

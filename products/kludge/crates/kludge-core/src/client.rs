@@ -345,6 +345,21 @@ pub fn debug_set_close(set: &str) -> color_eyre::Result<Vec<u32>> {
     }
 }
 
+/// Stop the `issei launch` of a project (or, `profile`, a profile) this
+/// server started (8.19.1, `kludge debug --project <slug> [--env e]
+/// --stop`): the number stopped, each one's apps down and `.env` files
+/// restored. Connects only, never starts a server.
+pub fn debug_project_stop(profile: bool, name: &str, env: Option<&str>) -> color_eyre::Result<u32> {
+    match control(ClientMsg::DebugProjectStop {
+        profile,
+        name: name.to_string(),
+        env: env.map(str::to_string),
+    })? {
+        ServerMsg::DebugProjectStopped { launches } => Ok(launches),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// The sessions holding debug set `set` (8.15, `kludge debug --set <s>
 /// --join`): `(detached, attached)`. Connects only, never starts a
 /// server.
@@ -828,6 +843,7 @@ fn paint_loop(
                 | ServerMsg::DebugSetRelaunched { .. }
                 | ServerMsg::DebugSetClosed { .. }
                 | ServerMsg::DebugSetHolders { .. }
+                | ServerMsg::DebugProjectStopped { .. }
                 | ServerMsg::NoteAdded { .. } => {}
             }
             if !more_waiting(reader) {

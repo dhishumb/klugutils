@@ -108,7 +108,7 @@ impl ProjectSession {
     fn new(open: DebugProjectOpen, launch: IsseiLaunch) -> Self {
         Self {
             key: open.key(),
-            set_name: set_name(&open.name()),
+            set_name: project_set_name(&open),
             open,
             launch: Some(launch),
             seen: 0,
@@ -173,6 +173,23 @@ pub(crate) fn set_name(name: &str) -> String {
         })
         .collect();
     if s.is_empty() { "project".into() } else { s }
+}
+
+/// How long a session's end waits for Issei's `down` (8.19.1): its
+/// teardown is a SIGTERM per app group, a grace, then SIGKILL. Past it the
+/// session ends anyway; Issei finishes on its own (it also stops when its
+/// parent goes).
+pub(crate) const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The debug set a launch opens (8.19.1): a project's is [`set_name`] of
+/// its slug, Pluck's spelling; a profile's is `profile-<name>`, so a
+/// project and a profile of the same name never share a set (its
+/// workspaces, its remembered row, `--set <s> --close`).
+pub(crate) fn project_set_name(open: &DebugProjectOpen) -> String {
+    match &open.profile {
+        Some(p) => format!("profile-{}", set_name(p)),
+        None => set_name(&open.name()),
+    }
 }
 
 /// An app's name in the debug set: Issei's id lowercased, anything but
@@ -352,7 +369,14 @@ impl EditorTab {
         let (launch, adopted) = match kept {
             Some(l) if !lock_log(&l).down() && lock_log(&l).exited.is_none() => (l, true),
             _ => match self.debug_project_spawn(&open) {
-                Ok(l) => (l, false),
+                Ok(l) => {
+                    // On the server's list from now on: `--stop` and the
+                    // server's end reach it before any debugger attaches.
+                    if let Some(b) = self.debug_board.as_ref() {
+                        b.track_launch(&open, l.handle());
+                    }
+                    (l, false)
+                }
                 Err(e) => {
                     self.set_status(format!("debug {name}: {e}"), StatusKind::Error);
                     return;
@@ -380,7 +404,11 @@ impl EditorTab {
                 "issei is not on PATH - install Issei 5.0.0 or newer (or attach to running apps: kludge debug --set <name> --app <app>=<root>:<port>:<adapter>)",
             )?,
         };
-        let dir = crate::debug_launch::events_dir(self.project_events_base.as_deref())?;
+        let base = self
+            .project_events_base
+            .clone()
+            .or_else(|| self.debug_board.as_ref().and_then(|b| b.events_base()));
+        let dir = crate::debug_launch::events_dir(base.as_deref())?;
         IsseiLaunch::start(&program, open, &dir, &self.ctx.cwd_buf(), &env)
     }
 
@@ -918,6 +946,55 @@ impl EditorTab {
             ),
             StatusKind::Info,
         );
+    }
+
+    /// The session's last client went away (8.19.1: a pane or tab closed,
+    /// the client killed or crashed, the terminal gone, a switch to
+    /// another session) - anything but `<leader> d l`, which hands the
+    /// launch to the server first. The apps stop as `<leader> d q` stops
+    /// them (one SIGTERM); a detached session still polls, so `down`
+    /// lands. True when the SIGTERM went now.
+    pub(crate) fn debug_project_client_gone(&mut self) -> bool {
+        let Some(p) = self.project.as_mut() else {
+            return false;
+        };
+        let Some(l) = p.launch.as_ref() else {
+            return false;
+        };
+        if p.down || !l.handle().is_live() {
+            return false;
+        }
+        let sent = l.stop();
+        p.stopping = true;
+        let name = p.open.name();
+        self.set_status(
+            format!(
+                "debug {name}: its client went away - stopping the apps (issei restores the .env files); <leader> d l leaves them running"
+            ),
+            StatusKind::Info,
+        );
+        sent
+    }
+
+    /// The session ends (a quit, `--end`, `--set <s> --close`, the
+    /// server's end; 8.19.1): the apps stop and the end waits for `down`,
+    /// at most `wait`, so the `.env` files are back before the session is
+    /// gone. A launch `<leader> d l` left on the board is not this
+    /// session's.
+    pub(crate) fn debug_project_end(&mut self, wait: std::time::Duration) {
+        let Some(h) = self
+            .project
+            .as_ref()
+            .and_then(|p| p.launch.as_ref())
+            .map(IsseiLaunch::handle)
+        else {
+            return;
+        };
+        if !h.is_live() {
+            return;
+        }
+        h.stop();
+        crate::debug_launch::wait_down(&[h], wait);
     }
 
     /// `<leader> d k`: the side column stays (or hides again while

@@ -631,7 +631,7 @@ fn tab_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
 /// the names are Issei's, never looked up here).
 fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
     let project_flags = || {
-        ["--env", "--apps", "--debug-apps", "--env-policy"]
+        ["--env", "--apps", "--debug-apps", "--env-policy", "--stop"]
             .map(String::from)
             .to_vec()
     };
@@ -1145,7 +1145,7 @@ mod tests {
         assert_eq!(candidates(&n, false, &w("debug ")), first);
         assert_eq!(
             candidates(&n, false, &w("debug --project acme ")),
-            ["--env", "--apps", "--debug-apps", "--env-policy"]
+            ["--env", "--apps", "--debug-apps", "--env-policy", "--stop"]
         );
         assert!(candidates(&n, false, &w("debug --project acme --env ")).is_empty());
         assert_eq!(candidates(&n, false, &w("debug --set demo --ended ")), ["api"]);

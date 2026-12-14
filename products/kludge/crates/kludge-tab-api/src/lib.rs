@@ -617,11 +617,29 @@ pub trait Tab {
     /// cursors, open files, closed folds) must stay. Default: no-op.
     fn shed_caches(&mut self) {}
 
-    /// The session's last client went away (its terminal or pane
-    /// closed; the session stays, detached). A client may come back
-    /// (`--attach`), so keep what a returning client needs (a debug
-    /// set keeps its connections). Default: no-op.
+    /// The session's client left: its terminal or pane closed, or it
+    /// moved to another session with the switcher (the session stays,
+    /// detached). A client may come back (`--attach`, a switch back), so
+    /// keep what a returning client needs (a debug set keeps its
+    /// connections). Default: no-op.
     fn client_detached(&mut self) {}
+
+    /// No client can come back on its own (8.19.1): the connection of the
+    /// client that last showed this session ended - a pane closed, a
+    /// client killed, crashed or quit - and none is attached. Also called
+    /// when a client that moved away with the switcher disconnects later
+    /// while nobody is on this session. Follows [`Tab::client_detached`]; a
+    /// switch away alone never calls it. Stop what would be orphaned (the
+    /// editor's `issei launch`). Default: no-op.
+    fn client_gone(&mut self) {}
+
+    /// The session is ending (a quit, `--end`, the server's end; not a
+    /// panic): stop what the session started that must not outlive it,
+    /// and wait - boundedly - for it to be gone (the editor's `issei
+    /// launch`: its apps stopped and `.env` files restored). Called on
+    /// every built tab before [`Tab::checkpoint`] (8.19.1). Default:
+    /// no-op.
+    fn session_ending(&mut self) {}
 
     /// A client attached again after [`Tab::client_detached`]; called
     /// on every built tab, before the one in front hears `activated`.

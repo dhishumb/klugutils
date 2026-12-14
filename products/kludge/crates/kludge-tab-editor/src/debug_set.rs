@@ -423,6 +423,55 @@ pub struct DebugSetBoard {
     /// a later open of the same project takes its launch back. Dropped
     /// with the server (Issei then stops the apps).
     kept: KeptLaunches,
+    /// Every `issei launch` this server started (8.19.1), from the moment
+    /// it starts: `kludge debug --project <slug> --stop` and the server's
+    /// end find them here, shown, kept or never attached. Ended ones are
+    /// dropped as the list is read.
+    running: std::sync::Mutex<Vec<RunningLaunch>>,
+    /// Where the launches' events files go instead of the run dir (a
+    /// test server's scratch dir); `None`: `<run dir>/debug`.
+    events_base: std::sync::Mutex<Option<std::path::PathBuf>>,
+}
+
+/// One launch on [`DebugSetBoard`]'s list: what it launched and its
+/// handle.
+#[derive(Debug, Clone)]
+struct RunningLaunch {
+    /// `profile` or `project`.
+    kind: &'static str,
+    name: String,
+    env: Option<String>,
+    handle: crate::debug_launch::LaunchHandle,
+}
+
+/// What `kludge debug --project <slug> [--env e] --stop` names: the kind
+/// keeps a project and a profile of the same name apart; no env matches
+/// every env of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchTarget {
+    /// A profile (`--profile`), else a project (`--project`).
+    pub profile: bool,
+    pub name: String,
+    pub env: Option<String>,
+}
+
+impl LaunchTarget {
+    fn kind(&self) -> &'static str {
+        if self.profile { "profile" } else { "project" }
+    }
+
+    /// `project acme` / `profile web (env dit)`: how the CLI and the log
+    /// name it.
+    pub fn label(&self) -> String {
+        match &self.env {
+            Some(e) => format!("{} {} (env {e})", self.kind(), self.name),
+            None => format!("{} {}", self.kind(), self.name),
+        }
+    }
+
+    fn matches(&self, r: &RunningLaunch) -> bool {
+        r.kind == self.kind() && r.name == self.name && (self.env.is_none() || self.env == r.env)
+    }
 }
 
 /// The board's detached launches (`IsseiLaunch` has no `Debug`).
@@ -588,6 +637,136 @@ impl DebugSetBoard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(key)
+    }
+
+    /// Put this server's launches' events files under `base/debug` (tests:
+    /// a scratch dir, never the user's run dir).
+    pub fn set_events_base(&self, base: std::path::PathBuf) {
+        *self.events_base.lock().unwrap_or_else(|e| e.into_inner()) = Some(base);
+    }
+
+    /// [`DebugSetBoard::set_events_base`]'s dir, if set.
+    pub(crate) fn events_base(&self) -> Option<std::path::PathBuf> {
+        self.events_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn running_lock(&self) -> std::sync::MutexGuard<'_, Vec<RunningLaunch>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Put a launch on the server's list as it starts (8.19.1).
+    pub(crate) fn track_launch(
+        &self,
+        open: &crate::debug_launch::DebugProjectOpen,
+        handle: crate::debug_launch::LaunchHandle,
+    ) {
+        let kind = if open.profile.is_some() {
+            "profile"
+        } else {
+            "project"
+        };
+        let mut r = self.running_lock();
+        r.retain(|l| l.handle.is_live());
+        r.push(RunningLaunch {
+            kind,
+            name: open.name(),
+            env: open.env.clone(),
+            handle,
+        });
+    }
+
+    /// The live launches `target` names.
+    pub fn live_launches(&self, target: &LaunchTarget) -> Vec<crate::debug_launch::LaunchHandle> {
+        let mut r = self.running_lock();
+        r.retain(|l| l.handle.is_live());
+        r.iter()
+            .filter(|l| target.matches(l))
+            .map(|l| l.handle.clone())
+            .collect()
+    }
+
+    /// Kept launches that ended are dropped (their `Drop` sends nothing).
+    fn prune_kept(&self) {
+        let ended: Vec<crate::debug_launch::IsseiLaunch> = {
+            let mut m = self.kept.0.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = m
+                .iter()
+                .filter(|(_, l)| !l.handle().is_live())
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.iter().filter_map(|k| m.remove(k)).collect()
+        };
+        drop(ended);
+    }
+
+    /// `kludge debug --project <slug> [--env e] --stop` (8.19.1): wait up
+    /// to `appear` for a live launch of `target` (the launcher may ask
+    /// right after starting it), send each its one SIGTERM (none twice:
+    /// one already stopping is only waited for), then wait up to `wait`
+    /// for each to write `down`. `Ok(n)`: n launches stopped, every app
+    /// down and its `.env` restored. `Err(line)`: nothing running for it,
+    /// or Issei ended without `down`, or it is still stopping.
+    pub fn stop_launches(
+        &self,
+        target: &LaunchTarget,
+        appear: Duration,
+        wait: Duration,
+    ) -> Result<usize, String> {
+        let deadline = std::time::Instant::now() + appear;
+        let launches = loop {
+            let l = self.live_launches(target);
+            if !l.is_empty() || std::time::Instant::now() >= deadline {
+                break l;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if launches.is_empty() {
+            return Err(format!("nothing is running for {}", target.label()));
+        }
+        for l in &launches {
+            l.stop();
+        }
+        let all = crate::debug_launch::wait_down(&launches, wait);
+        self.prune_kept();
+        if !all {
+            return Err(format!(
+                "{}: still stopping after {} s (issei has its SIGTERM)",
+                target.label(),
+                wait.as_secs()
+            ));
+        }
+        if let Some(how) = launches
+            .iter()
+            .find(|l| !l.is_down())
+            .map(|l| l.exited().unwrap_or_default())
+        {
+            return Err(format!(
+                "{}: issei ended ({how}) before writing down - issei restore puts back any .env file it left",
+                target.label()
+            ));
+        }
+        Ok(launches.len())
+    }
+
+    /// The server's end (8.19.1): every live launch gets its SIGTERM, then
+    /// up to `wait` for each to end. How many were running, and whether
+    /// every one ended in time (Issei finishes its teardown on its own
+    /// either way: it stops when its parent goes).
+    pub fn stop_every_launch(&self, wait: Duration) -> (usize, bool) {
+        let launches: Vec<_> = {
+            let mut r = self.running_lock();
+            r.retain(|l| l.handle.is_live());
+            r.iter().map(|l| l.handle.clone()).collect()
+        };
+        for l in &launches {
+            l.stop();
+        }
+        let all = crate::debug_launch::wait_down(&launches, wait);
+        self.prune_kept();
+        (launches.len(), all)
     }
 }
 

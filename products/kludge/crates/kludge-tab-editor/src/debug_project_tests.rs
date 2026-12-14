@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 /// list --json` (`[]`) and `launch ... --events <file>`: `events.jsonl`
 /// appended to the events file, then each `more` file as it appears; on
 /// SIGTERM a line in `terms`, `stopping`, `down`, exit 0. Its argv goes
-/// to `argv`.
+/// to `argv`, the variables the env tests look at to `env`.
 const FAKE_ISSEI: &str = r#"#!/bin/sh
 D="$(dirname "$0")"
 case "$1" in
@@ -25,6 +25,11 @@ case "$1" in
   profile) echo '[]'; exit 0 ;;
 esac
 echo "$*" > "$D/argv"
+{
+  echo "PATH=$PATH"
+  echo "UV_PROJECT_ENVIRONMENT=${UV_PROJECT_ENVIRONMENT-<unset>}"
+  echo "PROFILE_X=${PROFILE_X-<unset>}"
+} > "$D/env"
 ev=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--events" ]; then ev="$2"; fi
@@ -626,6 +631,298 @@ fn detach_without_a_server_is_refused() {
     stop_and_wait(&mut fx);
 }
 
+/// Open `open` (its `issei` set to the fake) with the events file under
+/// the test's dir.
+fn open_with(fx: &mut Fx, script: &Path, mut open: DebugProjectOpen) {
+    fx.tab.project_events_base = Some(fx.dir.join("run"));
+    open.issei = Some(script.display().to_string());
+    let target = format!(
+        "{}{}",
+        kludge_tab_api::TARGET_DEBUG_PROJECT,
+        serde_json::to_string(&open).unwrap()
+    );
+    fx.tab.open_target(&target);
+    assert!(fx.tab.project.is_some(), "{}", status(&fx.tab));
+}
+
+/// The running launch's handle (the server's view of it).
+fn handle_of(tab: &EditorTab) -> crate::debug_launch::LaunchHandle {
+    tab.project
+        .as_ref()
+        .unwrap()
+        .launch
+        .as_ref()
+        .unwrap()
+        .handle()
+}
+
+fn target(profile: bool, name: &str) -> debug_set::LaunchTarget {
+    debug_set::LaunchTarget {
+        profile,
+        name: name.into(),
+        env: None,
+    }
+}
+
+const STOP_APPEARS: Duration = Duration::from_secs(5);
+const STOP_DOWN: Duration = Duration::from_secs(60);
+
+/// 8.19.1, gap 1: the last client going away (a pane closed, the client
+/// killed) stops the apps - one SIGTERM - and the detached session sees
+/// `down`; a second detach, or the session's end, sends nothing more. A
+/// detach alone (a switch to another session) stops nothing.
+#[test]
+fn the_last_client_going_sends_one_sigterm_and_down_lands() {
+    let mut fx = fixture("proj-gone");
+    let dir = fx.dir.clone();
+    fx.tab
+        .set_debug_board(Arc::new(debug_set::DebugSetBoard::default()));
+    let script = fake_issei(&dir, &[planned(&[("api", true)]), out("api", "up")]);
+    open_project(&mut fx, &script);
+    wait(&mut fx.tab, "the line", |t| output(t).contains("up"));
+    let h = handle_of(&fx.tab);
+
+    // A switch away: detached, the apps run on; the client comes back.
+    fx.tab.client_detached();
+    assert_eq!(h.terms(), 0, "a switch away signals nothing");
+    assert!(h.is_live());
+    fx.tab.client_attached();
+
+    fx.tab.client_detached();
+    fx.tab.client_gone();
+    assert_eq!(h.terms(), 1, "one SIGTERM at once");
+    assert!(
+        status(&fx.tab).contains("its client went away - stopping the apps"),
+        "{}",
+        status(&fx.tab)
+    );
+    // Detached, the session still polls: `down` lands.
+    wait(&mut fx.tab, "down", |t| t.project.as_ref().unwrap().down);
+    assert!(
+        project_header(&fx.tab).contains("[stopped]"),
+        "{}",
+        project_header(&fx.tab)
+    );
+    fx.tab.client_attached();
+    fx.tab.client_detached();
+    fx.tab.client_gone();
+    fx.tab.session_ending();
+    assert_eq!(h.terms(), 1);
+    assert_eq!(terms(&dir), 1, "the fake got exactly one");
+}
+
+/// `<leader> d l` is the one way to leave the apps running: the client
+/// going after it sends nothing; the launch is still reachable from
+/// outside (`--stop`), which stops it on the board.
+#[test]
+fn an_explicit_detach_then_the_client_going_sends_none() {
+    let mut fx = fixture("proj-gone-detach");
+    let dir = fx.dir.clone();
+    let board = Arc::new(debug_set::DebugSetBoard::default());
+    fx.tab.set_debug_board(board.clone());
+    let script = fake_issei(&dir, &[planned(&[("api", true)]), out("api", "up")]);
+    open_project(&mut fx, &script);
+    wait(&mut fx.tab, "the line", |t| output(t).contains("up"));
+    let h = handle_of(&fx.tab);
+
+    feed(&mut fx.tab, " dl");
+    assert!(fx.tab.project.is_none());
+    fx.tab.client_detached();
+    fx.tab.client_gone();
+    fx.tab.session_ending();
+    assert_eq!(h.terms(), 0, "a detach and a client gone signal nothing");
+    assert!(h.is_live());
+    assert!(board.holds_launch("project:acme@"));
+
+    assert_eq!(
+        board.stop_launches(&target(false, "acme"), STOP_APPEARS, STOP_DOWN),
+        Ok(1)
+    );
+    assert!(h.is_down());
+    assert_eq!(h.terms(), 1);
+    assert!(
+        !board.holds_launch("project:acme@"),
+        "the ended launch left the board"
+    );
+    wait(&mut fx.tab, "the fake reaped", |_| h.exited().is_some());
+    assert_eq!(terms(&dir), 1);
+}
+
+/// 8.19.1, gap 2: a launch is on the server's list from its start, so it
+/// stops from outside before any `debug_ready` - and the session showing
+/// it sees `down` as after `<leader> d q`. Nothing left: `Err`.
+#[test]
+fn stop_from_outside_before_debug_ready() {
+    let mut fx = fixture("proj-stop-early");
+    let dir = fx.dir.clone();
+    let board = Arc::new(debug_set::DebugSetBoard::default());
+    fx.tab.set_debug_board(board.clone());
+    let script = fake_issei(&dir, &[planned(&[("api", true)]), out("api", "booting")]);
+    open_project(&mut fx, &script);
+    wait(&mut fx.tab, "the line", |t| output(t).contains("booting"));
+    assert!(fx.tab.debug_set.is_none(), "no debugger yet");
+
+    assert_eq!(
+        board.stop_launches(&target(false, "acme"), STOP_APPEARS, STOP_DOWN),
+        Ok(1)
+    );
+    wait(&mut fx.tab, "down", |t| t.project.as_ref().unwrap().down);
+    assert!(
+        status(&fx.tab).contains("apps stopped"),
+        "{}",
+        status(&fx.tab)
+    );
+    assert_eq!(terms(&dir), 1);
+    assert_eq!(
+        board.stop_launches(&target(false, "acme"), Duration::ZERO, STOP_DOWN),
+        Err("nothing is running for project acme".into())
+    );
+}
+
+/// A launch with no debuggable app (every app `run`) never opens a debug
+/// set; `--stop` reaches it all the same.
+#[test]
+fn stop_from_outside_with_no_debuggable_app() {
+    let mut fx = fixture("proj-stop-nodebug");
+    let dir = fx.dir.clone();
+    let board = Arc::new(debug_set::DebugSetBoard::default());
+    fx.tab.set_debug_board(board.clone());
+    let script = fake_issei(&dir, &[planned(&[("web", false)]), out("web", "serving")]);
+    open_project(&mut fx, &script);
+    wait(&mut fx.tab, "the line", |t| output(t).contains("serving"));
+    assert_eq!(
+        board.stop_launches(&target(false, "acme"), STOP_APPEARS, STOP_DOWN),
+        Ok(1)
+    );
+    wait(&mut fx.tab, "down", |t| t.project.as_ref().unwrap().down);
+    assert!(fx.tab.debug_set.is_none());
+    assert_eq!(terms(&dir), 1);
+}
+
+/// A project and a profile of one name: two keys, two debug sets
+/// (`acme`, `profile-acme`), and `--stop` of one leaves the other
+/// running. The server's end stops what is left.
+#[test]
+fn a_project_and_a_profile_of_one_name_are_kept_apart() {
+    let board = Arc::new(debug_set::DebugSetBoard::default());
+    let mut a = fixture("proj-clash-a");
+    let mut b = fixture("proj-clash-b");
+    a.tab.set_debug_board(board.clone());
+    b.tab.set_debug_board(board.clone());
+    let sa = fake_issei(&a.dir, &[planned(&[("api", true)]), out("api", "a up")]);
+    let sb = fake_issei(&b.dir, &[planned(&[("api", true)]), out("api", "b up")]);
+    open_with(
+        &mut a,
+        &sa,
+        DebugProjectOpen {
+            project: Some("acme".into()),
+            ..Default::default()
+        },
+    );
+    open_with(
+        &mut b,
+        &sb,
+        DebugProjectOpen {
+            profile: Some("acme".into()),
+            ..Default::default()
+        },
+    );
+    wait(&mut a.tab, "a's line", |t| output(t).contains("a up"));
+    wait(&mut b.tab, "b's line", |t| output(t).contains("b up"));
+    let (pa, pb) = (
+        a.tab.project.as_ref().unwrap(),
+        b.tab.project.as_ref().unwrap(),
+    );
+    assert_eq!(
+        (pa.key.as_str(), pb.key.as_str()),
+        ("project:acme@", "profile:acme@")
+    );
+    assert_eq!(
+        (pa.set_name.as_str(), pb.set_name.as_str()),
+        ("acme", "profile-acme")
+    );
+    let (ha, hb) = (handle_of(&a.tab), handle_of(&b.tab));
+
+    assert_eq!(
+        board.stop_launches(&target(true, "acme"), STOP_APPEARS, STOP_DOWN),
+        Ok(1)
+    );
+    assert!(hb.is_down());
+    assert!(ha.is_live(), "the project of the same name runs on");
+    assert_eq!(ha.terms(), 0);
+    // An env that is not the launch's matches nothing.
+    let other_env = debug_set::LaunchTarget {
+        env: Some("dit".into()),
+        ..target(false, "acme")
+    };
+    assert_eq!(
+        board.stop_launches(&other_env, Duration::ZERO, STOP_DOWN),
+        Err("nothing is running for project acme (env dit)".into())
+    );
+    assert_eq!(board.stop_every_launch(STOP_DOWN), (1, true));
+    assert!(ha.is_down());
+    wait(&mut a.tab, "a down", |t| t.project.as_ref().unwrap().down);
+    wait(&mut b.tab, "b down", |t| t.project.as_ref().unwrap().down);
+    assert_eq!((terms(&a.dir), terms(&b.dir)), (1, 1));
+}
+
+/// 8.19.1, gap 3: the client's variables reach Issei over the server's
+/// environment; the session's profile `[env]` part still goes on top.
+#[test]
+fn the_client_env_reaches_issei_and_the_profile_goes_on_top() {
+    let mut fx = fixture("proj-env");
+    let dir = fx.dir.clone();
+    let script = fake_issei(&dir, &[planned(&[("api", true)])]);
+    let path = format!("{}:/usr/bin:/bin", dir.join("client-bin").display());
+    fx.tab
+        .ctx
+        .set_child_env(vec![("PROFILE_X".into(), "from-profile".into())]);
+    open_with(
+        &mut fx,
+        &script,
+        DebugProjectOpen {
+            project: Some("acme".into()),
+            client_env: crate::debug_launch::ClientEnv(vec![
+                ("PATH".into(), Some(path.clone())),
+                (
+                    "UV_PROJECT_ENVIRONMENT".into(),
+                    Some("/venvs/from-client".into()),
+                ),
+            ]),
+            ..Default::default()
+        },
+    );
+    let env_file = dir.join("issei").join("env");
+    wait(&mut fx.tab, "the fake's env", |_| {
+        fs::read_to_string(&env_file).is_ok_and(|t| t.lines().count() == 3)
+    });
+    let env = fs::read_to_string(&env_file).unwrap();
+    assert!(env.contains(&format!("PATH={path}\n")), "{env}");
+    assert!(
+        env.contains("UV_PROJECT_ENVIRONMENT=/venvs/from-client\n"),
+        "{env}"
+    );
+    assert!(env.contains("PROFILE_X=from-profile\n"), "{env}");
+    stop_and_wait(&mut fx);
+}
+
+/// The session's end (a quit, `--end`, `--close`, the server's end) stops
+/// the apps and returns once `down` is read.
+#[test]
+fn the_sessions_end_stops_the_apps_and_waits_for_down() {
+    let mut fx = fixture("proj-end");
+    let dir = fx.dir.clone();
+    let script = fake_issei(&dir, &[planned(&[("api", true)]), out("api", "up")]);
+    open_project(&mut fx, &script);
+    wait(&mut fx.tab, "the line", |t| output(t).contains("up"));
+    let h = handle_of(&fx.tab);
+    fx.tab.session_ending();
+    assert!(h.is_down(), "session_ending returns after down");
+    assert_eq!(h.terms(), 1);
+    wait(&mut fx.tab, "the fake reaped", |_| h.exited().is_some());
+    assert_eq!(terms(&dir), 1);
+}
+
 /// The layout at 200, 120 and 80 columns: the bottom panel spans the
 /// whole width at a third of the body; the side column is hidden while
 /// everything runs, shown at a stop, and stays when pinned.
@@ -1113,6 +1410,57 @@ fn live_issei_launch_shows_the_startup_line_and_stops() {
         "{}",
         project_header(&fx.tab)
     );
+    let issei = fx.tab.project.as_ref().unwrap().issei_text();
+    assert!(issei.contains("stopping (SIGTERM)"), "{issei}");
+    assert!(issei.contains("teardown: stopped"), "{issei}");
+}
+
+/// Live, ignored by default (8.19.1): the client goes away (a pane closed,
+/// the client killed) - `Tab::client_detached` then `client_gone` with the
+/// apps running and the debugger attached. One SIGTERM, Issei tears down:
+/// exit 0, no app process left, the `.env` the user's again, the events
+/// file gone.
+#[test]
+#[ignore]
+fn live_issei_the_client_going_stops_the_apps_and_restores_the_env() {
+    let mut fx = fixture("proj-live-gone");
+    let dir = fx.dir.clone();
+    let Some(live) = live_setup(&dir, &[("api", LIVE_API, 18820)]) else {
+        return;
+    };
+    fx.tab
+        .set_debug_board(Arc::new(debug_set::DebugSetBoard::default()));
+    live_open(&mut fx, &live);
+    let events = fx
+        .tab
+        .project
+        .as_ref()
+        .unwrap()
+        .launch
+        .as_ref()
+        .unwrap()
+        .events
+        .clone();
+    wait(&mut fx.tab, "attached", |t| {
+        t.debug_set
+            .as_ref()
+            .is_some_and(|s| s.apps.first().is_some_and(|a| a.link == Link::Attached))
+    });
+    let pids = live_pids(&fx.tab);
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    // While it runs the .env is Issei's, not the user's.
+    let during = fs::read_to_string(live.proj.join("api").join(".env")).unwrap();
+    eprintln!(
+        "api/.env while running differs from the user's: {}",
+        during != LIVE_ENV_FILE
+    );
+
+    fx.tab.client_detached();
+    fx.tab.client_gone();
+    let h = handle_of(&fx.tab);
+    assert_eq!(h.terms(), 1);
+    wait(&mut fx.tab, "down", |t| t.project.as_ref().unwrap().down);
+    live_check_down(&mut fx, &live, "exit 0", (&["api"], &pids), &events);
     let issei = fx.tab.project.as_ref().unwrap().issei_text();
     assert!(issei.contains("stopping (SIGTERM)"), "{issei}");
     assert!(issei.contains("teardown: stopped"), "{issei}");
