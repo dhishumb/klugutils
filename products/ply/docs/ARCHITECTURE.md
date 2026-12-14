@@ -355,9 +355,16 @@ Marks clear when a focused window shows the pane (attach, focus, any
 decides how it shows (`ply-gui` `notify::deliver`): in front, a toast
 it draws itself (`toast.rs`, laid out in cells by `render.rs`
 `compose_toasts`, one of the holes grid text is cut around); in the
-background, the desktop banner and a toast waiting for focus. A toast
-goes on Esc, a click, its pane coming on screen in a focused window, or
-its mark clearing; plyd sends notices while either kind is on
+background, the desktop banner and a toast waiting for focus. The
+window checks plyd's "not looking" against its own view: a notice about
+any pane of the tab it shows while it has the keyboard (behind a zoom,
+a stack or a hidden float too, which plyd's per-pane rule counts as
+unseen; or crossing a tab switch on the wire) is dropped, and so is a
+waiting one whose tab is on screen when focus returns. A toast goes on
+Esc (the newest only), a click, its tab coming on screen in the focused
+window, or its mark clearing (another focused window showed it, or the
+pane is gone) — never by being pushed out by newer ones (up to 16 kept,
+the newest three drawn); plyd sends notices while either kind is on
 (`Notify::notices`).
 
 Programs that report nothing (Claude Code between turns, a REPL, a TUI)

@@ -861,26 +861,31 @@ in front of you never gets one.
   at most once every 30 seconds per pane. A bell or a program's
   notification goes up whatever it took ("build wants attention", with
   the program's own text), at most once every 10 seconds per pane. It
-  goes up whichever tab or session you are on, and with several Ply
-  windows open, one shows it (the one with the keyboard); with none
-  open there is only the mark.
+  goes up whichever other tab or session you are on, and with several
+  Ply windows open, one shows it (the one with the keyboard); with none
+  open there is only the mark. Nothing about the tab you are on goes
+  up, not even about a pane of it hidden behind a zoom or in a stack.
 - **Toasts.** With Ply's window in front, the notice is a toast Ply
   draws itself, top right over the panes: its three lines in the
   theme's colours, the title red for a failure and yellow for a
-  program that wants you, and `Esc dismiss` under the stack. Up to
-  three stack, newest on top; a newer notice from a pane replaces its
-  toast. A toast stays until you press **Esc** (every toast goes in
-  one press, and that Esc never reaches the pane: Claude Code, say,
-  won't be interrupted by it), go to its pane, or click it, which goes
-  to its pane. Esc keeps its usual meaning in Ply's own modes and
-  overlays (copy mode, help, the palette, a question, a pending ⌘p /
-  ⌘g group); with no toast up it goes to the pane as ever.
-  `toast = 8` makes them go after 8 seconds instead; `toast = "off"`
-  draws none. A window narrower than 30 columns or shorter than 6
-  rows draws none.
+  program that wants you, and `Esc dismiss` under the stack. The
+  newest three show, newest on top, and the line under them counts
+  the rest ("+2 more · Esc dismiss"); a newer notice from a pane
+  replaces its toast. A toast stays until you press **Esc** (one
+  press takes the newest, and that Esc never reaches the pane: Claude
+  Code, say, won't be interrupted by it), go to its tab, or click it,
+  which goes to its pane; clicking the `Esc dismiss` line takes them
+  all. Going to other tabs, leaving Ply and coming back, more notices,
+  or the program getting busy again don't take one down. Esc keeps its
+  usual meaning in Ply's own modes and overlays (copy mode, help, the
+  palette, a question, a pending ⌘p / ⌘g group); with no toast up it
+  goes to the pane as ever. `toast = 8` makes them go after 8 seconds
+  instead; `toast = "off"` draws none. A window narrower than 30
+  columns or shorter than 6 rows draws none.
 - **Desktop banners.** With Ply's window in the background, the notice
   is a desktop banner instead, and waits as a toast for when you come
-  back (timed toasts count their seconds from then). On macOS the
+  back (timed toasts count their seconds from then); if you come back
+  to its tab, it was seen and doesn't show. On macOS the
   banners are Plyterm's own: the first one asks for permission, and
   they are switched in System Settings › Notifications › Plyterm (a
   window started outside Plyterm.app, or refused permission, falls
@@ -917,8 +922,8 @@ Where they come from:
 ```toml
 [notify]
 enabled = true       # marks, toasts and banners; `notify off` in the palette
-toast = "stay"       # a notice stays in the window until Esc; a number is
-                     # seconds (toast = 8); "off" for none
+toast = "stay"       # a notice stays in the window until Esc or you visit
+                     # its tab; a number is seconds (toast = 8); "off": none
 min_seconds = 10     # a finished command is reported from this long
 quiet_seconds = 5    # busy, then this long silent: finished (0: off)
 desktop = true       # a banner while Ply is in the background

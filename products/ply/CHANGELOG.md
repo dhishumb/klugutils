@@ -6,6 +6,13 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.28.1] — 2026-12-14
+
+### Fixed
+
+- **A toast stays until you are done with it.** With Claude Code in several tabs, toasts went unread: a fourth notice pushed the oldest out, and one Esc — pressed often in Claude Code and vim — took every toast down at once. Now every toast is kept (one per pane) until Esc, a click on it, or a visit to its tab. One Esc takes the newest toast only; the newest three show and the line under them counts the rest ("+2 more · Esc dismiss"), and a click on that line still takes them all. Going to other tabs, leaving Ply and coming back, more notices, or the program getting busy again (a "went quiet" toast says the pane needed you then; work resuming doesn't mean you saw it) leave it up.
+- **No toast about the tab you are on.** plyd holds back a notice for a pane a focused window has on screen, but pane by pane: a pane of the tab you were on behind a zoom, in a stack or in a hidden float counted as unseen, and its toast named the tab in front of you; a notice crossing a tab switch on the wire did the same. The window now drops any notice about a pane of the tab it shows while it has the keyboard, drops one that waited while Ply was in the background if you come back to its tab, and arriving on a tab takes all of that tab's toasts, not just those of the panes on screen.
+
 ## [3.28.0] — 2026-12-11
 
 ### Added

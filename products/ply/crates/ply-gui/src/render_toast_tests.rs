@@ -146,6 +146,49 @@ fn a_window_too_small_shows_none() {
     assert!(compose_toasts(&toasts, 80, 24, 70).is_none());
 }
 
+/// Every toast is kept now, so the card draws the newest three and
+/// counts the rest on the hint line; a grid too short for three counts
+/// the ones it couldn't fit too. Where the count makes the hint too wide
+/// for the room, the plain hint.
+#[test]
+fn more_than_three_draws_three_and_counts_the_rest() {
+    let mut toasts = three();
+    toasts.insert(
+        0,
+        view(
+            9,
+            "build finished",
+            "work · build · pane 1",
+            "ran 3s",
+            Tone::Done,
+        ),
+    );
+    toasts.push(view(
+        2,
+        "web finished",
+        "work · web · pane 1",
+        "ran 9s",
+        Tone::Done,
+    ));
+    let st = compose_toasts(&toasts, 80, 24, 0).unwrap();
+    let panes: Vec<u64> = st.boxes.iter().map(|(p, _, _)| p.0).collect();
+    assert_eq!(panes, [9, 7, 5], "the newest three");
+    assert_eq!(st.rect.h, 3 * 3 + 1);
+    let lines = st.lines();
+    assert_eq!(lines[9].trim_start(), "+2 more · Esc dismiss");
+    // Room for one: four more.
+    let st = compose_toasts(&toasts, 80, 6, 0).unwrap();
+    assert_eq!(st.boxes.len(), 1);
+    assert_eq!(st.lines()[3].trim_start(), "+4 more · Esc dismiss");
+    // Three or fewer: the plain hint, as before.
+    let st = compose_toasts(&three(), 80, 24, 0).unwrap();
+    assert_eq!(st.lines()[9].trim_start(), TOAST_HINT);
+    // A card too narrow for the count (beside a wide sidebar): plain.
+    let st = compose_toasts(&toasts, 80, 24, 64).unwrap();
+    assert!(st.rect.w < 23, "{:?}", st.rect);
+    assert_eq!(st.lines()[9].trim_start(), TOAST_HINT);
+}
+
 #[test]
 fn long_lines_are_cut_with_an_ellipsis() {
     let long = "x".repeat(100);

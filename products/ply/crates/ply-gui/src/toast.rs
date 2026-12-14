@@ -3,12 +3,27 @@
 //! banner proved unreliable on the user's Mac (permission allowed, and
 //! still nothing showed); a toast is Ply's own and always shows.
 //!
-//! A toast stays until Esc, a click on it (which goes to its pane), a
-//! visit to its pane, or three newer ones push it out; `[notify] toast =
-//! <seconds>` also takes it down after that long. One per pane: a newer
-//! notice from a pane replaces its toast. A notice that arrives while
-//! Plyterm is in the background waits, and shows (its seconds counted)
-//! once the window has the keyboard again (`focus_in`).
+//! A toast stays until the user is done with it: Esc (one press, the
+//! newest toast), a click on it (which goes to its pane), a click on the
+//! hint line (all of them), or arriving on its pane's tab, by any means,
+//! in the window that has the keyboard. Nothing else takes it down — not
+//! a newer notice from another pane, not going to other tabs, not the
+//! window losing and regaining the keyboard, not the program printing
+//! again (a "went quiet" toast says the pane needed you then; work
+//! resuming doesn't mean anyone looked). The one exception is the
+//! daemon's mark going: another focused window showed the pane, or the
+//! pane is gone. 3.27 let a fourth toast push out the oldest and one Esc
+//! clear the lot, and with Claude Code in several tabs, where Esc is
+//! pressed often, notices went unread. Now every one is kept (one per
+//! pane, up to `MAX_KEPT`); the newest `MAX_SHOWN` are drawn and the hint
+//! line counts the rest. `[notify] toast = <seconds>` also takes one
+//! down after that long. A newer notice from a pane replaces its toast.
+//!
+//! A notice that arrives while Plyterm is in the background waits, and
+//! shows (its seconds counted) once the window has the keyboard again —
+//! unless the window is back on its tab, where it is dropped: the user is
+//! looking at it (`back_in_front`). With the window in front, a notice
+//! about the tab it shows is not toasted at all (`notify::deliver`).
 //!
 //! Nothing here ticks. A timed toast gives the event loop one deadline
 //! (`due`) and `Stay` gives none, so a window with toasts up, or none,
@@ -26,9 +41,12 @@ use ply_protocol::{Notice, NoticeKind, PaneId};
 
 use crate::notify::Text;
 
-/// Toasts up at once, waiting ones included; a fourth pushes out the
-/// oldest.
+/// Toasts drawn at once, newest first; the hint line under them counts
+/// the rest, which show as newer ones go.
 pub const MAX_SHOWN: usize = 3;
+/// Toasts kept, waiting ones included: one per pane, so only a window
+/// told about this many panes, none of them visited, loses its oldest.
+pub const MAX_KEPT: usize = 16;
 /// Notices `last notice` can walk back through.
 pub const MAX_RECENT: usize = 10;
 /// `last notice` pressed again within this long goes one further back;
@@ -117,7 +135,7 @@ impl Toasts {
             return false;
         }
         self.toasts.retain(|t| t.pane != n.pane);
-        while self.toasts.len() >= MAX_SHOWN {
+        while self.toasts.len() >= MAX_KEPT {
             self.toasts.remove(0);
         }
         self.toasts.push(Toast {
@@ -135,9 +153,22 @@ impl Toasts {
         focused
     }
 
-    /// The window is in front again: what waited shows, its seconds
+    /// The window has the keyboard again, showing the tab whose panes
+    /// `on_tab` names: that tab's toasts go, waiting or not (the user is
+    /// looking at it); what waited for other tabs shows, its seconds
     /// counted from now. Returns whether the screen changed.
-    pub fn focus_in(&mut self, mode: ToastMode, now: Instant) -> bool {
+    pub fn back_in_front(
+        &mut self,
+        mode: ToastMode,
+        on_tab: impl Fn(PaneId) -> bool,
+        now: Instant,
+    ) -> bool {
+        let gone = self.seen(on_tab);
+        self.focus_in(mode, now) | gone
+    }
+
+    /// What waited shows, its seconds counted from now.
+    fn focus_in(&mut self, mode: ToastMode, now: Instant) -> bool {
         let mut changed = false;
         for t in &mut self.toasts {
             if t.state == State::Waiting {
@@ -173,8 +204,10 @@ impl Toasts {
             .min()
     }
 
-    /// The user is looking at these panes now: their toasts have done
-    /// their job. Returns whether any went.
+    /// The user is looking at these panes now (their tab is the one the
+    /// window with the keyboard shows, or another window showed them):
+    /// their toasts have done their job, waiting ones too. Returns
+    /// whether any went.
     pub fn seen(&mut self, looking_at: impl Fn(PaneId) -> bool) -> bool {
         let before = self.toasts.len();
         self.toasts.retain(|t| !looking_at(t.pane));
@@ -187,7 +220,22 @@ impl Toasts {
         self.seen(|p| p == pane)
     }
 
-    /// Esc: every toast on screen goes. Returns whether any did.
+    /// Esc: the newest toast on screen goes, and the one before it is on
+    /// top. One press, one toast: Esc is pressed often in Claude Code and
+    /// vim, and a press meant for the pane must not clear every notice
+    /// unread. Returns whether one did.
+    pub fn dismiss_newest(&mut self) -> bool {
+        match self.toasts.iter().rposition(Toast::showing) {
+            Some(i) => {
+                self.toasts.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A click on the hint line: every toast on screen goes. Returns
+    /// whether any did.
     pub fn dismiss_all(&mut self) -> bool {
         let before = self.toasts.len();
         self.toasts.retain(|t| !t.showing());
@@ -230,9 +278,9 @@ impl Toasts {
 
 /// Is a plain Esc the toasts' to take: only when the window shows one
 /// and nothing of Ply's own would take the key first (a mode or overlay,
-/// a pending key group, a binding for Esc). Then it dismisses them and
-/// never reaches the pane: that pane may be Claude Code, where Esc stops
-/// the work.
+/// a pending key group, a binding for Esc). Then it dismisses the newest
+/// and never reaches the pane: that pane may be Claude Code, where Esc
+/// stops the work.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EscContext {
     /// The key is Esc with no modifiers.
@@ -343,8 +391,11 @@ mod tests {
         assert_eq!(t.due(), None, "empty again: no wake-up");
     }
 
+    /// One per pane, the newer replacing the older; a fourth pane pushes
+    /// nothing out (3.27 dropped the oldest, unread): every one is kept
+    /// up to `MAX_KEPT`, and only past that does the oldest go.
     #[test]
-    fn a_newer_notice_from_a_pane_replaces_its_toast_and_three_is_the_most() {
+    fn a_newer_notice_from_a_pane_replaces_its_toast_and_none_is_pushed_out() {
         let mut t = Toasts::new();
         let now = Instant::now();
         for p in [1, 2, 3] {
@@ -355,9 +406,16 @@ mod tests {
         t.push(&done(1, 1), ToastMode::Stay, true, now);
         assert_eq!(panes(&t), [1, 3, 2]);
         assert_eq!(t.shown().next().unwrap().tone, Tone::Failed);
-        // A fourth pane pushes out the oldest.
+        // A fourth pane, a fifth: all kept.
         t.push(&done(4, 0), ToastMode::Stay, true, now);
-        assert_eq!(panes(&t), [4, 1, 3]);
+        t.push(&done(5, 0), ToastMode::Stay, true, now);
+        assert_eq!(panes(&t), [5, 4, 1, 3, 2]);
+        // Only a window told of more panes than `MAX_KEPT` loses one.
+        for p in 100..100 + MAX_KEPT as u64 {
+            t.push(&done(p, 0), ToastMode::Stay, true, now);
+        }
+        assert_eq!(t.shown().count(), MAX_KEPT);
+        assert_eq!(panes(&t).last(), Some(&100));
     }
 
     #[test]
@@ -374,9 +432,106 @@ mod tests {
         assert!(!t.dismiss(PaneId(3)));
         assert_eq!(panes(&t), [1]);
         t.push(&done(5, 0), ToastMode::Stay, true, now);
-        assert!(t.dismiss_all(), "Esc takes every one");
+        assert!(t.dismiss_newest(), "Esc takes the newest");
+        assert_eq!(panes(&t), [1]);
+        t.push(&done(6, 0), ToastMode::Stay, true, now);
+        assert!(t.dismiss_all(), "the hint line clicked takes every one");
         assert!(!t.showing());
         assert!(!t.dismiss_all());
+        assert!(!t.dismiss_newest());
+    }
+
+    /// One Esc, one toast: the newest, so the one under it is on top
+    /// for the next press. A waiting toast is no Esc's (no keys reach a
+    /// window in the background, and the next one shown is not it).
+    #[test]
+    fn one_esc_takes_one_toast_the_newest() {
+        let mut t = Toasts::new();
+        let now = Instant::now();
+        t.push(&done(9, 0), ToastMode::Stay, false, now);
+        for p in [1, 2, 3, 4] {
+            t.push(&done(p, 0), ToastMode::Stay, true, now);
+        }
+        assert_eq!(panes(&t), [4, 3, 2, 1]);
+        assert!(t.dismiss_newest());
+        assert_eq!(panes(&t), [3, 2, 1]);
+        assert!(t.dismiss_newest());
+        assert_eq!(panes(&t), [2, 1]);
+        assert!(t.dismiss_newest() && t.dismiss_newest());
+        assert!(!t.showing());
+        assert!(!t.dismiss_newest(), "only the waiting one is left");
+        assert!(t.back_in_front(ToastMode::Stay, |_| false, now));
+        assert_eq!(panes(&t), [9]);
+    }
+
+    /// The user's report: toasts went without being dismissed. A toast
+    /// stays through everything but Esc, a click, or arriving on its tab:
+    /// going to other tabs, the window losing and regaining the
+    /// keyboard, notices from other panes, and the source pane busy and
+    /// quiet again (a newer notice from it replaces its toast; output in
+    /// between never reaches `Toasts`, and plyd only drops a mark when a
+    /// focused window shows the pane or the pane is gone). The window
+    /// calls `seen` with the tab it shows after every layout, and
+    /// `back_in_front` on every focus-in; here they are called the same
+    /// way.
+    #[test]
+    fn a_toast_stays_until_dismissed_or_its_tab_is_visited() {
+        let mut t = Toasts::new();
+        let now = Instant::now();
+        let stay = ToastMode::Stay;
+        let tab = |panes: &'static [u64]| move |p: PaneId| panes.contains(&p.0);
+        // On tab A (pane 1); Claude Code in tabs B (5) and C (7, 8).
+        t.push(&done(5, 0), stay, true, now);
+        t.push(&done(7, 0), stay, true, now);
+        assert_eq!(panes(&t), [7, 5]);
+        // To tab D and back to A: neither is theirs.
+        assert!(!t.seen(tab(&[9])));
+        assert!(!t.seen(tab(&[1])));
+        // Plyterm in the background and in front again, still on A.
+        assert!(!t.back_in_front(stay, tab(&[1]), now + 60 * S));
+        assert_eq!(panes(&t), [7, 5]);
+        // Another pane's notice stacks; nothing is pushed out.
+        for p in [11, 12, 13] {
+            t.push(&done(p, 0), stay, true, now);
+        }
+        assert_eq!(panes(&t), [13, 12, 11, 7, 5]);
+        // Pane 5 busy again and quiet again: its toast is replaced.
+        let quiet = notice(
+            5,
+            NoticeKind::Quiet {
+                process: "claude".into(),
+                secs: 90,
+            },
+        );
+        t.push(&quiet, stay, true, now);
+        assert_eq!(panes(&t), [5, 13, 12, 11, 7]);
+        assert_eq!(t.shown().next().unwrap().text.title, "signals went quiet");
+        // Hours on: nothing timed it out.
+        assert!(!t.tick(now + 10 * 3600 * S));
+        // Arriving on tab C takes its toasts, pane 8's had there been
+        // one too: the tab, not only the pane in front.
+        assert!(t.seen(tab(&[7, 8])));
+        assert_eq!(panes(&t), [5, 13, 12, 11]);
+    }
+
+    /// In the background a notice waits. Back in front on its tab, the
+    /// user is looking at it: it goes, never shown. Back on another
+    /// tab, it shows; and arriving on its tab later takes it.
+    #[test]
+    fn a_notice_that_waited_for_the_tab_now_shown_is_dropped() {
+        let mut t = Toasts::new();
+        let now = Instant::now();
+        let stay = ToastMode::Stay;
+        t.push(&done(1, 0), stay, false, now);
+        t.push(&done(5, 0), stay, false, now);
+        assert!(!t.showing());
+        assert!(t.back_in_front(stay, |p| p == PaneId(1) || p == PaneId(2), now));
+        assert_eq!(panes(&t), [5], "pane 1's tab is on screen: dropped");
+        // A toast that was up for the tab is taken too.
+        t.push(&done(2, 0), stay, true, now);
+        assert!(t.back_in_front(stay, |p| p == PaneId(2), now));
+        assert_eq!(panes(&t), [5]);
+        assert!(!t.back_in_front(stay, |_| false, now), "nothing changed");
     }
 
     /// In the background a notice waits; it shows when the window is in
@@ -388,29 +543,34 @@ mod tests {
         let mut t = Toasts::new();
         let t0 = Instant::now();
         let mode = ToastMode::Seconds(8);
+        let elsewhere = |_: PaneId| false;
         assert!(!t.push(&done(1, 0), mode, false, t0), "nothing to draw");
         assert!(!t.showing());
         assert_eq!(t.due(), None, "no clock while it waits");
         assert!(!t.tick(t0 + 3600 * S));
         assert!(!t.dismiss_all());
+        assert!(!t.dismiss_newest());
         // Back an hour later: up for 8 s from then.
         let back = t0 + 3600 * S;
-        assert!(t.focus_in(mode, back));
+        assert!(t.back_in_front(mode, elsewhere, back));
         assert_eq!(panes(&t), [1]);
         assert_eq!(t.due(), Some(back + 8 * S));
-        assert!(!t.focus_in(mode, back), "nothing more waited");
+        assert!(
+            !t.back_in_front(mode, elsewhere, back),
+            "nothing more waited"
+        );
         assert!(t.tick(back + 8 * S));
-        // The queue is capped like the stack.
+        // The queue keeps every pane's, like the stack.
         for p in 1..=5 {
             t.push(&done(p, 0), ToastMode::Stay, false, t0);
         }
-        t.focus_in(ToastMode::Stay, back);
-        assert_eq!(panes(&t), [5, 4, 3]);
+        t.back_in_front(ToastMode::Stay, elsewhere, back);
+        assert_eq!(panes(&t), [5, 4, 3, 2, 1]);
         assert_eq!(t.due(), None);
         // `toast = "off"` takes waiting ones too.
         t.push(&done(6, 0), ToastMode::Stay, false, t0);
         assert!(t.clear());
-        assert!(!t.focus_in(ToastMode::Stay, back));
+        assert!(!t.back_in_front(ToastMode::Stay, elsewhere, back));
     }
 
     #[test]
@@ -500,9 +660,10 @@ mod tests {
         }
     }
 
-    /// The pane is sent no Esc for the press that took the toasts down,
-    /// and is sent the next one: the window's key path, with the gate
-    /// and the encoder it uses, against a recording pane.
+    /// The pane is sent no Esc for a press that took a toast down, one
+    /// press per toast, and is sent the next one once none is up: the
+    /// window's key path, with the gate and the encoder it uses, against
+    /// a recording pane.
     #[test]
     fn the_pane_gets_no_esc_for_a_dismissal_and_gets_the_next() {
         use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -517,7 +678,7 @@ mod tests {
                 ..esc()
             };
             if esc_dismisses(c) {
-                t.dismiss_all();
+                t.dismiss_newest();
                 return;
             }
             let bytes = crate::input_map::translate_logical(
@@ -530,7 +691,10 @@ mod tests {
         };
         press(&mut t, &mut pane);
         assert!(pane.is_empty(), "the dismissing Esc never reached the pane");
-        assert!(!t.showing(), "both toasts went in one press");
+        assert_eq!(panes(&t), [1], "one press, the newest toast");
+        press(&mut t, &mut pane);
+        assert!(pane.is_empty());
+        assert!(!t.showing());
         press(&mut t, &mut pane);
         assert_eq!(pane, b"\x1b", "the next Esc is the pane's");
     }

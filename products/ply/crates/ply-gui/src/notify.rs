@@ -231,15 +231,44 @@ pub enum Delivery {
     Nothing,
 }
 
-/// Where a notice goes: `focused` is whether this window has the
-/// keyboard (plyd sends to the focused window if there is one, so an
-/// unfocused receiver means Plyterm is in the background). The macOS
-/// banner proved unreliable (allowed, and still nothing showed), so a
-/// window in front draws the notice itself and asks nothing of macOS.
-pub fn deliver(focused: bool, cfg: &ply_config::Notify) -> Delivery {
-    if !cfg.enabled {
+/// Where the user is, as far as one notice is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Looking {
+    /// This window has the keyboard and shows the notice's tab.
+    AtItsTab,
+    /// This window has the keyboard and shows another tab.
+    Elsewhere,
+    /// This window is in the background (plyd sends to the focused
+    /// window if there is one, so Plyterm is).
+    Away,
+}
+
+impl Looking {
+    /// `focused`: this window has the keyboard; `on_tab`: the notice's
+    /// pane is one of the tab this window shows, on screen or not
+    /// (behind a zoom, a collapsed stack member, a hidden float).
+    pub fn of(focused: bool, on_tab: bool) -> Self {
+        match (focused, on_tab) {
+            (true, true) => Looking::AtItsTab,
+            (true, false) => Looking::Elsewhere,
+            (false, _) => Looking::Away,
+        }
+    }
+}
+
+/// Where a notice goes. The macOS banner proved unreliable (allowed, and
+/// still nothing showed), so a window in front draws the notice itself
+/// and asks nothing of macOS. A notice about the tab the user is looking
+/// at says nothing they can't see: nothing. plyd already holds back what
+/// a focused window has on screen, but only pane by pane (a pane behind
+/// a zoom counts as unseen), and its idea of focus and of the tab can be
+/// a moment behind the window's (a tab switch crossing the notice on the
+/// wire); the window is the last word on what it shows.
+pub fn deliver(looking: Looking, cfg: &ply_config::Notify) -> Delivery {
+    if !cfg.enabled || looking == Looking::AtItsTab {
         return Delivery::Nothing;
     }
+    let focused = looking == Looking::Elsewhere;
     let toasts = cfg.toast != ply_config::ToastMode::Off;
     match (focused, toasts, cfg.desktop) {
         (true, true, _) => Delivery::Toast,
@@ -921,41 +950,84 @@ mod tests {
     /// its own half; `enabled = false` turns off both.
     #[test]
     fn which_way_a_notice_is_shown() {
+        use Looking::{Away, Elsewhere};
         use ply_config::{Notify, ToastMode};
         let on = Notify::default();
-        assert_eq!(deliver(true, &on), Delivery::Toast);
-        assert_eq!(deliver(false, &on), Delivery::DesktopAndQueue);
+        assert_eq!(deliver(Elsewhere, &on), Delivery::Toast);
+        assert_eq!(deliver(Away, &on), Delivery::DesktopAndQueue);
         let timed = Notify {
             toast: ToastMode::Seconds(8),
             ..on.clone()
         };
-        assert_eq!(deliver(true, &timed), Delivery::Toast);
-        assert_eq!(deliver(false, &timed), Delivery::DesktopAndQueue);
+        assert_eq!(deliver(Elsewhere, &timed), Delivery::Toast);
+        assert_eq!(deliver(Away, &timed), Delivery::DesktopAndQueue);
         let no_toast = Notify {
             toast: ToastMode::Off,
             ..on.clone()
         };
-        assert_eq!(deliver(true, &no_toast), Delivery::Desktop);
-        assert_eq!(deliver(false, &no_toast), Delivery::Desktop);
+        assert_eq!(deliver(Elsewhere, &no_toast), Delivery::Desktop);
+        assert_eq!(deliver(Away, &no_toast), Delivery::Desktop);
         let no_desktop = Notify {
             desktop: false,
             ..on.clone()
         };
-        assert_eq!(deliver(true, &no_desktop), Delivery::Toast);
-        assert_eq!(deliver(false, &no_desktop), Delivery::Queue);
+        assert_eq!(deliver(Elsewhere, &no_desktop), Delivery::Toast);
+        assert_eq!(deliver(Away, &no_desktop), Delivery::Queue);
         let neither = Notify {
             desktop: false,
             toast: ToastMode::Off,
             ..on.clone()
         };
-        assert_eq!(deliver(true, &neither), Delivery::Nothing);
-        assert_eq!(deliver(false, &neither), Delivery::Nothing);
+        assert_eq!(deliver(Elsewhere, &neither), Delivery::Nothing);
+        assert_eq!(deliver(Away, &neither), Delivery::Nothing);
         let off = Notify {
             enabled: false,
             ..on
         };
-        assert_eq!(deliver(true, &off), Delivery::Nothing);
-        assert_eq!(deliver(false, &off), Delivery::Nothing);
+        assert_eq!(deliver(Elsewhere, &off), Delivery::Nothing);
+        assert_eq!(deliver(Away, &off), Delivery::Nothing);
+    }
+
+    /// The user reported toasts about the very tab they were on. With
+    /// the window in front, a notice about a pane of the tab it shows —
+    /// on screen or behind a zoom, a stack, a hidden float — is neither a
+    /// toast nor a banner, whatever `[notify]` says. In the background
+    /// the tab shown doesn't matter: the user isn't looking at it.
+    #[test]
+    fn nothing_about_the_tab_the_user_is_on() {
+        use ply_config::{Notify, ToastMode};
+        assert_eq!(Looking::of(true, true), Looking::AtItsTab);
+        assert_eq!(Looking::of(true, false), Looking::Elsewhere);
+        assert_eq!(Looking::of(false, true), Looking::Away);
+        assert_eq!(Looking::of(false, false), Looking::Away);
+        let on = Notify::default();
+        for cfg in [
+            on.clone(),
+            Notify {
+                toast: ToastMode::Seconds(8),
+                ..on.clone()
+            },
+            Notify {
+                toast: ToastMode::Off,
+                ..on.clone()
+            },
+            Notify {
+                desktop: false,
+                ..on.clone()
+            },
+        ] {
+            assert_eq!(
+                deliver(Looking::of(true, true), &cfg),
+                Delivery::Nothing,
+                "{cfg:?}"
+            );
+        }
+        assert_eq!(
+            deliver(Looking::of(false, true), &on),
+            Delivery::DesktopAndQueue,
+            "in the background: the banner, and a toast that waits (and is \
+             dropped on return if the window is still on its tab)"
+        );
     }
 
     #[test]

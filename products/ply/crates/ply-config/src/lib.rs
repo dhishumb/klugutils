@@ -82,8 +82,8 @@ impl Default for Notify {
 /// `[notify] toast`: how long the window's own toast for a notice stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToastMode {
-    /// Until Esc, a click on it, a visit to its pane, or three newer
-    /// ones push it out (`toast = "stay"`).
+    /// Until Esc (one press, the newest toast), a click on it, or a
+    /// visit to its pane's tab (`toast = "stay"`).
     #[default]
     Stay,
     /// As `Stay`, and also gone after this many seconds (`toast = 8`).

@@ -83,7 +83,7 @@
 
 [notify]
 # enabled = true               # ✓ ✗ • marks, toasts and banners; `notify off` in the palette sets false
-# toast = "stay"               # the window's toast stays until Esc; a number is seconds (toast = 8); "off": none
+# toast = "stay"               # the window's toast stays until Esc or you visit its tab; a number is seconds (toast = 8); "off": none
 # min_seconds = 10             # a finished command this long goes to the desktop (shorter ones still mark their tab)
 # quiet_seconds = 5            # a busy program this long silent has finished (0: off)
 # desktop = true               # a macOS / notify-send banner while Plyterm is in the background

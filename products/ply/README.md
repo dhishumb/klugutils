@@ -620,8 +620,9 @@ give you:
   notice. The bell and programs' own notifications (`OSC 9`, `777`,
   `99`: Claude Code's) mark it • and notify at once. With Ply in front
   the notice is a toast Ply draws top right, which stays until Esc
-  (that Esc is not typed into the pane), a click on it, or a visit to
-  its pane; `[notify] toast = 8` makes it go after 8 seconds. With Ply
+  (one press, the newest toast; that Esc is not typed into the pane),
+  a click on it, or a visit to its tab, and nothing about the tab you
+  are on toasts; `[notify] toast = 8` makes it go after 8 seconds. With Ply
   in the background it is a desktop banner, and the toast waits for
   you to come back. `⌘g n` (`last notice`) goes to the newest notice's
   pane, again for the one before. The corner badge counts the marks in
@@ -765,7 +766,7 @@ tab_bar     = "sidebar"        # "hidden", "bottom" or "top"
 preset      = "ply"            # "zellij" for Ctrl+p/t/n/h/s/o/g modes
 
 [notify]
-toast       = "stay"           # a notice stays in the window until Esc; seconds; "off"
+toast       = "stay"           # a notice stays until Esc or a visit to its tab; seconds; "off"
 ```
 
 Per-launch override via env:

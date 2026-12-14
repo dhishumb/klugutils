@@ -1984,13 +1984,15 @@ impl ApplicationHandler<UserEvent> for App {
                 state.sync_sidebar();
                 state.window.request_redraw();
             }
-            // In front, the window draws the notice itself; behind, it
-            // goes on the desktop and waits as a toast for the user to
-            // come back (`notify::deliver`).
+            // In front, the window draws the notice itself, unless it is
+            // about the tab on screen; behind, it goes on the desktop and
+            // waits as a toast for the user to come back
+            // (`notify::deliver`).
             UserEvent::Server(ServerMsg::Notice(n)) => {
-                use crate::notify::Delivery;
+                use crate::notify::{Delivery, Looking};
                 let now = Instant::now();
-                let how = crate::notify::deliver(state.focused, &state.notify);
+                let looking = Looking::of(state.focused, state.on_shown_tab(n.pane));
+                let how = crate::notify::deliver(looking, &state.notify);
                 if how != Delivery::Nothing {
                     state.toasts.remember(n.pane);
                 }
@@ -2263,9 +2265,14 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = state.commands.send(ClientMsg::WindowFocus { focused: f });
                 if f {
                     // What came while Plyterm was in the background shows
-                    // now, but not for a pane already on screen.
-                    state.toasts.focus_in(state.notify.toast, Instant::now());
-                    state.toasts_seen();
+                    // now, but not for the tab on screen: that the user
+                    // is looking at.
+                    let tab = state.shown_tab_panes();
+                    state.toasts.back_in_front(
+                        state.notify.toast,
+                        |p| tab.contains(&p),
+                        Instant::now(),
+                    );
                     state.blink_anchor = Instant::now();
                     // Whatever happened while another client had the
                     // keyboard, a resize included, we draw at the
@@ -2967,17 +2974,28 @@ impl State {
         self.toasts_seen();
     }
 
-    /// The toasts of panes this window shows while it has the keyboard
-    /// go: the user is looking at them, as plyd counts looking (its tab
-    /// on screen, not behind a zoom).
+    /// The toasts of the tab this window shows while it has the keyboard
+    /// go: arriving on a tab, by any means, is looking at it. The whole
+    /// tab, not just the panes on screen: a toast about a pane behind a
+    /// zoom names the tab the user is on, and that is what they read.
     fn toasts_seen(&mut self) {
         if !self.focused || !self.toasts.showing() {
             return;
         }
-        let layout = self.current_layout();
-        if self.toasts.seen(|p| layout.iter().any(|(id, _)| *id == p)) {
+        let tab = self.shown_tab_panes();
+        if self.toasts.seen(|p| tab.contains(&p)) {
             self.window.request_redraw();
         }
+    }
+
+    /// Every pane of the tab this window shows (`tab_panes`).
+    fn shown_tab_panes(&self) -> Vec<PaneId> {
+        tab_panes(self.tree.as_ref(), &self.floats)
+    }
+
+    /// Is `pane` one of the tab this window shows?
+    fn on_shown_tab(&self, pane: PaneId) -> bool {
+        self.shown_tab_panes().contains(&pane)
     }
 
     fn draw_frame(&mut self) {
@@ -4959,11 +4977,11 @@ impl State {
             self.maybe_open_clipboard_prompt();
             return;
         }
-        // Esc takes the toasts down when nothing of Ply's own wants it,
-        // and is not typed: the pane may be Claude Code, where Esc stops
-        // the work.
+        // Esc takes the newest toast down when nothing of Ply's own wants
+        // it, and is not typed: the pane may be Claude Code, where Esc
+        // stops the work. One press, one toast (`dismiss_newest`).
         if self.toasts.showing() && self.esc_dismisses_toasts(&event) {
-            self.toasts.dismiss_all();
+            self.toasts.dismiss_newest();
             self.window.request_redraw();
             return;
         }
@@ -7760,6 +7778,16 @@ fn editable_tab_name(wi: usize, name: &str) -> String {
     }
 }
 
+/// Every pane of a tab, on screen or not: the tree's leaves (a zoom's
+/// hidden ones and collapsed stack members included) and its floats,
+/// their layer up or not. What "the tab the user is on" means for a
+/// toast, where `current_layout` is only what is drawn.
+fn tab_panes(tree: Option<&PaneTree>, floats: &[(PaneId, ply_mux::Rect)]) -> Vec<PaneId> {
+    let mut v = tree.map(ply_mux::leaves).unwrap_or_default();
+    v.extend(floats.iter().map(|(p, _)| *p));
+    v
+}
+
 /// A tab's name, or "Tab 3" for an unnamed one (the daemon names them by
 /// index).
 pub(crate) fn tab_label(wi: usize, name: &str) -> String {
@@ -8051,6 +8079,30 @@ mod tests {
             stack_slot(Rect::new(0, 0, 40, 24), &bars, &[a]),
             Rect::new(0, 0, 40, 24)
         );
+    }
+
+    /// The tab a toast is about is the whole tab: a collapsed stack
+    /// member and a float (its layer up or not) are on it though not
+    /// drawn, so a notice from one is about the tab the user is on.
+    #[test]
+    fn the_tab_the_user_is_on_is_every_pane_of_it() {
+        use ply_mux::{PaneTree, Rect};
+        let (a, b, c, f) = (PaneId(1), PaneId(2), PaneId(3), PaneId(9));
+        let mut t = PaneTree::single(a);
+        assert!(t.split(a, b, ply_protocol::SplitDir::Vertical));
+        assert!(t.split(b, c, ply_protocol::SplitDir::Horizontal));
+        assert!(t.stack_with_sibling(c));
+        let drawn: Vec<PaneId> = t
+            .layout(Rect::new(0, 0, 80, 24))
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        let hidden = if drawn.contains(&b) { c } else { b };
+        assert!(!drawn.contains(&hidden), "one stack member is not drawn");
+        let mut on_tab = tab_panes(Some(&t), &[(f, Rect::new(10, 5, 20, 8))]);
+        on_tab.sort();
+        assert_eq!(on_tab, [a, b, c, f]);
+        assert!(tab_panes(None, &[]).is_empty());
     }
 
     #[test]

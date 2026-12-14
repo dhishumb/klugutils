@@ -5016,31 +5016,43 @@ impl ToastStack {
 /// Lay out `toasts` (newest first) on a `cols` × `rows` grid, keeping
 /// left of `min_left` clear (the tab sidebar). As wide as the longest
 /// line up to `TOAST_MAX_COLS`, never wider than the grid less a cell
-/// each side; longer lines are cut with `…`. As many toasts as fit
-/// above the hint line, newest first. `None` when there are none or the
-/// grid is too small to say anything.
+/// each side; longer lines are cut with `…`. The newest toasts, as many
+/// as fit above the hint line and never more than `toast::MAX_SHOWN`;
+/// the hint line counts the rest ("+2 more · Esc dismiss"), which show
+/// as newer ones are dismissed. `None` when there are none or the grid
+/// is too small to say anything.
 fn compose_toasts(toasts: &[ToastView], cols: u16, rows: u16, min_left: u16) -> Option<ToastStack> {
     if toasts.is_empty() || cols < TOAST_MIN_GRID.0 || rows < TOAST_MIN_GRID.1 {
         return None;
     }
-    let hint = TOAST_HINT.chars().count();
+    let fit = ((rows - 1) / TOAST_LINES) as usize;
+    let n = toasts.len().min(fit).min(crate::toast::MAX_SHOWN);
+    let hidden = toasts.len() - n;
     // One cell of margin inside the card each side, and one outside it
     // on the right and on the left (between it and the sidebar).
     let room = cols.saturating_sub(min_left + 2) as usize;
-    let longest = toasts
+    let longest = toasts[..n]
         .iter()
         .flat_map(|t| [t.title, t.place, t.body])
         .map(|s| s.chars().count())
         .max()
-        .unwrap_or(0)
-        .max(hint);
-    let w = (longest + 2).min(TOAST_MAX_COLS as usize).min(room);
-    if w < hint + 2 {
-        return None;
-    }
+        .unwrap_or(0);
+    let width = |hint: &str| {
+        let hint = hint.chars().count();
+        Some(
+            (longest.max(hint) + 2)
+                .min(TOAST_MAX_COLS as usize)
+                .min(room),
+        )
+        .filter(|w| *w >= hint + 2)
+    };
+    // The count where it fits; where it doesn't, the plain hint.
+    let counted = format!("+{hidden} more · {TOAST_HINT}");
+    let (hint, w) = match (hidden, width(&counted)) {
+        (1.., Some(w)) => (counted.as_str(), w),
+        _ => (TOAST_HINT, width(TOAST_HINT)?),
+    };
     let inner = w - 2;
-    let fit = ((rows - 1) / TOAST_LINES) as usize;
-    let n = toasts.len().min(fit);
     let (w, x) = (w as u16, cols - 1 - w as u16);
     let mut st = ToastStack {
         rect: ply_mux::Rect::new(x, 0, w, n as u16 * TOAST_LINES + 1),
@@ -5069,7 +5081,7 @@ fn compose_toasts(toasts: &[ToastView], cols: u16, rows: u16, min_left: u16) -> 
         push(&mut st, t.place, 3);
         push(&mut st, t.body, 4);
     }
-    push(&mut st, &format!("{TOAST_HINT:>inner$}"), 5);
+    push(&mut st, &format!("{hint:>inner$}"), 5);
     Some(st)
 }
 
