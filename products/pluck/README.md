@@ -272,8 +272,9 @@ short-lived clients that talk to it over a private Unix socket
   ended and why, a Debug again keeps the project's one Kludge pane and
   attaches it to the new run, and a program listed twice is debugged
   once; 3.49.0: in the Ply session `issei`, the tab `debug - <name>`;
-  3.50.0: never split, Kludge or a terminal editor in a tab of its own,
-  `kludge - <name>` / `editor - <name>`, each tab one full-size pane):
+  3.50.0: Kludge or a terminal editor in a tab of its own; 3.52.0: one
+  tab, two panes again, Kludge left of Issei, split only in the tab the
+  Debug opened, a tab of its own only when Ply refuses the split):
   3.49.0, Run works like Debug: with Ply, `Enter` runs it in the Ply
   session `issei` (made when missing), in its own tab `run - <name>`
   (`test - <name>` for `Ctrl+t`; a profile named like a project is
@@ -296,10 +297,12 @@ short-lived clients that talk to it over a private Unix socket
   kept so the output can be read (3.50.0: not for a project with a root
   Makefile). **Make targets** (3.50.0, Issei 7.1.0): a project with a
   `Makefile` in its root lists `make <target>` rows under it in All
-  projects (the hint its `## description`); `Enter` runs `make <target>`
-  in the root, in the session `issei`, tab `make - <project>: <target>`,
-  its pane kept for the output; `Enter` again while it runs goes there,
-  `Ctrl+k` stops it, `Ctrl+g` goes to its tab. Without Ply (or below 2.7.0) a run
+  projects (the hint its `## description`); 3.52.0: `Enter` runs `make
+  <target>` here in the panel, in the root, its output in a run view
+  that stays (stdin closed, no Ply needed; `Enter` again shows it,
+  `Ctrl+k` stops make and its recipes); `Shift+Enter` runs it in the
+  session `issei`, tab `make - <project>: <target>`, its pane kept for
+  the output, for a target that asks for input. Without Ply (or below 2.7.0) a run
   happens here in Pluck: a run view that
   keeps going when you leave it or hide the panel; the row says `running
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,

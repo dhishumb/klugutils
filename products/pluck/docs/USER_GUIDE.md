@@ -1855,8 +1855,9 @@ screen. `Enter` again:
 - **Its run ended** (the kept pane): the new run opens in a new tab,
   full size, and the ended pane is closed once the new one is open, so
   dead panes never pile up (3.50.0; 3.49.0 split the new run into the
-  old tab beside the ended pane until it closed). No run, debug, sync or
-  make ever splits a tab.
+  old tab beside the ended pane until it closed). No run, sync or make
+  ever splits a tab; a Debug splits only the debug tab it opens itself,
+  to put Kludge beside Issei (3.52.0, **Where a Debug lands**).
 - **No tab**: a new one, as above.
 
 The row's tag says what its tab does (`local · run: running 3 m`,
@@ -1883,26 +1884,55 @@ Issei runs and writes nothing for it. `Enter` while it runs goes to
 it; `Ctrl+k` stops it. A project with a Makefile in its root has no
 Sync rows (3.50.0): its make targets say how it installs.
 
-**Make targets (3.50.0, Issei 7.1.0).** A project with a `Makefile`
-(or `makefile`, `GNUmakefile`) in its root lists its targets under it in
-**All projects**, after its apps: `make test`, its hint the target's
-`## description` from the Makefile, else `from Makefile`. Issei reads
-the file and runs nothing (`issei list --json`, each project's `make`).
-`Ctrl+o` shows the command, the folder, whether it is phony and its
-tab. `Enter` runs `make <target>` in the project's root, in the session
-`issei`, tab `make - <project>: <target>`, its pane kept when make ends
-so you can read the output:
+**Make targets (3.50.0, Issei 7.1.0; 3.52.0 in the panel).** A project
+with a `Makefile` (or `makefile`, `GNUmakefile`) in its root lists its
+targets under it in **All projects**, after its apps: `make test`, its
+hint the target's `## description` from the Makefile, else `from
+Makefile`. Issei reads the file and runs nothing (`issei list --json`,
+each project's `make`). `Ctrl+o` shows the command, the folder, whether
+it is phony and its tab.
+
+`Enter` runs `make <target>` here in Pluck's panel (3.52.0; 3.50.0 opened
+a Ply tab for it): make itself, the target its one argument (no shell),
+in the project's root, with the launch PATH and Pluck's own environment.
+The panel opens its run view and stays: the first line says what runs
+and where, then make's output as it comes (its stderr dim). No Ply is
+needed. Its stdin is closed and it has no terminal, so a target that
+asks for input reads end-of-file at once and goes on or fails; it never
+waits. When make ends the view keeps the output and the end line
+(`exit 0 · 4.1 s`, `exit 2 · 1.2 s`, `stopped · 3 s`) until you run the
+target again; the footer says `make - demo-shop: test: done · exit 0 ·
+4.1 s`, or for a failure the exit and make's own last line (`make: ***
+[test] Error 2`), and the view of a failed one adds where it can have a
+terminal. While it runs:
+
+- `Enter` on its row shows its view again; nothing is started twice.
+- `Ctrl+k` (on the row or in the view) stops it: one SIGTERM to make and
+  every recipe it started (it leads a process group of its own), never
+  a kill; the view says `stopping…`, then `still stopping…` after 20 s.
+- `Esc` leaves the view; make goes on (it belongs to Pluck's daemon, and
+  quitting the daemon stops it the same way).
+
+Ended, `Ctrl+o` on the row shows the last run's view.
+
+`Shift+Enter` runs it in a Ply tab instead (3.50.0's `Enter`), a real
+terminal, for a target that asks for input: in the session `issei`, tab
+`make - <project>: <target>`, its pane kept when make ends so you can
+read the output:
 
 ```
 ply run issei --new --tab --cwd <project root> --title "make - demo-shop: test" \
   --tab-title "make - demo-shop: test" --keep --json -- make test
 ```
 
-As with Run: `Enter` while it runs goes to it, `Enter` after it ended
-opens a new tab and closes the ended one, `Ctrl+k` stops it, `Ctrl+g`
-goes to its tab, and the row's tag says `running 2 m`, then `ended · its tab is held` while the output is there. A
-target whose name is not a plain word (`-n`, `a;b`, `$(X)`) has no row.
-Without Ply the footer gives the command to type.
+There, as with Run: `Enter` (or `Shift+Enter`) while it runs goes to it,
+`Shift+Enter` after it ended opens a new tab and closes the ended one,
+`Ctrl+k` stops it, `Ctrl+g` goes to its tab, and the row's tag says
+`running 2 m`, then `ended · its tab is held` while the output is there.
+`Shift+Enter` on a target running in the panel shows its view instead.
+Without Ply, `Shift+Enter` gives the command to type and `Enter` still
+runs it in the panel. A target whose name is not a plain word (`-n`,
+`a;b`, `$(X)`) has no row.
 
 **Where should this run? (Branch, Open project runner).** The place
 picker below is no longer used by Run (3.49.0); Branch in Kludge's Git
@@ -2062,8 +2092,8 @@ by default; for example `Ctrl+Shift+i`.
 (3.25.0; needs Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0, each read once)
 `Shift+Enter` on a project or a profile in **Run** debugs it in a new
 tab of the Ply session `issei` (3.49.0; `debug` before; made when missing), with
-Kludge, attached to each app's debugger, in a tab of its own (3.50.0;
-before, Kludge was on the left of Issei, 65%, in one split tab). With an
+Kludge, attached to each app's debugger, on the left of Issei, 65%, in
+that tab (3.52.0; 3.50.0 to 3.51.0 gave Kludge a tab of its own). With an
 older one the footer names what needs updating (`Debug needs Kludge
 8.0.0 (this is 7.7.0)`) and nothing runs.
 
@@ -2071,11 +2101,20 @@ older one the footer names what needs updating (`Debug needs Kludge
 everything is in the one Ply session `issei` (3.49.0, beside the Run
 tabs): one tab per thing you debug, named `debug - <project>` or
 `debug - <profile>` (`debug - <name> (profile)` when a project has that
-name) for Issei's output, and the editor in a tab of its own,
-`kludge - <name>` or `editor - <name>` (3.50.0: no tab is ever split;
-each holds one pane, full size). Debug again opens a new
-`debug - <name>` tab and closes the ended one, keeping the editor's tab
-(the session is made the first time). With VS Code or another windowed
+name), with Issei's output on the right and Kludge or the editor on
+the left, 65% (3.52.0, two panes of one tab: "they should be panes").
+Pluck splits only the tab it has just opened for the Debug, never one
+you work in: Kludge goes `--at` the Issei pane that `ply run` answered,
+and Ply checks its name (`--at-title`). The tab is laid out by hand
+(`--tiling manual`), so the split stays as made whatever your `[layout]
+tiling` says. If Ply refuses the split (the Issei pane floated or
+changed meanwhile, or is gone), Kludge or the editor opens in a
+tab of its own, `kludge - <name>` or `editor - <name>`, as in 3.50.0,
+and the footer says so and why (`kludge: shop: attached, in a tab of its
+own, not beside Issei (pane 7 is floating; split a tiled pane)`). Debug
+again keeps the editor's pane and puts the new Issei beside it in the
+same tab (**One Kludge per project**, below); the session is made the
+first time. With VS Code or another windowed
 editor, there is only Issei's tab, and the editor opens in its own
 window. If the session `issei` is not there, the first `ply run --new`
 makes it and Ply opens a window for it; if it is there with no window
@@ -2093,10 +2132,13 @@ open, Ply opens one.
   with `--events <file>`: Issei shows its usual text in the pane and
   writes its events to a 0600 file of Pluck's, removed when the launch
   ends (or at Pluck's next start). On prod, `Shift+Enter` asks twice.
-- **Kludge in its own tab.** Once every debugged app's debugger listens (or
-  failed), `ply run issei --new --tab --title "kludge: <name>"
-  --tab-title "kludge - <name>" -- kludge debug --set <name> --app
-  <app>=<dir>:<port>:<adapter>…`. An app
+- **Kludge beside Issei.** Once every debugged app's debugger listens (or
+  failed), `ply run issei --split left --size 65% --at <Issei pane>
+  --at-title "debug - <name>" --title "kludge: <name>" -- kludge debug
+  --set <name> --app <app>=<dir>:<port>:<adapter>…` (refused: `ply run
+  issei --new --tab --title "kludge: <name>" --tab-title "kludge -
+  <name>" -- …`, as above). The debug tab itself is `ply run issei --new
+  --tab --tiling manual …`. An app
   whose debugger failed is named in the footer with Issei's reason, and
   Kludge opens with the others. An lldb app is said ("no debugger Kludge
   can attach") and runs.
@@ -2117,8 +2159,8 @@ open, Ply opens one.
   whose tab goes, without saying anything reads `the launch ended without
   saying why; run it in a terminal: cd <root> && issei launch ...`.
 - **Already running.** A `debug - <name>` tab in the `issei` session is
-  gone to (`ply focus-pane`; 3.50.0: to its Kludge or editor tab when
-  there is one, where the debugging is), never started twice (the ports would
+  gone to (`ply focus-pane`; to its Kludge or editor pane when there is
+  one, where the debugging is), never started twice (the ports would
   clash). Its Run row's tag says so (`Ctrl+g`, `Ctrl+k`, `Ctrl+o`).
   Debug of a target its `run - <name>` tab runs is refused by Issei
   (the same program, the same port), and its pane says why.
@@ -2139,8 +2181,10 @@ open, Ply opens one.
   Ply's `--keep`: when Issei ends (a refusal, an app that died at
   start) its pane stays with Issei's last lines, the reason last, under
   `[issei exited 1 — press any key to close]`. The next Debug of that
-  project opens a new tab and the kept pane goes, and a Kludge pane
-  that cannot be told the new run (an older Kludge) goes with it.
+  project closes the kept pane and puts the new Issei beside the
+  project's Kludge pane (3.52.0), or, with no Kludge to keep, opens a new
+  tab; a Kludge pane that cannot be told the new run (an older Kludge)
+  goes with the kept one.
 - **Your project's own envs** (3.48.0, Issei 6.0.0). Left and Right on a
   Run row cycle the project's own environments in Issei's order (`local
   → dit → xq1 → prod` for a gitops project), and Run and Debug launch
@@ -2158,11 +2202,20 @@ open, Ply opens one.
 - **One Kludge per project** (3.48.0, Kludge 8.15.0). Stop a debug
   launch (or let it end) and Debug the project again: the Kludge pane
   you had stays, in its tab, with its open files and breakpoints. The
-  new Issei pane opens in a new tab (3.50.0; the old Issei pane, if
-  kept, is closed once it is open), Kludge's tab is brought forward, and
-  Kludge attaches to the new run (`kludge debug --set
-  <name> --relaunch ...`). If Kludge no longer holds the project, that
-  pane is replaced by a new one. With no Kludge pane open, a Kludge
+  old Issei pane, if kept, is closed first; the new Issei pane opens
+  right of Kludge, 35%, in the same tab (3.52.0: `ply run issei --split
+  right --size 35% --at <Kludge pane> --at-title "kludge: <name>" …`; so
+  the tab is Kludge left, Issei right, as a first Debug leaves it;
+  3.50.0 opened Issei in a new tab), Kludge's pane is brought forward,
+  and Kludge attaches to the new run (`kludge debug --set <name>
+  --relaunch ...`). If Ply will not split Kludge's pane, Issei opens in
+  a new tab, the old Kludge pane is closed and a new one opens beside
+  Issei. A Kludge or editor pane in a tab of its own (left by Pluck
+  3.50.0 or 3.51.0, or a refused split) is not reused: it is closed once
+  the new tab is open, and a new one opens beside Issei, so every Debug
+  ends in the same layout. Stopping a Debug (`Ctrl+k`) closes its Issei
+  pane; Kludge stays for the next one. If Kludge no longer holds the
+  project, that pane is replaced by a new one. With no Kludge pane open, a Kludge
   session left holding the project is ended before a new pane opens
   (`--close`). With an older Kludge, its old pane is closed and a new
   one opens. If Kludge's running server is from another version, the
@@ -2205,12 +2258,13 @@ open, Ply opens one.
     *editor args*, with `--wait` left out), in its own window; the debug
     tab holds Issei alone. A terminal editor (Issei's *editor is a
     terminal app*, else anything but `code`, `cursor`, `windsurf`,
-    `codium` and `zed`) goes where Kludge would (3.48.0; 3.50.0 a tab of
-    its own, `editor - <name>`), at the project's root (`ply run issei
-    --new --tab --title "editor: <name>" -- nvim <root>`), whatever
-    *open editor on debug* says; the footer reads
-    `nvim opened in its own tab; attach from it: debuggers listening on
-    api 127.0.0.1:5678 (...)`. It attaches to nothing itself: attach
+    `codium` and `zed`) goes where Kludge would (3.48.0; 3.52.0 left of
+    Issei, 65%; 3.50.0 a tab of its own, `editor - <name>`, now only
+    when Ply refuses the split), at the project's root (`ply run issei
+    --split left --size 65% --at <Issei pane> --at-title "debug - <name>"
+    --title "editor: <name>" -- nvim <root>`), whatever *open editor on
+    debug* says; the footer reads `nvim opened left of Issei; attach
+    from it: debuggers listening on api 127.0.0.1:5678 (...)`. It attaches to nothing itself: attach
     from it with Issei's configuration (`Enter` on the row). Debug again
     keeps that pane, as Kludge's is kept.
     With an Issei before 4.2.0 the ports come from its events, without
@@ -2620,6 +2674,7 @@ hotkeys (this table is generated from the help and checked by a test).
 | `Ctrl+t` | a Run row: test it |
 | `Ctrl+p` | a Run row: a one-off env policy for the next launch |
 | `Shift+Enter` | a Run row: debug it |
+| `Shift+Enter` | a make row: run it in a Ply tab (a terminal, for input) instead of the panel |
 | `Left/Right` | a Run row, nothing typed: its env |
 | `Space` | the debug chooser: debug or run the app |
 

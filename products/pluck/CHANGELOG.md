@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [3.52.0] — 2026-12-14
+
+### Changed
+
+- **Make targets run in Pluck's own panel.** Your words: "on pluck when i run make commands seem like they spin up a new terminal session. they should be done on plucks own ui". `Enter` on a `make <target>` row opened a new Ply tab for it. Now it runs here in the panel, in a run view like a launch's: the first line says what runs and where, then make's output as it comes (stderr dim), and at the end `exit 0 · 4.1 s` (or `exit 2 · …`, `stopped · …`); the footer says `make - <project>: <target>: done · …`, or for a failure the exit and make's own last line. No Ply is needed and none is asked. It is make itself with the target as its one argument (no shell), in the project's root, with the launch PATH. Its stdin is closed and it has no terminal, so a target that asks for input reads end-of-file at once and never hangs; the view says so. `Enter` while it runs shows its view, never a second copy; `Ctrl+k` sends one SIGTERM to make and every recipe it started (make runs in a process group of its own), never a kill, and quitting Pluck's daemon stops it the same way. The output stays once it ends (`Ctrl+o` on the row) until you run the target again.
+- **Debug is one tab with two panes again.** Your words: "the debug launches two tabs one for kl and one for terminal where logs are running. they should be panes". 3.50.0 gave Kludge (or a terminal editor) a tab of its own after "the ply window is launched as split. which is kind of annoying". Now a Debug opens one new tab, `debug - <name>`, with Kludge on the left (65%) and Issei's logs on the right: `ply run issei --new --tab --tiling manual … -- issei launch …`, then `ply run issei --split left --size 65% --at <Issei's pane> --at-title "debug - <name>" … -- kludge debug …`. Pluck splits only that tab, the one it just opened, at the pane Ply named in its answer, and Ply checks the name; never a tab you work in. `--tiling manual` keeps the split as made whatever your `[layout] tiling` is. If Ply refuses the split (the pane floated, changed or is gone), Kludge opens in a tab of its own as in 3.50.0 and the footer says so and why. A Debug again keeps the Kludge pane with its files and breakpoints: the ended Issei pane is closed and the new Issei opens right of Kludge (35%) in the same tab, so the layout is the same every time. A Kludge or editor pane closed by hand while the run goes on comes back left of Issei. A Kludge or editor pane left in a tab of its own by 3.50.0 or 3.51.0 is closed at the next Debug of its target and a new one opens beside Issei.
+
+### Added
+
+- **`Shift+Enter` on a make row runs it in a Ply tab**, 3.50.0's way: session `issei`, tab `make - <project>: <target>`, its pane kept so the output stays, for a target that wants a terminal or input. `Enter` (or `Shift+Enter`) while it runs there goes to it. The row's keys say which is which (`Enter make test here`, `Shift+Enter in a Ply tab`). Without Ply, `Shift+Enter` gives the command to type, and `Enter` still runs it in the panel.
+
+*Upgrading:* nothing to run. Debug needs no newer Ply than before (3.5.0 has `--split left`, `--size`, `--at`, `--at-title` and `--tiling`). No new setting.
+
 ## [3.51.0] — 2026-12-11
 
 ### Changed

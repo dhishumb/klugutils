@@ -1717,10 +1717,20 @@ each:
     not at `all_up`; a task's `debug_fail` (it finished first) resolves
     its app and is no failed launch; lldb is said and left out of
     `--app`. Pluck never connects to a debug port (debugpy has one
-    client). The tab is `--new --tab`; Kludge (3.50.0) is a tab of its
-    own, `--new --tab --title "kludge: <name>" --tab-title "kludge -
-    <name>"` (`side_args`; 3.25.0 to 3.49.0 it was `--split left --size
-    65% --at <issei pane>` in a `--tiling manual` tab), and a running tab is found in `ply ls` by its pane's `name`
+    client). The tab is `--new --tab --tiling manual` (`tab_args`);
+    Kludge (3.52.0, as 3.25.0 to 3.49.0) goes left of Issei in it,
+    `--split left --size 65% --at <issei pane> --at-title "debug -
+    <name>"` (`side_args(Side::Beside(pane))`, the pane `Tail::pane`
+    from the tab's `ply run --json` answer). `open_side` falls back to
+    3.50.0's tab of its own, `--new --tab --title "kludge: <name>"
+    --tab-title "kludge - <name>"` (`Side::Tab`), only when Ply refused
+    the split (`ply::run_given_or_refused`: a non-zero exit, so nothing
+    started; a timeout may have started it and is not tried again), and
+    `Said::Kludge`'s second field (`editor::InPane::OpenedTab` for an
+    editor) carries why for the footer. Pluck never splits a pane it did
+    not open for this Debug: `--at` is always the Issei pane just
+    answered (or the kept Kludge pane, below), checked by Ply with
+    `--at-title`. A running tab is found in `ply ls` by its pane's `name`
     in session `debug` (`debug::found`), never by a kept id (they
     restart with a cold plyd). 3.47.0: only a pane that runs the
     launch counts (`debug::is_launch`: not a shell by Ply's own
@@ -1839,11 +1849,19 @@ each:
     (the chain rehearsal: stop, then Debug, left two): with Kludge
     8.15.0 `run_routed` looks (`reusable`) for a `kludge: <name>` pane
     running Kludge in a tab with no launch of that name (one beside a
-    kept Issei pane first) and opens Issei with `tab_args` in a new tab
-    (3.50.0; it was `split_args`, right of Kludge, 35 %); the kept Issei
-    pane is closed once that tab is open (`leftovers_with_kludge` with
-    the kept Kludge pane as `keep`), and `Tail::relaunch` focuses
-    Kludge's pane after a `--relaunch` that took. `Tail::kludge` then runs
+    kept Issei pane first; 3.52.0: never one in a tab named `kludge -
+    <name>` / `editor - <name>`, 3.50.0's own tabs), closes the kept
+    Issei pane (`Reuse::kept`) first, and opens Issei with
+    `split_beside` (`--split right --size 35% --at <kludge pane>
+    --at-title "kludge: <name>" … --keep`; 3.50.0 used `tab_args`, a
+    new tab, and closed the kept pane after). Refused, it opens
+    `tab_args`, drops the reuse (`drop_kept`: that Kludge pane is closed
+    once the tab is open, and Kludge opens fresh beside the new Issei).
+    `old_side_tabs` closes a Kludge or editor pane of the name in a tab
+    of its own once the new tab is open, so an upgrade from 3.50.0 ends
+    in the same layout. `Tail::relaunch` focuses Kludge's pane after a
+    `--relaunch` that took. Stop (`Ctrl+k` on the debug row,
+    `stop_ply`) closes the Issei pane only; Kludge stays for reuse. `Tail::kludge` then runs
     `relaunch_args` (`--relaunch`, 5 s) instead of a pane: 0 is done
     (`Said::Kludge` with the kept pane, its tab read again), 3 is
     `mismatched` (Kludge's line once, footer and log, no pane), anything
@@ -2376,8 +2394,23 @@ each:
       `new_tab_args` (`--new --tab`, which also makes a missing
       session; 3.50.0: never `into_tab_args`'s `--split right --at`,
       gone). 3.50.0: make targets land the same way (`Item::Make`,
-      `Op::Make`, `IsseiSource::make`, tab `make_title`: `make -
-      <slug>: <target>`, argv `make <target>` after `parse::safe_target`). Then `ls` again and every pane of the title with
+      3.52.0 `Op::MakeInPly`, `IsseiSource::make_in_ply`, Shift+Enter
+      through `make_tab_op`; tab `make_title`: `make - <slug>:
+      <target>`, argv `make <target>` after `parse::safe_target`).
+      3.52.0, Enter (`Op::Make`, `IsseiSource::make`) runs it in the
+      panel instead: a `Run` of `RunKind::Make` keyed by the row's item,
+      `run_thread` with `IsseiSource::make` (a `Runner`, `Bin("make")`;
+      tests swap a fake) and `Runner::stream_group`
+      (`command::stream_group`: `current_dir` = Issei's `make.cwd`, stdin
+      null, `process_group(0)`, one SIGTERM to the group on stop,
+      `command::terminate_group`); env `PATH` = `launch_path`, the rest
+      Pluck's own. `LIVE` holds it as `pid | GROUP` (`term_entry`), so
+      `stop_all` and `on_sigterm` reach make's recipes; `live()` (the
+      restore's count of Issei launches) skips it. Its stderr is never
+      logged (the recipes' output), only the exit; Issei's `newer` and
+      store checks are off for it. `RowLaunch::Show(RUN_ID | n)` opens
+      the run view; a running one is shown, never started twice; one in
+      Ply is gone to. Then `ls` again and every pane of the title with
       no launch in it is closed (`ply::close`, checked by session and
       title), the new one never; the tab number is read after that.
       `--keep` on every pane, `--tab-title` with Ply 3.23.0.

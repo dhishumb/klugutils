@@ -310,7 +310,7 @@ pub fn stream_input(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn(bin, args, input, &[]) {
-        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
+        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, None, sink),
         Err(f) => (None, Err(f)),
     }
 }
@@ -327,7 +327,7 @@ pub fn stream_env(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn(bin, args, None, env) {
-        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
+        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, None, sink),
         Err(f) => (None, Err(f)),
     }
 }
@@ -343,7 +343,7 @@ pub fn stream_input_only_env(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn_env(bin, args, input, &[], Some(keep)) {
-        Ok(child) => pump(child, Some(Instant::now() + timeout), None, false, sink),
+        Ok(child) => pump(child, Some(Instant::now() + timeout), None, None, sink),
         Err(f) => (None, Err(f)),
     }
 }
@@ -365,9 +365,46 @@ pub fn stream_term(
     match spawn(bin, args, None, env) {
         Ok(child) => {
             on_pid(child.id());
-            pump(child, None, Some(stop), true, sink)
+            pump(child, None, Some(stop), Some(terminate), sink)
         }
         Err(f) => (None, Err(f)),
+    }
+}
+
+/// `stream_term` in `cwd`, the child the leader of a process group of
+/// its own (3.52.0: a make target run in the panel). When `stop` turns
+/// true that whole group gets one SIGTERM (make and every recipe it
+/// started: make alone does not pass it on), and the child is waited
+/// for; never SIGKILL. Stdin is closed (`/dev/null`): a program that
+/// asks for input reads end-of-file at once, it never waits; and the
+/// group has no terminal, so one that opens `/dev/tty` is refused.
+pub fn stream_group(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    cwd: &Path,
+    stop: &AtomicBool,
+    on_pid: &mut dyn FnMut(u32),
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            on_pid(child.id());
+            pump(child, None, Some(stop), Some(terminate_group), sink)
+        }
+        Err(e) => (None, Err(Failure::Spawn(e.to_string()))),
     }
 }
 
@@ -393,14 +430,27 @@ pub fn terminate(pid: u32) {
     }
 }
 
+/// SIGTERM to the process group `pgid` leads (`stream_group`'s child).
+pub fn terminate_group(pgid: u32) {
+    #[cfg(unix)]
+    // SAFETY: kill(2) with the negative of a group leader we started and
+    // have not reaped yet: the signal goes to every process of the group.
+    unsafe {
+        libc::kill(-(pgid as libc::pid_t), libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    terminate(pgid);
+}
+
 /// Read both pipes into `sink` while `child` runs. Past `deadline` it is
 /// killed; when `cancel` turns true it is killed too, or with `term`
-/// sent one SIGTERM and still waited for.
+/// (`terminate`, `terminate_group`) sent one SIGTERM and still waited
+/// for.
 fn pump(
     mut child: std::process::Child,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
-    term: bool,
+    term: Option<fn(u32)>,
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     let (tx, rx) = mpsc::channel::<(Pipe, Vec<u8>)>();
@@ -439,14 +489,14 @@ fn pump(
     let mut termed = false;
     let ended = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            if !term {
+            let Some(term) = term else {
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(Failure::Cancelled);
-            }
+            };
             if !termed {
                 termed = true;
-                terminate(child.id());
+                term(child.id());
             }
         }
         match child.try_wait() {
@@ -613,6 +663,71 @@ mod tests {
         assert!(pid > 0);
         assert_eq!(got, "up fake-1\ngot-term\ndone\n");
         assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    /// 3.52.0, a make target in the panel: it runs in the dir given, with
+    /// stdin closed (a `read` gets end-of-file at once, it never waits),
+    /// and the one SIGTERM goes to its whole group: a child it started
+    /// (a recipe) gets it too. Past 5 s the group is killed by its token
+    /// and the test fails instead of leaving it.
+    #[test]
+    fn a_group_runs_in_its_dir_stdin_closed_and_its_sigterm_reaches_the_children() {
+        let dir = std::env::temp_dir().join(format!("pluck-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let token = format!("pluck-group-test-{}", std::process::id());
+        let script = format!(
+            "pwd; if read x; then echo got-input; else echo eof; fi; \
+             /bin/sh -c 'trap \"echo child-term; exit 0\" TERM; echo child-up; \
+             while :; do sleep 0.05; done # {token}' & wait"
+        );
+        let stop = AtomicBool::new(false);
+        let mut got = String::new();
+        let mut pid = 0;
+        std::thread::scope(|s| {
+            let (stop, token) = (&stop, &token);
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let seen2 = seen.clone();
+            s.spawn(move || {
+                let t = Instant::now();
+                while !seen2.lock().unwrap().contains("child-up")
+                    && t.elapsed() < Duration::from_secs(3)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_secs(5));
+                // Still there: the SIGTERM missed it. Never left running.
+                let _ = Command::new("/usr/bin/pkill")
+                    .args(["-KILL", "-f", token])
+                    .status();
+            });
+            let (code, _) = stream_group(
+                Path::new("/bin/sh"),
+                &["-c", &script],
+                &[],
+                &dir,
+                stop,
+                &mut |p| pid = p,
+                &mut |_, b| {
+                    let t = String::from_utf8_lossy(b);
+                    got.push_str(&t);
+                    seen.lock().unwrap().push_str(&t);
+                },
+            );
+            // The parent shell ends by the signal itself.
+            assert_eq!(code, None);
+        });
+        assert!(pid > 0);
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines[0], dir.to_string_lossy());
+        assert_eq!(lines[1], "eof", "stdin closed: {got:?}");
+        assert!(lines.contains(&"child-up"), "{got:?}");
+        assert!(
+            lines.contains(&"child-term"),
+            "the child got the group's SIGTERM: {got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

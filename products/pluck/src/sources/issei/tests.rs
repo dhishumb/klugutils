@@ -4763,7 +4763,32 @@ fn side_run(c: &[String]) -> bool {
         })
 }
 
-/// 3.50.0: no `ply run` of Run, Debug, Sync or make splits a pane.
+/// 3.52.0: a Debug's splits, and only its: Kludge (or a terminal editor)
+/// left of the Issei pane the debug tab's `ply run` named (pane 1 here),
+/// 65 %, checked by Ply with `--at-title`; `--tiling manual` on the debug
+/// tab alone. Nothing else splits.
+fn splits_only_the_debug_tab(p: &crate::ply::tests::FakePly) {
+    for c in ply_runs(p) {
+        if c.iter().any(|a| a == "--split") {
+            let at = c.iter().position(|a| a == "--split").unwrap();
+            assert_eq!(
+                c[at..at + 5],
+                ["--split", "left", "--size", "65%", "--at"],
+                "{c:?}"
+            );
+            assert_eq!(c[at + 5], "1", "the Issei pane: {c:?}");
+            assert_eq!(c[at + 6], "--at-title", "{c:?}");
+            assert!(c[at + 7].starts_with("debug - "), "{c:?}");
+            assert!(side_run(&c), "{c:?}");
+        }
+        if c.iter().any(|a| a == "--tiling") {
+            assert!(c.contains(&"--events".into()), "the debug tab only: {c:?}");
+        }
+    }
+}
+
+/// 3.50.0: no `ply run` of Run, Sync or make splits a pane (3.52.0: a
+/// Debug's do, `splits_only_the_debug_tab`).
 fn never_split(p: &crate::ply::tests::FakePly) {
     for c in ply_runs(p) {
         assert!(
@@ -4924,6 +4949,8 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
             "issei",
             "--new",
             "--tab",
+            "--tiling",
+            "manual",
             "--cwd",
             "/Users/me",
             "--title",
@@ -4967,21 +4994,29 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
         assert!(t.elapsed() < Duration::from_secs(2), "Kludge never opened");
         std::thread::sleep(Duration::from_millis(5));
     };
-    // 3.50.0: Kludge in a tab of its own, full size; never split.
+    // 3.52.0, the user's "they should be panes": Kludge left of Issei in
+    // the debug tab, at the pane its `ply run` answered (3.50.0: a tab of
+    // its own).
     assert_eq!(
-        kludge[..8],
+        kludge[..14],
         [
             "run",
             "issei",
-            "--new",
-            "--tab",
+            "--split",
+            "left",
+            "--size",
+            "65%",
+            "--at",
+            "1",
+            "--at-title",
+            "debug - demo-shop",
             "--cwd",
             "/Users/me",
             "--title",
             "kludge: demo-shop"
         ]
     );
-    never_split(&p);
+    splits_only_the_debug_tab(&p);
     let dash = kludge.iter().position(|a| a == "--").unwrap();
     assert_eq!(
         kludge[dash + 1..],
@@ -5004,7 +5039,7 @@ fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
     );
     assert_eq!(
         status_with(&mut k, "kludge: demo-shop"),
-        "kludge: demo-shop: attached, in its own tab (Ply demo · tab 2)"
+        "kludge: demo-shop: attached, left of Issei (Ply demo · tab 2)"
     );
     // The tab is a Running in Ply row.
     assert!(k.ply_runs.iter().any(|r| r.title == "debug - demo-shop"));
@@ -5445,20 +5480,29 @@ fn a_shell_left_under_the_debug_tabs_name_is_closed_once_the_new_tab_is_open() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let calls = p.calls();
-    // 3.50.0: a new tab, Issei alone and full size in it (3.48.0 to
-    // 3.49.0 split it beside the shell left under its name); the shell
-    // goes after.
+    // 3.50.0: a new tab (3.48.0 to 3.49.0 split Issei beside the shell
+    // left under its name); the shell goes after. 3.52.0: Kludge then
+    // joins Issei in that new tab, never the shell's.
     let opened = calls
         .iter()
         .position(|c| c[0] == "run" && c.contains(&"--events".into()))
         .unwrap();
     assert_eq!(
-        calls[opened][..6],
-        ["run", "issei", "--new", "--tab", "--cwd", "/Users/me"],
+        calls[opened][..8],
+        [
+            "run",
+            "issei",
+            "--new",
+            "--tab",
+            "--tiling",
+            "manual",
+            "--cwd",
+            "/Users/me"
+        ],
         "{:?}",
         calls[opened]
     );
-    never_split(&p);
+    splits_only_the_debug_tab(&p);
     let closed = calls.iter().position(|c| *c == close).unwrap();
     assert!(
         opened < closed,
@@ -6525,7 +6569,7 @@ fn debug_web(k: &mut IsseiSource, p: &crate::ply::tests::FakePly, lines: &str) -
 }
 
 #[test]
-fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_in_its_own_tab() {
+fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_left_of_issei() {
     // VS Code with open on debug off: told, nothing started.
     let s = EditorScratch::new("off");
     let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
@@ -6559,9 +6603,9 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_in_its_ow
     file_goes(&events);
     let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
     // 3.48.0, the user's rule: a terminal editor (nvim) is the Ply
-    // terminal's, as Kludge is: 3.50.0 in a tab of its own, at the
-    // project's root; never started detached, never Kludge. Open on
-    // debug off: the tab holds the editor anyway.
+    // terminal's, as Kludge is: 3.52.0 left of Issei (3.50.0: a tab of its
+    // own), at the project's root; never started detached, never Kludge.
+    // Open on debug off: the tab holds the editor anyway.
     let s = EditorScratch::new("nvim");
     let ready = ready_in("demo-web", "node", 9229, &s.web, &s.web);
     let nvim = s.editor("nvim");
@@ -6573,7 +6617,7 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_in_its_ow
     );
     let events = debug_web(&mut k, &p, &format!("{PLANNED_WEB}\n{ready}\n"));
     let want = format!(
-        "debug - demo-web: nvim opened in its own tab; attach from it: debuggers listening on demo-web 127.0.0.1:9229 {DETAILS_AT}"
+        "debug - demo-web: nvim opened left of Issei; attach from it: debuggers listening on demo-web 127.0.0.1:9229 {DETAILS_AT}"
     );
     let seen = footer_until(&mut k, "attach from it");
     assert!(seen.contains(&want), "{seen:?}");
@@ -6589,19 +6633,25 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_in_its_ow
     let root = tab[cwd_at + 1].clone();
     let dash = left[0].iter().position(|a| a == "--").unwrap();
     assert_eq!(
-        left[0][..8],
+        left[0][..14],
         [
             "run",
             "issei",
-            "--new",
-            "--tab",
+            "--split",
+            "left",
+            "--size",
+            "65%",
+            "--at",
+            "1",
+            "--at-title",
+            "debug - demo-web",
             "--cwd",
             &root,
             "--title",
             "editor: demo-web"
         ]
     );
-    never_split(&p);
+    splits_only_the_debug_tab(&p);
     assert_eq!(
         left[0][dash + 1..],
         [nvim.clone(), "--wait".into(), root.clone()],
@@ -6613,7 +6663,7 @@ fn open_editor_on_debug_off_starts_nothing_and_a_terminal_editor_opens_in_its_ow
     );
     let d = ply_row_detail(&mut k, "debug - demo-web");
     assert!(
-        d.contains("\nnvim is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it in its own tab: "),
+        d.contains("\nnvim is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it left of Issei: "),
         "{d}"
     );
     assert!(d.contains("Attach from nvim:"), "{d}");
@@ -6700,8 +6750,14 @@ fn kludge_no_editor_or_an_unreadable_setting_keeps_the_kludge_route() {
             [
                 "run",
                 "issei",
-                "--new",
-                "--tab",
+                "--split",
+                "left",
+                "--size",
+                "65%",
+                "--at",
+                "1",
+                "--at-title",
+                "debug - demo-web",
                 "--cwd",
                 &web,
                 "--title",
@@ -7415,22 +7471,96 @@ fn make_source(
     (k, f, p)
 }
 
+/// A fake `make` (3.52.0): each in-panel run's args, environment and
+/// dir recorded; a line on stdout and one on stderr; then it holds until
+/// stopped (`hold`), or exits `code`.
+/// One in-panel make: its args, environment and dir.
+type MakeCall = (Vec<String>, Vec<(String, String)>, PathBuf);
+
+struct FakeMake {
+    calls: Mutex<Vec<MakeCall>>,
+    hold: bool,
+    code: i32,
+}
+
+impl FakeMake {
+    fn new(hold: bool, code: i32) -> Arc<FakeMake> {
+        Arc::new(FakeMake {
+            calls: Mutex::new(Vec::new()),
+            hold,
+            code,
+        })
+    }
+
+    fn calls(&self) -> Vec<MakeCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Runner for FakeMake {
+    fn run(
+        &self,
+        args: &[String],
+        _: Duration,
+        _: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        panic!("make runs as a group, never so: {args:?}")
+    }
+
+    fn stream_group(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+        on_pid: &mut dyn FnMut(u32),
+        sink: &mut dyn FnMut(Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((args.to_vec(), env.to_vec(), cwd.to_path_buf()));
+        // No real pid: 0 is never put in the live table.
+        on_pid(0);
+        sink(Pipe::Out, b"uv run pytest -q\n3 passed in 0.1s\n");
+        sink(Pipe::Err, b"make: *** [test] Error 2\n");
+        if self.hold {
+            let t = Instant::now();
+            while !stop.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // As a process group SIGTERMed: no exit code.
+            return (None, Ok(()));
+        }
+        if self.code == 0 {
+            (Some(0), Ok(()))
+        } else {
+            (Some(self.code), Err(Failure::Exit(String::new())))
+        }
+    }
+}
+
 /// The user's "many use make files with commands; those make files
 /// should be in the root. maybe the move is to show make commands there
 /// and launch them through pluck and use output in a window there": a
 /// project with a root Makefile lists `make <target>` rows under it in
-/// All projects (the `## text` as the hint); Enter runs `make <target>`
-/// (one argument, no shell) in the project's root, in session `issei`,
-/// tab `make - <slug>: <target>`, its pane kept for the output, never a
-/// split; Enter again while it runs goes to it. Its Sync dependencies
-/// rows are gone (the Makefile says how it installs); another project
-/// keeps them.
+/// All projects (the `## text` as the hint). 3.52.0, the user's "on pluck
+/// when i run make commands seem like they spin up a new terminal
+/// session. they should be done on plucks own ui": Enter runs `make
+/// <target>` (one argument, no shell) here in the panel, in the project's
+/// root, stdin closed, its output in its run view; no Ply needed, none
+/// asked. Enter again while it runs shows that view, nothing started
+/// twice; Ctrl+k stops it; the output stays once it ends (Ctrl+o). Its
+/// Sync dependencies rows are gone (the Makefile says how it installs);
+/// another project keeps them.
 #[test]
-fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
+fn make_targets_are_rows_under_their_project_and_run_in_the_panel() {
     let tmp = scratch_events("make");
     std::fs::create_dir_all(&tmp).unwrap();
     let root = tmp.canonicalize().unwrap();
     let (mut k, f, ply) = make_source(&root);
+    let make = FakeMake::new(true, 0);
+    k.make = make.clone();
     // Run: py-uv-fastapi has a Makefile, so no sync row of its.
     let rows = level(&mut k, &[2]);
     let Row::Node { child: Some(c), .. } = row_named(&rows, "Sync dependencies").clone() else {
@@ -7464,7 +7594,14 @@ fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
             .any(|t| t.starts_with("make ")),
     );
     let test = kids[2].clone();
-    assert_eq!(k.keys(&test), ["Enter make test", "Ctrl+o the command"]);
+    assert_eq!(
+        k.keys(&test),
+        [
+            "Enter make test here",
+            "Shift+Enter in a Ply tab",
+            "Ctrl+o the command"
+        ]
+    );
     let Some(Op::Show(d)) = k.ctrl_o(id_of(&test)) else {
         panic!("Ctrl+o: the command")
     };
@@ -7474,6 +7611,9 @@ fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
         "command     make test",
         "phony       yes",
         "tab         make - py-uv-fastapi: test (Ply session issei)",
+        "Enter runs it here in the panel",
+        "Its stdin is closed and it has no terminal",
+        "Shift+Enter runs it in that Ply tab instead",
         "nothing is written in the project",
     ] {
         assert!(text.contains(want), "{want}: {text}");
@@ -7481,7 +7621,145 @@ fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
     let Action::Issei(Op::Make(n)) = k.activate(&test) else {
         panic!("Enter runs make")
     };
-    assert_eq!(k.make(n, &waker()), RowLaunch::InPly);
+    let id = RUN_ID | n as u64;
+    assert_eq!(k.make(n, &waker()), RowLaunch::Show(id));
+    let t = Instant::now();
+    while make.calls().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(2), "make never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let proj = root.join("py-uv-fastapi");
+    let (args, env, cwd) = make.calls()[0].clone();
+    assert_eq!(args, ["test"], "the target, one argument, no shell");
+    assert_eq!(env, [("PATH".to_string(), k.launch_path())]);
+    assert_eq!(cwd, proj, "the Makefile's dir");
+    assert!(
+        ply.calls().iter().all(|c| c[0] == "--version"),
+        "no Ply run, ls or focus: {:?}",
+        ply.calls()
+    );
+    assert!(
+        !calls(&f).iter().any(|c| c.iter().any(|a| a == "make")),
+        "Issei runs nothing: {:?}",
+        calls(&f)
+    );
+    // Its run view: what it runs and where, stdin closed, its output.
+    assert!(k.running(id));
+    let t = Instant::now();
+    while !view_text(&k, id).contains("3 passed") {
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "{}",
+            view_text(&k, id)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let v = view_text(&k, id);
+    assert!(
+        v.starts_with(&format!(
+            "make test in {} · stdin closed (no terminal)",
+            proj.display()
+        )),
+        "{v}"
+    );
+    assert_eq!(
+        k.detail(id).map(|d| d.title),
+        Some("make - py-uv-fastapi: test".to_string())
+    );
+    // While it runs: Enter shows it again, nothing twice; Shift+Enter
+    // does not start it in Ply as well.
+    let kids = level(&mut k, &[0, p]);
+    assert_eq!(
+        k.keys(&kids[2]),
+        ["Enter its output", "Ctrl+k stop", "Ctrl+o the command"]
+    );
+    assert_eq!(k.make(n, &waker()), RowLaunch::Show(id));
+    assert_eq!(
+        k.make_tab_op(id_of(&kids[2])),
+        Some(Op::MakeInPly(n)),
+        "Shift+Enter on a make row"
+    );
+    assert_eq!(k.make_in_ply(n, &waker()), RowLaunch::Show(id));
+    status_with(&mut k, "running here in the panel already");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(make.calls().len(), 1, "one run");
+    assert!(ply_runs_of(&ply).is_empty(), "{:?}", ply.calls());
+    // Ctrl+k on its row: the SIGTERM (here: the stop flag).
+    assert_eq!(
+        k.stop(id_of(&kids[2]), &waker()).as_deref(),
+        Some("stopping… (SIGTERM sent)")
+    );
+    let t = Instant::now();
+    while k.running(id) {
+        k.receive();
+        assert!(t.elapsed() < Duration::from_secs(2), "still running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    status_with(&mut k, "make - py-uv-fastapi: test: stopped · ");
+    let v = view_text(&k, id);
+    assert!(v.contains("3 passed"), "the output stays: {v}");
+    let Some(Body::Rich {
+        run: Some(RunState::Done(end)),
+        ..
+    }) = k.detail(id).map(|d| d.body)
+    else {
+        panic!("ended")
+    };
+    assert!(end.starts_with("stopped · "), "{end}");
+    let kids = level(&mut k, &[0, p]);
+    assert_eq!(
+        k.keys(&kids[2]),
+        [
+            "Enter make test here",
+            "Shift+Enter in a Ply tab",
+            "Ctrl+o last run"
+        ]
+    );
+    assert_eq!(k.ctrl_o(id_of(&kids[2])), Some(Op::LastRun(n)));
+    // A target that fails: its exit and last stderr line in the footer,
+    // and in its view where it can have a terminal.
+    let failing = FakeMake::new(false, 2);
+    k.make = failing.clone();
+    assert_eq!(k.make(n, &waker()), RowLaunch::Show(id));
+    status_with(&mut k, "make - py-uv-fastapi: test: exit 2");
+    let v = view_text(&k, id);
+    assert!(
+        v.contains("Shift+Enter on its row runs it in a Ply tab"),
+        "{v}"
+    );
+    assert_eq!(failing.calls().len(), 1);
+    assert!(
+        ply.calls().iter().all(|c| c[0] == "--version"),
+        "never Ply: {:?}",
+        ply.calls()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 3.52.0: Shift+Enter on a make row is 3.50.0's Enter: `make <target>`
+/// in its Ply tab (a terminal, for a target that asks for input), in the
+/// project's root, session `issei`, tab `make - <slug>: <target>`, its
+/// pane kept for the output, never a split; Enter (or Shift+Enter) while
+/// it runs there goes to it.
+#[test]
+fn shift_enter_runs_a_make_target_in_its_ply_tab() {
+    let tmp = scratch_events("make-ply");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let root = tmp.canonicalize().unwrap();
+    let (mut k, f, ply) = make_source(&root);
+    let make = FakeMake::new(true, 0);
+    k.make = make.clone();
+    let projects = level(&mut k, &[0]);
+    let Row::Node { child: Some(p), .. } = row_named(&projects, "py-uv-fastapi").clone() else {
+        panic!("a project group")
+    };
+    let test = level(&mut k, &[0, p])[2].clone();
+    let Some(Op::MakeInPly(n)) = k.make_tab_op(id_of(&test)) else {
+        panic!("Shift+Enter: in a Ply tab")
+    };
+    let svc = level(&mut k, &[0, p])[0].clone();
+    assert_eq!(k.make_tab_op(id_of(&svc)), None, "svc: not a make row");
+    assert_eq!(k.make_in_ply(n, &waker()), RowLaunch::InPly);
     status_with(&mut k, "running in Ply");
     let runs = ply_runs_of(&ply);
     assert_eq!(runs.len(), 1, "{runs:?}");
@@ -7509,12 +7787,14 @@ fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
     assert!(run.contains(&"--keep".to_string()), "the output stays");
     assert_eq!(run[run.len() - 2..], ["make", "test"]);
     never_split(&ply);
+    assert!(make.calls().is_empty(), "nothing in the panel");
     assert!(
         !calls(&f).iter().any(|c| c.iter().any(|a| a == "make")),
         "Issei runs nothing: {:?}",
         calls(&f)
     );
-    // While it runs: its row says so; Enter goes to it, nothing again.
+    // While it runs there: its row says so; Enter goes to it, nothing
+    // again, nothing in the panel either.
     let kids = level(&mut k, &[0, p]);
     assert!(
         tag_of(&kids[2]).starts_with("running "),
@@ -7524,7 +7804,41 @@ fn make_targets_are_rows_under_their_project_and_run_in_their_tab() {
     assert_eq!(k.keys(&kids[2])[..2], ["Enter go to it", "Ctrl+k stop"]);
     assert_eq!(k.make(n, &waker()), RowLaunch::InPly);
     status_with(&mut k, "went to its tab");
+    assert_eq!(k.make_in_ply(n, &waker()), RowLaunch::InPly);
+    status_with(&mut k, "went to its tab");
     assert_eq!(ply_runs_of(&ply).len(), 1, "one copy");
+    assert!(make.calls().is_empty(), "nothing in the panel");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 3.52.0: no Ply (or one too old to run): Enter still runs a make
+/// target in the panel; Shift+Enter says what it needs and how to run it
+/// in a terminal, and starts nothing.
+#[test]
+fn a_make_target_runs_in_the_panel_without_ply() {
+    let tmp = scratch_events("make-no-ply");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let root = tmp.canonicalize().unwrap();
+    let (mut k, _f, _ply) = make_source(&root);
+    k.ply = None;
+    let make = FakeMake::new(false, 0);
+    k.make = make.clone();
+    let projects = level(&mut k, &[0]);
+    let Row::Node { child: Some(p), .. } = row_named(&projects, "py-uv-fastapi").clone() else {
+        panic!("a project group")
+    };
+    let test = level(&mut k, &[0, p])[2].clone();
+    let Some(Op::MakeInPly(n)) = k.make_tab_op(id_of(&test)) else {
+        panic!("Shift+Enter: in a Ply tab")
+    };
+    assert_eq!(k.make_in_ply(n, &waker()), RowLaunch::Wait);
+    let said = status_with(&mut k, "a make target in a Ply tab");
+    assert!(said.contains("Enter runs it here in the panel"), "{said}");
+    assert!(said.contains("&& make test"), "{said}");
+    assert!(make.calls().is_empty());
+    assert_eq!(k.make(n, &waker()), RowLaunch::Show(RUN_ID | n as u64));
+    status_with(&mut k, "make - py-uv-fastapi: test: done");
+    assert_eq!(make.calls().len(), 1);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

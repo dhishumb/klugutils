@@ -121,6 +121,23 @@ pub trait Runner: Send + Sync {
         let _ = (env, on_pid);
         self.stream(args, None, Duration::from_secs(24 * 3600), Some(stop), sink)
     }
+
+    /// `stream_term` in `cwd`, the child leading a process group of its
+    /// own whose every process gets the SIGTERM, stdin closed (3.52.0: a
+    /// make target in the panel, `command::stream_group`). The default is
+    /// `stream_term`, `cwd` dropped (the fakes override it).
+    fn stream_group(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        stop: &AtomicBool,
+        on_pid: &mut dyn FnMut(u32),
+        sink: &mut dyn FnMut(Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        let _ = cwd;
+        self.stream_term(args, env, stop, on_pid, sink)
+    }
 }
 
 /// The real binary at the path.
@@ -190,6 +207,19 @@ impl Runner for Bin {
     ) -> (Option<i32>, Result<(), Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         command::stream_term(&self.0, &a, env, stop, on_pid, sink)
+    }
+
+    fn stream_group(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        stop: &AtomicBool,
+        on_pid: &mut dyn FnMut(u32),
+        sink: &mut dyn FnMut(Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        command::stream_group(&self.0, &a, env, cwd, stop, on_pid, sink)
     }
 }
 

@@ -944,14 +944,29 @@ pub fn run_given(
     env: &[(String, String)],
     how: &str,
 ) -> Result<Started, String> {
+    run_given_or_refused(ply, log, args, env, how).map_err(|(_, e)| e)
+}
+
+/// `run_given`, a refusal told apart (3.52.0: Kludge split beside Issei
+/// falls back to a tab of its own only when Ply refused the split):
+/// `Err((true, what Ply said))` when it exited non-zero, so nothing
+/// started; `Err((false, why))` for anything else (a timeout, an answer
+/// it could not read), which may have started, and is not tried again.
+pub fn run_given_or_refused(
+    ply: &dyn Runner,
+    log: &str,
+    args: &[String],
+    env: &[(String, String)],
+    how: &str,
+) -> Result<Started, (bool, String)> {
     let t = Instant::now();
     let (code, r) = ply.run_env(args, env, TIMEOUT);
     let ms = t.elapsed().as_millis();
     let session = args.get(1).map_or("", String::as_str);
     let got = match r {
-        Ok(o) => started(&o.text),
-        Err(Failure::Exit(e)) => Err(said(&e)),
-        Err(f) => Err(format!("ply run: {f}")),
+        Ok(o) => started(&o.text).map_err(|e| (false, e)),
+        Err(Failure::Exit(e)) => Err((true, said(&e))),
+        Err(f) => Err((false, format!("ply run: {f}"))),
     };
     match &got {
         Ok(s) => say!(
@@ -959,7 +974,7 @@ pub fn run_given(
             s.pane,
             s.tab + 1
         ),
-        Err(e) => say!(
+        Err((_, e)) => say!(
             "{log}: ply run {session} ({how}) exit {} in {ms} ms: {}",
             code.map_or("-".into(), |c| c.to_string()),
             log_line(e)

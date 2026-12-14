@@ -475,6 +475,12 @@ pub const KEYS: &[Binding] = &[
         "a Run row: debug it",
         Place::In(topic::ISSEI),
     ),
+    // 3.52.0: Enter runs a make target in the panel; this, in Ply.
+    row(
+        &["Shift+Enter"],
+        "a make row: run it in a Ply tab (a terminal, for input) instead of the panel",
+        Place::In(topic::ISSEI),
+    ),
     row(
         &["Left", "Right"],
         "a Run row, nothing typed: its env",

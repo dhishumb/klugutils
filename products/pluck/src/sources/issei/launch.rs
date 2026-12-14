@@ -14,6 +14,16 @@
 //! SIGTERM them and wait a little, so a launch does not outlive Pluck by
 //! accident. A SIGKILLed Pluck still leaves them: Run › Restore after a
 //! crash (`issei restore`).
+//!
+//! 3.52.0, the user's "on pluck when i run make commands seem like they
+//! spin up a new terminal session. they should be done on plucks own ui":
+//! a make target runs here too (`RunKind::Make`): `make <target>` itself
+//! (no shell) in the Makefile's dir, the launch PATH, stdin closed, as the
+//! leader of a process group of its own (`Runner::stream_group`), so its
+//! one SIGTERM reaches every recipe make started. Its group is in `LIVE`
+//! too (`GROUP`), so `pluck quit` and the daemon's SIGTERM stop it as
+//! they stop a launch; `live()` counts launches only (Restore waits for
+//! those).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -46,6 +56,9 @@ pub enum RunKind {
     /// line per run, the summary, each error, once it ends (1.6.2: exit 1
     /// when there are errors, the object still printed).
     RestoreJson,
+    /// 3.52.0: `make <target>` in the project's root: plain lines, its
+    /// group stopped with one SIGTERM.
+    Make,
 }
 
 impl RunKind {
@@ -58,8 +71,9 @@ impl RunKind {
 pub struct Run {
     pub title: String,
     /// A dim line above its output (3.16.0: a launch run here because
-    /// Ply is older than 2.7.0, or missing).
-    pub note: Option<&'static str>,
+    /// Ply is older than 2.7.0, or missing; 3.52.0: a make target's dir
+    /// and that its stdin is closed).
+    pub note: Option<String>,
     pub kind: RunKind,
     pub since: Instant,
     pub stop: Arc<AtomicBool>,
@@ -346,12 +360,16 @@ pub fn run_tag(r: &Run) -> String {
 }
 
 /// A run's thread: stream the call into `out` (a launch's pid in `LIVE`
-/// while it runs), log it as verb, exit code and time (never its
-/// output), then the end line and what the footer says.
+/// while it runs, a make's group), log it as verb, exit code and time
+/// (never its output), then the end line and what the footer says. `cwd`
+/// (3.52.0, a make target): run there, in a process group of its own
+/// (`Runner::stream_group`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_thread(
     r: &dyn Runner,
     args: &[String],
     env: &[(String, String)],
+    cwd: Option<&Path>,
     stop: &AtomicBool,
     out: &Mutex<RunOut>,
     kind: RunKind,
@@ -361,23 +379,29 @@ pub(super) fn run_thread(
     // thread's signal mask, and an `issei` started with SIGTERM blocked
     // never sees the one Ctrl+k sends (measured 2026-11-04).
     let t = Instant::now();
-    let verb = verb_of(args);
+    let verb = if kind == RunKind::Make {
+        format!("make {}", verb_of(args))
+    } else {
+        verb_of(args)
+    };
     let mut pid = 0;
-    let (code, res) = r.stream_term(
-        args,
-        env,
-        stop,
-        &mut |p| {
-            pid = p;
-            if kind == RunKind::Launch {
-                register(p);
-            }
-            say!("issei: {verb} started (pid {p})");
-        },
-        &mut |pipe, b| lock(out).take(pipe, b, kind),
-    );
+    let mut started = |p: u32| {
+        pid = p;
+        match kind {
+            RunKind::Launch => register(p),
+            RunKind::Make => register(p | GROUP),
+            _ => {}
+        }
+        say!("issei: {verb} started (pid {p})");
+    };
+    let mut sink = |pipe, b: &[u8]| lock(out).take(pipe, b, kind);
+    let (code, res) = match cwd {
+        Some(dir) => r.stream_group(args, env, dir, stop, &mut started, &mut sink),
+        None => r.stream_term(args, env, stop, &mut started, &mut sink),
+    };
     if pid != 0 {
         unregister(pid);
+        unregister(pid | GROUP);
     }
     let took_ = took(t.elapsed());
     let ms = t.elapsed().as_millis();
@@ -402,12 +426,17 @@ pub(super) fn run_thread(
     match (&res, code) {
         (Err(Failure::Spawn(e)), _) => say!("issei: {verb} did not start ({ms} ms): {e}"),
         (Err(_), Some(c)) if answered => say!("issei: {verb} exit {c} in {ms} ms: with errors"),
+        // 3.52.0: a make's stderr is its recipes' output: never logged.
+        (Err(_), Some(c)) if kind == RunKind::Make => say!("issei: {verb} exit {c} in {ms} ms"),
         (Err(_), Some(c)) => say!(
             "issei: {verb} exit {c} in {ms} ms{counts}: {}",
             log_line(&o.stderr())
         ),
         (_, Some(c)) if stopped => {
             say!("issei: {verb} stopped (SIGTERM), exit {c} in {ms} ms{counts}")
+        }
+        (_, None) if stopped && kind == RunKind::Make => {
+            say!("issei: {verb} stopped (SIGTERM) after {ms} ms")
         }
         (_, Some(c)) => say!("issei: {verb} exit {c} in {ms} ms{counts}"),
         (_, None) => say!("issei: {verb} ended by a signal after {ms} ms{counts}"),
@@ -434,7 +463,9 @@ pub(super) fn run_thread(
         say!("issei: restore: the run(s) named had closed already");
     }
     o.ok = res.is_ok() || closed || answered;
-    o.newer = !o.ok && needs_newer(&o.stderr());
+    // Issei's words only: make's stderr is its recipes'.
+    let issei = kind != RunKind::Make;
+    o.newer = issei && !o.ok && needs_newer(&o.stderr());
     o.needs_force = kind == RunKind::Launch
         && !o.ok
         && !o.planned
@@ -449,6 +480,9 @@ pub(super) fn run_thread(
             parse::count(o.restore.as_ref().map_or(0, |p| p.errors.len()), "error")
         ),
         (_, Some(0)) if stopped => format!("stopped · {took_}"),
+        // 3.52.0: make dies of the SIGTERM it was sent (it passes it on
+        // by ending itself with it): stopped, not "ended by a signal".
+        (_, None) if stopped && kind == RunKind::Make => format!("stopped · {took_}"),
         (_, Some(c)) if kind == RunKind::Launch && (c != 0 || o.failed) => {
             format!("failed · exit {c} · {took_}")
         }
@@ -462,7 +496,7 @@ pub(super) fn run_thread(
         .find(|l| !l.is_empty());
     // A store this Mac cannot open (2.0.0): its line, verbatim (it names
     // `issei store recover` / `import`).
-    let store = if o.ok {
+    let store = if o.ok || !issei {
         None
     } else {
         parse::store_closed(&o.stderr())
@@ -488,6 +522,14 @@ pub(super) fn run_thread(
                     Some(e) if !o.ok => format!("{title}: {e}"),
                     _ => format!("{title}: {end}"),
                 },
+            },
+            // 3.52.0: make's own last word on stderr (`make: *** [test]
+            // Error 2`), not its first (a warning a recipe printed).
+            RunKind::Make if o.ok && stopped => format!("{title}: {end}"),
+            RunKind::Make if o.ok => format!("{title}: done · {end}"),
+            RunKind::Make => match o.stderr().lines().map(str::trim).rfind(|l| !l.is_empty()) {
+                Some(e) => format!("{title}: {end} · {e}"),
+                None => format!("{title}: {end}"),
             },
             RunKind::Restore | RunKind::RestoreJson | RunKind::Prep if o.ok => {
                 match o.last_said() {
@@ -518,8 +560,23 @@ pub(super) fn run_thread(
 // ───────── live launches, for Pluck's own end ─────────
 
 /// The pids of launches running now (0: a free slot). Fixed, so a signal
-/// handler can read it.
+/// handler can read it. 3.52.0: a make's pid with `GROUP` set, its whole
+/// process group stopped.
 static LIVE: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
+/// In `LIVE`: the pid leads a process group (a make target), and the
+/// SIGTERM goes to the group. Pids are below 2^31.
+const GROUP: u32 = 1 << 31;
+
+/// SIGTERM to a `LIVE` entry: its group (`GROUP`), else its pid.
+/// Async-signal-safe (kill only).
+fn term_entry(e: u32) {
+    if e & GROUP != 0 {
+        crate::command::terminate_group(e & !GROUP);
+    } else {
+        crate::command::terminate(e);
+    }
+}
 
 fn register(pid: u32) {
     for slot in &LIVE {
@@ -542,15 +599,25 @@ fn unregister(pid: u32) {
     }
 }
 
-/// How many launches run now.
+/// How many launches run now (a make target's group is not one: Restore
+/// waits for launches only).
 pub fn live() -> usize {
+    LIVE.iter()
+        .map(|s| s.load(Ordering::SeqCst))
+        .filter(|&e| e != 0 && e & GROUP == 0)
+        .count()
+}
+
+/// How many launches and make groups run now (`stop_all` waits for both).
+fn any_live() -> usize {
     LIVE.iter()
         .filter(|s| s.load(Ordering::SeqCst) != 0)
         .count()
 }
 
-/// `pluck quit`: SIGTERM every live launch and wait up to `grace` for
-/// them to end (their threads reap them).
+/// `pluck quit`: SIGTERM every live launch (3.52.0: and make target's
+/// group) and wait up to `grace` for them to end (their threads reap
+/// them).
 pub fn stop_all(grace: Duration) {
     let pids: Vec<u32> = LIVE
         .iter()
@@ -560,15 +627,18 @@ pub fn stop_all(grace: Duration) {
     if pids.is_empty() {
         return;
     }
-    say!("issei: quitting: SIGTERM to {} launch(es)", pids.len());
+    say!(
+        "issei: quitting: SIGTERM to {} launch(es) or make(s)",
+        pids.len()
+    );
     for &p in &pids {
-        crate::command::terminate(p);
+        term_entry(p);
     }
     let t = Instant::now();
-    while live() > 0 && t.elapsed() < grace {
+    while any_live() > 0 && t.elapsed() < grace {
         std::thread::sleep(Duration::from_millis(20));
     }
-    match live() {
+    match any_live() {
         0 => say!(
             "issei: every launch ended in {} ms",
             t.elapsed().as_millis()
@@ -610,7 +680,7 @@ extern "C" fn on_sigterm(_: libc::c_int) {
         for slot in &LIVE {
             let p = slot.load(Ordering::SeqCst);
             if p != 0 {
-                libc::kill(p as libc::pid_t, libc::SIGTERM);
+                term_entry(p);
                 any = true;
             }
         }
@@ -625,10 +695,11 @@ extern "C" fn on_sigterm(_: libc::c_int) {
             }
             any = false;
             for slot in &LIVE {
-                let p = slot.load(Ordering::SeqCst);
-                if p == 0 {
+                let e = slot.load(Ordering::SeqCst);
+                if e == 0 {
                     continue;
                 }
+                let p = e & !GROUP;
                 let mut st = 0;
                 let r = libc::waitpid(p as libc::pid_t, &mut st, libc::WNOHANG);
                 // Ended (reaped here), or reaped by its thread already.
@@ -980,7 +1051,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             });
-            match run_thread(&sh, &args, &[], &stop, &out, RunKind::Prep, "sh") {
+            match run_thread(&sh, &args, &[], None, &stop, &out, RunKind::Prep, "sh") {
                 super::super::Payload::Ran { status, .. } => status,
                 _ => panic!("a run's end"),
             }
@@ -989,6 +1060,65 @@ mod tests {
         let o = lock(&out);
         assert_eq!(texts(&o), ["up", "got-term"]);
         assert!(o.end.as_deref().unwrap().starts_with("stopped · "));
+    }
+
+    /// 3.52.0: a make target in the panel, through `run_thread` and the
+    /// real make: found on the PATH given, run in its Makefile's dir,
+    /// stdin closed (a recipe that reads gets end-of-file at once, never
+    /// hangs), its output in the view; a failing one says its exit and
+    /// make's own last line, never logged.
+    #[test]
+    fn a_make_target_runs_in_its_dir_with_stdin_closed() {
+        if !Path::new("/usr/bin/make").exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pluck-make-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Makefile"),
+            ".PHONY: test ask bad\ntest:\n\t@echo in-$$(basename $$(pwd))\nask:\n\t@read x || echo stdin-eof\nbad:\n\t@echo oops >&2; exit 3\n",
+        )
+        .unwrap();
+        let make = crate::sources::cli::Bin(PathBuf::from("make"));
+        let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let run = |target: &str| {
+            let stop = AtomicBool::new(false);
+            let out = Mutex::new(RunOut::default());
+            let t = Instant::now();
+            let got = run_thread(
+                &make,
+                &[target.to_string()],
+                &env,
+                Some(&dir),
+                &stop,
+                &out,
+                RunKind::Make,
+                "make - x: t",
+            );
+            assert!(t.elapsed() < Duration::from_secs(10), "{target} hung");
+            let super::super::Payload::Ran { status, .. } = got else {
+                panic!("a run's end")
+            };
+            (status, out.into_inner().unwrap())
+        };
+        let (status, o) = run("test");
+        assert_eq!(texts(&o), [format!("in-{name}").as_str()]);
+        assert!(
+            o.ok && status.starts_with("make - x: t: done · "),
+            "{status}"
+        );
+        let (_, o) = run("ask");
+        assert_eq!(texts(&o), ["stdin-eof"]);
+        let (status, o) = run("bad");
+        assert!(!o.ok);
+        // make's own last word, after the recipe's `oops`.
+        assert!(
+            status.starts_with("make - x: t: exit 2 · ") && status.ends_with("Error 3"),
+            "{status}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

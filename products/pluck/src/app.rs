@@ -2530,12 +2530,19 @@ impl PluckApp {
                     self.handoff = true;
                 }
             }
-            // 3.50.0: a make target, in its tab.
-            Op::Make(n) => {
-                if i.make(n, &wake) == sources::issei::RowLaunch::InPly {
-                    self.handoff = true;
-                }
-            }
+            // 3.50.0: a make target, in its tab. 3.52.0: here in the
+            // panel, its run view (the panel stays); Shift+Enter in its
+            // tab (or a run of it in Ply: gone to).
+            Op::Make(n) => match i.make(n, &wake) {
+                sources::issei::RowLaunch::InPly => self.handoff = true,
+                sources::issei::RowLaunch::Show(id) => self.open_detail(ctx, SourceId::Issei, id),
+                sources::issei::RowLaunch::Wait => {}
+            },
+            Op::MakeInPly(n) => match i.make_in_ply(n, &wake) {
+                sources::issei::RowLaunch::InPly => self.handoff = true,
+                sources::issei::RowLaunch::Show(id) => self.open_detail(ctx, SourceId::Issei, id),
+                sources::issei::RowLaunch::Wait => {}
+            },
             Op::Show(id) => self.open_detail(ctx, SourceId::Issei, id),
         }
     }
@@ -6713,7 +6720,8 @@ impl PluckApp {
             return;
         }
         // Shift+Enter on an Issei Run row (3.25.0): debug it (the
-        // chooser, or the debug tab). Before Enter, which matches it.
+        // chooser, or the debug tab); 3.52.0: on a make row, in its Ply
+        // tab. Before Enter, which matches it.
         let issei_row = match items.get(self.selected) {
             Some(Row::Node {
                 source: SourceId::Issei,
@@ -6724,7 +6732,10 @@ impl PluckApp {
             _ => None,
         };
         if self.mode == Mode::Search
-            && let Some(op) = issei_row.and_then(|id| self.registry.issei.as_ref()?.debug_op(id))
+            && let Some(op) = issei_row.and_then(|id| {
+                let i = self.registry.issei.as_ref()?;
+                i.debug_op(id).or_else(|| i.make_tab_op(id))
+            })
             && consume(Modifiers::SHIFT, Key::Enter)
         {
             self.issei_op(ctx, op);

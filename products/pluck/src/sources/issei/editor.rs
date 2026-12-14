@@ -296,12 +296,16 @@ impl Editor {
 }
 
 /// A terminal editor's pane (3.48.0, `Editor::in_pane`; 3.50.0 in a tab
-/// of its own).
+/// of its own; 3.52.0 left of Issei in the debug tab).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InPane {
-    /// Opened, in its tab, with this argv.
+    /// Opened left of Issei, with this argv.
     Opened(Vec<String>),
-    /// Its pane from the target's last run kept (Issei in a new tab).
+    /// Opened in a tab of its own, with this argv: Ply refused the split
+    /// beside Issei, and why (3.52.0).
+    OpenedTab(Vec<String>, String),
+    /// Its pane from the target's last run kept (Issei split in beside
+    /// it).
     Kept,
     /// Ply did not open it: why.
     Failed(String),
@@ -562,11 +566,15 @@ pub fn tell(
     let said = if terminal {
         match pane {
             Some(InPane::Opened(_)) => format!(
-                "{prog} opened in its own tab; attach from it: debuggers listening on {}{miss} {DETAILS}",
+                "{prog} opened left of Issei; attach from it: debuggers listening on {}{miss} {DETAILS}",
+                ports.join(", ")
+            ),
+            Some(InPane::OpenedTab(_, why)) => format!(
+                "{prog} opened in a tab of its own, {why}; attach from it: debuggers listening on {}{miss} {DETAILS}",
                 ports.join(", ")
             ),
             Some(InPane::Kept) => format!(
-                "{prog} kept in its own tab; attach from it: debuggers listening on {}{miss} {DETAILS}",
+                "{prog} kept left of Issei; attach from it: debuggers listening on {}{miss} {DETAILS}",
                 ports.join(", ")
             ),
             _ => format!(
@@ -656,16 +664,21 @@ pub fn tell(
         d.push_str(&match pane {
             Some(InPane::Opened(argv)) => format!(
                 "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it \
-                 in its own tab: {}\n",
+                 left of Issei: {}\n",
+                crate::terminal::shell_line(argv)
+            ),
+            Some(InPane::OpenedTab(argv, why)) => format!(
+                "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Pluck opened it \
+                 in a tab of its own, {why}: {}\n",
                 crate::terminal::shell_line(argv)
             ),
             Some(InPane::Kept) => format!(
                 "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): its pane from \
-                 the last run is kept, in its own tab.\n"
+                 the last run is kept, left of Issei.\n"
             ),
             Some(InPane::Failed(e)) => format!(
                 "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Ply did not open \
-                 it in its own tab ({e}); open it yourself and attach from it.\n"
+                 it ({e}); open it yourself and attach from it.\n"
             ),
             None => format!(
                 "\n{prog} is a terminal app (Issei's editor-is-a-terminal-app): Pluck starts \
