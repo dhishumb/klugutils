@@ -3124,6 +3124,11 @@ impl App {
             Action::Search => self.open_search(SearchMode::Files, None, None),
             Action::ProfilePick => self.open_profile_picker(PickFor::App),
             Action::SessionSwitch => self.open_session_switch(),
+            // The Editor's project picker (`debug-project:` with nothing).
+            Action::DebugProject => self.open_tab_with(
+                "editor",
+                &[kludge_tab_api::TARGET_DEBUG_PROJECT.to_string()],
+            ),
             Action::UpdateDismiss => {
                 self.services.update.dismiss();
             }

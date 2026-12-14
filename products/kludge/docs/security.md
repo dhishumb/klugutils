@@ -155,6 +155,7 @@ started the daemon. Nothing calls `env_clear`.
 | DAP adapters | `lldb-dap`, `codelldb --port 0`, `dlv dap`, `<py> -m debugpy.adapter`, `node ...dapDebugServer.js 0`, or `adapter_command` | child env | DAP | yes (F5) |
 | DAP `pre_launch` | `sh -c <pre_launch>` after `${...}` substitution - refused when a variable's value holds a shell character (7.0) | child env | - | yes |
 | DAP run without debugger | the launch's program | child env + the launch `env` | `/dev/null` | yes (`r`) |
+| Debug a project (8.19) | `<issei> launch <slug> \| --profile <p> [--env e] [--apps ..] (--mode debug \| --debug-apps ..) [--env-policy p] --force --events <file>`, Issei found on the child env's `PATH` (the CLI's: its own), started by its full path in its own process group; `issei list --json` / `profile list --json` for the picker; `issei --version` by the CLI. No secret in argv: names only | child env | stdin and stdout `/dev/null`, stderr read as lines into the ISSEI tab | yes (`kludge debug --project`, `<leader> d p`); one SIGTERM on `<leader> d q` or when the tab goes, none on `<leader> d l` |
 | DAP discovery / installs | `npm root -g`, `which`, `xcrun -f`, `<py> -c "import debugpy"`; `go install dlv@latest`, `uv tool install debugpy` / pipx / venv pip, js-debug `curl ... | tar` (pinned version, no checksum) | server env / child env | null / tty | F5 / after a prompt |
 | Git tab | `git ...`, `gh pr list / view / diff / create --title T --body-file F`, `gh pr review / comment --body-file`, `gh api ... --input <file>` / `-F body=@-`; an inline review comment `gh api ... -f body=<text>` | child env (+ `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` for rewords, `GIT_TERMINAL_PROMPT=0` for PR fetches) | mostly none | yes; `git status` auto on refresh |
 | Git custom commands | `sh -c <[git] commands entry>`, placeholders single-quoted | child env | - | yes |
@@ -232,6 +233,8 @@ keeps it until replaced (`clipboard_hold.rs`).
 | HTTP script shim | `$TMPDIR/kludge-shim/` | dir `0700` (7.0) |
 | Git tab | `.git/COMMIT_EDITMSG`, `.git/KLUDGE_PR_*`, `.git/KLUDGE_SHIP_*`, `.git/kludge-rebase-todo`; reword scripts in `$TMPDIR/kludge-git-*` | umask |
 | Test-free fallback trace | `/tmp/kludge-dap.log` when there is no home | (see Data at rest) |
+
+Inside `~/.kludge`, `run/debug/issei-events-<pid>-<n>.jsonl` (8.19, `kludge debug --project`): the directory `0700`, the file `create_new` `0600`; Issei writes the launch's events (the apps' output lines among them) and Kludge tails it, removing it once Issei has exited, and a later launch removes the files of a dead kludge pid.
 
 Inside `~/.kludge`, owner-only since 7.0: `dap.log` and `draft.log`
 are created `0600` (and every file and directory is tightened on the server's start, the top level on every other: see Data at rest).

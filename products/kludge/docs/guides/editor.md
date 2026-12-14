@@ -644,3 +644,48 @@ for that run; an app left out keeps its workspace. A restarted app is
 attached again by itself: its debugger shows `waiting` and retries
 every second, backing off to five. Completions offer the sets and their
 apps.
+
+## Debug a project with Issei
+
+`kludge debug --project acme` starts every app of the Issei project
+`acme` itself (`issei launch` runs with no pane of its own) and debugs
+them in one Editor tab; `--profile both` does the same for an Issei
+profile. `--apps api,web` picks which apps run, `--debug-apps api` which
+of them run under the debugger (the rest just run), `--env dit` the
+environment and `--env-policy` what Issei does with an `.env` file it
+finds. `<leader> d p` (or the palette's "Debug a project...") lists
+Issei's projects, their apps and the profiles to pick from instead.
+It needs Issei 5.0.0 or newer on `PATH`; without it the command says
+so in one line and names `kludge debug --set ... --app ...`, which
+attaches to apps you start yourself.
+
+The tab is laid out like VS Code's debugger. The top row lists the
+apps with their state, such as `acme  1 api [attached]  2 web [running]
+3 worker [failed]`, and the step keys. The code is in the middle. A
+side column with Variables, Watch, Call Stack and Breakpoints appears
+when an app stops and goes away while everything runs; `<leader> d k`
+pins it. The bottom third of the screen is one panel across the whole
+width with three tabs: OUTPUT (the programs' output from their first
+line, before any debugger listens), DEBUG CONSOLE (the front app's
+debugger and its REPL) and ISSEI (what Issei says about the launch).
+
+`<leader> d t` gives the bottom panel the keys. There `o`, `c` and `i`
+switch its tabs, `s` picks whose output OUTPUT shows - the front app,
+each app in turn, or every app with each line tagged `[api]` - and `f`
+zooms the panel to the whole screen. `=` / `-` make it taller or
+shorter. OUTPUT is a viewer like any other: `/` searches, `v` and `y`
+copy, `k` stops following new lines and `G` follows again.
+
+An app that fails to start shows `[failed]`, OUTPUT turns to it with
+its last lines, and the status line says why. When Issei itself refuses
+the launch, the ISSEI tab comes forward with its reason.
+`<leader> w 1` to `9` bring an app to the front: its debugger, its
+console and its output.
+
+`<leader> d q` stops the apps: Kludge asks Issei once to stop, Issei
+stops them and puts the `.env` files back, and the status line says so
+when it is done. Closing the tab or the session does the same.
+`<leader> d l` leaves the apps running and closes the tab; `kludge
+debug --project acme` (the same words) takes them back, with their
+output so far, and attaches again. They keep running only while the
+kludge server does.

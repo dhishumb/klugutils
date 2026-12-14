@@ -11,6 +11,15 @@
 //! [`parse_set`]); carried as `ClientMsg::OpenTab { name: "editor",
 //! targets: ["debug-set:<json>"] }` (protocol 22) to the editor's
 //! `Tab::open_target`.
+//!
+//! `kludge debug --project <slug>` / `--profile <name>` (8.19,
+//! `docs/plans/kludge-debug-one-tab.md`; the contract Pluck's Kludge route
+//! builds on): a new session with the Editor in front that starts `issei
+//! launch` itself and debugs the apps in one tab. Parsed here (pure,
+//! [`parse_project`]); Issei found on `PATH` and its version checked
+//! (5.0.0 or newer) here, so a missing or old one is one line offering
+//! the `--set --app` attach; carried as `ClientMsg::OpenTab { name:
+//! "editor", targets: ["debug-project:<json>"] }` (no protocol change).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +46,9 @@ pub(crate) const CLOSE_USAGE: &str = "kludge debug --set <name> --close";
 /// `kludge debug --set ... --join`'s usage (8.15).
 pub(crate) const JOIN_USAGE: &str = "kludge debug --set <name> --join [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]...";
 
+/// `kludge debug --project` / `--profile`'s usage (8.19).
+pub(crate) const PROJECT_USAGE: &str = "kludge debug (--project <slug> [--apps a,b] | --profile <name>) [--env <env>] [--debug-apps a,b] [--env-policy <policy>]";
+
 /// The most of stdin `--reason -` reads; the reason itself is cut to
 /// `debug_set::REASON_MAX` after.
 const REASON_READ_MAX: u64 = 64 * 1024;
@@ -49,6 +61,7 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
             Ok(())
         }
         Some(a) if is_set_flag(a) => run_set(args),
+        Some(a) if is_project_flag(a) => run_project(args),
         Some("vscode") => {
             let dir = args
                 .get(1)
@@ -94,8 +107,168 @@ fn print_help() {
          \x20                           This terminal attaches to the session holding the set when\n\
          \x20                           no client has it (its debuggers and breakpoints as they\n\
          \x20                           are); no session holds it: opens it as --set does. One\n\
-         \x20                           attached elsewhere: exit 1, named."
+         \x20                           attached elsewhere: exit 1, named.\n\
+         kludge debug --project <slug> [--apps a,b] [--env <env>] [--debug-apps a,b] [--env-policy <p>]\n\
+         kludge debug --profile <name> [--env <env>] [--debug-apps a,b] [--env-policy <p>]\n\
+         \x20                           A new session on the Editor that starts the apps itself\n\
+         \x20                           (issei launch, no pane) and debugs them in one tab: every\n\
+         \x20                           app's output from its first line, a debugger attached as\n\
+         \x20                           each one listens. --apps: which apps run (default: the\n\
+         \x20                           enabled ones); --debug-apps: these under the debugger, the\n\
+         \x20                           rest run (default: all). <leader> d q stops the apps,\n\
+         \x20                           <leader> d l leaves them running. Needs Issei 5.0.0+ on\n\
+         \x20                           PATH; without it, attach with --set --app instead."
     );
+}
+
+/// The `--project` forms' flags (also `--project=x`).
+fn is_project_flag(a: &str) -> bool {
+    PROJECT_FLAGS
+        .iter()
+        .any(|f| a == *f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+}
+
+const PROJECT_FLAGS: [&str; 6] = [
+    "--project",
+    "--profile",
+    "--env",
+    "--apps",
+    "--debug-apps",
+    "--env-policy",
+];
+
+/// A flag's value: one word, not empty, not a flag, no control
+/// characters.
+fn project_value(flag: &str, v: Option<&str>) -> Result<String, String> {
+    let v = v.ok_or_else(|| format!("{flag} needs a value - {PROJECT_USAGE}"))?;
+    if v.trim().is_empty() {
+        return Err(format!("{flag}: an empty value - {PROJECT_USAGE}"));
+    }
+    if v.starts_with('-') {
+        return Err(format!("{flag}: `{v}` is not a value - {PROJECT_USAGE}"));
+    }
+    if v.chars().any(char::is_control) {
+        return Err(format!("{flag}: a control character in the value"));
+    }
+    Ok(v.to_string())
+}
+
+/// `a,b` -> `[a, b]` (no empty name).
+fn project_list(flag: &str, v: &str) -> Result<Vec<String>, String> {
+    let names: Vec<String> = v.split(',').map(|n| n.trim().to_string()).collect();
+    if names.iter().any(String::is_empty) {
+        return Err(format!("{flag}: an empty app name in `{v}`"));
+    }
+    Ok(names)
+}
+
+/// `kludge debug --project ...` / `--profile ...` (pure): what the editor
+/// gets, without the Issei path (the caller adds it).
+pub(crate) fn parse_project(
+    args: &[String],
+) -> Result<kludge_tab_editor::debug_launch::DebugProjectOpen, String> {
+    let mut open = kludge_tab_editor::debug_launch::DebugProjectOpen::default();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if a.starts_with("--") => (f, Some(v)),
+            _ => (a, None),
+        };
+        let Some(&flag) = PROJECT_FLAGS.iter().find(|f| **f == flag) else {
+            return Err(format!("unknown argument `{a}` - {PROJECT_USAGE}"));
+        };
+        if seen.contains(&flag) {
+            return Err(format!("{flag} given twice"));
+        }
+        seen.push(flag);
+        let v = match inline {
+            Some(v) => project_value(flag, Some(v))?,
+            None => {
+                i += 1;
+                project_value(flag, args.get(i).map(String::as_str))?
+            }
+        };
+        match flag {
+            "--project" => open.project = Some(v),
+            "--profile" => open.profile = Some(v),
+            "--env" => open.env = Some(v),
+            "--apps" => open.apps = project_list(flag, &v)?,
+            "--debug-apps" => open.debug_apps = project_list(flag, &v)?,
+            _ => open.env_policy = Some(v),
+        }
+        i += 1;
+    }
+    match (&open.project, &open.profile) {
+        (None, None) => {
+            return Err(format!(
+                "--project or --profile is needed - {PROJECT_USAGE}"
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "--project and --profile go alone (a profile names its projects) - {PROJECT_USAGE}"
+            ));
+        }
+        _ => {}
+    }
+    if !open.apps.is_empty() && open.project.is_none() {
+        return Err("--apps goes with --project (a profile names its apps)".into());
+    }
+    Ok(open)
+}
+
+/// What a missing or old Issei says (one line), and the attach to use
+/// instead.
+fn issei_missing(why: &str) -> String {
+    format!(
+        "{why}; kludge debug --project needs Issei 5.0.0 or newer - to attach to apps already running: kludge debug --set <name> --app <app>=<root>:<port>:<adapter>"
+    )
+}
+
+/// Issei on this `PATH`, 5.0.0 or newer: its path.
+fn issei_checked() -> Result<PathBuf, String> {
+    use kludge_tab_editor::debug_launch::{ISSEI_MIN, find_program, parse_version};
+    let path = find_program("issei", &[]).ok_or_else(|| issei_missing("issei is not on PATH"))?;
+    let out = std::process::Command::new(&path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| issei_missing(&format!("{}: {e}", path.display())))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match parse_version(&text) {
+        Some(v) if v >= ISSEI_MIN => Ok(path),
+        Some((a, b, c)) => Err(issei_missing(&format!("issei {a}.{b}.{c} is too old"))),
+        None => Err(issei_missing(&format!(
+            "{} --version said `{}`",
+            path.display(),
+            text.trim()
+        ))),
+    }
+}
+
+fn run_project(args: &[String]) -> color_eyre::Result<()> {
+    let mut open = match parse_project(args) {
+        Ok(o) => o,
+        Err(why) => {
+            eprintln!("kludge: debug: {why}");
+            return crate::cli_out::exit(crate::cli_out::EXIT_USAGE);
+        }
+    };
+    match issei_checked() {
+        Ok(p) => open.issei = Some(p.display().to_string()),
+        Err(why) => {
+            eprintln!("kludge: debug: {why}");
+            return crate::cli_out::exit(crate::cli_out::EXIT_FAILED);
+        }
+    }
+    let json = serde_json::to_string(&open).map_err(|e| eyre!("debug: {e}"))?;
+    let target = format!("{}{json}", kludge_tab_api::TARGET_DEBUG_PROJECT);
+    crate::exit_with(crate::client::run(crate::client::ClientMode::NewWithTab(
+        "editor".into(),
+        vec![target],
+    )))
 }
 
 /// `--set` / `--app` / `--entry` / `--ended` / `--reason` (also
@@ -710,6 +883,54 @@ pub fn vscode_text(dir: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_forms_parse_and_refuse() {
+        let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let open = super::parse_project(&a(&[
+            "--project",
+            "acme",
+            "--env=dit",
+            "--apps",
+            "api,web",
+            "--debug-apps",
+            "api",
+        ]))
+        .unwrap();
+        assert_eq!(open.project.as_deref(), Some("acme"));
+        assert_eq!(open.env.as_deref(), Some("dit"));
+        assert_eq!(open.apps, ["api", "web"]);
+        assert_eq!(open.debug_apps, ["api"]);
+        assert!(open.issei.is_none());
+        let open =
+            super::parse_project(&a(&["--profile", "both", "--env-policy", "issei-wins"])).unwrap();
+        assert_eq!(open.profile.as_deref(), Some("both"));
+        assert_eq!(open.env_policy.as_deref(), Some("issei-wins"));
+        for (bad, why) in [
+            (vec!["--env", "dit"], "--project or --profile is needed"),
+            (vec!["--project", "a", "--profile", "b"], "go alone"),
+            (
+                vec!["--profile", "b", "--apps", "x"],
+                "--apps goes with --project",
+            ),
+            (vec!["--project"], "needs a value"),
+            (vec!["--project", "--env"], "is not a value"),
+            (vec!["--project="], "an empty value"),
+            (vec!["--project", "a", "--project", "b"], "given twice"),
+            (
+                vec!["--project", "a", "--apps", "x,,y"],
+                "an empty app name",
+            ),
+            (vec!["--project", "a", "extra"], "unknown argument"),
+            (vec!["--project", "a\u{7}"], "control character"),
+        ] {
+            let err = super::parse_project(&a(&bad)).unwrap_err();
+            assert!(err.contains(why), "{bad:?}: {err}");
+        }
+        assert!(super::is_project_flag("--project=x"));
+        assert!(super::is_project_flag("--profile"));
+        assert!(!super::is_project_flag("--set"));
+    }
+
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> {

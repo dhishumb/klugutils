@@ -265,6 +265,20 @@ pub(crate) fn console_line(raw: &str) -> Option<(ConsoleKind, &str, bool)> {
     Some((kind, body, false))
 }
 
+/// A trace line of the program's own output (`.. stdout` / `.. stderr`,
+/// the adapter's `output` events) - not the adapter process's stderr
+/// (`!! stderr`) or a note.
+pub(crate) fn is_program_output(raw: &str) -> bool {
+    let Some(after) = raw.strip_prefix('[') else {
+        return false;
+    };
+    let Some(i) = after.find("] ") else {
+        return false;
+    };
+    let prefix = &after[i + 2..];
+    prefix.starts_with(".. stdout") || prefix.starts_with(".. stderr")
+}
+
 /// The console's share of a batch of trace lines: its rows, a row that
 /// replaces the one before it of its kind taking its place (inside the
 /// batch; for the batch's first row, against `prev` - the console's
@@ -406,7 +420,21 @@ impl EditorTab {
         let prev = (!tail.dropped)
             .then(|| self.dap_console_rows.last().map(|r| r.kind))
             .flatten();
-        let (console, rows, drop_last) = console_batch(&tail.lines, prev);
+        // Kludge launched the apps (`kludge debug --project`): their output
+        // is the Output tab's, from Issei; the console keeps the debugger's
+        // messages (js-debug sends `console.log` on its own).
+        let launched = self.debug_set.as_ref().is_some_and(|s| s.launched);
+        let (console, rows, drop_last) = if launched {
+            let kept: Vec<String> = tail
+                .lines
+                .iter()
+                .filter(|l| !is_program_output(l))
+                .cloned()
+                .collect();
+            console_batch(&kept, prev)
+        } else {
+            console_batch(&tail.lines, prev)
+        };
         let protocol: Vec<String> = tail
             .lines
             .iter()
@@ -509,8 +537,16 @@ impl EditorTab {
             .borders(Borders::ALL)
             .title(title)
             .border_style(self.dap_pane_border_style(focused));
-        let mut inner = block.inner(area);
+        let inner = block.inner(area);
         frame.render_widget(block, area);
+        self.render_dap_console_in(frame, inner, focused);
+    }
+
+    /// The view in front (console or protocol) and the `:` line, inside
+    /// `inner` (the host drew the frame: the debug panel's Output pane, a
+    /// project's DEBUG CONSOLE tab).
+    pub(crate) fn render_dap_console_in(&mut self, frame: &mut Frame, inner: Rect, focused: bool) {
+        let mut inner = inner;
         // The `:` line takes the pane's bottom row (and the keys, so the
         // viewer draws as unfocused; the line, drawn last, places the
         // terminal cursor).

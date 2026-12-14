@@ -74,6 +74,9 @@ pub enum Action {
     /// Open the session switcher (`<leader> <leader> <leader>`). Bound as
     /// `"session.switch"`.
     SessionSwitch,
+    /// Debug a project: the Editor's project picker (`<leader> d p`;
+    /// `kludge debug --project`). Bound as `"debug.project"`.
+    DebugProject,
     /// Hide the update notice on the status row. Bound as
     /// `"update.dismiss"`.
     UpdateDismiss,
@@ -167,6 +170,8 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 #   session.end       - end this session for good (asks to confirm)
 #   session.switch    - the session switcher (<leader> <leader> <leader>)
 #   profile.pick      - the profile picker (<leader> p)
+#   debug.project     - debug a project: Issei's projects and apps in the
+#                       Editor (<leader> d p)
 #   update.dismiss    - hide the "vX.Y.Z available" line on the status row
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
@@ -371,10 +376,11 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "session.end" => Action::EndSession,
         "profile.pick" => Action::ProfilePick,
         "session.switch" => Action::SessionSwitch,
+        "debug.project" => Action::DebugProject,
         "update.dismiss" => Action::UpdateDismiss,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / tab.<name> / palette / which_key.pin / search / session.end / session.switch / profile.pick / update.dismiss)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / tab.<name> / palette / which_key.pin / search / session.end / session.switch / profile.pick / debug.project / update.dismiss)"
             ));
         }
     })

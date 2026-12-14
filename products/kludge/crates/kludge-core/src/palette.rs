@@ -237,6 +237,12 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::SessionSwitch),
         },
         PaletteEntry {
+            label: "Debug a project...".into(),
+            hint: "Issei's projects and apps: start and debug them in the Editor | <leader> d p"
+                .into(),
+            kind: PaletteKind::App(Action::DebugProject),
+        },
+        PaletteEntry {
             label: "Dismiss update notice".into(),
             hint: "hide the vX.Y.Z available line on the status row | update.dismiss".into(),
             kind: PaletteKind::App(Action::UpdateDismiss),

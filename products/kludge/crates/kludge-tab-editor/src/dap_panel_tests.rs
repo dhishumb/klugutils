@@ -494,15 +494,16 @@ fn the_console_trims_its_oldest_lines() {
     assert!(fx.tab.dap_output.doc.lines() <= DAP_OUTPUT_MAX_LINES);
 }
 
-/// Hiding the panel by any route gives the keys back: focus the Output
-/// pane, hide it, and `/` is the buffer's search, not the pane's.
+/// Hiding the panel gives the keys back: focus the Output pane, hide
+/// it, and `/` is the buffer's search, not the pane's. (`<leader> d p`
+/// was a second route; since 8.19 it picks a project to debug.)
 #[test]
 fn hiding_the_panel_drops_its_focus() {
     let mut fx = fixture("hide");
     fx.log("hello");
     fx.tab.dap_panel_open = true;
     let mode = |fx: &Fx| fx.tab.active_buffer().map(|b| b.editor.mode);
-    for hide in [" o", " dp"] {
+    for hide in [" o"] {
         feed(&mut fx.tab, " dt");
         assert_eq!(fx.tab.dap_pane_focus, DapPaneFocus::Output, "{hide}");
         feed(&mut fx.tab, hide);

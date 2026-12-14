@@ -40,6 +40,7 @@ pub(crate) const EDITOR_TABLES: &[&HelpTable] = &[
     &DEBUG,
     &BREAKPOINTS,
     &DEBUG_SETS,
+    &DEBUG_PROJECT,
     &EMPTY,
     &EXPLORER,
     &TREE_NAME,
@@ -53,6 +54,7 @@ pub(crate) const EDITOR_TABLES: &[&HelpTable] = &[
     &DAP_LAUNCH,
     &DAP_EXCEPTIONS,
     &DAP_OUTPUT,
+    &DEBUG_PROJECT_PANEL,
     &DAP_REPL,
     &DAP_STACK,
     &DAP_VARIABLES,
@@ -858,7 +860,7 @@ pub(crate) const WORKSPACES: HelpTable = HelpTable {
         (
             "<leader> w 1..9",
             "workspace N",
-            "Workspace N: in a debug set its Nth app, else the Nth saved workspace by name",
+            "Workspace N: in a debug set its Nth app; debugging a project the header's Nth app (a debugged one comes to the front, one that only runs shows in Output); else the Nth saved workspace by name",
         ),
         (
             "<leader> w l",
@@ -937,7 +939,7 @@ pub(crate) const DEBUG: HelpTable = HelpTable {
             "Pick which exceptions stop the program (once a session has named its filters)",
         ),
         (
-            "<leader> o / <leader> d p",
+            "<leader> o",
             "panel",
             "Show / hide the debug panel (a launch opens it; focus stays in the buffer)",
         ),
@@ -1005,6 +1007,33 @@ pub(crate) const DEBUG_SETS: HelpTable = HelpTable {
             "<leader> d g",
             "other stop",
             "Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint. With no file open the debug panel fills the body and its console has the keys (f zooms it, Esc gives the keys to the explorer). The console is the front app's output - prints and stderr (debugpy), console.log / console.error (node); <leader> w N shows that app's",
+        ),
+    ],
+};
+
+pub(crate) const DEBUG_PROJECT: HelpTable = HelpTable {
+    title: "Editor - debugging a project (kludge debug --project)",
+    here: "Here: normal mode - debugging a project",
+    keys: &[
+        (
+            "<leader> d p",
+            "debug a project",
+            "Pick a project, one of its apps or a run profile from Issei and debug it here: Kludge starts issei launch (no pane), shows every app's output from its first line and attaches to each app as its debugger listens. Also F4 > Debug a project..., or kludge debug --project <slug> from a shell",
+        ),
+        (
+            "<leader> d q",
+            "stop the apps",
+            "Stop the apps: Issei gets one SIGTERM, stops every app and restores the .env files; the status line says when they are down. Ending the session or the tab does the same",
+        ),
+        (
+            "<leader> d l",
+            "leave running",
+            "Let this view go and leave the apps running (the server keeps Issei); kludge debug --project <slug> again takes them back and attaches. They stop when the kludge server stops",
+        ),
+        (
+            "<leader> d k",
+            "pin the side column",
+            "Keep Variables / Watch / Call Stack / Breakpoints on the right while the apps run (by default the column shows at a stop and hides while everything runs)",
         ),
     ],
 };
@@ -1285,6 +1314,40 @@ pub(crate) const DAP_EXCEPTIONS: HelpTable = HelpTable {
             "Turn the filter on / off (a running session gets it at once)",
         ),
         ("Esc / q", "close", "Close the picker"),
+    ],
+};
+
+/// A project's bottom panel (focused) on OUTPUT or ISSEI.
+pub(crate) const DEBUG_PROJECT_PANEL: HelpTable = HelpTable {
+    title: "Editor - a project's bottom panel",
+    here: "Here: bottom panel",
+    keys: &[
+        (
+            "o / c / i",
+            "tab",
+            "OUTPUT (the apps' stdout / stderr, from Issei), DEBUG CONSOLE (the front app's debugger messages and : expressions), ISSEI (Issei's own lines: env written, pre-steps, failures)",
+        ),
+        (
+            "s",
+            "source",
+            "Whose output OUTPUT shows: the front app, each app in turn, then every app with each line tagged [app]",
+        ),
+        ("f", "zoom", "The bottom panel fills the body; again: back"),
+        (
+            "= / -",
+            "height",
+            "Two rows more / less than a third of the body",
+        ),
+        (
+            "G / k",
+            "follow",
+            "G goes to the tail and follows new lines; moving up stops following. The viewer keys work: j k / ? n v V y Y",
+        ),
+        (
+            "Esc / q / Tab",
+            "leave / next",
+            "Give the keys back to the code / the next pane (Call Stack)",
+        ),
     ],
 };
 

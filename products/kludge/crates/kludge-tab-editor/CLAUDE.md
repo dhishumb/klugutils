@@ -909,7 +909,7 @@ under 70 columns of pane `debug | <short state> | console | f zoom | t
 protocol` (`stopped :42`, `exception :42`); in a debug set the view word
 names the front app (`api console`, `api protocol`); unfocused `debug | <state> | console |
 <leader> d t focus | <leader> o hide`. **Hiding the panel drops its
-focus**: `<leader> o` and `<leader> d p` go through `dap_toggle_panel` ->
+focus**: `<leader> o` goes through `dap_toggle_panel` ->
 `dap_hide_panel` (`dap_leave_panel` first), and the key gate in
 `handle_event` gives a focused pane the keys only while the panel is on
 screen (`dap_panel_open && dap.is_some()`), else it leaves it - a hidden
@@ -1293,6 +1293,113 @@ python3` without one):
 `the_header_is_one_ascii_row`; kludge-core's
 `app_debug_set_tests::the_set_opens_and_its_keys_work_through_the_shell`
 (the `OpenTab` target and `<leader> d d` / `w N` through `App`).
+
+## Debug a project (`src/debug_project.rs`, `src/debug_launch.rs`, `src/debug_panel_bottom.rs`, 8.19)
+
+`kludge debug --project <slug>` / `--profile <name>` (kludge-core
+`debug_cmd.rs`; `docs/plans/kludge-debug-one-tab.md`) opens
+`debug-project:<json>` (`DebugProjectOpen`); empty JSON (or `<leader> d
+p`, the palette's "Debug a project...") opens the picker:
+`debug_project_picker` runs `issei list --json` and `issei profile list
+--json` on a `kludge-issei-list` thread, `poll_project_picker` fills the
+`Picker` (`debug a project`, verb `debug`; rows `<slug>  (every app,
+debugged)`, `<slug> / <app>` = `--debug-apps <app>`, `profile <name>`;
+the target JSON in `PickItem::path`, `project_picking` routes the
+`Jump` to `debug_project_pick`).
+
+**The launch** (`debug_launch::IsseiLaunch::start`): the events file
+`<run dir>/debug/issei-events-<kludge pid>-<n>.jsonl` (dir 0700,
+`create_new` 0600; `sweep_stale` removes a dead pid's), then `<issei>
+launch ... --force --events <file>` by its full path, `process_group(0)`,
+`apply_env(child_env)`, stdin / stdout null, stderr lines as Notes. The
+`kludge-issei-events` thread owns the `Child`, tails the file into
+`LaunchLog` (events in order with a `seq`, output lines in a 10,000-line
+ring), and at Issei's exit reaps it, sets `exited`, reads the rest and
+removes the file. `parse_event` maps Issei's JSON (`planned`, `output`,
+`spawned`, `up`, `done`, `exited`, `fail`, `debug_ready`, `debug_fail`,
+`all_up`, `stopping`, `teardown`, `down`; `env` / `pre` / `preflight` /
+`launch_json` as notes; a refusal's `preflight` has `app: null`); an
+unknown type is skipped. Issei's order when a service fails (seen live,
+Issei 7.3): the app's `output` lines (Python logs to stderr), `exited`,
+`fail`, `teardown {culprits}`, the other apps' `exited` by signal 15,
+`down`, Issei exit 1; a stop: `stopping`, `teardown {reason: stopped}`,
+`exited`, `down`, exit 0.
+
+**The state** (`project: Option<ProjectSession>`): the apps with their
+words (`starting` `running` `done` `failed` `exited`; while its
+debugger is attached, the debug set's word - `attached` / `stopped` /
+`waiting`...; every one `stopped` after `down`), the OUTPUT viewer (rebuilt when the source changes, else
+appended; `output_follow`), the ISSEI viewer, `source` (Front / App /
+All - All tags each line `[app]`), `tab` (Output / Console / Issei),
+`pinned`, `rows_delta`, `down`. `poll_debug_project` (from `poll`)
+takes `LaunchLog::since(seen)`. `debug_ready` for a debugpy / node app
+opens the debug set (`debug_set_open_with(.., launched: true)`, set name
+by Pluck's rule) or adds the app (`debug_set_add`); the attach then
+has no `redirectOutput` (Issei's events carry the output), and
+`sync_dap_output` keeps the debugger's own `.. stdout` / `.. stderr`
+out of the console. A `fail` of a planned app: `[failed]`, OUTPUT turns
+to it; a `fail` of anything else (a refused launch): the ISSEI tab
+comes forward. After `stopping` or `teardown` an app's `exited` is not
+news: its word stays (`stopped` once `down` comes) and the status keeps
+what explains the teardown; either way its debugger is `ended` (never
+retried on a port nothing holds). `down` after a failed app says
+`<app> failed - every app stopped, .env files restored`. Issei gone
+with no `down`: the ISSEI tab and a status.
+
+**The layout** (`render_project`, used instead of the normal render
+while `project` is set): the header row (`project_header`: the name,
+`N app [word]`, the step keys), the middle (explorer, code, and the side
+column when `project_side_wanted`: a stop, `pinned`, or a side pane
+focused; `side_width` 35% clamped 24..50, none when the code would get
+under 50 columns - the explorer yields first unless it is focused), the
+bottom panel across the whole width (`bottom_rows`: a third of the body
+plus `rows_delta`, clamped 4 .. body - 3), the status row. Zoom (`f`)
+gives the bottom panel, or a focused side pane, the whole body.
+`project_bottom_key` (the panel focused, `dap_pane_focus = Output`):
+`o` / `c` / `i` tabs, `s` source, `f` zoom, `=` / `-` size, the leader;
+the Console tab is the old Output pane's keys (`render_dap_console_in`);
+OUTPUT / ISSEI are `ViewerPane`s.
+
+**Stop and detach.** `<leader> d q` (`debug_project_stop`):
+`IsseiLaunch::stop` - one SIGTERM to Issei's pid, refused once sent,
+after `down` or after Issei exited; the status waits for `down` (`apps
+stopped, .env files restored`). `Drop` of the launch does the same, so
+closing the tab or ending the session stops the apps. `<leader> d l`
+(`debug_project_detach`) moves the launch into the server's
+`DebugSetBoard::keep_launch(key)` and closes the view, no signal; a
+later open with the same key (`project:<slug>@<env>` /
+`profile:<name>@<env>`) takes it back (`take_launch`), replays its log
+from the start and attaches again. No board (standalone): refused, `d q`
+named. A kept launch dies with the server. `<leader> d k` pins the side
+column; `<leader> w N` brings app N to the front (a set app) or shows
+its output.
+
+Help: `help.rs` `DEBUG_PROJECT`, `DEBUG_PROJECT_PANEL` (the Here table
+while the bottom panel has the keys, except the Console tab). Tests:
+`debug_project_tests` (a child of `debug_set_roots_tests`; a fake
+`/bin/sh` issei that writes a scripted events file and answers SIGTERM
+with `stopping` + `down`, the in-process `DapFake`s):
+`output_before_debug_ready_shows_and_the_attach_asks_for_none`,
+`a_failing_app_shows_failed_and_its_lines`, `all_apps_tags_each_line`,
+`switching_the_front_app_switches_output_and_the_console`,
+`follow_pauses_on_scroll_and_resumes_at_the_end`,
+`quit_sends_one_sigterm_waits_for_down_and_removes_the_events_file`,
+`detach_sends_none_and_a_new_open_takes_the_launch_back`,
+`detach_without_a_server_is_refused`, `the_layout_at_three_widths`
+(200 / 120 / 80 columns), `the_picker_lists_issei_projects_and_starts_one`,
+`a_refused_launch_brings_the_issei_tab_forward`,
+`a_failed_service_teardown_keeps_its_status_through_down`, and the
+ignored live pair `live_issei_launch_shows_the_startup_line_and_stops`
+(attach after the start-up lines, a stop in `tick`, `<leader> d q` ->
+`down`, Issei exit 0, the events file gone, no app pid alive, `.env`
+restored) and `live_issei_a_failing_app_shows_failed_with_its_lines`
+(`KLUDGE_LIVE_PYTHON` = a venv's python with debugpy, linked as each
+app's `.venv`; `KLUDGE_LIVE_ISSEI` = a DEBUG build of issei; `live_setup`
+puts `HOME`, `ISSEI_HOME`, `KLUG_HOME` and the XDG dirs under the test's
+dir, `ISSEI_TEST_KEY` keys the scratch store - a debug build never asks
+the Keychain for a scratch home - and the login shell is `/bin/sh`;
+`issei add` plus one `issei env set ... PORT` per app); `debug_launch::tests`,
+`debug_project::tests`, `debug_panel_bottom::tests`.
 
 ## The `?` Here section (`EditorTab::here`)
 

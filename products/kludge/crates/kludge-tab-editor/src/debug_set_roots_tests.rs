@@ -665,3 +665,6 @@ mod close_tests;
 
 #[path = "debug_set_output_tests.rs"]
 mod output_tests;
+
+#[path = "debug_project_tests.rs"]
+mod project_tests;

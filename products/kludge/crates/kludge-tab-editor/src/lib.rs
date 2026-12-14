@@ -45,6 +45,9 @@ mod dap_console;
 mod dap_run;
 use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
+pub mod debug_launch;
+mod debug_panel_bottom;
+mod debug_project;
 pub mod debug_set;
 mod edit_session;
 mod goto;
@@ -443,6 +446,15 @@ pub struct EditorTab {
     debug_board: Option<Arc<debug_set::DebugSetBoard>>,
     /// What this view last published there (`None`: nothing yet).
     debug_board_published: Option<Option<(String, Vec<String>)>>,
+    /// `kludge debug --project`: the project being debugged here (its
+    /// Issei child, its output, the VS Code layout; `debug_project.rs`).
+    project: Option<debug_project::ProjectSession>,
+    /// `<leader> d p`'s lookup (`issei list --json`) on its thread.
+    project_pick_rx: Option<std::sync::mpsc::Receiver<debug_project::PickerReply>>,
+    /// The picker open is the project picker (its `Enter` starts one).
+    project_picking: bool,
+    /// Tests: the base of the events file's folder (else Kludge's run dir).
+    project_events_base: Option<PathBuf>,
 }
 
 /// What one `:set` argument did to the decoration options.
@@ -924,6 +936,10 @@ impl EditorTab {
             debug_set: None,
             debug_board: None,
             debug_board_published: None,
+            project: None,
+            project_pick_rx: None,
+            project_picking: false,
+            project_events_base: None,
             notes: note_links::NoteLinks::new(config.editor.note_links),
         };
         tab.refresh_breakpoint_markers();
@@ -2425,6 +2441,9 @@ impl Tab for EditorTab {
         let set = self.poll_debug_set();
         // The server's note of the open set; the launcher's `--ended`.
         let set = self.poll_debug_board() | set;
+        // `kludge debug --project`: Issei's events (after the set's, so a
+        // front switch this poll shows in Output at once).
+        let set = self.poll_debug_project() | set;
         let run = self.drain_run_events();
         let evals = self.poll_dap_evals() | self.poll_dap_vars();
         let output = self.sync_dap_output();
@@ -2550,6 +2569,22 @@ impl Tab for EditorTab {
                 ex.render(frame, Rect { x: area.x, y: top.y, width: w, height }, explorer_focused);
             }
         };
+
+        // `kludge debug --project`: the VS Code layout (`debug_panel_bottom.rs`).
+        if self.project.is_some() {
+            self.render_project(frame, area);
+            if self.dap_picker.is_some() {
+                self.render_dap_picker(frame, area);
+            }
+            if self.dap_exception_picker.is_some() {
+                self.render_exception_picker(frame, area);
+            }
+            if let Some(p) = self.picker.as_ref() {
+                p.render(frame, area);
+            }
+            self.render_popup(frame, area);
+            return;
+        }
 
         if self.layout.is_none() {
             // A debug set's header keeps its row over the empty state.
@@ -2733,6 +2768,13 @@ impl Tab for EditorTab {
                     self.picker = None;
                     self.notes.picking = false;
                     self.ws_list_open = false;
+                    self.project_picking = false;
+                }
+                // `<leader> d p`'s list: debug the project picked.
+                PickOutcome::Jump(it) if self.project_picking => {
+                    self.picker = None;
+                    self.project_picking = false;
+                    self.debug_project_pick(&it);
                 }
                 // `<leader> w l`'s list: the keys' own switch.
                 PickOutcome::Jump(it) if self.ws_list_open => {
@@ -2914,7 +2956,12 @@ impl Tab for EditorTab {
                 KeyCode::Char('h') => self.dap_pause(),
                 KeyCode::Char('r') => self.dap_restart(),
                 KeyCode::Char('u') => self.dap_run_to_cursor(),
-                KeyCode::Char('p') => self.dap_toggle_panel(),
+                // `kludge debug --project` from here: the projects and
+                // apps Issei knows (the panel is `<leader> o`).
+                KeyCode::Char('p') => self.debug_project_picker(None),
+                KeyCode::Char('q') => self.debug_project_stop(),
+                KeyCode::Char('l') => self.debug_project_detach(),
+                KeyCode::Char('k') => self.debug_project_pin(),
                 KeyCode::Char('v') => {
                     // Focus the variables column (auto-opens the
                     // panel). Toggle off when already focused.
@@ -2973,7 +3020,7 @@ impl Tab for EditorTab {
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
                     format!(
-                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/t/f/v/w/x/z/d/g"
+                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/q/l/k/t/f/v/w/x/z/d/g"
                     ),
                     StatusKind::Error,
                 ),
@@ -3263,6 +3310,16 @@ impl Tab for EditorTab {
 
     /// `debug-set:<json>` (`kludge debug --set`): open the debug set.
     fn open_target(&mut self, target: &str) {
+        if let Some(json) = target.strip_prefix(kludge_tab_api::TARGET_DEBUG_PROJECT) {
+            let json = if json.trim().is_empty() { "{}" } else { json };
+            match serde_json::from_str::<debug_launch::DebugProjectOpen>(json) {
+                Ok(open) => self.debug_project_open(open),
+                Err(e) => {
+                    self.set_status(format!("debug: bad debug project: {e}"), StatusKind::Error)
+                }
+            }
+            return;
+        }
         let Some(json) = target.strip_prefix(kludge_tab_api::TARGET_DEBUG_SET) else {
             return;
         };
@@ -3521,6 +3578,14 @@ impl EditorTab {
         {
             match self.dap_pane_focus {
                 DapPaneFocus::Output if self.dap_repl.is_some() => return &help::DAP_REPL,
+                DapPaneFocus::Output
+                    if self
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.tab != debug_project::BottomTab::Console) =>
+                {
+                    return &help::DEBUG_PROJECT_PANEL;
+                }
                 DapPaneFocus::Output => return &help::DAP_OUTPUT,
                 DapPaneFocus::Stack => return &help::DAP_STACK,
                 DapPaneFocus::Variables => return &help::DAP_VARIABLES,
@@ -4097,7 +4162,8 @@ impl EditorTab {
         };
         // A debug set: its apps first (`1 api [attached]  2 web
         // [stopped]`), then the buffers.
-        let header = self.debug_set_header();
+        // (A project has its own header row: `render_project`.)
+        let header = self.debug_set_header().filter(|_| self.project.is_none());
         let has_header = header.is_some();
         if let Some(h) = header {
             spans.extend(h);
@@ -5961,6 +6027,13 @@ impl EditorTab {
             }
             return true;
         }
+        // A project's bottom panel: its tabs, the source, the viewers.
+        if self.project.is_some()
+            && self.dap_pane_focus == DapPaneFocus::Output
+            && let Some(done) = self.project_bottom_key(key)
+        {
+            return done;
+        }
         let output_busy =
             self.dap_pane_focus == DapPaneFocus::Output && self.dap_view_pane().busy();
         if !output_busy {
@@ -6229,6 +6302,11 @@ impl EditorTab {
 
     /// `=` / `-`: grow / shrink the panel by `by` rows (this session).
     fn dap_resize_panel(&mut self, by: i16) {
+        // A project: the bottom panel's share of the body.
+        if self.project.is_some() {
+            self.project_resize(by);
+            return;
+        }
         // A debug set with no file open: the panel already takes the body.
         if self.layout.is_none() && self.debug_set.is_some() {
             self.set_status(

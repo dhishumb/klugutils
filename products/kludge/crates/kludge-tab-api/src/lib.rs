@@ -571,6 +571,13 @@ pub const TARGET_REQUEST: &str = "request:";
 /// apps = the remembered ones) - `kludge debug --set <name> --app ...`.
 pub const TARGET_DEBUG_SET: &str = "debug-set:";
 
+/// [`Tab::open_target`] prefix: debug a project in the Editor,
+/// `debug-project:<json>` (`{project | profile, env, apps, debug_apps,
+/// env_policy, issei}`): Kludge starts `issei launch` itself and attaches
+/// as each app's debugger listens - `kludge debug --project <slug>`.
+/// An empty JSON object (or nothing after the prefix) opens the picker.
+pub const TARGET_DEBUG_PROJECT: &str = "debug-project:";
+
 pub trait Tab {
     fn name(&self) -> &str;
     fn render(&mut self, frame: &mut Frame, area: Rect);

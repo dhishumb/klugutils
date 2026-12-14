@@ -446,7 +446,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `:wlist / :ws` - List the saved workspaces
 - `:wdel <name>` - Delete a workspace
 - `<leader> w n / <leader> w p` - The next / previous workspace by name (a debug set's app row is skipped); in a debug set its next / previous app
-- `<leader> w 1..9` - Workspace N: in a debug set its Nth app, else the Nth saved workspace by name
+- `<leader> w 1..9` - Workspace N: in a debug set its Nth app; debugging a project the header's Nth app (a debugged one comes to the front, one that only runs shows in Output); else the Nth saved workspace by name
 - `<leader> w l` - The saved workspaces, read now: type to filter, Enter switches as <leader> w N does (same refusals), Esc closes; the current one says (current), one another session has in front says (session N). In a debug set its apps come first with their state, the rest dimmed (a set switches only between its apps)
 ### Editor - leaving the editor
 - `<leader> 1..9` - Jump to kludge tab N; the editor keeps its buffers and splits
@@ -467,7 +467,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `<leader> d e` - Evaluate at the cursor (the visual selection, else the dotted name) in the stopped frame: the value on the status line and in the debug output
 - `<leader> d a` - Watch the expression at the cursor (added to Watches, saved)
 - `<leader> d x` - Pick which exceptions stop the program (once a session has named its filters)
-- `<leader> o / <leader> d p` - Show / hide the debug panel (a launch opens it; focus stays in the buffer)
+- `<leader> o` - Show / hide the debug panel (a launch opens it; focus stays in the buffer)
 - `<leader> d t` - Focus the debug output (again: back to the buffer)
 - `<leader> d v / d f / d w` - Focus the variables / the call stack / the watches (again: back to the buffer)
 - `<leader> d z` - The focused pane fills the editor body (with none focused: the Output pane); again: back
@@ -481,6 +481,11 @@ This file is generated from the code's key tables: do not edit it. After a key c
 ### Editor - debug sets (kludge debug --set)
 - `<leader> d d` - In a debug set: this app's debugger off (disconnected; the app keeps running, its breakpoints are kept) / on (attached again). The header lists every app: 1 api [attached]  2 web [stopped]  3 worker [off]; [waiting] until the app listens, [ended: <reason>] once its launcher says it ended - then nothing attaches by itself, and d d twice attaches again after a new launch
 - `<leader> d g` - Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint. With no file open the debug panel fills the body and its console has the keys (f zooms it, Esc gives the keys to the explorer). The console is the front app's output - prints and stderr (debugpy), console.log / console.error (node); <leader> w N shows that app's
+### Editor - debugging a project (kludge debug --project)
+- `<leader> d p` - Pick a project, one of its apps or a run profile from Issei and debug it here: Kludge starts issei launch (no pane), shows every app's output from its first line and attaches to each app as its debugger listens. Also F4 > Debug a project..., or kludge debug --project <slug> from a shell
+- `<leader> d q` - Stop the apps: Issei gets one SIGTERM, stops every app and restores the .env files; the status line says when they are down. Ending the session or the tab does the same
+- `<leader> d l` - Let this view go and leave the apps running (the server keeps Issei); kludge debug --project <slug> again takes them back and attaches. They stop when the kludge server stops
+- `<leader> d k` - Keep Variables / Watch / Call Stack / Breakpoints on the right while the apps run (by default the column shows at a stop and hides while everything runs)
 ### Editor - no buffer open
 - `:e <path>` - Open a file (created on :w when missing)
 - `:enew` - A new unnamed buffer (:w <path> saves it)
@@ -576,6 +581,13 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `Esc / q` - Back to the buffer (Esc drops a selection or search first)
 - `<leader> o` - Hide the debug panel (<leader> d t focuses the output again)
 - `F5 F10 F11 S-F11` - Continue, step over / into / out - from the panel too
+### Editor - a project's bottom panel
+- `o / c / i` - OUTPUT (the apps' stdout / stderr, from Issei), DEBUG CONSOLE (the front app's debugger messages and : expressions), ISSEI (Issei's own lines: env written, pre-steps, failures)
+- `s` - Whose output OUTPUT shows: the front app, each app in turn, then every app with each line tagged [app]
+- `f` - The bottom panel fills the body; again: back
+- `= / -` - Two rows more / less than a third of the body
+- `G / k` - G goes to the tail and follows new lines; moving up stops following. The viewer keys work: j k / ? n v V y Y
+- `Esc / q / Tab` - Give the keys back to the code / the next pane (Call Stack)
 ### Editor - debug REPL line
 - `type` - The expression (the leader, q and digits are text here)
 - `Enter` - Evaluate in the stopped frame; `> expr` and the value append to the output

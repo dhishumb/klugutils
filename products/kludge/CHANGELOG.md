@@ -6,6 +6,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.19.0] — 2026-12-14
+
+### Added
+
+- **`kludge debug --project <slug>` / `--profile <name>`: start and debug a project in one tab.** Kludge runs `issei launch` itself (no pane of its own) and attaches a debugger to each app as its debugger listens. The tab is laid out like VS Code's: a top row of the apps with their state and the step keys; a side column with Variables, Watch, Call Stack and Breakpoints that shows at a stop, hides while everything runs, and stays with `<leader> d k`; and a bottom panel across the whole width, a third of the height, with OUTPUT (every app's output from its first line, before the debugger listens), DEBUG CONSOLE and ISSEI tabs. In the panel `s` picks whose output shows (the front app, one app, or every app with each line tagged), `f` zooms, and `o` / `c` / `i` switch tabs. A failing app shows `[failed]` with its lines in OUTPUT. `<leader> d q` stops the apps (one signal to Issei, which restores the `.env` files), and `<leader> d l` leaves them running for `kludge debug --project` to take back later. `<leader> d p` and the palette's "Debug a project..." (keymap `debug.project`) list Issei's projects, apps and profiles. Needs Issei 5.0.0 or newer on `PATH`; without it, one line names `kludge debug --set ... --app ...`.
+
+### Changed
+
+- `<leader> d p` now picks a project to debug. The debug panel stays on `<leader> o`.
+
 ## [8.18.0] — 2026-12-14
 
 ### Fixed

@@ -762,6 +762,7 @@ delete them under zellij.
 | `tab.editor` `tab.git` `tab.http` `tab.cloud` `tab.notes` `tab.settings` `tab.files` | Bring that tab forward |
 | `palette`, `search`, `which_key.pin` | The F4 palette, the search modal, pin the which-key sheet |
 | `session.end`, `session.switch`, `profile.pick` | End this session, the switcher, the profile picker |
+| `debug.project` | Debug a project: Issei's projects and apps in the Editor (`<leader> d p`) |
 | `update.dismiss` | Hide the "vX.Y.Z available" line |
 
 `kludge config export keymaps` shows the document with every default and

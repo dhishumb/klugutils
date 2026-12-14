@@ -418,6 +418,24 @@ pub struct EndedNote {
 #[derive(Debug, Default)]
 pub struct DebugSetBoard {
     inner: std::sync::Mutex<Board>,
+    /// Launches a `kludge debug --project` session left running
+    /// (`<leader> d l`), by [`crate::debug_launch::DebugProjectOpen::key`]:
+    /// a later open of the same project takes its launch back. Dropped
+    /// with the server (Issei then stops the apps).
+    kept: KeptLaunches,
+}
+
+/// The board's detached launches (`IsseiLaunch` has no `Debug`).
+#[derive(Default)]
+struct KeptLaunches(
+    std::sync::Mutex<std::collections::HashMap<String, crate::debug_launch::IsseiLaunch>>,
+);
+
+impl std::fmt::Debug for KeptLaunches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.lock().map(|m| m.len()).unwrap_or_default();
+        write!(f, "KeptLaunches({n})")
+    }
 }
 
 /// A launcher's word for a running set, waiting on the board for its
@@ -543,6 +561,34 @@ impl DebugSetBoard {
     pub fn take(&self, session: u32) -> Vec<SetNote> {
         self.lock().inbox.remove(&session).unwrap_or_default()
     }
+
+    /// Keep a launch running under `key` (a project session detached).
+    /// One already kept there is dropped (its apps stop).
+    pub(crate) fn keep_launch(&self, key: String, launch: crate::debug_launch::IsseiLaunch) {
+        let old = {
+            let mut m = self.kept.0.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert(key, launch)
+        };
+        drop(old);
+    }
+
+    /// The launch kept under `key`, taken.
+    pub(crate) fn take_launch(&self, key: &str) -> Option<crate::debug_launch::IsseiLaunch> {
+        self.kept
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+    }
+
+    /// Whether a launch is kept under `key`.
+    pub fn holds_launch(&self, key: &str) -> bool {
+        self.kept
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
 }
 
 /// The open debug set (`EditorTab::debug_set`).
@@ -563,6 +609,10 @@ pub(crate) struct DebugSetState {
     /// set: its connections stay, as in 8.14, so a client back finds it
     /// attached (K5).
     pub(crate) parked: bool,
+    /// Kludge launched the apps (`kludge debug --project`): their output
+    /// comes from Issei's events, so an attach does not ask debugpy for
+    /// it (`redirectOutput` would show every line twice).
+    pub(crate) launched: bool,
 }
 
 /// An app's event, tagged with the session it came from.
@@ -599,6 +649,12 @@ impl EditorTab {
 
     /// `debug-set:<json>`: open the set (replacing one already open).
     pub(crate) fn debug_set_open(&mut self, open: DebugSetOpen) {
+        self.debug_set_open_with(open, false);
+    }
+
+    /// [`Self::debug_set_open`]; `launched`: Kludge started the apps
+    /// (`kludge debug --project`), so no attach asks for their output.
+    pub(crate) fn debug_set_open_with(&mut self, open: DebugSetOpen, launched: bool) {
         let Some(kv) = self.kv.clone() else {
             self.set_status("debug set: store unavailable".into(), StatusKind::Error);
             return;
@@ -652,6 +708,7 @@ impl EditorTab {
             last_stop: None,
             clock: None,
             parked: false,
+            launched,
         };
         self.swap_dap_slot(&mut set.normal);
         self.swap_dap_slot(&mut set.apps[front].slot);
@@ -868,7 +925,11 @@ impl EditorTab {
             return;
         };
         let front = i == set.front;
-        let launch = attach_config(&set.name, &app.cfg, env);
+        let mut launch = attach_config(&set.name, &app.cfg, env);
+        // Kludge launched it: Issei's events carry the output already.
+        if set.launched {
+            launch.extra.remove("redirectOutput");
+        }
         let dap = if front {
             self.dap.clone()
         } else {
@@ -1716,6 +1777,47 @@ impl EditorTab {
         }
     }
 
+    /// Add `arg` to the open set and attach it now (`kludge debug
+    /// --project`: an app whose debugger listens after the set opened); an
+    /// app the set has already is relaunched with this spec.
+    pub(crate) fn debug_set_add(&mut self, arg: DebugAppArg) {
+        let Some(set) = self.debug_set.as_ref() else {
+            return;
+        };
+        if set.apps.iter().any(|a| a.cfg.app == arg.app) {
+            self.debug_set_relaunch(vec![arg]);
+            return;
+        }
+        let Some(base) = self.dap.clone() else {
+            return;
+        };
+        let now = self.debug_now();
+        let root = PathBuf::from(&arg.root);
+        let Some(set) = self.debug_set.as_mut() else {
+            return;
+        };
+        set.apps.push(AppDbg {
+            cfg: DebugApp {
+                app: arg.app,
+                root: arg.root,
+                port: arg.port,
+                adapter: arg.adapter,
+                enabled: true,
+                entry: arg.entry,
+            },
+            slot: DapSlot::with(Some(Arc::new(base.sibling()))),
+            events: None,
+            link: Link::Waiting { at: now },
+            delay: REATTACH_EVERY,
+            epoch: 0,
+            stop_rx: None,
+        });
+        let i = set.apps.len() - 1;
+        self.queue_index_for(&root);
+        self.debug_set_attach(i);
+        self.debug_set_save();
+    }
+
     /// K2 (8.15): the workspace row `<set>/<app>` dropped when it belongs
     /// to another root (a buffer or the explorer outside `root`; an
     /// unreadable row too). True when it was.
@@ -1794,6 +1896,10 @@ impl EditorTab {
     /// workspace by name (the `<leader> w n / p` order, a set app's row
     /// `<set>/<app>` left out).
     pub(crate) fn workspace_nth(&mut self, n: usize) {
+        // A project: its Nth app (one that only runs shows in Output).
+        if self.project_nth(n) {
+            return;
+        }
         if self.debug_set.is_some() {
             self.debug_set_switch(n);
             return;
@@ -1889,6 +1995,7 @@ impl EditorTab {
             last_stop: None,
             clock: None,
             parked: false,
+            launched: false,
         };
         set.apps[2].link = Link::Off;
         self.debug_set = Some(set);

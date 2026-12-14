@@ -29,6 +29,11 @@ dirs = "5"
 # Already in the tree (kludge-core, the Git / HTTP / Cloud / Settings
 # tabs) - zero added bytes.
 similar = "2"
+# `kludge debug --project`: Kludge's run dir for Issei's events file (the
+# klugutils path rules) and the one SIGTERM to the Issei child. Both
+# already in the tree (kludge-core, kludge-dap) - zero added bytes.
+klug-paths     = { path = "../../../../shared/klug-paths" }
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1.52.1", features = ["rt-multi-thread"] }

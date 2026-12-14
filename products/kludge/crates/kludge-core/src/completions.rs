@@ -627,8 +627,27 @@ fn tab_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
 /// After `kludge debug`: `vscode` (then a directory: the file fallback) or
 /// the set flags; `--set` the remembered sets, `--app` the remembered apps
 /// of the set on the line, `--entry` / `--ended` their names (8.15),
-/// `--reason` `-`.
+/// `--reason` `-`. 8.19: `--project` / `--profile` (then their own flags;
+/// the names are Issei's, never looked up here).
 fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
+    let project_flags = || {
+        ["--env", "--apps", "--debug-apps", "--env-policy"]
+            .map(String::from)
+            .to_vec()
+    };
+    let is_project = rest.iter().any(|w| {
+        ["--project", "--profile"]
+            .iter()
+            .any(|f| w == f || w.starts_with(&format!("{f}=")))
+    });
+    if is_project {
+        return match rest.last().map(String::as_str) {
+            Some(
+                "--project" | "--profile" | "--env" | "--apps" | "--debug-apps" | "--env-policy",
+            ) => Vec::new(),
+            _ => project_flags(),
+        };
+    }
     let flags = || {
         [
             "--set",
@@ -659,7 +678,7 @@ fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
     };
     match rest.first().map(String::as_str) {
         None => {
-            let mut v = vec!["vscode".to_string()];
+            let mut v = vec!["vscode".to_string(), "--project".into(), "--profile".into()];
             v.extend(flags());
             v
         }
@@ -1121,9 +1140,14 @@ mod tests {
             "--close",
             "--join",
         ];
-        let mut first = vec!["vscode"];
+        let mut first = vec!["vscode", "--project", "--profile"];
         first.extend(all);
         assert_eq!(candidates(&n, false, &w("debug ")), first);
+        assert_eq!(
+            candidates(&n, false, &w("debug --project acme ")),
+            ["--env", "--apps", "--debug-apps", "--env-policy"]
+        );
+        assert!(candidates(&n, false, &w("debug --project acme --env ")).is_empty());
         assert_eq!(candidates(&n, false, &w("debug --set demo --ended ")), ["api"]);
         assert_eq!(candidates(&n, false, &w("debug --set demo --entry ")), ["api="]);
         assert_eq!(candidates(&n, false, &w("debug --set demo --ended api --reason ")), ["-"]);
