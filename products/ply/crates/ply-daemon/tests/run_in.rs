@@ -708,3 +708,249 @@ async fn an_idle_daemon_stops_when_asked() {
     .await;
     res.expect("plyd never exited");
 }
+
+/// A stand-in window: attached to `session` (made when missing), the
+/// first `Attached` read. What it hears after that is the caller's.
+async fn window(sock: &std::path::Path, session: &str) -> (OwnedReadHalf, OwnedWriteHalf) {
+    let (mut r, mut w) = connect(sock).await;
+    write_frame(
+        &mut w,
+        &ClientMsg::Attach {
+            session: session.into(),
+            cols: 100,
+            rows: 30,
+        },
+    )
+    .await
+    .unwrap();
+    loop {
+        if let ServerMsg::Attached { .. } = read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
+            return (r, w);
+        }
+    }
+}
+
+/// `ListSessions` until `ok` holds (focus messages have no reply).
+async fn list_until(
+    sock: &std::path::Path,
+    what: &str,
+    ok: impl Fn(&[SessionInfo]) -> bool,
+) -> Vec<SessionInfo> {
+    for _ in 0..200 {
+        let list = sessions(sock).await;
+        if ok(&list) {
+            return list;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never: {what}: {:?}", stamps(&sessions(sock).await));
+}
+
+fn stamps(list: &[SessionInfo]) -> Vec<(String, u32, u64)> {
+    list.iter()
+        .map(|s| (s.name.clone(), s.clients, s.focused_at))
+        .collect()
+}
+
+fn stamp(list: &[SessionInfo], name: &str) -> u64 {
+    list.iter()
+        .find(|s| s.name == name)
+        .map_or(0, |s| s.focused_at)
+}
+
+/// The session with the latest `focused_at`, as Pluck picks where its
+/// Debug tab goes.
+fn front(list: &[SessionInfo]) -> Option<String> {
+    list.iter()
+        .filter(|s| s.focused_at > 0)
+        .max_by_key(|s| s.focused_at)
+        .map(|s| s.name.clone())
+}
+
+/// `SessionInfo::focused_at` (3.29.0): with no window anywhere every
+/// session says 0; with two windows the one focused last wins, and stays
+/// the front when it loses the focus (Pluck's panel comes up) until the
+/// other gains it; a window that goes takes its stamp with it.
+#[tokio::test]
+async fn focused_at_names_the_window_focused_last() {
+    let plyd = Plyd::start("fa").await;
+    let sock = plyd.sock.clone();
+    let work = std::fs::canonicalize(&plyd.tmp).unwrap();
+    let res = timeout(Duration::from_secs(40), async {
+        // No window: a session made by `ply run` says 0.
+        match ask(&sock, run("issei", true, &work, "sleep 30")).await {
+            ServerMsg::Spawned { clients, .. } => assert_eq!(clients, 0),
+            other => panic!("expected Spawned, got {other:?}"),
+        }
+        let list = sessions(&sock).await;
+        assert!(
+            list.iter().all(|s| s.focused_at == 0),
+            "{:?}",
+            stamps(&list)
+        );
+        assert_eq!(front(&list), None);
+
+        // Two windows, on two sessions. Attached and never focused: 0.
+        let (r1, mut w1) = window(&sock, "work").await;
+        let (_r2, mut w2) = window(&sock, "notes").await;
+        let list = list_until(&sock, "both windows counted", |l| {
+            l.iter().filter(|s| s.clients == 1).count() == 2
+        })
+        .await;
+        assert!(
+            list.iter().all(|s| s.focused_at == 0),
+            "{:?}",
+            stamps(&list)
+        );
+
+        let focus = |focused| ClientMsg::WindowFocus { focused };
+        // work in front, then left for notes.
+        write_frame(&mut w1, &focus(true)).await.unwrap();
+        list_until(&sock, "work focused", |l| stamp(l, "work") > 0).await;
+        write_frame(&mut w1, &focus(false)).await.unwrap();
+        write_frame(&mut w2, &focus(true)).await.unwrap();
+        let list = list_until(&sock, "notes focused after work", |l| {
+            stamp(l, "notes") > stamp(l, "work") && stamp(l, "work") > 0
+        })
+        .await;
+        assert_eq!(front(&list).as_deref(), Some("notes"));
+        // Pluck comes up: notes loses the focus and is still the front.
+        write_frame(&mut w2, &focus(false)).await.unwrap();
+        let before = stamp(&list, "notes");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let list = sessions(&sock).await;
+        assert_eq!(stamp(&list, "notes"), before, "losing it keeps the stamp");
+        assert_eq!(front(&list).as_deref(), Some("notes"));
+        assert_eq!(stamp(&list, "issei"), 0, "no window on it");
+
+        // Back to work: it is the front.
+        write_frame(&mut w1, &focus(true)).await.unwrap();
+        let list = list_until(&sock, "work focused again", |l| {
+            stamp(l, "work") > stamp(l, "notes")
+        })
+        .await;
+        assert_eq!(front(&list).as_deref(), Some("work"));
+
+        // work's window goes: notes is the front again.
+        drop(w1);
+        drop(r1);
+        let list = list_until(&sock, "work's window gone", |l| {
+            l.iter().any(|s| s.name == "work" && s.clients == 0)
+        })
+        .await;
+        assert_eq!(stamp(&list, "work"), 0);
+        assert_eq!(front(&list).as_deref(), Some("notes"));
+    })
+    .await;
+    res.expect("test timed out");
+}
+
+/// Read layouts until one has tab `tab` active and `pane` focused.
+async fn layout_until(r: &mut OwnedReadHalf, what: &str, tab: usize, pane: PaneId) {
+    loop {
+        let m = timeout(Duration::from_secs(10), read_frame::<_, ServerMsg>(r))
+            .await
+            .unwrap_or_else(|_| panic!("never: {what}"))
+            .unwrap();
+        if let ServerMsg::Layout(l) = m
+            && l.active == tab
+            && l.focused == pane
+        {
+            return;
+        }
+    }
+}
+
+/// The tab a `ply run` opened goes back to the tab each window was on
+/// when it closes (3.29.0): a window on tab 1 of 3 sees the run's tab 4,
+/// and when the run ends it is on tab 1 again, not on tab 3, which slid
+/// into its place. A window that went to another tab meanwhile stays
+/// there. With no window, the session's own active tab comes back too.
+#[tokio::test]
+async fn a_run_tab_that_closes_goes_back_to_the_tab_the_window_was_on() {
+    let plyd = Plyd::start("gb").await;
+    let sock = plyd.sock.clone();
+    let work = std::fs::canonicalize(&plyd.tmp).unwrap();
+    let res = timeout(Duration::from_secs(40), async {
+        let spawned = |m: ServerMsg| match m {
+            ServerMsg::Spawned { pane, window, .. } => (pane, window as usize),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        // Tabs 0, 1, 2 of session work, each a long sleep.
+        let (a, _) = spawned(ask(&sock, run("work", true, &work, "sleep 60")).await);
+        spawned(ask(&sock, run("work", false, &work, "sleep 60")).await);
+        let (c, c_tab) = spawned(ask(&sock, run("work", false, &work, "sleep 60")).await);
+        assert_eq!(c_tab, 2);
+        let active = |l: &[SessionInfo]| {
+            l.iter()
+                .find(|s| s.name == "work")
+                .and_then(|s| s.windows.iter().position(|w| w.active))
+        };
+        let gone =
+            |l: &[SessionInfo], p: PaneId| !l.iter().flat_map(|s| &s.panes).any(|x| x.id == p);
+
+        // No window: the session's active tab is tab 0 again once the
+        // run's tab, opened from there, goes.
+        match ask(
+            &sock,
+            ClientMsg::FocusPaneById {
+                pane: a,
+                session: None,
+                name: None,
+            },
+        )
+        .await
+        {
+            ServerMsg::Spawned { .. } => {}
+            other => panic!("expected Spawned, got {other:?}"),
+        }
+        let (quick, quick_tab) = spawned(ask(&sock, run("work", false, &work, "sleep 0.5")).await);
+        assert_eq!(quick_tab, 3);
+        list_until(&sock, "the quick tab gone, tab 0 active", |l| {
+            gone(l, quick) && active(l) == Some(0)
+        })
+        .await;
+
+        // A window on tab 0.
+        let (mut r, mut w) = window(&sock, "work").await;
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: a })
+            .await
+            .unwrap();
+        layout_until(&mut r, "the window on tab 0", 0, a).await;
+
+        // A run's tab: the window goes to it, then back to tab 0 when its
+        // command ends (not to tab 2, now the last).
+        let (run1, run1_tab) = spawned(ask(&sock, run("work", false, &work, "sleep 1")).await);
+        assert_eq!(run1_tab, 3);
+        layout_until(&mut r, "the run's tab", 3, run1).await;
+        layout_until(&mut r, "back on tab 0", 0, a).await;
+
+        // Another run; the window goes to tab 2 meanwhile: it stays there
+        // when the run's tab closes (here by `ply close-pane`).
+        let (run2, _) = spawned(ask(&sock, run("work", false, &work, "sleep 60")).await);
+        layout_until(&mut r, "the second run's tab", 3, run2).await;
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: c })
+            .await
+            .unwrap();
+        layout_until(&mut r, "the window on tab 2", 2, c).await;
+        match ask(
+            &sock,
+            ClientMsg::ClosePaneById {
+                pane: run2,
+                session: Some("work".into()),
+                name: Some("job".into()),
+            },
+        )
+        .await
+        {
+            ServerMsg::Ack => {}
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        let list = list_until(&sock, "the second run's tab gone", |l| gone(l, run2)).await;
+        let s = list.iter().find(|s| s.name == "work").unwrap();
+        assert_eq!(s.windows.len(), 3);
+        assert_eq!(active(&list), Some(2), "left where the window went");
+    })
+    .await;
+    res.expect("test timed out");
+}

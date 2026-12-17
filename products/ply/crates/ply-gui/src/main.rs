@@ -351,7 +351,7 @@ fn print_help() {
         "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
     );
     println!(
-        "    ply ls [--json]           list sessions: * running, (N windows) open on it; several share the smallest one's size (--json: tabs, panes, cwd, process)"
+        "    ply ls [--json]           list sessions: * running, (N windows) open on it; several share the smallest one's size (--json: tabs, panes, cwd, process; focused_at: the window you were in last)"
     );
     println!("    ply rename <old> <new>    rename a session (in-memory + on-disk state)");
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
@@ -365,7 +365,7 @@ fn print_help() {
         "    ply run <name> [--tab | --split right|down [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] -- <cmd…>"
     );
     println!(
-        "                              run a command in a new tab or split of a session, and show it"
+        "                              run a command in a new tab or split of a session, and show it; a --tab that closes takes its window back to the tab it was on"
     );
     println!(
         "    ply close-pane <id> [--session S] [--title T]  close a pane (SIGHUP, then SIGKILL after 5 s); refuses if it isn't in S or labelled T"

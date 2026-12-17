@@ -688,7 +688,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     std::collections::BTreeMap::new();
                 for (name, sess) in &live {
                     let s = sess.lock().await;
-                    infos.insert(name.clone(), live_session_info(name, &s));
+                    infos.insert(name.clone(), live_session_info(name, &s, &notices));
                 }
                 // A session nobody is attached to still has a layout on
                 // disk, and it is the same layout it will come back with.
@@ -712,6 +712,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             last_used: 0,
                             cols: 0,
                             rows: 0,
+                            focused_at: 0,
                         },
                     };
                     infos.insert(name, info);
@@ -1293,12 +1294,14 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
         last_used: 0,
         cols: 0,
         rows: 0,
+        focused_at: 0,
     }
 }
 
 /// Describe a running session: its tabs and panes, and for each pane what
-/// it is running and where (`ply ls --json` reads this).
-fn live_session_info(name: &str, s: &Session) -> SessionInfo {
+/// it is running and where (`ply ls --json` reads this), and when one of
+/// its windows last gained the focus (`notices`: the windows' half).
+fn live_session_info(name: &str, s: &Session, notices: &crate::notices::Notices) -> SessionInfo {
     let focused = s.focused();
     let summary = |i: usize, id: PaneId| {
         let (title, status) = match s.panes.get(&id) {
@@ -1367,6 +1370,12 @@ fn live_session_info(name: &str, s: &Session) -> SessionInfo {
         last_used: s.last_used,
         cols: s.cols,
         rows: s.rows,
+        focused_at: s
+            .client_sizes
+            .keys()
+            .map(|c| notices.focused_at(*c))
+            .max()
+            .unwrap_or(0),
     }
 }
 

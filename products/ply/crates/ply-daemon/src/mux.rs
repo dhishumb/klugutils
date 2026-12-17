@@ -1235,6 +1235,22 @@ pub struct Session {
     /// tab doesn't save over the saved ones; once the state opens they
     /// are respawned beside it.
     pub created_locked: bool,
+    /// What each window was on before `ply run` opened a tab and took
+    /// its focus there (`run_in`), by a pane of that tab: when the tab
+    /// goes, a window still on it goes back there (`go_back`), not to
+    /// whichever tab slid into its place. Not persisted: a cold start or
+    /// a hot-swap forgets it, and the tab closes as any other.
+    pub returns: HashMap<PaneId, RunReturn>,
+}
+
+/// Where to go back to when a tab `ply run` opened goes (`Session::
+/// returns`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunReturn {
+    /// Each window on the session then, and the pane it had.
+    pub clients: Vec<(u64, PaneId)>,
+    /// The session's own focus then (what a window attaching later gets).
+    pub default: PaneId,
 }
 
 impl Session {
@@ -1427,6 +1443,7 @@ impl Session {
     pub fn remove_pane(&mut self, id: PaneId) -> bool {
         let Some(wi) = self.window_of(id) else {
             self.panes.remove(&id);
+            self.returns.remove(&id);
             return false;
         };
         if let Some(fi) = self.windows[wi].floating.iter().position(|f| f.pane == id) {
@@ -1456,8 +1473,9 @@ impl Session {
             // running processes that no layout can ever show — the same
             // sweep `close_window` does.
             let doomed = self.windows[wi].all_panes();
+            let was_active = self.active == wi;
             self.windows.remove(wi);
-            for other in doomed {
+            for &other in &doomed {
                 if let Some(p) = self.panes.remove(&other)
                     && other != id
                 {
@@ -1470,6 +1488,7 @@ impl Session {
             } else if self.active > wi {
                 self.active -= 1;
             }
+            self.go_back(&doomed, was_active, None);
             return true;
         }
         self.panes.remove(&id);
@@ -1482,7 +1501,48 @@ impl Session {
             w.zoomed = None;
         }
         self.refocus_clients(id, next);
+        // The tab stays (its other panes): where to go back to when it
+        // goes moves to one of them.
+        if let Some(r) = self.returns.remove(&id)
+            && next != id
+        {
+            self.returns.insert(next, r);
+        }
         true
+    }
+
+    /// A tab whose panes were `doomed` is gone: if `ply run` opened it
+    /// (`returns`), each window that came there from another tab and is
+    /// still on it (its focus one of `doomed`; `closer`, the window that
+    /// closed it, in any case) goes back to the pane it had, when that
+    /// pane is still there; so does the session's own focus when the tab
+    /// was its active one. Any other window, and a pane gone meanwhile,
+    /// is left as the removal put it.
+    fn go_back(&mut self, doomed: &[PaneId], was_active: bool, closer: Option<u64>) {
+        let mut found = None;
+        for d in doomed {
+            if let Some(r) = self.returns.remove(d) {
+                found.get_or_insert(r);
+            }
+        }
+        let Some(r) = found else { return };
+        let mut moved = false;
+        for (conn, prev) in r.clients {
+            let on_it = closer == Some(conn)
+                || self
+                    .client_focus
+                    .get(&conn)
+                    .is_some_and(|p| doomed.contains(p));
+            if on_it && self.client_sizes.contains_key(&conn) && self.set_focus(conn, prev) {
+                moved = true;
+            }
+        }
+        if was_active
+            && !moved
+            && let Some(wi) = self.window_of(r.default)
+        {
+            self.active = wi;
+        }
     }
 
     /// Nothing in this session runs any more: every pane it holds has
@@ -1923,6 +1983,7 @@ impl Mux {
             last_used: 0,
             layout_pending: locked,
             created_locked: locked,
+            returns: HashMap::new(),
         })
     }
 
@@ -1965,6 +2026,7 @@ impl Mux {
             last_used: 0,
             layout_pending: false,
             created_locked: false,
+            returns: HashMap::new(),
         })
     }
 
@@ -2211,6 +2273,7 @@ impl Mux {
                 last_used: 0,
                 layout_pending: saved.is_none() && !self.storage.is_open(),
                 created_locked: false,
+                returns: HashMap::new(),
             };
             self.install_session(session, sup_rx);
             sessions += 1;
@@ -3670,6 +3733,16 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
     }
     let clients: Vec<u64> = s.client_sizes.keys().copied().collect();
     let attached = clients.len();
+    // A tab of its own in a session that was there (Pluck's Debug in the
+    // window the user works in): when it goes, each window goes back to
+    // the tab it was on, not to the one that slides into its place.
+    if !made && matches!(spec.place, RunPlace::Tab { .. }) {
+        let back = RunReturn {
+            clients: clients.iter().map(|&c| (c, s.focused_for(c))).collect(),
+            default: s.focused(),
+        };
+        s.returns.insert(new_id, back);
+    }
     if clients.is_empty() {
         s.active = wi;
         s.windows[wi].focused = new_id;
@@ -4454,12 +4527,15 @@ async fn remove_window(
         s.windows[0] = Window::new("1".into(), new_id);
         s.set_active(conn, 0);
     } else {
+        let was_active = s.active == wi;
         s.windows.remove(wi);
         s.active = active_after_removing(s.active, wi, s.windows.len());
         if was_viewing {
             let ni = wi.min(s.windows.len() - 1);
             s.set_active(conn, ni);
         }
+        // A tab `ply run` opened: back where each window came from.
+        s.go_back(&doomed, was_active, was_viewing.then_some(conn));
     }
     for id in doomed {
         if let Some(p) = s.panes.remove(&id) {

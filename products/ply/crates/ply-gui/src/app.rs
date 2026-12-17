@@ -8468,6 +8468,7 @@ mod tests {
             last_used: 0,
             cols: 0,
             rows: 0,
+            focused_at: 0,
         }
     }
 
@@ -8576,6 +8577,7 @@ mod tests {
             last_used: 0,
             cols: 0,
             rows: 0,
+            focused_at: 0,
         };
         let list = [
             info("main", &[("zsh", true), ("zsh", true), ("claude", false)]),

@@ -155,6 +155,7 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
                 "live": s.attached,
                 "windows_open": s.clients,
                 "last_used": s.last_used,
+                "focused_at": s.focused_at,
                 "tabs": tabs,
             })
         })
@@ -1048,6 +1049,7 @@ mod tests {
             last_used: 0,
             cols: 120,
             rows: 40,
+            focused_at: 0,
         };
         assert_eq!(ls_line(&session(0, false)), "  work");
         assert_eq!(ls_line(&session(0, true)), "* work");
@@ -1204,6 +1206,7 @@ mod tests {
             last_used: 0,
             cols: 0,
             rows: 0,
+            focused_at: 0,
         }];
         let v = ls_json(&list);
         let floats: Vec<_> = v[0]["tabs"][0]["panes"]
@@ -1240,6 +1243,7 @@ mod tests {
             last_used: 0,
             cols: 0,
             rows: 0,
+            focused_at: 0,
         };
         let list = [
             session(

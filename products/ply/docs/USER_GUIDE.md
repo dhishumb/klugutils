@@ -202,6 +202,12 @@ ply daemon stop [--force]
   `--keep` leaves the pane open after the command exits, on a
   `[… exited N — press any key to close]` line, so its last output can
   be read.
+  When a `--tab` run's tab goes (its command ends, it is closed, or
+  `close-pane` closes it), each window that was moved to it goes back
+  to the tab it was on before, not to the tab that slides into its
+  place; a window you took to another tab meanwhile stays where you put
+  it. A cold start or a daemon hot-swap forgets this, and the tab then
+  closes as any other.
   `--split … --at <id>` splits beside that pane instead of the focused
   one, in whatever tab holds it, and starts in its directory unless
   `--cwd` says otherwise. The pane must be in `<name>`, and with
@@ -225,8 +231,14 @@ ply daemon stop [--force]
 - **`ply ls --json`** lists every session with its tabs and panes. A
   session has `name`, `live` (running, rather than only on disk),
   `windows_open` (windows attached now), `last_used` (unix seconds of
-  the last attach or keystroke since the daemon started; 0 if none) and
-  `tabs`. A pane has `id`, `index`, `cwd`, `process` (its foreground
+  the last attach or keystroke since the daemon started; 0 if none),
+  `focused_at` (unix milliseconds of the last time a window showing the
+  session gained the keyboard focus, the latest of its windows; 0 with
+  no window on it or none focused since the daemon started) and `tabs`.
+  The session with the highest `focused_at` is the one in the window you
+  were last in, even once another app (a launcher's panel) has the
+  focus: Pluck opens its Run and Debug tabs there rather than in a new
+  window. A pane has `id`, `index`, `cwd`, `process` (its foreground
   process), `idle`, `title`, `name`, `focused` and `floating` (in the
   tab's floating layer, so `run --at` won't split it). `idle` means the
   pane's own shell has the terminal (a prompt is waiting), so typing into

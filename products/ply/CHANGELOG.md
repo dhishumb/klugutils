@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.29.0] — 2026-12-16
+
+### Added
+
+- **`ply ls --json` says which window you were in last: `focused_at` on each session.** A launcher that opens a tab for you (Pluck's Debug, Run, Test, make) could only name a fixed session, so its tab came up in a window of its own instead of the Ply window you were working in. Each session now carries `focused_at`, the unix milliseconds of the last time a window showing it gained the keyboard focus (0 with no window on it, or none focused since plyd started); the highest is the window you were in, and it stays so while another app (Pluck's panel) has the focus. Stamps are strictly increasing across the daemon, so two focus changes in one millisecond still order. Protocol 31.
+
+### Fixed
+
+- **A tab `ply run --tab` opened goes back to the tab you were on when it closes.** Closing a tab put each window on the tab beside it (or the last one), so a Debug or Run tab Pluck opened and then closed left you on a neighbour, not where you had been. Now a tab `ply run --tab` added to a session that already existed remembers, per window, the tab that window was on; when that tab closes (its program ends, `ply close-pane`, or you close it) a window still looking at it goes back there, if it is still open. Tabs you open yourself close as before.
+
 ## [3.28.1] — 2026-12-14
 
 ### Fixed

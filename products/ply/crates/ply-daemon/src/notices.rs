@@ -266,15 +266,29 @@ pub enum Push {
     },
 }
 
+/// One attached window, as `Notices` keeps it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Win {
+    focused: bool,
+    /// Unix ms it last gained the keyboard focus; 0 for never.
+    focused_at: u64,
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// The daemon-wide half: marks, which windows have focus, and the bus to
 /// the connections. Plain mutexes, never held across an await, and never
 /// taken around a session lock, so they sit outside the mux / session
 /// lock order.
 pub struct Notices {
     marks: Mutex<HashMap<PaneId, Mark>>,
-    /// Attached windows by connection, in the order they came, and
-    /// whether each has the keyboard focus.
-    windows: Mutex<BTreeMap<u64, bool>>,
+    /// Attached windows by connection, in the order they came, whether
+    /// each has the keyboard focus, and when it last gained it.
+    windows: Mutex<BTreeMap<u64, Win>>,
     last_attention: Mutex<HashMap<PaneId, Instant>>,
     last_quiet: Mutex<HashMap<PaneId, Instant>>,
     config: Mutex<Option<(Instant, ply_config::Notify)>>,
@@ -337,7 +351,7 @@ impl Notices {
     /// A window attached (or re-attached); it starts unfocused until it
     /// says otherwise (`ClientMsg::WindowFocus`).
     pub fn window_attached(&self, conn: u64) {
-        lock(&self.windows).entry(conn).or_insert(false);
+        lock(&self.windows).entry(conn).or_default();
     }
 
     pub fn window_gone(&self, conn: u64) {
@@ -345,14 +359,32 @@ impl Notices {
     }
 
     pub fn set_focus(&self, conn: u64, focused: bool) {
+        self.set_focus_at(conn, focused, unix_ms());
+    }
+
+    /// `set_focus` at `now` (unix ms). Gaining the focus stamps the
+    /// window past every other window's stamp, so the order holds when
+    /// two changes land in one millisecond or the clock steps back.
+    fn set_focus_at(&self, conn: u64, focused: bool, now: u64) {
         let mut w = lock(&self.windows);
+        let latest = w.values().map(|x| x.focused_at).max().unwrap_or(0);
         if let Some(f) = w.get_mut(&conn) {
-            *f = focused;
+            f.focused = focused;
+            if focused {
+                f.focused_at = now.max(latest + 1);
+            }
         }
     }
 
     pub fn is_focused(&self, conn: u64) -> bool {
-        lock(&self.windows).get(&conn).copied().unwrap_or(false)
+        lock(&self.windows).get(&conn).is_some_and(|w| w.focused)
+    }
+
+    /// When window `conn` last gained the keyboard focus (unix ms); 0
+    /// for none since it attached, or no such window.
+    /// `SessionInfo::focused_at` is the latest of a session's windows.
+    pub fn focused_at(&self, conn: u64) -> u64 {
+        lock(&self.windows).get(&conn).map_or(0, |w| w.focused_at)
     }
 
     /// The one window a desktop notice goes to: the focused one, else
@@ -360,7 +392,7 @@ impl Notices {
     pub fn lead(&self) -> Option<u64> {
         let w = lock(&self.windows);
         w.iter()
-            .find(|(_, f)| **f)
+            .find(|(_, f)| f.focused)
             .or_else(|| w.iter().next())
             .map(|(c, _)| *c)
     }
@@ -631,6 +663,31 @@ mod tests {
         // Focus for a window that never attached is ignored.
         n.set_focus(99, true);
         assert_eq!(n.lead(), Some(3));
+    }
+
+    /// `SessionInfo::focused_at`'s source: a window that never had the
+    /// focus says 0; the one that gained it last says the most, also
+    /// when the clock gives both the same millisecond or steps back, and
+    /// losing the focus (Pluck's panel coming up) keeps its stamp.
+    #[test]
+    fn the_window_focused_last_has_the_latest_stamp() {
+        let n = Notices::new();
+        n.window_attached(1);
+        n.window_attached(2);
+        assert_eq!((n.focused_at(1), n.focused_at(2)), (0, 0));
+        n.set_focus_at(1, true, 5_000);
+        n.set_focus_at(1, false, 5_000);
+        n.set_focus_at(2, true, 5_000);
+        let (one, two) = (n.focused_at(1), n.focused_at(2));
+        assert_eq!(one, 5_000);
+        assert!(two > one, "same millisecond: {one} {two}");
+        n.set_focus_at(2, false, 6_000);
+        assert_eq!(n.focused_at(2), two, "losing it keeps the stamp");
+        n.set_focus_at(1, true, 1_000);
+        assert!(n.focused_at(1) > two, "the clock stepped back");
+        n.window_gone(1);
+        assert_eq!(n.focused_at(1), 0);
+        assert_eq!(n.focused_at(99), 0);
     }
 
     /// What a pane does at a moment, for `run`.

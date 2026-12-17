@@ -30,8 +30,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `RenameWindowIn` / `CloseWindowIn` (a tab of any session). 28 =
 /// finished-task notices: `WindowFocus`, `Marks`, `Notice`. 29 =
 /// `InspectPane` / `PaneState` and the replicas' `InspectReplica` /
-/// `ReplicaState` (`ply inspect`). 30 = `NoticeKind::Quiet`.
-pub const PROTOCOL_VERSION: u32 = 30;
+/// `ReplicaState` (`ply inspect`). 30 = `NoticeKind::Quiet`. 31 =
+/// `SessionInfo::focused_at`.
+pub const PROTOCOL_VERSION: u32 = 31;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -280,6 +281,14 @@ pub struct SessionInfo {
     /// is only on disk.
     pub cols: u16,
     pub rows: u16,
+    /// Unix milliseconds of the last time a window showing the session
+    /// gained the keyboard focus (`WindowFocus`), the latest of its
+    /// windows; 0 with no window on it, or none focused since the daemon
+    /// started. The session with the highest is the one the user was
+    /// last in: a launcher (Pluck) opens its tab there rather than a new
+    /// window. Strictly increasing across the daemon, so two focus
+    /// changes in one millisecond still order.
+    pub focused_at: u64,
 }
 
 /// Where `ClientMsg::RunIn` puts the new pane.

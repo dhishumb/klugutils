@@ -314,6 +314,7 @@ mod tests {
             last_used,
             cols: 80,
             rows: 24,
+            focused_at: 0,
         }
     }
 
