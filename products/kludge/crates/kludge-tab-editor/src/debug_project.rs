@@ -22,6 +22,15 @@ use crate::dap_console::{
 use crate::debug_launch::{DebugProjectOpen, Ev, IsseiLaunch, LINES_KEPT, Ready};
 use std::collections::VecDeque;
 
+/// What `<leader> d k` put in the left column of a project debug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Column {
+    /// The file tree (the explorer).
+    Files,
+    /// The debug column (Variables, Watch, Call Stack, Breakpoints).
+    Debug,
+}
+
 /// The bottom panel's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BottomTab {
@@ -92,8 +101,11 @@ pub(crate) struct ProjectSession {
     /// What the Output tab was built for: `Some(app)`, `None` = every app.
     shown: Option<Option<String>>,
     pub(crate) tab: BottomTab,
-    /// `<leader> d k`: the side column stays while everything runs.
-    pub(crate) pinned: bool,
+    /// `<leader> d k`'s choice of the left column: `None` until pressed
+    /// (the debug column from the start in a wide terminal, at a stop in
+    /// a narrow one), then the file tree or the debug column (8.20.0;
+    /// `debug_panel_bottom::side_shown`).
+    pub(crate) column: Option<Column>,
     /// `=` / `-` on the bottom panel (rows over a third of the body).
     pub(crate) rows_delta: i16,
     /// Issei wrote `down` (the apps are stopped, `.env` restored).
@@ -123,7 +135,7 @@ impl ProjectSession {
             source: Source::Front,
             shown: None,
             tab: BottomTab::Output,
-            pinned: false,
+            column: None,
             rows_delta: 0,
             down: false,
             stopping: false,
@@ -997,18 +1009,43 @@ impl EditorTab {
         crate::debug_launch::wait_down(&[h], wait);
     }
 
-    /// `<leader> d k`: the side column stays (or hides again while
-    /// everything runs).
-    pub(crate) fn debug_project_pin(&mut self) {
-        let Some(p) = self.project.as_mut() else {
+    /// `<leader> d k` (8.20.0): flips the left column between the debug
+    /// column and the file tree, from what is on screen now. The choice
+    /// holds until the apps are down, when the file tree is back.
+    pub(crate) fn debug_project_flip_column(&mut self) {
+        if self.project.is_none() {
             self.set_status("no project is being debugged".into(), StatusKind::Info);
             return;
-        };
-        p.pinned = !p.pinned;
-        let msg = if p.pinned {
-            "debug: the side column stays (<leader> d k again hides it while the apps run)"
-        } else {
-            "debug: the side column shows at a stop"
+        }
+        let shown = self.project_side_shown(self.last_width);
+        // A side pane with the keys would keep the column up: they go
+        // back to the code (or the tree) with the flip.
+        if shown
+            && matches!(
+                self.dap_pane_focus,
+                DapPaneFocus::Variables | DapPaneFocus::Watches | DapPaneFocus::Stack
+            )
+        {
+            self.dap_leave_panel();
+        }
+        let to = if shown { Column::Files } else { Column::Debug };
+        if to == Column::Files && self.explorer.is_none() {
+            let root = self
+                .current_project_root
+                .clone()
+                .filter(|r| r.is_dir())
+                .unwrap_or_else(|| self.ctx.cwd_buf());
+            self.explorer = Some(Explorer::new(root));
+        }
+        if to == Column::Debug {
+            self.explorer_focused = false;
+        }
+        if let Some(p) = self.project.as_mut() {
+            p.column = Some(to);
+        }
+        let msg = match to {
+            Column::Files => "debug: the file tree - <leader> d k brings the debug column back",
+            Column::Debug => "debug: the debug column - <leader> d k brings the file tree back",
         };
         self.set_status(msg.into(), StatusKind::Info);
     }
@@ -1057,7 +1094,7 @@ impl EditorTab {
 
     /// The header row: the project, each app with its state (the front
     /// marked), the step keys.
-    pub(crate) fn project_header(&self, p: &ProjectSession) -> Vec<Span<'static>> {
+    pub(crate) fn project_header(&self, p: &ProjectSession, width: u16) -> Vec<Span<'static>> {
         let mut spans = vec![Span::styled(
             format!("{} ", p.open.name()),
             Style::default().add_modifier(Modifier::BOLD),
@@ -1090,7 +1127,21 @@ impl EditorTab {
         } else if p.launch.is_none() {
             String::new()
         } else {
-            "   F5 continue  F10 over  F11 into  S-F11 out  <leader> d q stop".to_string()
+            let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+            let flip = if self.project_side_shown(width) {
+                "<leader> d k files"
+            } else {
+                "<leader> d k debug"
+            };
+            let hints = [
+                "F5 continue",
+                "F10 over",
+                "F11 into",
+                "S-F11 out",
+                "<leader> d q stop",
+                flip,
+            ];
+            fit_hints(&hints, (width as usize).saturating_sub(used))
         };
         spans.push(Span::styled(tail, Style::default().fg(Color::DarkGray)));
         spans
@@ -1098,7 +1149,7 @@ impl EditorTab {
 
     /// An app's header word: Issei's end first (failed / exited / done),
     /// else its debugger's, else Issei's (starting / running).
-    fn project_app_word(&self, p: &ProjectSession, a: &ProjApp) -> &'static str {
+    pub(crate) fn project_app_word(&self, p: &ProjectSession, a: &ProjApp) -> &'static str {
         if matches!(a.word, "failed" | "exited" | "done") {
             return a.word;
         }
@@ -1117,6 +1168,24 @@ impl EditorTab {
         }
         a.word
     }
+}
+
+/// The header's key hints in `room` columns: `"   "` then the hints, two
+/// spaces apart, in order, as many whole ones as fit - one that does not
+/// fit is dropped with every one after it, never cut mid-word (8.20.0:
+/// `F5 continue  F10` was the header of a narrow pane). Empty when not
+/// even the first fits.
+pub(crate) fn fit_hints(hints: &[&str], room: usize) -> String {
+    let mut out = String::new();
+    for h in hints {
+        let sep = if out.is_empty() { "   " } else { "  " };
+        if out.len() + sep.len() + h.len() > room {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(h);
+    }
+    out
 }
 
 /// `--project acme --env dit` again, for the detach message.

@@ -571,6 +571,35 @@ fn apply_decoration_set(
     SetOutcome::Applied
 }
 
+/// A status line as a cell may hold it: a status can carry a program's
+/// words (an adapter's output, Issei's reason, a stderr line), and a cell
+/// drops an ESC but paints the rest (`[B`). Every escape sequence and
+/// control character goes, colours too (8.20.0).
+fn status_clean(msg: String) -> String {
+    match kludge_dap::plain_output(&msg) {
+        std::borrow::Cow::Borrowed(_) => msg,
+        std::borrow::Cow::Owned(clean) => clean,
+    }
+}
+
+#[cfg(test)]
+mod status_clean_tests {
+    use super::status_clean;
+
+    #[test]
+    fn a_status_line_holds_no_escape() {
+        assert_eq!(status_clean("plain".into()), "plain");
+        assert_eq!(
+            status_clean("URL: http://localhost:8500\x1b[B\x1b[A".into()),
+            "URL: http://localhost:8500"
+        );
+        assert_eq!(
+            status_clean("\x1b[2K\x1b[1G\x1b]0;t\x07 \x1b[31mred\x1b[0m\x08 end".into()),
+            " red end"
+        );
+    }
+}
+
 /// Build the tab's decoration set from `[editor]`. Invalid values fall
 /// back to the documented default here; `EditorConfig::warnings` is what
 /// tells the user about them at load time.
@@ -979,7 +1008,7 @@ impl EditorTab {
     }
 
     fn set_status(&mut self, msg: String, kind: StatusKind) {
-        self.status = Some((msg, kind));
+        self.status = Some((status_clean(msg), kind));
     }
 
     /// Yanks, deletes and puts of the buffers opened from now on go to
@@ -2984,7 +3013,7 @@ impl Tab for EditorTab {
                 KeyCode::Char('p') => self.debug_project_picker(None),
                 KeyCode::Char('q') => self.debug_project_stop(),
                 KeyCode::Char('l') => self.debug_project_detach(),
-                KeyCode::Char('k') => self.debug_project_pin(),
+                KeyCode::Char('k') => self.debug_project_flip_column(),
                 KeyCode::Char('v') => {
                     // Focus the variables column (auto-opens the
                     // panel). Toggle off when already focused.
@@ -4048,6 +4077,18 @@ impl EditorTab {
     }
 
     fn toggle_explorer(&mut self) {
+        // A project debug's debug column stands in the tree's place
+        // (8.20.0): a tree it hides gets the keys (and shows) rather than
+        // closing unseen.
+        if self.explorer.is_some()
+            && !self.explorer_focused
+            && self.project.is_some()
+            && self.last_width >= debug_panel_bottom::WIDE
+            && self.project_side_shown(self.last_width)
+        {
+            self.explorer_focused = true;
+            return;
+        }
         if self.explorer.is_some() {
             self.explorer = None;
             self.explorer_focused = false;
@@ -6627,9 +6668,16 @@ impl EditorTab {
         }
 
         if self.dap_watches.is_empty() {
-            let hint = "no watches - press `n` to add one";
+            // A project debug (8.20.0) says it the VS Code way, with the
+            // key that works from where the keys are.
+            let hint = match (self.project.is_some(), focused) {
+                (false, _) => "no watches - press `n` to add one",
+                (true, true) => "no expressions - n to add",
+                (true, false) => "no expressions - <leader> d a to add",
+            };
             frame.render_widget(
-                Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray)))
+                    .wrap(Wrap { trim: true }),
                 inner,
             );
             return;
@@ -6712,6 +6760,15 @@ impl EditorTab {
         frame.render_widget(block, area);
 
         if self.dap_stack.is_empty() {
+            // A project debug while nothing is stopped (8.20.0): `running`
+            // and every app with its word, as VS Code's Call Stack lists
+            // the sessions.
+            if !matches!(self.dap_state, DapState::Stopped { .. })
+                && let Some(lines) = self.project_stack_lines()
+            {
+                frame.render_widget(Paragraph::new(lines), inner);
+                return;
+            }
             let note = self.debug_set_front_note();
             let hint = match &self.dap_state {
                 // A debug set's front app: waiting / ended (8.15).
@@ -7192,6 +7249,10 @@ impl EditorTab {
     /// text (from the trace, in `poll`); the status line shows its last
     /// line, escapes and colours dropped.
     pub(crate) fn dap_output_status(&mut self, category: &str, text: &str) {
+        // The manager drops telemetry already; a status line never says it.
+        if kludge_dap::is_telemetry(category) {
+            return;
+        }
         let clean = kludge_dap::plain_output(text);
         let last = clean.lines().rev().find(|l| !l.trim().is_empty());
         if let Some(last) = last {

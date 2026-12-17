@@ -416,17 +416,11 @@ fn run_standalone() -> color_eyre::Result<()> {
     // means copies fail where they are made). 8.10.2: on its own thread,
     // so a display that never answers cannot hang the start.
     clipboard_hold::hold_in_background(|_| {});
-    let picker = build_picker(&services.config().explorer.image_protocol);
-    // Standalone mode: the session's context *is* the process
-    // environment. Under the daemon each client reports its own.
-    let ctx = kludge_tab_api::SessionCtx::from_process_env();
-    let mut app = App::new_session(services, picker, ctx);
-    // `q` quits the program here, not just a session.
-    app.set_standalone(true);
     // `ratatui::init` enters raw mode + the alternate screen and
     // installs its restore-on-panic hook. Its `DefaultTerminal` is
     // dropped at once: the session draws through the glyph normalizer,
-    // which needs the probe's answer, which needs raw mode first.
+    // which needs the probe's answer, which needs raw mode first. 8.20.0:
+    // before the image probe too (`probe_terminal`).
     drop(ratatui::init());
     // Install our panic hook AFTER ratatui::init() has installed
     // its own. The hook chain runs LIFO on panic — we want ours
@@ -436,7 +430,13 @@ fn run_standalone() -> color_eyre::Result<()> {
     // top of main, ratatui's hook would already have run restore()
     // before ours got a chance to intervene.
     install_panic_hook();
-    let widths = glyph_probe::probe();
+    let (picker, widths) = probe_terminal(&services.config().explorer.image_protocol);
+    // Standalone mode: the session's context *is* the process
+    // environment. Under the daemon each client reports its own.
+    let ctx = kludge_tab_api::SessionCtx::from_process_env();
+    let mut app = App::new_session(services, picker, ctx);
+    // `q` quits the program here, not just a session.
+    app.set_standalone(true);
     let result = ratatui::Terminal::new(kludge_ipc::NormalizingBackend::new(
         ratatui::backend::CrosstermBackend::new(std::io::stdout()),
         widths,
@@ -727,14 +727,47 @@ fn install_tty_signal_ignores() {
 #[cfg(not(unix))]
 fn install_tty_signal_ignores() {}
 
+/// What kludge asks the terminal before its first frame: the image
+/// picker and the glyph widths. **Must run in raw mode** (8.20.0: the
+/// client and standalone enter raw mode and the alternate screen first).
+///
+/// Both probes run only when the terminal answers a status report
+/// (`glyph_probe::terminal_answers`). A terminal that answers nothing -
+/// a Ply pane before any window shows it (plyd drops every reply), a bare
+/// pty - gets the halfblocks picker and no glyph widths at once.
+/// `Picker::from_query_stdio` must never run there: its reader thread
+/// outlives its 2 s timeout, blocked on stdin, and the first key the user
+/// presses later wakes it - it takes that key and puts back the termios
+/// it found (cooked, echo on), under kludge's raw mode, so every later
+/// key is echoed over the frame (`^[[B^[[A`) and line-buffered away from
+/// kludge. In raw mode the termios it finds is raw, so even a reply
+/// slower than its timeout costs one key, never the echo.
+pub(crate) fn probe_terminal(image_protocol: &str) -> (Picker, kludge_ipc::GlyphWidths) {
+    if !glyph_probe::terminal_answers() {
+        return (picker_without_probe(image_protocol), Default::default());
+    }
+    (build_picker(image_protocol), glyph_probe::probe())
+}
+
+/// The picker with no probe: halfblocks, or the protocol
+/// `[explorer] image_protocol` names.
+pub(crate) fn picker_without_probe(image_protocol: &str) -> Picker {
+    let mut picker = Picker::halfblocks();
+    if let ProbePlan::Probe(Some(p)) = probe_plan(image_protocol) {
+        picker.set_protocol_type(p);
+    }
+    picker
+}
+
 /// Build the `ratatui-image` Picker, honoring `[explorer] image_protocol`.
+/// Call it through [`probe_terminal`] (raw mode, a terminal that answers).
 ///
 /// Wraps `Picker::from_query_stdio` with DECSC/DECRC + erase-to-end so any
 /// bytes the capability query leaks (when the terminal or multiplexer
 /// only partially understands the APC framing — Zellij is the recurring
-/// offender) get wiped from the primary scrollback before kludge enters
-/// the alternate screen. Without this you see literal
-/// `Gi=...,a=q,...AAAA` text on shell exit.
+/// offender) get wiped (8.20.0: on the alternate screen, which the first
+/// frame clears anyway; before, the probe ran on the primary screen).
+/// Without this you see literal `Gi=...,a=q,...AAAA` text.
 ///
 /// An explicit `"halfblocks"` setting skips the probe entirely (no
 /// stdout writes, no leak risk). Other explicit values run the probe

@@ -12,6 +12,9 @@
 //!
 //! `scripts/termprobe.py` is the standalone diagnostic for the same
 //! question, with per-glyph output.
+//!
+//! [`terminal_answers`] (8.20.0) asks first whether anything answers at
+//! all; with no answer neither this probe nor the image picker's runs.
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -24,6 +27,57 @@ pub const TIMEOUT: Duration = Duration::from_millis(400);
 
 /// How long the tty must stay quiet before the drain is done.
 const DRAIN_QUIET: Duration = Duration::from_millis(30);
+
+/// How long [`terminal_answers`] waits for the status report. A local
+/// terminal answers in well under 10 ms, one over ssh in a round trip.
+pub const ANSWER_WAIT: Duration = Duration::from_millis(600);
+
+/// Does anything answer queries on this tty? Writes a device status
+/// report request (`CSI 5 n`) and waits up to [`ANSWER_WAIT`] for its
+/// reply (`CSI 0 n` / `CSI 3 n`), then drains what else is pending (late
+/// replies, keys typed during the start). No thread: nothing is left
+/// reading the tty after it returns. Must run in raw mode - in canonical
+/// mode the reply would wait for a newline. False when stdin / stdout is
+/// not a terminal.
+///
+/// A Ply pane before any window shows it answers nothing (plyd drops
+/// every reply until a window attaches), and that is where Pluck starts
+/// `kludge debug --project` (8.20.0; see `probe_terminal` in main.rs).
+pub fn terminal_answers() -> bool {
+    terminal_answers_within(ANSWER_WAIT)
+}
+
+fn terminal_answers_within(wait: Duration) -> bool {
+    let fd = libc::STDIN_FILENO;
+    // SAFETY: isatty only inspects the descriptors.
+    if unsafe { libc::isatty(fd) == 0 || libc::isatty(libc::STDOUT_FILENO) == 0 } {
+        return false;
+    }
+    let mut out = io::stdout();
+    if out.write_all(b"\x1b[5n").and_then(|_| out.flush()).is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + wait;
+    let mut got = Vec::new();
+    let mut answered = false;
+    while !answered {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !read_some(fd, left, &mut got) {
+            break;
+        }
+        answered = has_status_reply(&got);
+    }
+    let mut junk = Vec::new();
+    let drain_deadline = Instant::now() + DRAIN_QUIET * 4;
+    while Instant::now() < drain_deadline && read_some(fd, DRAIN_QUIET, &mut junk) {}
+    answered
+}
+
+/// `bytes` hold a device status report's reply (`ESC [ 0 n`, or `ESC [ 3
+/// n` from a terminal reporting a malfunction - still an answer).
+fn has_status_reply(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"\x1b[0n" || w == b"\x1b[3n")
+}
 
 /// Probe the terminal on stdin/stdout. Must run in raw mode.
 pub fn probe() -> GlyphWidths {
@@ -78,4 +132,31 @@ fn read_some(fd: i32, timeout: Duration, into: &mut Vec<u8>) -> bool {
     }
     into.extend_from_slice(&buf[..got as usize]);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The status reply is found among other bytes (a key typed during
+    /// the start, a CPR); a key or a partial reply is no answer.
+    #[test]
+    fn the_status_reply_is_found_among_other_bytes() {
+        assert!(has_status_reply(b"\x1b[0n"));
+        assert!(has_status_reply(b"\x1b[B\x1b[12;1R\x1b[0n"));
+        assert!(has_status_reply(b"\x1b[3n"));
+        assert!(!has_status_reply(b"\x1b[B\x1b[A"));
+        assert!(!has_status_reply(b"\x1b[0"));
+        assert!(!has_status_reply(b""));
+    }
+
+    /// No terminal (the test's stdin is not one): no answer, nothing
+    /// written.
+    #[test]
+    fn no_terminal_is_no_answer() {
+        // SAFETY: isatty only inspects the descriptor.
+        if unsafe { libc::isatty(libc::STDIN_FILENO) } == 0 {
+            assert!(!terminal_answers_within(Duration::from_secs(5)));
+        }
+    }
 }

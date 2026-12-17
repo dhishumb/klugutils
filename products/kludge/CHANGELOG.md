@@ -6,6 +6,20 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.20.0] — 2026-12-16
+
+### Fixed
+
+- **A pane resized at the start no longer leaves Kludge drawing in its top-left corner.** The client read the terminal size once, before it started the server, shook hands and asked the terminal about images and glyph widths, and nothing listened for a resize until its input thread polled for the first time. A Ply pane starts at 80x24 and grows when its window shows, which is inside that time: the session drew 80x24 for good (later resizes were honoured). The size now goes to the server right before the session starts, and the input thread compares the terminal's size with the last one it sent after every poll (every 50 ms or event) and sends a resize when they differ. Measured in a scratch pty (pane started at 80x24, resized to 200x60 after the delay, then to 150x45): before, 50 ms, 200 ms, 1 s and two quick resizes stayed at 80x24; now every case paints 200x60, then 150x45.
+- **Arrow keys no longer print `^[[B^[[A` over the screen.** Kludge asked the terminal about image support before it took the terminal into raw mode. A terminal that answers nothing - a Ply pane before its window shows - left that question's reader waiting on the keyboard after Kludge had given up on it; the first key pressed woke it, it took that key and put the terminal back into the mode it had found (echo on, line by line). Every later key was echoed at the cursor and reached Kludge only after Enter. Kludge now enters raw mode and the alternate screen first, asks one status question (600 ms), and asks about images and glyph widths only when it is answered; with no answer it uses half-block images and no glyph table at once.
+- **`[telemetry] debugpy` no longer shows on the status line.** An adapter's `output` events of category `telemetry` are dropped for every adapter before the console, the Output tab or the status line see them (the protocol view still has the raw event).
+- A status line never holds an escape sequence or control character from a program's words.
+
+### Changed
+
+- **Debugging a project looks like VS Code's Run and Debug view.** In a terminal of 100 columns or more the debug column (Variables, Watch, Call Stack, Breakpoints) is on the left, where the file tree would be, from the start. Before a stop each part says what fills it: Variables "shown when an app stops at a breakpoint", Watch "no expressions - <leader> d a to add", Call Stack "running" with every app and its state, Breakpoints the ones set or "none - F9 on a line to set one". `<leader> d k` now swaps the debug column and the file tree (it used to pin the column on the right); `<leader> e` shows the tree with the keys. The file tree is back when the apps are down. Under 100 columns the layout is 8.19.1's: the column shows on the right at a stop, and `<leader> d k` keeps it while the apps run.
+- The header row shows the step-key hints that fit whole and leaves out the rest; it no longer ends in a cut hint such as `F5 continue  F10`.
+
 ## [8.19.1] — 2026-12-14
 
 ### Fixed

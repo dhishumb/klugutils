@@ -1,8 +1,10 @@
 //! The VS Code layout of a project being debugged (`kludge debug
 //! --project`, `debug_project.rs`): a header row (the apps and their
 //! states, the step keys), the code with a side column (Variables, Watch,
-//! Call Stack, Breakpoints - shown at a stop, hidden while everything
-//! runs, `<leader> d k` pins it), and a full-width bottom panel of one
+//! Call Stack, Breakpoints - 8.20.0: on the left in the file tree's place
+//! from the start in a terminal of 100 columns or more, `<leader> d k`
+//! flips it with the file tree; narrower, on the right at a stop, as in
+//! 8.19.1), and a full-width bottom panel of one
 //! third of the height with three tabs: OUTPUT (the apps' output from
 //! Issei's events, one app or all of them), DEBUG CONSOLE (the front
 //! app's debugger console and REPL) and ISSEI (Issei's own lines).
@@ -12,7 +14,7 @@
 //! Stack panes, so every key of the single-session panel works here.
 
 use super::*;
-use crate::debug_project::BottomTab;
+use crate::debug_project::{BottomTab, Column};
 
 /// The side column's width: 35% of the middle, within these.
 const SIDE_MIN: u16 = 24;
@@ -25,6 +27,11 @@ const CODE_MIN: u16 = 50;
 const BOTTOM_MIN: u16 = 4;
 /// Under this height the side column stacks Variables and Call Stack only.
 const SIDE_FULL_ROWS: u16 = 12;
+/// The Variables pane before any stop (8.20.0: the column shows from the
+/// start, so each pane says what fills it).
+pub(crate) const VARIABLES_EMPTY: &str = "shown when an app stops at a breakpoint";
+/// The Breakpoints pane with none set.
+pub(crate) const BREAKPOINTS_EMPTY: &str = "none - F9 on a line to set one";
 
 /// The bottom panel's height for a body of `body` rows: a third, moved by
 /// `delta` (`=` / `-`), at least [`BOTTOM_MIN`], leaving three rows.
@@ -41,16 +48,60 @@ pub(crate) fn side_width(width: u16) -> Option<u16> {
     (width.saturating_sub(w) >= CODE_MIN).then_some(w)
 }
 
+/// What the side column's showing depends on: the project's state and
+/// `<leader> d k`'s choice, the debugger's, the keys, the width.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SideInputs {
+    /// The launch runs (Issei has not written `down`).
+    pub(crate) live: bool,
+    pub(crate) column: Option<Column>,
+    pub(crate) stopped: bool,
+    /// Variables / Watch / Call Stack has the keys.
+    pub(crate) side_focused: bool,
+    /// The tab's width.
+    pub(crate) width: u16,
+}
+
+/// Whether the debug column shows (8.20.0, VS Code's Run and Debug view):
+/// a side pane with the keys always; with the apps down never (the file
+/// tree is back); `<leader> d k`'s choice once made; else from the start
+/// in a terminal of [`WIDE`] columns or more, and only at a stop in a
+/// narrower one (8.19.1's behaviour: the code keeps its room).
+pub(crate) fn side_shown(i: SideInputs) -> bool {
+    if i.side_focused {
+        return true;
+    }
+    if !i.live {
+        return i.stopped;
+    }
+    match i.column {
+        Some(Column::Files) => false,
+        Some(Column::Debug) => true,
+        None => i.stopped || i.width >= WIDE,
+    }
+}
+
+/// From this width on the debug column takes the file tree's place on
+/// the left, from the start; under it the column shows at a stop, on the
+/// right, and the explorer makes room (8.19.1's layout).
+pub(crate) const WIDE: u16 = 100;
+
 impl EditorTab {
-    /// Whether the side column shows: an app stopped, pinned, or one of
-    /// its panes has the keys.
-    pub(crate) fn project_side_wanted(&self) -> bool {
-        let pinned = self.project.as_ref().is_some_and(|p| p.pinned);
-        let side_focused = matches!(
-            self.dap_pane_focus,
-            DapPaneFocus::Variables | DapPaneFocus::Watches | DapPaneFocus::Stack
-        );
-        matches!(self.dap_state, DapState::Stopped { .. }) || pinned || side_focused
+    /// [`side_shown`] for this tab at `width` columns.
+    pub(crate) fn project_side_shown(&self, width: u16) -> bool {
+        let Some(p) = self.project.as_ref() else {
+            return false;
+        };
+        side_shown(SideInputs {
+            live: p.launch.is_some() && !p.down,
+            column: p.column,
+            stopped: matches!(self.dap_state, DapState::Stopped { .. }),
+            side_focused: matches!(
+                self.dap_pane_focus,
+                DapPaneFocus::Variables | DapPaneFocus::Watches | DapPaneFocus::Stack
+            ),
+            width,
+        })
     }
 
     /// The whole tab in project mode.
@@ -62,7 +113,7 @@ impl EditorTab {
         ])
         .split(area);
         if let Some(p) = self.project.as_ref() {
-            let spans = self.project_header(p);
+            let spans = self.project_header(p, v[0].width);
             frame.render_widget(Paragraph::new(Line::from(spans)), v[0]);
         }
         let body = v[1];
@@ -86,9 +137,15 @@ impl EditorTab {
         self.render_status(frame, v[2]);
     }
 
-    /// Explorer | code (buffer bar + panes) | side column.
+    /// Wide: debug column (or the file tree) | code. Narrow: explorer |
+    /// code | the side column at a stop.
     fn render_project_middle(&mut self, frame: &mut Frame, area: Rect) {
-        let side_wanted = self.project_side_wanted();
+        let shown = self.project_side_shown(area.width);
+        if area.width >= WIDE {
+            self.render_project_middle_wide(frame, area, shown);
+            return;
+        }
+        let side_wanted = shown;
         let mut explorer_w = self.explorer.as_ref().map(|ex| ex.width.min(area.width));
         // A stop in a narrow terminal: the explorer (when it does not have
         // the keys) makes room for the side column; it is back once the
@@ -133,6 +190,34 @@ impl EditorTab {
         if let Some(side) = side {
             self.render_project_side(frame, side);
         }
+    }
+
+    /// The VS Code layout (8.20.0): the debug column on the left in the
+    /// file tree's place, the code right of it. The file tree shows there
+    /// instead while it has the keys (`<leader> e`, `<leader> h`) or
+    /// after `<leader> d k`, and when the apps are down.
+    fn render_project_middle_wide(&mut self, frame: &mut Frame, area: Rect, shown: bool) {
+        let tree = self.explorer_focused || !shown;
+        let left = if tree {
+            self.explorer
+                .as_ref()
+                .map(|ex| ex.width.min(area.width / 2))
+        } else {
+            side_width(area.width)
+        };
+        let Some(w) = left else {
+            self.render_project_code(frame, area);
+            return;
+        };
+        let c = Layout::horizontal([Constraint::Length(w), Constraint::Fill(1)]).split(area);
+        if tree {
+            if let Some(ex) = self.explorer.as_ref() {
+                ex.render(frame, c[0], self.explorer_focused);
+            }
+        } else {
+            self.render_project_side(frame, c[0]);
+        }
+        self.render_project_code(frame, c[1]);
     }
 
     /// The buffer bar and the panes, or the empty state.
@@ -204,11 +289,35 @@ impl EditorTab {
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
-                "none - F9 sets one on the cursor line",
+                BREAKPOINTS_EMPTY,
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    }
+
+    /// The Call Stack's rows while nothing is stopped in a project debug:
+    /// `running`, then each app as the header names it (`1 api
+    /// [attached]`). `None` outside a project debug.
+    pub(crate) fn project_stack_lines(&self) -> Option<Vec<Line<'static>>> {
+        let p = self.project.as_ref()?;
+        let dim = Style::default().fg(Color::DarkGray);
+        let head = if p.down {
+            "stopped"
+        } else if p.apps.is_empty() {
+            "starting"
+        } else {
+            "running"
+        };
+        let mut lines = vec![Line::from(Span::styled(head, dim))];
+        for (i, a) in p.apps.iter().enumerate() {
+            let word = self.project_app_word(p, a);
+            lines.push(Line::from(Span::styled(
+                format!("  {} {} [{word}]", i + 1, a.id),
+                dim,
+            )));
+        }
+        Some(lines)
     }
 
     /// The bottom panel: tabs, the source selector, the tab's text.
@@ -413,6 +522,7 @@ fn placeholder(frame: &mut Frame, area: Rect, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug_project::fit_hints;
 
     #[test]
     fn the_bottom_panel_is_a_third_and_the_side_column_needs_room() {
@@ -424,5 +534,48 @@ mod tests {
         assert_eq!(side_width(120), Some(42));
         assert_eq!(side_width(80), Some(28));
         assert_eq!(side_width(60), None);
+    }
+
+    /// 8.20.0: from the start when wide, at a stop when narrow, the
+    /// choice of `<leader> d k` once made, a focused pane always, and the
+    /// file tree back once the apps are down.
+    #[test]
+    fn the_debug_column_shows_from_the_start_when_wide() {
+        let at = |live, column, stopped, side_focused, width| {
+            side_shown(SideInputs {
+                live,
+                column,
+                stopped,
+                side_focused,
+                width,
+            })
+        };
+        // Running, nothing chosen: wide yes, narrow no.
+        assert!(at(true, None, false, false, 120));
+        assert!(at(true, None, false, false, WIDE));
+        assert!(!at(true, None, false, false, WIDE - 1));
+        // A stop shows it at any width.
+        assert!(at(true, None, true, false, 80));
+        // The file tree chosen: not even at a stop; a focused pane still.
+        assert!(!at(true, Some(Column::Files), true, false, 200));
+        assert!(at(true, Some(Column::Files), false, true, 200));
+        // The column chosen: narrow too.
+        assert!(at(true, Some(Column::Debug), false, false, 80));
+        // The apps down: the file tree, whatever was chosen.
+        assert!(!at(false, Some(Column::Debug), false, false, 200));
+        assert!(!at(false, None, false, false, 200));
+    }
+
+    /// Whole hints only, in order: one that does not fit goes with every
+    /// one after it.
+    #[test]
+    fn header_hints_are_dropped_whole() {
+        let hints = ["F5 continue", "F10 over", "F11 into"];
+        assert_eq!(fit_hints(&hints, 100), "   F5 continue  F10 over  F11 into");
+        // `F5 continue  F10` was the 8.19.1 header in a narrow pane.
+        assert_eq!(fit_hints(&hints, 17), "   F5 continue");
+        assert_eq!(fit_hints(&hints, 24), "   F5 continue  F10 over");
+        assert_eq!(fit_hints(&hints, 13), "");
+        assert_eq!(fit_hints(&hints, 0), "");
     }
 }

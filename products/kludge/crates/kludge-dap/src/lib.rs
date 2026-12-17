@@ -26,7 +26,7 @@ pub use config::{
 };
 pub use manager::{
     BreakpointSpec, DapEvent, DapManager, DapSession, EvalResult, ExceptionFilter,
-    ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note,
+    ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note, is_telemetry,
 };
 pub use protocol::StoppedReason;
 pub use run::{RunHandle, RunSpec, run_command};

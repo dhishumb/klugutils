@@ -661,10 +661,19 @@ attaches to apps you start yourself.
 
 The tab is laid out like VS Code's debugger. The top row lists the
 apps with their state, such as `acme  1 api [attached]  2 web [running]
-3 worker [failed]`, and the step keys. The code is in the middle. A
-side column with Variables, Watch, Call Stack and Breakpoints appears
-when an app stops and goes away while everything runs; `<leader> d k`
-pins it. The bottom third of the screen is one panel across the whole
+3 worker [failed]`, and the step keys that fit (a key that does not fit
+is left out whole). On the left, where the file tree would be, is the
+debug column with Variables, Watch, Call Stack and Breakpoints, from
+the start. Before any stop each part says what will fill it: Variables
+"shown when an app stops at a breakpoint", Watch how to add an
+expression, Call Stack "running" with every app and its state,
+Breakpoints the ones set or how to set one. At a stop they fill in.
+`<leader> d k` swaps the debug column for the file tree and back;
+`<leader> e` shows the tree with the keys until you leave it. When the
+apps are down the file tree is back. In a terminal under 100 columns
+the code keeps its room: the column shows on the right only when an
+app stops, and `<leader> d k` keeps it there while the apps run.
+The bottom third of the screen is one panel across the whole
 width with three tabs: OUTPUT (the programs' output from their first
 line, before any debugger listens), DEBUG CONSOLE (the front app's
 debugger and its REPL) and ISSEI (what Issei says about the launch).

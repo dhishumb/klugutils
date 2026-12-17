@@ -460,33 +460,32 @@ fn format_age(secs: u64) -> String {
     }
 }
 
-/// The picker this client uses, built from the server's settings — the
-/// client reads no config file. `halfblocks` never touches the tty.
-pub(crate) fn picker_for(settings: &ClientSettings) -> ratatui_image::picker::Picker {
-    crate::build_picker(&settings.image_protocol)
-}
-
-/// The full attach path: connect -> Hello -> Welcome (settings) ->
-/// picker probe -> glyph probe -> Caps -> Attached, then the paint loop.
+/// The full attach path: connect -> Hello -> Welcome (settings) -> raw
+/// mode + the alternate screen -> the terminal's answers (picker, glyph
+/// widths) -> Caps (the size read then) -> Attached, then the paint loop.
 /// `first` is sent right after `Attached` (`ClientMsg::OpenTab` /
 /// `ClientMsg::OpenFiles`), before any key. Returns the session's exit
 /// code.
+///
+/// 8.20.0: the size `Caps` carries is read last, right before it is sent,
+/// and the input thread reports every size the tty has after that
+/// ([`input_loop`]). Through 8.19.1 the size was read first, before the
+/// server's start, the handshake and the probes (2 s and more with a
+/// terminal that answers nothing - a Ply pane before its window shows),
+/// and a resize in that time was lost: nothing listened for SIGWINCH
+/// before the input thread's first poll, so the session drew at the
+/// pane's first size (80x24) in a corner of the window for good.
 fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
-    let (cols, rows) = terminal_size();
-
     ensure_server_running()?;
     let mut stream = connect()?;
     let (_, settings) = hello(&mut stream, how)?;
 
-    // Probe image capabilities before entering the alternate screen —
-    // the probe writes to stdout and reads the reply, which is only
-    // meaningful against the real terminal. The setting that decides
-    // whether to probe at all came with Welcome.
-    let picker = picker_for(&settings);
-
-    // The glyph-width probe needs raw mode (and the alternate screen,
-    // so its scribbles never reach scrollback), and its answer rides
-    // in `Caps` — so the terminal comes up before that.
+    // Raw mode and the alternate screen before any probe (8.20.0): the
+    // image probe's reader can outlive its timeout and put back the
+    // termios it found when it started - raw now, never cooked with echo
+    // (`probe_terminal`). Keys typed before this point are drained by the
+    // probes, never echoed over a frame. The setting that decides whether
+    // to probe the images at all came with Welcome.
     let _ = ratatui::init();
     let mut terminal = match client_terminal() {
         Ok(t) => t,
@@ -495,13 +494,15 @@ fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
             return Err(e.into());
         }
     };
+    let (picker, glyph_widths) = crate::probe_terminal(&settings.image_protocol);
+    let (cols, rows) = terminal_size();
     let caps = TermCaps {
         cols,
         rows,
         image_protocol: protocol_name(picker.protocol_type()),
         font_size: picker.font_size(),
         bracketed_paste: true,
-        glyph_widths: crate::glyph_probe::probe(),
+        glyph_widths,
     };
     if let Err(e) = send_caps(&mut stream, caps) {
         ratatui::restore();
@@ -525,7 +526,7 @@ fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
     let (input_writer, input_gate) = (writer.clone(), gate.clone());
     if let Err(e) = std::thread::Builder::new()
         .name("kludge-client-input".into())
-        .spawn(move || input_loop(input_writer, input_gate))
+        .spawn(move || input_loop(input_writer, input_gate, (cols, rows)))
     {
         ratatui::restore();
         return Err(e.into());
@@ -649,10 +650,53 @@ impl InputGate {
     }
 }
 
+/// The tty's size now, or `None` when it cannot be read or reads `0x0`
+/// (a pty whose size was never set).
+fn tty_size() -> Option<(u16, u16)> {
+    crossterm::terminal::size()
+        .ok()
+        .filter(|&(c, r)| c > 0 && r > 0)
+}
+
+/// The size to report when the tty's is `now` and the server was last
+/// told `sent`: `Some(now)` when they differ.
+fn size_to_report(sent: (u16, u16), now: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    now.filter(|&n| n != sent)
+}
+
 /// The input thread: every tty event straight to the server, as it comes
 /// (the paint loop is not woken for a key). A tty that fails ends it and
 /// closes the socket, so the paint loop's read returns and reports it.
-fn input_loop(writer: SharedWriter, gate: Arc<InputGate>) {
+///
+/// `sent` is the size the server was told (`Caps`). After every poll -
+/// an event or the 50 ms timeout - the tty's size is read again and a
+/// change goes up as `ClientMsg::Resize` (8.20.0): a SIGWINCH that came
+/// before crossterm listened for it (the first poll installs its handler)
+/// or was otherwise missed costs at most one poll, never the session's
+/// whole life at the old size. One `ioctl` per poll.
+fn input_loop(writer: SharedWriter, gate: Arc<InputGate>, sent: (u16, u16)) {
+    input_loop_with(
+        writer,
+        gate,
+        sent,
+        |wait| match crossterm::event::poll(wait) {
+            Ok(false) => Ok(None),
+            Ok(true) => crossterm::event::read().map(Some),
+            Err(e) => Err(e),
+        },
+        tty_size,
+    )
+}
+
+/// [`input_loop`] over an event source (`next(wait)`: an event, `None`
+/// after `wait` with none) and a size source - the tests' way in.
+fn input_loop_with(
+    writer: SharedWriter,
+    gate: Arc<InputGate>,
+    mut sent: (u16, u16),
+    mut next: impl FnMut(Duration) -> io::Result<Option<crossterm::event::Event>>,
+    size: impl Fn() -> Option<(u16, u16)>,
+) {
     struct Exit(Arc<InputGate>);
     impl Drop for Exit {
         fn drop(&mut self) {
@@ -666,29 +710,32 @@ fn input_loop(writer: SharedWriter, gate: Arc<InputGate>) {
         let _ = w.shutdown(std::net::Shutdown::Both);
     };
     while gate.checkpoint() {
-        let ev = match crossterm::event::poll(INPUT_POLL) {
-            Ok(false) => continue,
-            Ok(true) => match crossterm::event::read() {
-                Ok(ev) => ev,
-                Err(e) => return fail(e),
-            },
-            Err(e) => return fail(e),
-        };
-        let msg = match ev {
-            crossterm::event::Event::Resize(cols, rows) => {
+        let msg = match next(INPUT_POLL) {
+            Ok(None) => None,
+            Ok(Some(crossterm::event::Event::Resize(cols, rows))) => {
                 let (cols, rows) = if cols > 0 && rows > 0 {
                     (cols, rows)
                 } else {
                     terminal_size()
                 };
-                ClientMsg::Resize { cols, rows }
+                sent = (cols, rows);
+                Some(ClientMsg::Resize { cols, rows })
             }
-            ev => ClientMsg::Input(ev),
+            Ok(Some(ev)) => Some(ClientMsg::Input(ev)),
+            Err(e) => return fail(e),
         };
         // A write that fails means the server went; the paint loop's
         // read says so.
-        if send(&writer, &msg).is_err() {
+        if let Some(msg) = msg
+            && send(&writer, &msg).is_err()
+        {
             return;
+        }
+        if let Some((cols, rows)) = size_to_report(sent, size()) {
+            sent = (cols, rows);
+            if send(&writer, &ClientMsg::Resize { cols, rows }).is_err() {
+                return;
+            }
         }
     }
 }
@@ -1472,6 +1519,80 @@ mod tests {
         gate.stop();
     }
 
+    /// 8.20.0, the quarter-size paint: the tty grew between the size
+    /// `Caps` carried and the input thread's start (the Ply window opening
+    /// on a pane spawned at 80x24), and the SIGWINCH was lost. The input
+    /// thread reports the size it finds, once; a resize event is reported
+    /// once (not again by the size check); a `0x0` read reports nothing;
+    /// a later change goes up too; keys still pass.
+    #[test]
+    fn the_input_thread_reports_a_size_the_server_was_never_told() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (a, b) = UnixStream::pair().unwrap();
+        let writer: SharedWriter = Arc::new(Mutex::new(a));
+        let gate = Arc::new(InputGate::default());
+        let size = Arc::new(Mutex::new(Some((200u16, 60u16))));
+        let (events_tx, events_rx) = std::sync::mpsc::channel::<Event>();
+        let (g, s) = (gate.clone(), size.clone());
+        let thread = std::thread::spawn(move || {
+            input_loop_with(
+                writer,
+                g,
+                (80, 24),
+                |wait| Ok(events_rx.recv_timeout(wait).ok()),
+                move || *s.lock().unwrap(),
+            )
+        });
+        let mut r = io::BufReader::new(b);
+        let mut next = || kludge_ipc::read_msg::<_, ClientMsg>(&mut r).unwrap();
+        assert!(
+            matches!(
+                next(),
+                ClientMsg::Resize {
+                    cols: 200,
+                    rows: 60
+                }
+            ),
+            "the size the server never heard of"
+        );
+        // A SIGWINCH crossterm did see: one Resize, the size check agrees.
+        *size.lock().unwrap() = Some((120, 40));
+        events_tx.send(Event::Resize(120, 40)).unwrap();
+        assert!(matches!(
+            next(),
+            ClientMsg::Resize {
+                cols: 120,
+                rows: 40
+            }
+        ));
+        // An unreadable size sends nothing; a key passes.
+        *size.lock().unwrap() = None;
+        events_tx
+            .send(Event::Key(KeyEvent::new(
+                KeyCode::Char('j'),
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+        assert!(
+            matches!(next(), ClientMsg::Input(Event::Key(k)) if k.code == KeyCode::Char('j')),
+            "no second Resize 120x40 before the key"
+        );
+        // A later change no event announced.
+        *size.lock().unwrap() = Some((150, 45));
+        assert!(matches!(
+            next(),
+            ClientMsg::Resize {
+                cols: 150,
+                rows: 45
+            }
+        ));
+        gate.stop();
+        thread.join().unwrap();
+        assert_eq!(size_to_report((80, 24), Some((80, 24))), None);
+        assert_eq!(size_to_report((80, 24), None), None);
+        assert_eq!(size_to_report((80, 24), Some((81, 24))), Some((81, 24)));
+    }
+
     /// The start failure is still found in a stamped log (7.1).
     #[test]
     fn the_last_error_is_read_through_the_stamps() {
@@ -1538,8 +1659,19 @@ mod tests {
         let settings = ClientSettings {
             image_protocol: "halfblocks".into(),
         };
-        let picker = picker_for(&settings);
+        let picker = crate::build_picker(&settings.image_protocol);
         assert_eq!(protocol_name(picker.protocol_type()), "halfblocks");
+        // A terminal that answers nothing (8.20.0): no probe, halfblocks
+        // or the protocol the setting names.
+        for (setting, want) in [
+            ("auto", "halfblocks"),
+            ("halfblocks", "halfblocks"),
+            ("kitty", "kitty"),
+            (" Sixel ", "sixel"),
+        ] {
+            let p = crate::picker_without_probe(setting);
+            assert_eq!(protocol_name(p.protocol_type()), want, "{setting}");
+        }
         assert_eq!(crate::probe_plan("halfblocks"), crate::ProbePlan::Skip);
         assert_eq!(crate::probe_plan(" HalfBlocks "), crate::ProbePlan::Skip);
         assert_eq!(crate::probe_plan("auto"), crate::ProbePlan::Probe(None));

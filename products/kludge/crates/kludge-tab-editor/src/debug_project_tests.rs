@@ -9,7 +9,7 @@
 //! records live under the test's temp dir.
 use super::*;
 use crate::debug_launch::DebugProjectOpen;
-use crate::debug_project::{BottomTab, Source};
+use crate::debug_project::{BottomTab, Column, Source};
 use std::os::unix::fs::PermissionsExt;
 
 /// The fake `issei`: `--version`, `list --json` (`list.json`), `profile
@@ -136,7 +136,7 @@ fn output(tab: &EditorTab) -> String {
 
 fn project_header(tab: &EditorTab) -> String {
     let p = tab.project.as_ref().unwrap();
-    tab.project_header(p)
+    tab.project_header(p, 400)
         .iter()
         .map(|s| s.content.to_string())
         .collect()
@@ -924,8 +924,11 @@ fn the_sessions_end_stops_the_apps_and_waits_for_down() {
 }
 
 /// The layout at 200, 120 and 80 columns: the bottom panel spans the
-/// whole width at a third of the body; the side column is hidden while
-/// everything runs, shown at a stop, and stays when pinned.
+/// whole width at a third of the body; the side column (8.20.0) is on
+/// the left from the start at 100 columns and more with each pane's
+/// empty state, hidden while everything runs at 80, shown at a stop;
+/// `<leader> d k` flips it with the file tree; the header's hints are
+/// never cut mid-word.
 #[test]
 fn the_layout_at_three_widths() {
     let mut fx = fixture("proj-layout");
@@ -977,11 +980,48 @@ fn the_layout_at_three_widths() {
         assert!(rows[0].contains("acme  1 api ["), "{}", rows[0]);
     };
     let side = |rows: &[String]| rows.iter().any(|r| r.contains("Breakpoints ("));
+    // The column's box on the left: its top border at column 0.
+    let side_left = |rows: &[String]| {
+        rows.iter()
+            .any(|r| r.starts_with('\u{250c}') && r.contains(" Breakpoints ("))
+            || rows
+                .iter()
+                .any(|r| r.starts_with('\u{250c}') && r.contains(" Locals ("))
+    };
+    // 8.20.0: from the start, on the left, at 100 columns and more, with
+    // each pane's empty state; at 80 hidden while everything runs.
     for w in [200u16, 120, 80] {
         fx.tab.dap_state = DapState::Running;
         let rows = screen(&mut fx.tab, w, h);
         check_bottom(&rows, w);
-        assert!(!side(&rows), "hidden while running at {w}: {rows:#?}");
+        if w >= 100 {
+            assert!(side(&rows), "shown from the start at {w}: {rows:#?}");
+            assert!(side_left(&rows), "on the left at {w}: {rows:#?}");
+            let all = rows.join("\n");
+            for want in [
+                "shown when an app stops at a breakpoint",
+                "no expressions - <leader> d a to add",
+                "running",
+                "1 api [attached]",
+                "none - F9 on a line to set one",
+            ] {
+                assert!(all.contains(want), "{want:?} at {w}: {rows:#?}");
+            }
+        } else {
+            assert!(!side(&rows), "hidden while running at {w}: {rows:#?}");
+        }
+        // The header's hints are whole words, never cut.
+        let header = rows[0].trim_end();
+        assert!(
+            header.ends_with("continue")
+                || header.ends_with("over")
+                || header.ends_with("into")
+                || header.ends_with("out")
+                || header.ends_with("stop")
+                || header.ends_with("files")
+                || header.ends_with(']'),
+            "header cut at {w}: {header:?}"
+        );
     }
     api.stop(&file, 2);
     wait(&mut fx.tab, "stopped", |t| {
@@ -997,13 +1037,23 @@ fn the_layout_at_three_widths() {
             "{rows:#?}"
         );
     }
+    // `<leader> d k` at 120 with the column up: the file tree instead,
+    // at a stop too; again: the column back.
+    screen(&mut fx.tab, 120, h);
     feed(&mut fx.tab, " dk");
-    assert!(fx.tab.project.as_ref().unwrap().pinned);
+    assert_eq!(fx.tab.project.as_ref().unwrap().column, Some(Column::Files));
+    for w in [200u16, 120, 80] {
+        let rows = screen(&mut fx.tab, w, h);
+        check_bottom(&rows, w);
+        assert!(!side(&rows), "the file tree at {w}: {rows:#?}");
+    }
+    feed(&mut fx.tab, " dk");
+    assert_eq!(fx.tab.project.as_ref().unwrap().column, Some(Column::Debug));
     for w in [200u16, 120, 80] {
         fx.tab.dap_state = DapState::Running;
         let rows = screen(&mut fx.tab, w, h);
         check_bottom(&rows, w);
-        assert!(side(&rows), "pinned stays at {w}: {rows:#?}");
+        assert!(side(&rows), "chosen stays at {w}: {rows:#?}");
     }
     // `f` zooms the bottom panel to the whole body.
     // (The set opened with no file, so the panel had the keys; Esc first.)

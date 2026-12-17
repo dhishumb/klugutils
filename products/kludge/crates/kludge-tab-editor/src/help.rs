@@ -1032,8 +1032,8 @@ pub(crate) const DEBUG_PROJECT: HelpTable = HelpTable {
         ),
         (
             "<leader> d k",
-            "pin the side column",
-            "Keep Variables / Watch / Call Stack / Breakpoints on the right while the apps run (by default the column shows at a stop and hides while everything runs)",
+            "file tree / debug column",
+            "Flip the left column between the debug column (Variables / Watch / Call Stack / Breakpoints, shown from the start in a terminal of 100 columns or more) and the file tree; the choice holds until the apps are down, when the file tree is back. Under 100 columns the column shows on the right at a stop, and <leader> d k keeps it there while the apps run",
         ),
     ],
 };

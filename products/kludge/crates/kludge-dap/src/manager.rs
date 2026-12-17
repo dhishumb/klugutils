@@ -2706,6 +2706,12 @@ pub(crate) async fn run_pre_launch(
     false
 }
 
+/// An `output` event's category that is the adapter's telemetry (any
+/// case): dropped before the trace and the editor see it.
+pub fn is_telemetry(category: &str) -> bool {
+    category.trim().eq_ignore_ascii_case("telemetry")
+}
+
 /// Every `DapEvent::Output` goes through here, so none is missed.
 /// `whole`: kludge's own message (or a finished command's output), its
 /// last line complete; else the adapter's `output` event, whose last
@@ -2801,6 +2807,13 @@ async fn handle_incoming(
                     .and_then(|v| v.as_str())
                     .unwrap_or("stdout")
                     .to_string();
+                // Telemetry (debugpy's `{"category": "telemetry"}` at every
+                // start, any adapter's) is for the adapter's vendor, never
+                // the user: no console row, no status line, no Output tab.
+                // The protocol view still has the raw `<<` event.
+                if is_telemetry(&category) {
+                    return;
+                }
                 let text = body
                     .get("output")
                     .and_then(|v| v.as_str())
@@ -3219,6 +3232,38 @@ mod exception_info_tests {
         // kludge's own messages too (a rejected reverse request).
         emit_output(&tx, &trace, "stderr", "dap: nope".into());
         assert!(trace.lines_since(2).lines[0].ends_with("] .. stderr  dap: nope"));
+    }
+
+    /// A `telemetry` `output` event (debugpy sends one at every start,
+    /// `[telemetry] debugpy` reached the status row) goes nowhere: no
+    /// event for the editor, no trace line for the console; any case.
+    #[test]
+    fn telemetry_output_is_dropped() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let state = Arc::new(AsyncMutex::new(ActorState::new()));
+        let (tx, rx) = std_mpsc::channel();
+        let trace = crate::trace::DapTrace::disabled();
+        for category in ["telemetry", "Telemetry", " TELEMETRY "] {
+            rt.block_on(handle_incoming(
+                Message::Event {
+                    seq: 1,
+                    event: "output".into(),
+                    body: serde_json::json!({
+                        "category": category,
+                        "output": "ptvsd",
+                        "data": {"packageVersion": "1.8.22"}
+                    }),
+                },
+                &state,
+                &tx,
+                &trace,
+            ));
+        }
+        assert!(rx.try_recv().is_err(), "no event for the editor");
+        assert!(trace.lines_since(0).lines.is_empty(), "no trace line");
+        assert!(is_telemetry("telemetry") && !is_telemetry("stdout"));
     }
 
     /// A refused start says why in the console; a failed request after

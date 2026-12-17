@@ -1349,13 +1349,31 @@ retried on a port nothing holds). `down` after a failed app says
 with no `down`: the ISSEI tab and a status.
 
 **The layout** (`render_project`, used instead of the normal render
-while `project` is set): the header row (`project_header`: the name,
-`N app [word]`, the step keys), the middle (explorer, code, and the side
-column when `project_side_wanted`: a stop, `pinned`, or a side pane
-focused; `side_width` 35% clamped 24..50, none when the code would get
-under 50 columns - the explorer yields first unless it is focused), the
+while `project` is set): the header row (`project_header(p, width)`:
+the name, `N app [word]`, then as many whole key hints as fit -
+`fit_hints` drops a hint and every one after it, never cuts one; 8.19.1
+cut `F5 continue  F10`), the middle, the
 bottom panel across the whole width (`bottom_rows`: a third of the body
-plus `rows_delta`, clamped 4 .. body - 3), the status row. Zoom (`f`)
+plus `rows_delta`, clamped 4 .. body - 3), the status row. **The middle
+(8.20.0, VS Code's Run and Debug view)**: whether the debug column shows
+is the pure `side_shown(SideInputs)`: a side pane focused - yes; the
+apps down (`launch` gone or `down`) - only at a stop, so the file tree
+is back; `ProjectSession::column` (`<leader> d k`,
+`debug_project_flip_column`: flips from what is on screen at
+`last_width`, opens the explorer at the project root for `Files`, gives
+a focused side pane's keys back) `Files` no / `Debug` yes; unset - a
+stop, or a tab of `WIDE` (100) columns or more. At `WIDE` and over
+(`render_project_middle_wide`) the column is on the **left** in the
+tree's place (`side_width` of the middle), the code right of it; the
+tree shows there instead while it has the keys (`toggle_explorer`
+focuses a tree the column hides rather than closing it unseen) or when
+the column is not shown. Under `WIDE` it is 8.19.1's: explorer, code,
+the column on the right (`side_width` 35% clamped 24..50, none when the
+code would get under 50 columns - the explorer yields first unless it is
+focused). Empty states (project only): Variables `VARIABLES_EMPTY`, Watch
+`no expressions - <leader> d a to add` (`n to add` focused), Call Stack
+`project_stack_lines` (`running` + `  1 api [attached]` per app),
+Breakpoints `BREAKPOINTS_EMPTY`. Zoom (`f`)
 gives the bottom panel, or a focused side pane, the whole body.
 `project_bottom_key` (the panel focused, `dap_pane_focus = Output`):
 `o` / `c` / `i` tabs, `s` source, `f` zoom, `=` / `-` size, the leader;
@@ -1372,8 +1390,8 @@ closing the tab or ending the session stops the apps. `<leader> d l`
 later open with the same key (`project:<slug>@<env>` /
 `profile:<name>@<env>`) takes it back (`take_launch`), replays its log
 from the start and attaches again. No board (standalone): refused, `d q`
-named. `<leader> d k` pins the side
-column.
+named. `<leader> d k` flips the debug column with the file
+tree.
 
 **Closing stops the apps (8.19.1).** `Tab::client_gone` ->
 `debug_project_client_gone`: a project with a live launch (not after
@@ -1410,8 +1428,8 @@ before the session's child env, so the profile's `[env]` still wins;
 its `Debug` names keys only. If Kludge is killed outright, Issei's own
 parent watch (getppid every 500 ms) stops the apps and restores the
 `.env` files; the events file left behind is swept at the next start.
-`<leader> d k` pins the side
-column; `<leader> w N` brings app N to the front (a set app) or shows
+`<leader> d k` flips the debug column with the file
+tree; `<leader> w N` brings app N to the front (a set app) or shows
 its output.
 
 Help: `help.rs` `DEBUG_PROJECT`, `DEBUG_PROJECT_PANEL` (the Here table

@@ -485,7 +485,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `<leader> d p` - Pick a project, one of its apps or a run profile from Issei and debug it here: Kludge starts issei launch (no pane), shows every app's output from its first line and attaches to each app as its debugger listens. Also F4 > Debug a project..., or kludge debug --project <slug> from a shell
 - `<leader> d q` - Stop the apps: Issei gets one SIGTERM, stops every app and restores the .env files; the status line says when they are down. Ending the session or the tab does the same
 - `<leader> d l` - Let this view go and leave the apps running (the server keeps Issei); kludge debug --project <slug> again takes them back and attaches. They stop when the kludge server stops
-- `<leader> d k` - Keep Variables / Watch / Call Stack / Breakpoints on the right while the apps run (by default the column shows at a stop and hides while everything runs)
+- `<leader> d k` - Flip the left column between the debug column (Variables / Watch / Call Stack / Breakpoints, shown from the start in a terminal of 100 columns or more) and the file tree; the choice holds until the apps are down, when the file tree is back. Under 100 columns the column shows on the right at a stop, and <leader> d k keeps it there while the apps run
 ### Editor - no buffer open
 - `:e <path>` - Open a file (created on :w when missing)
 - `:enew` - A new unnamed buffer (:w <path> saves it)

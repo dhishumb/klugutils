@@ -514,6 +514,19 @@ impl EditorTab {
         // Placeholder for the empty case: the layout keeps the column, so
         // the panel has a stable shape across steps.
         if self.dap_var_rows.is_empty() {
+            // A project debug (8.20.0): the column shows from the start,
+            // so it says when it fills.
+            if self.project.is_some() && !matches!(self.dap_state, DapState::Stopped { .. }) {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        crate::debug_panel_bottom::VARIABLES_EMPTY,
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                    .wrap(Wrap { trim: true }),
+                    inner,
+                );
+                return;
+            }
             // A debug set's front app not attached: the variables come at
             // its first stop (8.15).
             let set_note = self

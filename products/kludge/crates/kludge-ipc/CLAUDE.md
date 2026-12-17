@@ -29,7 +29,9 @@ the resulting cell diffs.
 client                                   server
   Hello { protocol, cwd, shell, attach } ->
                                          <- Welcome { sessions, client: ClientSettings }
-  (picker probe with client.image_protocol, raw mode, glyph probe)
+  (raw mode + alt screen, then - only when the tty answers CSI 5 n -
+   the picker probe with client.image_protocol and the glyph probe;
+   the size read last)
   Caps(TermCaps)                         ->      spawn + register the session
                                          <- Attached { session_id }   (frames follow)
 ```
@@ -308,6 +310,28 @@ waited out the rest of that poll (pty smoke: key -> first byte p50
 server answers with `Redraw`, which re-measures the terminal and
 resizes the mirror. A tty error: the input thread stores it in the gate
 and shuts the socket, so the paint loop's read returns and reports it.
+
+**No size is lost (8.20.0).** `Caps` carries the size read right before
+it is sent, and after every poll (an event or the 50 ms timeout) the
+input thread reads the tty's size again and sends `Resize` when it
+differs from what the server was told (`input_loop_with`,
+`size_to_report`; one `ioctl` per poll). crossterm installs its SIGWINCH
+handler only at the first poll, so a resize between the client's start
+and that poll was lost: through 8.19.1 the size was read before the
+server's start, the handshake and the probes (2 s and more against a
+Ply pane before its window shows, which answers no query), and the
+session drew 80x24 in a corner of the window for good. Test:
+`client::tests::the_input_thread_reports_a_size_the_server_was_never_told`;
+pty table in the 8.20.0 CHANGELOG entry.
+
+**Raw mode before any probe (8.20.0).** `ratatui::init` comes first, then
+`probe_terminal` (kludge-core main.rs): a `CSI 5 n` with no answer in
+600 ms (`glyph_probe::terminal_answers`) skips both probes. Through
+8.19.1 `Picker::from_query_stdio` ran first, in cooked mode, against a
+tty that answered nothing; its reader thread outlived its 2 s timeout
+blocked on stdin, ate the first key the user pressed, and put back the
+termios it had found - cooked, echo on - under kludge's raw mode: every
+later key echoed over the frame (`^[[B^[[A`) and waited for a newline.
 The input thread polls the tty in `INPUT_POLL` (50 ms) slices and checks
 an `InputGate` between them: a `RunOnClient` op `pause()`s it (returns
 once it is parked - a child gets the tty to itself) and `resume()`s
