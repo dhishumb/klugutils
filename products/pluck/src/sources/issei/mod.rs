@@ -4243,23 +4243,28 @@ impl IsseiSource {
         Some((title, cwd, ply::with_pane_env(argv, &ply::pane_vars())))
     }
 
-    /// `argv` in session `issei`, tab `title`, on a thread
-    /// (`debug::land`): a new tab or its own again, or (its tab runs it
-    /// already) a go-to and the footer saying so. The run is tracked for
-    /// its row's tag and `Ctrl+k`.
+    /// `argv` in tab `title`, on a thread (`debug::land`): a new tab of
+    /// the Ply window the user was in (3.54.0, Ply 3.29.0; session
+    /// `issei` with none open, or an older Ply, said) or its own again,
+    /// or (its tab runs it already, wherever it is) a go-to and the
+    /// footer saying so. The run is tracked for its row's tag and
+    /// `Ctrl+k`.
     fn land_in_tab(&mut self, title: String, cwd: PathBuf, argv: Vec<String>, wake: &Waker) {
         let Some(ply) = self.ply.clone() else {
             self.status.push("Plyterm is not installed".into());
             return;
         };
-        let tab_named = matches!(self.ply_probe.version(), Some(Some(v)) if v >= ply::TAB_TITLE);
+        let ply_v = self.ply_probe.version();
+        let tab_named = matches!(ply_v, Some(Some(v)) if v >= ply::TAB_TITLE);
         let env = vec![("PATH".to_string(), self.launch_path())];
-        self.status.push(format!("{title}: starting in Ply…"));
+        let front = debug::front_ok(ply_v);
+        self.status.push(debug::starting(&title, &front));
+        let front = front.is_ok();
         self.spawn_with(ply, Target::Status, wake, move |r| {
-            match debug::land(r, TOOL.log, &title, &cwd, &argv, &env, tab_named) {
-                debug::Landed::Running(pane) => Payload::Focused {
-                    got: ply::focus(r, TOOL.log, debug::SESSION, pane, &title),
-                    session: debug::SESSION.into(),
+            match debug::land(r, TOOL.log, &title, &cwd, &argv, &env, tab_named, front) {
+                debug::Landed::Running(session, pane) => Payload::Focused {
+                    got: ply::focus(r, TOOL.log, &session, pane, &title),
+                    session,
                     pane,
                     title,
                     already: true,
@@ -4533,7 +4538,7 @@ impl IsseiSource {
         let m = p.make.as_ref()?;
         let t = m.targets.iter().find(|t| t.name == target)?;
         Some(format!(
-            "make {target} · {slug}\n\n{}command     make {target}\nin          {}\nfrom        {}\nphony       {}\ntab         {} (Ply session {})\n\n\
+            "make {target} · {slug}\n\n{}command     make {target}\nin          {}\nfrom        {}\nphony       {}\ntab         {} ({})\n\n\
              Enter runs it here in the panel: its output as it comes, kept once it ends (Ctrl+o on the row shows it again). \
              Its stdin is closed and it has no terminal, so a target that asks for input reads end-of-file and goes on or stops; \
              Shift+Enter runs it in that Ply tab instead, a real terminal, its pane kept when make ends (Ctrl+g goes to it). \
@@ -4548,7 +4553,7 @@ impl IsseiSource {
             parse::tilde(&m.file, self.home.as_deref()),
             if t.phony { "yes" } else { "no" },
             make_title(slug, target),
-            debug::SESSION,
+            debug::WHERE_TABS_GO,
         ))
     }
 
@@ -4558,7 +4563,7 @@ impl IsseiSource {
         let s = self.app(slug, app)?.sync.as_ref()?;
         let cwd = parse::tilde(&s.cwd, self.home.as_deref());
         Some(format!(
-            "Sync dependencies · {}\n\ncommand     {}\nin          {cwd}\nfrom        {}\ntool        {}\ntab         {} (Ply session {})\n\n\
+            "Sync dependencies · {}\n\ncommand     {}\nin          {cwd}\nfrom        {}\ntool        {}\ntab         {} ({})\n\n\
              Enter runs it there; the pane stays when it ends, so its output can be read. Ctrl+k stops it.\n\
              Issei only reports the command (from the files in the app's folder); it runs nothing and writes nothing.\n",
             sync_name(slug, app),
@@ -4566,7 +4571,7 @@ impl IsseiSource {
             if s.by.is_empty() { "-" } else { &s.by },
             if s.tool.is_empty() { "-" } else { &s.tool },
             debug::kind_title("sync", &sync_name(slug, app)),
-            debug::SESSION,
+            debug::WHERE_TABS_GO,
         ))
     }
 }

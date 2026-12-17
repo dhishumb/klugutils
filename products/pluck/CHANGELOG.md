@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [3.54.0] — 2026-12-16
+
+### Changed
+
+- **A Debug, Run, Test, Sync or make tab opens in the Ply window you
+  were in.** Until now every tab Pluck opened went to the Ply session
+  `issei`. With no window on that session, Ply opened a new window for
+  it, away from the one you were working in.
+  - **Where it goes now.** With Ply 3.29.0, Pluck reads which window had
+    the keyboard last (`ply ls --json`'s `focused_at`). The tab opens as
+    a new tab in that window's session, and Ply focuses it there.
+  - **What it never touches.** Pluck's own terminals (`pluck-…`) and the
+    old `debug` session are never picked. Nothing of yours is moved.
+  - **No Ply window open.** The tab goes to `issei` as before.
+  - **Closing the tab.** When the tab closes (its run ends and you close
+    it, `Ctrl+k`, or Kludge stops), Ply 3.29.0 takes the window back to
+    the tab you were on, not to the one beside it.
+  - **Everything later finds the tab in whichever session it is in.**
+    This covers going to a running one, `Ctrl+k`, closing leftovers, a
+    Kludge pane kept for the next Debug, and the one-tab check and its
+    fallback. Pluck looks the tab up by its pane, not by session.
+  - **With an older Ply.** Tabs stay in `issei`, and the footer says why
+    (`Ply 3.29.0 opens it in the Ply window you were in (this is
+    3.28.1); session issei until then`).
+  - **Where the row says the tab goes.** `Ctrl+o` on a Sync or make row
+    now says `tab <name> (the Ply window you were in, else session
+    issei)`.
+
 ## [3.53.0] — 2026-12-14
 
 ### Changed

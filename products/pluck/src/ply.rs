@@ -98,6 +98,12 @@ pub const DEBUG_TABS: (u32, u32, u32) = (3, 5, 0);
 /// The first Ply whose `run --tab` takes `--tab-title` (3.48.0: a debug
 /// tab is named for what it debugs; an older Ply shows `Tab N`).
 pub const TAB_TITLE: (u32, u32, u32) = (3, 23, 0);
+/// The first Ply whose `ls --json` says when each session's window last
+/// had the focus (`focused_at`): Run, Debug, Sync and make tabs open in
+/// the window the user was in (`issei::debug::tab_session`, 3.54.0),
+/// and a tab `ply run` opened gives each window back the tab it was on
+/// when it closes.
+pub const FRONT: (u32, u32, u32) = (3, 29, 0);
 /// What a Ply before `FOCUS` gets said when asked to go to a pane.
 pub const FOCUS_OLDER: &str = "going to a running launch needs Ply 3.2.0 or later";
 /// What an older Ply (or none) gets said.
@@ -125,8 +131,23 @@ pub struct Session {
     /// Unix seconds; 0 when Ply does not know.
     #[serde(default)]
     pub last_used: u64,
+    /// Unix ms of the last time a window showing it gained the keyboard
+    /// focus (Ply 3.29.0, `FRONT`); 0 with no window on it, none focused
+    /// since plyd started, or an older Ply.
+    #[serde(default)]
+    pub focused_at: u64,
     #[serde(default)]
     pub tabs: Vec<Tab>,
+}
+
+/// The live session `ls` lists pane `pane` in (Ply's pane ids are its
+/// daemon's, so at most one).
+pub fn session_of(sessions: &[Session], pane: u64) -> Option<&str> {
+    sessions
+        .iter()
+        .filter(|s| s.live)
+        .find(|s| s.tabs.iter().flat_map(|t| &t.panes).any(|p| p.id == pane))
+        .map(|s| s.name.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

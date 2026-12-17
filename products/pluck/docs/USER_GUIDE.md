@@ -1846,7 +1846,31 @@ ply run issei --new --tab --cwd <root> --title "run - demo-shop" \
 (`--tab-title` with Ply 3.23.0.) No question is asked: the env is the
 one on the row (`Left` / `Right` change it; prod asks for a second
 `Enter`). The pane stays when the run ends (`--keep`), its last lines on
-screen. `Enter` again:
+screen.
+
+**In the Ply window you were in** (3.54.0, Ply 3.29.0). Your words:
+"the user expects a new tab in the Ply window they were working in".
+Every tab Pluck opens (Run, Test, Sync, make's `Shift+Enter`, and the
+Debug tab with Kludge's one tab or Kludge beside Issei) goes to the
+session of the Ply window that had the keyboard last (`ply ls --json`'s
+`focused_at`), as a new tab there, focused, and nothing else of yours
+moves: `ply run work --new --tab …`. Pluck's own terminals (`pluck-…`)
+and 3.48.0's `debug` session are never picked. With no Ply window open
+it is the session `issei`, as before, and Ply opens a window for it.
+When the tab closes (the run ends and you close it, `Ctrl+k`, Kludge
+stops), Ply takes that window back to the tab you were on, not the one
+beside it. Everything Pluck does with the tab later (going to it,
+`Ctrl+k`, closing a pane, a second Debug that finds it running, the
+Kludge pane kept for the next Debug) finds it by its pane, in whichever
+session it is. With a Ply before 3.29.0 it stays the session `issei`,
+and the footer says so once per launch: `run - demo-shop: starting in
+Ply… (Ply 3.29.0 opens it in the Ply window you were in (this is
+3.28.1); session issei until then)`. `Ctrl+o` on a Sync or make row
+says `tab sync - <name> (the Ply window you were in, else session
+issei)`. The commands below show `issei` as the session; with a window
+open it is that window's.
+
+`Enter` again:
 
 - **Its tab runs it** (by Pluck or by hand): Pluck goes there
   (`ply focus-pane`) and starts nothing; the footer says `run -
@@ -2091,7 +2115,9 @@ by default; for example `Ctrl+Shift+i`.
 
 (3.25.0; needs Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0, each read once)
 `Shift+Enter` on a project or a profile in **Run** debugs it in a new
-tab of the Ply session `issei` (3.49.0; `debug` before; made when missing), with
+tab of the Ply window you were in (3.54.0, Ply 3.29.0; **In the Ply
+window you were in**, above), else of the Ply session `issei` (3.49.0;
+`debug` before; made when missing), with
 Kludge, attached to each app's debugger, on the left of Issei, 65%, in
 that tab (3.52.0; 3.50.0 to 3.51.0 gave Kludge a tab of its own). With an
 older one the footer names what needs updating (`Debug needs Kludge
@@ -2187,9 +2213,12 @@ again keeps the editor's pane and puts the new Issei beside it in the
 same tab (**One Kludge per project**, below); the session is made the
 first time. With VS Code or another windowed
 editor, there is only Issei's tab, and the editor opens in its own
-window. If the session `issei` is not there, the first `ply run --new`
+window. With no Ply window open (or a Ply before 3.29.0) the tab goes
+to the session `issei`: if it is not there, the first `ply run --new`
 makes it and Ply opens a window for it; if it is there with no window
-open, Ply opens one.
+open, Ply opens one. With a window open, the tab and the Kludge pane
+beside it are in that window's session, and a Kludge pane kept for the
+next Debug is reused in whichever session it is.
 
 - **Which apps.** A profile, or a project with several apps, first shows
   a chooser: each app with `debug`, `run`, or `run (no debugger)` (its
@@ -2231,7 +2260,8 @@ open, Ply opens one.
   whole reason and its lines, app by app. A launch that ends, or
   whose tab goes, without saying anything reads `the launch ended without
   saying why; run it in a terminal: cd <root> && issei launch ...`.
-- **Already running.** A `debug - <name>` tab in the `issei` session is
+- **Already running.** A `debug - <name>` tab (in any session but
+  Pluck's own and `debug`, 3.54.0; `issei` before) is
   gone to (`ply focus-pane`; to its Kludge or editor pane when there is
   one, where the debugging is), never started twice (the ports would
   clash). Its Run row's tag says so (`Ctrl+g`, `Ctrl+k`, `Ctrl+o`).

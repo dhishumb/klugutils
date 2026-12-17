@@ -132,7 +132,25 @@
 //! <name>`); the tab itself named with Ply 3.23.0's `--tab-title`). 3.52.0:
 //! Kludge or a terminal editor left of Issei in that tab (3.50.0 gave each
 //! a tab of its own, `kludge - <name>`, `editor - <name>`, which is now
-//! only the fallback). The target's Kludge (or editor) pane is kept when
+//! only the fallback).
+//!
+//! 3.54.0, the user after the first real trial: "the debugger … is
+//! launched in a new window"; they expected a new tab in the Ply window
+//! they were working in. With Ply 3.29.0 (`ply::FRONT`) every new tab
+//! above (Debug's one tab, the two-pane flow's, Run, Test, Sync, make)
+//! opens in the session of the Ply window focused last (`tab_session`:
+//! `ls --json`'s `focused_at`, which a window keeps when Pluck's panel
+//! takes the focus), or, with none focused since plyd started, the one
+//! used last with a window open; session `issei` (made when missing, and
+//! a window opened on it) only when no window is open, or below Ply
+//! 3.29.0 (said in the footer). Pluck's own `pluck-*` terminals and
+//! 3.48.0's `debug` session are never picked. A tab already there is
+//! found in whichever session holds it (`ours`), and gone to there, not
+//! opened twice; every later call (the split beside Issei, `Ctrl+k`'s
+//! close, the closes of leftovers, the focus) names the session that
+//! holds its pane (`ply::session_of`, `Started::session`), never `issei`
+//! by default. Ply 3.29.0 also takes each window back to the tab it was
+//! on when the debug tab closes. The target's Kludge (or editor) pane is kept when
 //! its last run ended (`reusable_left`: Kludge 8.15.0 is told to
 //! `--relaunch`, and focused): the ended Issei pane beside it is closed
 //! first, then the new Issei goes right of the kept pane, 35 %
@@ -189,7 +207,65 @@ const ENDED_TIMEOUT: Duration = Duration::from_secs(5);
 const ENDED_MAX: usize = 300;
 /// The Ply session Run, Debug and Sync tabs open in (3.49.0: one session
 /// for all; 3.48.0's `debug` session is left as it is, never touched).
+/// 3.54.0: only when no Ply window is open, or Ply is older than
+/// `ply::FRONT` (`tab_session`).
 pub const SESSION: &str = "issei";
+/// 3.48.0's session (`debug: <name>`, `kludge: <name>`): never searched,
+/// never picked.
+const OLD_SESSION: &str = "debug";
+
+/// Whether live session `s` may hold Pluck's Run, Debug and Sync tabs
+/// (3.54.0: `issei`, or any session a window showed): not Pluck's own
+/// `pluck-*` terminals (deleted once their window closes), not 3.48.0's
+/// `debug`.
+pub fn ours(s: &ply::Session) -> bool {
+    s.live && s.name != OLD_SESSION && !crate::terminal::is_pluck_session(&s.name)
+}
+
+/// Where a new Run, Test, Sync, make or Debug tab opens (3.54.0, module
+/// docs): with `front` (Ply 3.29.0) the session of the window focused
+/// last (`focused_at`), else, none focused since plyd started, the one
+/// used last with a window open; `SESSION` with no window open, or
+/// without `front`. Only sessions `ours` allows.
+pub fn tab_session(sessions: &[ply::Session], front: bool) -> String {
+    if !front {
+        return SESSION.into();
+    }
+    sessions
+        .iter()
+        .filter(|s| ours(s) && s.windows_open > 0)
+        .max_by_key(|s| (s.focused_at, s.last_used))
+        .map_or_else(|| SESSION.into(), |s| s.name.clone())
+}
+
+/// Where a row's detail says its tab opens (3.54.0).
+pub const WHERE_TABS_GO: &str = "the Ply window you were in, else session issei";
+
+/// Whether a new tab opens in the window the user was in (`tab_session`'s
+/// `front`): Ply `ply::FRONT` or later. Else, with what the footer says
+/// when Ply is known to be older: the tab opens in session `issei`, a
+/// window of its own when none is on it. A version not read yet (`None`)
+/// is today's rule, unsaid.
+pub fn front_ok(ply: Option<Option<(u32, u32, u32)>>) -> Result<(), Option<String>> {
+    match ply {
+        Some(Some(v)) if v >= ply::FRONT => Ok(()),
+        Some(v) => Err(Some(format!(
+            "Ply {} opens it in the Ply window you were in ({}); session {SESSION} until then",
+            dotted(ply::FRONT),
+            have(v)
+        ))),
+        None => Err(None),
+    }
+}
+
+/// The footer's "starting" line for tab `title`, with `front_ok`'s reason
+/// when there is one.
+pub fn starting(title: &str, front: &Result<(), Option<String>>) -> String {
+    match front {
+        Err(Some(why)) => format!("{title}: starting in Ply… ({why})"),
+        _ => format!("{title}: starting in Ply…"),
+    }
+}
 /// Kludge's (or a terminal editor's) share of the debug tab, left of
 /// Issei (3.52.0; 3.25.0 to 3.49.0 too).
 pub const KLUDGE_SIZE: &str = "65%";
@@ -468,6 +544,10 @@ pub fn twins_refused(row: &str, twins: &[(String, String)]) -> String {
 pub struct Job {
     /// The project's slug or the profile's name (`--set`, the titles).
     pub name: String,
+    /// The Ply session its tab opens in (3.54.0, `tab_session`: the
+    /// window the user was in, else `SESSION`); once Issei's pane is
+    /// open, the session that holds it (Kludge goes beside it there).
+    pub session: String,
     /// Where the tab opens (the project's root).
     pub cwd: PathBuf,
     /// `issei launch …` (the binary first), `--events` added here.
@@ -511,12 +591,13 @@ pub fn by_hand(cwd: &Path, issei: &[String]) -> String {
     )
 }
 
-/// `ply run issei --new --tab --tiling manual …`: the debug tab, Issei
-/// in it (3.52.0: Kludge or a terminal editor then goes left of it,
+/// `ply run <session> --new --tab --tiling manual …`: the debug tab,
+/// Issei in it (3.52.0: Kludge or a terminal editor then goes left of it,
 /// `side_args`; `manual` keeps that split as Ply makes it, whatever
-/// `[layout] tiling` says; 3.50.0 had no split and no `--tiling`).
+/// `[layout] tiling` says; 3.50.0 had no split and no `--tiling`), in
+/// `Job::session` (3.54.0).
 pub fn tab_args(job: &Job) -> Vec<String> {
-    let mut a = new_tab_args(&job.cwd, &tab_title(&job.name), job.tab_named);
+    let mut a = new_tab_args(&job.session, &job.cwd, &tab_title(&job.name), job.tab_named);
     a.splice(4..4, ["--tiling".to_string(), "manual".to_string()]);
     a.extend(job.issei.iter().cloned());
     a.extend(["--events".into(), job.events.to_string_lossy().into_owned()]);
@@ -531,10 +612,11 @@ pub fn tab_args(job: &Job) -> Vec<String> {
 /// pane's tab, right of it, so the tab is Kludge left and Issei right as
 /// a fresh Debug's is; Kludge is then told the new run (`relaunch_args`).
 /// The tab is Pluck's: the pane carries the title Pluck gave it, which
-/// Ply checks (`--at-title`).
-pub fn split_beside(job: &Job, kept: u64, kept_title: &str) -> Vec<String> {
+/// Ply checks (`--at-title`). `session`: the one holding `kept` (3.54.0:
+/// any of `ours`, wherever the last run's tab opened).
+pub fn split_beside(job: &Job, session: &str, kept: u64, kept_title: &str) -> Vec<String> {
     let mut a: Vec<String> = [
-        "run", SESSION, "--split", "right", "--size", ISSEI_SIZE, "--at",
+        "run", session, "--split", "right", "--size", ISSEI_SIZE, "--at",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -558,15 +640,16 @@ pub fn split_beside(job: &Job, kept: u64, kept_title: &str) -> Vec<String> {
     a
 }
 
-/// `ply run issei --new --tab --cwd <cwd> --title <title> [--tab-title
-/// <title>] --keep [--no-window] --json --`: a new tab of session `issei`
-/// (made when missing) whose one pane, and the tab, are named `title`;
-/// the command comes after. 3.50.0: every Run, Test, Debug, Sync and make
-/// tab is one of these, its one pane full size: Pluck never splits a tab
-/// of session `issei` (the user: "the ply window is launched as split.
-/// which is kind of annoying").
-pub fn new_tab_args(cwd: &Path, title: &str, tab_named: bool) -> Vec<String> {
-    let mut a: Vec<String> = ["run", SESSION, "--new", "--tab"]
+/// `ply run <session> --new --tab --cwd <cwd> --title <title> [--tab-title
+/// <title>] --keep [--no-window] --json --`: a new tab of `session`
+/// (`tab_session`: the window the user was in, else `issei`, made when
+/// missing) whose one pane, and the tab, are named `title`; the command
+/// comes after. 3.50.0: every Run, Test, Debug, Sync and make tab is one
+/// of these, its one pane full size: Pluck never splits a tab it did not
+/// open (the user: "the ply window is launched as split. which is kind
+/// of annoying").
+pub fn new_tab_args(session: &str, cwd: &Path, title: &str, tab_named: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["run", session, "--new", "--tab"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -594,24 +677,28 @@ pub fn new_tab_args(cwd: &Path, title: &str, tab_named: bool) -> Vec<String> {
 /// Where a Run (or Sync) went (3.49.0, `land`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Landed {
-    /// Its tab runs it already (this pane): go to it, start nothing.
-    Running(u64),
+    /// Its tab runs it already (this session, this pane): go to it,
+    /// start nothing.
+    Running(String, u64),
     /// Started (in its tab, reused, or a new one).
     Started(ply::Started),
     /// Ply did not start it: what it said.
     Failed(String),
 }
 
-/// Run `argv` in session `issei`, tab `title` (3.49.0): Run, Test, Sync
-/// dependencies (3.50.0: and make targets) land as Debug does. Its tab
-/// running it already is `Landed::Running` (nothing started: one copy).
-/// Else a new tab (`new_tab_args`), its one pane full size; then every
-/// other pane of that title with nothing running in it (the ended run's
-/// pane held by `--keep`, or a shell Ply left in the slot) is closed, so
-/// no dead panes pile up. 3.50.0: the new run no longer goes into the
-/// ended run's tab beside its old pane (`--split right --at`), which
+/// Run `argv` in tab `title` (3.49.0): Run, Test, Sync dependencies
+/// (3.50.0: and make targets) land as Debug does. Its tab running it
+/// already, in any session `ours` allows, is `Landed::Running` (nothing
+/// started: one copy). Else a new tab (`new_tab_args`) of `tab_session`
+/// (3.54.0; `front`: Ply 3.29.0, the window the user was in, else
+/// `issei`), its one pane full size; then every other pane of that title
+/// with nothing running in it (the ended run's pane held by `--keep`, or
+/// a shell Ply left in the slot) is closed, in whichever session holds
+/// it, so no dead panes pile up. 3.50.0: the new run no longer goes into
+/// the ended run's tab beside its old pane (`--split right --at`), which
 /// showed as a split until the old pane closed. Blocking; run it on a
 /// thread.
+#[allow(clippy::too_many_arguments)]
 pub fn land(
     ply: &dyn Runner,
     log: &str,
@@ -620,21 +707,23 @@ pub fn land(
     argv: &[String],
     env: &[(String, String)],
     tab_named: bool,
+    front: bool,
 ) -> Landed {
-    match ply::list(ply, log)
-        .ok()
-        .map(|all| found_titled(&all, title))
-    {
+    let listed = ply::list(ply, log).ok();
+    let all = listed.as_deref().unwrap_or_default();
+    match listed.as_ref().map(|_| found_titled(all, title)) {
         Some(Found::Running(p)) => {
-            say!("issei: {title}: running already (pane {p}); going to it");
-            return Landed::Running(p);
+            let session = ply::session_of(all, p).unwrap_or(SESSION).to_string();
+            say!("issei: {title}: running already (pane {p}, session {session}); going to it");
+            return Landed::Running(session, p);
         }
         Some(Found::Leftover(p)) => say!(
             "issei: {title}: pane {p} holds its last run, which ended; a new tab, then that pane goes"
         ),
         _ => {}
     }
-    let mut a = new_tab_args(cwd, title, tab_named);
+    let session = tab_session(all, front);
+    let mut a = new_tab_args(&session, cwd, title, tab_named);
     a.extend(argv.iter().cloned());
     let mut started = match ply::run_given(ply, log, &a, env, "a new tab") {
         Ok(s) => s,
@@ -644,7 +733,7 @@ pub fn land(
         let closed = leftovers(&all, title, started.pane);
         for &p in &closed {
             say!("issei: {title}: pane {p} has this tab's name but nothing runs in it; closing it");
-            ply::close(ply, log, SESSION, p, title, true);
+            close_listed(ply, log, &all, p, title);
         }
         if !closed.is_empty()
             && let ply::PaneState::Running { tab } | ply::PaneState::Held { tab } =
@@ -725,18 +814,20 @@ pub fn kludge_args(job: &Job, side: Side, ready: &[Ready]) -> Vec<String> {
 }
 
 /// Kludge's or a terminal editor's pane, the command to come after the
-/// `--`. `Side::Beside(p)` (3.52.0): `ply run issei --split left --size
-/// 65% --at <p> --at-title "debug - <name>" --cwd <root> --title <title>
-/// [--no-window] --json --`, left of Issei in the tab Pluck just opened
-/// (Ply refuses, and opens nothing, when pane `p` is not that). `Side::
-/// Tab`: `ply run issei --new --tab --cwd <root> --title <title>
-/// [--tab-title <tab>] [--no-window] --json --`, a tab of its own (3.50.0).
-/// Never `--keep`: the pane goes when Kludge (or the editor) exits.
+/// `--`. `Side::Beside(p)` (3.52.0): `ply run <session> --split left
+/// --size 65% --at <p> --at-title "debug - <name>" --cwd <root> --title
+/// <title> [--no-window] --json --`, left of Issei in the tab Pluck just
+/// opened (Ply refuses, and opens nothing, when pane `p` is not that).
+/// `Side::Tab`: `ply run <session> --new --tab --cwd <root> --title
+/// <title> [--tab-title <tab>] [--no-window] --json --`, a tab of its own
+/// (3.50.0). `<session>`: `Job::session`, the one holding Issei's pane
+/// (3.54.0). Never `--keep`: the pane goes when Kludge (or the editor)
+/// exits.
 fn side_args(job: &Job, side: Side, title: &str, tab: &str) -> Vec<String> {
     let mut a: Vec<String> = match side {
         Side::Beside(pane) => [
             "run",
-            SESSION,
+            &job.session,
             "--split",
             "left",
             "--size",
@@ -749,7 +840,7 @@ fn side_args(job: &Job, side: Side, title: &str, tab: &str) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect(),
-        Side::Tab => ["run", SESSION, "--new", "--tab"]
+        Side::Tab => ["run", &job.session, "--new", "--tab"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -1062,14 +1153,15 @@ pub fn one_tab_versions(
     Ok(())
 }
 
-/// `ply run issei --new --tab --cwd <root> --title "debug - <name>"
+/// `ply run <session> --new --tab --cwd <root> --title "debug - <name>"
 /// [--tab-title "debug - <name>"] [--no-window] --json -- <kludge> debug
-/// …` (`OneTab::argv`): the one tab, Kludge alone in it. No `--keep`:
-/// Kludge is a TUI, its tab goes when it exits (as the Kludge pane beside
-/// Issei did); no `--tiling`, no split.
+/// …` (`OneTab::argv`): the one tab, Kludge alone in it, in
+/// `Job::session` (3.54.0: the window the user was in, else `issei`). No
+/// `--keep`: Kludge is a TUI, its tab goes when it exits (as the Kludge
+/// pane beside Issei did); no `--tiling`, no split.
 pub fn one_tab_args(job: &Job, one: &OneTab) -> Vec<String> {
     let title = tab_title(&job.name);
-    let mut a: Vec<String> = ["run", SESSION, "--new", "--tab"]
+    let mut a: Vec<String> = ["run", &job.session, "--new", "--tab"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -1254,11 +1346,11 @@ pub fn stop_one_tab(
 /// name of Pluck's Issei, `issei_name`) and no `kludge: <name>` or
 /// `editor: <name>` pane is beside it anywhere (`left_closed`). An Issei
 /// pane whose Kludge was closed by hand is not one; nor is a pane whose
-/// process Ply could not name.
+/// process Ply could not name. In any session `ours` allows (3.54.0).
 pub fn one_tab_running(sessions: &[ply::Session], name: &str, pane: u64, issei_name: &str) -> bool {
     let process = sessions
         .iter()
-        .filter(|s| s.live && s.name == SESSION)
+        .filter(|s| ours(s))
         .flat_map(|s| &s.tabs)
         .flat_map(|t| &t.panes)
         .find(|p| p.id == pane)
@@ -1315,14 +1407,14 @@ fn close_others(
                     "issei: {title}: pane {p} has this tab's name but no launch in it; closing it and the {kt} pane beside it (pane {k})"
                 );
                 paired.push(k);
-                ply::close(ply, log, SESSION, k, &kt, true);
+                close_listed(ply, log, &all, k, &kt);
                 closed.push(k);
             }
             None => {
                 say!("issei: {title}: pane {p} has this tab's name but no launch in it; closing it")
             }
         }
-        ply::close(ply, log, SESSION, p, &title, true);
+        close_listed(ply, log, &all, p, &title);
         closed.push(p);
     }
     for (k, kt) in old_side_tabs(&all, name, opened) {
@@ -1332,14 +1424,27 @@ fn close_others(
         say!(
             "issei: {title}: pane {k} ({kt}) is in a tab of its own (Pluck 3.50); closing it, a new one opens beside Issei"
         );
-        ply::close(ply, log, SESSION, k, &kt, true);
+        close_listed(ply, log, &all, k, &kt);
         paired.push(k);
         closed.push(k);
     }
     for k in stray_kludges(&all, name, opened, &paired) {
         say!("issei: {title}: Kludge pane {k} of this set is no one's; closing it");
-        ply::close(ply, log, SESSION, k, &ktitle, true);
+        close_listed(ply, log, &all, k, &ktitle);
         closed.push(k);
+    }
+}
+
+/// Close pane `pane`, titled `title`, in whichever live session `all`
+/// lists it (3.54.0: Pluck's tabs are in any session `ours` allows, not
+/// only `issei`); `ply::close` checks it there again, and Ply checks the
+/// session and title as it closes. Nothing when it is not listed (gone).
+fn close_listed(ply: &dyn Runner, log: &str, all: &[ply::Session], pane: u64, title: &str) {
+    match ply::session_of(all, pane) {
+        Some(session) => {
+            ply::close(ply, log, session, pane, title, true);
+        }
+        None => say!("{log}: pane {pane} ({title}) is gone already; nothing to close"),
     }
 }
 
@@ -1895,14 +2000,15 @@ pub fn is_launch(p: &ply::Pane) -> bool {
     !(p.idle || p.process == "ply" || ply::is_shell(&p.process))
 }
 
-/// The panes of live session `issei` named `title`, as `ls` lists them.
+/// The panes named `title`, as `ls` lists them, in every live session
+/// `ours` allows (3.54.0; only `issei` before).
 fn debug_panes<'a>(
     sessions: &'a [ply::Session],
     title: &'a str,
 ) -> impl Iterator<Item = &'a ply::Pane> + 'a {
     sessions
         .iter()
-        .filter(|s| s.live && s.name == SESSION)
+        .filter(|s| ours(s))
         .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes))
         .filter(move |p| p.name == title)
 }
@@ -2151,12 +2257,12 @@ impl Tail<'_> {
                 // pane is gone to (where the debugging is; 3.50.0: its own
                 // tab). A refusal (an older Ply) is logged only
                 // (`ply::focus` logs it).
-                let _ = ply::focus(self.ply, self.log, SESSION, re.kludge, &ktitle);
-                let tab = self.tab_now(SESSION, re.kludge, &ktitle, re.tab);
+                let _ = ply::focus(self.ply, self.log, &re.session, re.kludge, &ktitle);
+                let tab = self.tab_now(&re.session, re.kludge, &ktitle, re.tab);
                 (self.said)(Said::Kludge(
                     ply::Started {
                         pane: re.kludge,
-                        session: SESSION.into(),
+                        session: re.session.clone(),
                         tab,
                     },
                     None,
@@ -2180,7 +2286,7 @@ impl Tail<'_> {
             "issei: {title}: Kludge pane {} not told the new run ({why}); closing it and opening Kludge again",
             re.kludge
         );
-        ply::close(self.ply, self.log, SESSION, re.kludge, &ktitle, true);
+        ply::close(self.ply, self.log, &re.session, re.kludge, &ktitle, true);
         false
     }
 
@@ -2648,28 +2754,30 @@ pub fn run_routed(
     if let Some(Reuse {
         kludge,
         kept: Some(p),
+        session,
         ..
-    }) = reuse
+    }) = &reuse
     {
         say!(
             "issei: {title}: closing the ended run's pane {p}; Issei goes right of its {kind} pane {kludge}"
         );
-        ply::close(ply, log, SESSION, p, &title, true);
-        closed.push(p);
+        ply::close(ply, log, session, *p, &title, true);
+        closed.push(*p);
     }
     // A kept pane Ply would not split (gone meanwhile, floating): closed
     // once the new tab is open, a new one opens beside the new Issei.
-    let mut drop_kept: Option<u64> = None;
-    let opened = match reuse {
+    let mut drop_kept: Option<(String, u64)> = None;
+    let opened = match reuse.clone() {
         Some(re) => {
             say!(
-                "issei: {title}: keeping the {kind} pane {} of the last run; Issei goes right of it",
-                re.kludge
+                "issei: {title}: keeping the {kind} pane {} of the last run (session {}); Issei goes right of it",
+                re.kludge,
+                re.session
             );
             match ply::run_given_or_refused(
                 ply,
                 log,
-                &split_beside(job, re.kludge, &lt),
+                &split_beside(job, &re.session, re.kludge, &lt),
                 &job.env,
                 "the debug tab, beside the kept pane",
             ) {
@@ -2681,7 +2789,7 @@ pub fn run_routed(
                         crate::sources::cli::log_line(&e)
                     );
                     reuse = None;
-                    drop_kept = Some(re.kludge);
+                    drop_kept = Some((re.session, re.kludge));
                     ply::run_given(ply, log, &tab_args(job), &job.env, "the debug tab")
                 }
                 Err((false, e)) => Err(e),
@@ -2706,13 +2814,22 @@ pub fn run_routed(
     // goes before the new one opens. 3.52.0: and a Kludge or editor pane
     // of the name in a 3.50.0 tab of its own (`old_side_tabs`): the new
     // one opens beside Issei.
-    let keep = reuse.map(|r| r.kludge);
-    if let Some(k) = drop_kept {
+    let keep = reuse.as_ref().map(|r| r.kludge);
+    if let Some((session, k)) = drop_kept {
         say!("issei: {title}: closing the kept {kind} pane {k}; a new one opens beside Issei");
-        ply::close(ply, log, SESSION, k, &lt, true);
+        ply::close(ply, log, &session, k, &lt, true);
         closed.push(k);
     }
     close_others(ply, log, &job.name, started.pane, keep, &mut closed);
+    // 3.54.0: from here Kludge (or the editor) goes beside Issei, in the
+    // session that holds its pane: the kept pane's when Issei went beside
+    // it, else the new tab's (`job.session`, where `tab_args` put it).
+    let job = &Job {
+        session: reuse
+            .as_ref()
+            .map_or_else(|| job.session.clone(), |r| r.session.clone()),
+        ..job.clone()
+    };
     // One tab number for every footer of the run: where the tab is now
     // that the old ones are closed (closing a tab shifts the later ones).
     // G-1: a listing that still holds a closed pane (Ply not done closing
@@ -2807,8 +2924,9 @@ pub fn found(sessions: &[ply::Session], name: &str) -> Found {
     found_titled(sessions, &tab_title(name))
 }
 
-/// The tab titled `title` in session `issei` (3.49.0: a Run's, a Sync's
-/// too), by the pane of that name: running it, or ended.
+/// The tab titled `title` (3.49.0: a Run's, a Sync's too), by the pane
+/// of that name: running it, or ended. In any session `ours` allows
+/// (3.54.0; only `issei` before): wherever it opened, it is found.
 pub fn found_titled(sessions: &[ply::Session], title: &str) -> Found {
     let mut left = None;
     for p in debug_panes(sessions, title) {
@@ -2852,17 +2970,17 @@ pub fn tab_after_closing(
     tab.saturating_sub(gone)
 }
 
-/// Whether Issei pane `issei` (listed in live session `issei`) runs with
-/// no Kludge or editor pane of `name` (`kludge: <name>`, `editor:
-/// <name>`) anywhere in the session: it was closed by hand while the run
-/// goes on (E-1(a)). 3.50.0: that pane has a tab of its own, so the whole
-/// session is looked at, not Issei's tab. False when the pane is not
-/// listed.
+/// Whether Issei pane `issei` (listed in a live session `ours` allows)
+/// runs with no Kludge or editor pane of `name` (`kludge: <name>`,
+/// `editor: <name>`) anywhere: it was closed by hand while the run goes
+/// on (E-1(a)). 3.50.0: that pane has a tab of its own, so every tab is
+/// looked at, not Issei's (3.54.0: of every such session). False when
+/// the pane is not listed.
 pub fn left_closed(sessions: &[ply::Session], name: &str, issei: u64) -> bool {
     let lefts = [kludge_title(name), editor_title(name)];
     let mut panes = sessions
         .iter()
-        .filter(|s| s.live && s.name == SESSION)
+        .filter(|s| ours(s))
         .flat_map(|s| &s.tabs)
         .flat_map(|t| &t.panes);
     let listed = panes.clone().any(|p| p.id == issei);
@@ -2876,7 +2994,7 @@ pub fn side_pane(sessions: &[ply::Session], name: &str) -> Option<(u64, String)>
     let lefts = [kludge_title(name), editor_title(name)];
     sessions
         .iter()
-        .filter(|s| s.live && s.name == SESSION)
+        .filter(|s| ours(s))
         .flat_map(|s| &s.tabs)
         .flat_map(|t| &t.panes)
         .find(|p| lefts.contains(&p.name) && is_launch(p))
@@ -3019,8 +3137,9 @@ pub fn reopen_left(
 }
 
 /// The panes to close once the launch's tab is open (`opened`, `ply
-/// run`'s answer): every other pane of live session `issei` named
-/// `title` that is no launch (`is_launch`). Covers a shell left in a
+/// run`'s answer): every other pane named `title` in a live session
+/// `ours` allows (3.54.0; `issei` only before) that is no launch
+/// (`is_launch`). Covers a shell left in a
 /// live session's last slot and the tab 0 Ply brings back with a saved
 /// session (`ply run --new` revives it: a fresh shell under the old
 /// name). Never the pane just opened, a pane of another name, or one
@@ -3053,7 +3172,7 @@ pub fn leftovers_with_kludge(
     let gone = leftovers(sessions, &title, opened);
     let mut out = Vec::new();
     let mut paired: Vec<u64> = Vec::new();
-    for s in sessions.iter().filter(|s| s.live && s.name == SESSION) {
+    for s in sessions.iter().filter(|s| ours(s)) {
         for t in &s.tabs {
             let mut kludge = t
                 .panes
@@ -3078,10 +3197,13 @@ pub fn leftovers_with_kludge(
 
 /// A Kludge pane of a set's earlier run, kept for the next Debug of it
 /// (3.48.0): the user's open files and breakpoints stay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reuse {
     /// The `kludge: <name>` pane.
     pub kludge: u64,
+    /// The session holding it (3.54.0: any `ours` allows): the new Issei
+    /// goes beside it there, and closes and focuses name it.
+    pub session: String,
     /// Its tab, from 0, as `ls` said before the new launch.
     pub tab: u32,
     /// The kept Issei pane of the ended run beside it, if any: closed
@@ -3095,7 +3217,8 @@ fn runs_launch(t: &ply::Tab, title: &str) -> bool {
 }
 
 /// The Kludge pane a new Debug of `name` reuses (3.48.0): a `kludge:
-/// <name>` pane of live session `issei` that runs Kludge (`is_launch`),
+/// <name>` pane of a live session `ours` allows (3.54.0; `issei` only
+/// before) that runs Kludge (`is_launch`),
 /// in a tab running no launch of that name. One beside a kept Issei
 /// pane (the run ended by itself) first, else the first listed (the
 /// Issei pane was stopped and is gone).
@@ -3118,7 +3241,7 @@ pub fn reusable_left(sessions: &[ply::Session], name: &str, ktitle: &str) -> Opt
     // for Kludge. It is closed (`old_side_tabs`), and a new one opens.
     let own = [kludge_tab(name), editor_tab(name)];
     let mut first = None;
-    for s in sessions.iter().filter(|s| s.live && s.name == SESSION) {
+    for s in sessions.iter().filter(|s| ours(s)) {
         for t in s
             .tabs
             .iter()
@@ -3130,6 +3253,7 @@ pub fn reusable_left(sessions: &[ply::Session], name: &str, ktitle: &str) -> Opt
             let kept = t.panes.iter().find(|p| p.name == title).map(|p| p.id);
             let here = Reuse {
                 kludge: k.id,
+                session: s.name.clone(),
                 tab: t.index,
                 kept,
             };
@@ -3153,7 +3277,7 @@ pub fn old_side_tabs(sessions: &[ply::Session], name: &str, opened: u64) -> Vec<
     let sides = [kludge_title(name), editor_title(name)];
     sessions
         .iter()
-        .filter(|s| s.live && s.name == SESSION)
+        .filter(|s| ours(s))
         .flat_map(|s| &s.tabs)
         .filter(|t| {
             own.contains(&t.name)
@@ -3180,7 +3304,7 @@ pub fn stray_kludges(
     let (title, ktitle) = (tab_title(name), kludge_title(name));
     sessions
         .iter()
-        .filter(|s| s.live && s.name == SESSION)
+        .filter(|s| ours(s))
         .flat_map(|s| &s.tabs)
         .filter(|t| !t.panes.iter().any(|p| p.id == opened) && !runs_launch(t, &title))
         .flat_map(|t| &t.panes)
@@ -3666,8 +3790,11 @@ impl super::IsseiSource {
         let (issei_r, over) = (self.runner.clone(), self.debug_editor.clone());
         let by_hand = by_hand(&cwd, &issei);
         let issei = ply::with_pane_env(issei, &ply::pane_vars());
-        let job = Job {
+        let ply_v = self.ply_probe.version();
+        let mut job = Job {
             name: name.clone(),
+            // Read once `ply ls` is in, on the worker (`tab_session`).
+            session: SESSION.into(),
             cwd,
             issei,
             kludge,
@@ -3675,13 +3802,17 @@ impl super::IsseiSource {
             events,
             by_hand,
             kludge_new,
-            tab_named: matches!(self.ply_probe.version(), Some(Some(v)) if v >= ply::TAB_TITLE),
+            tab_named: matches!(ply_v, Some(Some(v)) if v >= ply::TAB_TITLE),
             debugged: debugged_ids,
         };
         self.prod_ok = None;
         self.armed.clear();
         let title = tab_title(&name);
-        self.status.push(format!("{title}: starting in Ply…"));
+        // 3.54.0: below Ply 3.29.0 the tab opens in session `issei` (a
+        // window of its own), and the footer says why.
+        let front = front_ok(ply_v);
+        self.status.push(starting(&title, &front));
+        let front = front.is_ok();
         let (tx, epoch, alive, quiet, wake) = (
             self.tx.clone(),
             self.epoch,
@@ -3735,19 +3866,32 @@ impl super::IsseiSource {
             // fight over the same ports). One whose launch ended (a shell
             // in its slot) is not it: a new launch starts, and the worker
             // closes the leftover once the new tab is open (`leftovers`).
-            if let Ok(all) = ply::list(&*ply, TOOL.log) {
+            let listed = ply::list(&*ply, TOOL.log);
+            // 3.54.0: where a new tab opens, the window the user was in
+            // (`tab_session`); `issei` when `ls` failed.
+            if let Ok(all) = &listed {
+                job.session = tab_session(all, front);
+                say!(
+                    "issei: {title}: a new tab goes to Ply session {}",
+                    job.session
+                );
+            }
+            if let Ok(all) = listed {
+                // Wherever its pane is (3.54.0: any session `ours` allows).
+                let session_of = |p: u64| ply::session_of(&all, p).unwrap_or(SESSION).to_string();
                 match found(&all, &name) {
                     // Kludge 8.19.1's one tab runs it: gone to, nothing
                     // opened (Kludge holds the apps; a second would start
                     // them again).
                     Found::Running(pane) if one_tab_running(&all, &name, pane, &issei_name) => {
                         crate::outside::remove(&job.events);
+                        let session = session_of(pane);
                         say!(
-                            "issei: {title}: Kludge's tab runs it already (pane {pane}); going to it"
+                            "issei: {title}: Kludge's tab runs it already (pane {pane}, session {session}); going to it"
                         );
-                        let got = ply::focus(&*ply, TOOL.log, SESSION, pane, &title);
+                        let got = ply::focus(&*ply, TOOL.log, &session, pane, &title);
                         send(Payload::Focused {
-                            session: SESSION.into(),
+                            session,
                             pane,
                             title: title.clone(),
                             got,
@@ -3763,7 +3907,15 @@ impl super::IsseiSource {
                     }
                     Found::Running(pane) => {
                         crate::outside::remove(&job.events);
-                        say!("issei: {title}: running already (pane {pane}); going to it");
+                        // Put back beside Issei: in Issei's session.
+                        let job = Job {
+                            session: session_of(pane),
+                            ..job.clone()
+                        };
+                        say!(
+                            "issei: {title}: running already (pane {pane}, session {}); going to it",
+                            job.session
+                        );
                         // E-1(a): its left pane closed by hand: put back
                         // and focused (Issei when there is none).
                         // 3.50.0: its Kludge (or editor) tab is gone to
@@ -3782,9 +3934,16 @@ impl super::IsseiSource {
                             .clone()
                             .or_else(|| side_pane(&all, &name))
                             .unwrap_or((pane, title.clone()));
-                        let got = ply::focus(&*ply, TOOL.log, SESSION, at, &at_title);
+                        // The pane put back is in Issei's session; one
+                        // listed is wherever `ls` has it.
+                        let session = if back.pane.is_some() {
+                            job.session.clone()
+                        } else {
+                            session_of(at)
+                        };
+                        let got = ply::focus(&*ply, TOOL.log, &session, at, &at_title);
                         send(Payload::Focused {
-                            session: SESSION.into(),
+                            session,
                             pane: at,
                             title: at_title,
                             got,
@@ -3993,6 +4152,7 @@ mod tests {
     fn job() -> Job {
         Job {
             name: "demo-shop".into(),
+            session: SESSION.into(),
             cwd: PathBuf::from("/Users/me/src/demo-shop"),
             issei: vec![
                 "/x/issei".into(),
@@ -4202,7 +4362,7 @@ mod tests {
             ]
         );
         // A kept Kludge pane: Issei right of it, 35 %, kept.
-        let b = split_beside(&j, 4, "kludge: demo-shop");
+        let b = split_beside(&j, SESSION, 4, "kludge: demo-shop");
         let tail = b.iter().position(|x| x == "--").unwrap();
         assert_eq!(
             b[..tail],
@@ -4422,11 +4582,26 @@ mod tests {
             Vec::<u64>::new(),
             "a running launch, Kludge beside it"
         );
+        // 3.54.0: a tab of Pluck's may be in the session of the window the
+        // user was in: one of that name in another session is one too,
+        // but never in Pluck's own terminals or 3.48.0's `debug`.
         assert_eq!(
             leftovers(&all, "debug - other", 1),
-            Vec::<u64>::new(),
+            [3],
             "a pane of that name in another session"
         );
+        for name in ["debug", "pluck-logs"] {
+            let mut moved = all.clone();
+            moved
+                .iter_mut()
+                .filter(|s| s.name == "work")
+                .for_each(|s| s.name = name.into());
+            assert_eq!(
+                leftovers(&moved, "debug - other", 1),
+                Vec::<u64>::new(),
+                "never in session {name}"
+            );
+        }
         let pane = |id: u64, name: &str, process: &str, idle: bool| serde_json::json!({"id": id, "name": name, "process": process, "idle": idle});
         let t = "debug - demo-shop";
         let revived = serde_json::json!([{
@@ -4739,9 +4914,322 @@ mod tests {
         assert_eq!(a[10..dash], ["--keep", "--json"]);
         assert_eq!(a.iter().filter(|x| *x == "--keep").count(), 1);
         // Beside a kept Kludge pane too (3.52.0).
-        let b = split_beside(&job(), 5, "kludge: demo-shop");
+        let b = split_beside(&job(), SESSION, 5, "kludge: demo-shop");
         let dash = b.iter().position(|x| x == "--").unwrap();
         assert_eq!(b[dash - 2..dash], ["--keep", "--json"]);
+    }
+
+    // ───────── 3.54.0 ─────────
+
+    /// A live session of `ply ls --json` with windows open, focused at
+    /// (Ply 3.29.0), used at, and these tabs' panes.
+    fn session(
+        name: &str,
+        windows: u32,
+        focused_at: u64,
+        last_used: u64,
+        tabs: Vec<Vec<serde_json::Value>>,
+    ) -> serde_json::Value {
+        let tabs: Vec<serde_json::Value> = tabs
+            .into_iter()
+            .enumerate()
+            .map(|(i, panes)| serde_json::json!({"index": i, "panes": panes}))
+            .collect();
+        serde_json::json!({"name": name, "live": true, "windows_open": windows,
+            "focused_at": focused_at, "last_used": last_used, "tabs": tabs})
+    }
+
+    fn listed(sessions: Vec<serde_json::Value>) -> Vec<ply::Session> {
+        ply::sessions(&serde_json::Value::Array(sessions).to_string()).unwrap()
+    }
+
+    /// A new tab goes to the session of the Ply window focused last; with
+    /// none focused since plyd started, the one used last with a window
+    /// open; with no window open (or below Ply 3.29.0), `issei`. Never
+    /// Pluck's own terminals or 3.48.0's `debug`, whatever their stamps.
+    #[test]
+    fn a_new_tab_goes_to_the_window_focused_last() {
+        let shell = || vec![vec![pane(9, "", "zsh")]];
+        // No window at all: today's rule.
+        let none = listed(vec![
+            session("work", 0, 0, 50, shell()),
+            session("issei", 0, 0, 60, shell()),
+        ]);
+        assert_eq!(tab_session(&none, true), SESSION);
+        assert_eq!(tab_session(&[], true), SESSION, "ls had nothing");
+        // Two windows: the one focused last wins, not the one used last.
+        let two = listed(vec![
+            session("work", 1, 2_000, 10, shell()),
+            session("notes", 1, 1_000, 99, shell()),
+            session("issei", 0, 0, 100, shell()),
+        ]);
+        assert_eq!(tab_session(&two, true), "work");
+        let two = listed(vec![
+            session("work", 1, 2_000, 10, shell()),
+            session("notes", 1, 3_000, 9, shell()),
+        ]);
+        assert_eq!(tab_session(&two, true), "notes");
+        // None focused since plyd started: the one used last with a window.
+        let unfocused = listed(vec![
+            session("work", 1, 0, 10, shell()),
+            session("notes", 1, 0, 20, shell()),
+            session("old", 0, 0, 30, shell()),
+        ]);
+        assert_eq!(tab_session(&unfocused, true), "notes");
+        // Pluck's terminals and `debug` are skipped: their windows are
+        // Pluck's, and `pluck-*` is deleted once its window closes.
+        let pluck = listed(vec![
+            session("pluck-logs", 1, 9_000, 99, shell()),
+            session("debug", 1, 8_000, 99, shell()),
+            session("work", 1, 1_000, 10, shell()),
+        ]);
+        assert_eq!(tab_session(&pluck, true), "work");
+        let only_pluck = listed(vec![session("pluck-logs", 1, 9_000, 99, shell())]);
+        assert_eq!(tab_session(&only_pluck, true), SESSION);
+        // A session on disk only has no window to be in.
+        let mut saved = two.clone();
+        saved.iter_mut().for_each(|s| s.live = false);
+        assert_eq!(tab_session(&saved, true), SESSION);
+        // Below Ply 3.29.0: `issei`, as before.
+        assert_eq!(tab_session(&two, false), SESSION);
+    }
+
+    /// Ply 3.29.0 or later puts the tab in the window the user was in; an
+    /// older Ply (or none) keeps `issei`, and the footer says why. A
+    /// version not read yet keeps `issei` and says nothing.
+    #[test]
+    fn the_window_you_were_in_needs_ply_3_29() {
+        assert_eq!(front_ok(Some(Some((3, 29, 0)))), Ok(()));
+        assert_eq!(front_ok(Some(Some((4, 0, 0)))), Ok(()));
+        let Err(Some(why)) = front_ok(Some(Some((3, 28, 1)))) else {
+            panic!("3.28.1 is older")
+        };
+        assert_eq!(
+            why,
+            "Ply 3.29.0 opens it in the Ply window you were in (this is 3.28.1); session issei until then"
+        );
+        assert_eq!(
+            starting("run - api", &front_ok(Some(Some((3, 28, 1))))),
+            format!("run - api: starting in Ply… ({why})")
+        );
+        assert!(matches!(front_ok(Some(None)), Err(Some(_))));
+        assert_eq!(front_ok(None), Err(None));
+        assert_eq!(
+            starting("run - api", &front_ok(None)),
+            "run - api: starting in Ply…"
+        );
+        assert_eq!(
+            starting("run - api", &Ok(())),
+            "run - api: starting in Ply…"
+        );
+    }
+
+    /// A debug tab in the user's own session is found, closed, reused and
+    /// split beside there: every lookup reads every session `ours`
+    /// allows, and every argv names the session the pane is in.
+    #[test]
+    fn a_tab_in_the_users_session_is_found_and_addressed_there() {
+        let work = listed(vec![
+            session("issei", 0, 0, 0, vec![]),
+            session(
+                "work",
+                1,
+                5,
+                5,
+                vec![
+                    vec![pane(2, "", "zsh")],
+                    vec![
+                        pane(13, KLUDGE_PANE, "kludge"),
+                        pane(12, ISSEI_PANE, "issei"),
+                    ],
+                ],
+            ),
+        ]);
+        assert_eq!(found(&work, "demo-shop"), Found::Running(12));
+        assert_eq!(ply::session_of(&work, 12), Some("work"));
+        assert_eq!(ply::session_of(&work, 99), None);
+        assert!(!left_closed(&work, "demo-shop", 12));
+        assert_eq!(
+            side_pane(&work, "demo-shop"),
+            Some((13, KLUDGE_PANE.into()))
+        );
+        // Ended: a kept Kludge pane is reused there, Issei split beside it
+        // in that session.
+        let ended = listed(vec![session(
+            "work",
+            1,
+            5,
+            5,
+            vec![
+                vec![pane(2, "", "zsh")],
+                vec![pane(13, KLUDGE_PANE, "kludge"), pane(12, ISSEI_PANE, "ply")],
+            ],
+        )]);
+        let re = reusable(&ended, "demo-shop").unwrap();
+        assert_eq!(
+            re,
+            Reuse {
+                kludge: 13,
+                session: "work".into(),
+                tab: 1,
+                kept: Some(12)
+            }
+        );
+        let b = split_beside(&job(), &re.session, re.kludge, KLUDGE_PANE);
+        assert_eq!(b[..4], ["run", "work", "--split", "right"]);
+        // A new tab in the session `tab_session` chose.
+        let j = Job {
+            session: "work".into(),
+            ..job()
+        };
+        assert_eq!(tab_args(&j)[..4], ["run", "work", "--new", "--tab"]);
+        assert_eq!(
+            new_tab_args("work", Path::new("/r"), "run - api", true)[..4],
+            ["run", "work", "--new", "--tab"]
+        );
+        // A leftover there is one too, and goes.
+        assert_eq!(leftovers(&ended, ISSEI_PANE, 1), [12]);
+        // Never in Pluck's terminals or `debug`.
+        for name in ["pluck-logs", "debug"] {
+            let mut theirs = ended.clone();
+            theirs[0].name = name.into();
+            assert_eq!(reusable(&theirs, "demo-shop"), None, "{name}");
+            assert_eq!(found(&theirs, "demo-shop"), Found::None, "{name}");
+        }
+    }
+
+    /// `land` (Run, Test, Sync, make): a new tab in the window focused
+    /// last; one already running is gone to in its own session; below
+    /// Ply 3.29.0, `issei`.
+    #[test]
+    fn a_run_tab_lands_in_the_window_focused_last() {
+        let ls = serde_json::Value::Array(vec![
+            session("notes", 1, 100, 9, vec![vec![pane(3, "", "zsh")]]),
+            session("work", 1, 200, 1, vec![vec![pane(2, "", "zsh")]]),
+        ]);
+        let argv = ["make".to_string(), "test".into()];
+        let runs = |front: bool| {
+            let p = ply::tests::FakePly::new("ply 3.29.0\n", &ls.to_string());
+            let landed = land(
+                &p,
+                "test",
+                "run - api",
+                Path::new("/r"),
+                &argv,
+                &[],
+                true,
+                front,
+            );
+            assert!(matches!(landed, Landed::Started(_)), "{landed:?}");
+            p.calls()
+                .into_iter()
+                .filter(|c| c[0] == "run")
+                .collect::<Vec<_>>()
+        };
+        let r = runs(true);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0][..4], ["run", "work", "--new", "--tab"]);
+        let r = runs(false);
+        assert_eq!(r[0][..4], ["run", "issei", "--new", "--tab"]);
+        // Running already, in `notes`: gone to there, nothing started.
+        let running = serde_json::Value::Array(vec![
+            session("notes", 1, 100, 9, vec![vec![pane(3, "run - api", "make")]]),
+            session("work", 1, 200, 1, vec![vec![pane(2, "", "zsh")]]),
+        ]);
+        let p = ply::tests::FakePly::new("ply 3.29.0\n", &running.to_string());
+        let landed = land(
+            &p,
+            "test",
+            "run - api",
+            Path::new("/r"),
+            &argv,
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(landed_running(&landed), Some(("notes", 3)));
+        assert!(!p.calls().iter().any(|c| c[0] == "run"), "{:?}", p.calls());
+    }
+
+    fn landed_running(l: &Landed) -> Option<(&str, u64)> {
+        match l {
+            Landed::Running(s, p) => Some((s.as_str(), *p)),
+            _ => None,
+        }
+    }
+
+    /// A Debug whose ended run left Kludge in the user's session: the
+    /// kept Issei pane is closed there, the new Issei splits beside
+    /// Kludge there; nothing names `issei`.
+    #[test]
+    fn a_kept_kludge_in_the_users_session_is_reused_there() {
+        let dir = std::env::temp_dir().join(format!(
+            "pluck-test-debug-front-reuse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::outside::private_dir(&dir).unwrap();
+        let events =
+            crate::outside::write_private(&dir, "issei-events", "jsonl", READY_AGAIN).unwrap();
+        let before = serde_json::Value::Array(vec![
+            session("issei", 0, 0, 0, vec![]),
+            session(
+                "work",
+                1,
+                5,
+                5,
+                vec![
+                    vec![pane(2, "", "zsh")],
+                    vec![pane(5, KLUDGE_PANE, "kludge"), pane(4, ISSEI_PANE, "ply")],
+                ],
+            ),
+        ]);
+        let after = serde_json::Value::Array(vec![session(
+            "work",
+            1,
+            5,
+            5,
+            vec![
+                vec![pane(2, "", "zsh")],
+                vec![pane(5, KLUDGE_PANE, "kludge"), pane(1, ISSEI_PANE, "issei")],
+            ],
+        )]);
+        let fake = ply::tests::FakePly::new("ply 3.29.0\n", &before.to_string());
+        *fake.ls_after_run.lock().unwrap() = Some(after.to_string());
+        let kludge = EndedKludge::default();
+        let j = Job {
+            events,
+            kludge_new: true,
+            ..job()
+        };
+        run_routed(
+            &fake,
+            "test",
+            &j,
+            &Route::Kludge,
+            Some(&kludge),
+            Duration::from_secs(60),
+            QUIET,
+            &|_| {},
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let calls = fake.calls();
+        let close = calls
+            .iter()
+            .find(|c| c[0] == "close-pane")
+            .expect("the kept Issei pane closed");
+        assert_eq!(close[..4], ["close-pane", "4", "--session", "work"]);
+        let run = calls.iter().find(|c| c[0] == "run").unwrap();
+        assert_eq!(
+            run[..8],
+            [
+                "run", "work", "--split", "right", "--size", "35%", "--at", "5"
+            ]
+        );
+        assert!(
+            !calls.iter().any(|c| c.iter().any(|a| a == SESSION)),
+            "{calls:?}"
+        );
     }
 
     /// Issei 6.0.0's `debug_ready.entry` is read; Kludge 8.15.0 gets it as
@@ -5092,7 +5580,7 @@ mod tests {
         let runs: Vec<&Vec<String>> = r.ply.iter().filter(|c| c[0] == "run").collect();
         assert_eq!(runs.len(), 1, "Issei only: {runs:?}");
         let j = job();
-        let want = split_beside(&j, 5, KLUDGE_PANE);
+        let want = split_beside(&j, SESSION, 5, KLUDGE_PANE);
         let dash = want.iter().position(|a| a == "--").unwrap();
         assert!(want[..dash].contains(&"--keep".to_string()));
         assert_eq!(want[dash + 1..dash + 8], j.issei[..]);
@@ -5848,7 +6336,7 @@ mod tests {
         for a in [
             kludge_args(&named, Side::Beside(1), &[]),
             editor_args(&named, Side::Beside(1), &["nvim".into()]),
-            split_beside(&named, 5, KLUDGE_PANE),
+            split_beside(&named, SESSION, 5, KLUDGE_PANE),
         ] {
             assert!(
                 !a.iter()
@@ -6137,6 +6625,7 @@ mod tests {
             reusable(&two, "demo-shop"),
             Some(Reuse {
                 kludge: 5,
+                session: SESSION.into(),
                 tab: 2,
                 kept: Some(4)
             })
@@ -6889,6 +7378,14 @@ mod tests {
         let a = one_tab_args(&named, &one);
         let at = a.iter().position(|w| w == "--tab-title").unwrap();
         assert_eq!(a[at + 1], "debug - demo-shop");
+        // 3.54.0: in the session of the window the user was in.
+        let front = Job {
+            session: "work".into(),
+            ..named.clone()
+        };
+        let mut want_front = a.clone();
+        want_front[1] = "work".into();
+        assert_eq!(one_tab_args(&front, &one), want_front);
         assert!(
             !a.iter()
                 .any(|w| w == "--keep" || w == "--tiling" || w == "--split")
@@ -7510,6 +8007,7 @@ mod tests {
             issei_ev.extend(["--events".into(), events.to_string_lossy().into_owned()]);
             Job {
                 name: name.into(),
+                session: SESSION.into(),
                 cwd: root.clone(),
                 issei,
                 kludge: kludge.clone(),
@@ -7882,6 +8380,7 @@ mod tests {
                 &[runner.to_string_lossy().into_owned()],
                 &[],
                 true,
+                false,
             );
             assert!(matches!(landed, Landed::Started(_)), "{landed:?}");
             let v = wait("the run's tab", &|v| running(v, run_title).is_some());
@@ -7889,7 +8388,7 @@ mod tests {
             step("run", "Run by land: a tab of its own", &v);
             let make_title = crate::sources::issei::make_title("mk", "test");
             let make_argv = ["make".to_string(), "test".to_string()];
-            let landed = land(&ply, "live", &make_title, &mk, &make_argv, &[], true);
+            let landed = land(&ply, "live", &make_title, &mk, &make_argv, &[], true, false);
             assert!(matches!(landed, Landed::Started(_)), "{landed:?}");
             let held = |v: &serde_json::Value| {
                 panes_named(v, &make_title)
@@ -7918,7 +8417,7 @@ mod tests {
                 &v,
             );
             // Again: a new tab, then the ended pane goes.
-            let landed = land(&ply, "live", &make_title, &mk, &make_argv, &[], true);
+            let landed = land(&ply, "live", &make_title, &mk, &make_argv, &[], true, false);
             assert!(matches!(landed, Landed::Started(_)), "{landed:?}");
             let v = wait("make again, the old pane gone", &|v| {
                 let p = panes_named(v, &make_title);
@@ -8108,6 +8607,7 @@ mod tests {
         // The one tab.
         let job = Job {
             name: name.into(),
+            session: SESSION.into(),
             cwd: root.clone(),
             issei: words(&[
                 &issei.to_string_lossy(),
@@ -8238,6 +8738,286 @@ mod tests {
         });
         std::fs::write(
             dir.join("one-tab.json"),
+            serde_json::to_string_pretty(&out).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// 3.54.0, live, against a real headless Ply 3.29.0 (`focused_at`):
+    /// with `PLUCK_LIVE_FRONT=issei` no window is attached and a Run's
+    /// tab goes to session `issei`, as before. With `PLUCK_LIVE_FRONT=work`
+    /// the caller has attached stand-in windows to `notes` and `work`
+    /// (focused in that order, so `work` last) with no GUI; then:
+    ///
+    /// - `work` gets tabs `home` and `other`, and its window goes back to
+    ///   `home`, the middle one;
+    /// - a Run (`land`) opens its tab in `work`, focused there; `notes`
+    ///   is never touched; Run again goes to it there (`Landed::Running`);
+    /// - closing it (`ply close-pane --session work`) brings the window
+    ///   back to `home`, not to `other` beside it;
+    /// - Kludge's one tab (`run_one_tab`) opens in `work`; Debug again
+    ///   finds it; `Ctrl+k` (`stop_one_tab` with the session `ls` names)
+    ///   stops it and its tab goes, the window back on `home`;
+    /// - a Kludge that exits at once is seen as that, the fallback said.
+    ///
+    /// No session `issei` is ever made in that case. The isolation of
+    /// `live_one_tab_on_a_headless_ply`. Writes each step to
+    /// `$PLUCK_LIVE_DIR/front.json`.
+    #[test]
+    #[ignore]
+    fn live_front_session_on_a_headless_ply() {
+        use std::sync::Mutex;
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let scratch = |v: &str| {
+            !v.is_empty()
+                && (v.starts_with(&tmp)
+                    || v.starts_with("/tmp/")
+                    || v.starts_with("/private/tmp/")
+                    || v.starts_with("/private/var/folders/"))
+        };
+        assert_eq!(std::env::var("PLUCK_PLY_NO_WINDOW").as_deref(), Ok("1"));
+        for v in ["HOME", "XDG_RUNTIME_DIR", "PLY_STATE_DIR", "PLUCK_LIVE_DIR"] {
+            let got = std::env::var(v).unwrap_or_default();
+            assert!(scratch(&got), "{v} must be a scratch dir, is {got:?}");
+        }
+        let expect = std::env::var("PLUCK_LIVE_FRONT").expect("PLUCK_LIVE_FRONT");
+        let dir = PathBuf::from(std::env::var("PLUCK_LIVE_DIR").unwrap());
+        let ply = Recorded {
+            bin: crate::sources::cli::Bin(PathBuf::from(
+                std::env::var("PLUCK_LIVE_PLY").expect("PLUCK_LIVE_PLY"),
+            )),
+            calls: Mutex::new(Vec::new()),
+        };
+        let python = std::env::var("PLUCK_LIVE_PYTHON").expect("PLUCK_LIVE_PYTHON");
+        let script = |at: &Path, body: &str| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, format!("#!{python} -I\n{body}")).unwrap();
+            std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            at.to_path_buf()
+        };
+        let waits = script(
+            &dir.join("waits"),
+            "import time\nwhile True:\n    time.sleep(3600)\n",
+        );
+        let ls = || -> Vec<ply::Session> { ply::list(&ply.bin, "live").expect("ply ls") };
+        let raw = || -> serde_json::Value {
+            let (_, out) = ply.bin.run(
+                &["ls".to_string(), "--json".into()],
+                Duration::from_secs(10),
+                None,
+            );
+            serde_json::from_str(&out.unwrap().text).unwrap()
+        };
+        let wait = |what: &str, ok: &dyn Fn(&[ply::Session]) -> bool| {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let v = ls();
+                if ok(&v) {
+                    return v;
+                }
+                assert!(Instant::now() < until, "never: {what}\n{:#}", raw());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        let steps = Mutex::new(Vec::<serde_json::Value>::new());
+        let step = |name: &str| {
+            steps.lock().unwrap().push(serde_json::json!({
+                "step": name,
+                "ply_calls": std::mem::take(&mut *ply.calls.lock().unwrap()),
+                "ls": raw(),
+            }));
+        };
+        // The active tab's name in `session`, and how many tabs it has.
+        let at = |all: &[ply::Session], session: &str| -> (String, usize) {
+            let s = all.iter().find(|s| s.live && s.name == session).unwrap();
+            let active = s.tabs.iter().find(|t| t.active).map(|t| t.name.clone());
+            (active.unwrap_or_default(), s.tabs.len())
+        };
+        let root = dir.join("shop");
+        std::fs::create_dir_all(&root).unwrap();
+        let path_env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let argv = vec![waits.to_string_lossy().into_owned()];
+        let all = ls();
+        step("before");
+        let chosen = tab_session(&all, true);
+        assert_eq!(chosen, expect, "{:#}", raw());
+        if expect == SESSION {
+            // No window: today's rule, session `issei`.
+            let landed = land(
+                &ply,
+                "live",
+                "run - shop",
+                &root,
+                &argv,
+                &path_env,
+                true,
+                true,
+            );
+            let Landed::Started(st) = landed else {
+                panic!("{landed:?}")
+            };
+            assert_eq!(st.session, SESSION);
+            wait("the run in issei", &|all| {
+                ply::session_of(all, st.pane) == Some(SESSION)
+            });
+            step("no window: issei");
+            ply::close(&ply, "live", SESSION, st.pane, "run - shop", true);
+            std::fs::write(
+                dir.join("front-none.json"),
+                serde_json::to_string_pretty(&steps.into_inner().unwrap()).unwrap(),
+            )
+            .unwrap();
+            return;
+        }
+        let notes_before = at(&all, "notes");
+        // `work`: tabs `home` and `other`, the window back on `home`.
+        let tab = |title: &str| {
+            let mut a = new_tab_args("work", &root, title, true);
+            a.extend(argv.iter().cloned());
+            ply::run_given(&ply, "live", &a, &path_env, "a tab of the user's").unwrap()
+        };
+        let home = tab("home");
+        tab("other");
+        let got = ply::focus(&ply, "live", "work", home.pane, "home");
+        assert!(got.is_ok(), "{got:?}");
+        wait("work on home", &|all| at(all, "work") == ("home".into(), 3));
+        step("work: home, other; on home");
+        // A Run: its tab in `work`.
+        let title = "run - shop";
+        let landed = land(&ply, "live", title, &root, &argv, &path_env, true, true);
+        let Landed::Started(run) = landed else {
+            panic!("{landed:?}")
+        };
+        assert_eq!(run.session, "work", "{run:?}");
+        let all = wait("the run in work", &|all| {
+            ply::session_of(all, run.pane) == Some("work") && at(all, "work").1 == 4
+        });
+        assert_eq!(at(&all, "work"), (title.to_string(), 4), "focused there");
+        assert_eq!(at(&all, "notes"), notes_before, "notes untouched");
+        step("run: a tab in work");
+        // Run again: gone to, where it is.
+        let again = land(&ply, "live", title, &root, &argv, &path_env, true, true);
+        assert!(
+            matches!(&again, Landed::Running(s, p) if s == "work" && *p == run.pane),
+            "{again:?}"
+        );
+        // Closed: the window goes back to `home`, not `other`.
+        ply::close(&ply, "live", "work", run.pane, title, true);
+        let all = wait("the run gone", &|all| {
+            ply::session_of(all, run.pane).is_none()
+        });
+        assert_eq!(at(&all, "work"), ("home".to_string(), 3), "{:#}", raw());
+        step("run closed: back on home");
+        // Kludge's one tab, in `work`.
+        let issei = script(
+            &dir.join("issei-bin").join("issei"),
+            "import sys\nprint('stand-in issei')\n",
+        );
+        let kludge = script(
+            &dir.join("kludge-bin").join("kludge"),
+            &format!(
+                "import sys, os, time, signal\n\
+                 d = {dir:?}\n\
+                 a = sys.argv[1:]\n\
+                 name = a[a.index('--project') + 1]\n\
+                 p = os.path.join(d, 'kludge-' + name + '.pid')\n\
+                 if '--stop' in a:\n    \
+                 if not os.path.exists(p):\n        print('kludge: debug: nothing is running for project', name, file=sys.stderr); sys.exit(1)\n    \
+                 pid = int(open(p).read()); os.kill(pid, signal.SIGTERM); os.remove(p)\n    \
+                 while True:\n        \
+                 try:\n            os.kill(pid, 0); time.sleep(0.1)\n        \
+                 except ProcessLookupError:\n            break\n    \
+                 print('debug project', name + ': stopped - every app down'); sys.exit(0)\n\
+                 open(p, 'w').write(str(os.getpid()))\n\
+                 print('stand-in kludge', ' '.join(a), flush=True)\n\
+                 while True:\n    time.sleep(3600)\n"
+            ),
+        );
+        let fails = script(
+            &dir.join("kludge-old").join("kludge"),
+            "import sys\nprint('kludge: debug: issei 4.2.0 is too old', file=sys.stderr)\nsys.exit(1)\n",
+        );
+        let name = "shop";
+        let dtitle = tab_title(name);
+        let job = Job {
+            name: name.into(),
+            session: tab_session(&ls(), true),
+            cwd: root.clone(),
+            issei: words(&[&issei.to_string_lossy(), "launch", name, "--env", "local"]),
+            kludge: kludge.clone(),
+            env: Vec::new(),
+            events: dir.join("unused-events.jsonl"),
+            by_hand: String::new(),
+            kludge_new: true,
+            tab_named: true,
+            debugged: Vec::new(),
+        };
+        assert_eq!(job.session, "work");
+        let one = one_tab(&kludge, &issei, &job.issei[1..], "/usr/bin:/bin", &[]).unwrap();
+        let said = Mutex::new(Vec::new());
+        let kl = crate::sources::cli::Bin(kludge.clone());
+        let end = run_one_tab(&ply, "live", &job, &one, Some(&kl), ONE_TAB_CHECK, &|s| {
+            said.lock().unwrap().push(s)
+        });
+        assert_eq!(end, OneTabEnd::Opened, "{:#}", raw());
+        let all = wait("the one tab in work", &|all| {
+            matches!(found(all, name), Found::Running(_))
+        });
+        let Found::Running(pane) = found(&all, name) else {
+            unreachable!()
+        };
+        assert_eq!(ply::session_of(&all, pane), Some("work"));
+        assert_eq!(at(&all, "work"), (dtitle.clone(), 4), "focused there");
+        assert!(one_tab_running(&all, name, pane, "issei"));
+        step("one tab: in work");
+        // Ctrl+k: by the session `ls` names (as `Payload::Started` keeps).
+        let session = ply::session_of(&all, pane).unwrap().to_string();
+        let line = stop_one_tab(
+            &kl,
+            &ply,
+            "live",
+            (&dtitle, &session, pane),
+            &one.stop,
+            Duration::from_secs(60),
+            StopWaits::default(),
+        )
+        .unwrap();
+        assert!(line.contains("stopped - every app down"), "{line}");
+        let all = wait("the one tab gone", &|all| {
+            ply::session_of(all, pane).is_none()
+        });
+        assert_eq!(at(&all, "work"), ("home".to_string(), 3), "{:#}", raw());
+        step("stopped: back on home");
+        // A Kludge that exits at once: the fallback, seen in `work`.
+        let old = one_tab(&fails, &issei, &job.issei[1..], "/usr/bin:/bin", &[]).unwrap();
+        let job2 = Job {
+            name: "shop2".into(),
+            ..job
+        };
+        let end = run_one_tab(&ply, "live", &job2, &old, None, ONE_TAB_CHECK, &|s| {
+            said.lock().unwrap().push(s)
+        });
+        let OneTabEnd::Fallback(why) = end else {
+            panic!("{end:?}")
+        };
+        assert!(why.contains("exited at once"), "{why}");
+        let all = ls();
+        step("fallback");
+        assert!(
+            !all.iter().any(|s| s.name == SESSION),
+            "no session issei made: {:#}",
+            raw()
+        );
+        assert_eq!(at(&all, "notes"), notes_before, "notes untouched");
+        let out = serde_json::json!({
+            "steps": steps.into_inner().unwrap(),
+            "said": format!("{:?}", said.into_inner().unwrap()),
+            "stop_line": line,
+            "fallback": why,
+        });
+        std::fs::write(
+            dir.join("front.json"),
             serde_json::to_string_pretty(&out).unwrap(),
         )
         .unwrap();

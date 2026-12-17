@@ -7664,7 +7664,7 @@ fn sync_dependencies_rows_run_issei_s_command_in_their_tab() {
     for want in [
         "command     uv sync",
         "from        backend/pyproject.toml",
-        "tab         sync - mixed-mono/backend (Ply session issei)",
+        "tab         sync - mixed-mono/backend (the Ply window you were in, else session issei)",
         "runs nothing and writes nothing",
     ] {
         assert!(text.contains(want), "{want}: {text}");
@@ -7895,7 +7895,7 @@ fn make_targets_are_rows_under_their_project_and_run_in_the_panel() {
         "Run the tests",
         "command     make test",
         "phony       yes",
-        "tab         make - py-uv-fastapi: test (Ply session issei)",
+        "tab         make - py-uv-fastapi: test (the Ply window you were in, else session issei)",
         "Enter runs it here in the panel",
         "Its stdin is closed and it has no terminal",
         "Shift+Enter runs it in that Ply tab instead",

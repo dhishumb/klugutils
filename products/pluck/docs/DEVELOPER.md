@@ -1967,6 +1967,50 @@ each:
     A second `Ctrl+k` while it runs says "stopping…" and sends nothing.
     Row state is what Pluck can see: `in Kludge <t>` while the pane
     runs, `ended` when `ply ls` no longer has it.
+
+    **The tab goes to the Ply window you were in** (3.54.0, Ply 3.29.0,
+    `ply::FRONT`). Before, every tab went to `SESSION` (`issei`), which
+    opened a window of its own. Ply 3.29.0's `ls --json` gives each
+    session `focused_at`: unix ms of the last time a window on it gained
+    the keyboard focus, 0 with none (plyd's `Notices` stamps it,
+    strictly increasing). `debug::tab_session(ls, front)` picks the
+    latest `focused_at` among sessions `ours` allows with
+    `windows_open > 0`, then the latest `last_used`, else `SESSION`.
+    `ours` is live, not `debug` (3.48.0's, holding old `kludge:` panes)
+    and not `pluck-*` (`terminal::is_pluck_session`; the reaper deletes
+    those once windowless, which would take the tab with it).
+    - Pluck reads it from the `ply ls` it already makes before each
+      launch, so it costs no extra call. A daemon-side `ply run --front`
+      was considered and dropped: plyd cannot tell Pluck's own sessions
+      from the user's.
+    - `Job::session` is set on the worker (`debug_start`) once `ls` is
+      in. `tab_args`, `one_tab_args` and `side_args` use it.
+      `split_beside` takes the session of the kept pane
+      (`Reuse::session`). After the Issei tab opens, `run_routed` rebinds
+      the job to the session that holds Issei, so Kludge splits there.
+      `land` picks its own with `tab_session` and answers
+      `Landed::Running(session, pane)`.
+    - Every lookup reads every `ours` session, not `SESSION`: `found`,
+      `leftovers`, `leftovers_with_kludge`, `reusable_left`,
+      `old_side_tabs`, `stray_kludges`, `left_closed`, `side_pane`,
+      `debug_panes`, `one_tab_running`.
+    - Every close and focus names the session `ply::session_of(ls,
+      pane)` gives (`close_listed`). Pane ids are the daemon's, so the
+      pane id is the handle, and `PlyRun::session` comes from Ply's
+      `run` answer or that lookup.
+    - `front_ok(version)` gates it. A Ply known to be older keeps
+      `SESSION`, and the "starting" footer says why (`starting`); a
+      version not read yet keeps `SESSION` and says nothing.
+    - Ply 3.29.0 also takes a window back to the tab it was on when a
+      `ply run --tab` tab closes (`mux::RunReturn`), so a Debug adds one
+      tab and focuses it, and nothing else of the user's moves.
+    - Tests: `a_new_tab_goes_to_the_window_focused_last`,
+      `the_window_you_were_in_needs_ply_3_29`,
+      `a_tab_in_the_users_session_is_found_and_addressed_there`,
+      `a_run_tab_lands_in_the_window_focused_last`,
+      `a_kept_kludge_in_the_users_session_is_reused_there`. Live:
+      `live_front_session_on_a_headless_ply` (ignored; stand-in windows
+      attached to a scratch plyd by a client the caller runs).
 44. **Browser as a jump list, pull requests (3.28.0, `browser.rs`,
     `github.rs`).** The top's children are fixed indices (`TOP_PRS` 0,
     `TOP_MARKS` 1), not row positions: the jump rows before them vary.
