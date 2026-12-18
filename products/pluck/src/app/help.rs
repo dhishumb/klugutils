@@ -84,6 +84,7 @@ impl PluckApp {
                 SourceId::Artifactory => topic::ARTIFACTORY,
                 SourceId::Browser => topic::BROWSER,
                 SourceId::Repos => topic::REPOS,
+                SourceId::Folders => topic::FOLDERS,
                 SourceId::Apps => topic::APPS,
                 SourceId::Keys => topic::KEYS,
                 SourceId::Menu => topic::MENU,
@@ -105,6 +106,7 @@ impl PluckApp {
             }
             Mode::WorkspaceName => return vec![topic::WINDOWS],
             Mode::RepoSave => return vec![topic::REPOS],
+            Mode::GitText => return vec![topic::FOLDERS],
             Mode::Rename { .. } | Mode::SaveSecret { .. } | Mode::Search => {}
         }
         match self.open_source() {

@@ -8,7 +8,7 @@
 //! Notes              quick notes
 //! Passwords          logins, generate one        (3.35.0, when `yoink` is found)
 //! Browser            tabs, panes, search the web
-//! Code             › repos, search code, ask, knowledge notes, open the editor
+//! Code             › repos, folders' git, search code, ask, notes, the editor
 //! Data & cloud     › cloud storage, databases, HTTP requests
 //! Run              › projects, containers, artifacts
 //! System           › windows, processes, settings
@@ -71,6 +71,8 @@ pub enum EntryId {
     Passwords,
     Browser,
     Repos,
+    /// Unreleased: the folders of your terminal tabs, and their git.
+    Folders,
     SearchCode,
     Ask,
     KnowledgeNotes,
@@ -169,7 +171,7 @@ pub const GROUPS: [Group; 4] = [
     Group {
         id: GroupId::Code,
         label: "Code",
-        hint: "repos, search code, ask, knowledge notes, open the editor",
+        hint: "repos, folders' git, search code, ask, notes, the editor",
         aliases: &["kludge"],
         members: &[
             // 3.29.0: "a sort of ghgrab in pluck" (the user). In Code, not
@@ -181,6 +183,26 @@ pub const GROUPS: [Group; 4] = [
                 "browse a GitHub repo without cloning",
                 &["github", "gh", "ghgrab", "repository", "download"],
                 Target::Source(SourceId::Repos),
+            ),
+            // Unreleased: "for some stashes and branch stuff i keep opening
+            // kl to do it and sometimes it is cumbersome" (the user).
+            entry(
+                EntryId::Folders,
+                "Folders",
+                "your terminal tabs' folders: commit, push, branches, stashes, PR",
+                &[
+                    "git",
+                    "commit",
+                    "branch",
+                    "stash",
+                    "push",
+                    "pull request",
+                    "pr",
+                    "worktree",
+                    "tabs",
+                    "terminal",
+                ],
+                Target::Source(SourceId::Folders),
             ),
             entry(
                 EntryId::SearchCode,
@@ -553,8 +575,8 @@ const fn jump(
 }
 
 /// The jump keys, one flat table (Design 9b's letters; 3.51.0: `y` for
-/// Keys, the free letter of its name).
-pub const JUMPS: [Jump; 19] = [
+/// Keys, the free letter of its name; Unreleased: `l` for Folders).
+pub const JUMPS: [Jump; 20] = [
     jump("browser", 'b', "Browser", EntryId::Browser, Then::Open),
     jump(
         "google",
@@ -634,6 +656,8 @@ pub const JUMPS: [Jump; 19] = [
         Then::Open,
     ),
     jump("keys", 'y', "Keys", EntryId::Keys, Then::Open),
+    // Unreleased: `l`, the free letter of Folders' name (f is Artifacts').
+    jump("folders", 'l', "Folders", EntryId::Folders, Then::Open),
 ];
 
 /// A letter `jump_keys` may give: one lowercase ASCII letter or digit.

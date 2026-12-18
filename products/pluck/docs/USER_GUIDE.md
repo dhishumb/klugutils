@@ -136,7 +136,7 @@ eight rows, what the panel shows by default:
 │ Notes          quick notes                               │
 │ Passwords      logins; Enter opens one                   │
 │ Browser        tabs, panes, search the web               │
-│ Code           repos, search code, ask, knowledge notes › │
+│ Code           repos, folders' git, search code, ask,   › │
 │ Data & cloud   cloud storage, databases, HTTP requests  › │
 │ Run            projects, containers, artifacts         › │
 │ System         windows, processes, settings            › │
@@ -146,7 +146,7 @@ eight rows, what the panel shows by default:
 
 | Group | Holds |
 |---|---|
-| Code | Repos (3.29.0: a GitHub repository without a clone, see [Repos](#repos)), Search code (Kludge's `kg`), Ask, Knowledge notes (Kludge's notes), Open editor (Kludge in one of your terminal sessions) |
+| Code | Repos (3.29.0: a GitHub repository without a clone, see [Repos](#repos)), Folders (Unreleased: your terminal tabs' folders and their git, see [Folders](#folders)), Search code (Kludge's `kg`), Ask, Knowledge notes (Kludge's notes), Open editor (Kludge in one of your terminal sessions) |
 | Data & cloud | Cloud (S3, DynamoDB, Valkey, Vault, then Account: Profile, Login, Logout), Databases (Kludge's DB), HTTP |
 | Run | Projects (Issei), Containers, Artifacts (Artifactory's trash can) |
 | System | Windows (Tatami), Processes, Settings (`Ctrl+,`), Check tools (Kludge's check) |
@@ -157,7 +157,8 @@ Knowledge notes, Open editor, Cloud, Databases, HTTP and Check tools need
 `/usr/bin/curl`; Windows `tatami`), and a group with no member is not
 listed. Browser is always there (without Ermine it searches in your
 default browser), and so is Repos (without `gh` it says how to install
-it), so Code always shows. Labels are generic; the product shows in grey hints,
+it), so Code always shows. Folders needs `git` (Homebrew's, or the
+developer tools'). Labels are generic; the product shows in grey hints,
 errors and version messages (`kludge cloud logout`, `needs Kludge
 7.4.0`), where it says what to install.
 
@@ -223,6 +224,8 @@ p  Projects               Run
 o  Processes              System
 m  Windows                System
 f  Artifacts              Run
+y  Keys                   System
+l  Folders                Code
 ```
 
 - An entry whose tool is not found has no letter (no `kludge`: no h, d,
@@ -841,6 +844,123 @@ typed "/route_layer" axum/src/routing/mod.rs  pub fn route_layer<L>(self, layer:
   to run. A repository that is not there says `not found, or no access
   on <host>`; a branch or tag GitHub does not have says so and offers
   the default branch.
+
+## Folders
+
+Unreleased: "i usually have a list of terminal tabs open. some of them
+are git repos some are just there as panes for extra work. this change
+would have a list of those folders and allow me to git commit and create
+pr and some git operations from pluck on those directories where it
+applies … for some stashes and branch stuff i keep opening kl to do it
+and sometimes it is cumbersome". **Code › Folders** (jump key `l`; the
+main menu finds it by `git`, `commit`, `branch`, `stash`, `pr`, `tabs`)
+lists the folders your Ply tabs are in, and does the everyday git in
+them: stage, commit, push, pull, fetch, branches, stashes and the pull
+request.
+
+```
+Search Folders
+  klugutils   main · 2 staged · 1 changed · ↑1 · ~/source/rust        work 1, issei 2
+  pluck-wt    feat/x · clean · ~/source/rust                           work 3
+  scratch     … · ~/tmp                                                 work 4
+  notes       not a git folder · ~                                      notes 1
+Enter open   Ctrl+g its tab   Ctrl+Shift+e Kludge   Ctrl+c copy path   Ctrl+r read again
+```
+
+- **The list** is every folder a pane of your Ply sessions is in
+  (`ply ls --json`; Pluck's own `pluck-*` sessions and the old `debug`
+  one are left out). Panes in one repository are one row, at its top; a
+  worktree is a row of its own. The repositories come first by name,
+  then the folders outside git. The grey after the name is the branch,
+  what is staged, changed and untracked, `↑`/`↓` against its upstream,
+  the stashes, and the folder it is in; the right-hand column is where
+  it is open (`work 1`: session `work`, tab 1).
+- Each repository's state is read on its own (`git status`, at most 4 s
+  each): a slow or broken one shows `…`, then its error, on its own row,
+  and never holds the list. With Ply not running the list says so;
+  `Ctrl+r` reads the tabs again (so does opening Folders).
+- `Enter` on a repository opens it; on a folder outside git it goes to
+  its tab. `Ctrl+g` goes to the folder's tab (the focused pane there),
+  `Ctrl+Shift+e` opens Kludge on it in a new tab of that session,
+  `Ctrl+c` copies its path.
+
+### A repository
+
+```
+Search Folders › klugutils · main
+  Commit 2 staged…              the message, then Enter (Ctrl+Enter)
+  Push                          ↑1 to origin/main
+  Pull                          fast-forward only, from origin/main
+  Fetch                         from origin
+  Branches                      main · switch, or a new one           4
+  Stashes                       stash, apply, pop, drop               1
+  Create pull request…          feat/x into main · pushes first
+  Stage all                     1 changed, 1 untracked (Ctrl+a)
+  Unstage all                   2 staged; the files stay as they are (Ctrl+u)
+  src/app.rs                    modified · Enter unstages          staged
+  src/ply.rs                    modified · Enter stages           changed
+  notes.txt                     new · Enter stages              untracked
+  Go to its tab                 work tab 1 (Ctrl+g)
+  Open in Kludge                a new tab of its session (Ctrl+Shift+e)
+```
+
+- **Files:** staged first, then changed, then untracked. `Enter` on a
+  file stages it (or unstages a staged one); `Ctrl+a` stages everything,
+  `Ctrl+u` unstages everything. The file under the cursor shows its diff
+  in the preview pane (an untracked file its first lines). Staging says
+  so in the footer; it never opens the run view.
+- **Commit** (`Enter` on its row, or `Ctrl+Enter`): the field asks for
+  the message's first line, `Enter`, then the rest (optional), `Enter`.
+  The rows under the field list what goes in. With nothing staged the
+  row is **Stage everything and commit…**, which says so. No amend.
+- **Push** pushes to the upstream; the first push of a branch sets it
+  (`git push --set-upstream <remote> HEAD`). Never forced: a push the
+  remote refuses says to pull first. **Pull** only fast-forwards: when
+  both sides have moved on it says so and changes nothing (merge or
+  rebase in a terminal). **Fetch** fetches.
+- **Branches:** the local ones, the current first (`current`), then the
+  most recent. `Enter` switches to one; git refuses when your changes
+  would be lost, and the run view says so (nothing changes, nothing is
+  forced). **New branch from here…** (`Ctrl+n`) asks a name, makes it
+  from HEAD and switches to it; a name git would not take is refused
+  before anything runs. Branches are never deleted from Pluck.
+- **Stashes:** **Stash changes…** asks an optional message and stashes
+  everything, untracked files too. On a stash `Enter` applies it (it
+  stays), `Ctrl+Enter` pops it, `Ctrl+Backspace` twice drops it. Each
+  checks the stash is still the one listed (a stash made in a terminal
+  meanwhile renumbers them) and does nothing if not.
+- **Pull request** (with `gh`, and the remote on the GitHub host of
+  Settings › Browser): the branch's open pull request (`Pull request #7 ·
+  title`, `Enter` opens it in the browser), or **Create pull request…**:
+  the title is prefilled from the branch (one commit: its subject;
+  several: the branch's name), the text you type goes above the list of
+  its commits, the base is the repository's default branch. The branch
+  is pushed first when it has no upstream (or has commits to push). The
+  run view shows the new pull request's address; `Ctrl+Enter` there opens
+  it. Without `gh`, or with the remote elsewhere, the row says why in one
+  line.
+- **Runs:** every operation but staging runs in the run view, as a make
+  target does: its output as it comes, then `done`, or the exit and a
+  line saying what it means and what to do. `Ctrl+k` stops it (one
+  SIGTERM to git and what it started). The repository is read again when
+  it ends; `Last run` (`Ctrl+o`) shows the last one again. `Esc` goes
+  back one level, as everywhere.
+
+**What Pluck's git never does.** No force push, no `reset`, no
+discarding changes, no branch delete, no amend, no rebase, no
+`--no-verify`. Nothing asks you anything while it runs: git's and ssh's
+prompts are turned off, and a remote that wants a login Pluck cannot give
+without asking fails at once with "run it once in a terminal". Pluck's
+git uses your SSH keys (from the agent) and `gh`'s login for the GitHub
+host, and no other credential helper: it never reads the Keychain, so it
+never makes macOS ask for your password. A commit your config signs with
+gpg is signed when gpg-agent has the key unlocked; otherwise it fails
+and says to commit once in a terminal (gpg-agent then keeps it for a
+while). A commit signed with X.509, or with an SSH signer of its own
+(`gpg.ssh.program`, such as 1Password's, which asks in a window), is
+not made from Pluck: it says to commit in a terminal. A message or a branch name that starts with `-` is text, never
+an option. The log has each command's verb, exit code and time, never
+its output; an address is shown without any `user:password@`.
 
 ## Processes
 
@@ -2771,6 +2891,24 @@ hotkeys (this table is generated from the help and checked by a test).
 | `Left/Right` | the save form: its choices |
 | `Ctrl+Enter` | the save form: overwrite |
 
+#### Folders (git)
+
+| Keys | What |
+| --- | --- |
+| `Enter` | a repository: its view; a folder outside git: go to its tab |
+| `Ctrl+g` | go to the folder's tab in Ply |
+| `Ctrl+Shift+e` | open the folder in Kludge (a new tab of its session) |
+| `Ctrl+c` | copy the folder's path (a file's, on a file) |
+| `Ctrl+r` | read the tabs (the list) or the repository again |
+| `Ctrl+Enter` | a repository: commit what is staged (the message, then Enter); a stash: pop it |
+| `Ctrl+a` | a repository: stage everything |
+| `Ctrl+u` | a repository: unstage everything (the files stay as they are) |
+| `Ctrl+o` | a repository: the last run's output |
+| `Ctrl+n` | Branches: a new branch from HEAD, switched to |
+| `Ctrl+Backspace/Delete` | a stash: drop it (press twice) |
+| `Ctrl+k` | a run (push, pull, commit…): stop it |
+| `Esc` | typing a message or a name: cancel |
+
 #### Code, data and HTTP (Kludge)
 
 | Keys | What |
@@ -3251,7 +3389,7 @@ credentials). See [Artifactory](#artifactory).
   it empty means Issei's `jira-url`, read once per run; the line under
   the field says which.
 - **GitHub host** (3.28.0, `browser_github_host`) — the host Pull
-  requests (and, 3.29.0, Repos) asks (`github.work.example` for GitHub
+  requests (and, 3.29.0, Repos; Unreleased, Folders' pull requests) asks (`github.work.example` for GitHub
   Enterprise); every `gh` call runs with `GH_HOST` set to it. Empty means Ermine's
   `~/.ermine/extras.toml` `[github] host`, else `github.com`.
 - **Clone roots** (3.28.0, `browser_repo_roots`) — where My repos (and

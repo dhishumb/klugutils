@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [3.55.0] — 2026-12-18
+
+### Added
+
+- **Folders** (Code › Folders, jump key `l`, or type `git`): the folders
+  your Ply tabs are in, one row per repository (panes in one repository
+  are one row; a worktree is its own), the folders outside git after,
+  each with its branch and state (staged, changed, untracked, ahead and
+  behind, stashes) read in the background (a slow or broken repository
+  shows `…` or its error on its own row). `Ctrl+g` goes to its tab,
+  `Ctrl+Shift+e` opens Kludge there, `Ctrl+c` copies its path.
+- A repository's view: stage or unstage a file (`Enter`; its diff in the
+  preview pane), stage or unstage everything (`Ctrl+a`, `Ctrl+u`), commit
+  with a message (`Ctrl+Enter`; with nothing staged, "Stage everything and
+  commit"), push (the first push sets the upstream), pull (fast-forward
+  only), fetch, branches (switch, or a new one from HEAD), stashes (stash
+  with untracked files, apply, pop, drop after a second press), and the
+  branch's pull request through `gh` (open it, or create it with a title
+  and text prefilled from its commits, pushing the branch first). Each
+  runs in the run view with its output and exit; `Ctrl+k` stops it.
+- Nothing Folders runs can force, reset, discard, delete a branch,
+  amend, rebase or skip hooks, and nothing can ask: prompts are off, the
+  credential helpers are reset so the Keychain is never read (SSH keys
+  and gh's login only), gpg signs only with a key gpg-agent has
+  unlocked, and an X.509 or custom SSH signer is not run. A remote that wants a login fails at once and says to run it
+  once in a terminal.
+
 ## [3.54.0] — 2026-12-16
 
 ### Changed

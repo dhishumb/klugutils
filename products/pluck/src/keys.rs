@@ -27,6 +27,7 @@ pub mod topic {
     pub const PASSWORDS: &str = "Passwords (Yoink)";
     pub const BROWSER: &str = "Browser (Ermine)";
     pub const REPOS: &str = "Repos";
+    pub const FOLDERS: &str = "Folders (git)";
     pub const KLUDGE: &str = "Code, data and HTTP (Kludge)";
     pub const ISSEI: &str = "Projects (Issei)";
     pub const CONTAINERS: &str = "Containers";
@@ -568,6 +569,72 @@ pub const KEYS: &[Binding] = &[
         "the save form: overwrite",
         Place::In(topic::REPOS),
     ),
+    // Unreleased: Folders, your terminal tabs' folders and their git.
+    row(
+        &["Enter"],
+        "a repository: its view; a folder outside git: go to its tab",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+g"],
+        "go to the folder's tab in Ply",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+Shift+e"],
+        "open the folder in Kludge (a new tab of its session)",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+c"],
+        "copy the folder's path (a file's, on a file)",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+r"],
+        "read the tabs (the list) or the repository again",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+Enter"],
+        "a repository: commit what is staged (the message, then Enter); a stash: pop it",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+a"],
+        "a repository: stage everything",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+u"],
+        "a repository: unstage everything (the files stay as they are)",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+o"],
+        "a repository: the last run's output",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+n"],
+        "Branches: a new branch from HEAD, switched to",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+Backspace", "Ctrl+Delete"],
+        "a stash: drop it (press twice)",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Ctrl+k"],
+        "a run (push, pull, commit…): stop it",
+        Place::In(topic::FOLDERS),
+    ),
+    row(
+        &["Esc"],
+        "typing a message or a name: cancel",
+        Place::In(topic::FOLDERS),
+    ),
     row(
         &["Up", "Down", "PageUp", "PageDown", "Home", "End"],
         "scroll (End in a run: follow its output)",
@@ -735,6 +802,7 @@ const TOPIC_ORDER: &[&str] = &[
     topic::PASSWORDS,
     topic::BROWSER,
     topic::REPOS,
+    topic::FOLDERS,
     topic::KLUDGE,
     topic::ISSEI,
     topic::CONTAINERS,
@@ -1120,6 +1188,7 @@ mod tests {
             ("app/help.rs", cut(include_str!("app/help.rs"))),
             ("app/jsonui.rs", cut(include_str!("app/jsonui.rs"))),
             ("app/repos.rs", cut(include_str!("app/repos.rs"))),
+            ("app/folders.rs", cut(include_str!("app/folders.rs"))),
             ("app/preview.rs", cut(include_str!("app/preview.rs"))),
             ("app/textsearch.rs", cut(include_str!("app/textsearch.rs"))),
         ]

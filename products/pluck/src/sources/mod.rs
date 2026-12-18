@@ -46,6 +46,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod containers;
 pub mod env;
+pub mod folders;
 pub mod github;
 pub mod http;
 pub mod issei;
@@ -73,6 +74,7 @@ pub use artifactory::ArtifactorySource;
 pub use browser::BrowserSource;
 pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
+pub use folders::FoldersSource;
 pub use http::HttpSource;
 pub use issei::IsseiSource;
 pub use keys::KeysSource;
@@ -98,6 +100,8 @@ pub enum SourceId {
     Artifactory,
     Browser,
     Repos,
+    /// The folders of your terminal tabs and their git (Unreleased).
+    Folders,
     /// Desktop apps (3.38.0, Linux).
     Apps,
     /// Every installed product's keys (3.51.0).
@@ -121,6 +125,7 @@ impl SourceId {
             SourceId::Artifactory => "artifactory",
             SourceId::Browser => "browser",
             SourceId::Repos => "repos",
+            SourceId::Folders => "folders",
             SourceId::Apps => "apps",
             SourceId::Keys => "keys",
             SourceId::Menu => "menu",
@@ -177,6 +182,9 @@ pub enum Action {
     Browser(browser::Op),
     /// Open Repos (3.29.0) at what the field holds (a GitHub link).
     Repos(repos::Op),
+    /// Something only Folders does (Unreleased): git in a folder of a
+    /// terminal tab, its pane, its pull request.
+    Folders(folders::Op),
     /// Something only Passwords does (3.35.0): copy a password, a
     /// username, open a site, generate one, unlock the vault.
     Passwords(passwords::Op),
@@ -623,7 +631,7 @@ impl Hits for KludgeSource {
 /// CLI was found), Containers (when Podman or Docker was found), Kludge,
 /// HTTP (both when `kludge` was found) and Issei (when its CLI was found),
 /// Artifactory (when curl was found), Browser (always; 3.22.0), Repos
-/// (always; 3.29.0), then Menu while one is pending. The root shows `root.rs`'s table, not this order.
+/// (always; 3.29.0), Folders (when git was found; Unreleased), then Menu while one is pending. The root shows `root.rs`'s table, not this order.
 /// The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
@@ -640,6 +648,8 @@ pub struct Registry {
     pub artifactory: Option<ArtifactorySource>,
     pub browser: Option<BrowserSource>,
     pub repos: Option<ReposSource>,
+    /// Unreleased: the folders of your Ply tabs (when git was found).
+    pub folders: Option<FoldersSource>,
     pub apps: Option<AppsSource>,
     /// 3.51.0: every product's keys (always, in the daemon).
     pub keys: Option<KeysSource>,
@@ -655,6 +665,7 @@ impl Registry {
         r.artifactory = artifactory::detect().map(ArtifactorySource::new);
         r.browser = Some(BrowserSource::new(browser::detect()));
         r.repos = Some(ReposSource::new());
+        r.folders = folders::detect().map(FoldersSource::new);
         r.passwords = passwords::detect().map(PasswordsSource::new);
         r.apps = apps::detect().then(AppsSource::new);
         r.keys = Some(KeysSource::new());
@@ -687,6 +698,7 @@ impl Registry {
             artifactory: None,
             browser: None,
             repos: None,
+            folders: None,
             apps: None,
             keys: None,
             menu: None,
@@ -724,6 +736,9 @@ impl Registry {
         if let Some(r) = &self.repos {
             v.push(r);
         }
+        if let Some(f) = &self.folders {
+            v.push(f);
+        }
         if let Some(a) = &self.apps {
             v.push(a);
         }
@@ -754,6 +769,7 @@ impl Registry {
             SourceId::Artifactory => self.artifactory.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Browser => self.browser.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Repos => self.repos.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Folders => self.folders.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Apps => self.apps.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Keys => self.keys.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
@@ -768,6 +784,8 @@ impl Registry {
             SourceId::Repos => self.repos.as_ref().map(|r| r as &dyn Hits),
             // 3.44.0: a Google search's text results.
             SourceId::Browser => self.browser.as_ref().map(|b| b as &dyn Hits),
+            // Unreleased: a changed file's diff.
+            SourceId::Folders => self.folders.as_ref().map(|f| f as &dyn Hits),
             _ => None,
         }
     }
@@ -843,6 +861,7 @@ pub fn detected(id: SourceId) -> bool {
         | SourceId::Browser
         | SourceId::Keys
         | SourceId::Repos => true,
+        SourceId::Folders => folders::detect().is_some(),
         SourceId::Passwords => passwords::detect().is_some(),
         SourceId::Tatami => tatami::detect().is_some(),
         SourceId::Containers => containers::detect().any(),

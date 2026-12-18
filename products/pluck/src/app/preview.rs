@@ -70,16 +70,19 @@ impl PluckApp {
     /// Kludge level lists a code hit; rebuilt only when the hit under the
     /// cursor changes (or its lines arrive).
     pub(super) fn sync_preview(&mut self, ctx: &egui::Context, items: &Rows) {
-        let sid =
-            match self.open_tree() {
-                Some(
-                    s @ (SourceId::Kludge | SourceId::Http | SourceId::Repos | SourceId::Browser),
-                ) if self.detail.is_none() && self.mode == Mode::Search => s,
-                _ => {
-                    self.preview = None;
-                    return;
-                }
-            };
+        let sid = match self.open_tree() {
+            Some(
+                s @ (SourceId::Kludge
+                | SourceId::Http
+                | SourceId::Repos
+                | SourceId::Browser
+                | SourceId::Folders),
+            ) if self.detail.is_none() && self.mode == Mode::Search => s,
+            _ => {
+                self.preview = None;
+                return;
+            }
+        };
         // 3.40.0: Repos' code search too (its fragments, no call).
         let Some(k) = self.registry.hits_of(sid) else {
             self.preview = None;
@@ -122,7 +125,10 @@ impl PluckApp {
         // the overview or an answer block arrived).
         let stamp = k.stamp();
         if st.at != at || st.stamp != stamp {
-            if st.at.map(|(s, i, _)| (s, i)) != at.map(|(s, i, _)| (s, i)) {
+            // Unreleased: a Folders row is a place in a list read again
+            // (a file staged): its diff is asked for again.
+            let again = st.stamp != stamp && at.is_some_and(|(_, _, lines)| !lines);
+            if again || st.at.map(|(s, i, _)| (s, i)) != at.map(|(s, i, _)| (s, i)) {
                 st.since = Instant::now();
                 st.asked = false;
             }
@@ -142,7 +148,11 @@ impl PluckApp {
         }
         st.asked = true;
         let wake = self.waker(ctx);
-        if let Some(k) = self.registry.kludge_of_mut(sid) {
+        if sid == SourceId::Folders {
+            if let Some(f) = self.registry.folders.as_mut() {
+                f.open_detail(id, &wake);
+            }
+        } else if let Some(k) = self.registry.kludge_of_mut(sid) {
             k.open_detail(id, &wake);
         }
     }

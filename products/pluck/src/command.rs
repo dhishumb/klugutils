@@ -310,8 +310,122 @@ pub fn stream_input(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn(bin, args, input, &[]) {
-        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, None, sink),
+        Ok(child) => pump(
+            child,
+            Some(Instant::now() + timeout),
+            cancel,
+            None,
+            false,
+            sink,
+        ),
         Err(f) => (None, Err(f)),
+    }
+}
+
+/// `bin args…` in `cwd` as the leader of a process group of its own,
+/// stdin closed (`/dev/null`), `env` added to the environment and the
+/// variables named in `unset` taken out of it (Unreleased: the Folders
+/// source's git and gh).
+fn group_command(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    unset: &[&str],
+    cwd: &Path,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    for k in unset {
+        cmd.env_remove(k);
+    }
+    cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+/// A bounded read in a group of its own (Unreleased, the Folders source:
+/// `git status`, `git branch`, `gh pr list`): `group_command`, at most
+/// `cap` bytes of stdout kept, and past `timeout` the whole group is
+/// killed (a read only: nothing it does needs cleaning up), so a git
+/// that hangs (a network filesystem, a credential helper waiting) never
+/// holds the caller longer than that. The exit code comes first; stderr
+/// is in `Failure::Exit` (or `RawOutput::stderr` on success).
+pub fn run_group(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    unset: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    cap: usize,
+) -> (Option<i32>, Result<RawOutput, Failure>) {
+    let child = match group_command(bin, args, env, unset, cwd).spawn() {
+        Ok(c) => c,
+        Err(e) => return (None, Err(Failure::Spawn(e.to_string()))),
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut truncated = false;
+    let (code, r) = pump(
+        child,
+        Some(Instant::now() + timeout),
+        None,
+        None,
+        true,
+        &mut |pipe, b| match pipe {
+            Pipe::Out => {
+                let room = cap.saturating_sub(out.len());
+                if b.len() > room {
+                    truncated = true;
+                }
+                out.extend_from_slice(&b[..b.len().min(room)]);
+            }
+            Pipe::Err if err.len() < 64 * 1024 => err.extend_from_slice(b),
+            Pipe::Err => {}
+        },
+    );
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+    match r {
+        Ok(()) => (
+            code,
+            Ok(RawOutput {
+                bytes: out,
+                truncated,
+                stderr,
+            }),
+        ),
+        Err(Failure::Exit(_)) => (code, Err(Failure::Exit(stderr))),
+        Err(f) => (code, Err(f)),
+    }
+}
+
+/// `stream_group` with variables taken out of the environment too
+/// (Unreleased, the Folders source's git and gh runs: `GPG_TTY`).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_group_env(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    unset: &[&str],
+    cwd: &Path,
+    stop: &AtomicBool,
+    on_pid: &mut dyn FnMut(u32),
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    match group_command(bin, args, env, unset, cwd).spawn() {
+        Ok(child) => {
+            on_pid(child.id());
+            pump(child, None, Some(stop), Some(terminate_group), false, sink)
+        }
+        Err(e) => (None, Err(Failure::Spawn(e.to_string()))),
     }
 }
 
@@ -327,7 +441,14 @@ pub fn stream_env(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn(bin, args, None, env) {
-        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, None, sink),
+        Ok(child) => pump(
+            child,
+            Some(Instant::now() + timeout),
+            cancel,
+            None,
+            false,
+            sink,
+        ),
         Err(f) => (None, Err(f)),
     }
 }
@@ -343,7 +464,14 @@ pub fn stream_input_only_env(
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn_env(bin, args, input, &[], Some(keep)) {
-        Ok(child) => pump(child, Some(Instant::now() + timeout), None, None, sink),
+        Ok(child) => pump(
+            child,
+            Some(Instant::now() + timeout),
+            None,
+            None,
+            false,
+            sink,
+        ),
         Err(f) => (None, Err(f)),
     }
 }
@@ -365,7 +493,7 @@ pub fn stream_term(
     match spawn(bin, args, None, env) {
         Ok(child) => {
             on_pid(child.id());
-            pump(child, None, Some(stop), Some(terminate), sink)
+            pump(child, None, Some(stop), Some(terminate), false, sink)
         }
         Err(f) => (None, Err(f)),
     }
@@ -402,7 +530,7 @@ pub fn stream_group(
     match cmd.spawn() {
         Ok(child) => {
             on_pid(child.id());
-            pump(child, None, Some(stop), Some(terminate_group), sink)
+            pump(child, None, Some(stop), Some(terminate_group), false, sink)
         }
         Err(e) => (None, Err(Failure::Spawn(e.to_string()))),
     }
@@ -442,17 +570,39 @@ pub fn terminate_group(pgid: u32) {
     terminate(pgid);
 }
 
+/// SIGKILL to the process group `pgid` leads (`run_group`'s child past
+/// its deadline: a read, nothing to clean up).
+fn kill_group(pgid: u32) {
+    #[cfg(unix)]
+    // SAFETY: kill(2) with the negative of a group leader we started and
+    // have not reaped yet: the signal goes to every process of the group.
+    unsafe {
+        libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
 /// Read both pipes into `sink` while `child` runs. Past `deadline` it is
 /// killed; when `cancel` turns true it is killed too, or with `term`
 /// (`terminate`, `terminate_group`) sent one SIGTERM and still waited
-/// for.
+/// for. With `group` (the child leads a process group of its own) a
+/// kill is sent to the whole group, so nothing it started outlives it.
 fn pump(
     mut child: std::process::Child,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
     term: Option<fn(u32)>,
+    group: bool,
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
+    let kill = |child: &mut std::process::Child| {
+        if group {
+            kill_group(child.id());
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let (tx, rx) = mpsc::channel::<(Pipe, Vec<u8>)>();
     let reader = |r: Option<Box<dyn Read + Send>>, pipe: Pipe| {
         let tx = tx.clone();
@@ -490,8 +640,7 @@ fn pump(
     let ended = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             let Some(term) = term else {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill(&mut child);
                 break Err(Failure::Cancelled);
             };
             if !termed {
@@ -507,8 +656,7 @@ fn pump(
                 }
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill(&mut child);
                 break Err(Failure::TimedOut);
             }
             Err(e) => break Err(Failure::Spawn(e.to_string())),

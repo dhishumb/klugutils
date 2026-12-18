@@ -47,6 +47,7 @@ use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, keys, notes, paste, terminal};
 
 mod editor;
+mod folders;
 mod frames;
 mod help;
 mod jsonui;
@@ -85,6 +86,12 @@ enum Mode {
     /// one's (Ctrl+n) or the highlighted one's new name (Ctrl+r); what it
     /// is for is the source's (`TatamiSource::naming_hint`).
     WorkspaceName,
+    /// The search field is a text Folders asks for (Unreleased): a commit
+    /// message (its first line, then the rest), a new branch's name, a
+    /// stash's message, a pull request's title and text. Enter takes it,
+    /// Esc cancels; the list shows what it is about
+    /// (`FoldersSource::text_hint`).
+    GitText,
 }
 
 /// Where the panel is: the main menu, a group of it (3.22.0), or inside
@@ -653,6 +660,11 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
             _ => String::new(),
         },
         Mode::RepoSave => "Destination: a folder (Left and Right: the choices below)".into(),
+        Mode::GitText => reg
+            .folders
+            .as_ref()
+            .and_then(|f| f.text_hint())
+            .unwrap_or_default(),
         Mode::WorkspaceName => reg
             .tatami
             .as_ref()
@@ -1195,6 +1207,9 @@ impl PluckApp {
                     rp.set_github(&cfg.browser_github_host, &cfg.browser_repo_roots);
                     rp.set_state(&cfg.repos_recent, &cfg.repos_last_dest);
                 }
+                if let Some(f) = r.folders.as_mut() {
+                    f.set_github(&cfg.browser_github_host);
+                }
                 r
             },
             mode: Mode::Search,
@@ -1396,6 +1411,9 @@ impl PluckApp {
             if let Some(r) = self.registry.repos.as_mut() {
                 r.set_github(&self.cfg.browser_github_host, &self.cfg.browser_repo_roots);
                 r.set_state(&self.cfg.repos_recent, &self.cfg.repos_last_dest);
+            }
+            if let Some(f) = self.registry.folders.as_mut() {
+                f.set_github(&self.cfg.browser_github_host);
             }
         }
         let pref = match self.cfg.theme {
@@ -1684,6 +1702,7 @@ impl PluckApp {
             | Mode::Rename { .. }
             | Mode::KeyName
             | Mode::KeyValue
+            | Mode::GitText
             | Mode::WorkspaceName => "",
         };
         match &self.view {
@@ -1843,6 +1862,14 @@ impl PluckApp {
             && !r.save_running()
         {
             r.cancel_save();
+        }
+        // Folders' typing (a commit message) goes with the view.
+        if self.mode == Mode::GitText {
+            if let Some(f) = self.registry.folders.as_mut() {
+                f.text_cancel();
+                f.take_query_back();
+            }
+            self.mode = Mode::Search;
         }
         self.repo_typed = None;
         self.repos_enter_opens = None;
@@ -2130,7 +2157,12 @@ impl PluckApp {
         // hides, as losing the focus to it used to make it. Every tree's
         // flag is taken, so one from an earlier show never fires later.
         let mut landed = false;
-        for id in [SourceId::Kludge, SourceId::Http, SourceId::Issei] {
+        for id in [
+            SourceId::Kludge,
+            SourceId::Http,
+            SourceId::Issei,
+            SourceId::Folders,
+        ] {
             if let Some(s) = self.registry.get_mut(id) {
                 landed |= s.take_handoff();
             }
@@ -3817,11 +3849,16 @@ impl PluckApp {
         // A detail's token or secret does not outlive the panel; nor do
         // revealed profile values or a value being typed.
         self.drop_detail();
-        if matches!(self.mode, Mode::KeyName | Mode::KeyValue) {
+        if matches!(self.mode, Mode::KeyName | Mode::KeyValue | Mode::GitText) {
             self.mode = Mode::Search;
             self.query.clear();
         }
         self.value_shown = false;
+        // A message being typed does not outlive the panel.
+        if let Some(f) = self.registry.folders.as_mut() {
+            f.on_hide();
+            f.take_query_back();
+        }
         if let Some(i) = self.registry.issei.as_mut() {
             i.on_hide();
         }
@@ -4100,6 +4137,7 @@ impl PluckApp {
             Action::Menu(node) => self.open_node(ctx, node),
             Action::Browser(op) => self.browser_op(ctx, op),
             Action::Repos(op) => self.repos_op(op),
+            Action::Folders(op) => self.folders_op(ctx, op),
             Action::Passwords(op) => self.passwords_op(ctx, op),
             Action::App(id) => self.start_app(ctx, id),
             Action::Jump(i) => self.jump_to(ctx, i),
@@ -5926,6 +5964,11 @@ impl PluckApp {
         {
             self.status = Some((msg, Instant::now()));
         }
+        // A Folders run view (Unreleased): Ctrl+k stops it, Ctrl+Enter
+        // opens the pull request it made.
+        if source == SourceId::Folders && self.folders_detail_keys(ctx, id, &chord) {
+            return;
+        }
         // Ctrl+k stops a running run view.
         if matches!(source, SourceId::Kludge | SourceId::Http)
             && chord(Key::K)
@@ -6353,6 +6396,10 @@ impl PluckApp {
             self.handle_repo_save_keys(ctx);
             return;
         }
+        if self.mode == Mode::GitText {
+            self.handle_git_text_keys(ctx);
+            return;
+        }
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         // The panel's leader is Control, labelled "Ctrl+" (3.4.1; ⌘ is
         // accepted too on macOS, unlabelled). The letters are mnemonic:
@@ -6586,6 +6633,7 @@ impl PluckApp {
                     || self.issei_chords(ctx, selected, &chord)
                     || self.artifactory_chords(ctx, selected, &chord)
                     || self.repos_chords(ctx, selected, &chord)
+                    || self.folders_chords(ctx, selected, &chord, &shift_chord)
                     || self.text_results_chords(&chord)
                     || self.passwords_chords(ctx, selected, &chord)
                 {
@@ -6916,7 +6964,7 @@ impl PluckApp {
                         self.status = Some((msg, Instant::now()));
                     }
                 }
-                Mode::RepoSave => {}
+                Mode::RepoSave | Mode::GitText => {}
                 Mode::WorkspaceName => {
                     let typed = self.query.clone();
                     match self
@@ -7408,6 +7456,14 @@ impl PluckApp {
                     .map(|r| r.save_keys())
                     .unwrap_or_default();
             }
+            Mode::GitText => {
+                return self
+                    .registry
+                    .folders
+                    .as_ref()
+                    .map(|f| f.text_keys())
+                    .unwrap_or_default();
+            }
             Mode::KeyValue => {
                 let secret = self.editor().and_then(|e| e.edit_secret()) == Some(true);
                 let mut v = vec![
@@ -7559,6 +7615,18 @@ impl PluckApp {
                     .repos
                     .as_ref()
                     .map(|r| r.keys(&path, self.rows().get(self.selected)))
+                    .unwrap_or_default()
+            }
+            Some(SourceId::Folders) => {
+                let path = self
+                    .view
+                    .trail()
+                    .map(|t| t.path.clone())
+                    .unwrap_or_default();
+                self.registry
+                    .folders
+                    .as_ref()
+                    .map(|f| f.keys(&path, self.rows().get(self.selected)))
                     .unwrap_or_default()
             }
             Some(id @ (SourceId::Kludge | SourceId::Http)) => {
@@ -8750,6 +8818,7 @@ mod tests {
             artifactory: None,
             browser: None,
             repos: None,
+            folders: None,
             apps: None,
             keys: None,
             passwords: None,
@@ -12367,6 +12436,8 @@ mod tests {
         ));
         // 3.51.0: Keys, no product found (nothing runs).
         reg.keys = Some(crate::sources::KeysSource::offline());
+        // Unreleased: Folders, Ply listing no tab (no git runs).
+        reg.folders = Some(crate::sources::folders::tests::offline());
         (reg, cli, start)
     }
 
@@ -13546,6 +13617,7 @@ mod tests {
             g(&reg, GroupId::Code),
             [
                 "Repos",
+                "Folders",
                 "Search code",
                 "Ask",
                 "Knowledge notes",
@@ -13573,7 +13645,8 @@ mod tests {
         assert_eq!(root, ["Clipboard", "Notes", "Run", "System"]);
         assert!(!root.contains(&"Code".to_string()), "no Kludge: no Code");
         // The hotkey's group sizes from detection too.
-        assert_eq!(root::group_len_on_show(|_| true, GroupId::Code), 5);
+        // Unreleased: Folders is a sixth.
+        assert_eq!(root::group_len_on_show(|_| true, GroupId::Code), 6);
     }
 
     #[test]
@@ -13666,6 +13739,13 @@ mod tests {
         );
         assert_eq!(menu("issei"), ["Projects · issei"]);
         assert_eq!(menu("tatami"), ["Windows · tatami"]);
+        // Unreleased: Folders by its git words.
+        assert_eq!(menu("stash"), ["Folders · stash"]);
+        assert!(
+            menu("git").iter().any(|m| m == "Folders · git"),
+            "{:?}",
+            menu("git")
+        );
         assert_eq!(menu("ermine"), ["Browser · ermine"]);
         assert_eq!(menu("aws"), ["Cloud · aws"]);
         assert_eq!(menu("artifactory"), ["Artifacts · artifactory"]);
@@ -15873,6 +15953,14 @@ mod tests {
                 }),
             ),
             ("Repos (the git view)", open(SourceId::Repos)),
+            ("Folders", open(SourceId::Folders)),
+            (
+                "Folders, typing a commit message",
+                Box::new(|a| {
+                    a.enter_view(View::open(SourceId::Folders, 0, false));
+                    a.mode = Mode::GitText;
+                }),
+            ),
             (
                 "Repos, typed",
                 Box::new(|a| {
