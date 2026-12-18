@@ -2803,10 +2803,9 @@ name = "kludge-scenario"
 version = "8.20.1"
 dependencies = [
  "kludge-storage",
+ "klug-scenario",
  "libc",
- "portable-pty",
  "serde_json",
- "vt100",
 ]
 
 [[package]]
@@ -3033,6 +3032,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "klug-scenario"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "portable-pty",
+ "vt100",
 ]
 
 [[package]]

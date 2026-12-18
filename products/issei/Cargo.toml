@@ -99,6 +99,12 @@ tempfile = "3"
 ring = "0.17"
 assert_cmd = "2"
 predicates = "3"
+# The end-to-end scenarios (`tests/scenarios/`, docs/TESTING.md): the
+# debug-built issei in a pty read through a vt100 screen, a scratch
+# home, no process left. klugutils' shared dev-only harness (Kludge and
+# Ply use it too); its packages (portable-pty, vt100) are in Cargo.lock
+# but no install build compiles or fetches them.
+klug-scenario = { path = "../../shared/klug-scenario" }
 
 [profile.release]
 codegen-units = 1

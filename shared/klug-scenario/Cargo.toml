@@ -1,0 +1,22 @@
+[package]
+name = "klug-scenario"
+version = "0.1.0"
+description = "Dev-only end-to-end scenario harness for klugutils' terminal products: a program in a pty read through a vt100 screen, a scratch home with an env allowlist, leftover-process detection"
+license = "MIT"
+publish = false
+edition = "2024"
+
+# A dev-dependency only: no product's binary links it, and an install
+# (`cargo build --release --locked`) never compiles or downloads it. Its
+# packages are in each user's Cargo.lock all the same (Cargo locks
+# dev-dependencies too), so a product that adds it commits the lock.
+# The versions are Kludge's (portable-pty 0.9.0, vt100 0.16.2), so its
+# lock did not move; Ply and Issei gained these packages, for tests only.
+[dependencies]
+portable-pty = "0.9.0"
+vt100 = "0.16.2"
+libc = "0.2.186"
+
+# Its own workspace: klugutils has no root Cargo workspace (each product keeps
+# its own), and this crate builds and tests standalone.
+[workspace]

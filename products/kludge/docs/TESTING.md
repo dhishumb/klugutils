@@ -66,12 +66,17 @@ server, Keychain or the network, and opens no window.
 
 Each scenario starts its own server and stops it when it ends (`kludge
 server stop`, then SIGKILL after 15 s). Any process still naming the
-home (a fake Issei, a client) is killed and fails the scenario
+home (a fake Issei, a client) is killed, with every process under it and
+every group it leads, and fails the scenario
 (`Scratch::finish`), so a leak is a test failure, not a stray process.
 
 ## The harness (`crates/kludge-scenario`)
 
-A dev-only crate: kludge-core's dev-dependency, never in the binary.
+A dev-only crate: kludge-core's dev-dependency, never in the binary. The
+generic half - `Term`, `keys`, the scratch folder with its env
+allowlist and leftover check, process lookups - lives in klugutils'
+`shared/klug-scenario`, shared with Issei and Ply; `kludge-scenario`
+re-exports it and adds Kludge's own: the config, the server, the fakes.
 
 - **`Scratch`** (`scratch.rs`): the home. `new(bin, name)`, `path`,
   `write`, `install(name, script)` (an executable on the child's `PATH`),
@@ -90,7 +95,7 @@ A dev-only crate: kludge-core's dev-dependency, never in the binary.
   device questions the way a terminal does; off, it is a pane that
   answers nothing.
 - **`keys`**: `ESC`, `ENTER`, `TAB`, `BACKSPACE`, `SPACE`, arrows, `F1`,
-  `F3`, `F4`, `F5`, `F9`, `ctrl(c)`.
+  `F2`, `F3`, `F4`, `F5`, `F9`, `HOME`, `END`, `PGUP`, `PGDN`, `ctrl(c)`.
 - **`fakes`**: `issei_script(events)` (a fake `issei` that writes a
   scripted launch to `--events` and stops on SIGTERM) and `FakeDap` (a
   debug adapter over TCP that answers every request, sends `output`

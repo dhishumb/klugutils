@@ -1,7 +1,8 @@
 //! A terminal for a program under test: a pty of a given size, the
 //! program's output through a `vt100` emulator into a screen grid, keys
 //! written to it, the pty resized, the tty's modes read back. Knows
-//! nothing about Kludge - any terminal program can be driven with it.
+//! nothing about any one product - any terminal program can be driven
+//! with it.
 
 use std::io::{Read, Write};
 use std::path::Path;

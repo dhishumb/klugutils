@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The scenario harness's generic half is shared with Issei and Ply.** The pseudo-terminal and screen (`Term`), the keys, the scratch home with its environment allowlist and the leftover-process check moved from `crates/kludge-scenario` to klugutils' `shared/klug-scenario`; `kludge-scenario` keeps the config, the server and the fakes and re-exports the rest, so the scenarios read as before. A leftover is now killed with every process under it and every process group it leads. Tests only: nothing in the `kludge` binary changed.
+
 ## [8.20.1] — 2026-12-18
 
 ### Fixed

@@ -7,6 +7,9 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+### Added
+- **A scenario suite runs the real `issei` as you do.** `cargo test --test scenarios` (part of `cargo test` and `scripts/check.sh`) starts the debug build in a scratch home over a work-shaped project: two Python apps in their own folders with uv-style venvs, a `.env` with secrets, a gitops folder with `dit`, `xq1` and `prod`, onboarded through the CLI. Nothing reaches your store, Keychain, projects, kludge or the network, and nothing opens a window. 18 scenarios: a launch brings every app up, and SIGTERM, Ctrl-C at a terminal and its parent's death each stop every app's process group and put each `.env` back; `issei restore` undoes a launch that was killed; an app that fails is named last and stops the rest, and one that dies later does too; a task that keeps running is taken as a service; a launch with stdout on `/dev/null` keeps running; a secret is never in `ps`, issei's own output or the events (the app's own printed lines are carried as they are, as docs/security.md says), never drawn by the TUI, and masked in a failed start's lines; onboarding and reading write nothing into the project, and a debug launch leaves only `.vscode/launch.json`; `issei env diff` names each value's source; the TUI at 80x24, at 40 columns (F2 pages the status bar), wide and resized; `?` opens on the place it was pressed; quitting with apps running stops them and gives the terminal back. Each one that protects a reported fix fails on a build with that fix taken out. About 5 s; `docs/TESTING.md` says how to run one and add one. From now on every bug you report gets a scenario that fails before its fix. Tests only: nothing in the `issei` binary changed.
+
 ## [7.3.0] — 2026-12-14
 
 ### Changed

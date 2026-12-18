@@ -257,3 +257,7 @@ never add a bare name that could match a module or a fixture.
   repo (the plan file, `launch.json`, branches) works on a temp copy of
   a fixture, never the fixture itself: a story repo's root is its
   project's root, whatever `StoryRepo::root` was passed in.
+- **Every user-reported bug gets a scenario** (`tests/scenarios/`,
+  `docs/TESTING.md`: the real debug `issei` over a work-shaped project
+  in a scratch home) that fails on the build before the fix and passes
+  after, in the same change; quote the before-failure in the report.
