@@ -46,10 +46,12 @@ fn peer_uid(_stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
     None
 }
 
-/// Persist every session and drop the socket before exiting.
+/// Persist every session, hang up the panes' jobs and drop the socket
+/// before exiting.
 async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     tracing::info!("plyd: shutting down, saving every session");
     mux.lock().await.persist_all().await;
+    mux::hang_up_jobs(mux).await;
     let _ = fs::remove_file(sock);
 }
 

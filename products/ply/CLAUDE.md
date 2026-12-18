@@ -134,6 +134,11 @@ reuses `target/release` from a build you already did (say, for tests).
 - A test for a fix must fail without the fix. Sabotage the fix once and
   watch it go red before you trust the green.
 - Wait on conditions (`wait_layout`, an `until` loop), not on sleeps.
+- Every bug the user reports gets an end-to-end scenario
+  (`crates/ply-daemon/tests/scenarios/`: the real `plyd` and `ply`, a
+  stand-in window) that fails before the fix, in the same change.
+  `docs/TESTING.md` says how; a scenario never opens a window
+  (`--no-window`) and fails on any process plyd leaves behind.
 
 ## Commits and docs
 

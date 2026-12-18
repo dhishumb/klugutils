@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.29.1] — 2026-12-18
+
+### Fixed
+
+- **`ply daemon stop` and a restart no longer leave `ply run --keep` panes running.** When plyd stopped (`ply daemon stop --force`, `restart now`, SIGTERM), a pane's program got the hangup only if it was the pane's own process: macOS hangs up just that process when a terminal closes. `ply run --keep` runs its command under a small wrapper (`ply __keep`) that catches the hangup to say "press any key", and runs the command as a job of its own, so neither was told: both kept running with no pane, and a launcher's server or watcher went on past every restart. plyd now hangs up each pane's foreground job too as it stops, after the save, as closing a pane always has.
+
+### Added
+
+- **An end-to-end scenario suite for plyd and the `ply` commands** (`crates/ply-daemon/tests/scenarios/`, `docs/TESTING.md`). Fourteen scenarios run the real debug `plyd` and `ply` in a scratch folder, the way Pluck and a window use them: `ply run` (tab, split, `--at`, `--keep`, `--new`, `--cwd`, `--title`, `--tab-title`, `--json`) and what `ply ls --json` then says, `close-pane`, `focus-pane`, a run's tab going back to where the window was, a pane started before any window taking the window's size (the program's own `stty size`, after attach, a resize and a split), which notices a window is sent and which are held back, `ply daemon stop` leaving no process, and a hot-swap keeping what `ply ls` lists. A stand-in window takes the window's side over the socket; nothing opens a window or reaches the desktop, the Keychain or your own Ply, and a process plyd leaves behind fails the scenario. Part of `cargo test`, about 4 seconds. From now on every bug you report gets a scenario that fails before its fix.
+
 ## [3.29.0] — 2026-12-16
 
 ### Added

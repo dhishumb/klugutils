@@ -35,6 +35,11 @@ getrandom = "0.4.3"
 tokio = { workspace = true }
 ply-protocol = { workspace = true }
 tempfile = "3"
+# The end-to-end scenarios (`tests/scenarios/`, docs/TESTING.md): the real
+# plyd and ply in a scratch folder. Dev-only: never in a binary, never
+# compiled by an install (`cargo build --release`).
+klug-scenario = { path = "../../../../shared/klug-scenario" }
+serde_json = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"

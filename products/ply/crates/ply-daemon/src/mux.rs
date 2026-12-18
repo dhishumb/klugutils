@@ -920,6 +920,18 @@ impl Pane {
             });
     }
 
+    /// SIGHUP to the terminal's foreground job when it is a process group
+    /// other than the pane's own process, as `kill` sends it; for plyd's
+    /// clean stop (`hang_up_jobs`).
+    pub fn hang_up_job(&self) {
+        let Some(own) = self.child_pid() else {
+            return;
+        };
+        if let Some(g) = self.foreground_pgrp().filter(|&g| g != own) {
+            unsafe { libc::killpg(g, libc::SIGHUP) };
+        }
+    }
+
     /// The pane's own process (the shell, or the command `ply run`
     /// started), while it is running.
     fn child_pid(&self) -> Option<libc::pid_t> {
@@ -4067,6 +4079,24 @@ pub async fn live_panes(mux: &Arc<Mutex<Mux>>) -> Vec<(String, usize)> {
         }
     }
     out
+}
+
+/// At a clean stop, after the save: hang up every pane's foreground job
+/// that runs in a group of its own (`Pane::hang_up_job`). The pane's own
+/// process is hung up by the system when plyd exits and its pty closes,
+/// but only that process; a job it started is told only when it exits.
+/// `ply __keep` (what `ply run --keep` runs) catches the hangup and waits
+/// for its command, which it runs as the terminal's foreground job, so
+/// both outlived `ply daemon stop --force` and every restart. Signalled
+/// after the save: a pane that ends now must not change what was saved.
+pub async fn hang_up_jobs(mux: &Arc<Mutex<Mux>>) {
+    let sessions = mux.lock().await.snapshot_handles();
+    for (_, sess) in sessions {
+        let s = sess.lock().await;
+        for p in s.panes.values() {
+            p.hang_up_job();
+        }
+    }
 }
 
 /// Put back the saved layout of every session adopted while the state was

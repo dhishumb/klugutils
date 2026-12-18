@@ -2086,6 +2086,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "klug-scenario"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "portable-pty",
+ "vt100",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2925,7 +2934,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "ply-ai"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2944,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "ply-config"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "klug-paths",
  "serde",
@@ -2957,11 +2966,11 @@ dependencies = [
 
 [[package]]
 name = "ply-core"
-version = "3.29.0"
+version = "3.29.1"
 
 [[package]]
 name = "ply-daemon"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "age",
  "anyhow",
@@ -2969,6 +2978,7 @@ dependencies = [
  "getrandom 0.4.3",
  "keyring",
  "klug-paths",
+ "klug-scenario",
  "libc",
  "ply-config",
  "ply-mux",
@@ -2980,6 +2990,7 @@ dependencies = [
  "rusqlite",
  "security-framework",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -2990,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "ply-finder"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "grep",
  "ignore",
@@ -2999,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "ply-gui"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "age",
  "anyhow",
@@ -3030,7 +3041,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ttf-parser 0.20.0",
- "vte",
+ "vte 0.13.1",
  "wgpu",
  "winit",
  "x11-dl",
@@ -3039,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "ply-mux"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "ply-protocol",
  "serde",
@@ -3047,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "ply-palette"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "ply-protocol",
  "thiserror 2.0.21",
@@ -3055,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "ply-protocol"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "postcard",
  "serde",
@@ -3065,12 +3076,12 @@ dependencies = [
 
 [[package]]
 name = "ply-term"
-version = "3.29.0"
+version = "3.29.1"
 dependencies = [
  "bitflags 2.13.2",
  "tracing",
  "unicode-width 0.2.3",
- "vte",
+ "vte 0.13.1",
 ]
 
 [[package]]
@@ -4764,6 +4775,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vt100"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
+dependencies = [
+ "itoa",
+ "unicode-width 0.2.3",
+ "vte 0.15.0",
+]
+
+[[package]]
 name = "vte"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4772,6 +4794,16 @@ dependencies = [
  "arrayvec",
  "utf8parse",
  "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]

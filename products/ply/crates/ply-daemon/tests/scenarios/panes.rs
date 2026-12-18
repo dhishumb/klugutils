@@ -1,0 +1,192 @@
+//! A pane `ply run` started, through its life: focused again, closed,
+//! its program ending with and without `--keep`.
+
+use crate::common::*;
+use crate::window::Window;
+
+/// `ply close-pane` closes a pane the way closing a terminal does: SIGHUP
+/// to its foreground job as well as its own process (2.7.0), so a program
+/// that tidies up on hangup gets to, even under `ply run --keep`'s
+/// wrapper, which makes it a job of its own. `--session` and `--title`
+/// that don't match refuse and signal nothing.
+#[test]
+fn close_pane_hangs_up_the_job_and_checks_what_it_closes() {
+    let p = Ply::started("close_pane");
+    let tidy = p.script(
+        "tidy",
+        "trap 'echo tidied > \"$1\"; exit 0' HUP\necho > \"$1.ready\"\nwhile :; do sleep 1; done\n",
+    );
+    let done = p.arg("tidied");
+    let id = p.run(
+        "c",
+        &["--new", "--keep", "--title", "tidy"],
+        &[&tidy, &done],
+    );
+    let id = id.to_string();
+    wait_for("the program's trap set", REACT, || {
+        p.path("tidied.ready").exists()
+    });
+
+    let e = p.refused(&["close-pane", &id, "--session", "other"]);
+    assert!(
+        e.contains(&format!("pane {id} is in session c, not other")),
+        "{e}"
+    );
+    let e = p.refused(&["close-pane", &id, "--title", "web"]);
+    assert!(e.contains("is named \"tidy\", not \"web\""), "{e}");
+    let e = p.refused(&["close-pane", "999"]);
+    assert!(e.contains("no such pane: 999"), "{e}");
+    assert!(
+        !p.path("tidied").exists(),
+        "a refused close signalled the pane"
+    );
+
+    p.ok(&["close-pane", &id, "--session", "c", "--title", "tidy"]);
+    // Within the 5 s grace before SIGKILL: the hangup itself did it.
+    wait_for("the program tidied up on SIGHUP", secs(4), || {
+        p.read("tidied").contains("tidied")
+    });
+    wait_for("the pane gone", REACT, || {
+        pane(&p.ls(), id.parse().unwrap()).is_none()
+    });
+    p.finish();
+}
+
+/// `ply focus-pane` takes the window on the pane's session to it: the
+/// pane's tab active, the pane focused, the window raised; `--json` says
+/// where. A label that doesn't match changes nothing.
+#[test]
+fn focus_pane_takes_the_window_back_to_a_running_pane() {
+    let p = Ply::started("focus_pane");
+    let waiter = p.waiter();
+    let go = p.arg("go");
+    let first = p.run("f", &["--new", "--title", "first"], &[&waiter, &go]);
+    let second = p.run("f", &[], &[&waiter, &go]);
+    let w = Window::attach(&p, "f", 100, 30);
+    w.wait("the window on the second tab", REACT, |h| {
+        (h.front() == Some((1, second))).then_some(())
+    });
+    let raised = w.heard(|h| h.raised);
+
+    let e = p.refused(&[
+        "focus-pane",
+        &first.to_string(),
+        "--no-window",
+        "--title",
+        "web",
+    ]);
+    assert!(e.contains("is named \"first\", not \"web\""), "{e}");
+    let v = p.json(&[
+        "focus-pane",
+        &first.to_string(),
+        "--no-window",
+        "--session",
+        "f",
+        "--json",
+    ]);
+    assert_eq!(
+        v,
+        serde_json::json!({"session": "f", "pane": first, "tab": 0})
+    );
+    w.wait("the window on the first tab", REACT, |h| {
+        (h.front() == Some((0, first))).then_some(())
+    });
+    w.wait("the window raised", REACT, |h| {
+        (h.raised > raised).then_some(())
+    });
+    drop(w);
+    p.touch("go");
+    p.finish();
+}
+
+/// The tab a `ply run` opened goes back to the tab the window was on when
+/// it closes (3.29.0), not to the one that slides into its place: a
+/// window on tab 0 of 3 is taken to the run's tab 3, and is on tab 0
+/// again when the command ends. While it is focused, its session's
+/// `focused_at` in `ply ls --json` is set (0 before any focus).
+#[test]
+fn a_run_tab_that_ends_goes_back_to_the_tab_the_window_was_on() {
+    let p = Ply::started("go_back");
+    let waiter = p.waiter();
+    let never = p.arg("never");
+    let a = p.run("work", &["--new"], &[&waiter, &never]);
+    p.run("work", &[], &[&waiter, &never]);
+    let c = p.run("work", &[], &[&waiter, &never]);
+    let w = Window::attach(&p, "work", 100, 30);
+    w.wait("on the last tab", REACT, |h| {
+        (h.front() == Some((2, c))).then_some(())
+    });
+    assert_eq!(session(&p.ls(), "work").unwrap()["focused_at"], 0);
+    w.focus(true);
+    let at = session(&p.ls(), "work").unwrap()["focused_at"]
+        .as_u64()
+        .unwrap();
+    assert!(at > 0, "focused_at still 0 with the window focused");
+
+    p.ok(&["focus-pane", &a.to_string(), "--no-window"]);
+    w.wait("on tab 0", REACT, |h| {
+        (h.front() == Some((0, a))).then_some(())
+    });
+
+    let run = p.run("work", &[], &[&waiter, &p.arg("go")]);
+    w.wait("on the run's tab", REACT, |h| {
+        (h.front() == Some((3, run))).then_some(())
+    });
+    p.touch("go");
+    w.wait("back on tab 0, not tab 2", REACT, |h| {
+        (h.tabs().len() == 3 && h.front().is_some_and(|f| f.1 != run)).then_some(())
+    });
+    assert_eq!(
+        w.heard(|h| h.front()),
+        Some((0, a)),
+        "the window went elsewhere"
+    );
+    drop(w);
+    p.finish();
+}
+
+/// `ply run --keep` holds the pane after the command exits, on its last
+/// output and a `[... exited N — press any key to close]` line, and a key
+/// closes it.
+#[test]
+fn keep_holds_the_pane_until_a_key() {
+    let p = Ply::started("keep");
+    let id = p.run(
+        "k",
+        &["--new", "--keep"],
+        &["/bin/sh", "-c", "printf 'PLY%s\\n' OUT; exit 3"],
+    );
+    let w = Window::attach(&p, "k", 100, 30);
+    w.wait_text(id, "PLYOUT");
+    w.wait_text(id, "[sh exited 3 — press any key to close]");
+    assert!(pane(&p.ls(), id).is_some(), "the pane went without a key");
+    p.ok(&["send", "-n", "k", "x"]);
+    w.wait("the session ended", REACT, |h| {
+        h.deleted.contains(&"k".to_string()).then_some(())
+    });
+    drop(w);
+    p.finish();
+}
+
+/// A session's only command ending ends the session (3.16.1): the window
+/// on it is told (`SessionDeleted`, it closes) and `ply ls --json` no
+/// longer lists it as running. Before, plyd kept the dead pane: the
+/// window stayed open on nothing and `ply ls` listed the session.
+#[test]
+fn a_sessions_last_command_ending_ends_the_session() {
+    let p = Ply::started("session_end");
+    let waiter = p.waiter();
+    p.run("gone", &["--new"], &[&waiter, &p.arg("go"), "4"]);
+    let w = Window::attach(&p, "gone", 100, 30);
+    p.touch("go");
+    w.wait("the session ended", REACT, |h| {
+        h.deleted.contains(&"gone".to_string()).then_some(())
+    });
+    let ls = p.ls();
+    assert!(
+        session(&ls, "gone").is_none_or(|s| s["live"] == false),
+        "still running: {ls}"
+    );
+    drop(w);
+    p.finish();
+}
