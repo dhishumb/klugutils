@@ -143,3 +143,6 @@ age = { version = "0.11.5", default-features = false }
 # 7.1: the upgrade verbs' tests write a plaintext (6.x-shaped) store;
 # kludge-storage's rusqlite already (features unify, no new package).
 rusqlite = "0.41"
+# 8.20.1: the end-to-end scenarios (`tests/scenarios/`): this binary in a
+# pty with a scratch home. portable-pty / vt100 / libc, all in the tree.
+kludge-scenario = { path = "../kludge-scenario" }

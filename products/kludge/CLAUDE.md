@@ -142,6 +142,7 @@ kludge-profiles/         # the pure profile model: EnvProfile (http + env parts)
 kludge-ipc/              # server<->client wire protocol + WireBackend (cell-diff streaming)
 kludge-storage/          # KvStore + VectorStore + TextSearch traits, SqliteStore (sqlite-vec, FTS5), the key, the recovery blob
 kludge-log/              # log lines: the stamp, the writers' lock, the one-hour retention trim (std only)
+kludge-scenario/         # dev-only: the scenario harness (a pty + vt100 screen, scratch homes, a fake Issei / debug adapter); docs/TESTING.md
 vendor/sqlite-vec/       # sqlite-vec 0.1.10-alpha.4 (MIT), vendored: the published package misses two C files
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
 kludge-lsp/              # async-lsp wrapper, server actor, lang registry
@@ -858,6 +859,9 @@ them, generalised. Check these before claiming daemon code works.
   no text must not copy the document (kludge-buffer `seen_lines`).
   Measure with `scroll_perf_tests` (kludge-core) before claiming a
   scroll is fast.
+- **Every user-reported bug gets a scenario** (`crates/kludge-core/tests/scenarios/`,
+  `docs/TESTING.md`) that fails on the build before the fix and passes
+  after, in the same change; quote the before-failure in the report.
 - **Test multi-client behaviour with two live clients.** Every finding
   above is invisible from one terminal. Drive a second `kludge` under
   `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x

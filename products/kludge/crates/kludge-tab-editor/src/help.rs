@@ -104,7 +104,11 @@ pub(crate) const NORMAL: HelpTable = HelpTable {
             "search files / text",
             "The workspace search modal: Files (fuzzy path) / Text (grep)",
         ),
-        ("<leader> e", "explorer", "Show / hide the file explorer sidebar (it gets the keys)"),
+        (
+            "<leader> e",
+            "explorer",
+            "Show / hide the file explorer sidebar (it gets the keys): the project's tree, open down to the file you are in, the cursor on it",
+        ),
         (
             ":",
             "command line",
@@ -366,7 +370,7 @@ pub(crate) const BUFFERS: HelpTable = HelpTable {
         (
             ":Lex [path]",
             "explorer",
-            "Show / hide the explorer sidebar; with <path>, rooted there",
+            "Show / hide the explorer sidebar; with <path>, rooted there (the file you are in revealed when it is under it)",
         ),
         (
             "<leader> r m",
@@ -1091,7 +1095,7 @@ pub(crate) const EXPLORER: HelpTable = HelpTable {
         (
             "h",
             "collapse",
-            "Collapse the directory, or go to its parent",
+            "Collapse the directory, or go to its parent (from a revealed file, up to the top of the tree)",
         ),
         (
             "a",

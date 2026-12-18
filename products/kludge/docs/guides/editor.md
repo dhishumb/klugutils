@@ -346,8 +346,23 @@ search covers the wrong directory.
 
 ## The file explorer sidebar
 
-`<leader> e` shows or hides the tree and gives it the keys. `j` and `k`
-move, `l` or `Enter` opens a file or expands a directory, `h` collapses.
+`<leader> e` shows or hides the tree and gives it the keys. The tree is
+the project's, opened down to the file you are in, with the cursor on
+that file; `h` walks back up towards the top. Which folder is the top:
+
+- the folder you started kludge in, when the file is under it and that
+  folder is inside the file's project (start in a subfolder of a big
+  repo and the tree stays in that subfolder);
+- otherwise the file's project - the nearest folder above it holding
+  `.git`, `.kludge`, `.hg` or `.svn`, never above your home folder (start
+  in a folder holding many repos, or in your home folder, and the tree
+  is the file's repo);
+- otherwise the file's own folder.
+
+In a debug set the app's root comes first. With no file open the tree
+starts at the folder you started kludge in.
+
+`j` and `k` move, `l` or `Enter` opens a file or expands a directory, `h` collapses.
 `a` creates a file (a trailing `/` makes a directory), `r` renames
 (open buffers follow), `d` deletes (`y` confirms, any other key cancels;
 to the trash when `trash` is on `PATH`), `y` copies the path, `.` toggles

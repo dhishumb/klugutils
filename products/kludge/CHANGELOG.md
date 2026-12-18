@@ -6,6 +6,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.20.1] — 2026-12-18
+
+### Fixed
+
+- **`<leader> e` opens the project's tree with the file you are in shown, not that file's folder.** Open a file a few folders down and press `<leader> e`: the tree starts at the project, the folders down to the file are open, and the cursor is on the file; `h` walks back up. Before, the tree started at the file's own folder and `h` could not leave it. The top of the tree is the folder you started kludge in when the file is under it and that folder is inside the file's project (start in a subfolder of a big repo and the tree stays there); otherwise the file's project (the nearest folder holding `.git`, `.kludge`, `.hg` or `.svn`, never above your home folder); otherwise the file's folder. In a debug set the app's root comes first; with no file open it is the folder you started in, as before. The same holds where else a tree is made: opening a file outside the tree, a restored workspace, the debug column's `<leader> d k` swap and `:Lex <path>`. This was never fixed for `<leader> e`: the project root of 2026-05 covered only a tree already open when another file was opened.
+
+### Added
+
+- **A scenario suite drives the real `kludge` in a terminal.** `cargo test -p kludge-core --test scenarios` (part of `cargo test --workspace`) starts the debug build in a pseudo-terminal with a home, server and socket of its own per scenario - no real config, store, Keychain or network - and reads the screen as a terminal would. 13 scenarios: resizes at 50 ms, 200 ms and 1 s and a later one; keys never echo and the terminal stays raw, with a terminal that answers and one that does not; telemetry never on the status row or a panel; a project debug's column at 150 columns and not at 80, and `<leader> d k`; the explorer's root (a nested file, a start in a subfolder, a file outside any project); and the basics (`:wq` saves and exits 0, `:q` gives the terminal back, help opens and closes, a second terminal sees the same unsaved text, a session outlives its terminal). Each user-reported bug from 8.20.0 and this release fails its scenario on the build before its fix. About 8 s; `docs/TESTING.md` says how to run one and add one.
+
 ## [8.20.0] — 2026-12-16
 
 ### Fixed

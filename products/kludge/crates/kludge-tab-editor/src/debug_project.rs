@@ -1030,12 +1030,10 @@ impl EditorTab {
         }
         let to = if shown { Column::Files } else { Column::Debug };
         if to == Column::Files && self.explorer.is_none() {
-            let root = self
-                .current_project_root
-                .clone()
-                .filter(|r| r.is_dir())
-                .unwrap_or_else(|| self.ctx.cwd_buf());
-            self.explorer = Some(Explorer::new(root));
+            // The tree by the editor's one rule (8.20.1): the app's root
+            // for its file, the file revealed.
+            let file = self.explorer_file();
+            self.explorer = Some(self.explorer_for(file.as_deref()));
         }
         if to == Column::Debug {
             self.explorer_focused = false;

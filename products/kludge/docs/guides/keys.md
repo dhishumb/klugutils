@@ -234,7 +234,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `Tab / S-Tab` - Show the next / previous buffer in this pane (<leader> Tab cycles the panes)
 - `<leader> ,` - Buffer picker: the open buffers, last used first (type to filter, Enter switches)
 - `<leader> f / <leader> /` - The workspace search modal: Files (fuzzy path) / Text (grep)
-- `<leader> e` - Show / hide the file explorer sidebar (it gets the keys)
+- `<leader> e` - Show / hide the file explorer sidebar (it gets the keys): the project's tree, open down to the file you are in, the cursor on it
 - `:` - An ex command: :e <path> opens a file, :vsp splits, :grep searches
 - `ZZ / ZQ` - Write and close the buffer / close it, dropping unsaved edits
 - `<leader> ? / F1 / :help` - This help (a bare ? searches backward in a buffer)
@@ -302,7 +302,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `:qa / :qa!` - Close every buffer (refused while one has unsaved edits) / discard them all. In an edit session this ends it
 - `:open` - Save the file and open it in $EDITOR, closing the buffer here
 - `:where / :pwd` - Show the project root, the marker that chose it (.git, .kludge ...) and the workspace
-- `:Lex [path]` - Show / hide the explorer sidebar; with <path>, rooted there
+- `:Lex [path]` - Show / hide the explorer sidebar; with <path>, rooted there (the file you are in revealed when it is under it)
 - `<leader> r m` - This project's recent files (the last 50, kept with the workspace) in a picker
 ### Editor - splits
 - `:vsp [path] / :sp [path]` - Split the pane left / right (vertical) or top / bottom, with <path> or this buffer in the new pane
@@ -499,7 +499,7 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `j / k / Down / Up` - Cursor down / up the tree
 - `g / G` - First / last row
 - `l / o / Enter` - Open the file in the active pane, or expand the directory
-- `h` - Collapse the directory, or go to its parent
+- `h` - Collapse the directory, or go to its parent (from a revealed file, up to the top of the tree)
 - `a` - New file in the selected directory (a trailing / makes a directory)
 - `r` - Rename the file / directory; open buffers follow it
 - `d` - Delete (asks; to the trash when `trash` is on PATH); its buffers close

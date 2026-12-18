@@ -1811,7 +1811,13 @@ impl EditorTab {
             if !p.is_empty() {
                 let root = PathBuf::from(p);
                 if root.is_dir() {
-                    self.explorer = Some(Explorer::new(root));
+                    // The root asked for; the front file revealed when
+                    // it is under it.
+                    let mut ex = Explorer::new(root);
+                    if let Some(f) = self.explorer_file() {
+                        ex.reveal(&f);
+                    }
+                    self.explorer = Some(ex);
                     self.explorer_focused = true;
                 } else {
                     self.set_status(format!(":Lex - not a directory: {p}"), StatusKind::Error);
@@ -2131,11 +2137,26 @@ impl EditorTab {
             self.active_leaf = active;
         }
         if data.explorer_open {
-            let root = data
-                .explorer_root
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.ctx.cwd_buf());
+            // The one rule's root for the front file (8.20.1), the file
+            // revealed. A saved root that holds that root stays (a `:Lex`
+            // wider than the project); a narrower one - a file's folder
+            // saved before 8.20.1 - gives way.
+            let file = self.explorer_file();
+            let saved = data.explorer_root.map(PathBuf::from).filter(|p| p.is_dir());
+            let root = match file.as_deref() {
+                Some(f) => {
+                    let rule = self.explorer_root_for(Some(f));
+                    saved
+                        .map(|s| canonical_path(&s))
+                        .filter(|s| rule.starts_with(s))
+                        .unwrap_or(rule)
+                }
+                None => saved.unwrap_or_else(|| self.explorer_root_for(None)),
+            };
             let mut ex = Explorer::new(root);
+            if let Some(f) = file.as_deref() {
+                ex.reveal(f);
+            }
             ex.width = data.explorer_width.clamp(EXPLORER_MIN_WIDTH, EXPLORER_MAX_WIDTH);
             self.explorer = Some(ex);
         } else {
@@ -3321,26 +3342,24 @@ impl Tab for EditorTab {
             );
         }
 
-        // Retarget (or auto-open) the explorer sidebar — now ROOTED
-        // AT THE PROJECT, not the file's directory. Lets the user
-        // browse anywhere in the project from this tab.
-        if new_root.is_dir() {
-            match self.explorer.as_mut() {
-                Some(ex) => {
-                    if ex.root != new_root {
-                        let width = ex.width;
-                        let show_hidden = ex.show_hidden;
-                        let mut new_ex = Explorer::new(new_root.clone());
-                        new_ex.width = width;
-                        new_ex.show_hidden = show_hidden;
-                        self.explorer = Some(new_ex);
-                    }
+        // Retarget an open explorer sidebar by the one rule
+        // (`explorer_root_for`: the project, not the file's directory),
+        // the file revealed; a tree already rooted there is left as the
+        // user has it. A closed sidebar stays closed - `<leader> e` roots
+        // it by the same rule.
+        if new_root.is_dir()
+            && let Some(ex) = self.explorer.as_ref()
+        {
+            let root = self.explorer_root_for(Some(path));
+            if ex.root != root {
+                let (width, show_hidden) = (ex.width, ex.show_hidden);
+                let mut new_ex = Explorer::new(root);
+                new_ex.width = width;
+                if show_hidden {
+                    new_ex.toggle_hidden();
                 }
-                None => {
-                    // First file in this workspace — leave the
-                    // sidebar closed; `<leader> e` will root it
-                    // here when toggled.
-                }
+                new_ex.reveal(path);
+                self.explorer = Some(new_ex);
             }
         }
         self.open_or_focus(path.to_path_buf());
@@ -4093,17 +4112,52 @@ impl EditorTab {
             self.explorer = None;
             self.explorer_focused = false;
         } else {
-            // Prefer the active buffer's directory so the explorer
-            // is immediately useful for the file the user is on.
-            // Falls back to cwd if no buffer is open.
-            let root = self
-                .active_buffer()
-                .and_then(|b| b.path.parent().map(Path::to_path_buf))
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| self.ctx.cwd_buf());
-            self.explorer = Some(Explorer::new(root));
+            // The project's tree with the active file revealed (8.20.1;
+            // before, the file's own folder).
+            let file = self.explorer_file();
+            self.explorer = Some(self.explorer_for(file.as_deref()));
             self.explorer_focused = true;
         }
+    }
+
+    /// The active buffer's file, the one a new tree reveals: none for a
+    /// scratch buffer or with no buffer open. Absolute (a relative path
+    /// is the session's, never the server's cwd).
+    fn explorer_file(&self) -> Option<PathBuf> {
+        let b = self.active_buffer().filter(|b| !b.is_scratch())?;
+        Some(if b.path.is_absolute() {
+            b.path.clone()
+        } else {
+            self.ctx.cwd().join(&b.path)
+        })
+    }
+
+    /// The explorer's root for `file` - the one rule every tree the
+    /// editor makes follows (`<leader> e`, `:Lex`, a restored workspace,
+    /// the debug column's swap, a file opened while the tree shows):
+    /// [`explorer_root_rule`], with a debug set's front app root as the
+    /// session's project. No file: that app root, else the session's
+    /// directory.
+    fn explorer_root_for(&self, file: Option<&Path>) -> PathBuf {
+        let set_root = self
+            .debug_set
+            .as_ref()
+            .and_then(|s| s.apps.get(s.front))
+            .map(|a| PathBuf::from(&a.cfg.root))
+            .filter(|r| r.is_dir());
+        match file {
+            Some(f) => explorer_root_rule(f, set_root.as_deref(), self.ctx.cwd()),
+            None => set_root.unwrap_or_else(|| self.ctx.cwd_buf()),
+        }
+    }
+
+    /// A new tree by [`Self::explorer_root_for`], `file` revealed in it.
+    fn explorer_for(&self, file: Option<&Path>) -> Explorer {
+        let mut ex = Explorer::new(self.explorer_root_for(file));
+        if let Some(f) = file {
+            ex.reveal(f);
+        }
+        ex
     }
 
     /// No buffer open: an open explorer has the keys (every path that
@@ -4653,6 +4707,56 @@ fn project_root_for_detail(path: &Path) -> ProjectRootDetail {
     }
 }
 
+/// `p` with symlinks and `..` resolved; a path that does not exist (a
+/// new file) through its parent; else `p` as given.
+fn canonical_path(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => {
+            fs::canonicalize(dir).map_or_else(|_| p.to_path_buf(), |d| d.join(name))
+        }
+        _ => p.to_path_buf(),
+    }
+}
+
+/// The explorer's root for `file` (8.20.1), the first that holds:
+/// 1. `set_root` - a debug set's front app - when the file is under it;
+/// 2. the session's directory `cwd` when the file is under it, it is not
+///    `$HOME` or `/`, and it lies inside the file's project (or the file
+///    has none): `kl` started in the project, or in a folder of it;
+/// 3. the file's project: [`project_root_for_detail`]'s marker root
+///    (`.kludge` / `.git` / `.hg` / `.svn`, stopping at `$HOME`);
+/// 4. the file's folder.
+///
+/// The `$HOME` guard keeps `kl` started in `~` from rooting a project's
+/// file at the whole home directory. Canonical, as the tree's rows are
+/// compared with the revealed file.
+fn explorer_root_rule(file: &Path, set_root: Option<&Path>, cwd: &Path) -> PathBuf {
+    let file = canonical_path(file);
+    if let Some(root) = set_root.map(canonical_path)
+        && file.starts_with(&root)
+    {
+        return root;
+    }
+    let detail = project_root_for_detail(&file);
+    let project = matches!(detail.reason, ProjectRootReason::Marker(_)).then_some(detail.root);
+    let cwd = canonical_path(cwd);
+    let home = dirs::home_dir().map(|h| canonical_path(&h));
+    let cwd_ok = cwd.parent().is_some()
+        && Some(&cwd) != home.as_ref()
+        && file.starts_with(&cwd)
+        && project.as_ref().is_none_or(|p| cwd.starts_with(p));
+    if cwd_ok {
+        return cwd;
+    }
+    if let Some(p) = project {
+        return p;
+    }
+    file.parent().map_or(cwd, Path::to_path_buf)
+}
+
 /// Auto-workspace key for a project root. Uses the full absolute
 /// path as the KV key (stable, collision-free across projects with
 /// the same basename). The display name shown to the user in
@@ -5079,6 +5183,36 @@ impl Explorer {
             self.entries[self.cursor].is_open = true;
         }
         None
+    }
+
+    /// Open each directory from the root down to `file` and put the
+    /// cursor on its row (8.20.1). Only the directories on the path are
+    /// read, so a deep or wide tree costs one `read_dir` per level. A file
+    /// outside the root, or under a hidden name while hidden files are
+    /// off: the cursor on the deepest row of its path shown. True when the
+    /// file's own row has the cursor.
+    fn reveal(&mut self, file: &Path) -> bool {
+        let file = canonical_path(file);
+        let Ok(rel) = file.strip_prefix(canonical_path(&self.root)) else {
+            return false;
+        };
+        let parts: Vec<_> = rel.components().collect();
+        // Rows hold `root.join(name)` as `read_dir` gives them.
+        let mut at = self.root.clone();
+        for (i, part) in parts.iter().enumerate() {
+            at.push(part);
+            let Some(row) = self.entries.iter().position(|e| e.path == at) else {
+                return false;
+            };
+            self.cursor = row;
+            if i + 1 == parts.len() {
+                return true;
+            }
+            if self.entries[row].is_dir && !self.entries[row].is_open {
+                self.activate();
+            }
+        }
+        false
     }
 
     /// `h` — collapse the current dir, or move cursor to its parent.
@@ -8230,6 +8364,10 @@ mod disk_tests;
 #[cfg(test)]
 #[path = "explorer_focus_tests.rs"]
 mod explorer_focus_tests;
+
+#[cfg(test)]
+#[path = "explorer_root_tests.rs"]
+mod explorer_root_tests;
 
 #[cfg(test)]
 mod edit_session_tests;

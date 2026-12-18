@@ -469,9 +469,31 @@ what the tests drive.
 
 ## File explorer sidebar
 
-`<leader> e` (or `:Lex`) toggles a tree-view sidebar on the left
-rooted at the current working directory. `:Lex <path>` roots the
-tree elsewhere.
+`<leader> e` (or `:Lex`) toggles a tree-view sidebar on the left.
+`:Lex <path>` roots the tree elsewhere.
+
+**Its root and the reveal (8.20.1).** Through 8.20.0 `<leader> e`
+rooted the tree at the active file's folder (8d93dd49, 2026-05-12);
+082c6179's project-root explorer covered only `open_path`'s retarget of
+an open tree. Every creation path now goes through
+`EditorTab::explorer_for(file)` = `explorer_root_for(file)` + a new
+`Explorer` + `Explorer::reveal(file)`: `toggle_explorer`,
+`debug_project_flip_column`, `open_path`'s retarget (width and hidden
+kept), `workspace_load` (the saved root when it contains the rule's
+root, else the rule's) and `:Lex <path>` (reveal only). The rule,
+`explorer_root_rule(file, set_root, cwd)` (pure): the debug set's front
+app root when the file is under it; else the session cwd when the file
+is under it, the cwd is not `/` or `$HOME`, and the cwd is inside the
+file's marker project (`project_root_for_detail`) or there is none - a
+cwd above the project (`~/source` holding many repos) gives the
+project; else that project; else the file's folder. No file: the set root, else the cwd.
+`explorer_file` is the active non-scratch buffer, made absolute against
+the cwd. `reveal` walks the file's components from the canonical root,
+`activate`s each closed dir on the way and puts the cursor on the
+deepest row shown (a hidden path stops at its last visible parent) -
+work proportional to the depth, never a walk of the tree. Tests:
+`explorer_root_tests.rs`; scenario `tests/scenarios/explorer.rs`
+(kludge-core).
 
 The keys are `help.rs` `EXPLORER` (and `TREE_NAME` / `TREE_DELETE` for
 its prompts). Resizing is 12..80 columns.
