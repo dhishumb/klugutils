@@ -11,7 +11,8 @@ this page has what goes wrong.
 | `earwig caps` | full or reduced mode, each feature, and the fix for what is missing |
 | `earwig info <pid>` | what the process is and where its stdout and stderr go |
 | `earwig install --status` | each piece of the capture setup and the next step |
-| `earwig proxy --status` | whether a shared proxy runs, and where |
+| `earwig proxy status` | whether the shared proxy runs, where, and whether the shell integration is installed |
+| `earwig install --shell-only --status` | which rc files hold the shell block |
 | the notices | the coloured line in a session's header in the window (the latest notice; hover it for all of them); `notice` events in `earwig stream` |
 
 earwig explains gaps as notices rather than failing: a log source it
@@ -122,6 +123,21 @@ Python is older than 3.8, or it runs with `-I` or `-E` (which ignore
 `PYTHONPATH`). See the
 [user guide](USER_GUIDE.md#programs-earwig-starts-seen-from-inside).
 
+## `earwig caps` says "this build has no interposer"
+
+```console
+no requests in-process  this build has no interposer: no clang was found when it was built
+```
+
+The interposer is a C file that `build.rs` compiles with `clang`. When no
+clang was found at build time, cargo printed a warning and the build went
+ahead without it. Programs earwig starts then show no in-process
+requests; the Python agent, the tap, the access log and full capture are
+unaffected. Install the Xcode command line tools (`xcode-select
+--install`) or point `EARWIG_CLANG` at a clang, and build again.
+`EARWIG_CLANG` is checked again whenever it changes. See
+[DEVELOPER.md](DEVELOPER.md#in-process-helpers).
+
 ## The profile shows V8 and C++ frames for Node
 
 The inspector is not open. Start node with `--inspect`, or run it with
@@ -168,31 +184,79 @@ dialog. Attaching never decrypts.
   CLI has no flag for extra upstream roots; the SDK has
   `ProxyOptions::extra_roots`.
 
-## `earwig-proxy on` does nothing
+## The toggle is on but my terminal has no proxy
 
-Check in order:
+The toggle only reaches shells that have earwig's integration. Check in
+order:
 
-1. `earwig proxy --status`. A shell follows a **running** shared proxy.
-   If none runs, `earwig-proxy on` says so ("No earwig proxy is
-   running") and the shell picks the proxy up at the first prompt after
-   one starts.
-2. `earwig-proxy status` in that shell.
-3. `type earwig-proxy`. If it is not found, the `eval "$(earwig
-   shell-init zsh)"` line is missing from your rc file or the shell is
-   older than the line.
-4. The command was started before the proxy, or from another shell, or
-   from the Finder or Dock. Only commands started from an opted-in shell
-   after the proxy is up are affected.
+1. `earwig proxy status`. It says whether a proxy runs and whether the
+   shell integration is installed. If it says "not installed", run
+   `earwig install --shell-only` (no sudo), or press **Install shell
+   integration** in the window's panel.
+2. The terminal was opened before the install. It does not have the
+   block yet: run `exec zsh` in it, or open a new terminal.
+3. `echo $EARWIG_PROXY_ACTIVE`. It is `1` while the shell follows. The
+   shell follows at its next prompt, not in the middle of a command.
+   Press Enter.
+4. The command is not started from a hooked shell. A program that was
+   already running, an app opened from the Finder or Dock, or a launcher
+   that ignores your shell does not get the variables.
+5. `ZDOTDIR` points somewhere else. The block goes to
+   `${ZDOTDIR:-$HOME}/.zshrc`. If `ZDOTDIR` was different when you
+   installed, `earwig install --shell-only --status` shows which file has
+   the block; run the install again in a shell where `ZDOTDIR` is what
+   your terminals use.
+6. `earwig-proxy status` in that shell. `earwig-proxy off` opts one shell
+   out; `earwig-proxy on` brings it back.
+7. The shell is fish. It is not supported.
 
-fish is not supported.
+If the state file is left over from a crash, nothing is set: the shell
+checks that the owner pid is alive and that the port answers. Turn the
+toggle on again.
 
-## `earwig proxy` says one is already running
+## `earwig proxy off` says it asked, but it has not stopped yet
 
-Only one shared proxy runs per user. `earwig proxy --status` says who
-owns it. `earwig proxy --stop` stops one started by `earwig proxy`; one
-the window runs is turned off with the "HTTPS proxy for my shells"
-checkbox. A state file left by a crash is ignored and replaced by the
-next start.
+```console
+earwig: asked the shared proxy on 127.0.0.1:50321 (pid 4711, window) to stop; it has not yet
+```
+
+`off` does not signal anything. It writes a stop request file,
+`shared-proxy.stop`, next to the state file, and the running proxy
+checks for it every 200 ms. If the proxy has not acted after 5 s:
+
+- It is busy or stuck, or it is an older earwig that does not read the
+  file. If it is an `earwig proxy` command, `off` has already tried
+  SIGTERM. Stop it yourself with Ctrl-C in its terminal.
+- If the window runs it, untick **HTTPS proxy for my shells** there, or
+  quit the window.
+- Then run `earwig proxy status`. If it says off, a stale state file was
+  the only thing left and it has been cleaned up.
+
+## `earwig install` says the markers are broken
+
+The rc file has `# >>> earwig shell integration >>>` without its
+`# <<< earwig shell integration <<<` line, or the reverse, or a second
+begin line. earwig will not guess which lines are yours, so it changes
+nothing and reports the file. Open it, delete the leftover marker lines
+and anything between them that earwig added, and run `earwig install
+--shell-only` again.
+
+## My `.zshrc` is a symlink
+
+earwig edits the file the link points to and leaves the link in place.
+That is the intended behaviour for a dotfiles repository, so the change
+shows up in its working tree. If the link is dangling, `earwig install
+--shell-only` reports an error and creates nothing; create the target
+file first.
+
+## `earwig proxy on` says it is already on
+
+Only one shared proxy runs per user. `earwig proxy status` says who owns
+it: the window, an `earwig proxy` command or the background proxy that
+`earwig proxy on` started. `earwig proxy off` turns off whichever it is.
+A state file left by a crash is ignored and replaced by the next start. If
+`proxy on` fails to start the proxy, read `shared-proxy.log` in the state
+directory (`~/Library/Application Support/earwig`, or `$EARWIG_STATE_DIR`).
 
 ## The tap shows nothing
 
@@ -245,6 +309,21 @@ Capture joined the connection after it started, so the HPACK compression
 state is unknown. earwig counts the fields it cannot decode rather than
 guessing, until the connection resets its table. Start the capture before
 the connection opens to avoid it.
+
+## A column is missing from a table
+
+In a narrow window low-priority columns hide to fit (byte counts, service,
+protocol; never Request and Status, or Operation and Status in AWS). The
+toolbar says **Columns (N hidden)**. Open it to see the hidden ones,
+listed as "<Title> (hidden to fit)", and turn any back on; the table then
+scrolls sideways. Widening the window brings them back by itself. The
+Traffic **Summary** column is also hidden until some row has a summary.
+
+## There is no Pause or Follow button
+
+A recorded session (reopened from an export, or one that ended) has no
+Pause and no Follow; Clear works. Selecting a row in a live table turns
+Follow off so the row stays in view; deselecting turns it back on.
 
 ## A body is cut off
 

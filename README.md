@@ -21,7 +21,8 @@ earwig caps [--json]             # full or reduced mode, what is missing, how to
 earwig stream <pid> [--for SECS] # events as newline-delimited JSON
 earwig run [--json] -- <cmd...>  # start <cmd> under earwig; stdout/stderr become log lines
 earwig run --proxy -- <cmd...>   # ... and decrypt its HTTPS through a local proxy (see below)
-earwig proxy [--port N]          # only the proxy, for programs you start with the variables it prints
+earwig proxy on | off | status   # the "HTTPS proxy for my shells" toggle (on: runs in the background)
+earwig proxy [--port N]          # the proxy in the foreground, for programs you start with the variables it prints
 earwig proxy ca --path | --trust-instructions | --remove   # earwig's local CA
 earwig profile <pid> [--for SECS] [--heap] [--leaks] [--alloc-sites] [--json]
                                  # where the time goes (sampled), heap growth, leaks
@@ -31,17 +32,18 @@ earwig aws FILE [--top N] [--json]   # the AWS calls in an export, by service an
 earwig info <pid> [--json]       # what the process is: command, folder, output, resources, runtime, project, git
 earwig info <pid> --env [--reveal-secrets]   # ... and its environment's values (secrets redacted)
 earwig restart <pid> [--dry-run] [--yes] [--proxy]   # stop it and start it again under earwig (see below)
-earwig install                   # one-time, with sudo: allow packet capture (see below)
+earwig install                   # one-time: shell integration (no sudo), then packet capture (sudo; see below)
+earwig install --shell-only      # only the shell integration: no sudo (for installer scripts)
 earwig install --status          # what is installed and whether capture works (no sudo)
 earwig install --dry-run         # print the script install would run as root
-earwig uninstall [--dry-run]     # undo install
+earwig uninstall [--shell-only] [--dry-run]   # undo install (the shell block alone with --shell-only)
 ```
 
 `stream`, `run` and `export` options: `--no-connections`, `--no-capture`,
 `--no-logs`, `--unified-log auto|always|never`, `--no-children`,
-`--poll-ms N`, `--reveal-secrets` (show credentials instead of redacting
+`--poll-ms N` (socket polling interval, at least 100), `--reveal-secrets` (show credentials instead of redacting
 them), `--tap [PORT]` and `--tap-to PORT` (see "Tap incoming requests"); `--proxy` (with `--proxy-port N`, `--proxy-passthrough HOST`,
-`--ca-dir DIR`; only `run` can use it); profiling (off by default): `--profile` (continuous
+`--ca-dir DIR`; only `run` and `restart` can use it); profiling (off by default): `--profile` (continuous
 windows of `--profile-secs N`, default 5), `--runtime auto|native|node`,
 `--heap` (every `--heap-every SECS`, default 10), and `--export FILE` to
 write the session when done. `run` only: `--malloc-stacks` (allocation
@@ -52,7 +54,11 @@ code; Ctrl-C goes to the command, and earwig exits after it. SIGTERM and
 SIGHUP sent to earwig (a script's `kill`, a closed terminal) are passed on
 to the command too; earwig waits up to 10 s for it to exit, then writes
 `--export` and exits. `stream` and `export` stop on SIGINT, SIGTERM or
-SIGHUP and still write `--export` / the export file.
+SIGHUP and still write `--export` / the export file. When `run` passes a
+signal on, whatever the command started that outlives it (a shell's
+children, say) is stopped too (SIGTERM, then SIGKILL after 2 s). The
+command always starts with the default Ctrl-C handling, even when earwig
+itself was started as a script's background job (which ignores SIGINT).
 
 `earwig profile` options: `--for SECS` (default 3), `--interval-ms N`
 (default 1), `--runtime`, `--no-sample`, `--heap`, `--heap-every SECS`
@@ -66,7 +72,12 @@ In the window, the left panel lists what is listening by app, not by
 process: **Your projects** first (named after the project directory, so
 `.venv/bin/python3 server.py` in `~/src/apiserver` is `apiserver`; a binary
 under `target/` is its project's; projects in your home folder or in a
-scratch folder such as `/tmp` count), each with its ports, runtime and a short
+scratch folder such as `/tmp` count; **Names: Folder | Package** at the
+top switches to the name the project's manifest gives, `Cargo.toml`'s
+`[package] name`, `package.json`'s `name`, `pyproject.toml`'s or `go.mod`'s
+module, falling back to the folder when there is none: the list, the tab
+titles and the Overview heading follow, the filter matches both names,
+and the choice is remembered), each with its ports, runtime and a short
 label (`server.py`, `vite`, `uvicorn app:app`); then **Developer tools**
 (databases, podman, ollama, AI CLIs, ...), **Apps** and **System**, folded
 with a count (folding is remembered). Identical processes fold into one row
@@ -77,8 +88,9 @@ name, port, pid, command and directory. At the bottom, folded: "Run a
 command" (with "Decrypt HTTPS (launch through proxy)" to see its HTTPS
 contents), "Open an exported session" and the shell proxy.
 
-Each session has Overview, Traffic, Connections, Logs and Profile tabs (a
-shell-proxy session, which watches no process, has no Overview). An
+Each session has Overview, Traffic, Connections, Logs and Profile tabs,
+plus an AWS tab once it has seen an AWS call (a shell-proxy session, which
+watches no process, has only Traffic, and AWS when there is an AWS call). An
 attached app opens on its Overview, a launched command on its Logs. The dot
 on a session's tab is green while it runs, grey once it ended (red if it
 failed) and blue for a recorded session; the app's row on the left carries
@@ -87,8 +99,15 @@ runtime on the left and in the Overview come from the same detection, so
 they always agree. Click a header to sort (again to reverse), type in the box
 under a header to filter that column (`text`, `!text`, `>N`, `<=N`, `=N`),
 search across all columns, pause, clear (hides the rows so far; "Show
-cleared" brings them back), click a row for details. Tables wider than the
-window scroll sideways. Export (top right of a session) writes the session
+cleared" brings them back), click a row for details. Selecting a row turns
+Follow off so the row stays in view (deselecting turns it back on). A
+recorded session (reopened, or ended) has no Pause or Follow. When the
+window is narrow, low-priority columns hide first (byte counts, service,
+protocol; never Request and Status, or Operation and Status in AWS):
+"Columns (N hidden)" in the toolbar lists them and turns any back on (the
+table then scrolls sideways, its vertical scroll bar staying at the
+visible edge). A cell with more to say shows it on hover (the full AWS
+error code and message, a gRPC status message). Export (top right of a session) writes the session
 to one JSON file; "Open an exported session" at the bottom left (or `earwig open
 FILE`) brings it back as a recorded session, labelled with the time it was
 exported and, if the process had ended by then, how.
@@ -106,11 +125,14 @@ same; `--json` gives the `ProcessOverview` object):
 - **Network**: listening ports, open connections, the busiest remotes.
 - **Code**: runtime and version (Python with its virtualenv and
   interpreter, Node, Go from the binary's build info, Rust, ...), framework
-  hints (uvicorn, FastAPI, Django, Flask, Express, Next.js, Rails, axum, ...), the entry
+  hints (uvicorn, FastAPI, Django, Flask, Express, Next.js, Rails, axum, ...;
+  in a Cargo workspace from the member crate that builds the binary, its
+  `workspace = true` dependencies included), the entry
   script, the project (the same one the left panel names: the script's,
   virtualenv's or build's folder with a `pyproject.toml`, `package.json`,
   `Cargo.toml`, `go.mod`, ... marker, else the working folder's; with the
-  name its manifest gives as "package" when that differs) with its git branch,
+  name its manifest gives as "Package name" when that differs, or the
+  folder as "Folder" when naming by package) with its git branch,
   commit and whether it has uncommitted changes, the project's own source
   files the process holds open, and for native binaries whether symbols and
   debug info (in the binary or a `.dSYM`) are there.
@@ -150,6 +172,13 @@ earwig** (`earwig restart <pid>` on the command line):
 The unified log (`log stream --process`) is a separate, labelled checkbox:
 it carries what the app sends to os_log, which is rarely its output.
 
+A launched program is named and typed after the app it starts, not the
+launcher: with `earwig run -- uv run server.py` (or `npm start`, `sh -c
+...`) the Overview, the tab and `run`'s line describe the process in the
+tree that listens (`python3.13 (pid N) · Python 3.13 · project apiserver`),
+not `uv`. The first overview waits up to 6 s for it to listen; when
+nothing does, it describes the launched command itself.
+
 A launched program's logs show as a console: newest at the bottom (Follow),
 levels in colour, a Raw toggle, and a Table button for the sortable table.
 Access-log lines (uvicorn/hypercorn, gunicorn and the common/combined log
@@ -172,7 +201,9 @@ memory show without packet capture, a proxy or a password:
   for a TLS server name). earwig decodes them like captured packets: a
   request to the app's real port is a Traffic row with method, path,
   status, headers, body preview and timing, marked `[in-process]`, plus a
-  Connections row with its byte counts. Children and forks are followed;
+  Connections row with its byte counts. A plain-HTTP call the app makes
+  to another server (a local model server, say) is an outbound row the
+  same way, with both bodies. Children and forks are followed;
   so are `uv run`, `npm` and reloader chains.
   - It never blocks or slows the program beyond a send. Messages are
     bounded (60 KB) and non-blocking. When earwig falls behind they are
@@ -298,7 +329,8 @@ port (the window shows the address with a Copy button); everything else
 keeps going to the app directly and unchanged. No password, nothing
 system-wide; the relay stops with the session. Non-HTTP connections are
 relayed without decoding. The tap relays to the app's lowest listening
-port; `--tap-to PORT` picks another (implies `--tap`), for a process that
+port; `--tap-to PORT` picks another (implies `--tap`; in the window, "Tap
+incoming requests" on an app with several ports asks which), for a process that
 listens on several, such as podman's `gvproxy` forwarding one port per
 container: `earwig stream <gvproxy pid> --tap 64081 --tap-to 8081`.
 
@@ -316,7 +348,7 @@ With packet capture (full mode), on `lo0` and the default interface:
 
 - **Traffic**: one row per plaintext HTTP/1.x exchange (method, path,
   status, headers, sizes, timing, a bounded body preview; chunked bodies,
-  pipelining and keep-alive handled), one per cleartext HTTP/2 stream and
+  pipelining, keep-alive and obsolete folded header lines handled), one per cleartext HTTP/2 stream and
   gRPC call (below), one per TLS connection (server name from the
   ClientHello, ALPN), one per other TCP or UDP flow (bytes each way,
   duration, first bytes). TCP streams are reassembled with bounded
@@ -391,39 +423,68 @@ cannot be redirected, so attaching never decrypts (earwig says so).
 
 ### HTTPS proxy for your shells (zsh, bash)
 
-A shell can follow a running earwig proxy, so commands you type there are
-decrypted without `earwig run`. Set it up once by adding this line to
-`~/.zshrc` (earwig never edits your dotfiles):
+Commands you type in a terminal can go through earwig's proxy too, so
+their HTTPS is decrypted without `earwig run`. It is one toggle: **HTTPS
+proxy for my shells** under "Shell proxy" at the bottom of the window's
+side panel, or `earwig proxy on` / `earwig proxy off` without the window.
+Every shell with earwig's integration follows it at its next prompt; you
+never type anything in the shell.
+
+**Install once** (no sudo): `earwig install` does it along with packet
+capture, `earwig install --shell-only` does only this (for an installer
+script: non-interactive, exit 0 on success), and the window's panel has
+**Install shell integration** when it is missing. It adds one marked block
+to `${ZDOTDIR:-$HOME}/.zshrc` (and to `~/.bashrc` when that file exists;
+`--shell zsh|bash` chooses):
 
 ```sh
-eval "$(earwig shell-init zsh)"
+
+# >>> earwig shell integration >>>
+# Follows earwig's "HTTPS proxy for my shells" toggle (the window, or
+# `earwig proxy on|off`) at each prompt. Added by `earwig install`;
+# `earwig uninstall --shell-only` removes this block.
+if command -v earwig >/dev/null 2>&1; then eval "$(earwig shell-init zsh --default-on)"; fi
+# <<< earwig shell integration <<<
 ```
 
-(`earwig shell-init bash` for `~/.bashrc`; fish is not supported. If
-`earwig` is not on your `PATH`, `earwig shell-init zsh` prints the line
-with its full path.) Then:
+(with earwig's full path when it is not on your `PATH`). Installing again
+changes nothing (one block, updated in place if earwig moved); the file is
+written to a temporary file and renamed over the original, keeping its
+permissions; a symlinked rc file (a dotfiles repository) is edited at its
+target and stays a link. `--dry-run` prints each file and the exact block;
+`--status` says where it is installed (exit 1 when it is not).
+`earwig uninstall --shell-only` (or **Remove** in the panel; `earwig
+uninstall` does it too) takes out exactly that block and the newline
+before it, so the file is byte-for-byte what it was. Shells already open
+pick the block up after `exec zsh` or in a new terminal.
 
-- start the shared proxy: tick **HTTPS proxy for my shells** under "Shell
-  proxy" at the bottom of the window's side panel (folded, it still shows
-  whether the proxy is on; it opens a tab with the traffic, and a Process
-  column naming each client, e.g. `curl (4242)`), or run `earwig proxy`;
-- in a shell, `earwig-proxy on`. Commands started from that shell while
-  the proxy runs get the proxy and CA variables listed above; when the
-  proxy stops (untick, quit earwig, Ctrl-C `earwig proxy`, or a crash) the
-  shell puts its own values back at the next prompt, exactly (a variable
-  that was unset is unset again, an empty one is empty, exported or not as
-  before). `earwig-proxy off` stops following, `earwig-proxy status` shows
-  the state. `EARWIG_PROXY_ACTIVE=1` is exported while the variables are
-  set (for your prompt; earwig does not change `PROMPT`). Shells started
-  from a following shell follow too.
+**The toggle.** On, the shared proxy runs (in the window as a tab with a
+Process column naming each client, e.g. `curl (4242)`; with `earwig proxy
+on` in the background, logging to `shared-proxy.log` next to its state
+file). At each prompt, every hooked shell reads the proxy's state file
+with shell builtins (no process is started) and exports the proxy and CA
+variables listed above plus `EARWIG_PROXY_ACTIVE=1` (for your prompt;
+earwig does not change `PROMPT`). Off (untick, `earwig proxy off`,
+quitting the window, or the proxy dying), the shells put their own values
+back at the next prompt, exactly (a variable that was unset is unset
+again, an empty one is empty, exported or not as before; your own
+`HTTPS_PROXY` returns). A state file whose process is gone is ignored, so
+shells never point at a dead proxy and the panel shows off. Either side
+turns off the other: unticking in the window stops a proxy started by
+`earwig proxy on`, and `earwig proxy off` stops the window's (by a stop
+request file the running proxy checks a few times a second; nothing is
+signalled). The window remembers the toggle and turns it on again at its
+next start.
 
-Limits: only commands started from an opted-in shell after the proxy is
-up. Programs already running, and apps opened from the Finder or Dock, are
+`earwig-proxy off` in one shell opts that shell out (`on` back in,
+`status` explains); you do not need it otherwise. Without the block, `eval
+"$(earwig shell-init zsh)"` in your rc file gives the same hook with
+following off until `earwig-proxy on` (`shell-init bash` for bash; fish
+is not supported).
+
+Limits: only commands started from a hooked shell while the proxy runs.
+Programs already running, and apps opened from the Finder or Dock, are
 not affected (nothing system-wide changes).
-
-`earwig shell-init zsh --default-on` makes every new shell follow without
-`earwig-proxy on`. Avoid it unless you mean it: every command in every
-shell is then decrypted whenever the shared proxy runs.
 
 Only one shared proxy runs at a time, per user. Its state is a small file,
 `~/Library/Application Support/earwig/shared-proxy.state` (mode 0600 in a
@@ -433,10 +494,10 @@ gone or its port is closed) and replaced by the next start. Shells read it
 with builtins at each prompt (and before each command in zsh) and never
 `eval` or source it: the address must be a loopback `IP:port`, the CA
 paths absolute existing files of plain characters, the owner pid alive,
-else nothing is exported. `earwig proxy --status [--json]` shows it;
-`earwig proxy --stop` stops one started by `earwig proxy` (it checks the
-pid is an `earwig proxy` command first) and refuses to touch one run by
-the window.
+else nothing is exported. `earwig proxy status [--json]` (also `--status`)
+shows it and whether the shell integration is installed; `earwig proxy
+off` (also `--stop`) turns off whichever runs it, falling back to SIGTERM
+only for an `earwig proxy` command that did not answer the request.
 
 **Security.** The proxy is a deliberate man-in-the-middle of your own
 program, so:
@@ -468,7 +529,13 @@ program, so:
   `sessionId`, `sid`, `PHPSESSID`) are redacted; keys that merely contain
   the word (`sessionUpdate`, `session_count`) are not. `--reveal-secrets`
   (`SessionOptions::reveal_secrets`) shows them. This applies to cleartext
-  HTTP from packet capture as well.
+  HTTP from packet capture and to in-process HTTP as well, and environment
+  values are hidden unless revealed. Not redacted: log lines (the
+  program's own output is shown as written), command lines (`argv`, in
+  Overview, `earwig list` and exports: a `--password X` stays visible), the
+  paths in access-log lines, the first bytes shown for undecoded
+  (non-HTTP) flows, and gRPC message fields. Keep that in mind before
+  sharing an export.
 - Upstream TLS uses rustls with the *ring* provider (no post-quantum key
   exchange; rustls deprecates that provider for this reason, and the
   alternative needs a C/cmake build).
@@ -485,7 +552,15 @@ field dropped and base64 `bytes` payloads decoded; a frame the preview cut
 is noted. In the details pane a body that is one JSON document on one line
 is indented. The Traffic search also looks in the first 4 KiB of each body,
 so rows that differ only in what they send (`POST /invocations`) can be
-told apart.
+told apart. The **Summary** column (shown once a row has one; sortable,
+filterable, searchable; `body_summary` in events and exports) reads the
+request body: a JSON-RPC method (`tools/call get_weather` for MCP), a
+GraphQL operation (`mutation CreateUser`), a top-level `action`, `type`,
+`operation`, `name`-like key (`action=deploy`, also in forms), a model
+call (`model=gpt-4o messages=3`), a prompt-like text
+(`utterance="what is 2 + 3"`), else the first fields
+(`input={x=2 y=3} context=false`); for gRPC the method. It is read from
+the redacted preview and never shows credential-like keys or values.
 
 ### AWS calls
 
@@ -521,8 +596,8 @@ and region from the host name and marked encrypted; start the app with
 
 The window's **AWS** tab (shown once a session has an AWS call) lists one
 row per call: time, service, operation, status (`400 throttled`, `404
-NoSuchKey`), duration, resource, region, attempt, bytes and request id,
-sortable, filterable and searchable like the other tables, with a summary
+NoSuchKey`; hover for the full error code and message), duration,
+resource, region, attempt, bytes and request id, sortable, filterable and searchable like the other tables, with a summary
 per service and operation above it (calls, errors, throttled, retries,
 total and slowest time, bytes, tokens) that follows the filters. The
 details pane, here and in Traffic, starts with the AWS reading. `earwig
@@ -597,25 +672,41 @@ Three crates:
   packet capture through libpcap, and `proxy` (off by default) the HTTPS
   proxy (rustls, rcgen), so consumers can build without either. Each
   `Listener` from `list_listeners` carries an `app` (`AppInfo`: `category`
-  `project`/`tool`/`app`/`system`, `title`, `label`, `runtime`, `project`,
+  `project`/`tool`/`app`/`system`, `title`, `label`, `runtime`, `project`
+  (the folder's name), `package` (the manifest's name, when there is one),
   `project_root`, `cwd`, `exe`, `started_ms`; also in `earwig list --json`).
+  `ProjectNaming` (`Folder`, `Package`) with `AppInfo::display_title` and
+  `ProjectInfo::display_name` / `other_name` is the window's "Names" rule,
+  so an embedding app names projects the same way; `overview::manifest_name`
+  reads the manifest.
   `AppRuntime` is the Overview's `RuntimeKind`, and `process_overview`
   works out the project and runtime with the same code, so the two agree;
   `ListenerScanner` lists repeatedly and caches it per (pid, start time).
   The protocol parsers (`net::{packet, reasm, http, h2, hpack, grpc, protobuf,
   dns, tls}`), redaction (`redact`), body previews and AWS event streams
   (`body`), AWS call reading (`aws::{analyze, summarize, AwsCall, AwsRow}`),
+  request body summaries (`summary::{body_summary, summarize_body}`,
+  `Flow::body_summary`, `FlowColumn::Summary`),
   the proxy's options and helpers
   (`proxy::{ProxyOptions, env_vars, ca_dir, trust_instructions,
   remove_ca}`), the shared proxy's state (`proxy::shared`:
-  `shared_status`, `is_running`, `SharedProxyState`; started with
+  `shared_status`, `is_running`, `SharedProxyState`, `stop` and
+  `request_stop` to turn it off whoever runs it; started with
   `Session::shared_proxy`), the shell code (`proxy::shell::shell_init`),
+  the rc-file block (`proxy::rc`: `block`, `install`, `remove`,
+  `rc_status`, `plan_install`, `RcEnv`),
   the install plan (`install`) and the AWS ranges
   (`aws_ranges`) are public and do not need the features. Feature
-  `interpose` (on by default, macOS only) builds the in-process interposer
-  into the library (C, compiled with the system `clang`; `EARWIG_CLANG`
-  overrides). `SessionOptions::in_process` (`InProcessOptions { traffic,
-  python, helpers_dir }`, both on by default) controls what a launch loads.
+  `interpose` (off by default in `earwig-core`, on in the `earwig` app;
+  macOS only) builds the in-process interposer into the library (C,
+  compiled with the system `clang`; `EARWIG_CLANG` overrides; without a
+  clang the build warns and leaves it out, and `capabilities()` says so).
+  `SessionOptions::in_process` (`InProcessOptions { traffic, python,
+  helpers_dir }`) controls what a launch loads: **off by default**
+  (`InProcessOptions::OFF`; nothing is loaded or written), opt in with
+  `InProcessOptions::ON`, as the CLI and the window do.
+  `Session::signal_launched(sig)` passes a signal on to a launched program
+  the way `earwig run` does.
   `Event::InProcess(InProcessStatus)` says what works. `inproc` has the
   helper paths and code-signature checks (`dyld_policy`), the wire format
   (`inproc::proto`) and the agent's hello (`AgentHello`). New model fields
@@ -624,7 +715,9 @@ Three crates:
 - `earwig-ui`: egui 0.36 widgets drawing core types (`TableView`,
   `ListenerPicker`, `SessionView`, `ProfileView`, `FlameGraph`,
   `flows_table`, `functions_table`, `capture_banner`,
-  `shell_proxy_panel`).
+  `shell_proxy_panel`). `TableView::with_priorities`, `with_min_widths`
+  and `with_hover` set which columns hide first when narrow, how narrow
+  they get, and cell hover text.
 - `earwig`: this app (eframe window + CLI); features `pcap` and `proxy` on
   by default.
 
@@ -725,8 +818,10 @@ Event types:
 - `started`;
 - `connection`, upserted by `data.id`; the final one has `state: "closed"`,
   and `host_source` says where `host` came from;
-- `flow` (full mode, or through the proxy), upserted by `data.id`. `kind`
-  is `http`, `http2`, `grpc`, `tls`, `tcp`, `udp` or `socket` (unknown
+- `flow`, upserted by `data.id`: from packet capture (full mode), the
+  HTTPS proxy, the inbound tap, the interposer inside a launched program
+  (`[in-process]`) or the app's own access-log lines. `kind` is `http`,
+  `http2`, `grpc`, `tls`, `tcp`, `udp`, `socket` or `access_log` (unknown
   kinds read as `unknown`). `connection_id` links the flow to its
   connection. An HTTP flow has `http` (the request) and later `response`,
   each with `headers`, `trailers`, `body_len`, `body_preview`, `complete`,
@@ -741,7 +836,8 @@ Event types:
   `request_id`, `error_code`, `error_message`, `throttled`, `attempt`,
   `max_attempts`, `sdk`, `input_tokens`, `output_tokens`,
   `consumed_capacity`, `item_count`, `details` (`[label, value]` pairs) and
-  `encrypted`;
+  `encrypted`. `body_summary` (absent when there is none): a short reading
+  of the request body (see "Bodies");
 - `log`;
 - `notice`;
 - `exited`;
@@ -757,14 +853,22 @@ Event types:
 - `alloc_sites`: live memory by allocating function, with stacks;
 - `proxy`: the HTTPS proxy's status (`running`, `address`, `ca_cert`,
   `ca_bundle`, `passthrough`, counts, `rejected_hosts`), sent when it
-  starts, changes and stops; the latest is replayed to new subscribers.
+  starts, changes and stops; the latest is replayed to new subscribers;
+- `overview`: the process overview (process, code, network, resources; see
+  "Overview"), sent when the session starts and when it changes;
+- `tap`: the inbound tap's status (`running`, `listen`, `upstream`,
+  `connections`, `requests`, `error`);
+- `in_process`: what earwig sees from inside a launched program (`traffic`
+  and `python`, each saying whether that helper works and why not).
 
 An export file (`earwig export`, the window's Export) is one object:
 `{"format":"earwig-session","schema":1,"exported_ms",info,connections,
-flows,logs,notices,profiles,heap,leaks,alloc_sites,exit,proxy}` using the
-same types. `exit` is null when the process was still running at export;
-`proxy` (the HTTPS proxy's last status, may be absent) was added later and
-older files without it still open.
+flows,logs,notices,profiles,heap,leaks,alloc_sites,exit,proxy,overview,
+tap,resources,in_process}` using the same types. `exit` is null when the
+process was still running at export; `proxy` (the HTTPS proxy's last
+status), `overview`, `tap`, `resources` (about a sample a second for the
+Overview's charts, the last two minutes) and `in_process` were added later,
+may be absent, and older files without them still open.
 
 `seq` counts a stream's lines from 0 with no gaps. Within one `schema`
 version fields are only added; consumers should skip unknown `type`s (the
@@ -797,12 +901,21 @@ pseudo-terminal and attaches, taps, plans a restart and restarts it.
 `cargo test -p earwig-core --test in_process` starts a Python HTTP server and
 a plain Rust `std::net` server under earwig. It sends requests to their
 real ports and checks the decoded flows, connection rows and log lines, and
-for Python the profile (the app's function) and a `tracemalloc` site. It
+for Python the profile (the app's function) and a `tracemalloc` site; a
+third Python app calls a local stand-in model server over plain HTTP
+(urllib and asyncio) and the calls must show as decoded outbound flows. It
 prints why and passes when this build has no interposer, no Python 3.8+ is
 found (`EARWIG_TEST_PYTHON` picks one; else `uv python find`, then
 `python3`), or the interpreter is one macOS keeps the interposer from.
 
-Tests use no network and no privileges. The proxy is tested end to end
+`cargo test -p earwig --test cli_signals` runs the real binary: `run` (a
+shell that starts a child), `stream --export` and `export --tap` get
+SIGTERM and SIGINT, and must exit cleanly, leave nothing of the program
+running, write an export that parses, and leave a watched process alone.
+
+Tests use no network and no privileges, and write only to temporary
+directories (launches pass their helpers' folder; spawned earwig binaries
+get `HOME`, `EARWIG_STATE_DIR` and `EARWIG_CA_DIR`). The proxy is tested end to end
 in-process against local TLS servers with their own test CA; every CA a
 test creates lives in a temporary directory that is removed. Capture is tested by writing pcap
 files and replaying them through libpcap. Profiling parsers are tested

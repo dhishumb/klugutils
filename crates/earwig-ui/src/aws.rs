@@ -42,6 +42,45 @@ fn aws_badge(r: &AwsRow, col: AwsColumn) -> Option<(Tone, usize)> {
     }
 }
 
+/// The Status cell's hover: the full error code (the cell drops
+/// `Exception`) and message.
+fn aws_hover(r: &AwsRow, col: AwsColumn) -> Option<String> {
+    let a = r.call();
+    match col {
+        AwsColumn::Status if a.encrypted => Some(
+            "encrypted: only the service and region are known (start the app with \"Decrypt \
+             HTTPS\" to see the call)"
+                .into(),
+        ),
+        AwsColumn::Status => {
+            let code = a.error_code.as_deref()?;
+            let st = r
+                .flow
+                .response
+                .as_ref()
+                .and_then(|m| m.status)
+                .map(|s| format!("{s} "))
+                .unwrap_or_default();
+            let mut t = format!("{st}{code}");
+            if a.throttled {
+                t.push_str(" (throttled)");
+            }
+            if let Some(m) = &a.error_message {
+                t.push_str(&format!(": {m}"));
+            }
+            Some(t)
+        }
+        AwsColumn::Resource => (a.resources.len() > 1).then(|| {
+            a.resources
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        _ => None,
+    }
+}
+
 /// The details pane: the AWS reading first, then the exchange as the
 /// Traffic tab shows it.
 fn aws_details(r: &AwsRow) -> String {
@@ -56,7 +95,8 @@ pub fn aws_table() -> TableView<AwsRow> {
             widths: vec![
                 // Time, Service, Operation, Status, Duration, Resource,
                 // Region, Attempt, Bytes in, Bytes out, Request id.
-                95.0, 125.0, 145.0, 145.0, 70.0, 240.0, 90.0, 60.0, 70.0, 70.0, 150.0,
+                // Status fits `400 ConditionalCheckFailed`.
+                95.0, 125.0, 145.0, 200.0, 70.0, 240.0, 90.0, 60.0, 70.0, 70.0, 150.0,
             ],
             color: aws_tone,
             details: aws_details,
@@ -66,6 +106,13 @@ pub fn aws_table() -> TableView<AwsRow> {
         },
     )
     .with_badges(aws_badge)
+    .with_hover(aws_hover)
+    // Status keeps room for common error codes; Resource for a table or
+    // key.
+    .with_min_widths(&[0.0, 0.0, 0.0, 195.0, 0.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    // Byte counts, the request id, region and attempt give way first;
+    // operation, status and resource stay.
+    .with_priorities(&[2, 1, 0, 0, 3, 1, 4, 4, 6, 6, 5])
 }
 
 /// The AWS tab's state.
@@ -181,9 +228,13 @@ impl AwsView {
             let rows = (s.by_operation.len() + 1) as f32;
             let row_h = 20.0;
             let fit = ((room / row_h).floor() * row_h).min(rows * row_h + 4.0);
-            egui::ScrollArea::vertical()
+            // Both ways: a grid wider than the window scrolls in its own
+            // box instead of widening the tab (and the table under it).
+            egui::ScrollArea::both()
                 .id_salt("aws-summary")
                 .max_height(fit)
+                .max_width(ui.available_width())
+                .auto_shrink([false, true])
                 .show(ui, |ui| summary_grid(ui, &s));
         }
         ui.add_space(4.0);

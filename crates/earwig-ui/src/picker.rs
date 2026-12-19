@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use earwig_core::table::clock_secs;
-use earwig_core::{AppCategory, AppRuntime, Listener, ListenerScanner, now_ms};
+use earwig_core::{AppCategory, AppRuntime, Listener, ListenerScanner, ProjectNaming, now_ms};
 use egui::{
     Color32, Galley, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
@@ -93,6 +93,8 @@ pub struct ListenerPicker {
     /// When each new pid appeared.
     new_since: HashMap<u32, Instant>,
     home: Option<String>,
+    /// How your projects are named (folder or package name).
+    naming: ProjectNaming,
 }
 
 impl ListenerPicker {
@@ -155,6 +157,21 @@ impl ListenerPicker {
             known: None,
             new_since: HashMap::new(),
             home: std::env::var("HOME").ok().filter(|h| !h.is_empty()),
+            naming: ProjectNaming::Folder,
+        }
+    }
+
+    /// How your projects are named: by folder (the default) or by the
+    /// package name their manifest gives. The header's "Name by" control
+    /// changes it.
+    pub fn naming(&self) -> ProjectNaming {
+        self.naming
+    }
+
+    pub fn set_naming(&mut self, naming: ProjectNaming) {
+        if self.naming != naming {
+            self.naming = naming;
+            self.cards = model::cards_named(&self.listeners, self.home.as_deref(), naming);
         }
     }
 
@@ -176,7 +193,7 @@ impl ListenerPicker {
             .retain(|p, t| pids.contains(p) && t.elapsed() < NEW_FOR);
         self.selected.retain(|p| pids.contains(p));
         self.known = Some(pids);
-        self.cards = model::cards(&listeners, self.home.as_deref());
+        self.cards = model::cards_named(&listeners, self.home.as_deref(), self.naming);
         self.listeners = listeners;
         self.error = None;
         self.updated = Some(now);
@@ -314,27 +331,37 @@ impl ListenerPicker {
         let procs = self.cards.len();
         let plural =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let summary = match self.updated {
-                None => "looking\u{2026}".to_string(),
-                Some(t) => format!(
-                    "{} on {} \u{B7} {}s ago",
-                    plural(procs, "app", "apps"),
-                    plural(ports, "port", "ports"),
-                    t.elapsed().as_secs()
-                ),
-            };
-            ui.add(egui::Label::new(RichText::new(summary).weak().small()).truncate());
-            if self.wake.is_some()
-                && ui
-                    .small_button("Refresh")
-                    .on_hover_text("list the listening apps again now")
-                    .clicked()
-            {
-                self.refresh();
-            }
-        });
+        let summary = match self.updated {
+            None => "looking\u{2026}".to_string(),
+            Some(t) => format!(
+                "{} on {} \u{B7} {}s ago",
+                plural(procs, "app", "apps"),
+                plural(ports, "port", "ports"),
+                t.elapsed().as_secs()
+            ),
+        };
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(w, ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Right to left: the name control, Refresh, then the
+                // summary in what is left (cut short when narrow).
+                let mut naming = self.naming;
+                naming_control(ui, &mut naming);
+                self.set_naming(naming);
+                if self.wake.is_some()
+                    && ui
+                        .small_button("Refresh")
+                        .on_hover_text("list the listening apps again now")
+                        .clicked()
+                {
+                    self.refresh();
+                }
+                ui.add(egui::Label::new(RichText::new(summary).weak().small()).truncate());
+            },
+        );
     }
 
     fn filter_box(&mut self, ui: &mut Ui, action: &mut Option<PickerAction>) {
@@ -1042,6 +1069,44 @@ fn triangle(ui: &Ui, center: egui::Pos2, open: bool, color: Color32) {
 }
 
 /// A group's heading: triangle, name in the group's colour, count.
+/// Label of the "name projects by folder" choice.
+pub const NAME_BY_FOLDER: &str = "Folder";
+/// Label of the "name projects by package name" choice.
+pub const NAME_BY_PACKAGE: &str = "Package";
+
+/// "Name projects by: Folder | Package": two joined small buttons, drawn
+/// right to left. Changes `naming` when one is clicked.
+fn naming_control(ui: &mut Ui, naming: &mut ProjectNaming) {
+    let hover = |n: ProjectNaming| match n {
+        ProjectNaming::Package => {
+            "Name your projects by the package name their manifest gives (Cargo.toml, \
+             package.json, pyproject.toml, go.mod); the folder when there is none. \
+             The Overview shows the folder too."
+        }
+        _ => "Name your projects by their folder (apiserver for ~/src/apiserver).",
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().button_padding = vec2(4.0, 0.0);
+        for (n, label) in [
+            (ProjectNaming::Package, NAME_BY_PACKAGE),
+            (ProjectNaming::Folder, NAME_BY_FOLDER),
+        ] {
+            let r = ui
+                .add(egui::Button::selectable(
+                    *naming == n,
+                    RichText::new(label).small(),
+                ))
+                .on_hover_text(hover(n));
+            if r.clicked() {
+                *naming = n;
+            }
+        }
+    });
+    ui.label(RichText::new("Names:").weak().small())
+        .on_hover_text("how your projects are named in this list, tabs and the Overview");
+}
+
 fn group_header(ui: &mut Ui, cat: AppCategory, count: usize, open: bool) -> Response {
     let body = ui.text_style_height(&TextStyle::Body);
     let h = body + 6.0;

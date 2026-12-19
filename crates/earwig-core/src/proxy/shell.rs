@@ -1,8 +1,10 @@
 //! Shell integration: `earwig shell-init zsh|bash` prints code that lets
 //! a shell follow the shared proxy ([`super::shared`]).
 //!
-//! The code defines `earwig-proxy on|off|status` (per shell, off by
-//! default) and a prompt hook (zsh: `add-zsh-hook precmd` and `preexec`;
+//! The code defines `earwig-proxy on|off|status` (per shell; off by
+//! default, on with `--default-on`, which is what the block
+//! [`super::rc`] installs uses, so the shared proxy is one toggle for every
+//! shell) and a prompt hook (zsh: `add-zsh-hook precmd` and `preexec`;
 //! bash: `PROMPT_COMMAND`). In a shell that is on, the hook reads the
 //! state file with shell builtins (no subprocess), validates every value
 //! (loopback `IP:port`, absolute paths of plain characters that exist, a
@@ -142,7 +144,7 @@ pub fn shell_init(shell: Shell, opts: &ShellInitOptions) -> String {
         .replace(
             "@DEFAULT_NOTE@",
             if opts.default_on {
-                "ON in every new shell (--default-on): every command in such a shell is\n# decrypted whenever the shared proxy runs"
+                "ON in every new shell (--default-on, as installed): every command in such a\n# shell is decrypted whenever the shared proxy runs"
             } else {
                 "off in every new shell"
             },
@@ -156,12 +158,12 @@ pub fn shell_init(shell: Shell, opts: &ShellInitOptions) -> String {
 }
 
 const ZSH: &str = r#"# earwig shell integration for zsh (earwig @VERSION@, `earwig shell-init zsh`).
-# Set up once, in @RC@:
-#   @SETUP@
-# Then `earwig-proxy on` in a shell sends the commands it starts through the
-# shared earwig proxy (decrypting their HTTPS) while one runs: `earwig proxy`,
-# or "HTTPS proxy for my shells" in the earwig window. `earwig-proxy off`
-# puts the variables back; `earwig-proxy status` says what is going on.
+# Installed by `earwig install --shell-only` (a marked block in @RC@), or by
+# hand: @SETUP@
+# While earwig's shared proxy runs ("HTTPS proxy for my shells" in the earwig
+# window, or `earwig proxy on`), a shell that follows it sends the commands it
+# starts through it (decrypting their HTTPS); when it stops, the variables go
+# back at the next prompt. Per shell: `earwig-proxy on|off|status`.
 # Following is @DEFAULT_NOTE@.
 # The state file is read as data and validated; nothing in it is evaluated.
 
@@ -310,7 +312,7 @@ earwig-proxy() {
       if (( _earwig_active )); then
         print -r -- "earwig-proxy: on. Commands started from this shell go through the earwig proxy at $_EARWIG_A_URL (their HTTPS is decrypted); ones already running are not affected."
       else
-        print -r -- "earwig-proxy: on. No earwig proxy is running: this shell uses it from the first prompt after one starts (\`earwig proxy\`, or \"HTTPS proxy for my shells\" in the earwig window)."
+        print -r -- "earwig-proxy: on. No earwig proxy is running: this shell uses it from the first prompt after one starts (\`earwig proxy on\`, or \"HTTPS proxy for my shells\" in the earwig window)."
       fi
       ;;
     off)
@@ -360,12 +362,12 @@ add-zsh-hook preexec _earwig_precmd
 "#;
 
 const BASH: &str = r#"# earwig shell integration for bash (earwig @VERSION@, `earwig shell-init bash`).
-# Set up once, in @RC@:
-#   @SETUP@
-# Then `earwig-proxy on` in a shell sends the commands it starts through the
-# shared earwig proxy (decrypting their HTTPS) while one runs: `earwig proxy`,
-# or "HTTPS proxy for my shells" in the earwig window. `earwig-proxy off`
-# puts the variables back; `earwig-proxy status` says what is going on.
+# Installed by `earwig install --shell-only` (a marked block in @RC@), or by
+# hand: @SETUP@
+# While earwig's shared proxy runs ("HTTPS proxy for my shells" in the earwig
+# window, or `earwig proxy on`), a shell that follows it sends the commands it
+# starts through it (decrypting their HTTPS); when it stops, the variables go
+# back at the next prompt. Per shell: `earwig-proxy on|off|status`.
 # Checked at each prompt (PROMPT_COMMAND). Following is @DEFAULT_NOTE@.
 # The state file is read as data and validated; nothing in it is evaluated.
 
@@ -533,7 +535,7 @@ earwig-proxy() {
       if [ "${_earwig_active:-0}" = 1 ]; then
         printf '%s\n' "earwig-proxy: on. Commands started from this shell go through the earwig proxy at $_EARWIG_A_URL (their HTTPS is decrypted); ones already running are not affected."
       else
-        printf '%s\n' "earwig-proxy: on. No earwig proxy is running: this shell uses it from the first prompt after one starts (\`earwig proxy\`, or \"HTTPS proxy for my shells\" in the earwig window)."
+        printf '%s\n' "earwig-proxy: on. No earwig proxy is running: this shell uses it from the first prompt after one starts (\`earwig proxy on\`, or \"HTTPS proxy for my shells\" in the earwig window)."
       fi
       ;;
     off)

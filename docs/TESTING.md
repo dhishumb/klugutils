@@ -6,25 +6,29 @@ what no test covers. The gates a change must pass are in
 
 Tests use no network beyond loopback and no privileges. Nothing in the
 suite runs `sudo`, opens a BPF device, or touches your keychain, your
-shells, the CA or the shared proxy's state. One exception to "writes only
-to temporary directories": tests that launch a program with default
-options (`profile_session.rs`, `ux_real.rs`, a unit test in
-`session/mod.rs`) make earwig write its
-[in-process helper files](#in-process-helpers) to
-`~/Library/Application Support/earwig/helpers/`. `in_process.rs` uses its
-own directory.
+shells, the CA or the shared proxy's state, and writes only to temporary
+directories. `earwig-core`'s unit tests use
+`$TMPDIR/earwig-unit-tests-<pid>` as the data directory
+(`proxy::data_dir()` under `cfg(test)`). Tests that run the `earwig`
+binary set a temporary `HOME`, `EARWIG_STATE_DIR` and `EARWIG_CA_DIR`
+(and `ZDOTDIR` where a shell starts), so no dotfile and no data directory
+of yours is read or written. The in-process helpers are off by default, so
+a test launches a program without writing helper files; tests that turn
+them on (`in_process.rs`, `ux_real.rs`) give `InProcessOptions::helpers_dir`
+a temporary folder.
 
 ## The layers
 
-Cheapest first. Counts are for commit `6a67d1d`.
+Cheapest first. Counts are for commit `6a67d1d`, except the rows marked
+new, which are counted from the files.
 
 | Layer | Where | Tests | Time (debug) |
 | --- | --- | --- | --- |
 | Unit | `#[cfg(test)]` beside the code, plus `capture/tests.rs`, `session/capture/tests.rs`, `aws/tests.rs`, `proxy/tests.rs`, `proxy/shell_tests.rs` | 284 in `earwig-core` (264 without the `pcap` and `proxy` features), 10 in `earwig-ui`, 1 in `earwig` | about 1 s |
 | Wire format | `crates/earwig-core/tests/stream_roundtrip.rs` | 8 | instant |
-| Real processes | `crates/earwig-core/tests/profile_session.rs`, `ux_real.rs`, `in_process.rs` | 5 + 1 + 3 | about 13 s |
-| Widgets | `crates/earwig-ui/tests/render.rs`, `glyphs.rs` | 8 + 2 | under 1 s |
-| CLI | `crates/earwig/tests/cli_shared_proxy.rs` | 3 | about 2 s |
+| Real processes | `crates/earwig-core/tests/profile_session.rs`, `ux_real.rs`, `in_process.rs`, `launched_app.rs` | 5 + 1 + 3 (4 now in `in_process.rs`) + 1 (new) | about 13 s, before the additions |
+| Widgets | `crates/earwig-ui/tests/render.rs`, `glyphs.rs` | 8 + 2 (render.rs has 3 more now: narrow columns, selection and Follow, Summary search and sort) | under 1 s |
+| CLI | `crates/earwig/tests/cli_shared_proxy.rs`, `cli_signals.rs` (new), `shell_integration.rs` (new) | 3 + 8 + 2 | about 2 s before the additions |
 | Screenshot tours | `crates/earwig/tests/ui_tour.rs`, `ux_tour.rs` | 1 + 1 | about 90 s and 35 s |
 | Doc tests | the examples in `earwig-core`'s crate docs | 2 (compile only, `no_run`) | |
 
@@ -67,6 +71,9 @@ Most of the suite. What they pin:
   and failure handling, with a fake `AdminRunner`.
 - **AWS reading** (`aws/tests.rs`): a `Flow` built from a real request
   and response per protocol and service.
+- **Request summaries** (`summary.rs`): 9 tests, one per kind of body
+  (JSON-RPC and MCP, GraphQL, action keys, prompts, first fields, gRPC)
+  and that credential-like keys never show.
 - **Redaction** (`redact.rs`, `overview.rs`): what is replaced, what is
   kept, what is deliberately not matched.
 
@@ -86,6 +93,10 @@ a case here.
   `sample`, `heap` and `vmmap`. It also checks that stopping a session
   kills running helpers and a launched process at once, and round-trips
   an export.
+- `launched_app.rs` launches `sh -c` with a Python server as its child,
+  as `uv run` or `npm start` would, and checks that the overview names the
+  listening Python child, not the shell, with both the folder and the
+  manifest's project names. In-process helpers are off in it.
 - `ux_real.rs` starts a throwaway Python HTTP server in a pseudo-terminal
   (as when run from Terminal), then attaches, taps, plans a restart and
   restarts it under earwig. Only processes the test starts are stopped.
@@ -106,6 +117,19 @@ a case here.
 file, `--status [--json]`, a second start is refused, Ctrl-C, `--stop`,
 stale files, and `earwig shell-init`.
 
+`cli_signals.rs` runs `earwig run`, `stream`, `export` and `export --tap`
+under SIGTERM and SIGINT, and `run` as a background job of a script. It
+checks that the command and whatever it started are gone, and that the
+export file is written.
+
+`shell_integration.rs` drives a real interactive `zsh -i` through
+`/usr/bin/script`, under a temporary `HOME`, `ZDOTDIR`,
+`EARWIG_STATE_DIR` and `EARWIG_CA_DIR`. It installs twice and finds one
+block, runs `earwig proxy on` and checks the variables at the next prompt,
+`earwig proxy off` and checks the user's own values are back exactly, a
+stale state file sets nothing, `uninstall --shell-only` leaves the rc file
+byte-identical, and a symlinked `.zshrc` is edited through the link.
+
 No other command has a test that runs the binary. For `list`, `caps`,
 `info`, `stream`, `run`, `restart`, `profile`, `export`, `aws` and
 `install`, the SDK functions underneath are tested; the argument
@@ -124,9 +148,9 @@ cargo test -p earwig --test ux_tour -- --nocapture   # target/ux-tour/
 
 | | `ui_tour` | `ux_tour` |
 | --- | --- | --- |
-| Covers | the shell, the left panel (groups, filter, multi-select, tooltips, narrow widths), the run box, Traffic (full, reduced, HTTP, HTTP/2, gRPC, proxied and decrypted), Connections, Logs, Profile (functions, modules, call tree, flame graph, heap, leaks, allocation sites, a Node profile), empty and exited sessions, opening and exporting a session, the shell proxy, the AWS tab | the Overview, the Logs explanations, the restart and enable-capture dialogs, the launched-program console, access-log rows, the reduced-mode banner, the running tap, coloured tabs and badges |
+| Covers | the shell, the left panel (groups, filter, multi-select, tooltips, narrow widths, the Folder / Package naming toggle), the run box, Traffic (full, reduced, HTTP, HTTP/2, gRPC, proxied and decrypted), Connections, Logs, Profile (functions, modules, call tree, flame graph, heap, leaks, allocation sites, a Node profile), empty and exited sessions, opening and exporting a session, the shell proxy (not installed, installed and off, running, stopped, run by another process, fish), the AWS tab | the Overview, the Logs explanations, the restart and enable-capture dialogs, the launched-program console, access-log rows, the reduced-mode banner, the running tap, coloured tabs and badges, a project card named by package |
 | Sizes | dark and light at 1400×900, dark at 900×600 | dark and light at 1400×900 and 900×600 |
-| Output | 150 PNGs, `assertions.txt` (385 lines) | 72 PNGs, `assertions.txt` (184 lines) |
+| Output | 167 PNGs, 447 checks, 0 layout findings | 80 PNGs, 216 checks |
 
 What makes them tests and not only pictures:
 
@@ -152,7 +176,15 @@ data every run.
 
 What the tours start:
 
-- `ui_tour`'s shell-proxy scenes start the shared proxy in the test
+- `ui_tour`'s table scenes added: `06c-traffic-columns-menu`,
+  `60-traffic-live-selected`, `62-traffic-summary`, `63-proxy-only-tabs`
+  and `64-aws-status-hover`. A check that recorded tables have no Pause or
+  Follow replaces the old `12-logs-paused` screenshot. `ux_tour` scene
+  `56` is the tap port picker.
+- `ui_tour`'s shell scenes are `32-shells-not-installed`,
+  `32b-shells-installed-off`, `33-shells-running`, `33b-shells-stopped`,
+  `34-shells-elsewhere` and `35-shells-fish`; the naming toggle is
+  `40b-side-names-package`. They start the shared proxy in the test
   process with a temporary state directory and CA (removed afterwards),
   and pose a `sleep` child as a proxy run by another earwig.
 - `ux_tour` uses demo sessions (`Session::open_demo`): they look live but
@@ -160,7 +192,9 @@ What the tours start:
   Tap shows the refusal. "Enable full capture" runs with a fake
   administrator prompt that only records the call. One scene starts a
   throwaway Python server, clicks its card and checks that the session
-  opens on the Overview, that the Overview names the same project and
+  opens on the Overview (`47-overview-launched` shows the Python child of
+  `uv run`, not `uv`; `52-project-card-named-by-package` shows a card
+  named by package), that the Overview names the same project and
   runtime as the card, and that the card is marked in the colour of the
   tab's dot.
 
@@ -248,10 +282,11 @@ for real. Treat each as untested until someone does and writes it down.
   leaves Wireshark's ChmodBPF alone when it is installed.
 - **Persistence across a reboot** of the launchd job, and the
   log-out-and-in step.
-- **The shell integration at a real interactive prompt.** The hook is
-  tested by calling it in real `zsh` and `bash` processes, not through
-  an interactive session with a user's own rc file, plugins or prompt
-  framework.
+- **The shell integration with your own rc file.** The hook is tested by
+  calling it in real `zsh` and `bash` processes, and the installed block
+  runs in a real interactive `zsh -i` (`shell_integration.rs`), but with a
+  clean temporary rc file: not with a user's own plugins or prompt
+  framework, and bash is not driven interactively.
 - **The Node adapter against a real `node --inspect`.** Its parser is
   tested against a captured V8 profile and its WebSocket client against
   an in-process server; no test starts node.
@@ -265,11 +300,13 @@ These docs were first written against commit `55bd8ac`. Commit `6a67d1d`
 added this while they were being written. This section was checked
 against `6a67d1d` by reading the source and running the suite once.
 
-`cargo test -p earwig-core --test in_process` (3 tests, about 8 s) starts
+`cargo test -p earwig-core --test in_process` (4 tests; 3 and about 8 s when this was written) starts
 a Python HTTP server and a plain Rust `std::net` server under earwig,
 sends requests to their real ports, and checks the decoded flows, the
 connection rows and the log lines; for Python also the profile (the app's
-own function) and a `tracemalloc` site.
+own function) and a `tracemalloc` site. A further test checks that
+a Python app's outbound plain-HTTP calls (`urllib`, asyncio and `httpx`
+style) to a local server show as in-process `->` flows.
 
 Each test **prints why and passes** when it cannot run: the build has no
 interposer, no Python 3.8+ is found (`EARWIG_TEST_PYTHON` picks one; else
@@ -283,12 +320,12 @@ Unit tests beside the code cover the wire format (`inproc/proto.rs`), the
 receiver's decoding, the code-signature reading (`inproc/macho.rs`) and
 the agent server. `ux_tour` covers the new guidance lines.
 
-**One flaky test seen.** In one full `cargo test --workspace` run,
+**A flaky test, fixed.** In one full `cargo test --workspace` run,
 `inproc::agent::tests::hello_request_reply_and_disconnect` failed at its
-last assertion (`seen == [1, 0]`, `agent.rs:352`). It passed in nine
-reruns. The test waits for the agent list to empty and then reads what
-the change callback recorded, which looks like a race between the two.
-Not fixed here.
+last assertion (`seen == [1, 0]`). The cause was a race in the agent
+server: concurrent change reports could deliver a stale list last. Reports
+now go one at a time, and the test waits for the report, not the list.
+It has not been re-run in a loop for this guide.
 
 Not verified: Node and Go servers under the interposer by test; the
 overhead figures in the README; hardened-runtime and SIP-protected

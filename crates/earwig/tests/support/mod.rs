@@ -202,6 +202,13 @@ impl Spec {
             &exists,
         );
         app.started_ms = self.started_min_ago.map(|m| BASE - m * 60_000);
+        // What their manifests name them (`Names: Package`).
+        app.package = match app.project_root.as_deref() {
+            Some("/Users/dev/source/python/apiserver") => Some("api-server".into()),
+            Some("/Users/dev/shop/web") => Some("@shop/storefront".into()),
+            Some("/Users/dev/shop/orders-api") => Some("orders-api".into()),
+            _ => None,
+        };
         app
     }
 

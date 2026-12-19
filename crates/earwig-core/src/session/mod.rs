@@ -161,7 +161,8 @@ pub struct SessionOptions {
     /// processes cannot be redirected, so for `attach` this only adds a
     /// notice saying so.
     pub proxy: Option<ProxyOptions>,
-    /// Launch only: earwig's helpers inside the program (on by default):
+    /// Launch only: earwig's helpers inside the program (off by default;
+    /// [`InProcessOptions::ON`] turns both on):
     /// the interposer, so requests on the app's own ports show in
     /// Traffic without capture or a proxy, and the Python agent, so
     /// Profile shows Python functions and memory. See [`crate::inproc`];
@@ -321,6 +322,23 @@ impl Session {
             }
             node_opts.push_str("--inspect=127.0.0.1:0");
             cmd.env("NODE_OPTIONS", node_opts);
+        }
+        // A background job of a script starts with SIGINT and SIGQUIT
+        // ignored, and an ignored signal stays ignored across `exec`: the
+        // program would then never see a Ctrl-C (or a `kill -INT`) passed
+        // on to it, and `earwig run` would wait for it forever. Start it
+        // as a shell starts a foreground command, with the defaults.
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `signal` is async-signal-safe; nothing else runs
+            // between fork and exec here.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
         }
         let spawned = cmd
             .args(args)
@@ -537,7 +555,7 @@ impl Session {
         hub.reveal
             .store(opts.reveal_secrets, std::sync::atomic::Ordering::Relaxed);
         if watches {
-            ux::start_overview(&hub, opts.include_children);
+            ux::start_overview(&hub, opts.include_children, launched);
         }
         if opts.logs {
             let h = Arc::clone(&hub);
@@ -733,8 +751,27 @@ impl Session {
             ))
         })?;
         s.hub.lock().shared = Some(state.clone());
+        // A stale request (from before this proxy) names another start
+        // time and is ignored; clear it anyway.
+        crate::proxy::shared::clear_stop_request(&dir);
+        // `earwig proxy off` (or another window) asks by file: stop when
+        // a request names this proxy.
+        {
+            let hub = Arc::clone(&s.hub);
+            let (dir, state) = (dir.clone(), state.clone());
+            spawn_named("earwig-proxy-stop-request", move || {
+                while !hub.stopping() {
+                    if crate::proxy::shared::stop_requested(&dir, &state) {
+                        hub.stop();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
+        }
         s.hub.on_stop(Box::new(move || {
             remove_state_if(&dir, &state);
+            crate::proxy::shared::clear_stop_request(&dir);
             drop(lock);
         }));
         Ok(s)
@@ -752,9 +789,22 @@ impl Session {
     }
 
     /// Stop watching. Kills a launched process and any running helper
-    /// tool. Idempotent; also done on drop.
+    /// tool, and ends what it started that outlived a signal passed on
+    /// with [`Session::signal_launched`]. Idempotent; also done on drop.
     pub fn stop(&self) {
         self.hub.stop();
+    }
+
+    /// Pass signal `sig` (`libc::SIGTERM`, ...) on to the program this
+    /// session launched, as `earwig run` does with a Ctrl-C or a `kill`.
+    /// Its descendants are remembered first, so [`Session::stop`] can end
+    /// the ones that outlive it (a shell that dies of a SIGTERM leaves its
+    /// children running). `0` sends nothing and only remembers them (for
+    /// a Ctrl-C the terminal already sent to the whole process group).
+    /// Returns `false` when there is no launched process, or it has
+    /// already been reaped.
+    pub fn signal_launched(&self, sig: i32) -> bool {
+        self.hub.signal_launched(sig)
     }
 
     // ---- Profiling -------------------------------------------------------

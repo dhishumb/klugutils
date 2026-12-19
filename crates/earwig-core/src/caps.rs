@@ -356,11 +356,13 @@ fn inproc_feature() -> FeatureStatus {
         available: built,
         detail: if built {
             "for programs started or restarted under earwig: requests and responses on the app's own ports and its plain-HTTP calls, read inside the program (DYLD_INSERT_LIBRARIES); no root. macOS-protected programs (/usr/bin, /bin/sh) and hardened-runtime programs ignore it; HTTPS stays encrypted (use the proxy)".into()
+        } else if cfg!(earwig_interposer_no_clang) {
+            "this build has no interposer: no clang was found when it was built".into()
         } else {
             "this build has no interposer (cargo feature `interpose`, macOS only)".into()
         },
         fix: (!built).then(|| {
-            "build earwig-core with the `interpose` feature (on by default) on macOS".to_string()
+            "build with the `interpose` feature on macOS (the earwig app has it; earwig-core leaves it off by default) and Xcode's command line tools for clang".to_string()
         }),
     }
 }

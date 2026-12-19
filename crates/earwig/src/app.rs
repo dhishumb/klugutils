@@ -44,6 +44,8 @@ impl EarwigApp {
         };
         app.prefs = side::Prefs::at(earwig_core::proxy::shared::state_dir().join("window.json"));
         app.load_prefs();
+        // "HTTPS proxy for my shells" was on when earwig quit: on again.
+        app.shells.restore(&mut app.sessions, &mut app.active);
         if let Some(p) = open {
             app.open_export(&p);
         }
@@ -94,8 +96,9 @@ impl EarwigApp {
                                 .and_then(|l| l.app.as_ref())
                                 .filter(|a| a.category == AppCategory::Project)
                             {
-                                view.set_app_title(&app.title);
+                                view.set_app(app);
                             }
+                            view.set_naming(self.picker.naming());
                             self.sessions.push(view);
                             self.active = self.sessions.len() - 1;
                         }
@@ -114,11 +117,16 @@ impl EarwigApp {
                         .picker
                         .decrypt_https()
                         .then(earwig_core::proxy::ProxyOptions::default),
+                    // earwig's helpers inside the program (off by default
+                    // in the SDK).
+                    in_process: earwig_core::InProcessOptions::ON,
                     ..SessionOptions::default()
                 };
                 match Session::launch_with(&argv, opts) {
                     Ok(s) => {
-                        self.sessions.push(SessionView::new(s));
+                        let mut view = SessionView::new(s);
+                        view.set_naming(self.picker.naming());
+                        self.sessions.push(view);
                         self.active = self.sessions.len() - 1;
                     }
                     Err(e) => self.error = Some(format!("{cmd}: {e}")),
@@ -186,8 +194,11 @@ impl eframe::App for EarwigApp {
             if let Some(e) = &self.error {
                 ui.colored_label(Tone::Bad.of(ui), e);
             }
-            // Keep background sessions' channels drained.
+            // Keep background sessions' channels drained; names follow the
+            // list's "Names: Folder | Package".
+            let naming = self.picker.naming();
             for (i, s) in self.sessions.iter_mut().enumerate() {
+                s.set_naming(naming);
                 if i != self.active {
                     s.pump();
                 }

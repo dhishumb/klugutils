@@ -1075,6 +1075,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dns-lookup",
+ "earwig-core",
  "flate2",
  "httparse",
  "libc",

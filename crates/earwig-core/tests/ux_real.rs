@@ -230,6 +230,15 @@ fn attach_overview_tap_and_restart_a_server_in_a_terminal() {
         term_timeout: Duration::from_secs(4),
         ..RestartOptions::default()
     };
+    // earwig's helpers inside the restarted app (off by default), written
+    // to the fixture's folder, never to the real data directory.
+    let opts = SessionOptions {
+        in_process: earwig_core::InProcessOptions {
+            helpers_dir: Some(fx.dir.join("earwig-helpers")),
+            ..earwig_core::InProcessOptions::ON
+        },
+        ..opts
+    };
     let new = s.restart(&plan, &ropts, opts).unwrap();
     let rx = new.subscribe();
     // The old process is gone; the port is served by earwig's child.

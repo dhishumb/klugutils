@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use earwig_core::Capabilities;
 use earwig_core::proxy::ProxyOptions;
+use earwig_core::proxy::rc::RcEnv;
 use earwig_ui::{ListenerPicker, SessionView, ShellProxyState};
 
 use super::EarwigApp;
@@ -30,13 +31,18 @@ impl Shell {
             caps,
             open_path: String::new(),
             side_open: true,
-            // A state directory that does not exist (nothing runs, nothing
-            // is read from the real one), zsh as the login shell.
+            // A state directory and a home that do not exist (nothing runs,
+            // nothing is read from the real ones), zsh as the login shell.
             shells: ShellProxy::with(
                 std::env::temp_dir().join(format!("earwig-tour-{}-no-state", std::process::id())),
                 ProxyOptions::default(),
                 Some("/bin/zsh".into()),
                 "earwig".into(),
+                Some(RcEnv {
+                    home: std::env::temp_dir()
+                        .join(format!("earwig-tour-{}-no-home", std::process::id())),
+                    zdotdir: None,
+                }),
             ),
             tool_open: None,
             prefs: Default::default(),
@@ -44,12 +50,14 @@ impl Shell {
     }
 
     /// Use these directories for "HTTPS proxy for my shells" (the state
-    /// file and the CA, both temporary in tests) and this login shell.
-    /// The proxy does not load the system's root certificates.
+    /// file, the CA and the home folder whose rc files Install and Remove
+    /// change, all temporary in tests) and this login shell. The proxy
+    /// does not load the system's root certificates.
     pub fn with_shell_proxy(
         mut self,
         state_dir: PathBuf,
         ca_dir: PathBuf,
+        home: PathBuf,
         login_shell: Option<String>,
     ) -> Self {
         self.0.shells = ShellProxy::with(
@@ -61,8 +69,36 @@ impl Shell {
             },
             login_shell,
             "earwig".into(),
+            Some(RcEnv {
+                home,
+                zdotdir: None,
+            }),
         );
         self
+    }
+
+    /// Whether "HTTPS proxy for my shells" reaches shells: the rc files
+    /// with earwig's block.
+    pub fn shell_integration(&self) -> &earwig_ui::ShellIntegration {
+        self.0.shells.integration()
+    }
+
+    /// Whether the toggle is remembered as on (saved in window.json).
+    pub fn shell_proxy_wanted(&self) -> bool {
+        self.0.shells.want_on
+    }
+
+    /// Start the shell proxy as a launch does when it was on last time.
+    pub fn restore_shell_proxy(&mut self, want: bool) {
+        self.0.shells.want_on = want;
+        self.0
+            .shells
+            .restore(&mut self.0.sessions, &mut self.0.active);
+    }
+
+    /// "Names: Folder | Package".
+    pub fn naming(&self) -> earwig_core::ProjectNaming {
+        self.0.picker.naming()
     }
 
     /// What "HTTPS proxy for my shells" shows.

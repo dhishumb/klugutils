@@ -25,6 +25,8 @@ pub struct OverviewView {
     /// Environment values, once asked for.
     env: Option<Result<Vec<EnvVar>, String>>,
     env_filter: String,
+    /// How the project is named (folder or package name).
+    naming: earwig_core::ProjectNaming,
 }
 
 fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
@@ -65,6 +67,12 @@ fn stream_tone(s: &StdStream) -> Tone {
 }
 
 impl OverviewView {
+    /// How the project is named in the heading and the Code section (the
+    /// other name is shown as secondary).
+    pub fn set_naming(&mut self, naming: earwig_core::ProjectNaming) {
+        self.naming = naming;
+    }
+
     fn refresh(&mut self, session: &Session) {
         if self.fetched.is_some_and(|t| t.elapsed() < REFRESH) {
             return;
@@ -159,8 +167,11 @@ impl OverviewView {
             ui.label(RichText::new(format!("pid {}", p.pid)).weak());
             if let Some(pr) = &o.code.project {
                 ui.label(
-                    RichText::new(format!("project {}", pr.name.as_deref().unwrap_or("?")))
-                        .color(Tone::Info.of(ui)),
+                    RichText::new(format!(
+                        "project {}",
+                        pr.display_name(self.naming).unwrap_or("?")
+                    ))
+                    .color(Tone::Info.of(ui)),
                 );
                 if let Some(g) = &pr.git
                     && let Some(b) = &g.branch
@@ -386,6 +397,7 @@ impl OverviewView {
 
     fn code(&self, ui: &mut Ui, o: &ProcessOverview) {
         let c = &o.code;
+        let naming = self.naming;
         section(ui, "Code", |ui| {
             egui::Grid::new("ov-code")
                 .num_columns(2)
@@ -422,13 +434,15 @@ impl OverviewView {
                             row(ui, "Project", |ui| {
                                 ui.label(format!(
                                     "{} ({})",
-                                    p.name.as_deref().unwrap_or("?"),
+                                    p.display_name(naming).unwrap_or("?"),
                                     p.markers.join(", ")
                                 ));
                             });
-                            if let Some(pkg) = &p.package {
-                                row(ui, "Package", |ui| {
-                                    ui.label(pkg);
+                            // The other name, secondary: "Package" when
+                            // naming by folder, "Folder" when by package.
+                            if let Some((label, other)) = p.other_name(naming) {
+                                row(ui, label, |ui| {
+                                    ui.label(RichText::new(other).weak());
                                 });
                             }
                             row(ui, "Root", |ui| mono(ui, &p.root));

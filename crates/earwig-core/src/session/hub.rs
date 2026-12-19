@@ -91,6 +91,11 @@ pub(crate) struct Hub {
     /// The launched process while it is unreaped. Reaping happens only
     /// under this lock, so `stop` never signals a reused pid.
     launched: Mutex<Option<u32>>,
+    /// Descendants of the launched process (pid, start time) seen when a
+    /// signal was passed on to it ([`Hub::signal_launched`]). Those that
+    /// outlive it (a shell that does not pass a SIGTERM on leaves its
+    /// children running) are ended by `stop`.
+    signalled_tree: Mutex<Vec<(u32, u64)>>,
     /// Profiling threads, joined (with a timeout) before `exited`.
     workers: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) profile: Mutex<ProfileCtl>,
@@ -171,6 +176,7 @@ impl Hub {
             pending_exit: Mutex::new(None),
             guards: Mutex::new(Vec::new()),
             launched: Mutex::new(None),
+            signalled_tree: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
             profile: Mutex::new(ProfileCtl::default()),
             stop_hooks: Mutex::new(Vec::new()),
@@ -372,10 +378,80 @@ impl Hub {
         }
     }
 
+    /// Send `sig` to the launched process while it is unreaped (0 sends
+    /// nothing), remembering its descendants first: `stop` ends the ones
+    /// that outlive it. Returns whether the process was still there.
+    pub(crate) fn signal_launched(&self, sig: i32) -> bool {
+        let l = self.launched.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pid) = *l else { return false };
+        {
+            let mut tree = self
+                .signalled_tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for d in crate::platform::descendants(pid) {
+                if tree.iter().any(|(p, _)| *p == d) {
+                    continue;
+                }
+                if let Some(st) = crate::platform::proc_status(d) {
+                    tree.push((d, st.started_ms));
+                }
+            }
+        }
+        if sig != 0 {
+            // SAFETY: plain syscall; the pid is our unreaped child (the
+            // lock is held, so it cannot be reaped and reused meanwhile).
+            unsafe {
+                libc::kill(pid as libc::pid_t, sig);
+            }
+        }
+        true
+    }
+
+    /// End what [`Hub::signal_launched`] remembered and is still running
+    /// (the same process: same pid, start time and owner): SIGTERM, then
+    /// SIGKILL after up to 2 s.
+    fn end_signalled_tree(&self) {
+        let tree = std::mem::take(
+            &mut *self
+                .signalled_tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let me = crate::platform::my_uid();
+        let same = |(pid, started): &(u32, u64)| {
+            crate::platform::proc_status(*pid)
+                .is_some_and(|st| st.started_ms == *started && st.uid == me && st.state != "zombie")
+        };
+        let mut left: Vec<(u32, u64)> = tree.into_iter().filter(same).collect();
+        if left.is_empty() {
+            return;
+        }
+        for (pid, _) in &left {
+            // SAFETY: plain syscall on a process the launched program
+            // started, checked just above.
+            unsafe {
+                libc::kill(*pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !left.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            left.retain(same);
+        }
+        for (pid, _) in left.into_iter().filter(same) {
+            // SAFETY: as above.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
     pub(crate) fn stop(&self) {
         // Kill a launched program first: the wait thread kills it as soon
         // as it sees `stopping`.
         self.kill_launched();
+        self.end_signalled_tree();
         // Under the hooks' lock, so a hook added concurrently either runs
         // here or sees `stopping` and runs itself.
         let hooks: Vec<_> = {
@@ -420,6 +496,7 @@ impl Hub {
         // they read as this version reads them).
         if let Event::Flow(f) = &mut event {
             f.aws = crate::aws::analyze(f).map(Box::new);
+            f.body_summary = crate::summary::body_summary(f);
         }
         let mut g = self.lock();
         if g.exited.is_some() {

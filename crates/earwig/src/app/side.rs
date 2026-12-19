@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use earwig_core::AppCategory;
+use earwig_core::{AppCategory, ProjectNaming};
 use earwig_ui::{SideSection, side_section};
 use egui::Ui;
 
@@ -67,21 +67,34 @@ impl Prefs {
     }
 }
 
+/// What the window remembers in `window.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Remembered {
+    pub collapsed: Vec<AppCategory>,
+    pub tool: Option<SideTool>,
+    /// "Names: Folder | Package".
+    pub naming: ProjectNaming,
+    /// "HTTPS proxy for my shells" was on (started again at launch).
+    pub shell_proxy: bool,
+}
+
 /// The remembered state as JSON: `{"collapsed_groups": ["tool", ...],
-/// "tool_open": "run"}`.
-fn prefs_json(collapsed: &[AppCategory], tool: Option<SideTool>) -> String {
+/// "tool_open": "run", "name_projects_by": "folder", "shell_proxy": false}`.
+fn prefs_json(r: &Remembered) -> String {
     serde_json::json!({
-        "collapsed_groups": collapsed.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        "tool_open": tool.map(SideTool::as_str),
+        "collapsed_groups": r.collapsed.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        "tool_open": r.tool.map(SideTool::as_str),
+        "name_projects_by": r.naming.as_str(),
+        "shell_proxy": r.shell_proxy,
     })
     .to_string()
 }
 
-/// The state in `text`; names it does not know are skipped. `None` when
-/// it is not such JSON.
-fn parse_prefs(text: &str) -> Option<(Vec<AppCategory>, Option<SideTool>)> {
+/// The state in `text`; names it does not know are skipped, missing keys
+/// keep their defaults. `None` when it is not such JSON.
+fn parse_prefs(text: &str) -> Option<Remembered> {
     let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    let groups = v
+    let collapsed = v
         .get("collapsed_groups")?
         .as_array()?
         .iter()
@@ -91,26 +104,52 @@ fn parse_prefs(text: &str) -> Option<(Vec<AppCategory>, Option<SideTool>)> {
         .get("tool_open")
         .and_then(|t| t.as_str())
         .and_then(SideTool::parse);
-    Some((groups, tool))
+    let naming = v
+        .get("name_projects_by")
+        .and_then(|t| t.as_str())
+        .and_then(ProjectNaming::parse)
+        .unwrap_or_default();
+    let shell_proxy = v
+        .get("shell_proxy")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    Some(Remembered {
+        collapsed,
+        tool,
+        naming,
+        shell_proxy,
+    })
 }
 
 impl EarwigApp {
-    fn prefs_json(&self) -> String {
-        prefs_json(&self.picker.collapsed_groups(), self.tool_open)
+    fn remembered(&self) -> Remembered {
+        Remembered {
+            collapsed: self.picker.collapsed_groups(),
+            tool: self.tool_open,
+            naming: self.picker.naming(),
+            shell_proxy: self.shells.want_on,
+        }
     }
 
-    /// Restore the groups' folding and the open tool. Nothing is written
-    /// until the user changes one of them.
+    fn prefs_json(&self) -> String {
+        prefs_json(&self.remembered())
+    }
+
+    /// Restore the groups' folding, the open tool, the naming and the
+    /// shell proxy's toggle. Nothing is written until the user changes one
+    /// of them.
     pub(crate) fn load_prefs(&mut self) {
         let Some(path) = &self.prefs.path else {
             return;
         };
-        if let Some((groups, tool)) = std::fs::read_to_string(path)
+        if let Some(r) = std::fs::read_to_string(path)
             .ok()
             .and_then(|t| parse_prefs(&t))
         {
-            self.picker.set_collapsed_groups(groups);
-            self.tool_open = tool;
+            self.picker.set_collapsed_groups(r.collapsed);
+            self.tool_open = r.tool;
+            self.picker.set_naming(r.naming);
+            self.shells.want_on = r.shell_proxy;
         }
         self.prefs.saved = self.prefs_json();
     }
@@ -232,18 +271,33 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_and_skip_unknown_names() {
-        let groups = [AppCategory::App, AppCategory::System];
-        let text = prefs_json(&groups, Some(SideTool::Shells));
+        let r = Remembered {
+            collapsed: vec![AppCategory::App, AppCategory::System],
+            tool: Some(SideTool::Shells),
+            naming: ProjectNaming::Package,
+            shell_proxy: true,
+        };
+        assert_eq!(parse_prefs(&prefs_json(&r)), Some(r));
         assert_eq!(
-            parse_prefs(&text),
-            Some((groups.to_vec(), Some(SideTool::Shells)))
+            parse_prefs(
+                r#"{"collapsed_groups": ["tool", "gadgets"], "tool_open": "nope", "name_projects_by": "nickname"}"#
+            ),
+            Some(Remembered {
+                collapsed: vec![AppCategory::Tool],
+                ..Default::default()
+            })
         );
+        // An older file (no naming, no shell proxy) keeps the defaults.
         assert_eq!(
-            parse_prefs(r#"{"collapsed_groups": ["tool", "gadgets"], "tool_open": "nope"}"#),
-            Some((vec![AppCategory::Tool], None))
+            parse_prefs(r#"{"collapsed_groups": [], "tool_open": "run"}"#),
+            Some(Remembered {
+                tool: Some(SideTool::Run),
+                ..Default::default()
+            })
         );
         // Nothing folded is remembered too (not the default).
-        assert_eq!(parse_prefs(&prefs_json(&[], None)), Some((vec![], None)));
+        let empty = Remembered::default();
+        assert_eq!(parse_prefs(&prefs_json(&empty)), Some(empty));
         assert_eq!(parse_prefs("not json"), None);
     }
 }

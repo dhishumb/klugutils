@@ -30,6 +30,9 @@ impl Dirs {
         c.args(args)
             .env("EARWIG_STATE_DIR", self.state())
             .env("EARWIG_CA_DIR", self.0.join("ca"))
+            // The shell-integration lines read rc files: a temporary home.
+            .env("HOME", self.0.join("home"))
+            .env_remove("ZDOTDIR")
             .stdin(Stdio::null());
         c
     }
@@ -120,7 +123,8 @@ fn proxy_status_start_twice_interrupt_and_stop() {
     let human = d.run(&["proxy", "--status"]);
     let text = String::from_utf8_lossy(&human.stdout);
     assert!(
-        text.contains("running on 127.0.0.1:") && text.contains("shell-init"),
+        text.contains("running on 127.0.0.1:")
+            && text.contains("shell integration: not installed (`earwig install --shell-only`"),
         "{text}"
     );
 
@@ -140,7 +144,7 @@ fn proxy_status_start_twice_interrupt_and_stop() {
     assert!(exited(&mut child), "earwig proxy did not stop on SIGINT");
     assert!(!d.state_file().exists(), "SIGINT left the state file");
 
-    // --stop signals an `earwig proxy` owner and waits for it.
+    // --stop (= `proxy off`) asks the owner to stop and waits for it.
     let mut child = d.start();
     let o = d.run(&["proxy", "--stop", "--json"]);
     assert_eq!(
@@ -153,7 +157,7 @@ fn proxy_status_start_twice_interrupt_and_stop() {
     assert!(exited(&mut child));
     assert!(!d.state_file().exists());
     let o = d.run(&["proxy", "--stop"]);
-    assert!(String::from_utf8_lossy(&o.stdout).contains("no shared earwig proxy is running"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("already off"));
 }
 
 #[test]

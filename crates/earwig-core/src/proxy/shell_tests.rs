@@ -597,7 +597,7 @@ fn default_on_follows_without_earwig_proxy_on() {
         let out = w.run(shell, true, &format!("{HOOK}; show {n}"), &[]);
         assert_applied(&w, &out.vars(0), shell);
         let code = w.init(shell, true);
-        assert!(code.contains("ON in every new shell (--default-on)"));
+        assert!(code.contains("ON in every new shell (--default-on"));
     }
 }
 

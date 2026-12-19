@@ -367,6 +367,10 @@ pub enum FlowColumn {
     /// flows come from many programs. Last in [`Tabular::columns`] so
     /// existing column positions do not move.
     Process,
+    /// A short reading of the request body ([`Flow::body_summary`]): the
+    /// JSON-RPC method, GraphQL operation, `action=...`, ... Shown after
+    /// Request.
+    Summary,
 }
 
 /// Columns of the Logs table.
@@ -649,7 +653,8 @@ impl Tabular for Flow {
     fn columns() -> &'static [FlowColumn] {
         use FlowColumn::*;
         &[
-            Time, Kind, Host, Request, Status, Service, BytesIn, BytesOut, Duration, Process,
+            Time, Kind, Host, Request, Summary, Status, Service, BytesIn, BytesOut, Duration,
+            Process,
         ]
     }
 
@@ -665,6 +670,7 @@ impl Tabular for Flow {
             FlowColumn::BytesOut => "Bytes out",
             FlowColumn::Duration => "Duration",
             FlowColumn::Process => "Process",
+            FlowColumn::Summary => "Summary",
         }
     }
 
@@ -733,6 +739,7 @@ impl Tabular for Flow {
                     human_duration(self.duration_ms(now_ms))
                 }
             }
+            FlowColumn::Summary => self.body_summary.clone().unwrap_or_default(),
             FlowColumn::Process => match (&self.process, self.pid) {
                 (Some(name), Some(pid)) => format!("{name} ({pid})"),
                 (Some(name), None) => name.clone(),
@@ -753,6 +760,10 @@ impl Tabular for Flow {
             FlowColumn::BytesOut => SortKey::Num(self.bytes_out as i64),
             FlowColumn::Duration => SortKey::Num(self.duration_ms(now_ms) as i64),
             FlowColumn::Service if self.service.is_none() => SortKey::Missing,
+            FlowColumn::Summary => match &self.body_summary {
+                Some(s) => SortKey::Text(s.to_lowercase()),
+                None => SortKey::Missing,
+            },
             other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
         }
     }

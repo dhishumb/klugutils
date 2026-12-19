@@ -573,3 +573,105 @@ fn proxy_line_and_picker_option() {
     });
     assert!(picker.decrypt_https());
 }
+
+/// Frames at a given window width.
+fn frames_w(ctx: &egui::Context, w: f32, n: usize, mut f: impl FnMut(&mut egui::Ui)) {
+    for _ in 0..n {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| f(ui));
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn narrow_tables_hide_low_priority_columns_and_keep_the_essentials() {
+    let ctx = egui::Context::default();
+    let mut t = flows_table();
+    for i in 0..300u64 {
+        t.push(http_flow(i, 200));
+    }
+    frames_w(&ctx, 2400.0, 3, |ui| t.show(ui, "traffic"));
+    assert!(t.auto_hidden().is_empty(), "{:?}", t.auto_hidden());
+    frames_w(&ctx, 640.0, 3, |ui| t.show(ui, "traffic"));
+    let hidden = t.auto_hidden().to_vec();
+    // The byte counts give way first; Request and Status never do.
+    assert!(hidden.contains(&FlowColumn::BytesIn), "{hidden:?}");
+    assert!(
+        !hidden.contains(&FlowColumn::Request) && !hidden.contains(&FlowColumn::Status),
+        "{hidden:?}"
+    );
+    assert!(t.pinned_scrollbar().is_none(), "fits: no sideways scroll");
+    // Turning every hidden column back on: more than fits, so the table
+    // scrolls sideways and the vertical bar is drawn at the visible edge.
+    // (Showing one hides the next in line, as the Columns menu does.)
+    t.set_column_shown(hidden[0], true);
+    frames_w(&ctx, 640.0, 2, |ui| t.show(ui, "traffic"));
+    assert!(!t.auto_hidden().contains(&hidden[0]));
+    for c in <Flow as earwig_core::Tabular>::columns() {
+        t.set_column_shown(*c, true);
+    }
+    frames_w(&ctx, 640.0, 3, |ui| t.show(ui, "traffic"));
+    assert!(t.auto_hidden().is_empty());
+    let bar = t.pinned_scrollbar().expect("a pinned scroll bar");
+    assert!(bar.right() <= 640.0 && bar.right() > 600.0, "{bar:?}");
+    // Hidden by the user: stays hidden at any width.
+    t.set_column_shown(FlowColumn::Kind, false);
+    frames_w(&ctx, 2400.0, 2, |ui| t.show(ui, "traffic"));
+    assert!(t.auto_hidden().is_empty());
+}
+
+#[test]
+fn selecting_a_row_stops_follow_and_recorded_tables_do_not_follow() {
+    let ctx = egui::Context::default();
+    let mut t = logs_table();
+    for i in 0..100 {
+        t.push(log(i, Level::Info, &format!("line {i}")));
+    }
+    frames(&ctx, 2, |ui| t.show(ui, "logs"));
+    assert!(t.is_following());
+    t.select(Some(40));
+    assert!(!t.is_following(), "a selected row stays in view");
+    frames(&ctx, 2, |ui| t.show(ui, "logs"));
+    t.select(None);
+    assert!(t.is_following(), "deselecting resumes Follow");
+    // Paused, then the recording ends: nothing waits, nothing follows.
+    t.set_paused(true);
+    t.push(log(500, Level::Warn, "late"));
+    t.set_recorded(true);
+    assert!(!t.is_paused() && !t.is_following());
+    assert_eq!(t.len(), 101);
+}
+
+#[test]
+fn the_summary_column_reads_request_bodies() {
+    let ctx = egui::Context::default();
+    let mut t = flows_table();
+    for (i, body) in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        r#"{"utterance":"what is 2 + 3","context":true}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut f = http_flow(i as u64, 200);
+        f.http.as_mut().unwrap().body_preview = Some(body.to_string());
+        // The session fills it in; a table fed directly needs it set.
+        f.body_summary = earwig_core::summary::body_summary(&f);
+        t.push(f);
+    }
+    t.query_mut().search = "tools/list".into();
+    frames(&ctx, 2, |ui| t.show(ui, "traffic"));
+    assert_eq!(t.visible().len(), 1);
+    t.query_mut().search.clear();
+    t.query_mut().toggle_sort(FlowColumn::Summary);
+    let order: Vec<_> = t.visible().iter().map(|f| f.id).collect();
+    assert_eq!(order, vec![0, 1]);
+}

@@ -75,7 +75,15 @@ static DYLIB: &[u8] = &[];
 static SITECUSTOMIZE: &str = include_str!("../../agent/sitecustomize.py");
 static AGENT: &str = include_str!("../../agent/earwig_agent.py");
 
-/// What earwig gives a program it starts. Both on by default.
+/// What earwig loads into a program it starts.
+///
+/// **Off by default** in the SDK: a program an embedding app launches runs
+/// as it would without earwig, and nothing is written to disk for it.
+/// Opt in with [`InProcessOptions::ON`] (what the `earwig` app and CLI
+/// use), or set the fields. The interposer also needs a build with the
+/// `interpose` feature (off by default in `earwig-core`; it needs the
+/// system's clang); without it `traffic` reports "unavailable" and the
+/// Python agent still works.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InProcessOptions {
     /// Load the interposer (requests and responses on the app's own
@@ -89,20 +97,25 @@ pub struct InProcessOptions {
 }
 
 impl Default for InProcessOptions {
+    /// [`InProcessOptions::OFF`]: an embedder opts in.
     fn default() -> Self {
-        InProcessOptions {
-            traffic: true,
-            python: true,
-            helpers_dir: None,
-        }
+        InProcessOptions::OFF
     }
 }
 
 impl InProcessOptions {
-    /// Neither helper.
+    /// Neither helper (the default).
     pub const OFF: InProcessOptions = InProcessOptions {
         traffic: false,
         python: false,
+        helpers_dir: None,
+    };
+
+    /// Both helpers, written to [`helpers_dir`]: what `earwig run`,
+    /// restart and the window's "Run a command" use.
+    pub const ON: InProcessOptions = InProcessOptions {
+        traffic: true,
+        python: true,
         helpers_dir: None,
     };
 
@@ -327,6 +340,52 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SDK starts programs as they are unless the embedder opts in;
+    /// nothing is written for them.
+    #[test]
+    fn off_by_default_and_nothing_is_written() {
+        assert_eq!(InProcessOptions::default(), InProcessOptions::OFF);
+        assert!(!crate::SessionOptions::default().in_process.any());
+        let on = InProcessOptions::ON;
+        assert!(on.any() && on.traffic && on.python);
+        let dir = std::env::temp_dir().join(format!(
+            "earwig-inproc-off-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        let opts = crate::SessionOptions {
+            connections: false,
+            capture: false,
+            in_process: InProcessOptions {
+                helpers_dir: Some(dir.join("helpers")),
+                ..InProcessOptions::OFF
+            },
+            ..Default::default()
+        };
+        let s = crate::Session::launch_with(&["/bin/sh", "-c", "printenv"], opts).unwrap();
+        let rx = s.subscribe();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut env = Vec::new();
+        while std::time::Instant::now() < until {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(e) => match e.event {
+                    crate::Event::Log(l) => env.push(l.message),
+                    crate::Event::Exited(_) => break,
+                    _ => {}
+                },
+                Err(_) if !s.is_running() => break,
+                Err(_) => {}
+            }
+        }
+        assert!(!env.is_empty());
+        assert!(
+            env.iter()
+                .all(|l| !l.contains(ENV_SOCKET) && !l.contains(ENV_AGENT)),
+            "{env:?}"
+        );
+        assert!(!dir.exists(), "helpers written for an OFF launch");
+    }
 
     #[test]
     fn env_merges_and_cleans_old_entries() {

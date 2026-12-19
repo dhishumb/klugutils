@@ -1023,6 +1023,50 @@ fn a_shared_proxy_publishes_its_state_once_and_removes_it_when_stopped() {
 }
 
 #[test]
+fn a_stop_request_turns_off_whoever_runs_the_shared_proxy() {
+    use super::shared::{
+        STOP_FILE, StopOutcome, request_stop, shared_status, stop, stop_requested,
+    };
+    let dir = TempDir::new("stopreq-ca");
+    let state = TempDir::new("stopreq-state");
+    let pki = test_pki();
+    let s = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
+    let running = shared_status(&state.0).running().unwrap().clone();
+    // A request for another proxy (an older start) is ignored.
+    let older = super::shared::SharedProxyState {
+        started_ms: running.started_ms - 1,
+        ..running.clone()
+    };
+    request_stop(&state.0, &older).unwrap();
+    assert!(!stop_requested(&state.0, &running));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        s.is_running(),
+        "a request naming another proxy stops nothing"
+    );
+    // `stop` asks, and the session stops itself (no signal).
+    match stop(&state.0, Duration::from_secs(5)).unwrap() {
+        StopOutcome::Stopped(st) => assert_eq!(st, running),
+        other => panic!("{other:?}"),
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while s.is_running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!s.is_running());
+    assert!(shared_status(&state.0).running().is_none());
+    assert!(!state.0.join(STOP_FILE).exists(), "the request is cleared");
+    assert_eq!(
+        stop(&state.0, Duration::from_secs(1)).unwrap(),
+        StopOutcome::NotRunning
+    );
+    // A later proxy is not stopped by the earlier request.
+    let s2 = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(s2.is_running());
+}
+
+#[test]
 fn a_crashed_owner_leaves_a_stale_file_that_the_next_owner_replaces() {
     use super::shared::{SharedProxyState, SharedProxyStatus, shared_status, write_state_file};
     let dir = TempDir::new("crash-ca");

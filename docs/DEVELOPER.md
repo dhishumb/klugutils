@@ -182,9 +182,14 @@ compile.
 
 ### Never root, never the user's files
 
-earwig does not run as root and does not run `sudo` except in `earwig
-install` / `uninstall`. It does not edit dotfiles (`shell-init` prints)
-and does not touch a keychain or trust store. See
+earwig does not run as root and does not run `sudo` except in the
+packet-capture step of `earwig install` / `uninstall`. The one dotfile
+edit is the marked block that `earwig install` (or `--shell-only`, or the
+window's button) adds to `${ZDOTDIR:-$HOME}/.zshrc` and, if it exists,
+`~/.bashrc`, and that `uninstall` removes again; it goes through
+`earwig_core::proxy::rc` (atomic, mode kept, nothing else touched).
+`shell-init` itself only prints. earwig does not touch a keychain or
+trust store. See
 [security.md](security.md#what-earwig-never-does).
 
 ### Other
@@ -263,12 +268,16 @@ already redacted. Never try to recover a redacted value. A test builds a
 ### A table column
 
 1. Add the variant to the column enum in `table.rs` (`FlowColumn`, ...).
-2. In the row's `Tabular` impl: add it to `columns()` **at the end**, so
-   existing column positions do not move (`FlowColumn::Process` is the
-   precedent), and handle it in `column_title`, `cell` and `sort_key`.
+2. In the row's `Tabular` impl: add it to `columns()`, at the end unless
+   it reads better elsewhere (`FlowColumn::Process` went at the end;
+   `FlowColumn::Summary` sits after Request, and `FlowColumn` is not
+   `#[non_exhaustive]`, so a new variant is visible to matchers), and handle it in `column_title`, `cell` and `sort_key`.
    `sort_key` decides what `>N` filters compare against.
 3. In `earwig-ui`, add its width to the table's `TableStyle::widths`
-   (same order as `columns()`), and a tone in the `color` function if it
+   (same order as `columns()`), its hide priority with
+   `TableView::with_priorities` (0 stays, higher hides first when the
+   window is narrow), a minimum width with `with_min_widths`, hover text
+   with `with_hover` if the cell has more to say, and a tone in the `color` function if it
    has one.
 4. The CLI's human output is separate (`cli.rs`, `human_flow` and
    friends); add it there if it belongs on a terminal line.
@@ -346,8 +355,8 @@ file disagree, the file is right and this page needs fixing.
 
 ```toml
 [dependencies]
-earwig-core = { path = "../earwig/crates/earwig-core" }                 # no libpcap, no TLS; builds the interposer with clang
-# earwig-core = { path = "...", default-features = false }              # no interposer, no C build
+earwig-core = { path = "../earwig/crates/earwig-core" }                 # no libpcap, no TLS, no interposer, no C build
+# earwig-core = { path = "...", features = ["interpose"] }              # + the in-process interposer (needs clang)
 # earwig-core = { path = "...", features = ["pcap"] }                   # + packet capture
 # earwig-core = { path = "...", features = ["proxy"] }                  # + the HTTPS proxy
 # earwig-ui   = { path = "../earwig/crates/earwig-ui" }                 # egui 0.36 widgets
@@ -557,6 +566,19 @@ The command is an argv, not a shell line. To accept what a user typed,
 pass `["/bin/sh", "-c", line]` as the window does. The child's stdin is
 `/dev/null` unless `SessionOptions::inherit_stdin` is set.
 
+`SessionOptions::in_process` is `InProcessOptions::OFF` by default: set
+`InProcessOptions::ON` to get requests and Python functions of the
+launched program (see [In-process helpers](#in-process-helpers)).
+
+To pass a signal on, as `earwig run` does, call
+`session.signal_launched(libc::SIGTERM)` instead of killing the pid
+yourself. It signals the program and remembers its descendants, and
+`Session::stop` then ends the ones that outlive it (SIGTERM, SIGKILL after
+2 s). It returns `false` when nothing was launched or it has been reaped.
+The overview of a launched session describes the process in the launched
+tree that listens (so `uv run server.py` shows the Python server), once
+one does or after 6 s.
+
 ### Profile and heap
 
 ```rust
@@ -678,6 +700,28 @@ refused the certificate. If your app has its own data directory, set
 is. `Session::proxy(opts, reveal)` runs the proxy with no process;
 `Session::shared_proxy(opts)` also writes the state file that shells
 follow, and fails with `Error::SharedProxyRunning` when one already runs.
+It also honours stop requests: `proxy::shared::request_stop` writes
+`shared-proxy.stop` and `proxy::shared::stop(dir, wait)` writes it and
+waits, returning `StopOutcome` (`NotRunning`, `RemovedStale`, `Stopped`,
+`Requested`). That is how `earwig proxy off` stops a proxy that another
+process runs. To offer the shell-integration step in your own app, use
+`proxy::rc` (`RcEnv::from_env`, `rc_status`, `plan_install`, `install`,
+`remove`; `RcChange` and `RcResult` say what happened); the earwig window
+does the same through `earwig_ui::shell_proxy_panel`.
+
+### Name projects
+
+`AppInfo::project` is the folder name and `AppInfo::package` is the
+manifest's name, when there is one. Pick by the user's choice:
+`ProjectNaming {Folder, Package}` (default `Folder`; `as_str`, `parse`,
+`label`) with `AppInfo::display_title(naming)`,
+`ProjectInfo::display_name(naming)` and
+`ProjectInfo::other_name(naming)`, which returns the other name as
+`Option<(&'static str, &str)>` for a secondary row. `overview::manifest_name(root)`
+and `manifest_name_for(root, exe)` read the manifest directly (the second
+resolves a virtual Cargo workspace root to the member that builds
+`exe`). `ListenerPicker::naming` / `set_naming` carry the choice in the
+list.
 
 ### Read the stream from the CLI instead
 
@@ -845,29 +889,36 @@ These docs were first written against commit `55bd8ac`. Commit `6a67d1d`
 added this while they were being written. This section was checked
 against `6a67d1d` by reading the source and compiling the example below.
 
-**Building.** `earwig-core`'s default feature `interpose` compiles
+**Building.** The `interpose` feature compiles
 `crates/earwig-core/interpose/earwig_interpose.c` in `build.rs` with
-`clang -dynamiclib -O2 -Wall -Wextra -Werror` for arm64 and x86_64. The
-build fails with a message if clang is missing: install Xcode's command
-line tools, set `EARWIG_CLANG`, or build with
-`default-features = false`. Without the feature, and off macOS, sessions
-report in-process traffic as unavailable; the Python agent does not need
-it.
+`clang -dynamiclib -O2 -Wall -Wextra -Werror` for arm64 and x86_64. It is
+off by default in `earwig-core`, so an embedder needs no clang, and on
+by default in the `earwig` crate (`interpose = ["earwig-core/interpose"]`
+in its `default`). `earwig-core`'s own tests turn it on through a
+dev-dependency on itself. `EARWIG_CLANG` names another clang and is
+checked again when it changes. If clang cannot be run, `build.rs` prints
+a `cargo:warning` and builds without the interposer; `earwig caps` then
+says "no requests in-process  this build has no interposer: no clang was
+found when it was built". The same happens without the feature and off
+macOS. The Python agent does not need it.
 
-**A consumer that does not want code loaded into the programs it
-starts** sets `SessionOptions::in_process`. Both helpers are on by
-default, so an embedding app gets them unless it opts out:
+**Opt in.** `InProcessOptions::default()` is `InProcessOptions::OFF`:
+nothing is loaded and nothing is written to disk. `InProcessOptions::ON`
+turns both helpers on. A consumer that wants them sets
+`SessionOptions::in_process`. `earwig run`, `earwig restart`, the
+window's "Run a command" and `SessionView`'s restart options use `ON`;
+`--no-in-process` gives `OFF`.
 
 ```rust
 use earwig_core::{Event, InProcessOptions, Session, SessionOptions};
 
 fn main() -> earwig_core::Result<()> {
-    // Both helpers are on by default. This turns the interposer off and
-    // keeps the Python agent; `InProcessOptions::OFF` turns off both.
+    // `ON` loads both helpers. This keeps the Python agent and leaves the
+    // interposer out; the default, `InProcessOptions::OFF`, loads neither.
     let opts = SessionOptions {
         in_process: InProcessOptions {
             traffic: false,
-            ..InProcessOptions::default()
+            ..InProcessOptions::ON
         },
         ..SessionOptions::default()
     };

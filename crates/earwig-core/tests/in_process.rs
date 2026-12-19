@@ -43,7 +43,7 @@ fn options(helpers: &Path) -> SessionOptions {
     SessionOptions {
         in_process: InProcessOptions {
             helpers_dir: Some(helpers.to_path_buf()),
-            ..InProcessOptions::default()
+            ..InProcessOptions::ON
         },
         ..SessionOptions::default()
     }
@@ -491,5 +491,208 @@ fn rust_server_requests_and_connection_rows() {
     // Not Python: the agent never connects; the status says so.
     s.stop();
     drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Python app that, for each request it serves, calls a local "model
+/// server" over plain HTTP twice: with urllib (a blocking socket) and with
+/// asyncio streams (a non-blocking connect, as httpx and aiohttp do).
+const CALLER: &str = r#"
+import asyncio, json, sys, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MODEL = int(sys.argv[1])
+# No proxy, whatever the environment says.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def ask_blocking(q):
+    req = urllib.request.Request(
+        "http://127.0.0.1:%d/invocations" % MODEL,
+        data=json.dumps({"method": "generate", "prompt": q}).encode(),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    with OPENER.open(req, timeout=10) as r:
+        return r.read()
+
+async def ask_async(q):
+    r, w = await asyncio.open_connection("127.0.0.1", MODEL)
+    body = json.dumps({"method": "embed", "text": q}).encode()
+    w.write(
+        b"POST /invocations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+        + body
+    )
+    await w.drain()
+    data = await r.read()
+    w.close()
+    return data
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        a = ask_blocking("hi")
+        b = asyncio.run(ask_async("hi"))
+        out = json.dumps({"blocking": len(a), "async": len(b)}).encode()
+        print("asked the model", flush=True)
+        self.send_response(200)
+        self.send_header("content-length", str(len(out)))
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *a):
+        pass
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print("listening on %d" % server.server_address[1], flush=True)
+server.serve_forever()
+"#;
+
+/// A stand-in for a local model server, not started by earwig: answers
+/// every `POST /invocations` with JSON.
+fn model_server() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let out = br#"{"answer":"42","tokens":3}"#;
+            let _ = s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    out.len()
+                )
+                .as_bytes(),
+            );
+            let _ = s.write_all(out);
+        }
+    });
+    port
+}
+
+/// The open item "a server calling a local model shows only byte
+/// counts": an app started under earwig makes plain-HTTP calls to another
+/// local server, and each call is a decoded outbound flow (method, path,
+/// status, both bodies) with its connection row, without capture or a
+/// proxy.
+#[test]
+fn python_app_outgoing_calls_to_a_local_server() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !inproc::interposer_built() {
+        return skip("this build has no interposer (feature `interpose`)");
+    }
+    let py = match python() {
+        Ok(p) => p,
+        Err(e) => return skip(&e),
+    };
+    if let DyldPolicy::Ignored(why) | DyldPolicy::Unknown(why) = inproc::dyld_policy(&py) {
+        return skip(&format!("{}: {why}", py.display()));
+    }
+    let model = model_server();
+    let dir = tmp_dir("out");
+    std::fs::write(dir.join("caller.py"), CALLER).unwrap();
+    let mut opts = options(&dir.join("helpers"));
+    opts.capture = false;
+    let cmd = [
+        py.to_string_lossy().into_owned(),
+        dir.join("caller.py").to_string_lossy().into_owned(),
+        model.to_string(),
+    ];
+    let s = Session::launch_with(&cmd, opts).expect("launch");
+    let rx = s.subscribe();
+    let mut seen = Vec::new();
+    assert!(
+        collect(&rx, Duration::from_secs(30), &mut seen, |e| port_from_logs(
+            e
+        )
+        .is_some()),
+        "the app did not print its port: {seen:?}"
+    );
+    let port = port_from_logs(&seen).unwrap();
+    let reply = request(
+        port,
+        "GET /ask HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+    let outgoing = |e: &[Event], marker: &str| -> Option<Flow> {
+        e.iter().rev().find_map(|e| match e {
+            Event::Flow(f)
+                if f.in_process
+                    && f.direction == earwig_core::model::Direction::Outbound
+                    && f.remote.port() == model
+                    && f.response.is_some()
+                    && f.http.as_ref().is_some_and(|h| {
+                        h.body_preview
+                            .as_deref()
+                            .is_some_and(|b| b.contains(marker))
+                    }) =>
+            {
+                Some((**f).clone())
+            }
+            _ => None,
+        })
+    };
+    let ok = collect(&rx, Duration::from_secs(15), &mut seen, |e| {
+        outgoing(e, "generate").is_some()
+            && outgoing(e, "embed").is_some()
+            && flow_for(e, "GET", "/ask").is_some()
+    });
+    assert!(
+        ok,
+        "outgoing calls not decoded: {:#?}",
+        s.flows(&Default::default())
+    );
+    for marker in ["generate", "embed"] {
+        let f = outgoing(&seen, marker).unwrap();
+        let req = f.http.as_ref().unwrap();
+        let resp = f.response.as_ref().unwrap();
+        assert_eq!(req.method.as_deref(), Some("POST"), "{marker}");
+        assert_eq!(req.path.as_deref(), Some("/invocations"), "{marker}");
+        assert_eq!(resp.status, Some(200), "{marker}");
+        assert!(
+            resp.body_preview
+                .as_deref()
+                .is_some_and(|b| b.contains("\"answer\"")),
+            "{marker}: {resp:?}"
+        );
+        assert!(f.remote.ip().is_loopback());
+        assert_eq!(f.pid, Some(s.pid()));
+        // Its connection row: outbound to the model's port.
+        let conn = f.connection_id.expect("connection id");
+        let ok = collect(&rx, Duration::from_secs(10), &mut seen, |_| {
+            s.connections(&Default::default())
+                .iter()
+                .any(|c| c.id == conn && c.remote.port() == model)
+        });
+        assert!(ok, "{:?}", s.connections(&Default::default()));
+    }
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::Log(l) if l.message.contains("asked the model")))
+    );
+    let pid = s.pid();
+    s.stop();
+    drop(s);
+    let t = Instant::now();
+    while earwig_core::platform::is_alive(pid) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

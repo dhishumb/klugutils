@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "proxy")]
 mod ca;
+pub mod rc;
 #[cfg(feature = "proxy")]
 mod relay;
 #[cfg(feature = "proxy")]
@@ -128,6 +129,21 @@ pub fn ca_dir() -> PathBuf {
 /// earwig's data directory: `~/Library/Application Support/earwig` on
 /// macOS (`$XDG_DATA_HOME/earwig` or `~/.local/share/earwig` elsewhere).
 pub(crate) fn data_dir() -> PathBuf {
+    // This crate's own unit tests never touch the real one.
+    #[cfg(test)]
+    {
+        std::env::temp_dir()
+            .join(format!("earwig-unit-tests-{}", std::process::id()))
+            .join("earwig")
+    }
+    #[cfg(not(test))]
+    {
+        real_data_dir()
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn real_data_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);

@@ -70,23 +70,70 @@ fn same_details(a: &ProcessOverview, b: &ProcessOverview) -> bool {
     strip(a) == strip(b)
 }
 
+/// How long a launched session waits for its app to listen before the
+/// first overview describes the launcher itself.
+const APP_WAIT: Duration = Duration::from_secs(6);
+
+/// The process a launched session is about: `root` itself when it listens
+/// on a TCP port, else the first of its descendants (nearest first) that
+/// does, so `earwig run -- uv run server.py` describes the Python server,
+/// not `uv`. `None` when nothing in the tree listens.
+pub(crate) fn listening_app_pid(root: u32) -> Option<u32> {
+    let mut pids = vec![root];
+    pids.extend(platform::descendants(root));
+    let listening: std::collections::HashSet<u32> = platform::listen_sockets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.pid)
+        .collect();
+    pids.into_iter().find(|p| listening.contains(p))
+}
+
 /// The overview thread: resources every second, the rest every few
 /// seconds; an `overview` event when something but the resources changed
 /// (and every [`RESEND_EVERY`]).
-pub(super) fn start_overview(hub: &Arc<Hub>, include_children: bool) {
+///
+/// For a launched program the overview follows the **app**: the process
+/// in its tree that listens ([`listening_app_pid`]), so a launcher (`uv
+/// run`, `npm start`, a shell) is named and typed after the server it
+/// starts. The first overview waits up to [`APP_WAIT`] for it; when
+/// nothing listens by then, it describes the launched process.
+pub(super) fn start_overview(hub: &Arc<Hub>, include_children: bool, launched: bool) {
     let hub = Arc::clone(hub);
     spawn_named("earwig-overview", move || {
-        let mut ins = Inspector::new(hub.pid);
+        let started = Instant::now();
+        let mut app = hub.pid;
+        let mut ins = Inspector::new(app);
         let mut last_details: Option<Instant> = None;
         let mut last_sent: Option<(Instant, ProcessOverview)> = None;
         loop {
             if hub.stopping() || hub.exited() || !platform::is_alive(hub.pid) {
                 break;
             }
+            let details_due = last_details.is_none_or(|t| t.elapsed() >= DETAILS_EVERY);
+            let mut ready = true;
+            if launched && details_due {
+                match listening_app_pid(hub.pid) {
+                    Some(p) if p != app && platform::is_alive(p) => {
+                        app = p;
+                        ins = Inspector::new(app);
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Not listening (yet): keep the current one, but
+                        // give a launcher time before the first overview.
+                        if app != hub.pid && !platform::is_alive(app) {
+                            app = hub.pid;
+                            ins = Inspector::new(app);
+                        }
+                        ready = last_sent.is_some() || started.elapsed() >= APP_WAIT;
+                    }
+                }
+            }
             if let Some(r) = ins.sample() {
                 hub.push_resources(r);
             }
-            if last_details.is_none_or(|t| t.elapsed() >= DETAILS_EVERY) {
+            if details_due && ready {
                 last_details = Some(Instant::now());
                 let conns: Vec<Connection> = hub.lock().connections.rows().to_vec();
                 if let Some(o) = ins.overview(include_children, Some(&conns)) {
@@ -100,10 +147,19 @@ pub(super) fn start_overview(hub: &Arc<Hub>, include_children: bool) {
                     }
                 }
             }
-            // Sleep in small steps so stopping is quick.
-            let until = Instant::now() + SAMPLE_EVERY;
+            // Sleep in small steps so stopping is quick; a launched
+            // program's app is looked for more often until it is found.
+            let step = if launched && last_sent.is_none() {
+                Duration::from_millis(300)
+            } else {
+                SAMPLE_EVERY
+            };
+            let until = Instant::now() + step;
             while Instant::now() < until && !hub.stopping() {
                 std::thread::sleep(Duration::from_millis(100));
+            }
+            if launched && last_sent.is_none() {
+                last_details = None;
             }
         }
     });

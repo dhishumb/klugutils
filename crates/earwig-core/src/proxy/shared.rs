@@ -53,6 +53,8 @@ pub const STATE_DIR_ENV: &str = "EARWIG_STATE_DIR";
 pub const STATE_FILE: &str = "shared-proxy.state";
 /// The lock its owner holds while the proxy runs.
 pub const LOCK_FILE: &str = "shared-proxy.lock";
+/// A request to the owner to stop ([`request_stop`]).
+pub const STOP_FILE: &str = "shared-proxy.stop";
 /// The state file's format version.
 pub const STATE_SCHEMA: u32 = 1;
 /// State files larger than this are refused.
@@ -479,6 +481,107 @@ pub fn remove_stale_state(dir: &Path) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+/// Ask the owner of the running proxy `state` to stop: writes
+/// [`STOP_FILE`] naming it (pid and start time, so a request can never
+/// stop a later proxy). Every `Session::shared_proxy` (feature `proxy`)
+/// checks for it a few times a second and stops itself, which removes the
+/// state file; shells then let go at their next prompt. This is how
+/// `earwig proxy off` turns off a proxy the window runs, and the window
+/// one that `earwig proxy on` started.
+pub fn request_stop(dir: &Path, state: &SharedProxyState) -> std::io::Result<()> {
+    ensure_state_dir(dir)?;
+    let tmp = dir.join(format!(".{STOP_FILE}.{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        write!(f, "pid={}\nstarted_ms={}\n", state.pid, state.started_ms)?;
+        f.sync_all()?;
+        fs::rename(&tmp, dir.join(STOP_FILE))
+    };
+    let r = write();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Whether a stop request ([`request_stop`]) names `state`.
+pub fn stop_requested(dir: &Path, state: &SharedProxyState) -> bool {
+    let p = dir.join(STOP_FILE);
+    let Ok(meta) = fs::symlink_metadata(&p) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.uid() != euid() || meta.len() > 256 {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&p) else {
+        return false;
+    };
+    let want = format!("pid={}\nstarted_ms={}\n", state.pid, state.started_ms);
+    text == want
+}
+
+/// Remove a stop request (the owner does when it stops).
+#[cfg_attr(not(feature = "proxy"), allow(dead_code))]
+pub(crate) fn clear_stop_request(dir: &Path) {
+    let p = dir.join(STOP_FILE);
+    if fs::symlink_metadata(&p).is_ok_and(|m| m.uid() == euid()) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// What [`stop`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopOutcome {
+    /// Nothing was running.
+    NotRunning,
+    /// Nothing was running; a stale or invalid state file was removed.
+    RemovedStale,
+    /// The proxy stopped (its state file is gone).
+    Stopped(SharedProxyState),
+    /// The request was written but the owner has not stopped within the
+    /// wait (it may be busy, or an older earwig that does not read
+    /// requests).
+    Requested(SharedProxyState),
+}
+
+/// Turn the shared proxy off, whoever runs it: a stop request
+/// ([`request_stop`]), then wait up to `wait` for its state file to go.
+/// Stale and invalid state files are removed instead. Never signals a
+/// process.
+pub fn stop(dir: &Path, wait: Duration) -> std::io::Result<StopOutcome> {
+    match shared_status(dir) {
+        SharedProxyStatus::NotRunning => Ok(StopOutcome::NotRunning),
+        SharedProxyStatus::Stale { .. } | SharedProxyStatus::Invalid { .. } => {
+            Ok(if remove_stale_state(dir) {
+                StopOutcome::RemovedStale
+            } else {
+                StopOutcome::NotRunning
+            })
+        }
+        SharedProxyStatus::Running(s) => {
+            request_stop(dir, &s)?;
+            let deadline = std::time::Instant::now() + wait;
+            loop {
+                let same = matches!(read_state(dir), Ok(Some(ref now)) if now.pid == s.pid && now.started_ms == s.started_ms);
+                if !same {
+                    return Ok(StopOutcome::Stopped(s));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Ok(StopOutcome::Requested(s));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }
 

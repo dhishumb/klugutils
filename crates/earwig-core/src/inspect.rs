@@ -13,9 +13,9 @@ use crate::listeners::{AppInfo, app_info_of, home_dir, markers_at};
 use crate::model::{ConnState, Connection, Direction, Protocol, now_ms};
 use crate::overview::{
     CodeSection, EnvSection, ListenPort, NetworkSummary, ProcessOverview, ProcessSection,
-    ProjectInfo, RemoteCount, ResourceSample, RuntimeInfo, RuntimeKind, deps_text, entry_script,
-    frameworks, git_dirty, git_info, go_version, has_rust_markers, macho_section, own_source_files,
-    project_name, python_venv, symbols_info,
+    ProjectInfo, RemoteCount, ResourceSample, RuntimeInfo, RuntimeKind, deps_text_for,
+    entry_script, frameworks, git_dirty, git_info, go_version, has_rust_markers, macho_section,
+    own_source_files, python_venv, symbols_info,
 };
 use crate::platform;
 
@@ -182,7 +182,7 @@ fn code_section(
     match app.project_root.as_deref().map(PathBuf::from) {
         Some(root) => {
             let markers = markers_at(&root, &|p: &Path| p.exists());
-            deps = deps_text(&root);
+            deps = deps_text_for(&root, exe.map(Path::new));
             let mut git = git_info(&root, home.as_deref());
             if let Some(g) = &mut git
                 && let Some(r) = &g.root
@@ -192,7 +192,9 @@ fn code_section(
                     Err(e) => g.note = Some(e),
                 }
             }
-            let package = project_name(&root).filter(|p| Some(p) != app.project.as_ref());
+            // The same rule as the listener list's (`AppInfo::package`).
+            let package = crate::overview::manifest_name_for(&root, exe.map(Path::new))
+                .filter(|p| Some(p) != app.project.as_ref());
             code.project = Some(ProjectInfo {
                 root: root.to_string_lossy().into_owned(),
                 name: app.project.clone(),

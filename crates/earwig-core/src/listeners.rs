@@ -9,7 +9,7 @@ use crate::platform::{self, ListenSocket};
 
 mod app;
 
-pub use app::{AppCategory, AppInfo, AppRuntime, ProcessFacts};
+pub use app::{AppCategory, AppInfo, AppRuntime, ProcessFacts, ProjectNaming};
 pub(crate) use app::{markers_at, nearest_marked, runtime_of};
 
 /// The user's home folder (projects are looked for under it).
@@ -43,6 +43,10 @@ pub(crate) fn app_info_of(
         &|exe: &Path| Some(crate::inspect::probe_binary(exe).0),
     );
     a.started_ms = platform::proc_status(pid).map(|s| s.started_ms);
+    a.package = a
+        .project_root
+        .as_deref()
+        .and_then(|r| crate::overview::manifest_name_for(Path::new(r), exe.map(Path::new)));
     a
 }
 

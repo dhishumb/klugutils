@@ -59,19 +59,21 @@ Dependency rules:
   `cli.rs` turns flags into `SessionOptions` and prints events. Logic that
   another consumer would want belongs in core.
 
-Cargo features of `earwig-core`. `pcap` and `proxy` are off by default;
-`interpose` is on:
+Cargo features of `earwig-core`. All three are off by default, so an
+embedder needs no libpcap, no TLS stack and no `clang`. The `earwig`
+crate turns them on (`default = ["pcap", "proxy", "interpose"]`, with
+`interpose = ["earwig-core/interpose"]`):
 
 | Feature | Adds | Pulls in |
 | --- | --- | --- |
 | `pcap` | live packet capture (`session/capture.rs`) | libpcap through the `pcap` crate |
 | `proxy` | the HTTPS proxy server (`proxy/{ca,relay,server}.rs`, `session/proxy.rs`) | rustls (ring), rcgen, rustls-native-certs, webpki-roots |
-| `interpose` (default) | the [in-process interposer](#in-process-helpers), macOS only | a C file compiled by `build.rs` with the system `clang`; no crate |
+| `interpose` | the [in-process interposer](#in-process-helpers), macOS only | a C file compiled by `build.rs` with the system `clang`; no crate |
 
-The `earwig` binary turns both on. The protocol parsers (`net::*`),
+The `earwig` binary turns all three on. The protocol parsers (`net::*`),
 `redact`, `body`, `aws`, the proxy's option types and helpers, the shared
 proxy state, the shell code and the install plan are public and compile
-without either feature. `egui` and `eframe` are pinned to the same minor
+without any of them. `egui` and `eframe` are pinned to the same minor
 as Pluck so the widgets embed there.
 
 ### `earwig-core` modules
@@ -155,6 +157,15 @@ last lines, emits `exited` and stops the session.
 `stop()` (and `Drop`) sets the stop flag, runs stop hooks synchronously
 (the shared proxy removes its state file here), kills the launched
 process, cancels tool guards and stops the tap and unified log follower.
+
+`signal_launched(sig)` passes a signal to the launched program, as
+`earwig run` does with a SIGTERM or SIGHUP sent to it, and first
+remembers the program's descendants (pid, start time and uid). `stop`
+then SIGTERMs those that are still alive with the same start time and
+uid, and SIGKILLs the ones left after 2 s, so a shell child's
+grandchildren do not outlive a signal passed on. The launched program
+starts with SIGINT and SIGQUIT at their defaults (an ignored signal
+survives `exec`, and a script's background job ignores SIGINT).
 
 ## Data flow
 
@@ -252,13 +263,24 @@ and stays a `tcp` flow.
 
 - `net::http`: streaming HTTP/1.x, one direction at a time. Heads parsed
   with `httparse`; Content-Length, chunked and read-to-close bodies;
-  pipelining and keep-alive.
+  pipelining and keep-alive. Obsolete line folding (a header continued on
+  the next line, starting with a space or tab) is unfolded to one space,
+  in requests and responses.
 - `net::h2` + `net::hpack`: frames, header blocks with CONTINUATION,
   padding, priority, trailers, RST_STREAM, GOAWAY. A hand-written HPACK
   that degrades instead of guessing when the dynamic table is unknown.
 - `net::grpc` + `net::protobuf`: length-prefixed messages out of a
   stream's DATA, status from trailers, a schema-less field view.
 - `net::tls`: SNI and ALPN from the ClientHello. Nothing is decrypted.
+
+`summary.rs` fills `Flow::body_summary` (a public field, serde default)
+for every flow, from the already redacted body preview:
+`body_summary(&Flow)` and `summarize_body(&str)` read a JSON-RPC or MCP
+method, a GraphQL operation, an `action`, `type`, `operation` or
+`name`-like key, a model call or prompt-like text, or the first fields;
+for gRPC it is the method. It also runs on flows loaded from older
+exports. It skips credential-like keys and values. `FlowColumn::Summary`
+shows it after Request.
 
 Every parser is a pure function over bytes that returns `None` or an
 error value on malformed input and never panics. Redaction happens inside
@@ -290,6 +312,36 @@ skip the proxy's address so the same bytes are not decoded twice.
 adds the state file shells follow (`proxy/shared.rs`), guarded by an
 exclusive `flock` so one runs per state directory. `proxy/shell.rs`
 generates the zsh and bash code from the same `ENV_SPEC`.
+
+The "HTTPS proxy for my shells" toggle is built from three parts:
+
+- **The rc block** (`proxy/rc.rs`): `BEGIN` and `END` markers, `block`,
+  `find_block`, `with_block`, `without_block`, `plan_install`, `install`,
+  `remove` and `rc_status`. `RcEnv {home, zdotdir}` (`from_env`,
+  `rc_path`, `default_shells`) finds the files. The functions that
+  produce text are pure; `install` and `remove` write a temporary file in
+  the same directory and rename it, keep the file's mode, follow a
+  symlink to its target, and refuse broken markers and dangling links.
+  `RcChange` is `Added`, `Updated`, `Unchanged`, `Removed` or
+  `NotPresent`. Removal is byte-exact.
+- **The hook** (`shell-init --default-on`, from `proxy/shell.rs`): at each
+  prompt (zsh `precmd` and `preexec` through `add-zsh-hook`; bash
+  `PROMPT_COMMAND`) it reads the state file with builtins, checks the
+  owner pid with `kill -0` and, once per new proxy, that the port
+  answers, then exports the variables and `EARWIG_PROXY_ACTIVE=1`. When
+  the proxy goes away it restores the user's earlier values exactly.
+- **The stop request** (`proxy/shared.rs`): `request_stop` writes
+  `shared-proxy.stop` (`pid=N` and `started_ms=M`) next to the state
+  file. `Session::shared_proxy` runs a thread, `earwig-proxy-stop-request`,
+  that checks it every 200 ms and stops the session when it names this
+  proxy; a request for another pid or start time is ignored and cleared.
+  `stop(dir, wait)` returns `StopOutcome`: `NotRunning`, `RemovedStale`,
+  `Stopped` or `Requested` (asked, but still running after `wait`). The
+  CLI falls back to SIGTERM only on `Requested` for a verified
+  `earwig proxy` command.
+
+`earwig proxy on` starts `earwig proxy --background` detached with
+`setsid`, logging to `shared-proxy.log` (0600) in the state directory.
 
 ### The tap
 
@@ -332,6 +384,27 @@ directory changes, git state every 15 s. An `overview` event is emitted
 at start, when something other than the resource figures changes, and
 about every 10 s.
 
+For a launched command the first overview waits up to 6 s, polling every
+300 ms, for a listener in the launched tree
+(`session::ux::listening_app_pid`), and describes that process. If none
+appears it describes the launched command. `start_overview(hub,
+include_children, launched)` takes the launched pid for this. The CLI
+prints the overview line once per app pid.
+
+Project names: the code section carries the folder name (`project.name`)
+and the manifest's name (`project.package`, present when it differs).
+`overview::manifest_name(root)` reads `package.json`, `pyproject.toml`
+(`[project]`, then `[tool.poetry]`), `Cargo.toml` `[package]` and `go.mod`;
+`manifest_name_for(root, exe)` also resolves a virtual Cargo workspace root
+to the `[package] name` of the member that builds `exe`. The same
+`exe`-aware lookup picks the member whose dependencies feed the framework
+hints (`overview::deps_text_for(root, exe)`), matching both
+`dep = { workspace = true }` and `dep.workspace = true`. The SDK has
+`ProjectNaming {Folder, Package}` (default `Folder`; `as_str`, `parse`,
+`label`), `AppInfo::package` (serde default), `AppInfo::display_title`
+and `ProjectInfo::display_name` / `other_name`. The UI keeps the choice
+in `window.json` (`name_projects_by`).
+
 ### Profilers
 
 `session/profile.rs` runs each tool on a worker thread under a
@@ -373,7 +446,7 @@ Plain `std::thread`, named, no runtime. Per session:
 | `earwig-capture-<dev>` | full mode | one per interface |
 | `earwig-dns` | first lookup | reverse DNS |
 | `earwig-oslog` | unified log on | reads `log stream` |
-| `earwig-proxy`, `earwig-proxy-conn`, `earwig-proxy-pump`, `earwig-proxy-wait` | proxy | accept, one per client, events to the hub, proxy-only lifetime |
+| `earwig-proxy`, `earwig-proxy-conn`, `earwig-proxy-pump`, `earwig-proxy-wait`, `earwig-proxy-stop-request` | proxy | accept, one per client, events to the hub, proxy-only lifetime |
 | `earwig-tap`, `earwig-tap-conn` | tap | accept, two per connection |
 | profile workers | on request | one per running tool |
 
@@ -422,7 +495,7 @@ What the mode changes inside a session:
 | | Reduced | Full |
 | --- | --- | --- |
 | capture threads | none | `lo0` + default interface |
-| `Flow`s come from | proxy, tap, access-log lines | capture, proxy, tap |
+| `Flow`s come from | proxy, tap, in-process, access-log lines | capture, proxy, tap, in-process |
 | access-log rows (`Hub::access_rows`) | on | off |
 | connection names | reverse DNS, IP ranges, port | plus DNS answers, SNI, `Host` |
 
@@ -590,7 +663,11 @@ shorter than the sections above; the module docs of `inproc` are the
 fuller reference.
 
 A launched session (never an attached one) can see inside the program it
-started. `Session::launch_with` prepares the helpers before the spawn,
+started, when the options ask for it: `InProcessOptions::default()` is
+`InProcessOptions::OFF` (nothing loaded, nothing written), and
+`InProcessOptions::ON` turns both helpers on. The CLI's `run` and
+`restart`, the window's "Run a command" and the restart options use `ON`;
+`--no-in-process` gives `OFF`. `Session::launch_with` prepares the helpers before the spawn,
 because the program connects while it loads.
 
 ```text
@@ -608,7 +685,7 @@ because the program connects while it loads.
 
 | Piece | Where | Notes |
 | --- | --- | --- |
-| the interposer | `crates/earwig-core/interpose/earwig_interpose.c`, built by `build.rs` into a universal dylib and embedded with `include_bytes!` | cargo feature `interpose`, on by default, macOS only; needs the system `clang` (`EARWIG_CLANG` overrides) |
+| the interposer | `crates/earwig-core/interpose/earwig_interpose.c`, built by `build.rs` into a universal dylib and embedded with `include_bytes!` | cargo feature `interpose` (off by default in `earwig-core`, on in `earwig`), macOS only; needs the system `clang` (`EARWIG_CLANG` overrides it and is checked again when it changes). With no clang, `build.rs` emits a `cargo:warning` and builds without the interposer; `earwig caps` then says so |
 | the Python agent | `crates/earwig-core/agent/{sitecustomize.py, earwig_agent.py}`, embedded with `include_str!` | standard library only |
 | helper files on disk | `inproc::helpers_dir()`: `<state dir>/helpers/<version>-<hash of the helpers>` | written once, directory 0700 |
 | sockets | `inproc::socket_dir()`: a fresh 0700 directory per session under the temporary directory | removed when the session ends |
@@ -634,7 +711,11 @@ Additions to the wire format, all within schema 1: event `in_process`
 `ProfileSource::PythonAgent`. `KNOWN_TYPES` has 15 entries.
 
 The bytes the interposer sends go through the same `AppDecoder` and the
-same redaction as capture, the proxy and the tap.
+same redaction as capture, the proxy and the tap. Outbound plain-HTTP
+calls of the app (`urllib`, asyncio and `httpx` style) become in-process
+flows too, shown as `->` rows. The agent server reports changes of the
+Python process list one at a time (a lock held across the report), so a
+stale list cannot arrive last.
 
 Not described here because it was not traced in detail: the interposer's
 internal re-entrancy and fork handling, and how the receiver's sink waits

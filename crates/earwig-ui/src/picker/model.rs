@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
-use earwig_core::{AppCategory, AppInfo, Listener, ProcessFacts};
+use earwig_core::{AppCategory, AppInfo, Listener, ProcessFacts, ProjectNaming};
 
 /// One process.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,7 +68,18 @@ impl Card {
 /// The listeners as cards, one per process, in pid order. A listener
 /// without [`AppInfo`] (an SDK user's own list) is classified from its
 /// name and command line alone.
+#[cfg(test)]
 pub(crate) fn cards(listeners: &[Listener], home: Option<&str>) -> Vec<Card> {
+    cards_named(listeners, home, ProjectNaming::Folder)
+}
+
+/// [`cards`], with your projects titled per `naming` (folder or package
+/// name); the filter matches both names either way.
+pub(crate) fn cards_named(
+    listeners: &[Listener],
+    home: Option<&str>,
+    naming: ProjectNaming,
+) -> Vec<Card> {
     let mut by_pid: BTreeMap<u32, Card> = BTreeMap::new();
     for l in listeners {
         let c = by_pid.entry(l.pid).or_insert_with(|| {
@@ -100,12 +111,14 @@ pub(crate) fn cards(listeners: &[Listener], home: Option<&str>) -> Vec<Card> {
     }
     let mut out: Vec<Card> = by_pid.into_values().collect();
     for c in &mut out {
+        c.app.title = c.app.display_title(naming).to_string();
         c.ports.sort_unstable();
         c.bound.sort_by_key(|b| b.0);
         c.haystack = [
             c.app.title.as_str(),
             c.app.label.as_str(),
             c.app.project.as_deref().unwrap_or(""),
+            c.app.package.as_deref().unwrap_or(""),
             c.app.runtime.as_str(),
             c.name.as_str(),
             c.command.as_str(),

@@ -1,9 +1,11 @@
-//! "HTTPS proxy for my shells": a toggle for the shared proxy
-//! (`earwig_core::Session::shared_proxy`) that shells set up with `earwig
-//! shell-init` follow, its state, and the one-time setup line.
+//! "HTTPS proxy for my shells": the one toggle for the shared proxy
+//! (`earwig_core::Session::shared_proxy`) that every shell with earwig's
+//! integration follows at its next prompt, its state, and whether the
+//! integration is installed (with Install / Remove).
 //!
-//! The widget only draws; the app owns the proxy session and acts on the
-//! returned [`ShellProxyAction`].
+//! The widget only draws; the app owns the proxy session and the rc files
+//! (`earwig_core::proxy::rc`) and acts on the returned
+//! [`ShellProxyAction`].
 
 use egui::{RichText, Ui};
 
@@ -11,6 +13,10 @@ use crate::theme::Tone;
 
 /// Label of the toggle (also its accessibility name).
 pub const TOGGLE_LABEL: &str = "HTTPS proxy for my shells";
+/// Label of the button that installs the shell integration.
+pub const INSTALL_LABEL: &str = "Install shell integration";
+/// Label of the button that removes it.
+pub const REMOVE_LABEL: &str = "Remove";
 
 /// What the shared proxy is doing, as the app sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,8 +30,8 @@ pub enum ShellProxyState {
         connections: u64,
         decrypted: u64,
     },
-    /// Running in another process (another earwig window, `earwig
-    /// proxy`, an app using the SDK). Shown, never touched.
+    /// Running in another process (`earwig proxy on`, another earwig
+    /// window, an app using the SDK). Unticking asks it to stop.
     Elsewhere {
         address: String,
         pid: u32,
@@ -39,19 +45,46 @@ pub enum ShellProxyState {
 pub enum ShellProxyAction {
     /// Start the shared proxy (and show its session).
     Start,
-    /// Stop it (shells let go at their next prompt).
+    /// Stop it, wherever it runs (shells let go at their next prompt).
     Stop,
     /// Show the proxy's session tab.
     Show,
-    /// Copy the setup line to the clipboard.
+    /// Copy the manual setup line to the clipboard.
     CopySetup,
+    /// Install the shell integration (no sudo).
+    InstallShell,
+    /// Remove the shell integration.
+    RemoveShell,
+}
+
+/// Whether shells are set up to follow the toggle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellIntegration {
+    /// The rc files that have earwig's block (`~/.zshrc`).
+    pub installed_in: Vec<String>,
+    /// Where Install writes (`~/.zshrc`).
+    pub install_to: String,
+    /// Why the rc files cannot be read or changed, if they cannot.
+    pub problem: Option<String>,
+}
+
+impl ShellIntegration {
+    pub fn installed(&self) -> bool {
+        !self.installed_in.is_empty()
+    }
 }
 
 /// Everything the panel shows.
 #[derive(Clone, Debug)]
 pub struct ShellProxyPanel<'a> {
     pub state: &'a ShellProxyState,
-    /// The line for the shell's rc file: `eval "$(earwig shell-init zsh)"`.
+    /// Whether shells follow the toggle.
+    pub integration: &'a ShellIntegration,
+    /// What Install or Remove just did ("Added the earwig block to
+    /// ~/.zshrc").
+    pub message: Option<&'a str>,
+    /// The manual line for the shell's rc file: `eval "$(earwig shell-init
+    /// zsh --default-on)"`.
     pub setup_line: &'a str,
     /// Where it goes: `~/.zshrc`.
     pub rc_file: &'a str,
@@ -59,11 +92,11 @@ pub struct ShellProxyPanel<'a> {
     pub login_shell: Option<&'a str>,
     /// Whether earwig can set up that shell (zsh or bash).
     pub shell_supported: bool,
-    /// The last start failure.
+    /// The last failure.
     pub error: Option<&'a str>,
     /// The setup line was just copied.
     pub copied: bool,
-    /// Whether "Shell setup" starts open (the user can toggle it; egui
+    /// Whether "Details" starts open (the user can toggle it; egui
     /// remembers). Closed suits short windows.
     pub setup_open: bool,
 }
@@ -100,24 +133,25 @@ pub fn shell_proxy_status(state: &ShellProxyState) -> Option<(Tone, String)> {
     }
 }
 
+fn small(ui: &mut Ui, text: &str, tone: Option<Tone>) {
+    let mut t = RichText::new(text).small();
+    t = match tone {
+        Some(tone) => t.color(tone.of(ui)),
+        None => t.weak(),
+    };
+    ui.add(egui::Label::new(t).wrap());
+}
+
 /// Draw the panel; returns what the user clicked.
 pub fn shell_proxy_panel(ui: &mut Ui, p: &ShellProxyPanel<'_>) -> Option<ShellProxyAction> {
     let mut action = None;
-    let elsewhere = matches!(p.state, ShellProxyState::Elsewhere { .. });
     let mut on = !matches!(p.state, ShellProxyState::Off { .. });
-    let r = ui
-        .add_enabled(!elsewhere, egui::Checkbox::new(&mut on, TOGGLE_LABEL))
-        .on_hover_text(
-            "Runs earwig's HTTPS proxy on 127.0.0.1 for your shells. A shell set up once \
-             (below) and switched on with `earwig-proxy on` sends the commands it starts \
-             through it, so their HTTPS is decrypted and shown in a session tab. Turning \
-             this off (or quitting earwig) stops it; those shells put their variables \
-             back at their next prompt.",
-        )
-        .on_disabled_hover_text(
-            "Another process runs the shared proxy; only one runs at a time. Turn it off \
-             there.",
-        );
+    let r = ui.checkbox(&mut on, TOGGLE_LABEL).on_hover_text(
+        "Runs earwig's HTTPS proxy on 127.0.0.1. Every shell with earwig's integration \
+             sends the commands it starts through it from its next prompt, so their HTTPS is \
+             decrypted and shown in a tab. Off (or quitting earwig): those shells put their \
+             own proxy settings back at their next prompt. Remembered for the next start.",
+    );
     if r.changed() {
         action = Some(if on {
             ShellProxyAction::Start
@@ -127,13 +161,13 @@ pub fn shell_proxy_panel(ui: &mut Ui, p: &ShellProxyPanel<'_>) -> Option<ShellPr
     }
     match p.state {
         ShellProxyState::Off { note } => {
-            ui.label(
-                RichText::new("Off: shells that ran `earwig-proxy on` connect directly.")
-                    .weak()
-                    .small(),
+            small(
+                ui,
+                "Off: shells connect directly, with their own settings.",
+                None,
             );
             if let Some(n) = note {
-                ui.add(egui::Label::new(RichText::new(n).color(Tone::Warn.of(ui)).small()).wrap());
+                small(ui, n, Some(Tone::Warn));
             }
         }
         ShellProxyState::Running {
@@ -173,29 +207,92 @@ pub fn shell_proxy_panel(ui: &mut Ui, p: &ShellProxyPanel<'_>) -> Option<ShellPr
             };
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!(
-                        "Running in another earwig process ({who}) on {address}."
-                    ))
-                    .color(Tone::Info.of(ui)),
+                    RichText::new(format!("Running in another process ({who}) on {address}."))
+                        .color(Tone::Info.of(ui)),
                 )
                 .wrap(),
             );
-            ui.label(
-                RichText::new("Shells follow that one; its traffic shows there.")
-                    .weak()
-                    .small(),
+            small(
+                ui,
+                "Shells follow it; its traffic shows there. Untick to turn it off.",
+                None,
             );
         }
     }
-    if let Some(e) = p.error {
-        ui.add(egui::Label::new(RichText::new(e).color(Tone::Bad.of(ui)).small()).wrap());
+    // Whether the toggle reaches any shell.
+    let i = p.integration;
+    if let Some(problem) = &i.problem {
+        small(ui, problem, Some(Tone::Warn));
+    } else if i.installed() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Shells follow it: set up in {}",
+                    i.installed_in.join(", ")
+                ))
+                .small()
+                .color(Tone::Good.of(ui)),
+            );
+            if ui
+                .small_button(REMOVE_LABEL)
+                .on_hover_text(format!(
+                    "take earwig's marked block out of {} (nothing else changes)",
+                    i.installed_in.join(", ")
+                ))
+                .clicked()
+            {
+                action = Some(ShellProxyAction::RemoveShell);
+            }
+        });
+    } else {
+        small(
+            ui,
+            "Shells are not set up: the toggle reaches only shells with earwig's integration.",
+            Some(Tone::Warn),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(INSTALL_LABEL)
+                .on_hover_text(format!(
+                    "add a marked block to {} that loads earwig's prompt hook (no sudo; \
+                     `earwig uninstall --shell-only` or Remove takes it out)",
+                    i.install_to
+                ))
+                .clicked()
+            {
+                action = Some(ShellProxyAction::InstallShell);
+            }
+            ui.label(
+                RichText::new(format!("adds a block to {}", i.install_to))
+                    .weak()
+                    .small(),
+            );
+        });
     }
-    egui::CollapsingHeader::new(RichText::new("Shell setup").small())
+    if let Some(m) = p.message {
+        small(ui, m, Some(Tone::Good));
+    }
+    if let Some(e) = p.error {
+        small(ui, e, Some(Tone::Bad));
+    }
+    egui::CollapsingHeader::new(RichText::new("Details").small())
         .id_salt("earwig-shell-setup")
         .default_open(p.setup_open)
         .show(ui, |ui| {
+            small(
+                ui,
+                "Only commands started from a set-up shell while the proxy runs are decrypted, \
+                 not apps already running or opened from the Finder or Dock.",
+                None,
+            );
+            small(
+                ui,
+                "Without the window: `earwig proxy on` / `earwig proxy off`. One shell only: \
+                 `earwig-proxy off` (or `on`).",
+                None,
+            );
             ui.label(
-                RichText::new(format!("Once, add this line to {}:", p.rc_file))
+                RichText::new(format!("By hand instead, in {}:", p.rc_file))
                     .weak()
                     .small(),
             );
@@ -211,45 +308,18 @@ pub fn shell_proxy_panel(ui: &mut Ui, p: &ShellProxyPanel<'_>) -> Option<ShellPr
                 }
                 ui.add(egui::Label::new(RichText::new(p.setup_line).monospace().small()).wrap());
             });
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Then `earwig-proxy on` in a shell (`off` to stop, `status`). Only \
-                         commands started from that shell while the proxy runs are decrypted, \
-                         not apps already running or opened from the Finder or Dock.",
-                    )
-                    .weak()
-                    .small(),
-                )
-                .wrap(),
-            );
             match (p.login_shell, p.shell_supported) {
-                (Some(sh), true) => {
-                    ui.label(
-                        RichText::new(format!("Your login shell: {sh}"))
-                            .color(Tone::Good.of(ui))
-                            .small(),
-                    );
-                }
-                (Some(sh), false) => {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "Your login shell is {sh}: earwig sets up zsh and bash only."
-                            ))
-                            .color(Tone::Warn.of(ui))
-                            .small(),
-                        )
-                        .wrap(),
-                    );
-                }
-                (None, _) => {
-                    ui.label(
-                        RichText::new("Login shell unknown ($SHELL is not set).")
-                            .color(Tone::Warn.of(ui))
-                            .small(),
-                    );
-                }
+                (Some(sh), true) => small(ui, &format!("Your login shell: {sh}"), Some(Tone::Good)),
+                (Some(sh), false) => small(
+                    ui,
+                    &format!("Your login shell is {sh}: earwig sets up zsh and bash only."),
+                    Some(Tone::Warn),
+                ),
+                (None, _) => small(
+                    ui,
+                    "Login shell unknown ($SHELL is not set).",
+                    Some(Tone::Warn),
+                ),
             }
         });
     action

@@ -292,7 +292,12 @@ pub fn human_overview_line(o: &ProcessOverview) -> String {
         .code
         .project
         .as_ref()
-        .and_then(|p| p.name.clone())
+        .map(|p| match (&p.name, &p.package) {
+            (Some(n), Some(pkg)) => format!("{n} (package {pkg})"),
+            (Some(n), None) => n.clone(),
+            (None, Some(pkg)) => pkg.clone(),
+            (None, None) => "-".into(),
+        })
         .unwrap_or_else(|| "-".into());
     format!(
         "earwig: {} (pid {}) · {rt} · project {project} · cwd {} · stdout {}",
@@ -307,10 +312,13 @@ pub fn human_overview_line(o: &ProcessOverview) -> String {
 const TAP_SHOWN: u64 = u64::MAX;
 const OVERVIEW_SHOWN: u64 = u64::MAX - 1;
 
-/// The `overview` event: its first line only (it repeats as it changes).
+/// The `overview` event: one line per app process (it repeats as it
+/// changes). A launched program's overview moves from the launcher to the
+/// server it starts (`uv run server.py`: Python, not uv) when that one
+/// listens, and is printed again then.
 pub fn human_overview_event(o: &ProcessOverview, printed: &mut HashSet<u64>) -> Option<String> {
     printed
-        .insert(OVERVIEW_SHOWN)
+        .insert(OVERVIEW_SHOWN - u64::from(o.process.pid) - 1)
         .then(|| human_overview_line(o))
 }
 
@@ -538,7 +546,7 @@ pub fn restart(
     // As `run`: Ctrl-C reaches the program, a signal sent to earwig alone
     // is passed on; earwig waits for its end.
     capture_stop_signals();
-    let code = pump(&session, o, json, OnSignal::Forward(session.pid()));
+    let code = pump(&session, o, json, OnSignal::Forward);
     if let Some(path) = &p.export {
         write_export(&session, path, json);
     }

@@ -52,8 +52,10 @@ taken from crates. That keeps the dependency tree small and puts the
 burden of correctness on the tests here.
 
 `earwig-core` with default features links neither libpcap nor any TLS
-code. Its one default feature, `interpose`, compiles a C file from this
-repository with the system `clang`.
+code, and builds no C. Its feature `interpose`, off by default in
+`earwig-core` and on in the `earwig` crate, compiles a C file from this
+repository with the system `clang`; with no clang the build warns and
+leaves the interposer out.
 
 ## What earwig reads
 
@@ -101,13 +103,16 @@ Things to know about that list:
 | stops and restarts a process | "Restart under earwig", `earwig restart`, after confirmation | start it again where it was |
 | starts a program | `earwig run`, "Run a command" | it stops with the session |
 | sets environment variables **of a program it starts** | in-process helpers (`DYLD_INSERT_LIBRARIES`, `PYTHONPATH`, `PYTHONUNBUFFERED`, `EARWIG_*`), proxy, `--malloc-stacks`, `--node-inspect` | per process; nothing to undo |
-| loads a library and a Python module **into a program it starts** | by default; `--no-in-process` turns it off | restart the program without earwig |
-| files under `~/Library/Application Support/earwig` | proxy, shared proxy, window | delete the directory |
+| loads a library and a Python module **into a program it starts** | `earwig run`, `earwig restart`, "Run a command" and the restart dialog; `--no-in-process` turns it off. The SDK's default is off | restart the program without earwig |
+| files under `~/Library/Application Support/earwig` | proxy, shared proxy (state, lock, stop request, background log), window | delete the directory |
+| a marked block in `${ZDOTDIR:-$HOME}/.zshrc` (and `~/.bashrc` if it exists) | `earwig install`, `earwig install --shell-only`, the window's **Install shell integration** | `earwig uninstall --shell-only`, **Remove** in the window |
+| a background `earwig proxy` process | `earwig proxy on`, the window's toggle | `earwig proxy off`, untick, quit the window |
 | the BPF group, a boot script, a launchd job | `earwig install` only | `earwig uninstall` |
 
 earwig does not attach a debugger to, inject code into, or load a
 library into a process that is **already running**. It does load two
-helpers into programs it **starts**, by default; see
+helpers into programs it **starts**, when `earwig run`, `restart` or the
+window ask for it (the SDK does so only if the embedder opts in); see
 [In-process helpers](#in-process-helpers).
 
 Restart only acts on processes you own that earwig did not start. It
@@ -220,7 +225,8 @@ only what you start through the proxy.
 - **Per-process environment only.** `earwig run --proxy` sets the proxy
   and CA variables in the launched program's environment. Nothing
   system-wide changes: no network proxy setting, no `launchctl setenv`,
-  no dotfile.
+  no dotfile (the proxy itself edits none; the optional shell block is
+  described under [The shared proxy and shells](#the-shared-proxy-and-shells)).
 - **A running process cannot be redirected.** Attaching never decrypts.
 - **Pinned hosts are not broken.** A client that refuses the certificate
   is reported; `--proxy-passthrough` tunnels the host without decrypting.
@@ -228,9 +234,37 @@ only what you start through the proxy.
 
 ### The shared proxy and shells
 
-- earwig never edits `~/.zshrc` or `~/.bashrc`. You add the `eval` line.
-- A shell follows the proxy only after `earwig-proxy on` (or with
-  `--default-on`, which the help text warns about).
+- **The one dotfile edit.** `earwig install` (or `--shell-only`, or
+  **Install shell integration** in the window) appends one marked block
+  to `${ZDOTDIR:-$HOME}/.zshrc`, and to `~/.bashrc` when it exists. It
+  needs no sudo. The block is an empty line, a begin marker, two comment
+  lines, one line that runs `eval "$(earwig shell-init zsh
+  --default-on)"` if earwig is found (the absolute path, quoted, when it
+  is not on `PATH`), and an end marker. Nothing else in the file is read
+  for any purpose but finding the markers, and nothing else is changed.
+  The write goes to a temporary file in the same directory and is renamed
+  over the original, so a crash leaves either file whole; the file's mode
+  is kept (a new file is 0644). A symlinked rc file is edited at its
+  target and stays a link. Broken markers and a dangling link are
+  errors, and the file is left untouched. Removal takes out exactly the
+  block and the newline before it, byte for byte.
+- **Following is the default once installed.** The block uses
+  `--default-on`: while the shared proxy runs, every command in every
+  hooked shell is decrypted (git, aws, package managers). The toggle is
+  how you control that: nothing is decrypted while it is off. The help
+  text warns about `--default-on`. `earwig-proxy off` opts one shell out.
+- **Turning it on starts a process.** `earwig proxy on` starts
+  `earwig proxy --background`, detached, with its log in
+  `shared-proxy.log` in the state directory, mode 0600. The log holds
+  the proxy's own output and is overwritten at each start. The proxy stays up until it is
+  turned off, the machine restarts or it is killed.
+- **The stop request.** `earwig proxy off` writes `shared-proxy.stop`
+  (`pid=` and `started_ms=` of the proxy it means) in the state
+  directory, 0600 in the 0700 directory, and the running proxy checks it
+  every 200 ms. A request that names another pid or start time is
+  ignored. Anyone who can write in that directory can already stop the
+  proxy by deleting the state file or killing it as the same user, so the
+  file adds no new power.
 - The state file `shared-proxy.state` is 0600 in a 0700 directory,
   written atomically, removed when the proxy stops. An exclusive `flock`
   on `shared-proxy.lock` keeps it to one per user.
@@ -240,11 +274,15 @@ only what you start through the proxy.
   exist, and contain only plain characters; the file must be owned by you
   and not be a symlink; the owner pid must be alive; and once per new
   proxy the port must accept a connection. Otherwise nothing is exported.
+- **The hook reads data only.** At each prompt it reads the state file
+  with builtins (no process is started), and the same validation applies:
+  it never evaluates or sources the file.
 - When the proxy stops, the shell restores each variable exactly: unset,
   empty or set, exported or not. A variable you changed in the meantime
   is left as you set it.
-- `earwig proxy --stop` signals a pid only after checking that it is an
-  `earwig proxy` command.
+- `earwig proxy off` (and `--stop`) signals nothing in the normal case.
+  Only when the stop request was not honoured within 5 s, and the pid is
+  verified to be an `earwig proxy` command, does it send SIGTERM.
 
 ## The tap
 
@@ -256,7 +294,8 @@ the app's own loopback port. It stops with the session.
 ## Redaction
 
 On by default. Applied in the decoder, before a flow is stored, streamed,
-shown or exported, for capture, the proxy and the tap alike.
+shown or exported, for capture, the proxy, the tap and in-process
+capture alike.
 
 | Where | What is redacted |
 | --- | --- |
@@ -324,7 +363,10 @@ you export.
 | `~/Library/Application Support/earwig/ca/` | the local CA (above) | 0700; key 0600 |
 | `.../shared-proxy.state` | proxy address, owner pid, CA paths, start time | 0600, removed on stop |
 | `.../shared-proxy.lock` | empty; held while a shared proxy runs | 0600 |
-| `.../window.json` | which side-panel groups and tool are folded | |
+| `.../shared-proxy.stop` | a request to stop the shared proxy (pid, start time); removed by it | 0600 |
+| `.../shared-proxy.log` | the background proxy's output (`earwig proxy on`) | 0600 |
+| `.../window.json` | which side-panel groups and tool are folded, whether the shell proxy toggle is on, how projects are named | |
+| `${ZDOTDIR:-$HOME}/.zshrc`, `~/.bashrc` | the shell integration block, after install | the file's own mode |
 | `.../helpers/<version>-<hash>/` | the interposer library and the Python agent, written on first launch | 0700 |
 | `$TMPDIR/earwig-<pid>-.../` | one session's unix sockets | 0700, removed with the session |
 | `/Library/Application Support/earwig/` | the boot script and install bookkeeping (after `earwig install`) | root-owned |
@@ -358,10 +400,12 @@ Programs earwig runs, all by absolute path: `nettop`, `lsof`, `log`,
 ## What earwig never does
 
 - runs as root to watch an app, or asks for a password itself;
-- runs `sudo` outside `earwig install` and `earwig uninstall`;
+- runs `sudo` outside the packet-capture step of `earwig install` and
+  `earwig uninstall` (`--shell-only` never does);
 - adds a certificate to a keychain or trust store, or runs `security`;
 - changes a system-wide proxy or network setting;
-- edits your shell rc files or any dotfile;
+- edits any dotfile other than the marked block in your zsh and bash rc
+  files, and only when you install the shell integration;
 - skips verification of an upstream TLS server;
 - listens on anything but `127.0.0.1`;
 - injects into, or attaches a debugger to, a process that is already
@@ -395,15 +439,17 @@ See [TESTING.md](TESTING.md#not-verified-on-a-real-machine).
 - The CA key is protected by file mode only.
 - The proxy and the tap have no authentication against other local
   users.
-- Redaction is name-based and does not cover logs, command lines or gRPC
-  message bodies.
+- Redaction is name-based and does not cover log lines, command lines
+  (`argv`), access-log paths, the first bytes of undecoded flows or gRPC
+  message fields.
 - Exports are plaintext.
 - Reverse DNS cannot be turned off on its own.
 - The Overview runs the watched interpreter's `--version` and `git
   status` in its project.
 - The binaries are not code-signed or notarised; there is no installer.
-- In-process helpers are on by default for every program earwig starts,
-  including from an embedding app that does not know about them.
+- In-process helpers are on for every program `earwig run`, `restart`
+  and the window start. An embedding app gets them only by opting in
+  (`InProcessOptions::ON`); the SDK default is off.
 
 ## In-process helpers
 
@@ -413,8 +459,10 @@ against `6a67d1d` by reading the source and by one real run with the state
 directory pointed at a scratch folder.
 
 For a program **earwig starts** (`earwig run`, "Run a command", "Restart
-under earwig"), earwig loads code into it. This is on by default.
-`--no-in-process` (`SessionOptions::in_process`) turns it off. Attached
+under earwig"), earwig loads code into it. The command line and the
+window do this by default; `--no-in-process` turns it off. For an
+embedder, `SessionOptions::in_process` is off unless it sets
+`InProcessOptions::ON`. Attached
 processes are never touched.
 
 | | The interposer | The Python agent |

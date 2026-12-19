@@ -100,6 +100,7 @@ pub mod redact;
 pub mod restart;
 pub mod services;
 mod session;
+pub mod summary;
 pub mod table;
 mod tap;
 
@@ -115,7 +116,7 @@ pub use export::{EXPORT_FORMAT, SessionExport};
 pub use inproc::InProcessOptions;
 pub use inspect::process_overview;
 pub use listeners::{
-    AppCategory, AppInfo, AppRuntime, ListenerScanner, ProcessFacts, list_listeners,
+    AppCategory, AppInfo, AppRuntime, ListenerScanner, ProcessFacts, ProjectNaming, list_listeners,
 };
 pub use model::*;
 pub use overview::{

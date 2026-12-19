@@ -40,6 +40,9 @@ struct Shared {
     agents: Mutex<Vec<Arc<Agent>>>,
     next_id: AtomicU64,
     on_change: OnChange,
+    /// Held while a change is reported, so reports never overtake each
+    /// other: the last one always carries the current list.
+    notify: Mutex<()>,
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -50,6 +53,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Shared {
     fn changed(&self) {
+        let _one_at_a_time = lock(&self.notify);
         let list: Vec<AgentHello> = lock(&self.agents)
             .iter()
             .filter(|a| a.alive.load(Ordering::SeqCst))
@@ -75,6 +79,7 @@ impl AgentServer {
             agents: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             on_change,
+            notify: Mutex::new(()),
             stop: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         });
@@ -309,7 +314,11 @@ mod tests {
 
     #[test]
     fn hello_request_reply_and_disconnect() {
-        let dir = std::env::temp_dir().join(format!("ew-agent-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ew-agent-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("py.sock");
         let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
@@ -344,9 +353,11 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].1.as_ref().unwrap()["t"], "pong");
         drop(c);
+        // The list empties first, then the change is reported: wait for
+        // the report, not the list.
         let until = Instant::now() + Duration::from_secs(5);
-        while !server.agents().is_empty() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
+        while lock(&seen).len() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(server.agents().is_empty());
         assert_eq!(*lock(&seen), vec![1, 0]);

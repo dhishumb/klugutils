@@ -369,15 +369,64 @@ pub fn proxy_line(p: &ProxyStatus) -> String {
     s
 }
 
+/// The Status cell's hover: the gRPC message, the AWS error code and
+/// message, or why the exchange has no status.
+fn flow_hover(f: &Flow, col: FlowColumn) -> Option<String> {
+    match col {
+        FlowColumn::Status => {
+            if let Some(g) = &f.grpc
+                && let (Some(n), Some(name)) = (g.status, g.status_name())
+            {
+                return Some(match &g.message {
+                    Some(m) => format!("gRPC {n} {name}: {m}"),
+                    None => format!("gRPC {n} {name}"),
+                });
+            }
+            let status = f.response.as_ref().and_then(|r| r.status);
+            if let Some(a) = &f.aws
+                && let Some(code) = &a.error_code
+            {
+                return Some(format!(
+                    "{}{code}{}",
+                    status.map(|s| format!("{s} ")).unwrap_or_default(),
+                    a.error_message
+                        .as_deref()
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default()
+                ));
+            }
+            match (status, &f.note) {
+                (None, Some(n)) => Some(n.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Traffic columns, in `FlowColumn` display order: Time, Kind, Host,
+/// Request, Summary, Status, Service, Bytes in, Bytes out, Duration,
+/// Process.
+const FLOW_WIDTHS: [f32; 11] = [
+    95.0, 95.0, 190.0, 250.0, 190.0, 90.0, 140.0, 75.0, 75.0, 70.0, 130.0,
+];
+/// Which Traffic columns give way first in a narrow window (higher
+/// first): byte counts, then service and kind, duration, ...; Request and
+/// Status stay.
+const FLOW_PRIORITY: [u8; 11] = [2, 3, 2, 0, 1, 0, 4, 6, 5, 3, 2];
+/// Request and Summary keep room to be read.
+const FLOW_MIN_WIDTHS: [f32; 11] = [0.0, 0.0, 0.0, 160.0, 160.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+/// For polled connections (no request or status): the byte counts are
+/// the point, so they stay longest.
+const POLLED_PRIORITY: [u8; 11] = [3, 4, 0, 0, 0, 0, 5, 1, 1, 2, 2];
+
 /// A traffic table (flows, HTTP exchanges) with earwig's default columns
 /// and colours.
 pub fn flows_table() -> TableView<Flow> {
     TableView::new(
         20_000,
         TableStyle {
-            widths: vec![
-                95.0, 100.0, 230.0, 260.0, 90.0, 150.0, 75.0, 75.0, 70.0, 130.0,
-            ],
+            widths: FLOW_WIDTHS.to_vec(),
             color: flow_tone,
             details: flow_details,
             details_height: 260.0,
@@ -386,6 +435,9 @@ pub fn flows_table() -> TableView<Flow> {
         },
     )
     .with_badges(flow_badge)
+    .with_hover(flow_hover)
+    .with_priorities(&FLOW_PRIORITY)
+    .with_min_widths(&FLOW_MIN_WIDTHS)
 }
 
 /// A connections table with earwig's default columns and colours.
@@ -401,6 +453,10 @@ pub fn connections_table() -> TableView<Connection> {
             streaming: true,
         },
     )
+    // Time, Host, Port, Proto, Service, State, Bytes in, Bytes out,
+    // Duration: the protocol and service give way first, the byte counts
+    // late.
+    .with_priorities(&[3, 0, 0, 6, 5, 1, 2, 2, 4])
 }
 
 /// A logs table with earwig's default columns and colours.
@@ -430,6 +486,7 @@ pub fn logs_table() -> TableView<LogRecord> {
         LogColumn::Level => level_tone(l.level).map(|t| (t, usize::MAX)),
         _ => None,
     })
+    .with_priorities(&[1, 0, 2, 0])
 }
 
 /// A centred title and explanation, for an empty view.
@@ -506,6 +563,19 @@ pub enum Tab {
     Aws,
 }
 
+/// Traffic columns left out: Process unless the session sees many
+/// programs (proxy-only), Summary until a row has one.
+fn traffic_hidden(proxy_only: bool, has_summary: bool) -> Vec<FlowColumn> {
+    let mut v = Vec::new();
+    if !proxy_only {
+        v.push(FlowColumn::Process);
+    }
+    if !has_summary {
+        v.push(FlowColumn::Summary);
+    }
+    v
+}
+
 /// One session's tabs: Overview, Traffic, Connections, Logs, Profile,
 /// and AWS when the app calls AWS.
 pub struct SessionView {
@@ -524,6 +594,15 @@ pub struct SessionView {
     /// What the app is called in the listener list (its project), when
     /// the tab should say that rather than the process name.
     app_title: Option<String>,
+    /// The project's package name from the listener list, used instead of
+    /// `app_title` when naming by package.
+    app_package: Option<String>,
+    /// How projects are named (folder or package name).
+    naming: earwig_core::ProjectNaming,
+    /// The app as the last overview saw it (for a launched program, the
+    /// server it started): name, pid, project. Titles the tab when the
+    /// listener list did not.
+    seen_app: Option<(String, u32, Option<earwig_core::overview::ProjectInfo>)>,
     /// How the process ended (real exits only).
     exited: Option<String>,
     /// Nothing more will arrive: the process ended, or this is a
@@ -554,6 +633,18 @@ pub struct SessionView {
     has_overview: bool,
     /// What earwig sees from inside a program it started.
     in_process: Option<earwig_core::InProcessStatus>,
+    /// A Traffic row has a body summary (the Summary column shows).
+    has_summary: bool,
+    /// "Tap incoming requests" on an app with several ports: which one.
+    tap_picker: Option<TapPicker>,
+}
+
+/// Choosing the port the tap relays to, for an app that listens on
+/// several (`earwig stream --tap-to PORT` on the command line).
+#[derive(Clone, Debug)]
+struct TapPicker {
+    ports: Vec<u16>,
+    chosen: u16,
 }
 
 impl SessionView {
@@ -562,17 +653,20 @@ impl SessionView {
         let info = session.info();
         let recorded = session.recorded();
         let is_recorded = recorded.is_some();
-        let mut polled = flows_table();
+        let mut polled = flows_table().with_priorities(&POLLED_PRIORITY);
         // Polled sockets have no request or status; their process is the
         // session's.
-        polled.set_hidden_columns(&[FlowColumn::Request, FlowColumn::Status, FlowColumn::Process]);
+        polled.set_hidden_columns(&[
+            FlowColumn::Request,
+            FlowColumn::Summary,
+            FlowColumn::Status,
+            FlowColumn::Process,
+        ]);
         // A proxy-only session (pid 0) sees many programs: name each
         // flow's. Other sessions watch one process.
         let proxy_only = info.process.pid == 0;
         let mut traffic = flows_table();
-        if !proxy_only {
-            traffic.set_hidden_columns(&[FlowColumn::Process]);
-        }
+        traffic.set_hidden_columns(&traffic_hidden(proxy_only, false));
         let tab = if proxy_only {
             // The proxy-only session watches no process: it has nothing
             // but traffic.
@@ -622,10 +716,21 @@ impl SessionView {
             capture: CaptureFlow::default(),
             admin: Arc::new(earwig_core::admin::Osascript),
             action_error: None,
-            restart_opts: earwig_core::SessionOptions::default(),
+            // "Restart under earwig" promises the helpers inside the
+            // program (off by default in the SDK); `set_restart_options`
+            // changes that.
+            restart_opts: earwig_core::SessionOptions {
+                in_process: earwig_core::InProcessOptions::ON,
+                ..Default::default()
+            },
             has_overview: false,
             app_title: None,
+            app_package: None,
+            naming: earwig_core::ProjectNaming::Folder,
+            seen_app: None,
             in_process: None,
+            has_summary: false,
+            tap_picker: None,
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -639,6 +744,12 @@ impl SessionView {
         self.polled.set_recorded(true);
         self.logs.set_recorded(true);
         self.aws.set_recorded(true);
+    }
+
+    /// The Traffic table (for tests and embedding).
+    #[doc(hidden)]
+    pub fn traffic_table(&self) -> &TableView<Flow> {
+        &self.traffic
     }
 
     /// The session's HTTPS proxy status, when it has one.
@@ -722,8 +833,51 @@ impl SessionView {
     /// (75435)` rather than `python3.13 (75435)`); kept when "Restart
     /// under earwig" replaces the process.
     pub fn set_app_title(&mut self, name: &str) {
-        self.title = format!("{name} ({})", self.session.pid());
         self.app_title = Some(name.to_string());
+        self.retitle();
+    }
+
+    /// [`SessionView::set_app_title`] from the listener list's
+    /// [`earwig_core::AppInfo`]: its title, and its package name for when
+    /// projects are named by package.
+    pub fn set_app(&mut self, app: &earwig_core::AppInfo) {
+        self.app_package = (app.category == earwig_core::AppCategory::Project)
+            .then(|| app.package.clone())
+            .flatten();
+        self.set_app_title(&app.title);
+    }
+
+    /// Name projects by folder or package name: the tab title and the
+    /// Overview follow.
+    pub fn set_naming(&mut self, naming: earwig_core::ProjectNaming) {
+        if self.naming != naming {
+            self.naming = naming;
+            self.overview.set_naming(naming);
+            self.retitle();
+        }
+    }
+
+    /// The tab's title from what is known: the listener list's name, else
+    /// the app the overview describes (its project, else its process
+    /// name), else the session's process.
+    fn retitle(&mut self) {
+        if self.session.pid() == 0 {
+            return;
+        }
+        let pkg = matches!(self.naming, earwig_core::ProjectNaming::Package)
+            .then_some(self.app_package.as_deref())
+            .flatten();
+        if let Some(name) = pkg.or(self.app_title.as_deref()) {
+            self.title = format!("{name} ({})", self.session.pid());
+            return;
+        }
+        if let Some((name, pid, project)) = &self.seen_app {
+            let name = project
+                .as_ref()
+                .and_then(|p| p.display_name(self.naming))
+                .unwrap_or(name);
+            self.title = format!("{name} ({pid})");
+        }
     }
 
     /// Still watching a running process (false once it ended, and for a
@@ -775,6 +929,12 @@ impl SessionView {
                         self.access_rows += 1;
                     }
                     self.aws.push_flow(&f);
+                    if !self.has_summary && f.body_summary.is_some() {
+                        self.has_summary = true;
+                        let proxy_only = self.session.pid() == 0;
+                        self.traffic
+                            .set_hidden_columns(&traffic_hidden(proxy_only, true));
+                    }
                     self.traffic.push(*f)
                 }
                 Event::Log(l) => {
@@ -783,14 +943,19 @@ impl SessionView {
                 }
                 Event::Tap(t) => self.tap = Some(t),
                 Event::InProcess(s) => self.in_process = Some(s),
-                Event::Overview(_) => {
+                Event::Overview(o) => {
                     self.has_overview = true;
                     // The process exec'd into another program (`cargo
-                    // run`): the session renamed it; the tab follows.
-                    let name = self.session.info().process.name;
-                    if self.app_title.is_none() && self.session.pid() != 0 {
-                        self.title = format!("{name} ({})", self.session.pid());
-                    }
+                    // run`), or a launcher started the server (`uv run`):
+                    // the tab follows the app the overview describes.
+                    let launched_app = o.process.pid != self.session.pid();
+                    let project = o
+                        .code
+                        .project
+                        .clone()
+                        .filter(|_| self.session.info().launched || launched_app);
+                    self.seen_app = Some((o.process.name.clone(), o.process.pid, project));
+                    self.retitle();
                 }
                 Event::Notice(n) => {
                     if self.notices.len() > 50 {
@@ -936,12 +1101,96 @@ impl SessionView {
             SessionAction::Restart => self.restart.open(&self.session, false),
             SessionAction::RestartDecrypting => self.restart.open(&self.session, true),
             SessionAction::StartTap => {
-                if let Err(e) = self.session.start_tap(None, None) {
-                    self.action_error = Some(format!("tap not started: {e}"));
+                // Several ports (podman's gvproxy, an app with an admin
+                // port): ask which one first.
+                let ports = self.tap_ports();
+                if ports.len() > 1 {
+                    self.tap_picker = Some(TapPicker {
+                        chosen: ports[0],
+                        ports,
+                    });
+                } else {
+                    self.start_tap(None);
                 }
             }
             SessionAction::StopTap => self.session.stop_tap(),
             SessionAction::EnableCapture => self.capture.open(),
+        }
+    }
+
+    fn start_tap(&mut self, port: Option<u16>) {
+        self.tap_picker = None;
+        if let Err(e) = self.session.start_tap(None, port) {
+            self.action_error = Some(format!("tap not started: {e}"));
+        }
+    }
+
+    /// The app's listening ports: from its Overview (already read), else
+    /// asked now.
+    fn tap_ports(&mut self) -> Vec<u16> {
+        let mut ports: Vec<u16> = match self.overview.latest(&self.session) {
+            Some(o) if !o.network.listening.is_empty() => {
+                o.network.listening.iter().map(|l| l.port).collect()
+            }
+            _ => self.session.listening_ports(),
+        };
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// Ask which port to tap (see [`TapPicker`]), for demos and
+    /// screenshots.
+    #[doc(hidden)]
+    pub fn open_tap_picker(&mut self, ports: Vec<u16>) {
+        if let Some(&first) = ports.first() {
+            self.tap_picker = Some(TapPicker {
+                chosen: first,
+                ports,
+            });
+        }
+    }
+
+    /// The tap's port choice, when open: a line above the tab's content.
+    fn tap_picker_ui(&mut self, ui: &mut Ui) {
+        let Some(p) = &mut self.tap_picker else {
+            return;
+        };
+        let mut start = None;
+        let mut cancel = false;
+        crate::actions::callout(ui, Tone::Teal, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Tap incoming requests:")
+                        .color(Tone::Teal.of(ui))
+                        .strong(),
+                );
+                ui.label(format!(
+                    "this app listens on {} ports. Relay the tap to",
+                    p.ports.len()
+                ));
+                for &port in &p.ports {
+                    ui.radio_value(&mut p.chosen, port, format!(":{port}"));
+                }
+                if ui
+                    .button("Start tap")
+                    .on_hover_text(
+                        "listen on a new local port and relay it to the chosen one, decoding \
+                         every request and response sent there",
+                    )
+                    .clicked()
+                {
+                    start = Some(p.chosen);
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if let Some(port) = start {
+            self.start_tap(Some(port));
+        } else if cancel {
+            self.tap_picker = None;
         }
     }
 
@@ -950,10 +1199,14 @@ impl SessionView {
         let admin = Arc::clone(&self.admin);
         let opts = self.restart_opts.clone();
         let app_title = self.app_title.take();
+        let app_package = self.app_package.take();
+        let naming = self.naming;
         *self = SessionView::new(s);
         self.admin = admin;
         self.restart_opts = opts;
         self.tab = Tab::Logs;
+        self.app_package = app_package;
+        self.set_naming(naming);
         if let Some(t) = app_title {
             self.set_app_title(&t);
         }
@@ -1120,36 +1373,48 @@ impl SessionView {
             if info.process.pid != 0 && (self.recorded.is_none() || self.has_overview) {
                 tabs.push((Tab::Overview, "Overview".to_string()));
             }
-            tabs.extend([
-                (
-                    Tab::Traffic,
-                    if self.mode == Mode::Full || !self.traffic.is_empty() {
-                        format!("Traffic ({})", self.traffic.len())
-                    } else {
-                        "Traffic".to_string()
-                    },
-                ),
-                (
-                    Tab::Connections,
-                    format!("Connections ({})", self.connections.len()),
-                ),
-                (Tab::Logs, format!("Logs ({})", self.logs.len())),
-            ]);
+            // A proxy-only session watches no process: no connections,
+            // logs or profile can come, so it has only Traffic (and AWS).
+            let proxy_only = info.process.pid == 0;
+            tabs.push((
+                Tab::Traffic,
+                if self.mode == Mode::Full || !self.traffic.is_empty() || proxy_only {
+                    format!("Traffic ({})", self.traffic.len())
+                } else {
+                    "Traffic".to_string()
+                },
+            ));
+            if !proxy_only {
+                tabs.extend([
+                    (
+                        Tab::Connections,
+                        format!("Connections ({})", self.connections.len()),
+                    ),
+                    (Tab::Logs, format!("Logs ({})", self.logs.len())),
+                ]);
+            }
             if !self.aws.is_empty() || self.tab == Tab::Aws {
                 tabs.push((Tab::Aws, format!("AWS ({})", self.aws.len())));
             }
-            tabs.extend([(
-                Tab::Profile,
-                match self.profile.profile_count() {
-                    0 => "Profile".to_string(),
-                    n => format!("Profile ({n})"),
-                },
-            )]);
+            if !proxy_only {
+                tabs.push((
+                    Tab::Profile,
+                    match self.profile.profile_count() {
+                        0 => "Profile".to_string(),
+                        n => format!("Profile ({n})"),
+                    },
+                ));
+            }
             for (t, name) in tabs {
                 ui.selectable_value(&mut self.tab, t, name);
             }
         });
         ui.separator();
+        if info.process.pid == 0 && matches!(self.tab, Tab::Connections | Tab::Logs | Tab::Profile)
+        {
+            self.tab = Tab::Traffic;
+        }
+        self.tap_picker_ui(ui);
         match self.tab {
             Tab::Overview => {
                 let reduced = self.mode == Mode::Reduced;

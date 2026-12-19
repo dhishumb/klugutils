@@ -358,6 +358,29 @@ pub struct ProjectInfo {
     pub git: Option<GitInfo>,
 }
 
+impl ProjectInfo {
+    /// The name to show under `naming` (the same rule as
+    /// [`crate::AppInfo::display_title`]): the manifest's name when naming
+    /// by package and it differs, else the folder's.
+    pub fn display_name(&self, naming: crate::ProjectNaming) -> Option<&str> {
+        match naming {
+            crate::ProjectNaming::Package => self.package.as_deref().or(self.name.as_deref()),
+            _ => self.name.as_deref(),
+        }
+    }
+
+    /// The other name, as `(label, name)`: `("Package name", "shop-api")`
+    /// when naming by folder, `("Folder", "shop")` when naming by package;
+    /// `None` when the two are the same (or there is no manifest name).
+    pub fn other_name(&self, naming: crate::ProjectNaming) -> Option<(&'static str, &str)> {
+        let pkg = self.package.as_deref()?;
+        match naming {
+            crate::ProjectNaming::Package => self.name.as_deref().map(|n| ("Folder", n)),
+            _ => Some(("Package name", pkg)),
+        }
+    }
+}
+
 /// Debug information of a compiled executable.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -689,6 +712,8 @@ pub fn frameworks(argv: &[String], entry_text: Option<&str>, deps_text: &str) ->
                 || deps.contains(&format!("'{k}'"))
                 || deps.contains(&format!("\n{k} ="))
                 || deps.contains(&format!("\n{k}="))
+                || deps.contains(&format!("\n{k}.workspace"))
+                || deps.contains(&format!("\n{k}.version"))
                 || deps.contains(&format!("\"{k}>"))
                 || deps.contains(&format!("\"{k}["))
                 || deps.contains(&format!("\"{k}="))
@@ -794,6 +819,15 @@ fn toml_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
 /// The project's name from its manifest (package.json, pyproject.toml,
 /// Cargo.toml, go.mod), else the folder's name.
 pub fn project_name(root: &Path) -> Option<String> {
+    manifest_name(root).or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// The name the project's manifest gives (package.json's `name`,
+/// pyproject.toml's `[project]` or `[tool.poetry]` name, Cargo.toml's
+/// `[package] name`, go.mod's module), if any. The one place both the
+/// listener list ([`crate::AppInfo::package`]) and the Overview
+/// ([`ProjectInfo::package`]) read it.
+pub fn manifest_name(root: &Path) -> Option<String> {
     let read = |f: &str| std::fs::read_to_string(root.join(f)).ok();
     if let Some(t) = read("package.json")
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
@@ -817,7 +851,31 @@ pub fn project_name(root: &Path) -> Option<String> {
     {
         return Some(m.trim().to_string());
     }
-    root.file_name().map(|n| n.to_string_lossy().into_owned())
+    None
+}
+
+/// [`manifest_name`] for a process whose executable is `exe`: a Cargo
+/// workspace root names no package, so its name is then the `[package]
+/// name` of the member that builds `exe` (as [`deps_text_for`] finds it).
+pub fn manifest_name_for(root: &Path, exe: Option<&Path>) -> Option<String> {
+    if let Some(n) = manifest_name(root) {
+        return Some(n);
+    }
+    let bin = exe?.file_name()?.to_string_lossy().into_owned();
+    let read = |dir: &Path| {
+        std::fs::read_to_string(dir.join("Cargo.toml"))
+            .ok()
+            .filter(|t| t.len() < 512 * 1024)
+    };
+    let root_toml = read(root)?;
+    cargo_workspace_members(root, &root_toml)
+        .into_iter()
+        .find_map(|m| {
+            let t = read(&m)?;
+            cargo_builds(&m, &t, &bin)
+                .then(|| toml_value(&t, "[package]", "name").map(str::to_string))
+                .flatten()
+        })
 }
 
 /// The text of the project's dependency files (for framework hints).
@@ -840,6 +898,198 @@ pub fn deps_text(root: &Path) -> String {
         }
     }
     s
+}
+
+/// [`deps_text`] for a process whose executable is `exe`. In a Cargo
+/// workspace the dependencies live in the member crates, not in the root
+/// `Cargo.toml` (`axum = { workspace = true }` in `crates/server`): the
+/// text then has the `Cargo.toml` of the member that builds `exe` (its
+/// package or a `[[bin]]` named like the executable, or
+/// `src/bin/<name>.rs`) instead of the root's, or every member's when
+/// none matches. Elsewhere it is [`deps_text`].
+pub fn deps_text_for(root: &Path, exe: Option<&Path>) -> String {
+    let manifest = root.join("Cargo.toml");
+    let Some(root_toml) = std::fs::read_to_string(&manifest)
+        .ok()
+        .filter(|t| t.len() < 512 * 1024)
+    else {
+        return deps_text(root);
+    };
+    let members = cargo_workspace_members(root, &root_toml);
+    if members.is_empty() {
+        return deps_text(root);
+    }
+    let bin = exe
+        .and_then(|e| e.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let read = |dir: &Path| {
+        std::fs::read_to_string(dir.join("Cargo.toml"))
+            .ok()
+            .filter(|t| t.len() < 512 * 1024)
+    };
+    // The root itself may be a package of the workspace.
+    let mut crates: Vec<(PathBuf, String)> = Vec::new();
+    if toml_value(&root_toml, "[package]", "name").is_some() {
+        crates.push((root.to_path_buf(), root_toml.clone()));
+    }
+    for m in members {
+        if let Some(t) = read(&m) {
+            crates.push((m, t));
+        }
+    }
+    let owner = bin
+        .as_deref()
+        .and_then(|b| crates.iter().find(|(dir, t)| cargo_builds(dir, t, b)));
+    let mut s = deps_text(root);
+    // The root's manifest stays only when it builds the binary.
+    if owner.is_some_and(|(dir, _)| dir.as_path() != root) {
+        s = s.replacen(&root_toml, "", 1);
+    }
+    match owner {
+        Some((dir, t)) if dir.as_path() != root => {
+            s.push('\n');
+            s.push_str(t);
+        }
+        Some(_) => {}
+        None => {
+            for (dir, t) in &crates {
+                if dir.as_path() != root {
+                    s.push('\n');
+                    s.push_str(t);
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Does the crate in `dir` (manifest `toml`) build a binary named `bin`?
+fn cargo_builds(dir: &Path, toml: &str, bin: &str) -> bool {
+    if toml_value(toml, "[package]", "name") == Some(bin) {
+        return true;
+    }
+    // `[[bin]]` tables: `name = "..."`.
+    let mut in_bin = false;
+    for line in toml.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_bin = l == "[[bin]]";
+            continue;
+        }
+        if in_bin
+            && let Some((k, v)) = l.split_once('=')
+            && k.trim() == "name"
+            && v.trim().trim_matches(['"', '\'']) == bin
+        {
+            return true;
+        }
+    }
+    dir.join("src/bin").join(format!("{bin}.rs")).is_file()
+        || dir.join("src/bin").join(bin).join("main.rs").is_file()
+}
+
+/// The member folders of the Cargo workspace whose root manifest is
+/// `toml` (`[workspace] members = [...]`, with `*` patterns expanded),
+/// without `exclude`d ones. At most 256.
+fn cargo_workspace_members(root: &Path, toml: &str) -> Vec<PathBuf> {
+    let list = |key: &str| -> Vec<String> {
+        let mut in_ws = false;
+        let mut collecting = false;
+        let mut text = String::new();
+        for line in toml.lines() {
+            // Drop comments (a `#` inside a quoted path is not expected).
+            let l = line.split('#').next().unwrap_or("").trim();
+            if !collecting && l.starts_with('[') {
+                in_ws = l == "[workspace]";
+                continue;
+            }
+            if collecting {
+                text.push_str(l);
+                if l.contains(']') {
+                    break;
+                }
+                continue;
+            }
+            if in_ws
+                && let Some((k, v)) = l.split_once('=')
+                && k.trim() == key
+            {
+                text.push_str(v.trim());
+                if v.contains(']') {
+                    break;
+                }
+                collecting = true;
+            }
+        }
+        text.trim()
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .map(|m| m.trim().trim_matches(['"', '\'']).to_string())
+            .filter(|m| !m.is_empty())
+            .collect()
+    };
+    let exclude: Vec<PathBuf> = list("exclude").iter().map(|e| root.join(e)).collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for pattern in list("members") {
+        let mut dirs = vec![root.to_path_buf()];
+        for part in Path::new(&pattern).components() {
+            let part = part.as_os_str().to_string_lossy();
+            if part.contains('*') || part.contains('?') {
+                dirs = dirs
+                    .iter()
+                    .flat_map(|d| {
+                        std::fs::read_dir(d)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter(|e| e.path().is_dir())
+                            .filter(|e| wildcard(&part, &e.file_name().to_string_lossy()))
+                            .map(|e| e.path())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                dirs.sort();
+            } else {
+                for d in &mut dirs {
+                    d.push(part.as_ref());
+                }
+            }
+        }
+        for d in dirs {
+            if out.len() < 256 && !exclude.contains(&d) && !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// `*` (any run of characters) and `?` (one character) matching.
+fn wildcard(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 /// The git directory for a work tree: `.git` itself, or the folder a
@@ -1451,6 +1701,75 @@ mod tests {
             entry_script(RuntimeKind::Python, &s(&["python"]), Some(cwd)),
             None
         );
+    }
+
+    #[test]
+    fn frameworks_of_a_cargo_workspace_member_that_builds_the_binary() {
+        let t = Tree::new("cargo-ws");
+        // A virtual workspace: the root has no dependencies of its own; the
+        // shared versions are in [workspace.dependencies].
+        t.file(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\n  \"crates/*\", # all\n  \"tools/cli\",\n]\nexclude = [\"crates/old\"]\n\n[workspace.dependencies]\naxum = \"0.8\"\nwarp = \"0.3\"\ntokio = { version = \"1\" }\n",
+        );
+        t.file(
+            "crates/api/Cargo.toml",
+            "[package]\nname = \"shop-api\"\nversion = \"0.1.0\"\n\n[dependencies]\naxum = { workspace = true }\ntokio.workspace = true\n",
+        );
+        t.file(
+            "crates/worker/Cargo.toml",
+            "[package]\nname = \"worker\"\n\n[[bin]]\nname = \"jobs\"\npath = \"src/main.rs\"\n\n[dependencies]\nwarp.workspace = true\n",
+        );
+        t.file(
+            "crates/old/Cargo.toml",
+            "[package]\nname = \"old\"\n[dependencies]\nrocket = \"0.5\"\n",
+        );
+        t.file(
+            "tools/cli/Cargo.toml",
+            "[package]\nname = \"cli\"\n[dependencies]\nactix-web.workspace = true\n",
+        );
+        t.file("tools/cli/src/bin/admin.rs", "fn main() {}\n");
+        let fw = |exe: Option<&str>| {
+            let exe = exe.map(|e| t.0.join("target/debug").join(e));
+            let deps = deps_text_for(&t.0, exe.as_deref());
+            frameworks(&s(&["./x"]), None, &deps)
+        };
+        // The package named like the binary, `workspace = true`.
+        assert_eq!(fw(Some("shop-api")), s(&["axum"]));
+        // A [[bin]] name, `dep.workspace = true`.
+        assert_eq!(fw(Some("jobs")), s(&["warp"]));
+        // src/bin/<name>.rs.
+        assert_eq!(fw(Some("admin")), s(&["actix-web"]));
+        // No owner found: every member (not the excluded one) as hints.
+        assert_eq!(fw(Some("unknown")), s(&["axum", "actix-web", "warp"]));
+        // The package name of a virtual workspace is its member's.
+        let name = |exe: &str| manifest_name_for(&t.0, Some(&t.0.join("target/release").join(exe)));
+        assert_eq!(name("shop-api").as_deref(), Some("shop-api"));
+        assert_eq!(name("jobs").as_deref(), Some("worker"));
+        assert_eq!(name("admin").as_deref(), Some("cli"));
+        assert_eq!(name("unknown"), None);
+        assert_eq!(manifest_name_for(&t.0, None), None);
+        assert_eq!(fw(None), s(&["axum", "actix-web", "warp"]));
+        // The workspace root's own package builds it: its manifest counts.
+        let t2 = Tree::new("cargo-root-pkg");
+        t2.file(
+            "Cargo.toml",
+            "[package]\nname = \"server\"\n[dependencies]\naxum = \"0.8\"\n[workspace]\nmembers = [\"lib\"]\n",
+        );
+        t2.file(
+            "lib/Cargo.toml",
+            "[package]\nname = \"lib\"\n[dependencies]\nrocket = \"0.5\"\n",
+        );
+        let deps = deps_text_for(&t2.0, Some(&t2.0.join("target/release/server")));
+        assert_eq!(frameworks(&s(&["./server"]), None, &deps), s(&["axum"]));
+        // Not a workspace: the plain project files.
+        let t3 = Tree::new("cargo-plain");
+        t3.file(
+            "Cargo.toml",
+            "[package]\nname = \"p\"\n[dependencies]\nrocket = \"0.5\"\n",
+        );
+        assert_eq!(deps_text_for(&t3.0, None), deps_text(&t3.0));
+        assert!(wildcard("crates-*", "crates-a") && !wildcard("a?c", "abbc"));
     }
 
     #[test]

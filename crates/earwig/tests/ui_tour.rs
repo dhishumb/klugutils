@@ -67,6 +67,7 @@ const SMALL: &[&str] = &[
     "02b-shell-run-decrypt",
     "06-traffic-full",
     "06b-traffic-scrolled-right",
+    "06c-traffic-columns-menu",
     "07-traffic-http-selected",
     "07b-traffic-grpc-selected",
     "07c-traffic-h2-selected",
@@ -84,15 +85,21 @@ const SMALL: &[&str] = &[
     "21c-traffic-decrypted-selected",
     "24-exited-logs",
     "26-empty-traffic",
-    "32-shells-off",
+    "32-shells-not-installed",
+    "32b-shells-installed-off",
     "33-shells-running",
     "33c-shells-running-folded",
     "34-shells-elsewhere",
     "40-side-default",
+    "40b-side-names-package",
     "41-side-group-expanded",
     "43-side-filter",
     "45-side-session-open",
     "47-side-only-system",
+    "60-traffic-live-selected",
+    "62-traffic-summary",
+    "63-proxy-only-tabs",
+    "64-aws-status-hover",
 ];
 
 impl Pass {
@@ -161,7 +168,18 @@ impl Pass {
     /// back). Columns that needed the scroll are noted.
     fn columns_reachable(&mut self, h: &mut H, table: &str, headers: &[&str]) {
         let mut scrolled = Vec::new();
+        let mut hidden = Vec::new();
         for c in headers {
+            // A low-priority column hidden to fit a narrow window: the
+            // Columns menu says how many and brings it back.
+            if !has_label(h, c) {
+                self.check(
+                    &format!("{table}: '{c}' is hidden to fit, and the Columns menu says so"),
+                    has_label_starting(h, "Columns (") && has_label_containing(h, " hidden)"),
+                );
+                hidden.push(*c);
+                continue;
+            }
             let r = h.get_by_label(c).rect();
             if r.right() <= self.size.x && r.left() >= 0.0 {
                 continue;
@@ -185,6 +203,14 @@ impl Pass {
                 scrolled.join(", "),
                 self.size.x
             ));
+        }
+        if !hidden.is_empty() {
+            println!(
+                "note [{}] {table}: {} hidden to fit at {:.0} px (Columns menu)",
+                self.tag,
+                hidden.join(", "),
+                self.size.x
+            );
         }
     }
 
@@ -588,14 +614,22 @@ impl Drop for TourTmp {
     }
 }
 
-/// "HTTPS proxy for my shells": off with the setup hint, toggled on (a
-/// real shared proxy in this process, temporary directories), toggled
-/// off, and running in another process.
+/// "HTTPS proxy for my shells": not set up (Install), set up and off,
+/// toggled on (a real shared proxy in this process, temporary
+/// directories), toggled off, remembered on at the next launch, running
+/// in another process (unticking asks it to stop), and Remove. Every rc
+/// file is in a temporary home.
 fn shell_proxy_scenes(p: &mut Pass) {
     use earwig_core::proxy::shared::{SharedProxyState, state_path, write_state_file};
+    use earwig_ui::shell_proxy::{INSTALL_LABEL, REMOVE_LABEL};
     let tmp = TourTmp::new(&format!("shells-{}", p.tag));
     let state = tmp.0.join("state");
     let ca = tmp.0.join("ca");
+    let home = tmp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let zshrc = home.join(".zshrc");
+    let original = "export EDITOR=vim\n";
+    std::fs::write(&zshrc, original).unwrap();
     let shell = |login: &str| {
         Shell::new(
             ListenerPicker::with_listeners(support::listeners()),
@@ -603,7 +637,12 @@ fn shell_proxy_scenes(p: &mut Pass) {
             vec![],
             0,
         )
-        .with_shell_proxy(state.clone(), ca.clone(), Some(login.to_string()))
+        .with_shell_proxy(
+            state.clone(),
+            ca.clone(),
+            home.clone(),
+            Some(login.to_string()),
+        )
     };
     let mut h = p.harness(shell("/bin/zsh"));
     p.check(
@@ -611,13 +650,6 @@ fn shell_proxy_scenes(p: &mut Pass) {
         !has_label(&h, TOGGLE_LABEL),
     );
     click(&mut h, "Shell proxy");
-    if p.small {
-        p.check(
-            "shells: in a short window the setup starts folded",
-            !has_label(&h, "Once, add this line to ~/.zshrc:"),
-        );
-        click(&mut h, "Shell setup");
-    }
     p.check(
         "shells: the toggle is off at start",
         matches!(h.state().shell_proxy(), ShellProxyState::Off { note: None })
@@ -625,16 +657,14 @@ fn shell_proxy_scenes(p: &mut Pass) {
                 == Some(egui::accesskit::Toggled::False),
     );
     p.check(
-        "shells: the setup line for ~/.zshrc is shown",
-        has_label(&h, "Once, add this line to ~/.zshrc:")
-            && has_label(&h, "eval \"$(earwig shell-init zsh)\""),
-    );
-    p.check(
-        "shells: the login shell is named (zsh)",
-        has_label(&h, "Your login shell: zsh"),
+        "shells: not set up yet, said plainly, with Install naming ~/.zshrc",
+        !h.state().shell_integration().installed()
+            && has_label_starting(&h, "Shells are not set up")
+            && has_label(&h, INSTALL_LABEL)
+            && has_label(&h, "adds a block to ~/.zshrc"),
     );
     p.reachable(&h, TOGGLE_LABEL);
-    p.reachable(&h, "Copy");
+    p.reachable(&h, INSTALL_LABEL);
     p.check(
         "shells: the run and export sections are still above it",
         h.get_by_label("Run a command").rect().bottom()
@@ -642,15 +672,30 @@ fn shell_proxy_scenes(p: &mut Pass) {
             && h.get_by_label("Open an exported session").rect().bottom()
                 <= h.get_by_label(TOGGLE_LABEL).rect().top(),
     );
-    p.shot(&mut h, "32-shells-off");
-    click(&mut h, "Copy");
-    p.check("shells: Copy says Copied", has_label(&h, "Copied"));
+    p.shot(&mut h, "32-shells-not-installed");
+
+    click(&mut h, INSTALL_LABEL);
+    let text = std::fs::read_to_string(&zshrc).unwrap();
+    p.check(
+        "shells: Install adds one marked block to the temporary ~/.zshrc, keeping the rest",
+        text.starts_with(original)
+            && text.matches("# >>> earwig shell integration >>>").count() == 1
+            && text.contains("shell-init zsh --default-on"),
+    );
+    p.check(
+        "shells: the panel says which file it changed, and that shells follow",
+        h.state().shell_integration().installed()
+            && has_label_starting(&h, "Added the earwig block to ~/.zshrc")
+            && has_label(&h, "Shells follow it: set up in ~/.zshrc")
+            && has_label(&h, REMOVE_LABEL),
+    );
+    p.shot(&mut h, "32b-shells-installed-off");
 
     click(&mut h, TOGGLE_LABEL);
     let running = matches!(h.state().shell_proxy(), ShellProxyState::Running { .. });
     p.check(
-        "shells: toggling on starts the shared proxy and writes the state file",
-        running && state_path(&state).exists(),
+        "shells: toggling on starts the shared proxy, writes the state file and is remembered",
+        running && state_path(&state).exists() && h.state().shell_proxy_wanted(),
     );
     p.check(
         "shells: its traffic opens as a tab, shown",
@@ -666,12 +711,6 @@ fn shell_proxy_scenes(p: &mut Pass) {
         "shells: the proxy tab has a Process column for its clients",
         has_label(&h, "Process"),
     );
-    p.check(
-        "shells: the proxy session watches no process, so it has no Overview tab",
-        !has_label(&h, "Overview")
-            && has_label_starting(&h, "Traffic")
-            && h.state().sessions()[0].tab == earwig_ui::Tab::Traffic,
-    );
     p.shot(&mut h, "33-shells-running");
     click(&mut h, "Shell proxy");
     p.check(
@@ -684,9 +723,10 @@ fn shell_proxy_scenes(p: &mut Pass) {
 
     click(&mut h, TOGGLE_LABEL);
     p.check(
-        "shells: toggling off stops it and removes the state file at once",
+        "shells: toggling off stops it, removes the state file at once and is remembered off",
         matches!(h.state().shell_proxy(), ShellProxyState::Off { .. })
-            && !state_path(&state).exists(),
+            && !state_path(&state).exists()
+            && !h.state().shell_proxy_wanted(),
     );
     // The session's `exited` event arrives from its wait thread.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -701,17 +741,24 @@ fn shell_proxy_scenes(p: &mut Pass) {
             && has_label_containing(&h, "proxy stopped"),
     );
     p.shot(&mut h, "33b-shells-stopped");
-    // Quitting stops it too.
+    // Quitting stops it but keeps it remembered on.
     click(&mut h, TOGGLE_LABEL);
-    p.check(
-        "shells: on again",
-        matches!(h.state().shell_proxy(), ShellProxyState::Running { .. }),
-    );
     h.state_mut().stop_shell_proxy();
     p.check(
-        "shells: quitting removes the state file",
-        !state_path(&state).exists(),
+        "shells: quitting removes the state file and keeps the toggle remembered on",
+        !state_path(&state).exists() && h.state().shell_proxy_wanted(),
     );
+    drop(h);
+    // The next launch turns it on again, its tab not brought forward.
+    let mut h = p.harness(shell("/bin/zsh"));
+    h.state_mut().restore_shell_proxy(true);
+    settle(&mut h);
+    p.check(
+        "shells: remembered on, a new launch starts it again",
+        matches!(h.state().shell_proxy(), ShellProxyState::Running { .. })
+            && state_path(&state).exists(),
+    );
+    h.state_mut().stop_shell_proxy();
     drop(h);
 
     // Another earwig runs it: a live process and an accepting port.
@@ -728,29 +775,45 @@ fn shell_proxy_scenes(p: &mut Pass) {
             other.id(),
             ca.join("earwig-ca.pem"),
             ca.join("earwig-ca-bundle.pem"),
-            "earwig proxy",
+            "earwig proxy on",
         ),
     )
     .unwrap();
     let mut h = p.harness(shell("/bin/zsh"));
     click(&mut h, "Shell proxy");
     p.check(
-        "shells: a proxy run elsewhere is shown, not touched",
+        "shells: a proxy run elsewhere is shown as on, and can be turned off here",
         matches!(h.state().shell_proxy(), ShellProxyState::Elsewhere { pid, .. } if *pid == other.id())
             && has_label_containing(&h, &format!("pid {}", other.id()))
-            && !is_enabled(&h, TOGGLE_LABEL),
-    );
-    click(&mut h, TOGGLE_LABEL);
-    p.check(
-        "shells: the disabled toggle does nothing",
-        h.state().sessions().is_empty() && state_path(&state).exists(),
+            && is_enabled(&h, TOGGLE_LABEL),
     );
     p.shot(&mut h, "34-shells-elsewhere");
+    click(&mut h, TOGGLE_LABEL);
+    p.check(
+        "shells: unticking asks its owner to stop (this stand-in never does: said so)",
+        h.state().sessions().is_empty()
+            && state_path(&state).exists()
+            && state.join("shared-proxy.stop").exists()
+            && has_label_containing(&h, "it has not yet"),
+    );
     drop(h);
     let _ = other.kill();
     let _ = other.wait();
     drop(listener);
     let _ = std::fs::remove_file(state_path(&state));
+    let _ = std::fs::remove_file(state.join("shared-proxy.stop"));
+
+    // Remove: the file is as it was.
+    let mut h = p.harness(shell("/bin/zsh"));
+    click(&mut h, "Shell proxy");
+    click(&mut h, REMOVE_LABEL);
+    p.check(
+        "shells: Remove takes the block out, the file is byte-identical, and Install is back",
+        std::fs::read_to_string(&zshrc).unwrap() == original
+            && has_label_starting(&h, "Removed the earwig block from ~/.zshrc")
+            && has_label(&h, INSTALL_LABEL),
+    );
+    drop(h);
 
     if p.small {
         return;
@@ -758,20 +821,26 @@ fn shell_proxy_scenes(p: &mut Pass) {
     // A login shell earwig cannot set up.
     let mut h = p.harness(shell("/opt/homebrew/bin/fish"));
     click(&mut h, "Shell proxy");
+    if !has_label(&h, "Copy") {
+        click(&mut h, "Details");
+    }
     p.check(
         "shells: an unsupported login shell is named, with zsh's line",
         has_label(
             &h,
             "Your login shell is fish: earwig sets up zsh and bash only.",
-        ),
+        ) && has_label(&h, "eval \"$(earwig shell-init zsh --default-on)\""),
     );
     p.shot(&mut h, "35-shells-fish");
     let mut h = p.harness(shell("/bin/bash"));
     click(&mut h, "Shell proxy");
+    if !has_label(&h, "Copy") {
+        click(&mut h, "Details");
+    }
     p.check(
-        "shells: bash gets the ~/.bashrc line",
-        has_label(&h, "eval \"$(earwig shell-init bash)\"")
-            && has_label(&h, "Once, add this line to ~/.bashrc:"),
+        "shells: bash gets ~/.bashrc",
+        has_label(&h, "eval \"$(earwig shell-init bash --default-on)\"")
+            && has_label(&h, "adds a block to ~/.bashrc"),
     );
     drop(h);
 }
@@ -817,11 +886,13 @@ fn session_scenes(p: &mut Pass) {
     // Status is not the column given up when the window is narrow.
     p.reachable(&h, "Status");
     if p.small {
-        h.get_by_label("Duration").scroll_to_me();
-        settle(&mut h);
-        p.shot(&mut h, "06b-traffic-scrolled-right");
-        h.get_by_label("Time").scroll_to_me();
-        settle(&mut h);
+        p.check(
+            "narrow window: the essential Traffic columns fit without scrolling sideways",
+            ["Time", "Request", "Status"].iter().all(|c| {
+                let r = h.get_by_label(c).rect();
+                r.left() >= 0.0 && r.right() <= p.size.x
+            }) && has_label_starting(&h, "Columns ("),
+        );
     }
     p.columns_reachable(&mut h, "Traffic", &traffic_cols);
     click_row(&mut h, |t| t == "GET /api/orders/1042");
@@ -982,15 +1053,12 @@ fn session_scenes(p: &mut Pass) {
         ) && has_label_containing(&h, "raw line:"),
     );
     p.shot(&mut h, "11-logs-search-selected");
-    click(&mut h, "Pause");
     p.check(
-        "Pause turns into Resume and the status says paused",
-        has_label(&h, "Resume") && has_label_containing(&h, "paused, 0 waiting"),
+        "a recorded session's tables have no Pause or Follow (nothing new arrives)",
+        !has_label(&h, "Pause") && !has_label(&h, "Follow") && has_label(&h, "Clear"),
     );
-    p.shot(&mut h, "12-logs-paused");
-    click(&mut h, "Resume");
     type_into(&mut h, |h| input_right_of(h, "Search").rect(), "");
-    click_beside(&mut h, "Clear", "Pause");
+    click_beside(&mut h, "Clear", "Search");
     p.check(
         "Clear empties the log table and says so",
         status(&h, "log lines") == (0, 0)
@@ -1320,6 +1388,308 @@ fn aws_scenes(p: &mut Pass) {
     p.shot(&mut h, "43-aws-encrypted");
 }
 
+/// A Traffic row for `POST <path>` with a JSON body, answered `status`.
+fn posted(id: u64, ts: u64, path: &str, body: &str, status: u16) -> earwig_core::Flow {
+    let http = earwig_core::HttpMessage {
+        is_request: true,
+        method: Some("POST".into()),
+        path: Some(path.into()),
+        version: "HTTP/1.1".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body_len: Some(body.len() as u64),
+        body_preview: Some(body.into()),
+        complete: true,
+        ts_ms: ts,
+        ..Default::default()
+    };
+    let response = earwig_core::HttpMessage {
+        status: Some(status),
+        version: "HTTP/1.1".into(),
+        body_len: Some(2),
+        body_preview: Some("{}".into()),
+        complete: true,
+        ts_ms: ts + 40,
+        ..Default::default()
+    };
+    earwig_core::Flow {
+        id,
+        ts_ms: ts,
+        kind: earwig_core::FlowKind::Http,
+        direction: earwig_core::Direction::Inbound,
+        local: "127.0.0.1:8080".parse().unwrap(),
+        remote: format!("127.0.0.1:{}", 50_000 + id).parse().unwrap(),
+        host: Some("localhost".into()),
+        bytes_in: body.len() as u64 + 120,
+        bytes_out: 160,
+        end_ms: Some(ts + 40),
+        http: Some(http),
+        response: Some(response),
+        ..Default::default()
+    }
+}
+
+/// An agent server whose every request is `POST /invocations` (the bodies
+/// seen on podman's gvproxy), plus JSON-RPC and GraphQL calls.
+fn invocations_session() -> SessionExport {
+    let mut e = support::api_session();
+    e.info.process.pid = 8181;
+    e.info.process.name = "agent-api".into();
+    e.info.session = format!("8181-{}", support::BASE);
+    e.connections.clear();
+    e.logs.clear();
+    e.profiles.clear();
+    e.heap.clear();
+    e.overview = None;
+    let b = support::BASE;
+    let bodies: [(&str, &str, u16); 9] = [
+        (
+            "/invocations",
+            r#"{"input":{"x":2,"y":3},"context":false}"#,
+            200,
+        ),
+        (
+            "/invocations",
+            r#"{"input":{"x":"two"},"context":false}"#,
+            500,
+        ),
+        (
+            "/invocations",
+            r#"{"utterance":"what is 2 + 3","context":true}"#,
+            200,
+        ),
+        (
+            "/invocations",
+            r#"{"requestId":"fsreq-earwig-async-1797657815","utterance":"a sentence about otters, please","input":{"topic":"otters"},"context":true}"#,
+            202,
+        ),
+        (
+            "/invocations",
+            r#"{"requestId":"fsreq-earwig-async-1797657815","context":true}"#,
+            200,
+        ),
+        (
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"Oslo"}}}"#,
+            200,
+        ),
+        (
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            200,
+        ),
+        (
+            "/graphql",
+            r#"{"query":"mutation CreateOrder($sku: String!) { createOrder(sku: $sku) { id } }","variables":{"sku":"TEA"}}"#,
+            200,
+        ),
+        (
+            "/invocations",
+            r#"{"action":"approve","password":"hunter2"}"#,
+            200,
+        ),
+    ];
+    e.flows = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, (path, body, st))| posted(i as u64 + 1, b + i as u64 * 1_500, path, body, *st))
+        .collect();
+    e
+}
+
+/// Tables: live controls (Pause, Follow, and selecting a row stops
+/// Follow), the Summary column, narrow windows (columns hidden to fit,
+/// the Columns menu, the scroll bar pinned when scrolling sideways), the
+/// full AWS error code on hover, and a proxy-only session's tabs.
+fn table_scenes(p: &mut Pass) {
+    // A live session: the export's data, still "running".
+    let mut proxy_only = support::proxied_session();
+    proxy_only.info.process.pid = 0;
+    proxy_only.info.process.name = "HTTPS proxy".into();
+    proxy_only.info.process.command = String::new();
+    proxy_only.info.session = format!("0-{}", support::BASE);
+    proxy_only.connections.clear();
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(support::listeners()),
+        support::full_caps(),
+        vec![
+            SessionView::new(Session::open_demo(support::api_session())),
+            view(invocations_session()),
+            view(proxy_only),
+            view(support::aws_session()),
+        ],
+        0,
+    ));
+    if !h.state().sessions()[0].tab.eq(&Tab::Traffic) {
+        click_starting(&mut h, "Traffic (");
+    }
+    let follow = |h: &H| h.get_by_label("Follow").accesskit_node().toggled();
+    use egui::accesskit::Toggled;
+    p.check(
+        "a live table offers Pause and Follow, Follow on",
+        has_label(&h, "Pause") && follow(&h) == Some(Toggled::True),
+    );
+    click_row(&mut h, |t| t == "GET /api/orders/1042");
+    p.check(
+        "selecting a row turns Follow off, so the row stays in view",
+        follow(&h) == Some(Toggled::False)
+            && h.state().sessions()[0].traffic_table().selected().is_some()
+            && !h.state().sessions()[0].traffic_table().is_following(),
+    );
+    p.shot(&mut h, "60-traffic-live-selected");
+    click_row(&mut h, |t| t == "GET /api/orders/1042");
+    p.check(
+        "deselecting the row turns Follow back on",
+        follow(&h) == Some(Toggled::True),
+    );
+    click(&mut h, "Pause");
+    p.check(
+        "Pause turns into Resume and the status says paused",
+        has_label(&h, "Resume") && has_label_containing(&h, "paused, 0 waiting"),
+    );
+    click(&mut h, "Resume");
+
+    // Narrow: low-priority columns hide; the Columns menu brings one back
+    // and the table scrolls sideways with its scroll bar in view.
+    if p.small {
+        let hidden = h.state().sessions()[0].traffic_table().auto_hidden().len();
+        p.check(
+            &format!("900 px: {hidden} low-priority Traffic columns hidden to fit"),
+            hidden > 0 && has_label(&h, &format!("Columns ({hidden} hidden)")),
+        );
+        click(&mut h, &format!("Columns ({hidden} hidden)"));
+        p.shot(&mut h, "06c-traffic-columns-menu");
+        click(&mut h, "Bytes in (hidden to fit)");
+        h.key_press(Key::Escape);
+        settle(&mut h);
+        p.check(
+            "ticking a hidden column in the Columns menu shows it",
+            has_label(&h, "Bytes in"),
+        );
+        // Every column on: more than fits, so the table scrolls sideways.
+        for _ in 0..8 {
+            let Some(menu) = h
+                .query_all_by(|n| text(n).is_some_and(|t| t.starts_with("Columns (")))
+                .next()
+                .map(|n| label_of(&n))
+            else {
+                break;
+            };
+            click(&mut h, &menu);
+            let item = h
+                .query_all_by(|n| text(n).is_some_and(|t| t.ends_with(" (hidden to fit)")))
+                .next()
+                .map(|n| label_of(&n));
+            match item {
+                Some(i) => click(&mut h, &i),
+                None => {
+                    h.key_press(Key::Escape);
+                    settle(&mut h);
+                    break;
+                }
+            }
+            h.key_press(Key::Escape);
+            settle(&mut h);
+        }
+        h.get_by_label("Bytes in").scroll_to_me();
+        settle(&mut h);
+        let bar = h.state().sessions()[0].traffic_table().pinned_scrollbar();
+        p.check(
+            &format!("scrolled sideways, the vertical scroll bar stays at the window's right edge ({bar:?})"),
+            bar.is_some_and(|b| b.right() <= p.size.x && b.right() > p.size.x - 40.0),
+        );
+        p.shot(&mut h, "06b-traffic-scrolled-right");
+        h.get_by_label("Time").scroll_to_me();
+        settle(&mut h);
+    }
+
+    // The Summary column: rows that all read `POST /invocations`.
+    click_starting(&mut h, "agent-api (8181)");
+    p.check(
+        "a recorded session shows no Pause or Follow",
+        !has_label(&h, "Pause") && !has_label(&h, "Follow"),
+    );
+    let sums = column(&h, "Summary");
+    p.check(
+        &format!("Summary tells the same-path rows apart ({sums:?})"),
+        [
+            "input={x=2 y=3} context=false",
+            "utterance=\"what is 2 + 3\"",
+            "tools/call get_weather",
+            "initialize",
+            "mutation CreateOrder",
+            "action=approve",
+        ]
+        .iter()
+        .all(|w| sums.iter().any(|c| c == w))
+            && !sums.iter().any(|c| c.contains("hunter2")),
+    );
+    type_into(&mut h, |h| input_right_of(h, "Search").rect(), "otters");
+    p.check(
+        "the search finds a row by its summary",
+        status(&h, "flows").0 == 1,
+    );
+    type_into(&mut h, |h| input_right_of(h, "Search").rect(), "");
+    click(&mut h, "Summary");
+    let sorted = column(&h, "Summary \u{23F6}");
+    p.check(
+        "Summary sorts",
+        sorted.len() > 3
+            && sorted
+                .windows(2)
+                .all(|w| w[0].to_lowercase() <= w[1].to_lowercase()),
+    );
+    p.shot(&mut h, "62-traffic-summary");
+
+    // A proxy-only session: only Traffic (and AWS).
+    click_starting(&mut h, "HTTPS proxy");
+    p.check(
+        "a proxy-only session has no Connections, Logs or Profile tab",
+        has_label_starting(&h, "Traffic (")
+            && !has_label_starting(&h, "Connections (")
+            && !has_label_starting(&h, "Logs (")
+            && !has_label_starting(&h, "Profile"),
+    );
+    p.shot(&mut h, "63-proxy-only-tabs");
+
+    // AWS: the full error code fits at 1400 px, and shows on hover.
+    click_starting(&mut h, "python3.12 (4242)");
+    click_starting(&mut h, "AWS (");
+    click(&mut h, "By operation");
+    if !p.small {
+        let st = h.get_by_label("Status").rect().left();
+        let next = h.get_by_label("Duration").rect().left();
+        p.check(
+            &format!(
+                "1400 px: the AWS Status column fits `400 ConditionalCheckFailed` ({:.0} px)",
+                next - st
+            ),
+            next - st >= 190.0,
+        );
+    }
+    let cell = h
+        .query_all_by(|n| {
+            n.role() == Role::Label && text(n).as_deref() == Some("400 ConditionalCheckFailed")
+        })
+        .next()
+        .expect("the ConditionalCheckFailed row")
+        .rect();
+    h.event(egui::Event::PointerMoved(
+        cell.left_center() + Vec2::new(8.0, 0.0),
+    ));
+    for _ in 0..6 {
+        h.run_ok();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    p.check(
+        "hovering the status shows the full code and message",
+        has_label_containing(
+            &h,
+            "ConditionalCheckFailedException: The conditional request failed",
+        ),
+    );
+    p.shot_hover(&mut h, "64-aws-status-hover");
+}
+
 #[test]
 fn ui_tour() {
     // Times in the tables are local time: show them in UTC so the pictures
@@ -1342,6 +1712,7 @@ fn ui_tour() {
         shell_proxy_scenes(&mut p);
         session_scenes(&mut p);
         aws_scenes(&mut p);
+        table_scenes(&mut p);
         all_files.append(&mut p.files);
         all_checks.append(&mut p.checks);
         all_findings.append(&mut p.findings);
@@ -1503,6 +1874,39 @@ fn side_panel_scenes(p: &mut Pass) {
         .all(|n| n.rect().right() <= side_w + 1.0),
     );
     p.shot(&mut h, "40-side-default");
+
+    // Names: Package. Projects are called what their manifest says; the
+    // ones without a manifest name keep their folder.
+    p.check(
+        "names: Folder is the default",
+        h.state().naming() == earwig_core::ProjectNaming::Folder,
+    );
+    click(&mut h, earwig_ui::picker::NAME_BY_PACKAGE);
+    p.check(
+        "names: by package, apiserver is api-server and web is @shop/storefront; stocks keeps its folder",
+        h.state().naming() == earwig_core::ProjectNaming::Package
+            && has_label(&h, "api-server :8000")
+            && has_label(&h, "@shop/storefront :5173")
+            && has_label(&h, "orders-api :8080 :9100")
+            && has_label(&h, "stocks :7890")
+            && !has_label(&h, "apiserver :8000"),
+    );
+    p.reachable(&h, earwig_ui::picker::NAME_BY_PACKAGE);
+    p.reachable(&h, earwig_ui::picker::NAME_BY_FOLDER);
+    // The filter finds a project by either name.
+    h.state_mut().picker_mut().set_filter("apiserver");
+    settle(&mut h);
+    p.check(
+        "names: the filter still matches the folder name",
+        has_label(&h, "api-server :8000"),
+    );
+    h.state_mut().picker_mut().set_filter("");
+    p.shot(&mut h, "40b-side-names-package");
+    click(&mut h, earwig_ui::picker::NAME_BY_FOLDER);
+    p.check(
+        "names: back to folders",
+        has_label(&h, "apiserver :8000") && has_label(&h, "web :5173"),
+    );
 
     // Unfold the tools; the four claude processes are one row.
     click(&mut h, "Developer tools (11)");

@@ -20,9 +20,11 @@ use crate::{LaunchArgs, ProfileArgs, ProxyArgs, StreamOpts, UnifiedLogArg};
 
 mod aws;
 mod extra;
+mod shells;
 
 pub use aws::aws_summary;
 pub use extra::{info, restart};
+pub use shells::{install_shell, proxy_off, proxy_on, uninstall_shell};
 
 fn print_json(v: &serde_json::Value) -> i32 {
     match serde_json::to_string_pretty(v) {
@@ -158,29 +160,44 @@ fn sudo_sh(script: &str) -> Result<i32, String> {
 }
 
 /// `earwig install`: the only command that runs anything as root.
-pub fn install(dry_run: bool, status: bool, user: Option<&str>, json: bool) -> i32 {
+///
+/// Without `--user`, the shell integration (no sudo) comes first, so it is
+/// in place even when the privileged step is declined or fails.
+pub fn install(
+    dry_run: bool,
+    status: bool,
+    user: Option<&str>,
+    shells: &[proxy::shell::Shell],
+    json: bool,
+) -> i32 {
     if status {
         let st = install::status(user);
+        let sh = shells::shell_status().ok();
         if json {
             return print_json(&json!({
                 "schema": earwig_core::SCHEMA_VERSION,
                 "install": st,
+                "shell": sh,
             }));
         }
         print_status(&st);
+        if let Some(sh) = &sh {
+            shells::print_shell_status(sh);
+        }
         return 0;
     }
-    let Some(user) = user
-        .map(str::to_string)
-        .or_else(earwig_core::platform::current_user)
-    else {
+    let me = earwig_core::platform::current_user();
+    let Some(user) = user.map(str::to_string).or_else(|| me.clone()) else {
         return fail(json, "cannot tell who you are; pass --user NAME");
     };
+    let is_self = me.as_deref() == Some(user.as_str());
     let plan = match InstallPlan::new(&user) {
         Ok(p) => p,
         Err(e) => return fail(json, &e),
     };
     let script = plan.install_script();
+    // The shell step is per user: only for yourself.
+    let own = is_self;
     if dry_run {
         if json {
             return print_json(&json!({
@@ -190,18 +207,43 @@ pub fn install(dry_run: bool, status: bool, user: Option<&str>, json: bool) -> i
                 "plist": plan.plist(),
             }));
         }
+        // stdout stays the script alone (`earwig install --dry-run | sudo sh`).
+        if own {
+            eprintln!(
+                "earwig: install would also add the shell integration block (no sudo); `earwig install --shell-only --dry-run` shows it"
+            );
+        }
         print!("{script}");
         return 0;
     }
     if !user_exists(&user) {
         return fail(json, &format!("no such user: {user}"));
     }
+    let shell_results = if own {
+        match shells::install_blocks(shells) {
+            Ok(r) => {
+                if !json {
+                    shells::print_results(&r);
+                }
+                Some(r)
+            }
+            Err(e) => {
+                // Not fatal for capture: say so and go on.
+                eprintln!("earwig: shell integration not installed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let before = install::status(Some(&user));
     if before.state == InstallState::Ready && before.facts.plist_installed {
         if json {
-            return print_json(&json!({ "install": before, "changed": false }));
+            return print_json(
+                &json!({ "install": before, "changed": false, "shell": shell_results }),
+            );
         }
-        println!("earwig: already installed; {}", before.summary);
+        println!("earwig: capture already installed; {}", before.summary);
         return 0;
     }
     if !json {
@@ -236,30 +278,57 @@ pub fn install(dry_run: bool, status: bool, user: Option<&str>, json: bool) -> i
     }
     let after = install::status(Some(&user));
     if json {
-        return print_json(&json!({ "install": after, "changed": true }));
+        return print_json(&json!({ "install": after, "changed": true, "shell": shell_results }));
     }
     print_status(&after);
     0
 }
 
 /// `earwig uninstall`: undo `earwig install`.
+///
+/// The shell integration block goes first (no sudo).
 pub fn uninstall(dry_run: bool, json: bool) -> i32 {
     let script = install::uninstall_script();
     if dry_run {
         if json {
-            return print_json(&json!({ "script": script }));
+            return print_json(&json!({ "script": script, "shell": shells::shell_status().ok() }));
+        }
+        if shells::shell_status().is_ok_and(|v| v.iter().any(|s| s.installed)) {
+            eprintln!(
+                "earwig: uninstall would also remove the shell integration block; `earwig uninstall --shell-only --dry-run` shows where"
+            );
         }
         print!("{script}");
         return 0;
     }
+    let shell_results = match shells::remove_blocks() {
+        Ok(r) => {
+            if !json {
+                for r in r
+                    .iter()
+                    .filter(|r| r.change == proxy::rc::RcChange::Removed)
+                {
+                    println!(
+                        "earwig: removed the earwig block from {}",
+                        r.target.display()
+                    );
+                }
+            }
+            Some(r)
+        }
+        Err(e) => {
+            eprintln!("earwig: shell integration not removed: {e}");
+            None
+        }
+    };
     let installed = [install::PLIST, install::DIR]
         .iter()
         .any(|p| std::path::Path::new(p).exists());
     if !installed {
         if json {
-            return print_json(&json!({ "changed": false }));
+            return print_json(&json!({ "changed": false, "shell": shell_results }));
         }
-        println!("earwig: nothing to uninstall");
+        println!("earwig: packet capture is not installed; nothing to undo with sudo");
         return 0;
     }
     if !json {
@@ -301,7 +370,7 @@ pub(crate) fn in_process_options(launch: &LaunchArgs) -> earwig_core::InProcessO
     if launch.no_in_process {
         earwig_core::InProcessOptions::OFF
     } else {
-        earwig_core::InProcessOptions::default()
+        earwig_core::InProcessOptions::ON
     }
 }
 
@@ -422,23 +491,21 @@ extern "C" fn on_stop_signal(_: libc::c_int) {
     STOP_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The one line for a shell's rc file, for this binary and `$SHELL`
-/// (zsh when it is neither zsh nor bash).
-fn setup_hint() -> String {
-    let shell = proxy::shell::Shell::from_env().unwrap_or(proxy::shell::Shell::Zsh);
-    format!(
-        "{}  (in {}), then `earwig-proxy on` in a shell",
-        proxy::shell::setup_line(shell, &earwig::earwig_command()),
-        shell.rc_file()
-    )
-}
-
 /// `earwig proxy`: the shared proxy, for shells that follow it and
 /// programs started with its variables.
-pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> i32 {
+///
+/// `background`: the proxy `earwig proxy on` starts, detached: no event
+/// output (its stdout is a log file), owner "earwig proxy on".
+pub fn proxy(
+    a: &ProxyArgs,
+    duration: Option<f64>,
+    reveal: bool,
+    background: bool,
+    json: bool,
+) -> i32 {
     #[cfg(not(feature = "proxy"))]
     {
-        let _ = (a, duration, reveal);
+        let _ = (a, duration, reveal, background);
         fail(
             json,
             "this build has no HTTPS proxy (cargo feature `proxy`)",
@@ -453,14 +520,18 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
             proxy: proxy_options(a, reveal),
             reveal_secrets: reveal,
             state_dir: Some(dir.clone()),
-            owner: "earwig proxy".into(),
+            owner: if background {
+                "earwig proxy on".into()
+            } else {
+                "earwig proxy".into()
+            },
         }) {
             Ok(s) => s,
             Err(e @ earwig_core::Error::SharedProxyRunning(_)) => {
                 return fail(
                     json,
                     &format!(
-                        "{e}. `earwig proxy --status` shows it; `earwig proxy --stop` stops one started by `earwig proxy`"
+                        "{e}. `earwig proxy status` shows it; `earwig proxy off` turns it off"
                     ),
                 );
             }
@@ -479,15 +550,27 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
         }
         let cert = std::path::PathBuf::from(st.ca_cert.clone().unwrap_or_default());
         let bundle = std::path::PathBuf::from(st.ca_bundle.clone().unwrap_or_default());
+        if background {
+            println!(
+                "earwig: shared HTTPS proxy on {addr} (pid {}, started by `earwig proxy on`)",
+                std::process::id()
+            );
+            while session.is_running() && !STOP_SIGNAL.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            session.stop();
+            println!("earwig: stopped");
+            return 0;
+        }
         // stdout carries only events in JSON mode: the settings go to stderr.
         let mut err = std::io::stderr();
         let _ = writeln!(
             err,
             "earwig: shared HTTPS proxy on {addr} (state: {}).\n\
-             earwig: shells follow it after `earwig-proxy on`; set one up with: {}\n\
+             earwig: shells with the integration follow it at their next prompt ({}).\n\
              earwig: or start programs with these variables (per process; nothing system-wide changes):",
             proxy::shared::state_path(&dir).display(),
-            setup_hint()
+            shells::integration_hint()
         );
         for (k, v) in proxy::env_vars(addr, &cert, &bundle) {
             let _ = writeln!(err, "export {k}='{v}'");
@@ -561,18 +644,18 @@ pub fn proxy_status(json: bool) -> i32 {
     let st = proxy::shared::shared_status(&dir);
     let code = if st.running().is_some() { 0 } else { 1 };
     if json {
-        print_json(&shared_status_json(&dir, &st));
+        let mut v = shared_status_json(&dir, &st);
+        v["shell"] = json!(shells::shell_status().ok());
+        print_json(&v);
         return code;
     }
     println!("{}", st.describe());
-    if st.running().is_some() {
-        println!("shells: {}", setup_hint());
-    }
+    println!("{}", shells::integration_hint());
     code
 }
 
 /// Is `pid` an `earwig proxy` command (the only owner `--stop` signals)?
-fn is_earwig_proxy_command(pid: u32) -> bool {
+pub(crate) fn is_earwig_proxy_command(pid: u32) -> bool {
     let Some(p) = earwig_core::platform::process_info(pid) else {
         return false;
     };
@@ -584,80 +667,6 @@ fn is_earwig_proxy_command(pid: u32) -> bool {
         });
     let words: Vec<&str> = p.command.split_whitespace().collect();
     named && words.contains(&"proxy") && !words.iter().any(|w| *w == "--stop" || *w == "--status")
-}
-
-/// `earwig proxy --stop`.
-pub fn proxy_stop(json: bool) -> i32 {
-    use proxy::shared::SharedProxyStatus as S;
-    let dir = proxy::shared::state_dir();
-    let report = |stopped: bool, removed_stale: bool, msg: &str| -> i32 {
-        if json {
-            print_json(
-                &json!({ "stopped": stopped, "removed_stale": removed_stale, "message": msg }),
-            )
-        } else {
-            println!("{msg}");
-            0
-        }
-    };
-    match proxy::shared::shared_status(&dir) {
-        S::NotRunning => report(false, false, "no shared earwig proxy is running"),
-        S::Stale { .. } | S::Invalid { .. } => {
-            let removed = proxy::shared::remove_stale_state(&dir);
-            report(
-                false,
-                removed,
-                if removed {
-                    "no shared earwig proxy is running; removed its stale state file"
-                } else {
-                    "no shared earwig proxy is running"
-                },
-            )
-        }
-        S::Running(s) => {
-            if s.pid == std::process::id() || !is_earwig_proxy_command(s.pid) {
-                return fail(
-                    json,
-                    &format!(
-                        "the shared proxy on {} belongs to pid {} ({}), which is not an `earwig proxy` command; turn it off there (the window's \"HTTPS proxy for my shells\")",
-                        s.address,
-                        s.pid,
-                        if s.owner.is_empty() {
-                            "unknown"
-                        } else {
-                            &s.owner
-                        }
-                    ),
-                );
-            }
-            // SAFETY: plain syscall; the pid was just checked to be an
-            // `earwig proxy` of this user.
-            unsafe {
-                libc::kill(s.pid as libc::pid_t, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline
-                && proxy::shared::state_path(&dir).exists()
-                && earwig_core::platform::is_alive(s.pid)
-            {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // A owner that died without cleaning up leaves a stale file.
-            let _ = proxy::shared::remove_stale_state(&dir);
-            if proxy::shared::is_running(&dir) {
-                return fail(json, &format!("pid {} did not stop", s.pid));
-            }
-            report(
-                true,
-                false,
-                &format!(
-                    "stopped the shared earwig proxy on {} (pid {})",
-                    s.address, s.pid
-                ),
-            )
-        }
-        _ => report(false, false, "unknown state"),
-    }
 }
 
 /// `earwig shell-init zsh|bash [--default-on]`.
@@ -684,7 +693,7 @@ pub fn shell_init(shell: proxy::shell::Shell, default_on: bool, json: bool) -> i
     print!("{code}");
     if std::io::stdout().is_terminal() {
         eprintln!(
-            "earwig: this is the code, not a change: add `{}` to {} (earwig edits no file).",
+            "earwig: this is the code, not a change. `earwig install --shell-only` sets your shells up (no sudo); or add `{}` to {} yourself.",
             proxy::shell::setup_line(shell, &earwig),
             shell.rc_file()
         );
@@ -1076,8 +1085,8 @@ pub(crate) enum OnSignal {
     Stop,
     /// A child earwig started (`run`, `restart`): pass the signal on and
     /// keep reading until it exits, at most [`CHILD_GRACE`] after a
-    /// SIGTERM or SIGHUP (then the session kills it).
-    Forward(u32),
+    /// SIGTERM or SIGHUP (then the session kills it, and what it started).
+    Forward,
 }
 
 /// How long a child may take to exit after a forwarded SIGTERM or SIGHUP.
@@ -1107,14 +1116,12 @@ fn pump(session: &Session, o: &StreamOpts, json: bool, on_signal: OnSignal) -> O
         if sig != 0 {
             match on_signal {
                 OnSignal::Stop => return None,
-                OnSignal::Forward(pid) => {
+                OnSignal::Forward => {
+                    // The terminal sent a Ctrl-C to the whole process
+                    // group (the program has it already): only remember
+                    // what it started, so `stop` ends what outlives it.
                     let from_terminal = sig == libc::SIGINT && terminal_sent_sigint();
-                    if !from_terminal && pid != 0 {
-                        // SAFETY: signalling our own child by pid.
-                        unsafe {
-                            libc::kill(pid as libc::pid_t, sig);
-                        }
-                    }
+                    session.signal_launched(if from_terminal { 0 } else { sig });
                     if sig != libc::SIGINT {
                         let grace = Instant::now() + CHILD_GRACE;
                         deadline = Some(deadline.map_or(grace, |d| d.min(grace)));
@@ -1514,7 +1521,7 @@ pub fn run(
     // alone (`kill`, a supervisor, a script) is passed on to the child, so
     // it is never left running without earwig, and the export is written.
     capture_stop_signals();
-    let code = pump(&session, o, json, OnSignal::Forward(session.pid()));
+    let code = pump(&session, o, json, OnSignal::Forward);
     if let Some(path) = &p.export {
         write_export(&session, path, json);
     }

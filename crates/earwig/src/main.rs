@@ -100,6 +100,28 @@ struct ProxyArgs {
 
 #[derive(Subcommand)]
 enum ProxyAction {
+    /// Turn the shared proxy on for your shells: start it in the
+    /// background (it keeps running after this command and the terminal
+    /// end) unless one runs already. Shells with the integration
+    /// (`earwig install --shell-only`) use it from their next prompt.
+    On {
+        /// Port on 127.0.0.1 (default: a free one).
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        /// Tunnel this host without decrypting. Repeatable.
+        #[arg(long, value_name = "HOST")]
+        passthrough: Vec<String>,
+        /// Where earwig's local CA lives.
+        #[arg(long, value_name = "DIR")]
+        ca_dir: Option<std::path::PathBuf>,
+    },
+    /// Turn the shared proxy off, whoever runs it (this command's
+    /// background proxy, `earwig proxy`, or the window). Shells let go at
+    /// their next prompt.
+    Off,
+    /// Whether the shared proxy is on (exit 0) or off (exit 1), and
+    /// whether the shell integration is installed.
+    Status,
     /// earwig's local CA: where it is, how to trust it yourself, removal.
     Ca {
         /// Print the CA certificate's path.
@@ -123,6 +145,15 @@ enum ProxyAction {
 enum ShellArg {
     Zsh,
     Bash,
+}
+
+impl ShellArg {
+    fn shell(self) -> earwig_core::proxy::shell::Shell {
+        match self {
+            ShellArg::Zsh => earwig_core::proxy::shell::Shell::Zsh,
+            ShellArg::Bash => earwig_core::proxy::shell::Shell::Bash,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -233,23 +264,45 @@ enum Cmd {
     /// command that needs sudo: it creates the access_bpf group, adds you,
     /// and installs a launchd job that makes /dev/bpf* readable by that
     /// group at every boot (as Wireshark's ChmodBPF does).
+    ///
+    /// It also installs the shell integration (no sudo): a marked block in
+    /// ${ZDOTDIR:-$HOME}/.zshrc (and ~/.bashrc when it exists) so every
+    /// new shell follows the "HTTPS proxy for my shells" toggle.
+    /// `--shell-only` does only that, without sudo.
     Install {
-        /// Print the script that would run as root, and do nothing.
-        /// `earwig install --dry-run | sudo sh` runs it yourself.
+        /// Print what would be done, and do nothing. Without
+        /// `--shell-only`: the script that would run as root (`earwig
+        /// install --dry-run | sudo sh` runs it yourself; the shell step is
+        /// described on stderr). With `--shell-only`: each rc file and the
+        /// exact block that would be written to it.
         #[arg(long)]
         dry_run: bool,
         /// Report what is installed and whether capture works; no sudo.
+        /// With `--shell-only`, only the shell integration (exit 0 when it
+        /// is installed and current, 1 when not).
         #[arg(long, conflicts_with = "dry_run")]
         status: bool,
-        /// Install for this user instead of yourself.
-        #[arg(long, value_name = "NAME")]
+        /// Only the shell integration: no sudo, no packet capture.
+        #[arg(long)]
+        shell_only: bool,
+        /// The shell to install the integration for (zsh, bash);
+        /// repeatable. Default: zsh, and bash when ~/.bashrc exists.
+        #[arg(long = "shell", value_enum, value_name = "SHELL")]
+        shells: Vec<ShellArg>,
+        /// Install capture for this user instead of yourself (skips the
+        /// shell step, which is per user).
+        #[arg(long, value_name = "NAME", conflicts_with = "shell_only")]
         user: Option<String>,
     },
-    /// Undo `earwig install`.
+    /// Undo `earwig install`: removes the shell integration block (no
+    /// sudo) and the packet-capture setup (sudo).
     Uninstall {
-        /// Print the script that would run as root, and do nothing.
+        /// Print what would be done, and do nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Only remove the shell integration block (no sudo).
+        #[arg(long)]
+        shell_only: bool,
     },
     /// Follow a running process: connections, traffic and logs as events.
     /// Always newline-delimited JSON unless output is a terminal and
@@ -337,10 +390,11 @@ enum Cmd {
         #[arg(long, default_value_t = 50, value_name = "N")]
         top: usize,
     },
-    /// Print shell code that lets a shell follow the shared proxy, for
-    /// `eval` in your rc file: `eval "$(earwig shell-init zsh)"` in
-    /// ~/.zshrc. It defines `earwig-proxy on|off|status` (off by default
-    /// in every shell) and a prompt hook. Changes no file itself.
+    /// Print shell code that lets a shell follow the shared proxy. `earwig
+    /// install --shell-only` adds a block to your rc file that runs
+    /// `earwig shell-init zsh --default-on`; this command itself changes
+    /// no file. It defines a prompt hook and `earwig-proxy on|off|status`
+    /// (a per-shell override; off by default without `--default-on`).
     ShellInit {
         /// The shell: zsh or bash.
         #[arg(value_enum)]
@@ -351,10 +405,11 @@ enum Cmd {
         #[arg(long)]
         default_on: bool,
     },
-    /// Run the shared HTTPS-decrypting proxy on 127.0.0.1 and stream what
-    /// goes through it. Shells set up with `earwig shell-init` follow it
-    /// after `earwig-proxy on`; other programs can be started with the
-    /// variables it prints. One runs at a time (`--status`, `--stop`).
+    /// The shared HTTPS-decrypting proxy for your shells. `earwig proxy
+    /// on` / `off` / `status` is the toggle (the same as the window's
+    /// "HTTPS proxy for my shells"). Plain `earwig proxy` runs it in the
+    /// foreground and streams what goes through it; other programs can be
+    /// started with the variables it prints. One runs at a time.
     /// `earwig proxy ca ...` manages the local CA.
     Proxy {
         #[command(subcommand)]
@@ -363,11 +418,14 @@ enum Cmd {
         /// 1 if not. Changes nothing.
         #[arg(long, conflicts_with_all = ["stop", "port", "passthrough", "duration", "reveal_secrets"])]
         status: bool,
-        /// Stop the shared proxy run by another `earwig proxy` (after
-        /// checking that it is one), or remove a stale state file. A proxy
-        /// the window runs is turned off in the window.
+        /// The same as `earwig proxy off`: turn the shared proxy off,
+        /// whoever runs it, or remove a stale state file.
         #[arg(long, conflicts_with_all = ["port", "passthrough", "duration", "reveal_secrets"])]
         stop: bool,
+        /// Internal: the background proxy `earwig proxy on` starts (no
+        /// output; stops on SIGTERM or a stop request).
+        #[arg(long, hide = true)]
+        background: bool,
         /// Port on 127.0.0.1 (default: a free one).
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
@@ -410,9 +468,27 @@ fn main() {
         Some(Cmd::Install {
             dry_run,
             status,
+            shell_only,
+            shells,
             user,
-        }) => cli::install(dry_run, status, user.as_deref(), cli.json),
-        Some(Cmd::Uninstall { dry_run }) => cli::uninstall(dry_run, cli.json),
+        }) => {
+            let shells: Vec<_> = shells.into_iter().map(ShellArg::shell).collect();
+            if shell_only {
+                cli::install_shell(dry_run, status, &shells, cli.json)
+            } else {
+                cli::install(dry_run, status, user.as_deref(), &shells, cli.json)
+            }
+        }
+        Some(Cmd::Uninstall {
+            dry_run,
+            shell_only,
+        }) => {
+            if shell_only {
+                cli::uninstall_shell(dry_run, cli.json)
+            } else {
+                cli::uninstall(dry_run, cli.json)
+            }
+        }
         Some(Cmd::Stream { pid, opts, profile }) => cli::stream(pid, &opts, &profile, cli.json),
         Some(Cmd::Run {
             opts,
@@ -475,14 +551,34 @@ fn main() {
             },
             cli.json,
         ),
-        Some(Cmd::ShellInit { shell, default_on }) => cli::shell_init(
-            match shell {
-                ShellArg::Zsh => earwig_core::proxy::shell::Shell::Zsh,
-                ShellArg::Bash => earwig_core::proxy::shell::Shell::Bash,
+        Some(Cmd::ShellInit { shell, default_on }) => {
+            cli::shell_init(shell.shell(), default_on, cli.json)
+        }
+        Some(Cmd::Proxy {
+            action:
+                Some(ProxyAction::On {
+                    port,
+                    passthrough,
+                    ca_dir,
+                }),
+            ..
+        }) => cli::proxy_on(
+            &ProxyArgs {
+                proxy: true,
+                proxy_port: port,
+                proxy_passthrough: passthrough,
+                ca_dir,
             },
-            default_on,
             cli.json,
         ),
+        Some(Cmd::Proxy {
+            action: Some(ProxyAction::Off),
+            ..
+        }) => cli::proxy_off(cli.json),
+        Some(Cmd::Proxy {
+            action: Some(ProxyAction::Status),
+            ..
+        }) => cli::proxy_status(cli.json),
         Some(Cmd::Proxy {
             action: None,
             status: true,
@@ -492,7 +588,7 @@ fn main() {
             action: None,
             stop: true,
             ..
-        }) => cli::proxy_stop(cli.json),
+        }) => cli::proxy_off(cli.json),
         Some(Cmd::Proxy {
             action: None,
             port,
@@ -500,6 +596,7 @@ fn main() {
             duration,
             reveal_secrets,
             ca_dir,
+            background,
             ..
         }) => cli::proxy(
             &ProxyArgs {
@@ -510,6 +607,7 @@ fn main() {
             },
             duration,
             reveal_secrets,
+            background,
             cli.json,
         ),
     };

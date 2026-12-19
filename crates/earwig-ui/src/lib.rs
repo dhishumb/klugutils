@@ -35,7 +35,8 @@ pub use profile::{
     modules_table,
 };
 pub use shell_proxy::{
-    ShellProxyAction, ShellProxyPanel, ShellProxyState, shell_proxy_panel, shell_proxy_status,
+    ShellIntegration, ShellProxyAction, ShellProxyPanel, ShellProxyState, shell_proxy_panel,
+    shell_proxy_status,
 };
 pub use side::{SideSection, side_section};
 pub use table::{BadgeFn, TableStyle, TableView, one_line};

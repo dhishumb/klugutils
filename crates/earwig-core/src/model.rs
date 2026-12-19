@@ -668,6 +668,13 @@ pub struct Flow {
     /// ([`crate::aws::analyze`], filled in by the session for every flow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws: Option<Box<crate::aws::AwsCall>>,
+    /// A short reading of the request body that tells apart rows with
+    /// the same method and path (`POST /invocations`): a JSON-RPC
+    /// method, a GraphQL operation, a top-level `action`/`type`-like key,
+    /// the gRPC method, ... ([`crate::summary::body_summary`], filled in
+    /// by the session for every flow; credentials are never shown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_summary: Option<String>,
 }
 
 impl Default for Flow {
@@ -704,6 +711,7 @@ impl Default for Flow {
             tapped: false,
             in_process: false,
             aws: None,
+            body_summary: None,
         }
     }
 }

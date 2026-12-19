@@ -108,6 +108,12 @@ pub struct AppInfo {
     /// in a project (an AI CLI started there).
     #[serde(default)]
     pub project: Option<String>,
+    /// The name the project's manifest gives (`Cargo.toml`'s
+    /// `[package] name`, `package.json`'s `name`, `pyproject.toml`,
+    /// `go.mod`'s module), when it has one; also when it equals
+    /// `project`. See [`AppInfo::display_title`].
+    #[serde(default)]
+    pub package: Option<String>,
     /// The project's directory.
     #[serde(default)]
     pub project_root: Option<String>,
@@ -316,7 +322,60 @@ const SYSTEM_PREFIXES: &[&str] = &[
 /// The longest label kept (characters); longer ones end with `…`.
 const LABEL_MAX: usize = 40;
 
+/// How projects are named for people: after their folder (the default)
+/// or after the package name their manifest gives. The detection is the
+/// same either way ([`AppInfo::project`] and [`AppInfo::package`] carry
+/// both); this only picks which one is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProjectNaming {
+    /// The project's folder: `apiserver` for `~/src/apiserver`.
+    #[default]
+    Folder,
+    /// The manifest's name (`shop-api` from `Cargo.toml`), else the
+    /// folder.
+    Package,
+}
+
+impl ProjectNaming {
+    /// `folder` or `package`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectNaming::Folder => "folder",
+            ProjectNaming::Package => "package",
+        }
+    }
+
+    /// The inverse of [`ProjectNaming::as_str`].
+    pub fn parse(s: &str) -> Option<ProjectNaming> {
+        match s {
+            "folder" => Some(ProjectNaming::Folder),
+            "package" => Some(ProjectNaming::Package),
+            _ => None,
+        }
+    }
+
+    /// For people: `Folder`, `Package name`.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProjectNaming::Folder => "Folder",
+            ProjectNaming::Package => "Package name",
+        }
+    }
+}
+
 impl AppInfo {
+    /// What to call the app under `naming`: [`AppInfo::title`], except
+    /// that one of your projects is called by its manifest's name
+    /// ([`AppInfo::package`]) when naming by package and it has one.
+    pub fn display_title(&self, naming: ProjectNaming) -> &str {
+        match (naming, self.category, self.package.as_deref()) {
+            (ProjectNaming::Package, AppCategory::Project, Some(p)) if !p.is_empty() => p,
+            _ => &self.title,
+        }
+    }
+
     /// Work out what a process is from its facts. `exists` says whether a
     /// path exists (used to find project markers; give `Path::exists` for
     /// the real file system).
@@ -429,6 +488,7 @@ impl AppInfo {
             label,
             runtime,
             project,
+            package: None,
             project_root: root.map(|r| r.to_string_lossy().into_owned()),
             cwd: facts.cwd.map(str::to_string),
             exe,

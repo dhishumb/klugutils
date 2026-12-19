@@ -176,14 +176,28 @@ What is listening, by app rather than by process:
   a binary under `target/` belongs to its project. Each card has the
   ports, the runtime and a short label (`server.py`, `vite`,
   `uvicorn app:app`).
+
+  **Names: Folder | Package**, the second row of the panel header,
+  switches what a project is called. *Folder* is the directory name.
+  *Package* is the name the project's manifest gives: `package.json`'s
+  `name`, `pyproject.toml`'s `[project]` or `[tool.poetry]` name,
+  `Cargo.toml`'s `[package] name`, or `go.mod`'s module. In a virtual
+  Cargo workspace (a root with no `[package]`) it is the `[package] name`
+  of the member that builds the running binary. With no manifest name,
+  the folder name is used. The list, the tab titles and the Overview
+  heading (`project NAME`) follow the choice, the filter matches both
+  names, and the choice is remembered (`name_projects_by` in
+  `window.json`). The Overview's Code section shows the other name as a
+  second row: "Package name" when naming by folder, "Folder" when naming
+  by package.
 - **Developer tools** (databases, podman, ollama, AI CLIs), **Apps** and
   **System**, folded with a count. Folding is remembered.
 
 Identical processes fold into one row (`claude ×4`). Click an app to open
 its session, or to show it if it is already open. ⌘-click or shift-click
 selects several; "Open N" opens them. Hover a card for the full command
-line, directory and executable. The filter box matches project, name,
-port, pid, command and directory.
+line, directory and executable. The filter box matches project (both
+names), name, port, pid, command and directory.
 
 Folded at the bottom: **Run a command** (with "Decrypt HTTPS (launch
 through proxy)"), **Open an exported session**, and **Shell proxy**.
@@ -200,8 +214,8 @@ Inside a session:
 
 | Tab | Shows |
 | --- | --- |
-| **Overview** | What the process is: command line, folder, parent, where stdin/stdout/stderr go; CPU and memory with two minutes of history; listening ports and busiest remotes; runtime, frameworks, project and git state; environment variable names. An attached app opens here. A shell-proxy session has no Overview. |
-| **Traffic** | One row per request or flow. In reduced mode: access-log rows, tap rows, or polled connections as `socket` rows, with a banner saying what is missing. |
+| **Overview** | What the process is: command line, folder, parent, where stdin/stdout/stderr go; CPU and memory with two minutes of history; listening ports and busiest remotes; runtime, frameworks, project and git state; environment variable names. An attached app opens here. A shell-proxy session has no Overview, and shows only Traffic (and AWS once there is an AWS call). |
+| **Traffic** | One row per request or flow. In reduced mode: access-log rows, tap rows, or polled connections as `socket` rows, with a banner saying what is missing. A **Summary** column after Request says what the request asked for ([below](#the-summary-column)). |
 | **Connections** | One row per socket: host, port, protocol, service, state, bytes in and out, duration. |
 | **Logs** | Parsed log lines. A launched program's logs are a console (newest at the bottom, Follow, Raw, and a Table button). A launched command opens here. |
 | **AWS (N)** | Appears once the session has an AWS call. See [AWS calls](#aws-calls). |
@@ -219,7 +233,36 @@ Every table works the same way:
   Traffic it also looks in the first 4 KiB of each body;
 - pause stops new rows arriving in the view; Clear hides the rows so far
   and "Show cleared" brings them back;
-- click a row for details. Tables wider than the window scroll sideways.
+- click a row for details. Selecting a row turns Follow off, so the row
+  stays in view above the details pane; deselecting turns Follow back on.
+  A recorded session (reopened, or one that ended) has no Pause and no
+  Follow; Clear stays.
+- Tables wider than the window scroll sideways, and their vertical
+  scrollbar stays at the visible right edge.
+
+**Narrow windows.** Each column has a priority, and low-priority columns
+hide to fit. A **Columns** menu in the toolbar (**Columns (N hidden)**
+when some are hidden) lists them as "<Title> (hidden to fit)" and turns
+any back on; the table then scrolls sideways. At 900 px, Traffic keeps
+Time, Request, Summary and Status; Connections hides Proto, Service and
+Duration; AWS keeps Service, Operation, Status and Resource. The AWS
+summary grid scrolls in its own box.
+
+**Hover.** A Status cell shows more on hover: the full AWS error code and
+message, or the gRPC status.
+
+#### The Summary column
+
+The Traffic **Summary** column (`body_summary` in events and exports) is
+shown once some row has one. It is searchable, filterable and sortable.
+It reads the request body: a JSON-RPC or MCP method (`initialize`,
+`tools/call get_weather`), a GraphQL operation (`mutation CreateOrder`),
+a top-level `action`, `type`, `operation` or `name`-like key
+(`action=approve`), a model call or prompt-like text
+(`utterance="..."`), or else the first few fields. A gRPC flow shows its
+method. It is read from the redacted preview and never shows
+credential-like keys or values. It is filled in for every flow, including
+those in exports from older versions.
 
 ### The Overview's environment
 
@@ -263,7 +306,25 @@ earwig run --export run.json -- cargo test     # write everything when it ends
 stdout and stderr become log lines. `earwig run` exits with the command's
 exit code. Ctrl-C goes to the command and earwig exits after it. SIGTERM
 and SIGHUP sent to earwig are passed on; earwig waits up to 10 s for the
-command to exit, writes `--export` if asked, and exits.
+command to exit, writes `--export` if asked, and exits. When a signal is
+passed on, whatever the command started that outlives it (a shell's
+children, say) is stopped too: SIGTERM, then SIGKILL after 2 s. The
+command always starts with the default SIGINT and SIGQUIT handling, even
+when earwig itself runs as a script's background job (which ignores
+SIGINT).
+
+The session is named after the app, not the launcher. With
+`earwig run -- uv run server.py` (or `npm start`, or `sh -c ...`) the
+Overview, the tab title and the summary line `run` prints describe the
+process in the launched tree that listens on a port, not `uv`:
+
+```console
+earwig: python3.13 (pid 75435) · Python 3.13.5 · project apiserver-copy (package apiserver) · cwd /Users/you/src/apiserver-copy
+```
+
+The first Overview waits up to 6 s for a listener (checking every
+300 ms); if none appears it describes the launched command. The command
+line prints the line once per app pid.
 
 In the window: "Run a command" at the bottom left. The command goes
 through `/bin/sh -c`, so quoting, pipes and `VAR=value cmd` work.
@@ -314,7 +375,10 @@ curl http://127.0.0.1:9000/health      # this request shows in full
 ```
 
 In the window: "Tap incoming requests" on the Traffic banner or the
-Overview. The address is shown with a Copy button.
+Overview. The address is shown with a Copy button. On an app that
+listens on several ports, it first opens a picker: "Tap incoming
+requests: this app listens on N ports. Relay the tap to", a `:PORT`
+choice (the first is preselected), **Start tap** and **Cancel**.
 
 Things to know:
 
@@ -322,7 +386,7 @@ Things to know:
   swap ports or redirect anything. Clients that keep using the app's own
   port go around the tap.
 - The tap relays to the app's lowest listening port. `--tap-to PORT`
-  picks another and implies `--tap`. This is for a process that listens
+  picks another and implies `--tap` (the window asks instead). This is for a process that listens
   on several ports, such as podman's `gvproxy`:
   `earwig stream <gvproxy pid> --tap 64081 --tap-to 8081`.
 - Plain TCP only. It does not terminate TLS, so an HTTPS server's
@@ -359,8 +423,11 @@ In the window, "Enable full capture" runs the same script through macOS's
 own administrator prompt. The dialog shows the script first. macOS asks
 for the password; earwig never sees it. Cancel changes nothing.
 
-`earwig uninstall` removes the job and files and takes back the group
-memberships it added. [security.md](security.md#the-privileged-install)
+The same command first adds the [shell integration](#https-for-your-shells)
+(no sudo); `earwig install --shell-only` does only that.
+
+`earwig uninstall` removes the shell block, then the job and files, and
+takes back the group memberships it added. [security.md](security.md#the-privileged-install)
 has the detail.
 
 With capture, on `lo0` and the default network interface:
@@ -425,59 +492,141 @@ your account, `--remove` deletes it. See
 
 ## HTTPS for your shells
 
-A shell can follow a running earwig proxy, so commands you type there are
-decrypted without `earwig run`.
+Commands you type in a terminal can go through earwig's proxy too, so
+their HTTPS is decrypted without `earwig run`. Install once, then it is a
+toggle: **HTTPS proxy for my shells** under "Shell proxy" at the bottom
+of the window's side panel, or `earwig proxy on` / `earwig proxy off`
+without the window. Every shell with earwig's integration follows the
+toggle at its next prompt. You never type anything in the shell.
 
-**Set up once.** Add this line to `~/.zshrc` yourself (earwig does not
-edit your dotfiles):
+**Install once** (no sudo). Any of these:
+
+- `earwig install` adds the shell integration first, then does the
+  privileged packet-capture step ([Full capture](#full-capture-earwig-install)).
+- `earwig install --shell-only` does only the shell step. It needs no
+  sudo, asks nothing and exits 0 on success, so an installer script can
+  call it.
+- The window's panel shows **Install shell integration** when the block
+  is missing.
+
+It adds one marked block to `${ZDOTDIR:-$HOME}/.zshrc`, and to
+`~/.bashrc` when that file exists. `--shell zsh|bash` (repeatable)
+chooses the shells; the default is zsh always, bash only if `~/.bashrc`
+exists. The block, after an empty line:
 
 ```sh
-eval "$(earwig shell-init zsh)"
+# >>> earwig shell integration >>>
+# Follows earwig's "HTTPS proxy for my shells" toggle (the window, or
+# `earwig proxy on|off`) at each prompt. Added by `earwig install`;
+# `earwig uninstall --shell-only` removes this block.
+if command -v earwig >/dev/null 2>&1; then eval "$(earwig shell-init zsh --default-on)"; fi
+# <<< earwig shell integration <<<
 ```
 
-Use `earwig shell-init bash` for `~/.bashrc`. fish is not supported. If
-`earwig` is not on your `PATH`, the code that `shell-init` prints shows
-the line with the full path.
+When `earwig` is not on your `PATH`, the line holds its absolute path,
+quoted: `if [ -x '/path/earwig' ]; then eval "$('/path/earwig' shell-init
+zsh --default-on)"; fi`.
 
-**Then, each time:**
+- Installing again changes nothing: there is one block, updated in place
+  if earwig moved.
+- The file is written to a temporary file in the same directory and
+  renamed over the original. Its permissions are kept. If it did not
+  exist it is created with mode 0644.
+- A symlinked rc file (a dotfiles repository) is edited at its target and
+  stays a link. A dangling symlink is an error.
+- Broken markers (a begin line without an end, say) are an error, and the
+  file is left untouched. Fix it by hand.
+- `--dry-run` prints each file and the exact block. With plain
+  `earwig install --dry-run`, stdout stays the root script and the shell
+  step is described on stderr.
+- `--status` lists where the block is installed. `earwig install
+  --shell-only --status` exits 1 when it is not. `earwig install --status
+  --json` has a `shell` key.
+- `--user` cannot be combined with `--shell-only`; the shell step is per
+  user.
 
-1. Start the shared proxy: tick **HTTPS proxy for my shells** under
-   "Shell proxy" at the bottom of the window's side panel, or run
-   `earwig proxy` in a terminal. The window opens a tab with the traffic
-   and a Process column naming each client (`curl (4242)`).
-2. In the shell you want decrypted, run `earwig-proxy on`.
+Remove it with `earwig uninstall --shell-only`, or **Remove** in the
+panel. `earwig uninstall` removes the block first, then the rest. Removal
+takes out exactly the block and the newline before it, so the file is
+byte for byte what it was; a file earwig created is left empty. Shells
+that are already open pick the block up after `exec zsh`, or in a new
+terminal.
 
-Commands started from that shell while the proxy runs get the variables
-listed above. When the proxy stops (untick, quit earwig, Ctrl-C, or a
-crash) the shell puts its own values back at the next prompt: a variable
-that was unset is unset again, an empty one is empty, exported or not as
-before.
+**The toggle.** On, the shared proxy runs. In the window it is a tab
+whose Process column names each client (`curl (4242)`). With `earwig proxy
+on` it runs in the background and logs to `shared-proxy.log` next to its
+state file.
 
-| In the shell | Does |
+At each prompt (zsh: `precmd` and `preexec`; bash: `PROMPT_COMMAND`) a
+hooked shell reads the proxy's state file with shell builtins, so no
+process is started. It checks that the owner pid is alive and, once per
+new proxy, that the port answers. Then it exports the proxy and CA
+variables [listed above](#https-the-proxy) and `EARWIG_PROXY_ACTIVE=1`,
+for your prompt. earwig does not change `PROMPT`.
+
+When the proxy goes away (untick, `earwig proxy off`, quitting the
+window, a crash) the shell puts its own values back at its next prompt,
+exactly: a variable that was unset is unset again, an empty one is empty,
+and an exported one stays exported. Your own `HTTPS_PROXY` returns. A
+state file whose process is gone is ignored, so shells never point at a
+dead proxy.
+
+`earwig-proxy on|off|status` still exists in each hooked shell as an
+override for that shell only: `earwig-proxy off` opts it out, `on` brings
+it back, `status` says what is going on. You do not need it otherwise.
+Without the block, `eval "$(earwig shell-init zsh)"` in your rc file
+gives the same hook with following off until `earwig-proxy on`
+(`shell-init bash` for bash). fish is not supported.
+
+Limits: only commands started from a hooked shell while the proxy runs.
+Programs already running, and apps opened from the Finder or Dock, are
+not affected. Nothing system-wide changes. Only one shared proxy runs at
+a time per user.
+
+**In the window.** The panel says what is true:
+
+| State | The panel shows |
 | --- | --- |
-| `earwig-proxy on` | this shell follows the shared proxy |
-| `earwig-proxy off` | stops following and restores the variables |
-| `earwig-proxy status` | says what is going on |
+| Off | "Off: shells connect directly, with their own settings." |
+| On, installed | "Shells follow it: set up in ~/.zshrc" and **Remove** |
+| On, not installed (orange) | "Shells are not set up: the toggle reaches only shells with earwig's integration." and **Install shell integration** ("adds a block to ~/.zshrc"). The status line warns "on · no shell is set up to follow it". |
+| After install | "Added the earwig block to ~/.zshrc. New terminals follow the toggle; in one already open, run `exec zsh`." |
+| After remove | "Removed the earwig block from ...; nothing else changed." |
+| Another process runs it | "Running in another process (OWNER, pid N) on ADDR." and "Shells follow it; its traffic shows there. Untick to turn it off." Unticking asks that process to stop. |
 
-`EARWIG_PROXY_ACTIVE=1` is exported while the variables are set, for your
-prompt. earwig does not change `PROMPT`. Shells started from a following
-shell follow too.
+A collapsed **Details** holds notes, "Without the window: `earwig proxy
+on` / `earwig proxy off`. One shell only: `earwig-proxy off` (or `on`).",
+and the by-hand line `eval "$(earwig shell-init zsh --default-on)"` with a
+Copy button. The window remembers the toggle (`shell_proxy` in
+`window.json`) and turns it back on at its next start if nothing else
+runs a shared proxy. Quitting the window stops its proxy; shells let go
+at their next prompt.
 
-`earwig shell-init zsh --default-on` makes every new shell follow without
-`earwig-proxy on`. Every command in every shell is then decrypted
-whenever the shared proxy runs; avoid it unless you mean it.
-
-Limits: only commands started from an opted-in shell, after the proxy is
-up. Programs already running, and apps opened from the Finder or Dock,
-are not affected. Only one shared proxy runs at a time per user.
+**Without the window.**
 
 ```console
-$ earwig proxy --status
-no shared earwig proxy is running
-$ earwig proxy --stop        # stops one started by `earwig proxy`
+$ earwig proxy on
+earwig: HTTPS proxy for shells on: 127.0.0.1:50321 (pid 4711, in the background; log ~/Library/Application Support/earwig/shared-proxy.log).
+shell integration: installed (/Users/you/.zshrc)
+$ earwig proxy status
+$ earwig proxy off
+earwig: off: stopped the shared proxy on 127.0.0.1:50321 (pid 4711, earwig proxy); shells let go at their next prompt
 ```
 
-`--stop` refuses to touch a proxy the window runs; untick it there.
+`proxy on` starts `earwig proxy --background` detached, waits up to 20 s
+for it, and says whether the shell integration is installed. A second
+`on` says it is already on. `proxy off` stops whichever process runs the
+shared proxy, the window's or the background one, and says "already off"
+when none runs. `proxy status` exits 0 when a proxy runs and 1 when not,
+and prints "shell integration: installed (FILES)" or "shell integration:
+not installed (`earwig install --shell-only`, no sudo)". `--json` has a
+`shell` key. `earwig proxy --status` and `--stop` are the same as
+`status` and `off`.
+
+`proxy off` writes a stop request file, `shared-proxy.stop`, next to the
+state file; the running proxy checks for it every 200 ms. Nothing is
+signalled. Only when the process is verified to be an `earwig proxy`
+command and has not answered within 5 s does `off` fall back to SIGTERM.
 
 ## AWS calls
 
@@ -502,7 +651,7 @@ signature or `X-Amz-Target`; they need the tap or full capture.
 
 The **AWS** tab lists one row per call (time, service, operation, status
 such as `400 throttled` or `404 NoSuchKey`, duration, resource, region,
-attempt, bytes, request id) with a summary per service and operation
+attempt, bytes, request id; the Status column is 200 px wide and shows the full error on hover) with a summary per service and operation
 above it that follows the filters. `earwig run` and `earwig stream` print
 a second line under each AWS call. `earwig aws FILE` prints the same
 summary for an export.
@@ -598,8 +747,12 @@ loses the key id and signature.
 keeps everything as sent. `earwig info <pid> --env --reveal-secrets`
 shows secret environment values. There is no switch for it in the window.
 
-Redaction applies to decoded HTTP. Log lines, command lines and the first
-bytes of non-HTTP flows are shown as they are. See
+Redaction applies to header values, query parameters, the previews of
+JSON, XML and form bodies, in-process HTTP and environment values. It does
+not apply to log lines, command lines (`argv`, in the Overview, `earwig
+list` and exports: a `--password X` stays visible), the paths in
+access-log lines, the first bytes shown for undecoded flows, or gRPC
+message fields. See
 [security.md](security.md#redaction).
 
 ## Command reference
@@ -622,10 +775,11 @@ with `earwig: <message>` on stderr, or `{"error": "<message>"}` with
 | `earwig export <pid>` | record, then write one JSON file |
 | `earwig open <file>` | open an export in the window |
 | `earwig aws <file>` | the AWS calls in an export |
-| `earwig proxy` | run the shared HTTPS proxy |
+| `earwig proxy on` / `off` / `status` | the "HTTPS proxy for my shells" toggle |
+| `earwig proxy` | run the shared HTTPS proxy in the foreground |
 | `earwig proxy ca` | the local CA: path, trust instructions, removal |
-| `earwig shell-init zsh\|bash` | print the shell integration |
-| `earwig install` / `uninstall` | set up or remove packet-capture access |
+| `earwig shell-init zsh\|bash` | print the shell hook (what the rc block runs) |
+| `earwig install` / `uninstall` | set up or remove the shell integration and packet-capture access |
 
 ### `earwig list`
 
@@ -636,7 +790,8 @@ earwig list --json | jq '.listeners[] | select(.app.category == "project")'
 
 `--json` prints `{"listeners": [...]}`; each entry has `port`, `pid`,
 `name`, `command`, `addresses` and `app` (`category`, `title`, `label`,
-`runtime`, `project`, `project_root`, `cwd`, `exe`, `started_ms`).
+`runtime`, `project` (the folder name), `package` (the manifest's name,
+when there is one), `project_root`, `cwd`, `exe`, `started_ms`).
 
 ### `earwig caps`
 
@@ -652,6 +807,9 @@ earwig info 75435
 earwig info 75435 --env            # environment values, secrets redacted
 earwig info 75435 --json           # the ProcessOverview object
 ```
+
+In `--json`, `code.project` has `name` (the folder name) and `package`
+(the manifest's name, present only when it differs).
 
 ### `earwig stream <pid>` and `earwig run -- <cmd>`
 
@@ -770,39 +928,58 @@ earwig aws session.json --json           # {schema, file, summary, calls}
 ### `earwig proxy`
 
 ```sh
-earwig proxy                       # run the shared proxy, stream its traffic
+earwig proxy on                    # the toggle: start it in the background
+earwig proxy off                   # turn it off, whoever runs it
+earwig proxy status [--json]       # exit 0 if on, 1 if off
+earwig proxy                       # run the shared proxy in the foreground, stream its traffic
 earwig proxy --port 8899 --for 600
 earwig proxy --passthrough .apple.com
-earwig proxy --status [--json]     # exit 0 if one runs, 1 if not
-earwig proxy --stop
+earwig proxy --status [--json]     # the same as `proxy status`
+earwig proxy --stop                # the same as `proxy off`
 earwig proxy ca --path
 earwig proxy ca --trust-instructions
 earwig proxy ca --remove
 ```
 
-`earwig proxy` prints the variables to set for programs you start
-yourself. Options: `--port`, `--passthrough` (repeatable), `--for`,
-`--reveal-secrets`, `--ca-dir`.
+See [HTTPS for your shells](#https-for-your-shells) for what `on`, `off`
+and `status` print. Plain `earwig proxy` prints the variables to set for
+programs you start yourself. Options: `--port`, `--passthrough`
+(repeatable), `--for`, `--reveal-secrets`, `--ca-dir`.
 
 ### `earwig shell-init zsh|bash`
 
 ```sh
-eval "$(earwig shell-init zsh)"        # in ~/.zshrc
-earwig shell-init bash --default-on    # every new shell follows
+eval "$(earwig shell-init zsh --default-on)"   # what the installed block runs
+eval "$(earwig shell-init zsh)"                # by hand: follow only after `earwig-proxy on`
 ```
+
+Prints the shell code; it changes no file. It defines the prompt hook and
+`earwig-proxy on|off|status`. `--default-on` makes a shell follow the
+shared proxy without `earwig-proxy on`. That is what the block from
+`earwig install` uses; then every command in that shell is decrypted
+whenever the proxy runs, which is why it is a toggle you turn on on
+purpose.
 
 ### `earwig install` and `earwig uninstall`
 
 ```sh
 earwig install --status
 earwig install --dry-run
-earwig install
+earwig install                      # shell integration, then packet capture (sudo)
+earwig install --shell-only         # only the shell integration: no sudo
+earwig install --shell zsh --shell bash
 earwig install --dry-run --user alice | sudo sh
 earwig uninstall --dry-run
-earwig uninstall
+earwig uninstall                    # the shell block first, then the rest
+earwig uninstall --shell-only       # only the shell block
 ```
 
-`install` and `uninstall` are the only commands that use `sudo`.
+`install` adds the shell integration first, which needs no sudo, then
+runs the privileged packet-capture step. `--shell-only` does only the
+first and cannot be combined with `--user`. See
+[HTTPS for your shells](#https-for-your-shells) for the block and the
+`--dry-run` and `--status` output. The packet-capture step and
+`uninstall`'s are the only parts that use `sudo`.
 
 ## Where earwig keeps files
 
@@ -816,7 +993,9 @@ earwig's data directory is `~/Library/Application Support/earwig`.
 | `ca/earwig-ca.json` | the CA's name and expiry |
 | `shared-proxy.state` | where the running shared proxy is; removed when it stops |
 | `shared-proxy.lock` | held while a shared proxy runs |
-| `window.json` | which groups and side-panel tool are folded |
+| `shared-proxy.stop` | a request to stop the shared proxy; read and removed by it, every 200 ms |
+| `shared-proxy.log` | the log of the background proxy that `earwig proxy on` starts, mode 0600 |
+| `window.json` | which groups and side-panel tool are folded, the shell proxy toggle (`shell_proxy`), how projects are named (`name_projects_by`: `folder` or `package`) |
 
 `$EARWIG_CA_DIR` (or `--ca-dir`) moves the `ca` directory.
 `$EARWIG_STATE_DIR` moves the state file, the lock and `window.json`.
@@ -838,7 +1017,10 @@ run (below). Claims taken from the README and not re-measured are marked.
 When earwig starts a program (`earwig run`, "Run a command", "Restart
 under earwig"), it loads two helpers into it through the program's
 environment. No sudo, no setup. `--no-in-process` on `run` and `restart`
-starts the program without them.
+starts the program without them. The window's "Run a command" and
+"Restart under earwig" turn them on as the command line does. (The SDK's
+default is the opposite: see
+[DEVELOPER.md](DEVELOPER.md#in-process-helpers).)
 
 ```console
 $ earwig run -- python3 app.py
@@ -862,8 +1044,9 @@ program reads and writes on its TCP connections to earwig over a unix
 socket. earwig decodes them like captured packets. A request to the
 app's real port becomes a Traffic row with method, path, status, headers,
 body preview and timing, marked `[in-process]`, and a Connections row
-with byte counts. Plain-HTTP calls the app makes show the same way.
-Redaction applies as on every other path.
+with byte counts. Plain-HTTP calls the app makes (Python `urllib`, an
+asyncio or `httpx` client) show the same way, as `->` rows. Redaction
+applies as on every other path.
 
 Limits:
 
@@ -875,6 +1058,11 @@ Limits:
   the program's code signature, predicts this, and says so in one line.
   A Python started through a shell or `env` gets it back: earwig's
   `sitecustomize` starts the interpreter again once with the library.
+- **A build without the interposer shows nothing here.** The library is
+  compiled with `clang` when earwig is built. If none was found,
+  `earwig caps` says "no requests in-process  this build has no
+  interposer: no clang was found when it was built", and the Python agent
+  still works.
 - **HTTPS stays encrypted.** The library sees TLS records. Only the
   server name shows. Use [the proxy](#https-the-proxy)
   for contents.

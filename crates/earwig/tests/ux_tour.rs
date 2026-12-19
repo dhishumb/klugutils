@@ -271,12 +271,14 @@ fn launched_app() -> SessionExport {
     let pipe = json!({"kind": "pipe", "peer": {"pid": 77001, "ppid": 1, "name": "earwig", "command": "earwig"}});
     e.overview = Some(overview(json!({
         "ts_ms": BASE + 60_000,
+        // A launched launcher (`uv run`) is described by the app it
+        // started: the overview is the listening Python child's.
         "process": {
-            "pid": WEB_PID, "name": "uv", "user": "dev", "uid": 501,
-            "argv": ["uv", "run", "uvicorn", "shop.main:app", "--port", "8000", "--reload"],
+            "pid": WEB_PID + 1, "name": "python3.12", "user": "dev", "uid": 501,
+            "argv": ["python3.12", "-m", "uvicorn", "shop.main:app", "--port", "8000", "--reload"],
             "cwd": "/Users/dev/shop", "started_ms": BASE, "state": "sleeping",
+            "parent": brief(WEB_PID, 77001, "uv", "uv run uvicorn shop.main:app --port 8000 --reload"),
             "stdin": {"kind": "null", "path": "/dev/null"}, "stdout": pipe, "stderr": pipe,
-            "children": [brief(WEB_PID + 1, WEB_PID, "python3.12", "python3.12 -m uvicorn shop.main:app --port 8000 --reload")],
         },
         "resources": {"ts_ms": BASE + 59_000, "cpu_tenths": 12, "cpu_time_ms": 800,
                       "resident_bytes": 18_000_000, "footprint_bytes": 9_000_000,
@@ -810,7 +812,8 @@ fn scenes(p: &mut Pass) {
     click(&mut h, "Close");
 
     // --- A program started under earwig: console, request rows, tap.
-    click_starting(&mut h, "uvicorn (100201)");
+    // Named after the app `uv run` started (its project), not `uv`.
+    click_starting(&mut h, "shop (100202)");
     p.check(
         "a launched program opens on its Logs, as a console",
         h.state().sessions()[1].tab == Tab::Logs && h.state().sessions()[1].logs_console,
@@ -848,7 +851,10 @@ fn scenes(p: &mut Pass) {
     click_starting(&mut h, "Traffic (");
     p.check(
         "access-log lines are request rows in Traffic, marked as from the log",
-        has_label(&h, "GET /api/items") && has_label(&h, "from access log"),
+        has_label(&h, "GET /api/items")
+            && (has_label(&h, "from access log")
+                // Narrow: Kind is hidden to fit; the Columns menu says so.
+                || p.size.x < 1000.0 && has_text_starting(&h, "Columns (")),
     );
     p.check(
         "the running tap: where to send requests, Copy, counts, Stop",
@@ -903,6 +909,7 @@ fn scenes(p: &mut Pass) {
     drop(h);
     project_card_scene(p);
     in_process_scene(p);
+    tap_port_scene(p);
 }
 
 const INPROC_PID: u32 = 100_501;
@@ -1003,6 +1010,44 @@ fn python_in_process() -> SessionExport {
     }
     e.heap = snaps;
     e
+}
+
+/// "Tap incoming requests" on an app that listens on two ports (8080 and
+/// 9100): the window asks which one the tap relays to.
+fn tap_port_scene(p: &mut Pass) {
+    let mut e = rust_app();
+    e.info.capabilities = support::reduced_caps();
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(demo_listeners()),
+        support::reduced_caps(),
+        vec![view(e)],
+        0,
+    ));
+    settle(&mut h);
+    click_in_view(&mut h, "Tap incoming requests");
+    p.check(
+        "tapping an app with two ports asks which one, first port chosen",
+        has_text_starting(&h, "this app listens on 2 ports")
+            && has_label(&h, ":8080")
+            && has_label(&h, ":9100")
+            && has_label(&h, "Start tap")
+            && h.get_by_label(":8080").accesskit_node().toggled()
+                == Some(egui::accesskit::Toggled::True),
+    );
+    click(&mut h, ":9100");
+    p.check(
+        "the port can be changed",
+        h.get_by_label(":9100").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True),
+    );
+    p.shot(&mut h, "56-tap-port-picker");
+    click(&mut h, "Start tap");
+    p.check(
+        "Start tap closes the choice and starts it (a demo session says why it did not)",
+        !has_label(&h, "Start tap") && has_text_starting(&h, "tap not started: "),
+    );
+    click_in_view(&mut h, "Tap incoming requests");
+    click(&mut h, "Cancel");
+    p.check("Cancel closes the choice", !has_label(&h, "Start tap"));
 }
 
 /// In-process traffic, Python functions and memory; and the Profile tab
@@ -1184,7 +1229,42 @@ fn project_card_scene(p: &mut Pass) {
         why == "running"
             && h.state().picker().open_marker(pid) == Some(Some(tone.color(&visuals(p)))),
     );
+    p.check(
+        "the Overview shows the manifest's name as secondary while naming by folder",
+        has_label(&h, "Package name") && has_label(&h, "tour-api"),
+    );
     p.shot(&mut h, "51-project-card-overview");
+
+    // Names: Package. The card, the tab and the Overview follow; the
+    // folder becomes the secondary name.
+    p.check(
+        "the listener list carries both names",
+        app.package.as_deref() == Some("tour-api"),
+    );
+    click(&mut h, earwig_ui::picker::NAME_BY_PACKAGE);
+    settle(&mut h);
+    p.check(
+        "naming by package: the card, the tab and the Overview heading say tour-api",
+        h.state().naming() == earwig_core::ProjectNaming::Package
+            && has_label(&h, &format!("tour-api :{}", server.port))
+            && h.state().sessions()[0].title() == format!("tour-api ({pid})")
+            && has_label(&h, "project tour-api")
+            && has_label(&h, "Folder")
+            && has_label(&h, &folder),
+    );
+    p.shot(&mut h, "52-project-card-named-by-package");
+    // "Folder" is also the Overview's secondary row: the side panel's
+    // button is the leftmost.
+    let left = h
+        .get_all_by_label(earwig_ui::picker::NAME_BY_FOLDER)
+        .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .expect("the Folder button");
+    left.click();
+    settle(&mut h);
+    p.check(
+        "back to folder names",
+        h.state().sessions()[0].title() == format!("{folder} ({pid})") && has_label(&h, &header),
+    );
     drop(h);
     drop(server);
 }
