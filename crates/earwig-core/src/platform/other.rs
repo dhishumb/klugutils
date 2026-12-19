@@ -1,7 +1,7 @@
 //! Stub for platforms earwig does not support yet: everything reports
 //! "unsupported" so callers fall back or show an empty list.
 
-use super::{ListenSocket, OpenFile, Sockets};
+use super::{BpfProbe, ListenSocket, OpenFile, Sockets};
 use crate::model::ProcessInfo;
 
 const UNSUPPORTED: &str = "earwig supports macOS only for now";
@@ -45,4 +45,34 @@ pub fn nettop_sockets(_pids: &[u32]) -> Result<Sockets, String> {
 
 pub fn netstat_sockets(_pids: &[u32]) -> Result<Sockets, String> {
     Err(UNSUPPORTED.into())
+}
+
+pub fn pid_sockets(_pids: &[u32]) -> Result<Sockets, String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn local_addrs() -> Vec<std::net::IpAddr> {
+    Vec::new()
+}
+
+pub fn default_interface() -> Option<String> {
+    None
+}
+
+pub fn bpf_probe() -> BpfProbe {
+    BpfProbe::Unsupported
+}
+
+pub fn current_user() -> Option<String> {
+    std::env::var("USER").ok()
+}
+
+pub fn install_facts(user: Option<&str>) -> crate::install::InstallFacts {
+    crate::install::InstallFacts {
+        user: user
+            .map(str::to_string)
+            .or_else(current_user)
+            .unwrap_or_default(),
+        ..Default::default()
+    }
 }

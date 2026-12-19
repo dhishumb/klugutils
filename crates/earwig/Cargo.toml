@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["pcap"]
+# Packet capture (libpcap, which macOS ships). Without it the app runs in
+# reduced mode only.
+pcap = ["earwig-core/pcap"]
+
 [[bin]]
 name = "earwig"
 path = "src/main.rs"

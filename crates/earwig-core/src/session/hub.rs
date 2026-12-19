@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
-use crate::model::{Connection, LogRecord, now_ms};
+use crate::model::{Connection, Flow, LogRecord, now_ms};
 use crate::table::TableData;
 
 const MAX_NOTICES: usize = 200;
@@ -15,6 +15,7 @@ const MAX_NOTICES: usize = 200;
 pub(crate) struct Inner {
     pub(crate) info: SessionInfo,
     pub(crate) connections: TableData<Connection>,
+    pub(crate) flows: TableData<Flow>,
     pub(crate) logs: TableData<LogRecord>,
     pub(crate) notices: Vec<Notice>,
     pub(crate) exited: Option<ExitInfo>,
@@ -37,13 +38,19 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    pub(crate) fn new(info: SessionInfo, max_connections: usize, max_logs: usize) -> Hub {
+    pub(crate) fn new(
+        info: SessionInfo,
+        max_connections: usize,
+        max_flows: usize,
+        max_logs: usize,
+    ) -> Hub {
         Hub {
             session: info.session.clone(),
             pid: info.process.pid,
             inner: Mutex::new(Inner {
                 info,
                 connections: TableData::new(max_connections),
+                flows: TableData::new(max_flows),
                 logs: TableData::new(max_logs),
                 notices: Vec::new(),
                 exited: None,
@@ -123,15 +130,22 @@ impl Hub {
         }
     }
 
-    /// Store an event and send it to every subscriber.
+    /// Store an event and send it to every subscriber. Nothing is sent
+    /// after `exited`: it is always the last event.
     pub(crate) fn emit(&self, event: Event) {
         let mut g = self.lock();
+        if g.exited.is_some() {
+            return;
+        }
         match &event {
             Event::Connection(c) => {
                 g.connections.upsert(c.clone());
             }
             Event::Log(l) => {
                 g.logs.upsert(l.clone());
+            }
+            Event::Flow(f) => {
+                g.flows.upsert((**f).clone());
             }
             Event::Notice(n) => {
                 if g.notices.len() >= MAX_NOTICES {
@@ -140,9 +154,6 @@ impl Hub {
                 g.notices.push(n.clone());
             }
             Event::Exited(e) => {
-                if g.exited.is_some() {
-                    return;
-                }
                 g.exited = Some(e.clone());
             }
             _ => {}
@@ -164,7 +175,7 @@ impl Hub {
     }
 
     /// A receiver that first gets the current state (`started`, notices,
-    /// every stored connection and log line, `exited` if the process has
+    /// every stored connection, flow and log line, `exited` if the process has
     /// ended), then live events. Holding the lock while replaying means no
     /// event is missed or duplicated.
     pub(crate) fn subscribe(&self) -> Receiver<Envelope> {
@@ -173,6 +184,13 @@ impl Hub {
         let mut replay: Vec<Event> = vec![Event::Started(g.info.clone())];
         replay.extend(g.notices.iter().cloned().map(Event::Notice));
         replay.extend(g.connections.rows().iter().cloned().map(Event::Connection));
+        replay.extend(
+            g.flows
+                .rows()
+                .iter()
+                .cloned()
+                .map(|f| Event::Flow(Box::new(f))),
+        );
         replay.extend(g.logs.rows().iter().cloned().map(Event::Log));
         if let Some(e) = &g.exited {
             replay.push(Event::Exited(e.clone()));

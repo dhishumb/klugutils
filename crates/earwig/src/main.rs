@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "earwig",
     version,
-    about = "Watch a local app's connections and logs",
+    about = "Watch a local app's connections, traffic and logs",
     after_help = "With no command, opens the window."
 )]
 struct Cli {
@@ -38,9 +38,12 @@ struct StreamOpts {
     /// Stop after this many seconds (default: until the process exits).
     #[arg(long = "for", value_name = "SECS")]
     duration: Option<f64>,
-    /// Do not poll connections.
+    /// Do not poll connections (also turns off packet capture).
     #[arg(long)]
     no_connections: bool,
+    /// Do not capture packets, even when capture is available.
+    #[arg(long)]
+    no_capture: bool,
     /// Do not read logs.
     #[arg(long)]
     no_logs: bool,
@@ -61,9 +64,32 @@ enum Cmd {
     Gui,
     /// Processes listening on local TCP ports.
     List,
-    /// What can be observed on this machine (full or reduced mode).
+    /// What can be observed on this machine (full or reduced mode), and
+    /// how to get what is missing.
     Caps,
-    /// Follow a running process: connections and logs as events.
+    /// Let your user capture packets without sudo from now on. The only
+    /// command that needs sudo: it creates the access_bpf group, adds you,
+    /// and installs a launchd job that makes /dev/bpf* readable by that
+    /// group at every boot (as Wireshark's ChmodBPF does).
+    Install {
+        /// Print the script that would run as root, and do nothing.
+        /// `earwig install --dry-run | sudo sh` runs it yourself.
+        #[arg(long)]
+        dry_run: bool,
+        /// Report what is installed and whether capture works; no sudo.
+        #[arg(long, conflicts_with = "dry_run")]
+        status: bool,
+        /// Install for this user instead of yourself.
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+    },
+    /// Undo `earwig install`.
+    Uninstall {
+        /// Print the script that would run as root, and do nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Follow a running process: connections, traffic and logs as events.
     /// Always newline-delimited JSON unless output is a terminal and
     /// `--json` is not given.
     Stream {
@@ -88,6 +114,12 @@ fn main() {
         None | Some(Cmd::Gui) => app::run(),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),
+        Some(Cmd::Install {
+            dry_run,
+            status,
+            user,
+        }) => cli::install(dry_run, status, user.as_deref(), cli.json),
+        Some(Cmd::Uninstall { dry_run }) => cli::uninstall(dry_run, cli.json),
         Some(Cmd::Stream { pid, opts }) => cli::stream(pid, &opts, cli.json),
         Some(Cmd::Run { opts, command }) => cli::run(&command, &opts, cli.json),
     };

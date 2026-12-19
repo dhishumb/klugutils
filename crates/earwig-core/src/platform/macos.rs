@@ -7,12 +7,12 @@ use std::process::{Command, Stdio};
 
 use libproc::bsd_info::BSDInfo;
 use libproc::file_info::{ListFDs, PIDFDInfo, PIDFDInfoFlavor, ProcFDType, pidfdinfo};
-use libproc::net_info::{ProcFileInfo, VInfoStat};
+use libproc::net_info::{ProcFileInfo, SocketFDInfo, SocketInfoKind, VInfoStat};
 use libproc::proc_pid::{listpidinfo, pidinfo, pidpath};
 use libproc::processes::{ProcFilter, pids_by_type};
 use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, get_sockets_info};
 
-use super::{LSOF, ListenSocket, NETTOP, OpenFile, Sockets};
+use super::{BpfProbe, LSOF, ListenSocket, NETTOP, OpenFile, Sockets};
 use crate::model::{ConnState, ProcessInfo, Protocol};
 use crate::parse::{self, NettopSocket};
 
@@ -360,6 +360,247 @@ pub fn netstat_sockets(pids: &[u32]) -> Result<Sockets, String> {
         });
     }
     Ok(out)
+}
+
+/// The TCP and UDP sockets of some processes, read directly with libproc
+/// (fast: only these processes' descriptors are walked). Used when
+/// packet capture sees a new connection and needs its owner now, not at
+/// the next poll. No byte counts.
+pub fn pid_sockets(pids: &[u32]) -> Result<Sockets, String> {
+    let mut out = Vec::new();
+    for &pid in pids {
+        let Some(info) = bsd_info(pid) else { continue };
+        let Ok(fds) = listpidinfo::<ListFDs>(pid as i32, info.pbi_nfiles as usize) else {
+            continue;
+        };
+        for fd in fds {
+            if !matches!(ProcFDType::from(fd.proc_fdtype), ProcFDType::Socket) {
+                continue;
+            }
+            let Ok(si) = pidfdinfo::<SocketFDInfo>(pid as i32, fd.proc_fd) else {
+                continue;
+            };
+            if let Some(s) = socket_of(pid, &si) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn port_of(raw: libc::c_int) -> u16 {
+    // The kernel stores the port in network order in the low 16 bits.
+    let b = raw.to_le_bytes();
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+fn socket_of(pid: u32, si: &SocketFDInfo) -> Option<NettopSocket> {
+    let psi = &si.psi;
+    let v6 = match psi.soi_family {
+        libc::AF_INET => false,
+        libc::AF_INET6 => true,
+        _ => return None,
+    };
+    let (ini, protocol, state) = match SocketInfoKind::from(psi.soi_kind) {
+        SocketInfoKind::Tcp => {
+            // SAFETY: soi_kind says the union holds TCP info.
+            let tcp = unsafe { psi.soi_proto.pri_tcp };
+            let state = match tcp.tcpsi_state {
+                1 => ConnState::Listen,
+                2 => ConnState::SynSent,
+                3 => ConnState::SynReceived,
+                4 => ConnState::Established,
+                5 => ConnState::CloseWait,
+                6 => ConnState::FinWait1,
+                7 => ConnState::Closing,
+                8 => ConnState::LastAck,
+                9 => ConnState::FinWait2,
+                10 => ConnState::TimeWait,
+                0 => ConnState::Closed,
+                _ => ConnState::Unknown,
+            };
+            (tcp.tcpsi_ini, Protocol::Tcp, state)
+        }
+        SocketInfoKind::In if psi.soi_protocol == libc::IPPROTO_UDP => {
+            // SAFETY: soi_kind says the union holds IP socket info.
+            let ini = unsafe { psi.soi_proto.pri_in };
+            (ini, Protocol::Udp, ConnState::Open)
+        }
+        _ => return None,
+    };
+    let addr = |a: &libproc::net_info::InSIAddr| -> IpAddr {
+        if v6 {
+            // SAFETY: the family is AF_INET6, so the v6 member is valid.
+            let o = unsafe { a.ina_6.s6_addr };
+            unmap(IpAddr::V6(std::net::Ipv6Addr::from(o)))
+        } else {
+            // SAFETY: the family is AF_INET, so the v4 member is valid.
+            let s = unsafe { a.ina_46.i46a_addr4.s_addr };
+            IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(s)))
+        }
+    };
+    Some(NettopSocket {
+        pid,
+        protocol,
+        local: SocketAddr::new(addr(&ini.insi_laddr), port_of(ini.insi_lport)),
+        remote: SocketAddr::new(addr(&ini.insi_faddr), port_of(ini.insi_fport)),
+        state,
+        bytes_in: None,
+        bytes_out: None,
+    })
+}
+
+/// Addresses of this machine's interfaces.
+pub fn local_addrs() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs allocates a list we walk read-only and free.
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let sa = (*cur).ifa_addr;
+            if !sa.is_null() {
+                match i32::from((*sa).sa_family) {
+                    libc::AF_INET => {
+                        let sin = sa as *const libc::sockaddr_in;
+                        out.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                            (*sin).sin_addr.s_addr,
+                        ))));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = sa as *const libc::sockaddr_in6;
+                        out.push(IpAddr::V6(std::net::Ipv6Addr::from(
+                            (*sin6).sin6_addr.s6_addr,
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+/// The interface the default route uses (`en0`), from `route -n get
+/// default`.
+pub fn default_interface() -> Option<String> {
+    let out = run(Command::new("/sbin/route").args(["-n", "get", "default"])).ok()?;
+    out.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("interface:")
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty())
+    })
+}
+
+/// Can this user open a BPF device for capture?
+pub fn bpf_probe() -> BpfProbe {
+    let mut any = false;
+    let mut busy = false;
+    for i in 0..256 {
+        let path = format!("/dev/bpf{i}");
+        match std::fs::File::open(&path) {
+            Ok(_) => return BpfProbe::Readable(path),
+            Err(e) => match e.raw_os_error() {
+                Some(libc::ENOENT) => break,
+                Some(libc::EBUSY) => {
+                    any = true;
+                    busy = true;
+                }
+                _ => any = true,
+            },
+        }
+    }
+    match (any, busy) {
+        (false, _) => BpfProbe::NoDevices,
+        (true, true) => BpfProbe::Busy,
+        (true, false) => BpfProbe::Denied,
+    }
+}
+
+/// The current user's login name.
+pub fn current_user() -> Option<String> {
+    std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            run(Command::new("/usr/bin/id").arg("-un"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn quiet_ok(cmd: &mut Command) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// What `earwig install --status` reports, gathered without privileges.
+pub fn install_facts(user: Option<&str>) -> crate::install::InstallFacts {
+    use crate::install::{BOOT_SCRIPT, GROUP, InstallFacts, LABEL, PLIST, WIRESHARK_PLIST};
+    use std::os::unix::fs::MetadataExt;
+
+    let user = user
+        .map(str::to_string)
+        .or_else(current_user)
+        .unwrap_or_default();
+    let group_gid = run(Command::new("/usr/bin/dscl").args([
+        ".",
+        "-read",
+        &format!("/Groups/{GROUP}"),
+        "PrimaryGroupID",
+    ]))
+    .ok()
+    .and_then(|out| {
+        out.split_whitespace()
+            .last()
+            .and_then(|g| g.parse::<u32>().ok())
+    });
+    let user_in_group = group_gid.is_some()
+        && crate::install::valid_user(&user)
+        && quiet_ok(Command::new("/usr/sbin/dseditgroup").args([
+            "-o",
+            "checkmember",
+            "-m",
+            &user,
+            GROUP,
+        ]));
+    let process_in_group = group_gid.is_some_and(|gid| {
+        // SAFETY: getgroups with a correctly sized buffer.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if n <= 0 {
+            return false;
+        }
+        let mut groups = vec![0 as libc::gid_t; n as usize];
+        let n = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
+        n > 0 && groups[..n as usize].contains(&gid)
+    });
+    let devices_group_readable = group_gid.is_some_and(|gid| {
+        std::fs::metadata("/dev/bpf0").is_ok_and(|m| m.gid() == gid && m.mode() & 0o040 != 0)
+    });
+    InstallFacts {
+        group_gid,
+        user_in_group,
+        process_in_group,
+        boot_script_installed: std::path::Path::new(BOOT_SCRIPT).exists(),
+        plist_installed: std::path::Path::new(PLIST).exists(),
+        daemon_loaded: quiet_ok(
+            Command::new("/bin/launchctl").args(["print", &format!("system/{LABEL}")]),
+        ),
+        wireshark_chmodbpf: std::path::Path::new(WIRESHARK_PLIST).exists(),
+        devices_group_readable,
+        bpf_readable: crate::install::probe_ok(&bpf_probe()),
+        user,
+    }
 }
 
 fn unmap(ip: IpAddr) -> IpAddr {

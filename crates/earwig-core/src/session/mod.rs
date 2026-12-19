@@ -1,29 +1,36 @@
-//! A session watches one process: its connections and its logs, as an
-//! event stream plus queryable state.
+//! A session watches one process: its connections, traffic (with packet
+//! capture) and logs, as an event stream plus queryable state.
 //!
 //! Each session owns its threads and state; any number can run at once.
 //! Dropping a session stops its threads and kills any process it launched.
 
+#[cfg(feature = "pcap")]
+mod capture;
 mod conns;
 mod hub;
 mod logs;
 
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 pub use logs::is_log_like;
 
-use crate::caps::{Capabilities, capabilities};
+use crate::aws_ranges::AwsRanges;
+use crate::caps::{Capabilities, Mode, capabilities};
 use crate::error::{Error, Result};
 use crate::event::{Envelope, ExitInfo, Notice, SessionInfo};
-use crate::model::{Connection, LogRecord, LogSource, ProcessInfo, now_ms};
+use crate::model::{Connection, Flow, LogRecord, LogSource, ProcessInfo, now_ms};
 use crate::platform;
-use crate::table::{ConnColumn, LogColumn, Query};
+use crate::table::{ConnColumn, FlowColumn, LogColumn, Query};
+use conns::Tracker;
 use hub::Hub;
+
+/// Work to finish (flush packet capture) before `exited` is emitted.
+pub(crate) type Finisher = Box<dyn FnOnce() + Send>;
 
 /// When to follow the macOS unified log (`log stream --process`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +46,10 @@ pub enum UnifiedLog {
 pub struct SessionOptions {
     /// Poll sockets for connections.
     pub connections: bool,
+    /// Capture packets when this build and machine allow it (full mode;
+    /// see [`crate::capabilities`]). Needs `connections`, which tells
+    /// capture which sockets are the process's.
+    pub capture: bool,
     /// Tail log files (and the unified log, per `unified_log`).
     pub logs: bool,
     pub unified_log: UnifiedLog,
@@ -50,6 +61,8 @@ pub struct SessionOptions {
     /// end so recent lines show up.
     pub log_backfill_bytes: u64,
     pub max_connections: usize,
+    /// Traffic rows (flows) kept; the oldest are dropped first.
+    pub max_flows: usize,
     pub max_logs: usize,
     /// For `launch`: give the child this process's stdin (for an
     /// interactive `earwig run`). Otherwise stdin is `/dev/null`.
@@ -60,12 +73,14 @@ impl Default for SessionOptions {
     fn default() -> Self {
         SessionOptions {
             connections: true,
+            capture: true,
             logs: true,
             unified_log: UnifiedLog::Auto,
             include_children: true,
             poll_interval: Duration::from_millis(500),
             log_backfill_bytes: 16 * 1024,
             max_connections: 10_000,
+            max_flows: 20_000,
             max_logs: 50_000,
             inherit_stdin: false,
         }
@@ -105,8 +120,7 @@ impl Session {
         }
         let process = platform::process_info(pid).ok_or(Error::NoSuchProcess(pid))?;
         let s = Session::start(session_info(process, false), &opts);
-        let hub = Arc::clone(&s.hub);
-        spawn_named("earwig-poll", move || conns::run(hub, opts, false));
+        s.start_network(opts, false);
         Ok(s)
     }
 
@@ -207,14 +221,42 @@ impl Session {
             });
         });
 
-        let hub = Arc::clone(&s.hub);
-        spawn_named("earwig-poll", move || conns::run(hub, opts, true));
+        s.start_network(opts, true);
         Ok(s)
+    }
+
+    /// Socket polling, plus packet capture in full mode.
+    fn start_network(&self, opts: SessionOptions, launched: bool) {
+        let ranges = Arc::new(AwsRanges::embedded());
+        let tracker = Arc::new(Mutex::new(Tracker::new(Some(Arc::clone(&ranges)))));
+        let full = self.hub.lock().info.capabilities.mode == Mode::Full;
+        let finish: Option<Finisher> = if opts.capture && opts.connections && full {
+            #[cfg(feature = "pcap")]
+            {
+                capture::start(Arc::clone(&self.hub), Arc::clone(&tracker), ranges)
+            }
+            #[cfg(not(feature = "pcap"))]
+            {
+                drop(ranges);
+                None
+            }
+        } else {
+            None
+        };
+        let hub = Arc::clone(&self.hub);
+        spawn_named("earwig-poll", move || {
+            conns::run(hub, opts, launched, tracker, finish)
+        });
     }
 
     fn start(info: SessionInfo, opts: &SessionOptions) -> Session {
         let launched = info.launched;
-        let hub = Arc::new(Hub::new(info, opts.max_connections, opts.max_logs));
+        let hub = Arc::new(Hub::new(
+            info,
+            opts.max_connections,
+            opts.max_flows,
+            opts.max_logs,
+        ));
         if opts.logs {
             let h = Arc::clone(&hub);
             let o = opts.clone();
@@ -241,7 +283,7 @@ impl Session {
     }
 
     /// Events from now on, preceded by the current state: `started`,
-    /// notices so far, every stored connection and log line, and `exited`
+    /// notices so far, every stored connection, flow and log line, and `exited`
     /// if the process has already ended. `seq` in the envelopes counts this
     /// receiver's lines from 0 with no gaps.
     ///
@@ -253,6 +295,20 @@ impl Session {
     /// Connections matching `query`, sorted as it asks.
     pub fn connections(&self, query: &Query<ConnColumn>) -> Vec<Connection> {
         self.hub.lock().connections.query(query, now_ms())
+    }
+
+    /// Traffic (flows) matching `query`, sorted as it asks. Empty in
+    /// reduced mode.
+    pub fn flows(&self, query: &Query<FlowColumn>) -> Vec<Flow> {
+        self.hub.lock().flows.query(query, now_ms())
+    }
+
+    pub fn flow_count(&self) -> usize {
+        self.hub.lock().flows.len()
+    }
+
+    pub fn clear_flows(&self) {
+        self.hub.lock().flows.clear();
     }
 
     /// Log lines matching `query`, sorted as it asks.

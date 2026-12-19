@@ -5,10 +5,13 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use earwig_core::{
-    ConnColumn, ConnState, Connection, Direction, Level, LineFormat, LogColumn, LogRecord,
-    LogSource, Protocol, Session, SessionOptions, now_ms, services,
+    ConnColumn, ConnState, Connection, Direction, Flow, FlowColumn, FlowKind, HttpMessage, Level,
+    LineFormat, LogColumn, LogRecord, LogSource, Protocol, Session, SessionOptions, now_ms,
+    services,
 };
-use earwig_ui::{ListenerPicker, SessionView, Tab, connections_table, logs_table};
+use earwig_ui::{
+    ListenerPicker, SessionView, Tab, connections_table, flow_details, flows_table, logs_table,
+};
 
 fn frames(ctx: &egui::Context, n: usize, mut f: impl FnMut(&mut egui::Ui)) {
     for _ in 0..n {
@@ -78,6 +81,7 @@ fn tables_draw_with_rows_sorting_filtering_and_pause() {
             local: "10.0.0.2:50000".parse().unwrap(),
             remote: format!("52.216.0.{i}:443").parse().unwrap(),
             host: Some("s3.us-east-1.amazonaws.com".into()),
+            host_source: None,
             service: services::classify(Some("s3.us-east-1.amazonaws.com"), 443, Protocol::Tcp),
             state: if i % 3 == 0 {
                 ConnState::Closed
@@ -96,6 +100,97 @@ fn tables_draw_with_rows_sorting_filtering_and_pause() {
     conns.query_mut().toggle_sort(ConnColumn::BytesIn);
     frames(&ctx, 3, |ui| conns.show(ui, "conns"));
     assert_eq!(conns.visible()[0].id, 49);
+}
+
+fn http_flow(id: u64, status: u16) -> Flow {
+    let msg = |is_request: bool| HttpMessage {
+        is_request,
+        method: is_request.then(|| "GET".to_string()),
+        path: is_request.then(|| format!("/items/{id}")),
+        status: (!is_request).then_some(status),
+        version: "HTTP/1.1".into(),
+        headers: vec![("Host".into(), "localhost:8000".into())],
+        body_len: Some(5),
+        ts_ms: now_ms(),
+        head_bytes: 40,
+        chunked: false,
+        body_preview: Some("hello".into()),
+        body_truncated: false,
+        complete: true,
+    };
+    Flow {
+        id,
+        connection_id: Some(id),
+        ts_ms: now_ms() - id,
+        protocol: Protocol::Tcp,
+        local: "127.0.0.1:8000".parse().unwrap(),
+        remote: "127.0.0.1:61000".parse().unwrap(),
+        direction: Direction::Inbound,
+        bytes: 90,
+        packets: 4,
+        sni: None,
+        http: Some(msg(true)),
+        preview: None,
+        kind: FlowKind::Http,
+        pid: Some(1),
+        host: Some("localhost".into()),
+        service: None,
+        bytes_in: 45,
+        bytes_out: 45 + id,
+        end_ms: Some(now_ms()),
+        response: Some(msg(false)),
+        alpn: vec![],
+        note: None,
+    }
+}
+
+#[test]
+fn traffic_table_draws_sorts_and_details_show_http() {
+    let ctx = egui::Context::default();
+    let mut t = flows_table();
+    for i in 0..200u64 {
+        t.push(http_flow(i, [200, 404, 500, 302][i as usize % 4]));
+    }
+    frames(&ctx, 3, |ui| t.show(ui, "traffic"));
+    t.query_mut().toggle_sort(FlowColumn::Status);
+    t.query_mut().set_filter(FlowColumn::Request, "/items/1");
+    frames(&ctx, 2, |ui| t.show(ui, "traffic"));
+    let shown = t.visible();
+    assert!(!shown.is_empty());
+    assert!(shown.windows(2).all(|w| {
+        w[0].response.as_ref().unwrap().status <= w[1].response.as_ref().unwrap().status
+    }));
+    let d = flow_details(&http_flow(3, 404));
+    assert!(d.contains("GET /items/3 HTTP/1.1"), "{d}");
+    assert!(d.contains("HTTP/1.1 404"), "{d}");
+    assert!(d.contains("Host: localhost:8000"));
+    assert!(d.contains("hello"));
+    // A polled connection as a reduced-mode traffic row.
+    let c = Connection {
+        id: 9,
+        pid: 1,
+        process: "app".into(),
+        protocol: Protocol::Tcp,
+        local: "10.0.0.2:50000".parse().unwrap(),
+        remote: "52.216.0.1:443".parse().unwrap(),
+        host: None,
+        host_source: None,
+        service: None,
+        state: ConnState::Established,
+        direction: Direction::Outbound,
+        bytes_in: Some(100),
+        bytes_out: Some(20),
+        first_seen_ms: now_ms(),
+        last_seen_ms: now_ms(),
+        closed_ms: None,
+    };
+    let f = Flow::from_connection(&c);
+    assert_eq!(
+        (f.kind, f.bytes_in, f.bytes_out),
+        (FlowKind::Socket, 100, 20)
+    );
+    t.push(f);
+    frames(&ctx, 1, |ui| t.show(ui, "traffic"));
 }
 
 #[test]

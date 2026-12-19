@@ -5,10 +5,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use earwig_core::table::{clock, human_bytes};
+use earwig_core::table::{clock, human_bytes, human_duration};
 use earwig_core::{
-    Capabilities, ConnColumn, ConnState, Connection, Envelope, Event, Level, Listener, LogColumn,
-    LogRecord, Mode, Notice, NoticeLevel, Session, list_listeners,
+    Capabilities, ConnColumn, ConnState, Connection, Envelope, Event, Feature, Flow, FlowColumn,
+    FlowKind, HttpMessage, Level, Listener, LogColumn, LogRecord, Mode, Notice, NoticeLevel,
+    Session, list_listeners,
 };
 use egui::{Color32, RichText, TextEdit, Ui};
 
@@ -51,14 +52,17 @@ fn conn_color(c: &Connection, col: ConnColumn) -> Option<Color32> {
 
 fn conn_details(c: &Connection) -> String {
     format!(
-        "{} {} → {}  ({:?}, pid {} {})\nhost: {}\nservice: {}\nstate: {}\nbytes in: {}  bytes out: {}\nfirst seen {}  last seen {}{}",
+        "{} {} → {}  ({:?}, pid {} {})\nhost: {}{}\nservice: {}\nstate: {}\nbytes in: {}  bytes out: {}\nfirst seen {}  last seen {}{}",
         c.protocol.as_str(),
         c.local,
         c.remote,
         c.direction,
         c.pid,
         c.process,
-        c.host.as_deref().unwrap_or("(no reverse DNS name)"),
+        c.host.as_deref().unwrap_or("(no name known)"),
+        c.host_source
+            .map(|s| format!("  (from {})", s.as_str()))
+            .unwrap_or_default(),
         c.service
             .as_ref()
             .map(|s| s.label())
@@ -90,6 +94,154 @@ fn log_details(l: &LogRecord) -> String {
     s
 }
 
+fn status_color(status: u16) -> Option<Color32> {
+    match status {
+        200..=299 => Some(GREEN),
+        300..=399 => Some(BLUE),
+        400..=499 => Some(ORANGE),
+        500..=599 => Some(RED),
+        _ => None,
+    }
+}
+
+fn flow_color(f: &Flow, col: FlowColumn) -> Option<Color32> {
+    match col {
+        FlowColumn::Status => f
+            .response
+            .as_ref()
+            .and_then(|r| r.status)
+            .and_then(status_color)
+            .or_else(|| f.note.as_ref().map(|_| ORANGE)),
+        FlowColumn::Kind => match f.kind {
+            FlowKind::Http => Some(BLUE),
+            FlowKind::Tls => Some(GREEN),
+            _ => None,
+        },
+        FlowColumn::Service => f
+            .service
+            .as_ref()
+            .filter(|s| s.category == earwig_core::ServiceCategory::Aws)
+            .map(|_| ORANGE),
+        _ => None,
+    }
+}
+
+fn http_text(out: &mut String, m: &HttpMessage) {
+    if m.is_request {
+        out.push_str(&format!(
+            "{} {} {}\n",
+            m.method.as_deref().unwrap_or("?"),
+            m.path.as_deref().unwrap_or(""),
+            m.version
+        ));
+    } else {
+        out.push_str(&format!(
+            "{} {}\n",
+            m.version,
+            m.status.map(|s| s.to_string()).unwrap_or_default()
+        ));
+    }
+    for (k, v) in &m.headers {
+        out.push_str(&format!("{k}: {v}\n"));
+    }
+    match (&m.body_len, &m.body_preview) {
+        (Some(0), _) | (None, None) => {}
+        (len, preview) => {
+            out.push('\n');
+            if let Some(p) = preview {
+                out.push_str(p);
+                if !p.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            out.push_str(&format!(
+                "[body {}{}{}]\n",
+                len.map(human_bytes).unwrap_or_else(|| "?".into()),
+                if m.chunked { ", chunked" } else { "" },
+                if m.body_truncated {
+                    ", preview truncated or partly not captured"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+    if !m.complete {
+        out.push_str("[incomplete]\n");
+    }
+}
+
+/// Details of a flow: endpoints, timing, then the decoded HTTP request
+/// and response.
+pub fn flow_details(f: &Flow) -> String {
+    let mut s = format!(
+        "{} {} {} → {}  ({:?}{})\nhost: {}   service: {}\nstarted {}  {}  in {}  out {}{}\n",
+        f.kind.as_str(),
+        f.protocol.as_str(),
+        f.local,
+        f.remote,
+        f.direction,
+        f.pid.map(|p| format!(", pid {p}")).unwrap_or_default(),
+        f.host_or_ip(),
+        f.service
+            .as_ref()
+            .map(|s| s.label())
+            .unwrap_or_else(|| "-".into()),
+        clock(f.ts_ms),
+        f.end_ms
+            .map(|e| format!("took {}", human_duration(e.saturating_sub(f.ts_ms))))
+            .unwrap_or_else(|| "still open".into()),
+        human_bytes(f.bytes_in),
+        human_bytes(f.bytes_out),
+        f.connection_id
+            .map(|c| format!("  connection #{c}"))
+            .unwrap_or_default(),
+    );
+    if let Some(sni) = &f.sni {
+        s.push_str(&format!("TLS server name: {sni}"));
+        if !f.alpn.is_empty() {
+            s.push_str(&format!("   ALPN: {}", f.alpn.join(", ")));
+        }
+        s.push_str("\n(contents encrypted)\n");
+    }
+    if let Some(n) = &f.note {
+        s.push_str(&format!("note: {n}\n"));
+    }
+    if let Some(r) = &f.http {
+        s.push_str("\n── request ──\n");
+        http_text(&mut s, r);
+    }
+    if let Some(r) = &f.response {
+        s.push_str(&format!(
+            "\n── response{} ──\n",
+            f.http
+                .as_ref()
+                .map(|q| format!(" after {}", human_duration(r.ts_ms.saturating_sub(q.ts_ms))))
+                .unwrap_or_default()
+        ));
+        http_text(&mut s, r);
+    }
+    if let (None, Some(p)) = (&f.http, &f.preview) {
+        s.push_str(&format!("\nfirst bytes: {p}\n"));
+    }
+    s
+}
+
+/// A traffic table (flows, HTTP exchanges) with earwig's default columns
+/// and colours.
+pub fn flows_table() -> TableView<Flow> {
+    TableView::new(
+        20_000,
+        TableStyle {
+            widths: vec![95.0, 70.0, 230.0, 260.0, 50.0, 150.0, 75.0, 75.0],
+            color: flow_color,
+            details: flow_details,
+            details_height: 260.0,
+            noun: "flows",
+        },
+    )
+}
+
 /// A connections table with earwig's default columns and colours.
 pub fn connections_table() -> TableView<Connection> {
     TableView::new(
@@ -98,6 +250,7 @@ pub fn connections_table() -> TableView<Connection> {
             widths: vec![95.0, 260.0, 55.0, 50.0, 170.0, 95.0, 80.0, 80.0, 70.0],
             color: conn_color,
             details: conn_details,
+            details_height: 110.0,
             noun: "connections",
         },
     )
@@ -115,6 +268,7 @@ pub fn logs_table() -> TableView<LogRecord> {
                 _ => None,
             },
             details: log_details,
+            details_height: 110.0,
             noun: "log lines",
         },
     )
@@ -127,6 +281,37 @@ pub fn placeholder(ui: &mut Ui, title: &str, body: &str) {
         ui.heading(title);
         ui.add_space(8.0);
         ui.label(RichText::new(body).weak());
+    });
+}
+
+/// What packet capture would add, why it is off, and how to turn it on.
+pub fn capture_banner(ui: &mut Ui, caps: &Capabilities) {
+    let pc = caps
+        .features
+        .iter()
+        .find(|f| f.feature == Feature::PacketCapture);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.colored_label(
+            ORANGE,
+            "Reduced mode: byte counts from socket polling only, no packet contents.",
+        );
+        ui.label(
+            RichText::new(
+                "Packet capture adds HTTP/1.x requests and responses, TLS and DNS hostnames, \
+                 and connections shorter than the poll interval.",
+            )
+            .small(),
+        );
+        if let Some(pc) = pc {
+            ui.label(RichText::new(format!("Why it is off: {}", pc.detail)).small());
+            if let Some(fix) = &pc.fix {
+                ui.label(
+                    RichText::new(format!("To turn it on: {fix}"))
+                        .small()
+                        .strong(),
+                );
+            }
+        }
     });
 }
 
@@ -341,6 +526,10 @@ pub struct SessionView {
     events: Receiver<Envelope>,
     pub tab: Tab,
     connections: TableView<Connection>,
+    traffic: TableView<Flow>,
+    /// Reduced mode: polled connections as traffic rows.
+    polled: TableView<Flow>,
+    mode: Mode,
     logs: TableView<LogRecord>,
     notices: Vec<Notice>,
     title: String,
@@ -355,8 +544,15 @@ impl SessionView {
             title: format!("{} ({})", info.process.name, info.process.pid),
             session,
             events,
-            tab: Tab::Connections,
+            tab: if info.capabilities.mode == Mode::Full {
+                Tab::Traffic
+            } else {
+                Tab::Connections
+            },
+            mode: info.capabilities.mode,
             connections: connections_table(),
+            traffic: flows_table(),
+            polled: flows_table(),
             logs: logs_table(),
             notices: Vec::new(),
             exited: None,
@@ -383,7 +579,13 @@ impl SessionView {
                 break;
             };
             match env.event {
-                Event::Connection(c) => self.connections.push(c),
+                Event::Connection(c) => {
+                    if self.mode == Mode::Reduced {
+                        self.polled.push(Flow::from_connection(&c));
+                    }
+                    self.connections.push(c)
+                }
+                Event::Flow(f) => self.traffic.push(*f),
                 Event::Log(l) => self.logs.push(l),
                 Event::Notice(n) => {
                     if self.notices.len() > 50 {
@@ -433,7 +635,13 @@ impl SessionView {
         });
         ui.horizontal(|ui| {
             for (t, name) in [
-                (Tab::Traffic, "Traffic".to_string()),
+                (
+                    Tab::Traffic,
+                    match self.mode {
+                        Mode::Full => format!("Traffic ({})", self.traffic.len()),
+                        Mode::Reduced => "Traffic".to_string(),
+                    },
+                ),
                 (
                     Tab::Connections,
                     format!("Connections ({})", self.connections.len()),
@@ -446,13 +654,14 @@ impl SessionView {
         });
         ui.separator();
         match self.tab {
-            Tab::Traffic => placeholder(
-                ui,
-                "Traffic",
-                "Live flows with plaintext HTTP/1.x decoded arrive in a later phase.\n\
-                 They need packet capture: `earwig install` (one-time sudo) plus a build with the `pcap` feature.\n\
-                 Until then, the Connections tab shows every socket with byte counts.",
-            ),
+            Tab::Traffic => match self.mode {
+                Mode::Full => self.traffic.show(ui, "traffic"),
+                Mode::Reduced => {
+                    capture_banner(ui, &info.capabilities);
+                    ui.add_space(4.0);
+                    self.polled.show(ui, "traffic-polled");
+                }
+            },
             Tab::Connections => self.connections.show(ui, "connections"),
             Tab::Logs => self.logs.show(ui, "logs"),
             Tab::Profile => placeholder(

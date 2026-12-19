@@ -1,7 +1,10 @@
 //! Name what is on the other end of a connection: AWS services (with
 //! region) from `*.amazonaws.com` hostnames, other well-known cloud APIs by
-//! hostname suffix, and well-known ports.
+//! hostname suffix, AWS's published IP ranges, and well-known ports.
 
+use std::net::IpAddr;
+
+use crate::aws_ranges::AwsRanges;
 use crate::model::{Protocol, Service, ServiceCategory};
 
 /// Classify a remote endpoint. The hostname wins over the port: an RDS
@@ -16,6 +19,34 @@ pub fn classify(host: Option<&str>, port: u16, protocol: Protocol) -> Option<Ser
         }
     }
     port_service(port, protocol)
+}
+
+/// Classify with every clue: the hostname first; then a specific port
+/// (Postgres on 5432 says more than "AWS EC2"); then AWS's IP ranges
+/// (an S3 address on 443 is "AWS S3", not just "HTTPS"); then generic
+/// web ports.
+pub fn classify_addr(
+    host: Option<&str>,
+    ip: IpAddr,
+    port: u16,
+    protocol: Protocol,
+    ranges: Option<&AwsRanges>,
+) -> Option<Service> {
+    if let Some(h) = host
+        && let Some(s) = aws_service(h).or_else(|| host_service(h))
+    {
+        return Some(s);
+    }
+    let by_port = port_service(port, protocol);
+    if let Some(p) = &by_port
+        && p.category != ServiceCategory::Web
+    {
+        return by_port;
+    }
+    if let Some(s) = ranges.and_then(|r| r.service(ip)) {
+        return Some(s);
+    }
+    by_port
 }
 
 /// AWS service and region from an AWS hostname:
@@ -435,5 +466,37 @@ mod tests {
         let s = classify(Some("unknown.example"), 6379, Protocol::Tcp).unwrap();
         assert_eq!(s.name, "Redis");
         assert!(classify(None, 40000, Protocol::Tcp).is_none());
+    }
+
+    #[test]
+    fn aws_ip_ranges_are_a_fallback() {
+        let r = AwsRanges::parse("@S3 us-east-1\n52.216.0.0/15\n@EC2 us-east-1\n3.80.0.0/12\n");
+        let s3: IpAddr = "52.217.1.1".parse().unwrap();
+        let ec2: IpAddr = "3.81.0.1".parse().unwrap();
+        let c = |h: Option<&str>, ip, port| {
+            classify_addr(h, ip, port, Protocol::Tcp, Some(&r)).map(|s| s.label())
+        };
+        // No hostname: the range names it, over a generic web port.
+        assert_eq!(c(None, s3, 443).as_deref(), Some("AWS S3 (us-east-1)"));
+        // A hostname wins.
+        assert_eq!(
+            c(Some("api.github.com"), s3, 443).as_deref(),
+            Some("GitHub API")
+        );
+        // A specific port wins over a range.
+        assert_eq!(c(None, ec2, 5432).as_deref(), Some("Postgres"));
+        // A non-AWS hostname that says nothing still falls back to the range.
+        assert_eq!(
+            c(Some("app.example.com"), ec2, 443).as_deref(),
+            Some("AWS EC2 (us-east-1)")
+        );
+        assert_eq!(
+            c(None, "8.8.8.8".parse().unwrap(), 443).as_deref(),
+            Some("HTTPS")
+        );
+        assert_eq!(
+            classify_addr(None, s3, 443, Protocol::Tcp, None).map(|s| s.name),
+            Some("HTTPS".into())
+        );
     }
 }

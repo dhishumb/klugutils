@@ -20,6 +20,8 @@ pub struct TableStyle<T: Tabular> {
     pub color: fn(&T, T::Column) -> Option<Color32>,
     /// Text for the details pane of the selected row.
     pub details: fn(&T) -> String,
+    /// Height of the details pane.
+    pub details_height: f32,
     /// What the rows are called in the status line ("connections").
     pub noun: &'static str,
 }
@@ -143,7 +145,11 @@ impl<T: Tabular> TableView<T> {
         ui.separator();
         self.rebuild(false);
 
-        let details_h = if self.selected.is_some() { 110.0 } else { 0.0 };
+        let details_h = if self.selected.is_some() {
+            self.style.details_height.min(ui.available_height() * 0.6)
+        } else {
+            0.0
+        };
         let avail = (ui.available_height() - details_h).max(80.0);
         let now = now_ms();
         let cols = T::columns();

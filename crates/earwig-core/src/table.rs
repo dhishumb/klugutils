@@ -17,7 +17,7 @@ use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Connection, LogRecord, Millis};
+use crate::model::{Connection, Flow, FlowKind, LogRecord, Millis};
 
 /// A value to sort a column by.
 #[derive(Clone, Debug, PartialEq)]
@@ -347,6 +347,21 @@ pub enum ConnColumn {
     Duration,
 }
 
+/// Columns of the Traffic table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowColumn {
+    Time,
+    Kind,
+    Host,
+    Request,
+    Status,
+    Service,
+    BytesIn,
+    BytesOut,
+    Duration,
+}
+
 /// Columns of the Logs table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -475,6 +490,136 @@ impl Tabular for Connection {
     }
 }
 
+impl Flow {
+    /// The "Request" column: `GET /path` for HTTP, the SNI for TLS, the
+    /// payload preview for other flows.
+    pub fn summary(&self) -> String {
+        match self.kind {
+            FlowKind::Http => match &self.http {
+                Some(r) => format!(
+                    "{} {}",
+                    r.method.as_deref().unwrap_or("?"),
+                    r.path.as_deref().unwrap_or("")
+                ),
+                None => "(response only)".into(),
+            },
+            FlowKind::Tls => match (&self.sni, self.alpn.is_empty()) {
+                (Some(s), true) => format!("TLS {s}"),
+                (Some(s), false) => format!("TLS {s} [{}]", self.alpn.join(",")),
+                (None, _) => "TLS (no SNI)".into(),
+            },
+            _ => self
+                .preview
+                .as_deref()
+                .map(|p| {
+                    p.chars()
+                        .take(80)
+                        .collect::<String>()
+                        .replace(['\r', '\n'], " ")
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl Tabular for Flow {
+    type Column = FlowColumn;
+
+    fn columns() -> &'static [FlowColumn] {
+        use FlowColumn::*;
+        &[
+            Time, Kind, Host, Request, Status, Service, BytesIn, BytesOut, Duration,
+        ]
+    }
+
+    fn column_title(col: FlowColumn) -> &'static str {
+        match col {
+            FlowColumn::Time => "Time",
+            FlowColumn::Kind => "Kind",
+            FlowColumn::Host => "Host",
+            FlowColumn::Request => "Request",
+            FlowColumn::Status => "Status",
+            FlowColumn::Service => "Service",
+            FlowColumn::BytesIn => "Bytes in",
+            FlowColumn::BytesOut => "Bytes out",
+            FlowColumn::Duration => "Duration",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id
+    }
+
+    fn cell(&self, col: FlowColumn, now_ms: Millis) -> String {
+        match col {
+            FlowColumn::Time => clock(self.ts_ms),
+            FlowColumn::Kind => {
+                let arrow = match self.direction {
+                    crate::model::Direction::Inbound => "←",
+                    crate::model::Direction::Outbound => "→",
+                };
+                format!("{arrow} {}", self.kind.as_str())
+            }
+            FlowColumn::Host => format!("{}:{}", self.host_or_ip(), self.remote.port()),
+            FlowColumn::Request => self.summary(),
+            FlowColumn::Status => match (&self.response, &self.note) {
+                (Some(r), _) => r.status.map(|s| s.to_string()).unwrap_or_default(),
+                (None, Some(_)) if self.kind == FlowKind::Http => "!".into(),
+                _ if self.kind == FlowKind::Http && self.end_ms.is_none() => "…".into(),
+                _ => String::new(),
+            },
+            FlowColumn::Service => self.service.as_ref().map(|s| s.label()).unwrap_or_default(),
+            FlowColumn::BytesIn => human_bytes(self.bytes_in),
+            FlowColumn::BytesOut => human_bytes(self.bytes_out),
+            FlowColumn::Duration => {
+                if self.kind == FlowKind::Http && self.end_ms.is_none() {
+                    String::new()
+                } else {
+                    human_duration(self.duration_ms(now_ms))
+                }
+            }
+        }
+    }
+
+    fn sort_key(&self, col: FlowColumn, now_ms: Millis) -> SortKey {
+        match col {
+            FlowColumn::Time => SortKey::Num(self.ts_ms as i64),
+            FlowColumn::Status => match self.response.as_ref().and_then(|r| r.status) {
+                Some(s) => SortKey::Num(i64::from(s)),
+                None => SortKey::Missing,
+            },
+            FlowColumn::BytesIn => SortKey::Num(self.bytes_in as i64),
+            FlowColumn::BytesOut => SortKey::Num(self.bytes_out as i64),
+            FlowColumn::Duration => SortKey::Num(self.duration_ms(now_ms) as i64),
+            FlowColumn::Service if self.service.is_none() => SortKey::Missing,
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+
+    fn search_text(&self, now_ms: Millis) -> String {
+        let mut s = Self::columns()
+            .iter()
+            .map(|c| self.cell(*c, now_ms))
+            .collect::<Vec<_>>()
+            .join(" ");
+        s.push(' ');
+        s.push_str(&self.remote.ip().to_string());
+        for m in [&self.http, &self.response].into_iter().flatten() {
+            for (k, v) in &m.headers {
+                s.push(' ');
+                s.push_str(k);
+                s.push_str(": ");
+                s.push_str(v);
+            }
+        }
+        if let Some(n) = &self.note {
+            s.push(' ');
+            s.push_str(n);
+        }
+        s
+    }
+}
+
 impl Tabular for LogRecord {
     type Column = LogColumn;
 
@@ -572,6 +717,7 @@ mod tests {
             local: "127.0.0.1:50000".parse().unwrap(),
             remote: format!("10.0.0.{id}:{port}").parse().unwrap(),
             host: None,
+            host_source: None,
             service: crate::services::port_service(port, Protocol::Tcp),
             state: ConnState::Established,
             direction: Direction::Outbound,

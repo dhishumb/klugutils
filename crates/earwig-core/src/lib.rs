@@ -27,26 +27,35 @@
 //! The same events serialize as the newline-delimited JSON that
 //! `earwig stream <pid>` prints; see [`event`] for the schema.
 //!
-//! Cargo feature `pcap` is reserved for packet capture (a later phase);
-//! without it the crate never links libpcap.
+//! Cargo feature `pcap` turns on packet capture (libpcap): the Traffic
+//! events ([`Flow`]), HTTP/1.x decoding, and hostnames from TLS SNI and
+//! sniffed DNS. Without it the crate never links libpcap, and everything
+//! else works the same. Capture also needs read access to `/dev/bpf*`,
+//! which [`install`] sets up once (see [`capabilities`]).
 
+pub mod aws_ranges;
 pub mod caps;
+// Driven by the live capture loop, which only exists with `pcap`.
+#[cfg_attr(not(feature = "pcap"), allow(dead_code))]
+mod capture;
 mod dns;
 pub mod error;
 pub mod event;
+pub mod install;
 mod listeners;
 pub mod logparse;
 pub mod model;
+pub mod net;
 pub mod parse;
 pub mod platform;
 pub mod services;
 mod session;
 pub mod table;
 
-pub use caps::{Capabilities, Feature, FeatureStatus, Mode, capabilities};
+pub use caps::{Capabilities, CaptureCheck, Feature, FeatureStatus, Mode, capabilities};
 pub use error::{Error, Result};
 pub use event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
 pub use listeners::list_listeners;
 pub use model::*;
 pub use session::{Session, SessionOptions, UnifiedLog, is_log_like};
-pub use table::{ConnColumn, LogColumn, Query, SortDir, SortKey, TableData, Tabular};
+pub use table::{ConnColumn, FlowColumn, LogColumn, Query, SortDir, SortKey, TableData, Tabular};

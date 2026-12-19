@@ -68,8 +68,10 @@ pub enum Event {
     /// New or changed connection; upsert by `id`.
     Connection(Connection),
     Log(LogRecord),
-    /// Captured traffic (full mode only; later phase).
-    Flow(Flow),
+    /// Captured traffic: an HTTP exchange or a connection's flow (full
+    /// mode only); upsert by `id`. Boxed: flows are large and rarer than
+    /// log lines.
+    Flow(Box<Flow>),
     /// Sampling profile window (later phase).
     ProfileSample(ProfileSample),
     /// Heap measurement (later phase).

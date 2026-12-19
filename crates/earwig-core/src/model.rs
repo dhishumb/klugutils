@@ -165,6 +165,31 @@ impl Service {
     }
 }
 
+/// Where a connection's hostname came from, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSource {
+    /// Reverse DNS of the remote address (often a CDN or EC2 name).
+    ReverseDns,
+    /// A sniffed DNS answer: the name the app (or its resolver) asked for.
+    Dns,
+    /// The `Host` header of a plaintext HTTP request.
+    HttpHost,
+    /// The TLS ClientHello server name.
+    Sni,
+}
+
+impl HostSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostSource::ReverseDns => "reverse DNS",
+            HostSource::Dns => "DNS answer",
+            HostSource::HttpHost => "HTTP Host header",
+            HostSource::Sni => "TLS SNI",
+        }
+    }
+}
+
 /// One socket of the watched process (or one of its children).
 ///
 /// Connection events are upserts: the same `id` is sent again whenever the
@@ -180,9 +205,13 @@ pub struct Connection {
     pub protocol: Protocol,
     pub local: SocketAddr,
     pub remote: SocketAddr,
-    /// Hostname of the remote end (reverse DNS in reduced mode).
+    /// Hostname of the remote end: TLS SNI, HTTP `Host` or a sniffed DNS
+    /// answer with packet capture; reverse DNS otherwise.
     #[serde(default)]
     pub host: Option<String>,
+    /// Where `host` came from.
+    #[serde(default)]
+    pub host_source: Option<HostSource>,
     #[serde(default)]
     pub service: Option<Service>,
     pub state: ConnState,
@@ -377,7 +406,7 @@ impl LogRecord {
     }
 }
 
-/// HTTP/1.x request or response head decoded from a flow.
+/// An HTTP/1.x request or response decoded from captured traffic.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpMessage {
     pub is_request: bool,
@@ -390,33 +419,175 @@ pub struct HttpMessage {
     pub version: String,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// Body length (decoded, for chunked bodies) once the body has ended.
     #[serde(default)]
     pub body_len: Option<u64>,
+    /// When the head was complete.
+    #[serde(default)]
+    pub ts_ms: Millis,
+    /// Size of the head (request/status line and headers).
+    #[serde(default)]
+    pub head_bytes: u64,
+    #[serde(default)]
+    pub chunked: bool,
+    /// The start of the body (at most 4 KiB), as text; control
+    /// characters are shown as `·`.
+    #[serde(default)]
+    pub body_preview: Option<String>,
+    /// The preview is not the whole body, or some of it was not captured.
+    #[serde(default)]
+    pub body_truncated: bool,
+    /// The whole message (head and body) has been seen.
+    #[serde(default)]
+    pub complete: bool,
 }
 
-/// A chunk of captured traffic. Produced only in full mode (packet
-/// capture); not emitted yet.
+impl HttpMessage {
+    /// First value of a header, case-insensitive.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// What a [`Flow`] row is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowKind {
+    /// A TCP connection whose payload is not decoded.
+    #[default]
+    Tcp,
+    /// A UDP socket's datagrams.
+    Udp,
+    /// One HTTP/1.x request and its response.
+    Http,
+    /// A TLS connection (named by its SNI; contents encrypted).
+    Tls,
+    /// Byte counts from socket polling, without packet capture (reduced
+    /// mode; made by [`Flow::from_connection`], never emitted).
+    Socket,
+}
+
+impl FlowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FlowKind::Tcp => "TCP",
+            FlowKind::Udp => "UDP",
+            FlowKind::Http => "HTTP",
+            FlowKind::Tls => "TLS",
+            FlowKind::Socket => "socket",
+        }
+    }
+}
+
+/// Captured traffic, one row per HTTP exchange or per (non-HTTP)
+/// connection. Produced in full mode (packet capture).
+///
+/// Flow events are upserts by `id`: an HTTP flow is sent when its
+/// request head arrives and again when the response completes; a TCP,
+/// TLS or UDP flow is re-sent (at most about once a second) as its byte
+/// counts grow, and a final time when the connection ends (`end_ms` set).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flow {
     pub id: u64,
     /// The [`Connection`] this flow belongs to, when matched.
     #[serde(default)]
     pub connection_id: Option<u64>,
+    /// First packet.
     pub ts_ms: Millis,
     pub protocol: Protocol,
+    /// The watched process's end.
     pub local: SocketAddr,
     pub remote: SocketAddr,
     pub direction: Direction,
+    /// Payload bytes, both ways.
     pub bytes: u64,
     pub packets: u64,
     /// TLS ClientHello server name.
     #[serde(default)]
     pub sni: Option<String>,
+    /// The HTTP request (for [`FlowKind::Http`]).
     #[serde(default)]
     pub http: Option<HttpMessage>,
-    /// Printable prefix of the payload.
+    /// Printable prefix of the payload (undecoded TCP and UDP flows).
     #[serde(default)]
     pub preview: Option<String>,
+    #[serde(default)]
+    pub kind: FlowKind,
+    /// Process that owns the socket.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Remote hostname: SNI, HTTP `Host`, a sniffed DNS answer, or the
+    /// connection's host.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub service: Option<Service>,
+    /// Payload bytes received by the watched process.
+    #[serde(default)]
+    pub bytes_in: u64,
+    /// Payload bytes sent by the watched process.
+    #[serde(default)]
+    pub bytes_out: u64,
+    /// When the exchange completed or the connection ended.
+    #[serde(default)]
+    pub end_ms: Option<Millis>,
+    /// The HTTP response (for [`FlowKind::Http`]).
+    #[serde(default)]
+    pub response: Option<HttpMessage>,
+    /// TLS ALPN protocols the client offered (`h2`, `http/1.1`).
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    /// Why decoding stopped, when it did (bytes lost, not HTTP, ...).
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Flow {
+    /// Time from the first packet to the end, or to `now_ms` while open.
+    pub fn duration_ms(&self, now_ms: Millis) -> u64 {
+        self.end_ms.unwrap_or(now_ms).saturating_sub(self.ts_ms)
+    }
+
+    /// Host if known, else the remote IP.
+    pub fn host_or_ip(&self) -> String {
+        self.host
+            .clone()
+            .unwrap_or_else(|| self.remote.ip().to_string())
+    }
+
+    /// A row for the Traffic table from a polled connection, for reduced
+    /// mode (no packet capture): byte counts only.
+    pub fn from_connection(c: &Connection) -> Flow {
+        let bytes_in = c.bytes_in.unwrap_or(0);
+        let bytes_out = c.bytes_out.unwrap_or(0);
+        Flow {
+            id: c.id,
+            connection_id: Some(c.id),
+            ts_ms: c.first_seen_ms,
+            protocol: c.protocol,
+            local: c.local,
+            remote: c.remote,
+            direction: c.direction,
+            bytes: bytes_in + bytes_out,
+            packets: 0,
+            sni: None,
+            http: None,
+            preview: None,
+            kind: FlowKind::Socket,
+            pid: Some(c.pid),
+            host: c.host.clone(),
+            service: c.service.clone(),
+            bytes_in,
+            bytes_out,
+            end_ms: c.closed_ms,
+            response: None,
+            alpn: Vec::new(),
+            note: None,
+        }
+    }
 }
 
 /// Time attributed to one function over a sampling window.

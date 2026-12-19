@@ -29,6 +29,21 @@ pub struct OpenFile {
     pub writable: bool,
 }
 
+/// Whether the BPF devices packet capture needs can be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BpfProbe {
+    /// This device opened for reading.
+    Readable(String),
+    /// Every device is in use by other captures, but none refused access.
+    Busy,
+    /// The devices exist and this user may not open them.
+    Denied,
+    /// No `/dev/bpf*` devices.
+    NoDevices,
+    /// Not a platform with BPF devices.
+    Unsupported,
+}
+
 /// Sockets of some processes, as observed by one poll.
 pub type Sockets = Vec<NettopSocket>;
 
