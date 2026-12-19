@@ -95,7 +95,6 @@ passthrough = ["locked"]
 "n" = ["new tab", "normal"]
 "x" = ["close tab", "normal"]
 "r" = ["rename tab", "normal"]
-"s" = ["sync", "normal"]
 "b" = ["break pane", "normal"]
 
 # resize and move come from ply.toml.

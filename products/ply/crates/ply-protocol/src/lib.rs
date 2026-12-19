@@ -31,8 +31,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// finished-task notices: `WindowFocus`, `Marks`, `Notice`. 29 =
 /// `InspectPane` / `PaneState` and the replicas' `InspectReplica` /
 /// `ReplicaState` (`ply inspect`). 30 = `NoticeKind::Quiet`. 31 =
-/// `SessionInfo::focused_at`.
-pub const PROTOCOL_VERSION: u32 = 31;
+/// `SessionInfo::focused_at`. 32 = `SendReport`.
+pub const PROTOCOL_VERSION: u32 = 32;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -638,6 +638,15 @@ pub enum ClientMsg {
         req: u64,
         pane: PaneId,
         lines: Vec<(String, String)>,
+    },
+    /// A mouse or focus report (DEC 1000-1006, 1004) for exactly this
+    /// pane, which asked for it. Unlike `SendInput` it never fans out
+    /// across a tab with synchronized input: the other panes did not ask,
+    /// and a shell prints such a report as text (`[<35;120;40M`). No
+    /// reply (reports come hundreds a second while the mouse moves).
+    SendReport {
+        pane: PaneId,
+        bytes: Vec<u8>,
     },
 }
 

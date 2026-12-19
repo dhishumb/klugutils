@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.29.2] — 2026-12-19
+
+### Fixed
+
+- **A synchronized tab no longer prints mouse and focus reports into the other panes.** With `sync` on, everything the window sent went to every pane of the tab, including the mouse and focus reports one pane's program had asked for: a shell beside a Claude session printed each mouse move as text (`[<35;120;40M`). Reports now go only to the pane they belong to (`SendReport`, protocol 32); what you type still reaches every pane.
+
+### Changed
+
+- **`sync` is switched on from the palette only.** `⌘t y` (and `Ctrl+t s` in the zellij preset) turned synchronized input on with two quick keys, and typing then landed in every pane of the tab without anyone having asked for it. No preset binds a key to it any more: `⌘:` then `sync` turns it on and off. A key of your own in `[keys]` still works.
+
 ## [3.29.1] — 2026-12-18
 
 ### Fixed

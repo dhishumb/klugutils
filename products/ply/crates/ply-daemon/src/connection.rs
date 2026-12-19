@@ -227,6 +227,18 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::SendReport { pane, bytes } => {
+                if let Some(s) = &session {
+                    let s = s.lock().await;
+                    // This pane only, whatever the tab's sync says.
+                    if let Some(p) = s.panes.get(&pane)
+                        && let Err(e) = p.write_input(&bytes).await
+                    {
+                        tracing::warn!(error = %e, "pty write failed");
+                    }
+                }
+            }
+
             ClientMsg::ResizeWindow { cols, rows } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();

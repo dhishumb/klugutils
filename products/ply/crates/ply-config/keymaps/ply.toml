@@ -149,7 +149,6 @@ ctrl_shift_alias = true
 "h" = ["prev tab", "normal"]
 "l" = ["next tab", "normal"]
 "r" = ["rename tab", "normal"]
-"y" = ["sync", "normal"]
 "H" = ["move tab left", "normal"]
 "L" = ["move tab right", "normal"]
 "1" = ["tab 1", "normal"]

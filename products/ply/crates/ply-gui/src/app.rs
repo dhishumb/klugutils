@@ -2752,6 +2752,19 @@ fn go_to_pane(pane: PaneId) {
     });
 }
 
+/// A mouse or focus report, for the pane it belongs to only. Up to 3.29.1
+/// these went out as `SendInput`, which a synchronized tab types into
+/// every pane: a shell beside a mouse-reporting program printed each
+/// mouse move as text (`[<35;120;40M`).
+fn report_msg(pane: PaneId, bytes: Vec<u8>) -> ClientMsg {
+    ClientMsg::SendReport { pane, bytes }
+}
+
+/// The focus report (DEC 1004) a pane that asked for it gets.
+fn focus_report(focused: bool) -> &'static [u8] {
+    if focused { b"\x1b[I" } else { b"\x1b[O" }
+}
+
 /// A terminal's answer to its own query (DA, DSR, colours, OSC 52), for
 /// exactly the pane that asked. Not `SendInput`: in a tab with
 /// synchronized input that types into every pane, so one pane's clipboard
@@ -6246,7 +6259,9 @@ impl State {
         } else {
             mouse_to_bytes_x10(button, kind, col, row, mods)
         };
-        let _ = self.commands.send(ClientMsg::SendInput { pane, bytes });
+        // A report for this pane only, never the whole synchronized tab: the
+        // other panes did not ask for mouse reports and would print them.
+        let _ = self.commands.send(report_msg(pane, bytes));
         true
     }
 
@@ -6434,11 +6449,9 @@ impl State {
         if !t.focus_reporting() {
             return;
         }
-        let bytes = if focused { b"\x1b[I" } else { b"\x1b[O" };
-        let _ = self.commands.send(ClientMsg::SendInput {
-            pane,
-            bytes: bytes.to_vec(),
-        });
+        let _ = self
+            .commands
+            .send(report_msg(pane, focus_report(focused).to_vec()));
     }
 
     fn paste_from_clipboard(&mut self) {
@@ -9136,6 +9149,18 @@ mod tests {
         );
         assert_eq!(t, "aéb");
         assert_eq!(c, 3);
+    }
+
+    #[test]
+    fn mouse_and_focus_reports_never_fan_out() {
+        match report_msg(PaneId(3), focus_report(true).to_vec()) {
+            ClientMsg::SendReport {
+                pane: PaneId(3),
+                bytes,
+            } => assert_eq!(bytes, b"\x1b[I"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(focus_report(false), b"\x1b[O");
     }
 
     #[test]

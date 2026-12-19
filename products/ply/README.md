@@ -309,7 +309,7 @@ chords still work.
 | -------------- | ---------------------------------------- |
 | `n` `x`        | New tab / close tab                      |
 | `h` `l` `1-9`  | Prev / next / jump to tab                |
-| `r` `y`        | Rename tab / sync input                  |
+| `r`            | Rename tab                               |
 | `H` `L`        | Move the tab left / right                |
 
 While the sidebar is up, `x`, `r` and `H` `L` act on the highlighted
@@ -364,13 +364,14 @@ maximise, `⌘b` borders, `⌘i` AI, `⌘r` rename pane.
 
 A session holds one or more windows (tabs), each with its own pane
 tree. `⌘t n` new tab, `⌘x` close tab, `⌘]` / `⌘[` next / prev, `⌘1`-`⌘9`
-jump; `⌘t r` rename, `⌘p b` break pane out, `⌘t y` sync. From the palette:
+jump; `⌘t r` rename, `⌘p b` break pane out. From the palette:
 `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`, `rename tab
 <name>`, `move tab left|right`, `zoom` (focused pane alone at full
-size), `sync` (type into every pane of the tab at once), `break pane`
+size), `sync` (type into every pane of the tab at once; palette only since
+3.29.2, so it is never switched on by a stray key), `break pane`
 (move the focused pane into a new tab). With `preset = "zellij"` these live under
 `Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
-`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). There is no
+`r` rename, `b` break) and `Ctrl+p f` (zoom). There is no
 tab bar by default, so the window is all terminal: switching tabs or
 sessions brings up a popup at the bottom naming the session and its
 tabs, and pausing on `⌘t` / `⌘s` opens a panel at the top left with

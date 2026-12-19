@@ -3,6 +3,7 @@
 
 use crate::common::*;
 use crate::window::Window;
+use ply_protocol::{ClientMsg, PaneId};
 
 /// `ply close-pane` closes a pane the way closing a terminal does: SIGHUP
 /// to its foreground job as well as its own process (2.7.0), so a program
@@ -187,6 +188,55 @@ fn a_sessions_last_command_ending_ends_the_session() {
         session(&ls, "gone").is_none_or(|s| s["live"] == false),
         "still running: {ls}"
     );
+    drop(w);
+    p.finish();
+}
+
+/// A tab with synchronized input types into every pane, but a mouse or
+/// focus report belongs to the one pane that asked for it (3.29.2): a
+/// shell beside a mouse-reporting program printed every mouse move as
+/// text (`[<35;120;40M`) while sync was on. `SendInput` reaches both
+/// panes; `SendReport` reaches only its own.
+#[test]
+fn a_report_reaches_its_own_pane_only_in_a_synchronized_tab() {
+    let p = Ply::started("sync_report");
+    let echoer = p.script("echoer", "while read x; do printf 'GOT%s\\n' \"$x\"; done");
+    let first = p.run("s", &["--new"], &[&echoer]);
+    let second = p.run("s", &["--split", "right"], &[&echoer]);
+    let w = Window::attach(&p, "s", 120, 30);
+    w.wait("both panes in the front tab", REACT, |h| {
+        h.tabs()
+            .iter()
+            .any(|t| t.contains(&first) && t.contains(&second))
+            .then_some(())
+    });
+    w.send(&ClientMsg::ToggleSync);
+    w.sync();
+
+    let typed = |bytes: &str| ClientMsg::SendInput {
+        pane: PaneId(first),
+        bytes: bytes.as_bytes().to_vec(),
+    };
+    w.send(&typed("one\r"));
+    w.wait_text(first, "GOTone");
+    w.wait_text(second, "GOTone");
+
+    w.send(&ClientMsg::SendReport {
+        pane: PaneId(first),
+        bytes: b"two\r".to_vec(),
+    });
+    w.wait_text(first, "GOTtwo");
+    // Typed after the report: once the second pane shows it, the report
+    // would have arrived there too.
+    w.send(&typed("three\r"));
+    w.wait_text(first, "GOTthree");
+    w.wait_text(second, "GOTthree");
+    let other = w.heard(|h| h.text(second));
+    assert!(
+        !other.contains("two"),
+        "the report reached the other pane: {other:?}"
+    );
+
     drop(w);
     p.finish();
 }

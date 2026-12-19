@@ -1521,6 +1521,20 @@ fn parse_hex(s: &str) -> Result<[u8; 3], ConfigError> {
 mod tests {
     use super::*;
 
+    /// 3.29.2: two quick keys (`cmd+t y`, zellij's `ctrl+t s`) switched
+    /// synchronized input on by accident and typing landed in every pane.
+    /// It is a palette command only; no preset gives it a key.
+    #[test]
+    fn no_preset_binds_a_key_to_sync() {
+        for name in ["ply", "zellij"] {
+            let text = builtin_keymap(name).expect("a preset");
+            for line in text.lines() {
+                let code = line.split('#').next().unwrap_or("");
+                assert!(!code.contains("\"sync\""), "{name}: {line}");
+            }
+        }
+    }
+
     #[test]
     fn defaults_match_ply_signature() {
         // Plyterm's signature: dark canvas that doesn't clash with common

@@ -374,7 +374,7 @@ The `zellij` preset mirrors zellij's defaults:
 | Mode    | Enter    | Keys                                                                                  |
 | ------- | -------- | ------------------------------------------------------------------------------------- |
 | pane    | `Ctrl+p` | `h j k l` focus · `n` new · `d` split down · `r` split right · `x` close · `f` zoom · `c` rename · `w` floats · `e` float/embed · `s` stack/unstack · `S` new stacked · `Space` next layout · `p` next pane |
-| tab     | `Ctrl+t` | `n` new · `x` close · `1-9` jump · `h/l` prev/next · `r` rename · `s` sync · `b` break pane |
+| tab     | `Ctrl+t` | `n` new · `x` close · `1-9` jump · `h/l` prev/next · `r` rename · `b` break pane |
 | resize  | `Ctrl+n` | `h j k l` resize · `+`/`-` grow/shrink · `f`/`F` grow/shrink float               |
 | move    | `Ctrl+h` | `h j k l` swap pane · `n` or `Tab` swap with the next · `H J K L` nudge a float      |
 | scroll  | `Ctrl+s` | `j/k` line · `d/u` half page · `Ctrl+f/b` page · `s` or `/` search · `[`/`]` prompt jump · `Ctrl+c` back to bottom |
@@ -481,9 +481,11 @@ strip on the bottom edge, and `"top"` puts it back where it was before
 Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
 `rename tab <name>`, `move tab left|right`, `sync` (type into every
 pane of the tab at once; a `SYNC` chip shows on the tab bar, or in the
-bottom-right corner when it is hidden),
+bottom-right corner when it is hidden; no preset binds a key to it since
+3.29.2, so it is on only when you asked for it: `sync` again turns it off,
+and `"y" = ["sync", "normal"]` under `[keys.modes.tabs]` brings a key back),
 `break pane` (move the focused pane into a new tab). zellij preset:
-`Ctrl+t` then `n x 1-9 h l r s b`.
+`Ctrl+t` then `n x 1-9 h l r b`.
 
 ## Floating panes
 
