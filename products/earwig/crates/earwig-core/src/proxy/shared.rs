@@ -18,8 +18,8 @@
 //! schema=1
 //! address=127.0.0.1:52344
 //! pid=4242
-//! ca_cert=/Users/me/Library/Application Support/earwig/ca/earwig-ca.pem
-//! ca_bundle=/Users/me/Library/Application Support/earwig/ca/earwig-ca-bundle.pem
+//! ca_cert=/Users/me/.klugutils/data/earwig/ca/earwig-ca.pem
+//! ca_bundle=/Users/me/.klugutils/data/earwig/ca/earwig-ca-bundle.pem
 //! started_ms=1734567890123
 //! owner=earwig proxy
 //! ```
@@ -63,8 +63,8 @@ const MAX_STATE_BYTES: u64 = 4096;
 const PORT_CHECK: Duration = Duration::from_millis(300);
 
 /// Where the shared proxy's state lives: `$EARWIG_STATE_DIR`, else
-/// earwig's data directory (`~/Library/Application Support/earwig` on
-/// macOS, next to the `ca` directory).
+/// earwig's data directory (`~/.klugutils/data/earwig`, next to the `ca`
+/// directory; [`crate::datadir`]).
 pub fn state_dir() -> PathBuf {
     match std::env::var_os(STATE_DIR_ENV).filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d),

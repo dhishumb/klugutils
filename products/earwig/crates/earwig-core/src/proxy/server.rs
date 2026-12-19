@@ -292,7 +292,14 @@ fn accept_loop(
     shared: Arc<Shared>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) {
+    // Idle leaves are let go now and then, so a proxy nobody uses holds
+    // none after a day (LocalCa::forget_unused).
+    let mut swept = Instant::now();
     while !shared.stopping() {
+        if swept.elapsed() >= Duration::from_secs(600) {
+            shared.ca.forget_unused();
+            swept = Instant::now();
+        }
         match listener.accept() {
             Ok((sock, peer)) => {
                 // Loopback only (the listener is too, but be explicit).

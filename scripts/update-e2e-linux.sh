@@ -654,6 +654,13 @@ print(next((r["state"] + " " + str(r["changed"]).lower() for r in json.load(open
     done
     ply_alive AFTER
 
+    # Earwig is macOS only (klug.toml platforms): on Linux it is "not here",
+    # never selected, and nothing of it is installed.
+    step "A: earwig is not for Linux: not here, not selected, not installed"
+    eq "earwig: klug status (state selected installed)" "$(python3 -I -c 'import json, sys
+print(next((r["state"] + " " + str(r["selected"]).lower() + " " + str(r["installed"]) for r in json.load(open(sys.argv[1])) if r["tenant"] == "earwig"), ""))' "$SL/status.json" 2>/dev/null)" "not here false None"
+    check "A: no earwig binary" test ! -e "$HOME/.local/bin/earwig"
+
     step "A: no old folder anywhere in the scratch HOME"
     no_old_folders
 

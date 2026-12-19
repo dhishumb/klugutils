@@ -94,7 +94,7 @@ impl Info {
     pub fn gather(ctx: &Ctx, reg: &Registry, name: &str, t: &Tenant) -> Result<Info> {
         let row = reg.tenant(name)?;
         let allowed = t.allowed_on(&ctx.os);
-        let selected = row.as_ref().and_then(|r| r.selected).unwrap_or(allowed) && allowed;
+        let selected = t.selected_here(&ctx.os, row.as_ref().and_then(|r| r.selected));
         let installed = installed_version(ctx, t);
         let hashes = if installed.is_some() {
             binary_hashes(ctx, t)

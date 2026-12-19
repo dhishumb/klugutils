@@ -256,7 +256,7 @@ it: the window, an `earwig proxy` command or the background proxy that
 `earwig proxy on` started. `earwig proxy off` turns off whichever it is.
 A state file left by a crash is ignored and replaced by the next start. If
 `proxy on` fails to start the proxy, read `shared-proxy.log` in the state
-directory (`~/Library/Application Support/earwig`, or `$EARWIG_STATE_DIR`).
+directory (`~/.klugutils/data/earwig`, or `$EARWIG_STATE_DIR`).
 
 ## The tap shows nothing
 

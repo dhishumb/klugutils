@@ -4,6 +4,13 @@
 //! clang (Xcode or its command line tools; `EARWIG_CLANG` names another).
 //! Without one the build goes on without the interposer and says so in a
 //! warning; `capabilities()` then reports it unavailable.
+//!
+//! `EARWIG_SIGN_IDENTITY` (set by scripts/install.sh from the identity it
+//! signs the binary with; `-` is ad hoc) signs the library with `codesign`
+//! before it is embedded, so the library a launched program loads carries
+//! the same signature as earwig itself. A signature that fails fails the
+//! build: the installer then installs nothing. Unset, the library keeps
+//! the linker's ad-hoc signature (a plain `cargo build`).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=interpose/earwig_interpose.c");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=EARWIG_CLANG");
+    println!("cargo:rerun-if-env-changed=EARWIG_SIGN_IDENTITY");
     let feature = std::env::var_os("CARGO_FEATURE_INTERPOSE").is_some();
     let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     if !feature || !macos {
@@ -45,7 +53,10 @@ fn main() {
         .arg(&src)
         .status();
     match status {
-        Ok(s) if s.success() => println!("cargo:rustc-cfg=earwig_interposer"),
+        Ok(s) if s.success() => {
+            sign(&dylib);
+            println!("cargo:rustc-cfg=earwig_interposer");
+        }
         Ok(s) => panic!(
             "building the interposer with {clang} failed ({s}); install Xcode's command line tools, \
              or build without the `interpose` feature"
@@ -60,5 +71,25 @@ fn main() {
                  Install Xcode's command line tools (xcode-select --install) or set EARWIG_CLANG."
             );
         }
+    }
+}
+
+/// Signs the library with `EARWIG_SIGN_IDENTITY`, when set.
+fn sign(dylib: &std::path::Path) {
+    let Some(id) = std::env::var("EARWIG_SIGN_IDENTITY")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let ok = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", &id])
+        .arg(dylib)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        panic!(
+            "codesign --sign {id:?} of the interposer failed; unset EARWIG_SIGN_IDENTITY to keep the linker's ad-hoc signature"
+        );
     }
 }

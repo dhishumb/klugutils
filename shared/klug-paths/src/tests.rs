@@ -45,7 +45,7 @@ fn product_names_are_the_folder_names() {
     assert_eq!(
         names,
         [
-            "ply", "kludge", "issei", "pluck", "ermine", "yoink", "tatami"
+            "ply", "kludge", "issei", "pluck", "ermine", "yoink", "tatami", "earwig"
         ]
     );
 }
@@ -93,6 +93,9 @@ fn legacy_dirs_with_a_plain_home() {
         (Product::Ermine, Some("/h/.ermine")),
         (Product::Yoink, Some("/h/.yoink")),
         (Product::Tatami, None),
+        // Earwig moves its own old folder (earwig_legacy_dir); klug never
+        // holds it back for one.
+        (Product::Earwig, None),
     ];
     for (prod, dir) in want {
         assert_eq!(legacy_dir_in(&env, prod), dir.map(p), "{prod:?}");
@@ -172,7 +175,7 @@ fn an_old_folder_alone_is_named_but_never_used() {
     let s = Scratch::new("unmigrated");
     let home = s.0.join("home");
     let env = MapEnv::new().with_var("HOME", &home);
-    for prod in Product::ALL {
+    for prod in Product::ALL.into_iter().filter(|p| *p != Product::Earwig) {
         let old = match prod {
             Product::Tatami => s.mkdir("home/.local/state/tatami"),
             _ => s.mkdir(&format!("home/{}", prod.legacy_home_relative().unwrap())),
@@ -896,4 +899,41 @@ fn system_env_reads_the_process() {
     assert_eq!(System.var_os("PATH"), std::env::var_os("PATH"));
     #[cfg(unix)]
     assert!(System.passwd_home().is_some_and(|h| h.is_absolute()));
+}
+
+// ---------------------------------------------------------------------------
+// Earwig
+
+#[test]
+fn earwig_lives_in_data_earwig_and_its_old_folder_never_holds_it_back() {
+    let s = Scratch::new("earwig");
+    let home = s.0.join("home");
+    let env = MapEnv::new().with_var("HOME", &home);
+    let new = home.join(".klugutils/data/earwig");
+    assert_eq!(data_dir_in(&env, Product::Earwig), Some(new.clone()));
+    let old = if cfg!(target_os = "macos") {
+        s.mkdir("home/Library/Application Support/earwig")
+    } else {
+        s.mkdir("home/.local/share/earwig")
+    };
+    assert_eq!(earwig_legacy_dir_in(&env), Some(old));
+    // klug's rule for old folders does not apply: Earwig moves its own.
+    assert_eq!(legacy_dir_in(&env, Product::Earwig), None);
+    assert_eq!(unmigrated_in(&env, Product::Earwig), None);
+    assert_eq!(run_dir_in(&env, Product::Earwig), None);
+    assert_eq!(socket_path_in(&env, Product::Earwig), None);
+    assert_eq!(Product::Earwig.legacy_home_relative(), None);
+    // KLUG_HOME moves it; no HOME, no old folder.
+    let env = env.with_var("KLUG_HOME", "/k");
+    assert_eq!(
+        data_dir_in(&env, Product::Earwig),
+        Some(p("/k/data/earwig"))
+    );
+    assert_eq!(earwig_legacy_dir_in(&MapEnv::new()), None);
+    if !cfg!(target_os = "macos") {
+        let x = MapEnv::new()
+            .with_var("HOME", "/h")
+            .with_var("XDG_DATA_HOME", "/xd");
+        assert_eq!(earwig_legacy_dir_in(&x), Some(p("/xd/earwig")));
+    }
 }

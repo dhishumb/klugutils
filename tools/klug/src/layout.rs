@@ -18,8 +18,10 @@ use crate::util::expand;
 
 /// The order klug looks at the products' folders in (the order `klug
 /// migrate` moved them in, before it ended): simplest first, Pluck last.
-pub const MIGRATE_ORDER: [&str; 7] = [
-    "issei", "kludge", "ermine", "yoink", "tatami", "ply", "pluck",
+/// Earwig came after moving folders ended and has no old folder klug
+/// knows ([`layout`] gives it none), so it is last and never moved here.
+pub const MIGRATE_ORDER: [&str; 8] = [
+    "issei", "kludge", "ermine", "yoink", "tatami", "ply", "pluck", "earwig",
 ];
 
 /// The products that use `<root>/data/<t>` when their old folder is there
@@ -32,11 +34,14 @@ pub const MIGRATE_ORDER: [&str; 7] = [
 ///   tatami's `tatami_*_dir`);
 /// - the installers: Ply `PLY_HOME_DIR=$NEW_DIR` once it is a folder,
 ///   Kludge `KLUDGE_DIR`, Ermine and Pluck `DATA_DIR`, the same rule; Issei
-///   and Yoink ask the new build (`store where`), Tatami `tatami paths`.
+///   and Yoink ask the new build (`store where`), Tatami `tatami paths`;
+/// - Earwig (products/earwig/crates/earwig-core/src/proxy/mod.rs
+///   `data_dir`) always uses `data/earwig`, and moves its own 0.1.0 folder
+///   (`~/Library/Application Support/earwig`) there once, on first start.
 ///
 /// (Their `--migrate` has ended: it refuses at once, src/migrate.rs.)
-pub const NEW_WINS: [&str; 7] = [
-    "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck",
+pub const NEW_WINS: [&str; 8] = [
+    "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck", "earwig",
 ];
 
 /// klug-paths' view of the environment: klug's HOME and root, and the
@@ -58,7 +63,7 @@ impl klug_paths::Env for PathEnv<'_> {
     }
 }
 
-/// The product a tenant name stands for, if it is one of the seven.
+/// The product a tenant name stands for, if it is one of klug-paths'.
 pub fn product(name: &str) -> Option<Product> {
     Product::ALL.into_iter().find(|p| p.name() == name)
 }
@@ -131,7 +136,9 @@ pub fn is_real_dir(p: &Path) -> bool {
 }
 
 /// The product's layout on this machine; None for a tenant that is not one
-/// of the seven, or when there is no home to put it under.
+/// of the products, or when there is no home to put it under. Earwig has
+/// no old folder here: it moves its own (klug_paths::earwig_legacy_dir), so
+/// klug never leaves it alone for one.
 pub fn layout(ctx: &Ctx, name: &str) -> Option<Layout> {
     let p = product(name)?;
     let env = PathEnv(ctx);
@@ -154,6 +161,7 @@ pub fn layout(ctx: &Ctx, name: &str) -> Option<Layout> {
                 data: false,
             },
         ],
+        Product::Earwig => Vec::new(),
         _ => vec![Old {
             path: klug_paths::legacy_dir_in(&env, p)?,
             sub: "",

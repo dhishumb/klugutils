@@ -9,7 +9,10 @@
 #                         [--log-dir DIR] [--keep-build] [--cef DIR]
 #
 # --products   which products (default: all seven), in klug's order
-#              Issei, Kludge, Ermine, Yoink, Tatami, Ply, Pluck
+#              Issei, Kludge, Ermine, Yoink, Tatami, Ply, Pluck. Earwig is
+#              not one of them: it is installed only where named, and tag
+#              last-migrate does not know it; scenario A checks that the
+#              update neither selects nor installs it
 # --scenario   a: a migrated machine updated to this checkout; b: two
 #              products never moved (their old folder real, no data/<t>):
 #              update leaves them alone and does the rest; both (default)
@@ -699,6 +702,14 @@ if [[ "$SCENARIO" != b ]]; then
         reads_back "$p"
     done
     if sel ply; then ply_shell_alive AFTER 2; fi
+
+    # Earwig (klug.toml default_selected = false): a machine that never named
+    # it has it neither selected nor installed, and the update ran nothing of it.
+    step "A: earwig, never named here, is not selected and nothing of it is installed"
+    eq "earwig: klug status (selected installed)" "$("$JQ" -r '.[] | select(.tenant == "earwig") | (.selected | tostring) + " " + (.installed | tostring)' "$SL/status.json" 2>/dev/null)" "false null"
+    check "A: no earwig binary" bash -c "[[ ! -e '$B/earwig' && ! -e '$HOME/.local/bin/earwig' ]]"
+    check "A: no data/earwig" test ! -e "$NEWD/earwig"
+    check "A: the update planned nothing of earwig's" bash -c "! grep -qE '^ *[0-9]+\. earwig|cd products/earwig|earwig: capture' '$SL/update.log'"
 
     step "A: no old folder anywhere in the scratch HOME"
     no_old_folders

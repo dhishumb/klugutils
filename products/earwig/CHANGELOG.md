@@ -8,11 +8,38 @@ The JSON event stream and the export file carry their own version,
 `schema` (currently 1). Within one schema version fields and event types
 are only added; anything else bumps it and is called out here.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-19
 
-Version 0.1.0, not yet released. Everything below is the history so far,
-reconstructed from the commit log (2026-12-18 to 2026-12-19), newest
-work last. macOS only.
+Earwig joins klugutils as its eighth product: `./klug setup earwig`
+installs it, `./klug update` keeps it current, and it is never installed
+on a machine where it was not named. macOS only.
+
+### Added
+
+- **Installed by klug.** `scripts/install.sh [--upgrade|--uninstall]` builds `earwig` (`cargo build --locked --release -p earwig`), stages it as `~/.local/bin/earwig.new`, signs it, checks the staged build (`--version` names this version and `shell-init` prints its shell code), then swaps it in and keeps the previous one as `earwig.prev`; any failure leaves the installed earwig as it was. It runs no `sudo`, edits no shell file and makes no Keychain item. The binary is signed with `SIGN_IDENTITY` (klug passes `klugutils-codesign`), else that identity when it exists, else ad hoc; the interposer library is signed with the same identity when it is built (`EARWIG_SIGN_IDENTITY`, `crates/earwig-core/build.rs`). `KLUG_SCRATCH=1` refuses the real home and signs ad hoc.
+- **`./klug admin earwig [--undo] [--dry-run]`**, in klugutils: shows the exact script `earwig install --dry-run` (or `uninstall --dry-run`) prints and, on a yes at a terminal, runs exactly that with `sudo`. The only step of earwig that needs an administrator; `klug update` never asks for it. `klug status` and `klug doctor` name the capture mode (on, off, login needed, older, partial).
+- **`earwig keys [--json|--tsv] [query]`**: the window's keys and what you can type into, in the help layout every klugutils product shares (shared/klug-help). The window binds no shortcuts of its own; the rows are its Enter-to-open, Enter-to-run, ⌘/⇧-click selection, header sorting and flame-graph zoom.
+- **The boot script carries its version** (`# earwig ChmodBPF version 2`). `earwig install --status` gains the fact `boot_script_current` and says when capture was set up by an older earwig whose script differs; `earwig install` replaces it.
+
+### Changed
+
+- **earwig's folder is `~/.klugutils/data/earwig`** (`$KLUG_HOME/data/earwig`), where every klugutils product keeps its files. The first 0.2 earwig that starts moves 0.1.0's `~/Library/Application Support/earwig` there, once: each entry is renamed, never copied and never over something already there, so the CA keeps its key, its modes and its certificate and a CA you trusted stays trusted. An entry the new folder already has stays in the old folder untouched and earwig says so once; `.moved-from-0.1` in the new folder lists what moved. `EARWIG_STATE_DIR` and `EARWIG_CA_DIR` still override it.
+- **The shell integration block never breaks a shell.** It drops earwig's stderr and evaluates only an answer that starts with earwig's own header, so a broken or replaced binary is silent at shell start (as an uninstalled one already was). `earwig install --status` reports a 0.1.0 block as not current; `earwig install --shell-only` updates it.
+
+### Fixed
+
+- **A shared proxy running for weeks no longer serves expired certificates.** Leaf certificates (valid 30 days) were cached until the cache filled; a cached leaf is now made again after 7 days.
+
+### Nothing held over a day
+
+- The proxy's leaf certificates are let go after a day unused (the accept loop sweeps every 10 minutes, so an idle proxy holds none).
+- The reverse-DNS cache of a session is bounded (8,192 names, 1,024 lookups queued) and lets a name go after a day unused.
+- Helper folders of other builds (`helpers/<version>-<hash>`, one per build) are removed once unused for a day, when a program is next started with the helpers on.
+
+## [0.1.0] - not released on its own
+
+Everything below is the history before klugutils, reconstructed from the
+commit log (2026-12-18 to 2026-12-19), newest work last. macOS only.
 
 ### Added
 

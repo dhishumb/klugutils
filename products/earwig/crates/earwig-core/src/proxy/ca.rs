@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{Datelike, Duration as Days, Utc};
 use rcgen::{
@@ -28,6 +29,27 @@ const RENEW_DAYS: i64 = 30;
 const LEAF_DAYS: i64 = 30;
 /// Leaf certificates cached; the cache is cleared when full.
 const MAX_LEAVES: usize = 1024;
+/// A cached leaf unused this long is let go: a day, as everything earwig
+/// keeps in memory (a shared proxy can run for days).
+pub const LEAF_UNUSED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// A cached leaf is made again after this long, well inside its
+/// [`LEAF_DAYS`] validity, so a proxy running for weeks never hands out
+/// an expired certificate.
+pub const LEAF_REUSE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// A cached leaf: when it was made and last handed out.
+struct Leaf {
+    key: Arc<CertifiedKey>,
+    made: Instant,
+    used: Instant,
+}
+
+impl Leaf {
+    fn keep(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.used) < LEAF_UNUSED
+            && now.saturating_duration_since(self.made) < LEAF_REUSE
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Meta {
@@ -42,7 +64,7 @@ pub struct LocalCa {
     common_name: String,
     cert_der: CertificateDer<'static>,
     issuer: Issuer<'static, KeyPair>,
-    leaves: Mutex<HashMap<String, Arc<CertifiedKey>>>,
+    leaves: Mutex<HashMap<String, Leaf>>,
     /// Created by this call (rather than loaded).
     pub created: bool,
 }
@@ -276,10 +298,19 @@ impl LocalCa {
     /// A certificate for `host` (a DNS name or an IP address), signed by
     /// the CA; cached.
     pub fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>, String> {
+        self.leaf_at(host, Instant::now())
+    }
+
+    /// [`Self::leaf`] at `now` (tests move the clock).
+    fn leaf_at(&self, host: &str, now: Instant) -> Result<Arc<CertifiedKey>, String> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let mut cache = self.leaves.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = cache.get(&host) {
-            return Ok(Arc::clone(k));
+        if let Some(l) = cache.get_mut(&host) {
+            if l.keep(now) {
+                l.used = now;
+                return Ok(Arc::clone(&l.key));
+            }
+            cache.remove(&host);
         }
         let key = KeyPair::generate().map_err(|e| e.to_string())?;
         let mut params = CertificateParams::default();
@@ -309,10 +340,36 @@ impl LocalCa {
             signer,
         ));
         if cache.len() >= MAX_LEAVES {
+            cache.retain(|_, l| l.keep(now));
+        }
+        if cache.len() >= MAX_LEAVES {
             cache.clear();
         }
-        cache.insert(host, Arc::clone(&ck));
+        cache.insert(
+            host,
+            Leaf {
+                key: Arc::clone(&ck),
+                made: now,
+                used: now,
+            },
+        );
         Ok(ck)
+    }
+
+    /// Lets go of the leaves unused for [`LEAF_UNUSED`] or older than
+    /// [`LEAF_REUSE`]; the proxy calls it now and then, so an idle proxy
+    /// holds none after a day. Returns how many are left.
+    pub fn forget_unused(&self) -> usize {
+        self.forget_unused_at(Instant::now())
+    }
+
+    fn forget_unused_at(&self, now: Instant) -> usize {
+        let mut cache = self.leaves.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, l| l.keep(now));
+        if cache.is_empty() {
+            cache.shrink_to_fit();
+        }
+        cache.len()
     }
 
     /// Leaf certificates cached.
@@ -373,5 +430,51 @@ mod tests {
         }
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64(b"Ma"), "TWE=");
+    }
+}
+
+#[cfg(test)]
+mod leaf_tests {
+    use super::*;
+
+    #[test]
+    fn leaves_go_after_a_day_unused_and_are_remade_within_their_validity() {
+        let dir = std::env::temp_dir().join(format!(
+            "earwig-ca-leaves-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        let ca = LocalCa::load_or_create(&dir).unwrap();
+        let t0 = Instant::now();
+        let a = ca.leaf_at("a.example", t0).unwrap();
+        let b = ca.leaf_at("b.example", t0).unwrap();
+        // Used within the day: the same leaf.
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(Arc::ptr_eq(
+            &a,
+            &ca.leaf_at("a.example", t0 + hour).unwrap()
+        ));
+        assert_eq!(ca.forget_unused_at(t0 + hour), 2);
+        // b unused for a day goes; a, used an hour in, stays.
+        assert_eq!(ca.forget_unused_at(t0 + LEAF_UNUSED + hour / 2), 1);
+        assert_eq!(ca.cached_leaves(), 1);
+        // A day after a's last use: none held.
+        assert_eq!(ca.forget_unused_at(t0 + LEAF_UNUSED + hour * 2), 0);
+        let b2 = ca
+            .leaf_at("b.example", t0 + LEAF_UNUSED + hour * 2)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&b, &b2));
+        // Used every hour, still remade after LEAF_REUSE (inside its
+        // 30-day validity).
+        let mut t = t0;
+        let c = ca.leaf_at("c.example", t).unwrap();
+        let mut last = Arc::clone(&c);
+        while t < t0 + LEAF_REUSE {
+            t += hour * 12;
+            last = ca.leaf_at("c.example", t).unwrap();
+        }
+        assert!(!Arc::ptr_eq(&c, &last));
+        assert!(LEAF_REUSE < std::time::Duration::from_secs(LEAF_DAYS as u64 * 86_400));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

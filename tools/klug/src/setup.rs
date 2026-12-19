@@ -395,6 +395,8 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     }
     // 8. check
     closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
+    // Earwig selected and installed with capture off: one line, once.
+    crate::admin::hint_once(ctx, out, &m, &reg, &selected)?;
     if !unmoved.is_empty() {
         writeln!(
             out,

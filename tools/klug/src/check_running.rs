@@ -18,6 +18,8 @@
 //! |         |                        | swaps by exec, same pid, same start                |
 //! | ermine  | the browser            | `ermine-cli version` (`ermine X (…)`; connects only)|
 //! | pluck   | the daemon             | `pluck status` (`version X`; connects only)         |
+//! | earwig  | the window, or its     | as Issei and Yoink: it started before klug          |
+//! |         | shared proxy           | installed the build (no daemon, nothing to ask)     |
 
 use std::path::{Path, PathBuf};
 
@@ -416,7 +418,8 @@ pub fn installed_build(
         }
         // Issei and Yoink: a TUI in someone's terminal, no daemon and no
         // way to ask it; they never replace themselves, so one started
-        // before klug installed the build runs the one before.
+        // before klug installed the build runs the one before. Earwig the
+        // same: its window, or its shared proxy (`earwig proxy on`).
         _ => {
             if !deleted.is_empty() {
                 deleted_finding(ctx, c, name, &deleted, &installed);

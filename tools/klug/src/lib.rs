@@ -2,6 +2,7 @@
 //! a registry of what this machine has, and proves with snapshot/verify that
 //! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
 
+pub mod admin;
 pub mod backups;
 pub mod check;
 pub mod check_running;
@@ -351,6 +352,14 @@ usage: klug <command> [args]
                            Settings, says what to click and waits up to 3 minutes.
                            update and install run status at the end, and fix
                            when something is untrusted
+  admin earwig [--undo] [--dry-run]
+                           macOS: Earwig's one step that needs an administrator (packet
+                           capture for programs it did not start). Shows the script the
+                           installed earwig gives (`earwig install --dry-run`) and what it
+                           changes under /Library, then, at a terminal and only on `y`,
+                           runs exactly it with sudo (your password once). --undo takes it
+                           back (`earwig uninstall --dry-run`'s script). setup and update
+                           never run it; status and doctor say whether capture is on
   doctor [--login [--after <s>]]
                            what breaks at a restart: privacy grants, every agent started
                            by launchd, a Ply session in more than one window, errors
@@ -529,6 +538,7 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
         "cleanup" => cleanup::command(ctx, out, rest),
         "privacy" => privacy::command(ctx, out, rest),
         "doctor" => doctor::command(ctx, out, rest),
+        "admin" => admin::command(ctx, out, rest),
         "identity" => identity::command(ctx, out, rest),
         "grant" => grant::command(ctx, out, rest),
         "backups" => backups::command(ctx, out, rest),
@@ -568,17 +578,28 @@ pub(crate) fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> 
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open_read(&ctx.klug_home)?;
     let mut rows = Vec::new();
+    let mut modes = Vec::new();
     for n in m.names() {
         let t = m.get(&n)?;
         let i = live::Info::gather(ctx, &reg, &n, t)?;
-        rows.push(serde_json::json!({
+        let mut row = serde_json::json!({
             "tenant": n,
             "selected": i.selected,
             "installed": i.installed,
             "pinned": t.tag,
             "changed": i.changed(),
             "state": i.state(),
-        }));
+        });
+        // Earwig, installed: whether packet capture is set up (its own
+        // read-only answer, bounded; never sudo).
+        if n == admin::TENANT
+            && i.installed.is_some()
+            && let Some(c) = admin::capture(ctx, &m)
+        {
+            row["capture"] = serde_json::json!(c.word());
+            modes.push(format!("{n}: {}", c.line()));
+        }
+        rows.push(row);
     }
     if json {
         let s = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
@@ -612,6 +633,9 @@ pub(crate) fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> 
             r["state"].as_str().unwrap_or("")
         )
         .map_err(w)?;
+    }
+    for l in modes {
+        writeln!(out, "{l}").map_err(w)?;
     }
     Ok(0)
 }

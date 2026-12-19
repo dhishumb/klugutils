@@ -17,6 +17,32 @@ a test launches a program without writing helper files; tests that turn
 them on (`in_process.rs`, `ux_real.rs`) give `InProcessOptions::helpers_dir`
 a temporary folder.
 
+Since 0.2.0 earwig's folder is `$KLUG_HOME/data/earwig` and the first
+start moves 0.1.0's `~/Library/Application Support/earwig` into it
+(`datadir.rs`). Integration tests build `earwig-core` without
+`cfg(test)`, so run the suite with a scratch home; then nothing of yours
+is read, written or moved even by a test that forgets a variable:
+
+```sh
+S=$(mktemp -d); mkdir -p "$S/home" "$S/klug"
+HOME="$S/home" KLUG_HOME="$S/klug" CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" \
+    cargo test --workspace --no-fail-fast -j 4
+```
+
+The move itself is tested on folders in the temporary directory
+(`datadir::tests`): 0.1.0's folder with a CA (moves whole, modes kept, the
+old folder goes, once only), no old folder (nothing happens, no marker),
+both folders (the new one's entries win, the old ones stay untouched),
+an empty folder klug made (filled and tightened to 0700) and an
+unwritable one (nothing moved, nothing lost).
+
+The installer is tested in a scratch `HOME` with `KLUG_SCRATCH=1` (it
+refuses the real home and signs ad hoc), with `EARWIG_BIN` or
+`SKIP_BUILD=1` and `EARWIG_INSTALL_FAIL_AT=stage|check|swap` for the way
+back. klug's side (selection, status, doctor, `klug admin earwig` against
+a fake earwig and a fake sudo) is `tools/klug/tests/earwig.rs` in
+klugutils.
+
 ## The layers
 
 Cheapest first. Counts are for commit `6a67d1d`, except the rows marked

@@ -54,7 +54,14 @@
 #   config     files are recorded by mode and sha256; directories by a listing
 #              of their top-level names, modes and sizes (contents never read)
 #   apps       .app bundles (CFBundleShortVersionString, signature)
-#   platforms  where it is selected by default: "macos", "linux"
+#   system     paths under /Library its own opt-in step leaves (Earwig's
+#              packet capture, `klug admin earwig`): snapshot and verify
+#              record whether each exists, nothing else; klug never creates,
+#              changes or removes them
+#   platforms  where it may be selected: "macos", "linux"
+#   default_selected  false: selected only where named (`./klug setup <t>`,
+#              `klug select <t>`); true (the default): on its platforms on a
+#              machine that never chose
 #
 # The installers build in products/<t>/target and read target/release/<bin>
 # from there (ermine's xtask reads <root>/target too), so klug does not set
@@ -64,8 +71,8 @@
 identity = "klugutils-codesign"
 # Developed here since 2026-11-20 (docs/plans/klug-migrate.md); the old repos are frozen.
 # Keep this on one line with no comment after it: scripts/hooks/pre-commit reads it with sed.
-moved = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
-order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
+moved = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck", "earwig"]
+order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck", "earwig"]
 # Shared by every tenant with a store: the recovery recipient (a public key).
 # `<root>/recovery.pub` is the one read; `klug check` copies an old one there.
 config = ["~/.config/dhishumb/recovery.pub", "$KLUG_HOME/recovery.pub"]
@@ -245,3 +252,30 @@ config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json
 apps = ["$APP_DIR/Pluck.app"]
 platforms = ["macos", "linux"]                   # linux: X11 (dwm floats the panel), store key in the Secret Service, a systemd user unit; docs/linux.md
 requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
+
+[tenant.earwig]
+# Developed here from the start: imported 2026-12-19 with `git subtree add`
+# from its own folder (master at 48362b7, history kept); there is no remote.
+upstream = "none: developed in products/earwig"
+tag = "v0.2.0"
+# scripts/install.sh builds, signs (SIGN_IDENTITY; the interposer library
+# inside it too) and installs ~/.local/bin/earwig, one file. No daemon of its
+# own, no LaunchAgent, no Keychain item, no macOS privacy grant. Its packet
+# capture is the one step that needs an administrator: never in an update,
+# only `./klug admin earwig` (docs/plans/earwig-onboarding.md, design 6).
+binaries = ["~/.local/bin/earwig"]
+version = ["~/.local/bin/earwig", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+# Its folder: window.json, helpers/, the shared proxy's state, and the local
+# CA (ca/: top-level names and modes only; the key is never read). 0.1.0's
+# ~/Library/Application Support/earwig is moved here by earwig itself on its
+# first start, so klug never looks there.
+config = ["$KLUG_HOME/data/earwig", "$KLUG_HOME/data/earwig/ca"]
+# `earwig install` (through `klug admin earwig`): crates/earwig-core/src/install.rs.
+system = [
+    "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist",
+    "/Library/Application Support/earwig/ChmodBPF",
+]
+platforms = ["macos"]                            # sample, heap, leaks, /dev/bpf*, the interposer: macOS only
+default_selected = false                         # installed only where named: `./klug setup earwig`

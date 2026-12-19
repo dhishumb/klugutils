@@ -28,6 +28,12 @@ pub const LABEL: &str = "local.earwig.ChmodBPF";
 pub const DIR: &str = "/Library/Application Support/earwig";
 pub const BOOT_SCRIPT: &str = "/Library/Application Support/earwig/ChmodBPF";
 pub const PLIST: &str = "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist";
+/// The boot script's version, in its second line. It changes whenever the
+/// script does, so `earwig install --status` (and `klug status`) can say
+/// that capture was set up by an older earwig whose script differs
+/// ([`InstallFacts::boot_script_current`]); `earwig install` replaces it.
+/// The script holds no path to the binary, so upgrades never need it.
+pub const BOOT_SCRIPT_VERSION: u32 = 2;
 /// Wireshark's equivalent daemon; when present, uninstall leaves the
 /// group and device permissions alone.
 pub const WIRESHARK_PLIST: &str = "/Library/LaunchDaemons/org.wireshark.ChmodBPF.plist";
@@ -62,6 +68,7 @@ impl InstallPlan {
     pub fn boot_script(&self) -> String {
         format!(
             r#"#!/bin/sh
+# earwig ChmodBPF version {BOOT_SCRIPT_VERSION}
 # Installed by `earwig install`; run as root at boot by the launchd job
 # {LABEL}. Removed by `earwig uninstall`.
 #
@@ -244,6 +251,11 @@ pub struct InstallFacts {
     /// the next login).
     pub process_in_group: bool,
     pub boot_script_installed: bool,
+    /// The installed boot script is the one this earwig would install
+    /// (same [`BOOT_SCRIPT_VERSION`] and text). False when none is
+    /// installed, or it came from an older earwig.
+    #[serde(default)]
+    pub boot_script_current: bool,
     pub plist_installed: bool,
     /// launchd knows the job.
     pub daemon_loaded: bool,
@@ -356,12 +368,43 @@ pub fn assess(f: &InstallFacts) -> InstallStatus {
             Some("run `earwig install` again to repair it (or restart)".to_string()),
         )
     };
+    // Set up by an older earwig: still works, but its boot script is not
+    // the one this earwig installs.
+    let older = f.boot_script_installed && !f.boot_script_current;
+    // Logging out again (NeedsRelogin) stays the next step; the older
+    // script is only named then.
+    let (summary, next) = match state {
+        InstallState::Ready if older => (
+            format!("{summary}; set up by an older earwig (its boot script differs)"),
+            Some(
+                "run `earwig install` again to update it (asks for your password once)".to_string(),
+            ),
+        ),
+        InstallState::NeedsRelogin if older => (
+            format!("{summary}; set up by an older earwig (its boot script differs)"),
+            next,
+        ),
+        _ => (summary, next),
+    };
     InstallStatus {
         state,
         summary,
         next_step: next,
         facts: f.clone(),
     }
+}
+
+/// Whether the boot script at `path` is the one this earwig installs.
+pub fn boot_script_current_at(path: &std::path::Path) -> bool {
+    // The script is a few hundred bytes; anything large is not it.
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() <= 64 * 1024 => {}
+        _ => return false,
+    }
+    std::fs::read_to_string(path).is_ok_and(|have| {
+        // The script does not depend on the user.
+        InstallPlan::new("nobody").is_ok_and(|p| have == p.boot_script())
+    })
 }
 
 /// Gather the facts for `user` (default: the current user) and assess.
@@ -424,6 +467,51 @@ mod tests {
         // Idempotent: create and add are guarded.
         assert!(s.contains("if ! dscl . -read \"/Groups/$GROUP\""));
         assert!(s.contains("if ! dseditgroup -o checkmember"));
+    }
+
+    #[test]
+    fn the_boot_script_carries_its_version_and_an_older_one_is_named() {
+        let b = plan().boot_script();
+        assert_eq!(
+            b.lines().nth(1),
+            Some(format!("# earwig ChmodBPF version {BOOT_SCRIPT_VERSION}").as_str())
+        );
+        let dir = std::env::temp_dir().join(format!("earwig-boot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("ChmodBPF");
+        assert!(!boot_script_current_at(&p));
+        std::fs::write(&p, &b).unwrap();
+        assert!(boot_script_current_at(&p));
+        // 0.1.0's script had no version line.
+        std::fs::write(
+            &p,
+            b.replace(
+                &format!("# earwig ChmodBPF version {BOOT_SCRIPT_VERSION}\n"),
+                "",
+            ),
+        )
+        .unwrap();
+        assert!(!boot_script_current_at(&p));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut f = facts();
+        f.bpf_readable = true;
+        f.boot_script_installed = true;
+        f.plist_installed = true;
+        let s = assess(&f);
+        assert_eq!(s.state, InstallState::Ready);
+        assert!(
+            s.summary.contains("set up by an older earwig"),
+            "{}",
+            s.summary
+        );
+        assert!(s.next_step.unwrap().contains("earwig install"));
+        f.boot_script_current = true;
+        let s = assess(&f);
+        assert!(!s.summary.contains("older"));
+        assert!(s.next_step.is_none());
+        // A status from 0.1.0 (no such field) reads as not current.
+        let old: InstallFacts = serde_json::from_str(r#"{"user":"a","group_gid":null,"user_in_group":false,"process_in_group":false,"boot_script_installed":true,"plist_installed":true,"daemon_loaded":true,"wireshark_chmodbpf":false,"devices_group_readable":true,"bpf_readable":true}"#).unwrap();
+        assert!(!old.boot_script_current);
     }
 
     #[test]

@@ -112,8 +112,24 @@ pub struct Tenant {
     pub apps: Vec<String>,
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// Whether a machine that never chose (no registry row for it) has it
+    /// selected on its platforms. False: only where named (`./klug setup
+    /// <t>`, `klug select <t>`, the new-machine question); a new product
+    /// can then never break the update of the others (Earwig, 2026-12-19).
+    #[serde(default = "yes")]
+    pub default_selected: bool,
+    /// Paths under `/Library` a product's own opt-in step leaves (Earwig's
+    /// `earwig install`, through `klug admin earwig`). Snapshot and verify
+    /// record whether each exists, nothing more; klug never creates,
+    /// changes or removes them.
+    #[serde(default)]
+    pub system: Vec<String>,
     #[serde(default)]
     pub requires: BTreeMap<String, String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Tenant {
@@ -147,6 +163,18 @@ impl Tenant {
     /// means every platform.
     pub fn allowed_on(&self, os: &str) -> bool {
         self.platforms.is_empty() || self.platforms.iter().any(|p| p == os)
+    }
+
+    /// Whether it is selected on a machine that never chose: one of its
+    /// platforms, and `default_selected` (true unless klug.toml says not).
+    pub fn selected_by_default(&self, os: &str) -> bool {
+        self.allowed_on(os) && self.default_selected
+    }
+
+    /// Whether it is selected here, from the registry's answer (None: this
+    /// machine never chose). Never where it is not for this OS.
+    pub fn selected_here(&self, os: &str, chosen: Option<bool>) -> bool {
+        self.allowed_on(os) && chosen.unwrap_or_else(|| self.selected_by_default(os))
     }
 }
 
@@ -204,6 +232,15 @@ impl Manifest {
                         "klug.toml: {name} requires {dep}, which is not a tenant"
                     ));
                 }
+            }
+            if let Some(p) = t
+                .system
+                .iter()
+                .find(|p| !p.starts_with("/Library/") || p.split('/').any(|c| c == ".."))
+            {
+                return Err(format!(
+                    "klug.toml: {name} system entry {p:?} must be a path under /Library/"
+                ));
             }
             for d in t.build_dirs() {
                 let p = Path::new(&d);
@@ -321,9 +358,38 @@ mod tests {
         assert_eq!(
             m.names(),
             [
-                "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"
+                "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck", "earwig"
             ]
         );
+        // The seven are selected by default where they run; Earwig only
+        // where named, and only on macOS.
+        for n in [
+            "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck",
+        ] {
+            assert!(m.get(n).unwrap().selected_by_default("macos"), "{n}");
+        }
+        let earwig = m.get("earwig").unwrap();
+        assert!(!earwig.default_selected);
+        assert!(earwig.allowed_on("macos") && !earwig.allowed_on("linux"));
+        assert!(!earwig.selected_by_default("macos"));
+        assert!(earwig.selected_here("macos", Some(true)));
+        assert!(!earwig.selected_here("macos", None));
+        assert!(!earwig.selected_here("linux", Some(true)));
+        assert!(!earwig.has_keychain_items() && earwig.privacy.is_empty());
+        assert_eq!(earwig.binaries, ["~/.local/bin/earwig"]);
+        assert_eq!(
+            earwig.system,
+            [
+                "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist",
+                "/Library/Application Support/earwig/ChmodBPF"
+            ]
+        );
+        assert!(earwig.config.iter().any(|c| c == "$KLUG_HOME/data/earwig"));
+        // Every product klug knows is one of klug-paths'.
+        for n in m.names() {
+            assert!(crate::layout::product(&n).is_some(), "{n}");
+        }
+        assert!(m.klug.moved.contains(&"earwig".to_string()));
         // The pins move with every release; each is a plain x.y.z.
         for n in m.names() {
             assert!(
@@ -405,6 +471,24 @@ mod tests {
         assert!(Manifest::parse(&format!("{base}requires={{b='>=1.0.0'}}\n")).is_err());
         assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['ErMn']\n")).is_ok());
         assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['Er']\n")).is_err());
+        // `system` is only ever under /Library.
+        assert!(
+            Manifest::parse(&format!(
+                "{base}system=['/Library/LaunchDaemons/x.plist']\n"
+            ))
+            .is_ok()
+        );
+        for bad in ["~/x", "/etc/x", "/Library/../etc/x", "Library/x"] {
+            assert!(
+                Manifest::parse(&format!("{base}system=['{bad}']\n")).is_err(),
+                "{bad}"
+            );
+        }
+        // default_selected: true unless said.
+        let m = Manifest::parse(base).unwrap();
+        assert!(m.get("a").unwrap().default_selected);
+        let m = Manifest::parse(&format!("{base}default_selected=false\n")).unwrap();
+        assert!(!m.get("a").unwrap().selected_by_default("macos"));
     }
 
     #[test]

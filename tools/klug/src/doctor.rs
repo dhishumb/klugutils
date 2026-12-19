@@ -116,6 +116,22 @@ pub fn check(ctx: &Ctx, m: &Manifest) -> Result<Report> {
             }
         }
     }
+    // Earwig: packet capture. Off is a choice and login-needed a wait (a
+    // note); set up but broken or older is what a restart shows (a problem).
+    if mac && let Some(c) = crate::admin::capture(ctx, m) {
+        use crate::admin::Capture;
+        let t = crate::admin::TENANT;
+        match &c {
+            Capture::On => {}
+            Capture::Off | Capture::NeedsLogin | Capture::Unknown(_) => {
+                r.notes.push(format!("{t}: {}", c.line()))
+            }
+            Capture::Older | Capture::Partial(_) => {
+                r.problems
+                    .push(Problem::new(t, c.what(), "./klug admin earwig".to_string()))
+            }
+        }
+    }
     // Ply: a session shown in two windows is the same shells twice.
     if let Some(ply) = m
         .tenant

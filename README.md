@@ -1,9 +1,15 @@
 # klugutils
 
-Ply, Kludge, Issei, Pluck, Tatami, Ermine and Yoink in one repo, with one
-installer (`klug`) that builds and installs only what changed, keeps track
-of what each machine has in a small SQLite registry, and signs everything
-with one certificate.
+Ply, Kludge, Issei, Pluck, Tatami, Ermine, Yoink and Earwig in one repo,
+with one installer (`klug`) that builds and installs only what changed,
+keeps track of what each machine has in a small SQLite registry, and signs
+everything with one certificate.
+
+Earwig (since 2026-12-19) is macOS only and installed only where you name
+it: `./klug setup earwig`. Its packet capture is the one step in the suite
+that needs an administrator; `./klug admin earwig` shows the script and
+runs it with `sudo` on your yes (`--undo` takes it away). `klug update`
+never asks for it; `klug status` and `klug doctor` say whether it is on.
 
 Every product is developed here (since 2026-11-20). The plans are
 [docs/PLAN.md](docs/PLAN.md) and

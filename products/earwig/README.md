@@ -443,11 +443,14 @@ to `${ZDOTDIR:-$HOME}/.zshrc` (and to `~/.bashrc` when that file exists;
 # Follows earwig's "HTTPS proxy for my shells" toggle (the window, or
 # `earwig proxy on|off`) at each prompt. Added by `earwig install`;
 # `earwig uninstall --shell-only` removes this block.
-if command -v earwig >/dev/null 2>&1; then eval "$(earwig shell-init zsh --default-on)"; fi
+if command -v earwig >/dev/null 2>&1; then _earwig_init="$(earwig shell-init zsh --default-on 2>/dev/null)" && case "$_earwig_init" in '# earwig shell integration'*) eval "$_earwig_init" ;; esac; unset _earwig_init; fi
 # <<< earwig shell integration <<<
 ```
 
-(with earwig's full path when it is not on your `PATH`). Installing again
+(with earwig's full path when it is not on your `PATH`). A shell never
+breaks on earwig's account: with earwig missing the block does nothing, and
+when earwig fails or prints anything but its own shell code (a broken or
+replaced binary) nothing is evaluated and nothing is shown. Installing again
 changes nothing (one block, updated in place if earwig moved); the file is
 written to a temporary file and renamed over the original, keeping its
 permissions; a symlinked rc file (a dotfiles repository) is edited at its
@@ -487,7 +490,7 @@ Programs already running, and apps opened from the Finder or Dock, are
 not affected (nothing system-wide changes).
 
 Only one shared proxy runs at a time, per user. Its state is a small file,
-`~/Library/Application Support/earwig/shared-proxy.state` (mode 0600 in a
+`~/.klugutils/data/earwig/shared-proxy.state` (mode 0600 in a
 0700 directory; `$EARWIG_STATE_DIR` moves it), written atomically and
 removed when the proxy stops; one left by a crash is ignored (its pid is
 gone or its port is closed) and replaced by the next start. Shells read it
@@ -509,7 +512,7 @@ program, so:
   your account and to undo that; while trusted, anyone who can read the
   key can impersonate any site to your account.
 - **The CA** ("earwig local CA (host)", CA:TRUE, pathlen 0, 2 years) is
-  created on first use in `~/Library/Application Support/earwig/ca`
+  created on first use in `~/.klugutils/data/earwig/ca`
   (`$EARWIG_CA_DIR` or `--ca-dir` to move it). The directory is mode 0700,
   the private key 0600. The key is never printed, logged, sent in events or
   written to exports; leaf certificates live in memory only.

@@ -368,7 +368,13 @@ fn choose(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<Option<Vec<Str
     let defaults: Vec<String> = m
         .names()
         .into_iter()
-        .filter(|n| m.tenant[n].allowed_on(&ctx.os))
+        .filter(|n| m.tenant[n].selected_by_default(&ctx.os))
+        .collect();
+    // For this platform, but only when named (klug.toml default_selected).
+    let named_only: Vec<String> = m
+        .names()
+        .into_iter()
+        .filter(|n| m.tenant[n].allowed_on(&ctx.os) && !m.tenant[n].default_selected)
         .collect();
     writeln!(
         out,
@@ -377,6 +383,9 @@ fn choose(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<Option<Vec<Str
         defaults.join(" ")
     )
     .map_err(w)?;
+    if !named_only.is_empty() {
+        writeln!(out, "  also, only when named: {}", named_only.join(" ")).map_err(w)?;
+    }
     loop {
         let Some(a) = ctx.ask(
             out,

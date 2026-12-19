@@ -1,0 +1,81 @@
+# earwig — working notes for coding agents
+
+earwig watches what a local program does on the network, in its logs and
+on the CPU: an SDK (`earwig-core`), egui widgets (`earwig-ui`) and the
+window plus CLI (`earwig`). Read `docs/ARCHITECTURE.md` for the shape and
+`docs/DEVELOPER.md` for the gates; this file is the rules that are easy to
+get wrong. It is the eighth klugutils product (since 0.2.0): macOS only,
+and installed only on machines where it was named (`./klug setup earwig`).
+
+## The loop
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings   # silent
+cargo test --workspace --no-fail-fast                   # ~3 min, mostly the two headless tours
+scripts/install.sh --upgrade                            # builds, signs, swaps ~/.local/bin/earwig
+```
+
+Plus the four `cargo check -p earwig-core` feature lines and the doc build
+in `docs/DEVELOPER.md#the-gates`. The build needs the system `clang` for
+the interposer (`xcode-select --install`); without it the build works and
+says the interposer is unavailable.
+
+Run the suite with a scratch `HOME` and `KLUG_HOME` (keep `CARGO_HOME`
+and `RUSTUP_HOME` pointing at the real ones). Integration tests link
+`earwig-core` without `cfg(test)`; anything that resolves earwig's folder
+there would otherwise use (and move into) your real one.
+
+## House rules (klugutils)
+
+- **Every reported bug gets a scenario that fails before the fix.** Write
+  the test (or `shared/klug-scenario` scenario) first, see it fail for the
+  reported reason, then fix. A fix without one is not done.
+- **Never hose the machine.** earwig degrades quietly when its
+  environment is broken: no home, an unwritable folder, no clang, no
+  display, no BPF access, a broken CA. The shell integration block and the
+  proxy toggle must never break a shell or the network, with earwig
+  present, broken, replaced or uninstalled. The block checks the binary
+  (`[ -x ]` / `command -v`), drops its stderr and evaluates only an answer
+  starting `# earwig shell integration` (`proxy/rc.rs::block`); keep it so.
+  The shared proxy only ever affects shells that opted in, and only while
+  its state file names a live, listening loopback proxy.
+- **Nothing held over a day.** Every long-lived in-memory structure in a
+  long-running earwig (the window, the shared proxy) has a size bound and
+  lets go of what has not been used for 24 hours, with a test for both.
+  Present: CA leaf certificates (`proxy/ca.rs`, also remade after 7 days),
+  the reverse-DNS cache (`dns.rs`), the session tables (row caps), other
+  builds' helper folders (`inproc::prune_helpers`). A new cache or map gets
+  both in the same change.
+- **Commented config.** earwig has no config file today (the window
+  remembers two choices in `window.json`). If one is added, every option
+  goes in it as a commented line with its default, and every new option
+  gets one in the same change.
+- **Administrator steps are the user's.** Only `earwig install` /
+  `earwig uninstall` (and `./klug admin earwig`, which shows and runs
+  exactly their `--dry-run` script) use `sudo`. The installer, `klug
+  update`, tests and agents never do: no `sudo`, no `earwig install`, no
+  change to `/Library`, the trust store or the Keychain.
+- **Signing.** `scripts/install.sh` signs with `SIGN_IDENTITY` (klug
+  passes `klugutils-codesign`), else that identity if present, else ad hoc,
+  and signs the interposer library the same way at build time
+  (`EARWIG_SIGN_IDENTITY`). earwig keeps no Keychain item, so it never
+  creates a certificate. Tests and agents sign ad hoc (`KLUG_SCRATCH=1`).
+- **Data folder.** `~/.klugutils/data/earwig` (`datadir.rs`). 0.1.0's
+  `~/Library/Application Support/earwig` is moved there once, entry by
+  entry, never over anything; the CA must survive the move untouched (a
+  trusted CA that changes breaks every shell that trusts it).
+
+## Things that bite
+
+- `earwig install` is privileged; `--dry-run` prints the script on stdout
+  only and changes nothing. `install --status --json` is what klug reads
+  (`schema`, `install.state`, `install.facts`); add fields, never rename.
+- The boot script carries `BOOT_SCRIPT_VERSION`; bump it whenever the
+  script's text changes, or `boot_script_current` reports an old one as
+  current.
+- Never start the window, a proxy on a real interface, or packet capture
+  on a machine you do not own the desktop of. The tours (`ui_tour`,
+  `ux_tour`) are headless (egui_kittest + wgpu to PNG); keep new UI tests
+  that way.
+- Don't fix clippy with `#[allow]`; restructure.

@@ -116,9 +116,8 @@ impl ProxyOptions {
     }
 }
 
-/// Where earwig keeps its local CA: `$EARWIG_CA_DIR`, else
-/// `~/Library/Application Support/earwig/ca` on macOS
-/// (`$XDG_DATA_HOME/earwig/ca` or `~/.local/share/earwig/ca` elsewhere).
+/// Where earwig keeps its local CA: `$EARWIG_CA_DIR`, else `ca` in
+/// earwig's folder (`~/.klugutils/data/earwig/ca`; see [`crate::datadir`]).
 pub fn ca_dir() -> PathBuf {
     if let Some(d) = std::env::var_os(CA_DIR_ENV).filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
@@ -126,8 +125,9 @@ pub fn ca_dir() -> PathBuf {
     data_dir().join("ca")
 }
 
-/// earwig's data directory: `~/Library/Application Support/earwig` on
-/// macOS (`$XDG_DATA_HOME/earwig` or `~/.local/share/earwig` elsewhere).
+/// earwig's data directory: `$KLUG_HOME/data/earwig`
+/// (`~/.klugutils/data/earwig`), [`crate::datadir::data_dir`]. 0.1.0's
+/// `~/Library/Application Support/earwig` is moved there once.
 pub(crate) fn data_dir() -> PathBuf {
     // This crate's own unit tests never touch the real one.
     #[cfg(test)]
@@ -138,22 +138,8 @@ pub(crate) fn data_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        real_data_dir()
+        crate::datadir::data_dir()
     }
-}
-
-#[cfg_attr(test, allow(dead_code))]
-fn real_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    if cfg!(target_os = "macos") {
-        return home.join("Library/Application Support/earwig");
-    }
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"))
-        .join("earwig")
 }
 
 /// The CA certificate's path in `dir` (whether or not it exists yet).

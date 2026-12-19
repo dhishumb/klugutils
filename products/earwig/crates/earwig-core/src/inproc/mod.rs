@@ -167,6 +167,44 @@ pub fn helpers_dir() -> PathBuf {
         .join(format!("{}-{h:016x}", env!("CARGO_PKG_VERSION")))
 }
 
+/// How long another build's helpers folder may sit unused before
+/// [`prune_helpers`] removes it: a day, as everything earwig keeps.
+pub const HELPERS_UNUSED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes the folders next to `current` (other builds' helpers under
+/// `helpers/`) whose last change is older than `unused`. A program started
+/// by that build has its library loaded already; at worst a later restart
+/// of it runs without the Python agent. `current` and anything that is not
+/// a plain folder are left alone. Returns how many went. Never fails.
+pub fn prune_helpers(current: &Path, unused: std::time::Duration) -> usize {
+    let Some(root) = current.parent() else {
+        return 0;
+    };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut n = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p == current {
+            continue;
+        }
+        let Ok(md) = p.symlink_metadata() else {
+            continue;
+        };
+        let old = md
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= unused);
+        if md.is_dir() && old && std::fs::remove_dir_all(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Write `bytes` to `path` unless it already holds exactly them
 /// (atomically: a temporary file renamed into place).
 fn write_once(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
@@ -435,6 +473,32 @@ mod tests {
         assert_eq!(unset, vec![ENV_REEXEC.to_string()]);
         let (set, unset) = off.env(&|_| None);
         assert!(set.is_empty() && unset.is_empty());
+    }
+
+    #[test]
+    fn other_builds_helpers_go_after_a_day_unused() {
+        let root = std::env::temp_dir().join(format!(
+            "earwig-helpers-prune-{}-{}",
+            std::process::id(),
+            crate::model::now_ms()
+        ));
+        let current = root.join("0.2.0-aaaa");
+        let other = root.join("0.1.0-bbbb");
+        let link = root.join("a-link");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(other.join("python")).unwrap();
+        std::fs::write(root.join("a-file"), "x").unwrap();
+        std::os::unix::fs::symlink(&current, &link).unwrap();
+        // Used within the day: kept.
+        assert_eq!(prune_helpers(&current, HELPERS_UNUSED), 0);
+        assert!(other.exists());
+        // Unused for longer than the limit (zero here): only the other
+        // build's folder goes; the current one, files and links stay.
+        assert_eq!(prune_helpers(&current, std::time::Duration::ZERO), 1);
+        assert!(!other.exists());
+        assert!(current.exists() && root.join("a-file").exists());
+        assert!(link.symlink_metadata().is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

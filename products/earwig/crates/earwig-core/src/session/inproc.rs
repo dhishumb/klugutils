@@ -312,6 +312,11 @@ impl Launch {
             };
         }
         let helpers = opts.helpers_dir.clone().unwrap_or_else(inproc::helpers_dir);
+        // Other builds' helpers, unused for a day, go (one folder per
+        // build would otherwise pile up across upgrades).
+        if opts.helpers_dir.is_none() {
+            inproc::prune_helpers(&helpers, inproc::HELPERS_UNUSED);
+        }
         let dir = match inproc::socket_dir() {
             Ok(d) => Some(d),
             Err(e) => {

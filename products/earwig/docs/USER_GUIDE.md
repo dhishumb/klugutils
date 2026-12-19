@@ -519,13 +519,17 @@ exists. The block, after an empty line:
 # Follows earwig's "HTTPS proxy for my shells" toggle (the window, or
 # `earwig proxy on|off`) at each prompt. Added by `earwig install`;
 # `earwig uninstall --shell-only` removes this block.
-if command -v earwig >/dev/null 2>&1; then eval "$(earwig shell-init zsh --default-on)"; fi
+if command -v earwig >/dev/null 2>&1; then _earwig_init="$(earwig shell-init zsh --default-on 2>/dev/null)" && case "$_earwig_init" in '# earwig shell integration'*) eval "$_earwig_init" ;; esac; unset _earwig_init; fi
 # <<< earwig shell integration <<<
 ```
 
 When `earwig` is not on your `PATH`, the line holds its absolute path,
-quoted: `if [ -x '/path/earwig' ]; then eval "$('/path/earwig' shell-init
-zsh --default-on)"; fi`.
+quoted, checked with `[ -x '/path/earwig' ]`. A shell never breaks on
+earwig's account: with earwig missing (uninstalled) the block does nothing;
+when earwig fails, or prints anything that does not start with its own
+header (`# earwig shell integration`), nothing is evaluated and nothing is
+shown. A block from 0.1.0 (a plain `eval`) is reported as not current by
+`earwig install --status`; `earwig install --shell-only` updates it.
 
 - Installing again changes nothing: there is one block, updated in place
   if earwig moved.
@@ -606,7 +610,7 @@ at their next prompt.
 
 ```console
 $ earwig proxy on
-earwig: HTTPS proxy for shells on: 127.0.0.1:50321 (pid 4711, in the background; log ~/Library/Application Support/earwig/shared-proxy.log).
+earwig: HTTPS proxy for shells on: 127.0.0.1:50321 (pid 4711, in the background; log ~/.klugutils/data/earwig/shared-proxy.log).
 shell integration: installed (/Users/you/.zshrc)
 $ earwig proxy status
 $ earwig proxy off
@@ -983,7 +987,13 @@ first and cannot be combined with `--user`. See
 
 ## Where earwig keeps files
 
-earwig's data directory is `~/Library/Application Support/earwig`.
+earwig's data directory is `~/.klugutils/data/earwig` (`$KLUG_HOME/data/earwig`
+when `KLUG_HOME` is set), where every klugutils product keeps its files.
+Earwig 0.1.0 used `~/Library/Application Support/earwig`; the first 0.2
+earwig that starts moves what is there into the new folder, once, the CA
+included (a CA you trusted stays trusted). Anything the new folder already
+has stays in the old one untouched, and earwig says so once; the marker
+`.moved-from-0.1` in the new folder lists what moved.
 
 | Path | Holds |
 | --- | --- |

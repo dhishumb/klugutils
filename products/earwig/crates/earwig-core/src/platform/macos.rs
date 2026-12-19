@@ -624,6 +624,9 @@ pub fn install_facts(user: Option<&str>) -> crate::install::InstallFacts {
         user_in_group,
         process_in_group,
         boot_script_installed: std::path::Path::new(BOOT_SCRIPT).exists(),
+        boot_script_current: crate::install::boot_script_current_at(std::path::Path::new(
+            BOOT_SCRIPT,
+        )),
         plist_installed: std::path::Path::new(PLIST).exists(),
         daemon_loaded: quiet_ok(
             Command::new("/bin/launchctl").args(["print", &format!("system/{LABEL}")]),

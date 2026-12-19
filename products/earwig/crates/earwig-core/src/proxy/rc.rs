@@ -12,7 +12,7 @@
 //!
 //! # >>> earwig shell integration >>>
 //! # Follows earwig's "HTTPS proxy for my shells" toggle at each prompt ...
-//! if command -v earwig >/dev/null 2>&1; then eval "$(earwig shell-init zsh --default-on)"; fi
+//! if command -v earwig >/dev/null 2>&1; then _earwig_init="$(earwig shell-init zsh --default-on 2>/dev/null)" && case "$_earwig_init" in '# earwig shell integration'*) eval "$_earwig_init" ;; esac; unset _earwig_init; fi
 //! # <<< earwig shell integration <<<
 //! ```
 //!
@@ -90,17 +90,32 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// What every `shell-init` answer starts with; the block evaluates
+/// nothing else.
+pub const INIT_HEADER: &str = "# earwig shell integration";
+
 /// The block for `shell`, naming earwig as `earwig` (a command on
 /// `$PATH`, checked with `command -v`) or an absolute path (checked with
-/// `[ -x ]`). Starts with `\n` and ends with `\n`. When earwig is missing
-/// the block does nothing, so an uninstalled binary never breaks a shell.
+/// `[ -x ]`). Starts with `\n` and ends with `\n`. A shell never breaks
+/// on earwig's account: when earwig is missing the block does nothing;
+/// when it fails, prints an error or prints anything that is not its
+/// shell code (a broken or replaced binary), nothing is evaluated and
+/// nothing is shown (its stderr is dropped).
 pub fn block(shell: Shell, earwig: &str) -> String {
     let init = format!("shell-init {} --default-on", shell.name());
+    let guarded = |cmd: &str| {
+        format!(
+            "_earwig_init=\"$({cmd} {init} 2>/dev/null)\" && case \"$_earwig_init\" in '{INIT_HEADER}'*) eval \"$_earwig_init\" ;; esac; unset _earwig_init"
+        )
+    };
     let line = if earwig == "earwig" || earwig.is_empty() {
-        format!("if command -v earwig >/dev/null 2>&1; then eval \"$(earwig {init})\"; fi")
+        format!(
+            "if command -v earwig >/dev/null 2>&1; then {}; fi",
+            guarded("earwig")
+        )
     } else {
         let q = quote(earwig);
-        format!("if [ -x {q} ]; then eval \"$({q} {init})\"; fi")
+        format!("if [ -x {q} ]; then {}; fi", guarded(&q))
     };
     format!(
         "\n{BEGIN}\n\
@@ -427,7 +442,8 @@ mod tests {
         let b = block(Shell::Zsh, "earwig");
         assert!(b.starts_with("\n# >>> earwig shell integration >>>\n"));
         assert!(b.ends_with("# <<< earwig shell integration <<<\n"));
-        assert!(b.contains("eval \"$(earwig shell-init zsh --default-on)\""));
+        assert!(b.contains("_earwig_init=\"$(earwig shell-init zsh --default-on 2>/dev/null)\""));
+        assert!(b.contains("'# earwig shell integration'*) eval \"$_earwig_init\""));
         for original in [
             "",
             "export A=1\n",
@@ -452,7 +468,12 @@ mod tests {
         assert_eq!(without_block(&with).unwrap(), "a\nalias x=y\n");
         // A path is quoted and checked with -x.
         let p = block(Shell::Bash, "/Users/me/my tools/earwig");
-        assert!(p.contains("if [ -x '/Users/me/my tools/earwig' ]; then eval \"$('/Users/me/my tools/earwig' shell-init bash --default-on)\"; fi"), "{p}");
+        assert!(p.contains("if [ -x '/Users/me/my tools/earwig' ]; then _earwig_init=\"$('/Users/me/my tools/earwig' shell-init bash --default-on 2>/dev/null)\" && case \"$_earwig_init\" in '# earwig shell integration'*) eval \"$_earwig_init\" ;; esac; unset _earwig_init; fi"), "{p}");
+        // What the block evaluates is what shell-init prints.
+        for sh in [Shell::Zsh, Shell::Bash] {
+            let code = super::super::shell::shell_init(sh, &Default::default());
+            assert!(code.starts_with(INIT_HEADER), "{sh:?}");
+        }
     }
 
     #[test]

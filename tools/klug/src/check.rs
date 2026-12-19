@@ -274,8 +274,7 @@ fn selected(ctx: &Ctx, m: &Manifest, reg: &Registry, names: &[String]) -> Result
             continue;
         }
         let row = reg.tenant(&n)?;
-        let allowed = t.allowed_on(&ctx.os);
-        if row.as_ref().and_then(|r| r.selected).unwrap_or(allowed) && allowed {
+        if t.selected_here(&ctx.os, row.as_ref().and_then(|r| r.selected)) {
             v.push(n);
         }
     }

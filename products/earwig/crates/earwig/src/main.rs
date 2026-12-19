@@ -93,7 +93,7 @@ struct ProxyArgs {
     #[arg(long, value_name = "HOST", requires = "proxy")]
     proxy_passthrough: Vec<String>,
     /// Where earwig's local CA lives (default: $EARWIG_CA_DIR, else
-    /// ~/Library/Application Support/earwig/ca).
+    /// ~/.klugutils/data/earwig/ca).
     #[arg(long, value_name = "DIR")]
     ca_dir: Option<std::path::PathBuf>,
 }
@@ -135,7 +135,7 @@ enum ProxyAction {
         #[arg(long, group = "what")]
         remove: bool,
         /// The CA directory (default: $EARWIG_CA_DIR, else
-        /// ~/Library/Application Support/earwig/ca).
+        /// ~/.klugutils/data/earwig/ca).
         #[arg(long, value_name = "DIR")]
         ca_dir: Option<std::path::PathBuf>,
     },
@@ -390,6 +390,16 @@ enum Cmd {
         #[arg(long, default_value_t = 50, value_name = "N")]
         top: usize,
     },
+    /// The window's keys and what you can type into, in the help layout
+    /// every klugutils product shares (`--json`: `{"schema":1,
+    /// "product":"earwig","keys":[...]}`).
+    Keys {
+        /// `keys<TAB>what<TAB>topic<TAB>section`, a header line first.
+        #[arg(long, conflicts_with = "json")]
+        tsv: bool,
+        /// Keep the rows holding every word (any case; exit 1 when none do).
+        query: Vec<String>,
+    },
     /// Print shell code that lets a shell follow the shared proxy. `earwig
     /// install --shell-only` adds a block to your rc file that runs
     /// `earwig shell-init zsh --default-on`; this command itself changes
@@ -551,6 +561,16 @@ fn main() {
             },
             cli.json,
         ),
+        Some(Cmd::Keys { tsv, query }) => match earwig::keys::out(&query, cli.json, tsv) {
+            Some(out) => {
+                print!("{out}");
+                0
+            }
+            None => {
+                eprintln!("earwig: no key matches {:?}", query.join(" "));
+                1
+            }
+        },
         Some(Cmd::ShellInit { shell, default_on }) => {
             cli::shell_init(shell.shell(), default_on, cli.json)
         }

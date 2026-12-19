@@ -142,7 +142,7 @@ pub fn gather(ctx: &Ctx) -> Result<String> {
         let selected = info
             .as_ref()
             .map(|i| i.selected)
-            .unwrap_or_else(|| t.allowed_on(&ctx.os));
+            .unwrap_or_else(|| t.selected_by_default(&ctx.os));
         let state = info.as_ref().map(|i| i.state()).unwrap_or_else(|| {
             if installed.is_some() {
                 "outside".to_string()

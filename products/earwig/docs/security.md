@@ -104,7 +104,7 @@ Things to know about that list:
 | starts a program | `earwig run`, "Run a command" | it stops with the session |
 | sets environment variables **of a program it starts** | in-process helpers (`DYLD_INSERT_LIBRARIES`, `PYTHONPATH`, `PYTHONUNBUFFERED`, `EARWIG_*`), proxy, `--malloc-stacks`, `--node-inspect` | per process; nothing to undo |
 | loads a library and a Python module **into a program it starts** | `earwig run`, `earwig restart`, "Run a command" and the restart dialog; `--no-in-process` turns it off. The SDK's default is off | restart the program without earwig |
-| files under `~/Library/Application Support/earwig` | proxy, shared proxy (state, lock, stop request, background log), window | delete the directory |
+| files under `~/.klugutils/data/earwig` | proxy, shared proxy (state, lock, stop request, background log), window | delete the directory |
 | a marked block in `${ZDOTDIR:-$HOME}/.zshrc` (and `~/.bashrc` if it exists) | `earwig install`, `earwig install --shell-only`, the window's **Install shell integration** | `earwig uninstall --shell-only`, **Remove** in the window |
 | a background `earwig proxy` process | `earwig proxy on`, the window's toggle | `earwig proxy off`, untick, quit the window |
 | the BPF group, a boot script, a launchd job | `earwig install` only | `earwig uninstall` |
@@ -177,7 +177,7 @@ The proxy needs a certificate authority that the launched program trusts.
 
 | | |
 | --- | --- |
-| Where | `~/Library/Application Support/earwig/ca/` (`$EARWIG_CA_DIR` or `--ca-dir` moves it) |
+| Where | `~/.klugutils/data/earwig/ca/` (`$EARWIG_CA_DIR` or `--ca-dir` moves it) |
 | Directory mode | 0700 |
 | `earwig-ca-key.pem` | the private key, 0600, created with `O_EXCL`; tightened to 0600 on load if found looser |
 | `earwig-ca.pem` | the certificate, 0644 (public) |
@@ -360,7 +360,7 @@ you export.
 
 | Path | Holds | Mode |
 | --- | --- | --- |
-| `~/Library/Application Support/earwig/ca/` | the local CA (above) | 0700; key 0600 |
+| `~/.klugutils/data/earwig/ca/` | the local CA (above) | 0700; key 0600 |
 | `.../shared-proxy.state` | proxy address, owner pid, CA paths, start time | 0600, removed on stop |
 | `.../shared-proxy.lock` | empty; held while a shared proxy runs | 0600 |
 | `.../shared-proxy.stop` | a request to stop the shared proxy (pid, start time); removed by it | 0600 |

@@ -5,8 +5,10 @@
 //! signature), each .app (version, signature), LaunchAgent plists and
 //! systemd units (mode, sha256), sockets (present or not), config files
 //! (mode, sha256), config and data directories (their top-level names, modes
-//! and sizes; nothing inside a store is read) and Keychain items (whether
-//! they exist; never a value).
+//! and sizes; nothing inside a store is read), Keychain items (whether
+//! they exist; never a value) and the `/Library` paths a product's own
+//! opt-in step leaves (`system`: whether each exists, nothing else; klug
+//! never creates, changes or removes them).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -106,6 +108,12 @@ pub enum Entry {
         account: String,
         exists: bool,
     },
+    /// A klug.toml `system` path: only whether it exists.
+    System {
+        tenant: String,
+        path: String,
+        exists: bool,
+    },
 }
 
 impl Entry {
@@ -119,6 +127,7 @@ impl Entry {
             Entry::File { .. } => "file",
             Entry::Dir { .. } => "dir",
             Entry::Keychain { .. } => "keychain",
+            Entry::System { .. } => "system",
         }
     }
 
@@ -132,7 +141,8 @@ impl Entry {
             | Entry::Socket { exists, .. }
             | Entry::File { exists, .. }
             | Entry::Dir { exists, .. }
-            | Entry::Keychain { exists, .. } => *exists,
+            | Entry::Keychain { exists, .. }
+            | Entry::System { exists, .. } => *exists,
         }
     }
 
@@ -155,7 +165,8 @@ impl Entry {
             | Entry::Socket { tenant, .. }
             | Entry::File { tenant, .. }
             | Entry::Dir { tenant, .. }
-            | Entry::Keychain { tenant, .. } => tenant,
+            | Entry::Keychain { tenant, .. }
+            | Entry::System { tenant, .. } => tenant,
         }
     }
 
@@ -179,7 +190,8 @@ impl Entry {
             | Entry::App { tenant, path, .. }
             | Entry::Socket { tenant, path, .. }
             | Entry::File { tenant, path, .. }
-            | Entry::Dir { tenant, path, .. } => (tenant, path.clone()),
+            | Entry::Dir { tenant, path, .. }
+            | Entry::System { tenant, path, .. } => (tenant, path.clone()),
             Entry::Agent { tenant, label, .. } => (tenant, label.clone()),
             Entry::Systemd { tenant, unit, .. } => (tenant, unit.clone()),
             Entry::Keychain {
@@ -284,6 +296,16 @@ fn socket_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
     }
 }
 
+/// A `system` path: whether anything is there (a link counts), nothing
+/// read, followed or changed.
+fn system_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
+    Entry::System {
+        tenant: tenant.to_string(),
+        path: shown.to_string(),
+        exists: path.symlink_metadata().is_ok(),
+    }
+}
+
 fn config_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
     if path.is_dir() {
         return dir_entry(tenant, shown, path);
@@ -309,8 +331,7 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
     }
     for name in m.names() {
         let t = m.get(&name)?;
-        let selected =
-            reg.tenant(&name)?.and_then(|r| r.selected).unwrap_or(true) && t.allowed_on(&ctx.os);
+        let selected = t.selected_here(&ctx.os, reg.tenant(&name)?.and_then(|r| r.selected));
         if !selected {
             continue;
         }
@@ -409,6 +430,9 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
         }
         for c in &t.config {
             entries.push(config_entry(tenant, c, &expand(c)));
+        }
+        for s in &t.system {
+            entries.push(system_entry(tenant, s, Path::new(s)));
         }
     }
     Ok(entries)
@@ -844,7 +868,8 @@ fn changes_with(
             }
         }
         (Entry::Socket { exists: e0, .. }, Entry::Socket { exists: e1, .. })
-        | (Entry::Keychain { exists: e0, .. }, Entry::Keychain { exists: e1, .. }) => {
+        | (Entry::Keychain { exists: e0, .. }, Entry::Keychain { exists: e1, .. })
+        | (Entry::System { exists: e0, .. }, Entry::System { exists: e1, .. }) => {
             existence(*e0, *e1, &mut fails, &mut expect);
         }
         (

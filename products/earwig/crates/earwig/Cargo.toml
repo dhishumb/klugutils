@@ -28,6 +28,7 @@ clap = { version = "4.6", features = ["derive"] }
 earwig-core.workspace = true
 earwig-ui.workspace = true
 eframe.workspace = true
+klug-help = { path = "../../../../shared/klug-help" }
 egui.workspace = true
 libc = "0.2.191"
 serde_json.workspace = true
@@ -37,3 +38,5 @@ serde_json.workspace = true
 # and renders it with wgpu (Metal on macOS).
 egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Scenarios (tests/scenarios.rs): klugutils' shared scratch folders.
+klug-scenario = { path = "../../../../shared/klug-scenario" }

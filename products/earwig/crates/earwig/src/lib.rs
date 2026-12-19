@@ -2,6 +2,7 @@
 //! (`tests/ui_tour.rs`). The binary (`main.rs`) is the CLI around it.
 
 pub mod app;
+pub mod keys;
 
 /// How a setup line should name this earwig binary: `earwig` when that
 /// is what `$PATH` finds, else the binary's absolute path (e.g. when it

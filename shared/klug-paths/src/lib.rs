@@ -43,7 +43,7 @@ pub const RECOVERY_PUB_FILE: &str = "recovery.pub";
 /// (`sockaddr_un.sun_path`). Linux allows 108.
 pub const SUN_PATH_MAX_MACOS: usize = 104;
 
-/// One of the seven products.
+/// One of the products.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Product {
     Ply,
@@ -53,11 +53,13 @@ pub enum Product {
     Ermine,
     Yoink,
     Tatami,
+    /// The eighth (2026-12-19): macOS only, installed only when named.
+    Earwig,
 }
 
 impl Product {
-    /// Every product, in klug.toml's order.
-    pub const ALL: [Product; 7] = [
+    /// Every product.
+    pub const ALL: [Product; 8] = [
         Product::Ply,
         Product::Kludge,
         Product::Issei,
@@ -65,6 +67,7 @@ impl Product {
         Product::Ermine,
         Product::Yoink,
         Product::Tatami,
+        Product::Earwig,
     ];
 
     /// The folder name under `data/` (and the product's command).
@@ -77,12 +80,14 @@ impl Product {
             Product::Ermine => "ermine",
             Product::Yoink => "yoink",
             Product::Tatami => "tatami",
+            Product::Earwig => "earwig",
         }
     }
 
     /// The old folder relative to the user's real home, as the Keychain rule
     /// knows it: no `XDG_*` variable moves it (see [`is_real_dir`]). Tatami
-    /// has three old folders and no Keychain item, so none.
+    /// has three old folders and no Keychain item, so none; Earwig keeps no
+    /// Keychain item either (its old folder is [`earwig_legacy_dir`]).
     pub fn legacy_home_relative(self) -> Option<&'static str> {
         match self {
             Product::Ply => Some(".ply"),
@@ -91,7 +96,7 @@ impl Product {
             Product::Pluck => Some(".pluck"),
             Product::Ermine => Some(".ermine"),
             Product::Yoink => Some(".yoink"),
-            Product::Tatami => None,
+            Product::Tatami | Product::Earwig => None,
         }
     }
 
@@ -99,12 +104,13 @@ impl Product {
     /// the data folder itself for Pluck (`brand::SOCKET_FILE`). Issei and
     /// Yoink have none; Ermine's lives in the runtime dir under a hash of its
     /// folder (products/ermine/crates/ermine-rpc/src/lib.rs), not here.
+    /// Earwig has no daemon and no socket of its own.
     pub fn socket_file(self) -> Option<&'static str> {
         match self {
             Product::Ply | Product::Tatami => Some("sock"),
             Product::Kludge => Some("server.sock"),
             Product::Pluck => Some("pluck.sock"),
-            Product::Issei | Product::Ermine | Product::Yoink => None,
+            Product::Issei | Product::Ermine | Product::Yoink | Product::Earwig => None,
         }
     }
 }
@@ -303,6 +309,9 @@ pub fn new_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
 /// - **Tatami:** `None`; it has three old folders, see
 ///   [`tatami_legacy_config_dir`], [`tatami_legacy_state_dir`] and
 ///   [`tatami_legacy_run_dir`].
+/// - **Earwig:** `None`. It joined after moving folders ended, so klug
+///   never holds it back for an old folder: Earwig moves its own
+///   [`earwig_legacy_dir`] into its new one on first start.
 ///
 /// `None` when there is no home to put it under.
 pub fn legacy_dir(p: Product) -> Option<PathBuf> {
@@ -324,7 +333,35 @@ pub fn legacy_dir_in(env: &dyn Env, p: Product) -> Option<PathBuf> {
         Product::Pluck => Some(home_dirs(env)?.join(".pluck")),
         Product::Ermine => Some(home_raw(env)?.join(".ermine")),
         Product::Yoink => Some(home_raw(env)?.join(".yoink")),
-        Product::Tatami => None,
+        Product::Tatami | Product::Earwig => None,
+    }
+}
+
+/// Earwig's folder before it joined klugutils (0.1.0), exactly as it found
+/// it: `$HOME/Library/Application Support/earwig` on macOS (`var_os`, empty
+/// included); elsewhere `$XDG_DATA_HOME/earwig` (`var_os`), else
+/// `$HOME/.local/share/earwig` (0.1.0's proxy/mod.rs `real_data_dir`).
+/// products/earwig/crates/earwig-core/src/datadir.rs: Earwig moves
+/// what is there into [`data_dir`] once, on its first start (the CA kept);
+/// klug does not look here ([`legacy_dir`] is `None` for Earwig). `None`
+/// with no `$HOME`.
+pub fn earwig_legacy_dir() -> Option<PathBuf> {
+    earwig_legacy_dir_in(&System)
+}
+
+/// [`earwig_legacy_dir`] with the environment given.
+pub fn earwig_legacy_dir_in(env: &dyn Env) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some(
+            home_raw(env)?
+                .join("Library")
+                .join("Application Support")
+                .join("earwig"),
+        );
+    }
+    match env.var_os("XDG_DATA_HOME") {
+        Some(d) => Some(PathBuf::from(d).join("earwig")),
+        None => Some(home_raw(env)?.join(".local").join("share").join("earwig")),
     }
 }
 
