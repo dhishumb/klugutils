@@ -1,4 +1,9 @@
 #!/bin/bash
+# Lock guard: a commit that touches a Cargo.toml or a Cargo.lock must leave
+# every product's lock current (scripts/check-locks.sh says why).
+if git diff --cached --name-only | grep -qE '(^|/)Cargo\.(toml|lock)$' && [ -x scripts/check-locks.sh ]; then
+  scripts/check-locks.sh || exit 1
+fi
 # Mirror guard (docs/PLAN.md, phase 1): until a tenant moves here (phase 6),
 # products/<tenant>/ only changes through `klug sync` (git subtree pull),
 # which sets KLUG_SYNC=1. Edit the tenant in its own repo instead.
