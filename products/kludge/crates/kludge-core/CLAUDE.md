@@ -309,6 +309,36 @@ ended_parses_with_its_reason, the_reason_comes_from_stdin_or_argv}`,
 lands, only on A's screen; unknown app / set refused; A's end
 unpublishes).
 
+**8.21: `--native-check [--json]`** (Pluck's "python + rust"; routed
+first in `debug_cmd::run`): `parse_native_check` (pure; `--json` alone,
+else `Out::usage_error(NATIVE_CHECK_USAGE, ..)`, exit 2) ->
+`native_check_here`: the store read-only (`load_snapshot` for the
+`debug` document's `[native]`, `kludge_tab_editor::native_install_failed_in`
+for a remembered failed install; no store: an in-memory one so
+`$KLUDGE_DEBUG_CONFIG` still counts; an unopenable one: the defaults
+and a `kludge: debug: the store: ...` note) and `RealHost::for_env(&[])`
+-> `native_check_out(cfg, host, failed, json)` (pure over the host;
+`mode = "off"` is `Verdict::Off`, else `native::check` with no pid):
+`Out::data` of the line or `{ready, state, adapter, from, line,
+install, blocked}`, `failed` when not ready. Completions: `--native-check`
+then `--json`; `cli_help` lists `NATIVE_CHECK_USAGE`. Tests:
+`debug_cmd::native_check_tests` (a test `NativeHost`: every verdict's
+line, JSON and exit), scenarios `native::{native_check_answers_one_line_or_its_json_and_exits_by_readiness,
+native_check_reads_the_debug_documents_native_table}` (the real binary
+in a scratch home; the first's verdict is the machine's, so it checks
+the shape; the second imports a `debug` document with `mode = "off"`).
+
+**8.21: `--native <app>[=<crate dir>]`** on `--set` / `--relaunch` /
+`--join` (`is_set_flag`; `SET_USAGE`, `RELAUNCH_USAGE`, `JOIN_USAGE`):
+`parse_set` collects them and, after the entries, checks each names an
+`--app` whose adapter is debugpy (else exit 2, one line), sets
+`DebugAppArg::native` (`get_or_insert_with` the default `NativeArg`) and
+adds the crate dir (`entry_path` against the app's root; deduplicated;
+`<app>=` with nothing is `--native `x`: no crate dir`). `--close` /
+`--ended` refuse it (`--close takes no --app, --entry, --native or
+--reason - ...`). Completions: `--native` then the apps. Test:
+`debug_cmd::tests::native_gives_a_debugpy_app_its_rust_side`.
+
 **8.15 rehearsal fixes: `--relaunch`, `--close`, the mismatch line.**
 `parse_set` also returns `SetCmd::Relaunch(SetArgs)` (`--relaunch`, at
 least one `--app`, `--entry` as for an open) and `SetCmd::Close { set }`

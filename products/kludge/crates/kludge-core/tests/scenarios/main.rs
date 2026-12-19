@@ -10,6 +10,8 @@ mod common;
 mod basics;
 mod debug_layout;
 mod explorer;
+mod native;
+mod native_real;
 mod resize;
 mod telemetry;
 mod tty;

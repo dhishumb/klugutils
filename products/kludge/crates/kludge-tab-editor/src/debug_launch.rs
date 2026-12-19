@@ -267,6 +267,8 @@ pub(crate) struct Ready {
     pub(crate) root: String,
     /// Issei 6.0.0: the file the program starts in.
     pub(crate) entry: Option<String>,
+    /// Issei 7.4.0: the app imports a native (pyo3 / maturin) extension.
+    pub(crate) native: Option<crate::debug_set::NativeArg>,
 }
 
 /// One event of the file, as the editor uses it.
@@ -472,6 +474,7 @@ pub(crate) fn parse_event(line: &str) -> Option<Ev> {
             cwd: text_of(&v, "cwd"),
             root: text_of(&v, "root"),
             entry: opt_text(&v, "entry"),
+            native: crate::debug_native::native_arg_of(&v),
         }),
         "debug_fail" => Ev::DebugFail {
             app,
@@ -1044,6 +1047,7 @@ mod tests {
                 cwd: "/r/api".into(),
                 root: "/r".into(),
                 entry: Some("/r/api/app.py".into()),
+                native: None,
             }))
         );
         assert_eq!(

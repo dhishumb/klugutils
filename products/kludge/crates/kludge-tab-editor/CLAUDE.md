@@ -1489,6 +1489,120 @@ the Keychain for a scratch home - and the login shell is `/bin/sh`;
 `issei add` plus one `issei env set ... PORT` per app); `debug_launch::tests`,
 `debug_project::tests`, `debug_panel_bottom::tests`.
 
+## The Rust inside a Python app (`src/debug_native.rs`, 8.21)
+
+A debug set's debugpy app may get a **second debugger**: lldb-dap
+attached to the same interpreter (kludge-dap `native.rs` for the checks,
+the adapter, the install). Per app, `AppDbg::native: Option<NativeDbg {
+slot: DapSlot, events, link: NLink, epoch, pid, check_rx, explicit,
+said_symbols, resumed }>`, `native_arg` (Issei 7.4's `debug_ready`
+`native` object: `NativeArg { python_pid, crates, modules, symbols }`,
+parsed by `native_arg_of`, carried on `DebugAppArg::native`; Issei's
+`by` is ignored), `py_pid` (debugpy's `process` event), `native_declined`
+(`<leader> d m` turned it off: no auto again). `NLink`: `Off`,
+`Checking`, `Installing`, `Attaching`, `Attached`, `Failed(line)`.
+
+**Which side is out.** The editor's debugger fields hold one session;
+`DebugSetState::side` (`Side::Python` / `Native`) says which of the
+front app's two is in them. `debug_set_side(side)` swaps the app's
+`DapSlot` and the native `slot` through `swap_dap_slot`, resets the
+panel and replays the stop, so the panel, the step keys, the REPL and
+the variables are the single-session code for whichever side is
+stopped. The native side is out only while Rust is stopped: a native
+`Stopped` brings it out (and the app forward, as a python stop does);
+after a native `Continued` the Python side comes back after
+`STEP_SETTLE` (300 ms) unless a stop arrives first (`native_settle`;
+a step sends `continued` then `stopped`, so the panel does not flicker).
+A python `Stopped` / `Initialized` while native is out puts Python
+back. Accessors: `py_out` / `py_session` / `py_state`, `native_session`
+/ `native_state`. While Rust is stopped debugpy answers nothing (no
+disconnect), so the python session's requests get `FROZEN_WAIT` (3 s,
+`DapSession::set_request_timeout`) and a `NO_ANSWER` is the console's
+`python is paused while rust is stopped`; cleared on continue / detach.
+The app's link is never failed for it.
+
+**When it attaches.** `native_auto(i)` (from the python `Initialized`
+and `Process` arms): only an app with a `native_arg`, adapter debugpy,
+not declined, `[native] mode` not `off`, a pid known (Issei's
+`python_pid`, else debugpy's `process` event). `<leader> d m`
+(`debug_native_toggle`): an install in flight -> cancelled; attached /
+attaching -> off (`native_detach`, declined); else on (`explicit`, any
+debugpy app, a node app refused with a line). Outside a set: one line
+naming `kludge debug --set / --project` (a plain F5 session has no
+second slot). `native_want` runs `native::check` on a
+`kludge-native-check` thread (`DevToolsSecurity` and friends must not
+run on the session thread); `poll_native` (end of `poll_debug_set`)
+takes the verdict (`native_verdict`): `Ready` -> `native_attach`
+(`attach_config`, `DapManager::sibling`, its own trace); `WillInstall`
+(or `AskInstall` when explicit) -> `native_install` (one at a time:
+`DebugSetState::install`, lines into the console as `install: ...`, the
+end re-runs the check for every app waiting - **the permission again
+before the attach**); a failure / cancel -> KV `editor/native`
+`install_failed` (`native_remember_install`; `install_failed_in` reads
+it, `kludge debug --native-check` too) and `Failed`, never retried by
+itself (`<leader> d m` clears and retries). `Blocked` / `NotInstalled`
+/ `BadConfig` -> `Failed(line)`. Each line is said once per app
+(`native_say`: console + status), Python debugging untouched.
+
+**Breakpoints** (`native_route`): a native source
+(`native::is_native_source`) goes to the native session of the apps
+that own it - `native_owners`: an app whose `native_arg.crates` hold the
+file, else the app whose root holds it, else any app with a native
+session; python files keep `owners_of`. `front_breakpoint_paths` and
+`debug_set_bg_initialized` leave native sources out of debugpy's sets.
+A `BreakpointChanged` verified later says `rust: breakpoint f:N
+resolved`. **Symbols**: a `Module` event without symbols for one of the
+app's modules says `no_symbols_line` once (`said_symbols`).
+
+**Detach order.** `native_detach(i)` (a `disconnect`, never a kill;
+epoch bumped, events dropped, the python timeout cleared, the side
+back to Python) runs before every debugpy drop: `debug_set_drop_session`,
+`debug_set_fail`, `debug_set_ended`, `debug_set_toggle_front`'s off,
+`debug_set_restart_front`, `debug_set_app_ended`; `debug_set_close` /
+park run `native_detach_all`. When Rust is out (`native_out(i)`),
+`native_detach` also clears every buffer's exec line and drops a
+`stopped at line N` buffer status: the app runs on once lldb lets go
+(found by the real check: `<leader> d m` while stopped in Rust kept the
+stale line). **A project stop lets Rust go first**:
+`native_let_go()` (the live `EndGate`s of every native session, then
+`native_detach_all`) runs before Issei's SIGTERM in `debug_project_stop`,
+`debug_project_client_gone` (both through `project_stop_after_native`:
+no gate -> `stop()` at once; else `ProjectSession::stop_after = (now,
+gates)`, and `poll_debug_project` sends the one SIGTERM when every gate
+`is_ended()` or `NATIVE_LET_GO` (3 s) passed) and `debug_project_end`
+(the session's end: a 20 ms wait loop on the gates, capped at
+`NATIVE_LET_GO`, then the SIGTERM and `END_WAIT`). The gate is
+kludge-dap's: ended once lldb-dap has answered the `disconnect` (it
+resumes and detaches the process) and exited or been killed. Before,
+the SIGTERM could reach a process lldb still held stopped, and
+`lldb-dap` outlived the apps (the container run's leftover). Test:
+`stopping_while_rust_is_stopped_lets_rust_go_first_and_resumes`
+(including no `stopped at line` after S-F5). **The native adapter dying**
+(`Terminated` / `Exited` / disconnect / receiver gone on the native
+channel) ends only the native side: `rust debugger ended (lldb-dap went
+away) - python debugging carries on; <leader> d m attaches it again`.
+
+**Header and keys.** `native_header_tag(i)` -> `[attached + native]`
+(`native...` while checking / installing / attaching, `native off`
+after a failure), `[stopped: rust]` / `[stopped: python]`;
+`project_app_word` uses `native_stopped`. `<leader> d h`: the first
+press pauses Python (`dap_pause`); a second while the app still runs
+pauses Rust (`debug_native_pause`, `pause_asked`). `LEADER_TREE` /
+`EXPLORER_LEADER_TREE` `d m`, `help.rs` `DEBUG_SETS`. Tests
+(`debug_native_tests.rs`, a child of `debug_set_roots_tests`: Rust
+`DapFake`s for debugpy and the native adapter on 127.0.0.1 via
+`connect://`, a `TestHost` - devtools on / off with a counter, a
+stand-in `brew` script on a scratch path; nothing real is attached or
+installed): `a_native_app_gets_two_debuggers_and_a_rust_stop_says_rust`,
+`developer_mode_off_no_attach_and_python_intact`,
+`the_native_adapter_dying_keeps_the_app_and_python`,
+`leader_d_m_and_close_detach_rust_first`,
+`a_failed_install_is_said_remembered_and_not_retried`,
+`leader_d_m_cancels_an_install`,
+`after_an_install_the_permission_is_checked_before_the_attach`,
+`no_brew_says_what_to_run_and_spawns_nothing`,
+`a_plain_app_gets_no_rust_debugger`.
+
 ## The `?` Here section (`EditorTab::here`)
 
 `EditorTab::here` returns the focused state's `HelpTable` in the order

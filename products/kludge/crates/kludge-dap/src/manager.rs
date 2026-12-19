@@ -25,7 +25,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -112,6 +114,22 @@ pub enum DapEvent {
         adapter: String,
         install_program: String,
         install_args: Vec<String>,
+    },
+    /// 8.21: the `process` event - the debuggee's pid
+    /// (`systemProcessId`), when the adapter says it (debugpy does).
+    Process {
+        pid: Option<u32>,
+    },
+    /// 8.21: a `breakpoint` event - one breakpoint resolved (`verified`)
+    /// or not after the `setBreakpoints` answer (lldb-dap resolves a
+    /// pending one when its module loads).
+    BreakpointChanged(ResolvedBreakpoint),
+    /// 8.21: a `module` event (lldb-dap): `symbols` `Some(false)` when it
+    /// loaded without debug info.
+    Module {
+        name: String,
+        path: Option<String>,
+        symbols: Option<bool>,
     },
 }
 
@@ -311,15 +329,147 @@ pub struct StackFrame {
 pub struct DapSession {
     cmd_tx: mpsc::UnboundedSender<DapCommand>,
     rt: Handle,
+    /// 8.21: how long an answer is waited for, in ms (0: as long as the
+    /// session lives). Shared by every handle of one session. Set while
+    /// the program is frozen by another debugger (a native one holding
+    /// the process stopped): debugpy then answers nothing.
+    timeout_ms: Arc<AtomicU64>,
+    /// 8.21: the end gates of this session (shared by its handles and its
+    /// actor): see [`EndGate`].
+    gates: Arc<Gates>,
 }
 
+/// 8.21: one session's end, as another session of the same program
+/// waits on it. lldb-dap holding the process stopped must detach (and so
+/// resume it) before debugpy's `disconnect`, which a stopped process
+/// cannot read: the native session [`DapSession::signals_end`] a gate,
+/// the Python one [`DapSession::waits_for`] it, and an ending Python
+/// session waits (capped) until the native one is gone before it says
+/// goodbye. A gate nobody is ending holds nothing up.
+#[derive(Default)]
+pub struct EndGate {
+    /// 0 live, 1 ending, 2 ended.
+    state: std::sync::atomic::AtomicU8,
+    notify: tokio::sync::Notify,
+}
+
+impl EndGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn ending(&self) {
+        let _ = self
+            .state
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn ended(&self) {
+        self.state.store(2, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether the session it belongs to has ended.
+    pub fn is_ended(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == 2
+    }
+
+    /// While the other session is ending, until it ended or `cap`.
+    async fn wait(&self, cap: Duration) {
+        let _ = tokio::time::timeout(cap, async {
+            loop {
+                let woken = self.notify.notified();
+                if self.state.load(Ordering::SeqCst) != 1 {
+                    return;
+                }
+                woken.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// What the manager keeps of its last session: no strong handle.
+type SessionSlot = (
+    mpsc::WeakUnboundedSender<DapCommand>,
+    Arc<AtomicU64>,
+    Arc<Gates>,
+);
+
+/// The gates one session signals and waits for.
+#[derive(Default)]
+struct Gates {
+    signals: Mutex<Option<Arc<EndGate>>>,
+    waits: Mutex<Option<Arc<EndGate>>>,
+}
+
+impl Gates {
+    fn signals(&self) -> Option<Arc<EndGate>> {
+        self.signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn waits(&self) -> Option<Arc<EndGate>> {
+        self.waits.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// The error a request gets when its answer did not come in time
+/// ([`DapSession::set_request_timeout`]).
+pub const NO_ANSWER: &str = "dap: no answer in time (the program is frozen by the other debugger)";
+
 impl DapSession {
+    /// 8.21: answers waited for at most `t` (`None`: for as long as the
+    /// session lives, the default). The session is not ended by a late
+    /// answer: it is dropped, and a later request may still be answered.
+    pub fn set_request_timeout(&self, t: Option<Duration>) {
+        let ms = t.map_or(0, |t| t.as_millis().clamp(1, u64::MAX as u128) as u64);
+        self.timeout_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// 8.21: `gate` says when this session is ending (its `terminate`, or
+    /// its last handle dropped) and when it has ended.
+    pub fn signals_end(&self, gate: Arc<EndGate>) {
+        *self.gates.signals.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// 8.21: this session's goodbye waits (at most [`GOODBYE_WAIT`] plus a
+    /// second) while `gate`'s session is ending.
+    pub fn waits_for(&self, gate: Option<Arc<EndGate>>) {
+        *self.gates.waits.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    /// The answer to a request, on a channel the render loop polls; with a
+    /// timeout set, [`NO_ANSWER`] once it passed.
+    fn bridge<T: Send + 'static>(
+        &self,
+        result_rx: oneshot::Receiver<Result<T, String>>,
+    ) -> std_mpsc::Receiver<Result<T, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let ms = self.timeout_ms.load(Ordering::SeqCst);
+        self.rt.spawn(async move {
+            let result = if ms == 0 {
+                result_rx
+                    .await
+                    .unwrap_or_else(|_| Err("dap: dropped".into()))
+            } else {
+                match tokio::time::timeout(Duration::from_millis(ms), result_rx).await {
+                    Ok(r) => r.unwrap_or_else(|_| Err("dap: dropped".into())),
+                    Err(_) => Err(NO_ANSWER.into()),
+                }
+            };
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
     pub fn set_breakpoints(
         &self,
         file: PathBuf,
         breakpoints: Vec<BreakpointSpec>,
     ) -> std_mpsc::Receiver<Result<Vec<ResolvedBreakpoint>, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::SetBreakpoints {
             file,
@@ -328,24 +478,15 @@ impl DapSession {
         });
         // Bridge the async oneshot back to a sync channel the render
         // loop can poll without awaiting.
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     pub fn launch(&self, config: LaunchConfig) -> std_mpsc::Receiver<Result<(), String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self
             .cmd_tx
             .send(DapCommand::Launch { config, result_tx });
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     pub fn configuration_done(&self) {
@@ -367,26 +508,23 @@ impl DapSession {
         let _ = self.cmd_tx.send(DapCommand::StepOut { thread_id });
     }
     pub fn terminate(&self) {
+        // Ending from now: a session waiting on it holds its goodbye even
+        // if its own terminate reaches its actor first.
+        if let Some(g) = self.gates.signals() {
+            g.ending();
+        }
         let _ = self.cmd_tx.send(DapCommand::Terminate);
     }
 
     /// Request scopes for `frame_id`. Each scope's `variables_reference`
     /// can be passed to `variables` to fetch its contents.
-    pub fn scopes(
-        &self,
-        frame_id: i64,
-    ) -> std_mpsc::Receiver<Result<Vec<Scope>, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
+    pub fn scopes(&self, frame_id: i64) -> std_mpsc::Receiver<Result<Vec<Scope>, String>> {
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::Scopes {
             frame_id,
             result_tx,
         });
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     /// Request variables for a given reference (a scope or a
@@ -395,17 +533,12 @@ impl DapSession {
         &self,
         variables_reference: i64,
     ) -> std_mpsc::Receiver<Result<Vec<Variable>, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::Variables {
             variables_reference,
             result_tx,
         });
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     /// `setVariable`: `name` in the container `variables_reference` (a
@@ -417,7 +550,6 @@ impl DapSession {
         name: String,
         value: String,
     ) -> std_mpsc::Receiver<Result<Variable, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::SetVariable {
             variables_reference,
@@ -425,13 +557,7 @@ impl DapSession {
             value,
             result_tx,
         });
-        self.rt.spawn(async move {
-            let result = result_rx
-                .await
-                .unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     /// Set the active exception-breakpoint filters. Pass the
@@ -455,7 +581,6 @@ impl DapSession {
         frame_id: i64,
         context: String,
     ) -> std_mpsc::Receiver<Result<EvalResult, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::Evaluate {
             expression,
@@ -463,11 +588,7 @@ impl DapSession {
             context,
             result_tx,
         });
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     /// List every thread the adapter is currently tracking. Called
@@ -475,14 +596,9 @@ impl DapSession {
     /// thread switcher (and so step ops route to the right thread
     /// once the user picks one).
     pub fn threads(&self) -> std_mpsc::Receiver<Result<Vec<Thread>, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::Threads { result_tx });
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 
     /// Request the stack of `thread_id`. Used by the editor on every
@@ -492,17 +608,12 @@ impl DapSession {
         &self,
         thread_id: i64,
     ) -> std_mpsc::Receiver<Result<Vec<StackFrame>, String>> {
-        let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::StackTrace {
             thread_id,
             result_tx,
         });
-        self.rt.spawn(async move {
-            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
-            let _ = sync_tx.send(result);
-        });
-        sync_rx
+        self.bridge(result_rx)
     }
 }
 
@@ -518,7 +629,7 @@ pub struct DapManager {
     /// The last session started, without keeping it alive (8.15): the
     /// editor's handles are what hold a session open, so dropping them
     /// ends its actor and closes its connection.
-    session: Mutex<Option<mpsc::WeakUnboundedSender<DapCommand>>>,
+    session: Mutex<Option<SessionSlot>>,
 }
 
 impl DapManager {
@@ -572,10 +683,13 @@ impl DapManager {
 
     /// The last session started, while any handle to it is held.
     pub fn current(&self) -> Option<DapSession> {
-        let cmd_tx = self.session.lock().ok()?.as_ref()?.upgrade()?;
+        let slot = self.session.lock().ok()?;
+        let (weak, timeout_ms, gates) = slot.as_ref()?;
         Some(DapSession {
-            cmd_tx,
+            cmd_tx: weak.upgrade()?,
             rt: self.rt.clone(),
+            timeout_ms: timeout_ms.clone(),
+            gates: gates.clone(),
         })
     }
 
@@ -612,6 +726,8 @@ impl DapManager {
         let transport = adapter_transport(&launch.adapter);
         let trace = self.trace.clone();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DapCommand>();
+        let gates = Arc::new(Gates::default());
+        let gates_for_actor = gates.clone();
         let (event_tx_sync, event_rx_sync) = std_mpsc::channel::<DapEvent>();
 
         let rt = self.rt.clone();
@@ -646,6 +762,7 @@ impl DapManager {
                     cmd_rx,
                     event_tx_for_actor,
                     trace_for_actor,
+                    gates_for_actor,
                 )
                 .await;
                 return;
@@ -825,6 +942,7 @@ impl DapManager {
                 cmd_rx,
                 event_tx_for_actor,
                 trace_for_actor,
+                gates_for_actor,
             )
             .await;
         });
@@ -833,9 +951,15 @@ impl DapManager {
         let session = DapSession {
             cmd_tx,
             rt: self.rt.clone(),
+            timeout_ms: Arc::new(AtomicU64::new(0)),
+            gates,
         };
         if let Ok(mut slot) = self.session.lock() {
-            *slot = Some(session.cmd_tx.downgrade());
+            *slot = Some((
+                session.cmd_tx.downgrade(),
+                session.timeout_ms.clone(),
+                session.gates.clone(),
+            ));
         }
         Ok((session, event_rx_sync))
     }
@@ -1573,6 +1697,7 @@ async fn run_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<DapCommand>,
     event_tx: std_mpsc::Sender<DapEvent>,
     trace: crate::trace::DapTrace,
+    gates: Arc<Gates>,
 ) {
     let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(SessionId, Option<Message>)>();
     // Active session always lives at top-level. Parked sessions
@@ -1594,6 +1719,8 @@ async fn run_actor(
     // The editor dropped every handle without `terminate`: the
     // connection is still up and nobody said goodbye.
     let mut abandoned = false;
+    // `terminate()` sent `disconnect`.
+    let mut said_bye = false;
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ActorInternal>();
 
@@ -1625,6 +1752,9 @@ async fn run_actor(
         for reader in &readers {
             reader.abort();
         }
+        if let Some(g) = gates.signals() {
+            g.ended();
+        }
         return;
     }
     trace.log_debug("initialize sent, awaiting response via main loop");
@@ -1643,7 +1773,14 @@ async fn run_actor(
                     abandoned = true;
                     break;
                 };
+                // 8.21: a goodbye waits for the session it is gated on.
+                if matches!(cmd, DapCommand::Terminate)
+                    && let Some(g) = gates.waits()
+                {
+                    g.wait(GOODBYE_WAIT + Duration::from_secs(1)).await;
+                }
                 if !handle_command(cmd, &state, &mut io.writer, &event_tx, &trace, attach).await {
+                    said_bye = true;
                     break;
                 }
             }
@@ -1941,6 +2078,12 @@ async fn run_actor(
     // attach), then every writer shuts down and every reader stops.
     let bye = std::time::Duration::from_millis(500);
     if abandoned {
+        if let Some(g) = gates.signals() {
+            g.ending();
+        }
+        if let Some(g) = gates.waits() {
+            g.wait(GOODBYE_WAIT + Duration::from_secs(1)).await;
+        }
         trace.log_debug("session handle dropped; disconnecting");
         let args = serde_json::json!({ "terminateDebuggee": !attach });
         let _ = tokio::time::timeout(
@@ -1948,6 +2091,13 @@ async fn run_actor(
             send_request(&state, &mut io.writer, "disconnect", args, &trace),
         )
         .await;
+    }
+    // 8.21: wait (capped) for the `disconnect` answer before closing.
+    // lldb-dap detaches - and resumes a process it holds stopped - while
+    // handling it; killing it first could leave the program stopped
+    // under a debugger that is gone.
+    if abandoned || said_bye {
+        await_goodbye(&mut inbox_rx, active_session_id, GOODBYE_WAIT).await;
     }
     let _ = tokio::time::timeout(bye, tokio::io::AsyncWriteExt::shutdown(&mut io.writer)).await;
     for parked in parked_sessions.values_mut() {
@@ -1962,6 +2112,34 @@ async fn run_actor(
     if let Some(child) = io.child.as_mut() {
         let _ = child.kill().await;
     }
+    if let Some(g) = gates.signals() {
+        g.ended();
+    }
+}
+
+/// How long a session's end waits for the adapter's `disconnect` answer.
+const GOODBYE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Until the active connection answers `disconnect`, closes, or `wait`
+/// passes; whatever else arrives meanwhile is dropped.
+async fn await_goodbye(
+    inbox: &mut mpsc::UnboundedReceiver<(SessionId, Option<Message>)>,
+    active: SessionId,
+    wait: std::time::Duration,
+) {
+    let _ = tokio::time::timeout(wait, async {
+        while let Some((sid, msg)) = inbox.recv().await {
+            if sid != active {
+                continue;
+            }
+            match msg {
+                None => return,
+                Some(Message::Response { command, .. }) if command == "disconnect" => return,
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
 }
 
 /// Where a direct attach connects: a `debugpy` attach (no
@@ -1971,6 +2149,15 @@ async fn run_actor(
 /// a second adapter and passing it `connect` would wait for a server
 /// that never comes.
 fn direct_connect_addr(launch: &LaunchConfig) -> Option<String> {
+    // 8.21: an adapter already listening (`lldb-dap --connection
+    // listen://127.0.0.1:4711`), named `connect://<host>:<port>`.
+    if let Some(addr) = launch
+        .adapter_command
+        .as_deref()
+        .and_then(|c| c.strip_prefix("connect://"))
+    {
+        return Some(addr.to_string());
+    }
     if launch.request != LaunchRequest::Attach
         || launch.adapter != "debugpy"
         || launch.adapter_command.is_some()
@@ -2800,6 +2987,46 @@ async fn handle_incoming(
             }
             "continued" => {
                 let _ = event_tx.send(DapEvent::Continued);
+            }
+            // 8.21: the debuggee's pid (debugpy's `systemProcessId`): what
+            // a native debugger attaches to when Issei named none.
+            "process" => {
+                let pid = body
+                    .get("systemProcessId")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u32::try_from(p).ok())
+                    .filter(|p| *p > 0);
+                let _ = event_tx.send(DapEvent::Process { pid });
+            }
+            // 8.21: a breakpoint the adapter resolved (or unresolved)
+            // later - lldb-dap's pending one in a module not loaded yet.
+            "breakpoint" => {
+                let bp = body.get("breakpoint").unwrap_or(&Value::Null);
+                let file = bp
+                    .get("source")
+                    .and_then(|s| s.get("path"))
+                    .and_then(|p| p.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                let _ = event_tx.send(DapEvent::BreakpointChanged(ResolvedBreakpoint {
+                    file,
+                    line: bp.get("line").and_then(|l| l.as_u64()).unwrap_or(0) as u32,
+                    verified: bp
+                        .get("verified")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    message: bp.get("message").and_then(|m| m.as_str()).map(String::from),
+                }));
+            }
+            // 8.21: a module loaded (lldb-dap): whether it has symbols.
+            "module" => {
+                let m = body.get("module").unwrap_or(&Value::Null);
+                let text = |k: &str| m.get(k).and_then(|v| v.as_str()).map(String::from);
+                let _ = event_tx.send(DapEvent::Module {
+                    name: text("name").unwrap_or_default(),
+                    path: text("path"),
+                    symbols: crate::native::module_has_symbols(text("symbolStatus").as_deref()),
+                });
             }
             "output" => {
                 let category = body

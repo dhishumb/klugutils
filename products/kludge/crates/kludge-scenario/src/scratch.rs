@@ -133,6 +133,12 @@ impl Scratch {
             .run(&self.bin, args, None, Duration::from_secs(60))
     }
 
+    /// Another program (`bin <args>`) with this home's environment, no
+    /// terminal, in `<dir>/home`; killed after 60 s.
+    pub fn run(&self, bin: &Path, args: &[&str]) -> Output {
+        self.base.run(bin, args, None, Duration::from_secs(60))
+    }
+
     /// Start this home's server and wait until it answers; remembers its
     /// pid for the stop.
     pub fn start_server(&mut self) {

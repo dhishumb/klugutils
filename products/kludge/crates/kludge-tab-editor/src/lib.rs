@@ -46,6 +46,7 @@ mod dap_run;
 use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
 pub mod debug_launch;
+mod debug_native;
 mod debug_panel_bottom;
 mod debug_project;
 pub mod debug_set;
@@ -61,6 +62,7 @@ mod why;
 mod ws_list;
 pub use ws_list::OpenWorkspaces;
 use daily::{prep, same_line};
+pub use debug_native::install_failed_in as native_install_failed_in;
 pub use debug_set::DebugSetBoard;
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use lsp_ui::{PickItem, PickOutcome, Picker};
@@ -441,6 +443,9 @@ pub struct EditorTab {
     /// The open debug set (`kludge debug --set`): one workspace and one
     /// debugger per app (`debug_set.rs`).
     debug_set: Option<debug_set::DebugSetState>,
+    /// Tests: the machine the native (lldb-dap) checks read instead of
+    /// this one (`debug_native.rs`).
+    native_host: Option<debug_native::HostArc>,
     /// The server's note of each session's open set and the launcher's
     /// `--ended` notes (none in standalone mode and most tests).
     debug_board: Option<Arc<debug_set::DebugSetBoard>>,
@@ -963,6 +968,7 @@ impl EditorTab {
             use_trash: true,
             textwidth: config.editor.textwidth,
             debug_set: None,
+            native_host: None,
             debug_board: None,
             debug_board_published: None,
             project: None,
@@ -3017,6 +3023,9 @@ impl Tab for EditorTab {
                 // other stopped app.
                 KeyCode::Char('d') => self.debug_set_toggle_front(),
                 KeyCode::Char('g') => self.debug_set_go_stopped(),
+                // 8.21: the front app's rust (lldb-dap) debugger on / off;
+                // an install in flight cancelled.
+                KeyCode::Char('m') => self.debug_native_toggle(),
                 KeyCode::Char('n') => self.dap_step_over(),
                 KeyCode::Char('i') => self.dap_step_in(),
                 KeyCode::Char('o') => self.dap_step_out(),
@@ -3026,7 +3035,11 @@ impl Tab for EditorTab {
                 // cursor.
                 KeyCode::Char('e') => self.dap_eval_at_cursor(),
                 KeyCode::Char('a') => self.dap_watch_at_cursor(),
-                KeyCode::Char('h') => self.dap_pause(),
+                KeyCode::Char('h') => {
+                    if !self.debug_native_pause() {
+                        self.dap_pause();
+                    }
+                }
                 KeyCode::Char('r') => self.dap_restart(),
                 KeyCode::Char('u') => self.dap_run_to_cursor(),
                 // `kludge debug --project` from here: the projects and
@@ -3748,6 +3761,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("d z", "zoom pane (Output if none)"),
     ("d d", "debugger on / off (set)"),
     ("d g", "go to the other stop"),
+    ("d m", "rust debugger on / off"),
     ("r n", "rename symbol"),
     ("r r", "references"),
     ("r f", "format buffer"),
@@ -3805,6 +3819,7 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
     ("w l", "list workspaces"),
     ("d d", "debugger on / off (set)"),
     ("d g", "go to the other stop"),
+    ("d m", "rust debugger on / off"),
 ];
 
 /// Group names for the two-stage chords, keyed by the prefix path.
@@ -7619,6 +7634,11 @@ impl EditorTab {
                 stack,
             } => self.dap_exception_info(id, description, stack),
             DapEvent::Output { category, text } => self.dap_output_status(&category, &text),
+            // 8.21: a debug set reads these (the native debugger's pid,
+            // a pending breakpoint resolved, a module's symbols); the
+            // single session has nothing to do with them.
+            DapEvent::Process { .. } | DapEvent::BreakpointChanged(_) | DapEvent::Module { .. } => {
+            }
             DapEvent::BreakpointsUpdated(_) => {
                 // v1 doesn't surface adapter-resolved breakpoint
                 // metadata (whether each one verified, etc.). Polish
@@ -8112,7 +8132,7 @@ mod which_key_tests {
         "Space  t +test / notes  v visual block  w +workspace  z maximize active pane  Space +tab  ... 6/7  Right more  ? keys",
         "Space  Tab next pane  ... 7/7  Right more  ? keys",
     ];
-    const DEBUG_120: &str = "Space d  debug  a watch expression at cursor  b toggle breakpoint  c continue / launch  ... 1/6  Right more  F1 keys";
+    const DEBUG_120: &str = "Space d  debug  a watch expression at cursor  b toggle breakpoint  c continue / launch  ... 1/7  Right more  F1 keys";
 
     /// Every level the editor reports (the leader's, each group's, the
     /// sidebar's, the tab group, `z`, `g`) is one line at every width:

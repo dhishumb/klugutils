@@ -399,6 +399,85 @@ adapter's message. `Variable::evaluate_name` is the `variables`
 answer's `evaluateName` (empty is `None`) - what the editor's `a`
 watches.
 
+**A request may give up (8.21).** `DapSession::set_request_timeout(Some(d))`
+(a shared `Arc<AtomicU64>`, read by `bridge` for every request; the
+manager's own slot carries it too) answers a request with no reply in
+`d` with `Err(NO_ANSWER)` ("dap: no answer in time (the program is
+frozen by the other debugger)") - the session stays up. `None` waits
+for ever, as before. The editor sets 3 s on an app's debugpy while
+lldb-dap has the process stopped (debugpy gets requests and answers
+none - no disconnect - until the process runs again; seen in the
+container proof) and clears it on continue or detach. **More events**:
+`DapEvent::Process { pid }` (debugpy's `process` event:
+`systemProcessId`, the interpreter), `BreakpointChanged` (a `breakpoint`
+event: a pending `.rs` breakpoint verified once the extension loads)
+and `Module { name, path, symbols }` (`symbolStatus`). **`connect://host:port`**
+as any adapter's program connects to an adapter already listening
+(`direct_connect_addr`; `lldb-dap --connection listen://...`). Test:
+`direct_attach_tests::connect_scheme_native_events_and_a_request_timeout`.
+
+**`EndGate`** (8.21): two sessions of one program end in order. A
+process lldb-dap holds stopped cannot read debugpy's `disconnect`, so the
+native session `signals_end(gate)` and the Python one `waits_for(gate)`:
+the gate goes live -> ending (the native session's `terminate`, or its
+last handle dropped) -> ended (lldb-dap answered its `disconnect`, which
+resumes and detaches the process, and exited or was killed). An ending
+Python session waits for it (at most `GOODBYE_WAIT` + 1 s) before its
+own goodbye; a gate nobody is ending holds nothing up. `is_ended()` is
+public: the editor's project stop sends Issei's SIGTERM only once every
+native gate has ended (or after `NATIVE_LET_GO`, kludge-tab-editor).
+
+## Native: the Rust inside a Python app (`native.rs`, 8.21)
+
+Pure but for `NativeHost` (the machine: `RealHost` runs `/usr/bin` /
+`/usr/sbin` tools by full path, stdin null, and reads `/proc`; tests
+inject their own). `NativeConfig` is the `debug` document's `[native]`
+(`mode` auto|off, `install` auto|ask|off, `adapter`; serde defaults,
+commented in `DEFAULT_DEBUG_TOML`). `find_adapter`: the configured one
+(a path, a name on `PATH` or `connect://`; missing -> `Err` line) ->
+`lldb-dap` on `PATH` -> `xcrun -f lldb-dap` only when
+`developer_dir()` (`xcode-select -p`) is `Some` (without the CLT
+`/usr/bin/xcrun` offers them in a window) -> Homebrew `opt/lldb/bin`,
+`bin`, `opt/llvm/bin` under brew's own prefix, `/opt/homebrew`,
+`/usr/local`, `/home/linuxbrew/.linuxbrew`, `~/.linuxbrew` (the CLT /
+Xcode files `usr/bin/lldb-dap` are looked at before `xcrun`) ->
+`lldb-vscode` ->
+`lldb-dap-N` / `lldb-vscode-N` on `PATH`, highest first. **Homebrew's
+formula is `lldb`** (`BREW_FORMULA`): llvm 23's bottle no longer holds
+lldb-dap (keg-only `opt/lldb/bin` on macOS, linked on Linux); there is
+no lldb-dap crate. `permission(host, pid) -> Result<(), Blocked>`:
+macOS `DevToolsSecurity -status` (no answer is `DeveloperModeUnknown`,
+refused), groups `admin` / `_developer`, a protected interpreter
+(`/usr/bin`, `/bin`, `/sbin`, `/usr/sbin`, `/usr/libexec`, `/System`,
+`/Library/Developer/CommandLineTools`, Xcode's `Contents/Developer`); Linux `ptrace_scope` 0 (or no Yama), 1 / 2 only with `CAP_SYS_PTRACE`, 3
+never; any other OS `Unsupported`. Each
+`Blocked` has one `line()` naming the fix and a `word()` for JSON.
+`check(cfg, host, pid, failed) -> Verdict` - permission first, then the
+adapter, then `install_plan` (brew found -> `WillInstall` /
+`AskInstall` / remembered `InstallFailed`; none -> `NotInstalled` with
+the by-hand line). `InstallRun::start` runs `brew_install_argv`
+(`install lldb`, `HOMEBREW_NO_AUTO_UPDATE=1`,
+`HOMEBREW_NO_INSTALL_CLEANUP=1`, `NONINTERACTIVE=1`, stdin null,
+`process_group(0)`), streams lines (`InstallMsg::Line`) and ends with
+`Done(Result)`; `cancel` is SIGTERM to the group, then SIGKILL.
+`attach_config(name, adapter, pid, cwd)` is the `attach` `LaunchConfig`
+(`pid`; codelldb also `sourceLanguages = ["rust"]`). rustc's LLDB
+formatters go in lldb-dap's `initCommands` (CodeLLDB loads its own and
+gets none): `Host::rustc_sysroot(cwd)` runs `rustc --print sysroot` in
+the app's folder (so a `rust-toolchain.toml` picks the toolchain;
+`SYSROOT_WAIT` 5 s, stdin null, `RUSTUP_AUTO_INSTALL=0` so a missing
+toolchain downloads nothing; `None` when rustc is absent or fails -
+nothing added, nothing said), then `rust_formatter_commands`: `command script import
+"<sysroot>/lib/rustlib/etc/lldb_lookup.py"` and `command source -s 0
+".../lldb_commands"` when both files are there, the way `rust-lldb`
+does. Proven in the container (lldb 23, rustc 1.100): a `String` local
+reads `"tick-3"`, a `Vec<i64>` its items; lldb still logs `no plugin
+for the language rust`, which changes nothing. `is_native_source` (`.rs .c .cc .cpp .cxx .h .hh
+.hpp .m .mm`), `no_symbols_line`, `module_has_symbols`. Tests:
+`native_tests.rs` (17: the order, no xcrun without a developer dir, the
+brew prefixes, each `Blocked`, the verdicts, the install's argv / env, a
+stand-in brew streaming / failing / cancelled - its group killed).
+
 ## Run without the debugger (`run.rs`)
 
 The editor's picker `r` (VS Code's "Run Without Debugging").

@@ -123,6 +123,29 @@ pub struct DebugAppArg {
     /// when `None`, so the target reads as an 8.14 one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// 8.21: Issei's `debug_ready` `native` - the app imports a native
+    /// (pyo3 / maturin) extension. Not remembered with the set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeArg>,
+}
+
+/// Issei 7.4's `debug_ready` `native` object, as a set keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeArg {
+    /// The Python interpreter's pid (not uv's wrapper); `None`: debugpy's
+    /// `process` event says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_pid: Option<u32>,
+    /// The crates' folders (absolute): a `.rs` breakpoint under one goes
+    /// to this app's native debugger.
+    #[serde(default)]
+    pub crates: Vec<String>,
+    /// The built extension files (`.so` / `.dylib` / `.pyd`).
+    #[serde(default)]
+    pub modules: Vec<String>,
+    /// `yes` / `no` / `unknown`: built with debug symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<String>,
 }
 
 /// What `kludge debug --set` hands the editor (the JSON after
@@ -253,7 +276,7 @@ pub(crate) struct DapSlot {
 }
 
 impl DapSlot {
-    fn with(dap: Option<Arc<DapManager>>) -> Self {
+    pub(crate) fn with(dap: Option<Arc<DapManager>>) -> Self {
         Self {
             dap,
             session: None,
@@ -300,6 +323,37 @@ pub(crate) struct AppDbg {
     epoch: u64,
     /// A background stop without a location: its stack request.
     stop_rx: Option<std_mpsc::Receiver<Result<Vec<kludge_dap::StackFrame>, String>>>,
+    /// 8.21: the native (lldb-dap) debugger beside debugpy
+    /// (`debug_native.rs`); `None` until one is asked for.
+    pub(crate) native: Option<Box<crate::debug_native::NativeDbg>>,
+    /// Issei's `native` for it (auto-attach, crates, modules, symbols).
+    pub(crate) native_arg: Option<NativeArg>,
+    /// The Python pid debugpy's `process` event gave.
+    pub(crate) py_pid: Option<u32>,
+    /// `<leader> d m` turned the native side off: no auto-attach again.
+    pub(crate) native_declined: bool,
+    /// The last native line said (said once).
+    pub(crate) native_said: Option<String>,
+}
+
+impl AppDbg {
+    /// A new app's debugger state: `slot` its manager, nothing attached.
+    pub(crate) fn fresh(cfg: DebugApp, link: Link, slot: DapSlot) -> Self {
+        Self {
+            cfg,
+            slot,
+            events: None,
+            link,
+            delay: REATTACH_EVERY,
+            epoch: 0,
+            stop_rx: None,
+            native: None,
+            native_arg: None,
+            py_pid: None,
+            native_declined: false,
+            native_said: None,
+        }
+    }
 }
 
 impl AppDbg {
@@ -322,13 +376,18 @@ impl AppDbg {
 
     /// The header's label: `1 api [attached]`, `1 api [ended: address
     /// already in use]` (the reason cut to [`HEADER_REASON`] columns).
-    pub(crate) fn label(&self, n: usize, state: &DapState) -> String {
-        let word = self.word(state);
+    /// [`Self::label`] with the native side's tag after the word (8.21):
+    /// `1 api [attached + native]`, `1 api [stopped: rust]`.
+    pub(crate) fn label_with(&self, n: usize, state: &DapState, tag: &str) -> String {
+        let word = match tag {
+            ": rust" => "stopped",
+            _ => self.word(state),
+        };
         match &self.link {
             Link::Ended(Some(r)) if self.cfg.enabled => {
                 format!("{n} {} [{word}: {}]", self.cfg.app, clip(r, HEADER_REASON))
             }
-            _ => format!("{n} {} [{word}]", self.cfg.app),
+            _ => format!("{n} {} [{word}{tag}]", self.cfg.app),
         }
     }
 
@@ -792,6 +851,12 @@ pub(crate) struct DebugSetState {
     /// comes from Issei's events, so an attach does not ask debugpy for
     /// it (`redirectOutput` would show every line twice).
     pub(crate) launched: bool,
+    /// 8.21: which debugger of the front app is in the editor's fields.
+    pub(crate) side: crate::debug_native::Side,
+    /// `brew install llvm` running for app N's native debugger.
+    pub(crate) install: Option<(usize, kludge_dap::native::InstallRun)>,
+    /// `<leader> d h` paused Python once; the next press pauses rust.
+    pub(crate) pause_asked: bool,
 }
 
 /// An app's event, tagged with the session it came from.
@@ -799,7 +864,7 @@ type Tagged = (usize, u64, DapEvent);
 
 impl EditorTab {
     /// Swap the editor's debugger fields with `slot`'s.
-    fn swap_dap_slot(&mut self, slot: &mut DapSlot) {
+    pub(crate) fn swap_dap_slot(&mut self, slot: &mut DapSlot) {
         std::mem::swap(&mut self.dap, &mut slot.dap);
         std::mem::swap(&mut self.dap_session, &mut slot.session);
         std::mem::swap(&mut self.dap_state, &mut slot.state);
@@ -867,18 +932,21 @@ impl EditorTab {
             name: open.name.clone(),
             apps: apps
                 .into_iter()
-                .map(|cfg| AppDbg {
-                    link: if cfg.enabled {
+                .map(|cfg| {
+                    let link = if cfg.enabled {
                         Link::Waiting { at: now }
                     } else {
                         Link::Off
-                    },
-                    cfg,
-                    slot: DapSlot::with(Some(Arc::new(base.sibling()))),
-                    events: None,
-                    delay: REATTACH_EVERY,
-                    epoch: 0,
-                    stop_rx: None,
+                    };
+                    let native_arg = open
+                        .apps
+                        .iter()
+                        .find(|a| a.app == cfg.app)
+                        .and_then(|a| a.native.clone());
+                    let mut app =
+                        AppDbg::fresh(cfg, link, DapSlot::with(Some(Arc::new(base.sibling()))));
+                    app.native_arg = native_arg;
+                    app
                 })
                 .collect(),
             front,
@@ -888,6 +956,9 @@ impl EditorTab {
             clock: None,
             parked: false,
             launched,
+            side: crate::debug_native::Side::Python,
+            install: None,
+            pause_asked: false,
         };
         self.swap_dap_slot(&mut set.normal);
         self.swap_dap_slot(&mut set.apps[front].slot);
@@ -1000,6 +1071,9 @@ impl EditorTab {
     /// End the open set: every app's debugger disconnected (the apps keep
     /// running), the editor's own debugger back.
     pub(crate) fn debug_set_close(&mut self) {
+        // Every native debugger first (8.21): lldb lets the process go
+        // before debugpy's disconnect.
+        self.native_detach_all();
         self.checkpoint();
         let Some(mut set) = self.debug_set.take() else {
             return;
@@ -1119,6 +1193,10 @@ impl EditorTab {
         app.epoch += 1;
         match dap.start(launch.clone()) {
             Ok((session, events)) => {
+                // 8.21: its goodbye waits for a native side still ending.
+                if let Some(g) = app.native.as_ref().and_then(|n| n.gate.clone()) {
+                    session.waits_for(Some(g));
+                }
                 app.events = Some(events);
                 app.link = Link::Attaching;
                 if front {
@@ -1232,6 +1310,7 @@ impl EditorTab {
             self.debug_set_attach(i);
             changed = true;
         }
+        changed |= self.poll_native();
         changed
     }
 
@@ -1240,8 +1319,24 @@ impl EditorTab {
         let Some(set) = self.debug_set.as_ref() else {
             return;
         };
-        let front = i == set.front;
+        // 8.21: the front app's native side is out (rust stopped) and
+        // Python wants the panel: Python's side back first.
+        if i == set.front
+            && set.side == crate::debug_native::Side::Native
+            && matches!(ev, DapEvent::Stopped { .. } | DapEvent::Initialized)
+        {
+            self.debug_set_side(crate::debug_native::Side::Python);
+        }
+        let front = self.py_out(i);
         match ev {
+            // 8.21: debugpy's `process` event: the Python pid, which a
+            // native debugger attaches to when Issei gave none.
+            DapEvent::Process { pid } => {
+                if let Some(app) = self.debug_set.as_mut().and_then(|s| s.apps.get_mut(i)) {
+                    app.py_pid = pid.or(app.py_pid);
+                }
+                self.native_auto(i);
+            }
             DapEvent::Terminated | DapEvent::Exited(_) | DapEvent::Disconnected => {
                 self.debug_set_ended(i)
             }
@@ -1270,6 +1365,7 @@ impl EditorTab {
                 } else {
                     self.debug_set_bg_initialized(i);
                 }
+                self.native_auto(i);
             }
             DapEvent::Stopped {
                 reason,
@@ -1356,6 +1452,7 @@ impl EditorTab {
     /// the program runs on), `failed` - no retry; `<leader> d d` twice
     /// tries again.
     fn debug_set_fail(&mut self, i: usize, why: String) {
+        self.native_detach(i);
         let Some(set) = self.debug_set.as_ref() else {
             return;
         };
@@ -1392,6 +1489,7 @@ impl EditorTab {
         let paths: Vec<PathBuf> = self
             .breakpoints
             .keys()
+            .filter(|p| !kludge_dap::native::is_native_source(p))
             .filter(|p| owners_of(roots.iter().copied(), p).contains(&i))
             .cloned()
             .collect();
@@ -1408,6 +1506,15 @@ impl EditorTab {
     /// App `i`'s session ended (the app restarted, or never answered): the
     /// session dropped, then `waiting` (enabled) or `off`.
     fn debug_set_ended(&mut self, i: usize) {
+        // Python's end takes the native side with it, detached first.
+        if self.debug_set.as_ref().is_some_and(|s| {
+            matches!(
+                s.apps.get(i).map(|a| &a.link),
+                Some(Link::Attached | Link::Attaching)
+            )
+        }) {
+            self.native_detach(i);
+        }
         let now = self.debug_now();
         let Some(set) = self.debug_set.as_mut() else {
             return;
@@ -1530,6 +1637,8 @@ impl EditorTab {
         if i == set.front {
             return true;
         }
+        // The front app's Python side back in the editor's fields first.
+        self.debug_set_side(crate::debug_native::Side::Python);
         let scratch = self
             .buffers
             .iter()
@@ -1570,7 +1679,7 @@ impl EditorTab {
 
     /// The new front app is stopped: the panel open on its stack, the
     /// stopped line shown.
-    fn debug_set_replay_stop(&mut self) {
+    pub(crate) fn debug_set_replay_stop(&mut self) {
         let DapState::Stopped {
             thread_id,
             file,
@@ -1617,6 +1726,12 @@ impl EditorTab {
             return;
         };
         let i = set.front;
+        if set.apps[i].cfg.enabled {
+            self.native_detach(i);
+        }
+        let Some(set) = self.debug_set.as_mut() else {
+            return;
+        };
         let app = &mut set.apps[i];
         let name = app.cfg.app.clone();
         if app.cfg.enabled {
@@ -1656,6 +1771,9 @@ impl EditorTab {
     /// `<leader> d r` / `S-F5` in a set: the front app's session ended
     /// now and attached again (`restart`), or turned off (`stop`).
     pub(crate) fn debug_set_restart_front(&mut self) {
+        if let Some(i) = self.debug_set.as_ref().map(|s| s.front) {
+            self.native_detach(i);
+        }
         let Some(set) = self.debug_set.as_mut() else {
             return;
         };
@@ -1713,6 +1831,11 @@ impl EditorTab {
         path: &Path,
     ) -> Option<Result<Vec<(DapSession, bool)>, String>> {
         let set = self.debug_set.as_ref()?;
+        // 8.21: a Rust / C file's breakpoints go to the native debuggers,
+        // never to debugpy (which would answer "unverified" for ever).
+        if kludge_dap::native::is_native_source(path) {
+            return Some(Ok(self.native_route(path)));
+        }
         let owners = owners_of(set.apps.iter().map(|a| a.cfg.root.as_str()), path);
         if owners.is_empty() {
             return Some(Err(set.name.clone()));
@@ -1721,12 +1844,8 @@ impl EditorTab {
             .into_iter()
             .filter_map(|i| {
                 let front = i == set.front;
-                let session = if front {
-                    self.dap_session.clone()
-                } else {
-                    set.apps[i].slot.session.clone()
-                };
-                session.map(|s| (s, front))
+                let session = self.py_session(i);
+                session.map(|s| (s, front && set.side == crate::debug_native::Side::Python))
             })
             .collect()))
     }
@@ -1741,6 +1860,7 @@ impl EditorTab {
         let roots: Vec<&str> = set.apps.iter().map(|a| a.cfg.root.as_str()).collect();
         self.breakpoints
             .keys()
+            .filter(|p| !kludge_dap::native::is_native_source(p))
             .filter(|p| owners_of(roots.iter().copied(), p).contains(&set.front))
             .cloned()
             .collect()
@@ -1754,6 +1874,13 @@ impl EditorTab {
     /// d` twice or `<leader> d r` attaches again (a new launch).
     pub(crate) fn debug_set_app_ended(&mut self, note: EndedNote) {
         let reason = note.reason.as_deref().and_then(clean_reason);
+        if let Some(i) = self
+            .debug_set
+            .as_ref()
+            .and_then(|s| s.apps.iter().position(|a| a.cfg.app == note.app))
+        {
+            self.native_detach(i);
+        }
         let Some(set) = self.debug_set.as_mut() else {
             return;
         };
@@ -1815,6 +1942,8 @@ impl EditorTab {
     /// fields for the front app, its slot otherwise), disconnected, its
     /// queued events dropped; the front's panel cleared.
     fn debug_set_drop_session(&mut self, i: usize) {
+        // The native debugger first (8.21), never after debugpy.
+        self.native_detach(i);
         let Some(set) = self.debug_set.as_mut() else {
             return;
         };
@@ -1923,6 +2052,9 @@ impl EditorTab {
                 app.cfg.entry = arg.entry.clone();
                 show_front |= front;
             }
+            if arg.native.is_some() {
+                app.native_arg = arg.native.clone();
+            }
             app.cfg.root = arg.root;
             app.cfg.port = arg.port;
             app.cfg.adapter = arg.adapter;
@@ -1975,8 +2107,8 @@ impl EditorTab {
         let Some(set) = self.debug_set.as_mut() else {
             return;
         };
-        set.apps.push(AppDbg {
-            cfg: DebugApp {
+        let mut app = AppDbg::fresh(
+            DebugApp {
                 app: arg.app,
                 root: arg.root,
                 port: arg.port,
@@ -1984,13 +2116,11 @@ impl EditorTab {
                 enabled: true,
                 entry: arg.entry,
             },
-            slot: DapSlot::with(Some(Arc::new(base.sibling()))),
-            events: None,
-            link: Link::Waiting { at: now },
-            delay: REATTACH_EVERY,
-            epoch: 0,
-            stop_rx: None,
-        });
+            Link::Waiting { at: now },
+            DapSlot::with(Some(Arc::new(base.sibling()))),
+        );
+        app.native_arg = arg.native;
+        set.apps.push(app);
         let i = set.apps.len() - 1;
         self.queue_index_for(&root);
         self.debug_set_attach(i);
@@ -2106,13 +2236,13 @@ impl EditorTab {
             if i > 0 {
                 spans.push(Span::raw("  "));
             }
-            let state = if i == set.front {
-                &self.dap_state
+            let state = self.py_state(i);
+            let word = if self.native_stopped(i) {
+                "stopped"
             } else {
-                &app.slot.state
+                app.word(&state)
             };
-            let word = app.word(state);
-            let label = app.label(i + 1, state);
+            let label = app.label_with(i + 1, &state, &self.native_header_tag(i));
             let style = if i == set.front {
                 Style::default()
                     .fg(Color::Black)
@@ -2141,21 +2271,19 @@ impl EditorTab {
         }
         let Some(base) = self.dap.clone() else { return };
         let cwd = self.ctx.cwd_buf().display().to_string();
-        let app = |name: &str, enabled: bool| AppDbg {
-            cfg: DebugApp {
-                app: name.into(),
-                root: format!("{cwd}/{name}"),
-                port: 5678,
-                adapter: AppAdapter::Debugpy,
-                enabled,
-                entry: None,
-            },
-            slot: DapSlot::with(Some(Arc::new(base.sibling()))),
-            events: None,
-            link: Link::Attached,
-            delay: REATTACH_EVERY,
-            epoch: 0,
-            stop_rx: None,
+        let app = |name: &str, enabled: bool| {
+            AppDbg::fresh(
+                DebugApp {
+                    app: name.into(),
+                    root: format!("{cwd}/{name}"),
+                    port: 5678,
+                    adapter: AppAdapter::Debugpy,
+                    enabled,
+                    entry: None,
+                },
+                Link::Attached,
+                DapSlot::with(Some(Arc::new(base.sibling()))),
+            )
         };
         let mut web = app("web", true);
         web.slot.state = DapState::Stopped {
@@ -2175,6 +2303,9 @@ impl EditorTab {
             clock: None,
             parked: false,
             launched: false,
+            side: crate::debug_native::Side::Python,
+            install: None,
+            pause_asked: false,
         };
         set.apps[2].link = Link::Off;
         self.debug_set = Some(set);
@@ -2215,6 +2346,7 @@ mod tests {
             port,
             adapter: AppAdapter::Debugpy,
             entry: None,
+            native: None,
         }
     }
 

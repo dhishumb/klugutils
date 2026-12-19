@@ -30,21 +30,20 @@ use kludge_tab_editor::debug_set::{AppAdapter, DebugAppArg, DebugSetOpen};
 use serde::Serialize;
 
 /// `kludge debug --set`'s usage, named in its errors.
-pub(crate) const SET_USAGE: &str =
-    "kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]...";
+pub(crate) const SET_USAGE: &str = "kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]... [--native <app>[=<crate dir>]]...";
 
 /// `kludge debug --set ... --ended`'s usage (8.15), named in its errors.
 pub(crate) const ENDED_USAGE: &str =
     "kludge debug --set <name> --ended <app> [--reason <text> | --reason -]";
 
 /// `kludge debug --set ... --relaunch`'s usage (8.15).
-pub(crate) const RELAUNCH_USAGE: &str = "kludge debug --set <name> --relaunch --app <app>=<root>:<port>:<adapter>... [--entry <app>=<file>]...";
+pub(crate) const RELAUNCH_USAGE: &str = "kludge debug --set <name> --relaunch --app <app>=<root>:<port>:<adapter>... [--entry <app>=<file>]... [--native <app>[=<crate dir>]]...";
 
 /// `kludge debug --set ... --close`'s usage (8.15).
 pub(crate) const CLOSE_USAGE: &str = "kludge debug --set <name> --close";
 
 /// `kludge debug --set ... --join`'s usage (8.15).
-pub(crate) const JOIN_USAGE: &str = "kludge debug --set <name> --join [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]...";
+pub(crate) const JOIN_USAGE: &str = "kludge debug --set <name> --join [--app <app>=<root>:<port>:<adapter>]... [--entry <app>=<file>]... [--native <app>[=<crate dir>]]...";
 
 /// `kludge debug --project` / `--profile`'s usage (8.19).
 pub(crate) const PROJECT_USAGE: &str = "kludge debug (--project <slug> [--apps a,b] | --profile <name>) [--env <env>] [--debug-apps a,b] [--env-policy <policy>]";
@@ -52,6 +51,9 @@ pub(crate) const PROJECT_USAGE: &str = "kludge debug (--project <slug> [--apps a
 /// `kludge debug --project ... --stop`'s usage (8.19.1).
 pub(crate) const PROJECT_STOP_USAGE: &str =
     "kludge debug (--project <slug> | --profile <name>) [--env <env>] --stop";
+
+/// `kludge debug --native-check`'s usage (8.21).
+pub(crate) const NATIVE_CHECK_USAGE: &str = "kludge debug --native-check [--json]";
 
 /// The most of stdin `--reason -` reads; the reason itself is cut to
 /// `debug_set::REASON_MAX` after.
@@ -63,6 +65,13 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         None | Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
+        }
+        Some("--native-check") => {
+            let out = match parse_native_check(&args[1..]) {
+                Ok(json) => native_check_here(json),
+                Err(why) => crate::cli_out::Out::usage_error(NATIVE_CHECK_USAGE, why),
+            };
+            crate::cli_out::exit(out.emit())
         }
         Some(a) if is_set_flag(a) => run_set(args),
         Some(a) if is_project_flag(a) => run_project(args),
@@ -131,7 +140,14 @@ fn print_help() {
          \x20                           issei, then wait for its down (apps stopped, .env files\n\
          \x20                           restored). Exit 0 stopped, 1 nothing running for it (or\n\
          \x20                           no server, or not down in 30 s), 2 usage, 3 the running\n\
-         \x20                           server is another version. Never starts a server."
+         \x20                           server is another version. Never starts a server.\n\
+         kludge debug --native-check [--json]\n\
+         \x20                           Can the Rust (pyo3 / maturin) side of a Python app be\n\
+         \x20                           debugged here: lldb-dap found (or how it gets installed),\n\
+         \x20                           macOS developer mode / Linux ptrace_scope allowing the\n\
+         \x20                           attach. One line; --json {{ready, state, adapter, from,\n\
+         \x20                           line, install, blocked}}. Exit 0 ready, 1 not, 2 usage.\n\
+         \x20                           Reads only: installs, attaches and asks nothing."
     );
 }
 
@@ -367,6 +383,7 @@ fn is_set_flag(a: &str) -> bool {
         "--set",
         "--app",
         "--entry",
+        "--native",
         "--ended",
         "--reason",
         "--relaunch",
@@ -427,6 +444,7 @@ pub(crate) fn parse_set(
     let mut name: Option<String> = None;
     let mut specs: Vec<String> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
+    let mut natives: Vec<String> = Vec::new();
     let mut ended: Option<String> = None;
     let mut reason: Option<String> = None;
     let mut relaunch = false;
@@ -452,6 +470,10 @@ pub(crate) fn parse_set(
             })?),
             "--entry" => entries
                 .push(value().ok_or_else(|| format!("--entry needs <app>=<file> - {SET_USAGE}"))?),
+            "--native" => natives.push(
+                value()
+                    .ok_or_else(|| format!("--native needs <app>[=<crate dir>] - {SET_USAGE}"))?,
+            ),
             "--ended" => {
                 let v = value().ok_or_else(|| format!("--ended needs an app - {ENDED_USAGE}"))?;
                 if ended.is_some() {
@@ -513,9 +535,9 @@ pub(crate) fn parse_set(
         ));
     }
     if close {
-        if !specs.is_empty() || !entries.is_empty() || reason.is_some() {
+        if !specs.is_empty() || !entries.is_empty() || !natives.is_empty() || reason.is_some() {
             return Err(format!(
-                "--close takes no --app, --entry or --reason - {CLOSE_USAGE}"
+                "--close takes no --app, --entry, --native or --reason - {CLOSE_USAGE}"
             ));
         }
         return Ok(SetCmd::Close { set: name });
@@ -524,8 +546,10 @@ pub(crate) fn parse_set(
         return Err(format!("--relaunch needs an --app - {RELAUNCH_USAGE}"));
     }
     if let Some(app) = ended {
-        if !specs.is_empty() || !entries.is_empty() {
-            return Err(format!("--ended takes no --app or --entry - {ENDED_USAGE}"));
+        if !specs.is_empty() || !entries.is_empty() || !natives.is_empty() {
+            return Err(format!(
+                "--ended takes no --app, --entry or --native - {ENDED_USAGE}"
+            ));
         }
         let app = app_name(&app)?;
         let reason = match reason.as_deref() {
@@ -569,6 +593,38 @@ pub(crate) fn parse_set(
             return Err(format!("--entry for `{app}` given twice"));
         }
         target.entry = Some(entry_path(&target.root, file));
+    }
+    // 8.21: `--native <app>[=<crate dir>]` - the app's Rust extension is
+    // debugged too (lldb-dap beside debugpy), as Issei 7.4's
+    // `debug_ready` `native` says it for `--project`; a crate dir routes
+    // its `.rs` breakpoints (none: the app's root does).
+    for spec in &natives {
+        let (app, dir) = match spec.split_once('=') {
+            Some((a, d)) => (a, Some(d.trim())),
+            None => (spec.as_str(), None),
+        };
+        let app = app_name(app)?;
+        let Some(target) = apps.iter_mut().find(|a| a.app == app) else {
+            return Err(format!(
+                "--native for `{app}`, which no --app names - {usage}"
+            ));
+        };
+        if target.adapter != AppAdapter::Debugpy {
+            return Err(format!(
+                "--native for `{app}`: only a debugpy app has a Rust side"
+            ));
+        }
+        let native = target.native.get_or_insert_with(Default::default);
+        match dir {
+            Some("") => return Err(format!("--native `{spec}`: no crate dir")),
+            Some(d) => {
+                let d = entry_path(&target.root, d);
+                if !native.crates.contains(&d) {
+                    native.crates.push(d);
+                }
+            }
+            None => {}
+        }
     }
     let args = SetArgs { name, apps };
     Ok(if relaunch {
@@ -648,6 +704,7 @@ pub(crate) fn parse_app(
         port,
         adapter,
         entry: None,
+        native: None,
     })
 }
 
@@ -666,6 +723,113 @@ fn remembered_sets() -> color_eyre::Result<Vec<String>> {
     let store = kludge_storage::SqliteStore::open_read_only(&path)
         .map_err(|e| eyre!("debug: the store: {e}"))?;
     Ok(kludge_tab_editor::debug_set::set_names(&store))
+}
+
+/// `--native-check`'s flags: `--json` alone (pure). `Ok(json)`.
+pub(crate) fn parse_native_check(args: &[String]) -> Result<bool, String> {
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" if !json => json = true,
+            "--json" => return Err("kludge: debug: --json given twice".into()),
+            other => {
+                return Err(format!(
+                    "kludge: debug: --native-check takes --json only, not `{other}`"
+                ));
+            }
+        }
+    }
+    Ok(json)
+}
+
+/// `kludge debug --native-check`'s answer over a machine (pure but for
+/// `host`'s look at it): can a Python app's Rust extension be debugged
+/// here? stdout the verdict's line (`--json`: `{ready, state, adapter,
+/// from, line, install, blocked}`); exit 0 ready, 1 not. Nothing is
+/// installed, attached or asked: the checks read only.
+pub(crate) fn native_check_out(
+    cfg: &kludge_dap::native::NativeConfig,
+    host: &dyn kludge_dap::native::NativeHost,
+    failed: Option<&str>,
+    json: bool,
+) -> crate::cli_out::Out {
+    use kludge_dap::native::{NativeMode, Verdict, check};
+    let v = if cfg.mode == NativeMode::Off {
+        Verdict::Off
+    } else {
+        check(cfg, host, None, failed)
+    };
+    let (adapter, from) = match &v {
+        Verdict::Ready(a) => (Some(a.program.clone()), Some(a.from)),
+        _ => (None, None),
+    };
+    let blocked = match &v {
+        Verdict::Blocked(b) => Some(b.word()),
+        _ => None,
+    };
+    let line = v.line();
+    let value = serde_json::json!({
+        "ready": v.ready(),
+        "state": v.state(),
+        "adapter": adapter,
+        "from": from,
+        "line": line,
+        "install": v.install(),
+        "blocked": blocked,
+    });
+    let mut out = crate::cli_out::Out::data(json, value, format!("{line}\n"));
+    out.failed = !v.ready();
+    out
+}
+
+/// `--native-check` on this machine: the debug document's `[native]` and
+/// a remembered failed install from the store (read-only; no store, or
+/// one this process cannot open: the defaults, said on stderr), the
+/// checks over this shell's `PATH`.
+fn native_check_here(json: bool) -> crate::cli_out::Out {
+    use std::sync::Arc;
+    let mut notes = Vec::new();
+    let ov = crate::config_hub::Overrides::from_env();
+    let db = kludge_storage::default_db_path();
+    let store = if db.is_file() {
+        match kludge_storage::SqliteStore::open_read_only(&db) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                notes.push(format!(
+                    "kludge: debug: the store: {e} - the default [native] settings"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // No store: an empty one in memory, so `$KLUDGE_DEBUG_CONFIG` still counts.
+    let store = match store {
+        Some(s) => Some(s),
+        None => kludge_storage::SqliteStore::open_in_memory()
+            .ok()
+            .map(Arc::new),
+    };
+    let (cfg, failed) = match &store {
+        Some(s) => {
+            let snap =
+                crate::config_hub::load_snapshot(&kludge_storage::ConfigStore::new(s.clone()), &ov);
+            if let Some(w) = &snap.warnings.debug {
+                notes.extend(w.lines().map(|l| format!("kludge: debug config: {l}")));
+            }
+            (
+                snap.debug.native,
+                kludge_tab_editor::native_install_failed_in(s.as_ref()),
+            )
+        }
+        None => (kludge_dap::native::NativeConfig::default(), None),
+    };
+    let host = kludge_dap::native::RealHost::for_env(&[]);
+    let mut out = native_check_out(&cfg, &host, failed.as_deref(), json);
+    notes.append(&mut out.notes);
+    out.notes = notes;
+    out
 }
 
 /// The `debug-set:` target the editor opens.
@@ -1141,6 +1305,60 @@ mod tests {
         assert_eq!(late.apps[0].entry.as_deref(), Some("/c/r/api/a.py"));
     }
 
+    /// `--native` (8.21) gives a debugpy app its Rust side: with no crate
+    /// dir the app's root routes the `.rs` breakpoints, each `=<dir>` is a
+    /// crate (relative under the app's root, once each); the target
+    /// carries the `native` object the editor attaches from, an argv
+    /// without it none. A node app, an app no `--app` names, an empty dir
+    /// and `--native` with `--close` / `--ended` are one line, exit 2.
+    #[test]
+    fn native_gives_a_debugpy_app_its_rust_side() {
+        let plain = parse(&["--set", "demo", "--app", "api=/r/api:5678:debugpy"]).unwrap();
+        assert_eq!(plain.apps[0].native, None);
+        assert!(!set_target(&plain).contains("native"));
+        let bare = parse(&[
+            "--set",
+            "demo",
+            "--app",
+            "api=/r/api:5678:debugpy",
+            "--native",
+            "api",
+        ])
+        .unwrap();
+        let n = bare.apps[0].native.as_ref().expect("native");
+        assert!(n.crates.is_empty() && n.python_pid.is_none());
+        let set = parse(&[
+            "--set",
+            "demo",
+            "--native=api=/abs/ext",
+            "--app",
+            "api=/r/api:5678:debugpy",
+            "--native",
+            "API=ext2",
+            "--native",
+            "api=/abs/ext",
+        ])
+        .unwrap();
+        let n = set.apps[0].native.as_ref().expect("native");
+        assert_eq!(n.crates, vec!["/abs/ext", "/c/r/api/ext2"]);
+        assert!(
+            set_target(&set).contains("\"native\":{"),
+            "{}",
+            set_target(&set)
+        );
+        let e = |v: &[&str]| parse_set(&s(v), Path::new("/w"), &any_dir).unwrap_err();
+        let node = ["--set", "x", "--app", "web=/r:1:node", "--native", "web"];
+        assert!(e(&node).contains("only a debugpy app"), "{}", e(&node));
+        let none = ["--set", "x", "--app", "a=/r:1:debugpy", "--native", "b"];
+        assert!(e(&none).contains("which no --app names"), "{}", e(&none));
+        let empty = ["--set", "x", "--app", "a=/r:1:debugpy", "--native", "a="];
+        assert!(e(&empty).contains("no crate dir"), "{}", e(&empty));
+        assert!(e(&["--set", "x", "--native"]).contains("--native needs"));
+        assert!(e(&["--set", "x", "--close", "--native", "a"]).contains("--native"));
+        assert!(e(&["--set", "x", "--ended", "a", "--native", "a"]).contains("--native"));
+        assert!(is_set_flag("--native") && is_set_flag("--native=a"));
+    }
+
     /// A bad `--entry` is one line, exit 2: an app no `--app` names (also
     /// with no `--app` at all), twice, no file, no `=`.
     #[test]
@@ -1214,7 +1432,7 @@ mod tests {
         );
         assert_eq!(
             e(&["--set", "d", "--close", "--app", "api=svc:1:node"]),
-            format!("--close takes no --app, --entry or --reason - {CLOSE_USAGE}")
+            format!("--close takes no --app, --entry, --native or --reason - {CLOSE_USAGE}")
         );
         assert_eq!(
             e(&["--set", "d", "--close", "--relaunch", "--app", "a=s:1:node"]),
@@ -1368,7 +1586,7 @@ mod tests {
         );
         assert_eq!(
             e(&["--set", "d", "--ended", "a", "--app", "a=/r:1:node"]),
-            format!("--ended takes no --app or --entry - {ENDED_USAGE}")
+            format!("--ended takes no --app, --entry or --native - {ENDED_USAGE}")
         );
         assert_eq!(
             e(&["--set", "d", "--reason", "x"]),
@@ -1580,5 +1798,164 @@ mod tests {
             assert_eq!(got.extra, want.extra, "{text}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod native_check_tests {
+    use std::path::{Path, PathBuf};
+
+    use kludge_dap::native::{InstallMode, NativeConfig, NativeHost, NativeMode, Os};
+
+    use super::{native_check_out, parse_native_check};
+
+    /// A Mac with no adapter unless told, Homebrew optional, developer
+    /// mode as told; nothing outside it is read.
+    struct Host {
+        devtools_on: bool,
+        brew: Option<PathBuf>,
+        adapter: Option<PathBuf>,
+    }
+
+    impl NativeHost for Host {
+        fn os(&self) -> Os {
+            Os::Mac
+        }
+        fn which(&self, name: &str) -> Option<PathBuf> {
+            match name {
+                "brew" => self.brew.clone(),
+                "lldb-dap" => self.adapter.clone(),
+                _ => None,
+            }
+        }
+        fn path_dirs(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            self.adapter.as_deref() == Some(p) || self.brew.as_deref() == Some(p)
+        }
+        fn developer_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn xcrun(&self, _name: &str) -> Option<PathBuf> {
+            None
+        }
+        fn devtools_status(&self) -> Option<String> {
+            Some(if self.devtools_on {
+                "Developer mode is currently enabled.".into()
+            } else {
+                "Developer mode is currently disabled.".into()
+            })
+        }
+        fn groups(&self) -> Vec<String> {
+            vec!["staff".into(), "admin".into()]
+        }
+        fn ptrace_scope(&self) -> Option<u8> {
+            None
+        }
+        fn has_cap_sys_ptrace(&self) -> bool {
+            false
+        }
+        fn exe_of(&self, _pid: u32) -> Option<PathBuf> {
+            None
+        }
+        fn home(&self) -> Option<PathBuf> {
+            None
+        }
+        fn user(&self) -> String {
+            "me".into()
+        }
+    }
+
+    fn host() -> Host {
+        Host {
+            devtools_on: true,
+            brew: None,
+            adapter: None,
+        }
+    }
+
+    #[test]
+    fn the_flags_are_json_alone() {
+        assert_eq!(parse_native_check(&[]), Ok(false));
+        assert_eq!(parse_native_check(&["--json".into()]), Ok(true));
+        assert!(parse_native_check(&["--json".into(), "--json".into()]).is_err());
+        assert!(
+            parse_native_check(&["x".into()])
+                .unwrap_err()
+                .contains("`x`")
+        );
+    }
+
+    /// Every answer Pluck reads: ready (exit 0), the install it would run,
+    /// by hand, blocked, a remembered failure, off (exit 1).
+    #[test]
+    fn each_verdict_is_one_line_and_its_json() {
+        let cfg = NativeConfig::default();
+        let mut h = host();
+        h.adapter = Some(PathBuf::from("/opt/x/bin/lldb-dap"));
+        let ready = native_check_out(&cfg, &h, None, true);
+        assert_eq!(ready.code(), 0);
+        assert_eq!(ready.value["ready"], true);
+        assert_eq!(ready.value["state"], "ready");
+        assert_eq!(ready.value["adapter"], "/opt/x/bin/lldb-dap");
+        assert!(
+            ready.stdout.trim_start().starts_with('{'),
+            "{}",
+            ready.stdout
+        );
+
+        let mut h = host();
+        h.brew = Some(PathBuf::from("/opt/homebrew/bin/brew"));
+        let will = native_check_out(&cfg, &h, None, false);
+        assert_eq!(will.code(), 1);
+        assert_eq!(
+            will.stdout,
+            "rust debugging: lldb-dap will be installed on first debug (brew install lldb)\n"
+        );
+        assert_eq!(will.value["install"], "brew install lldb");
+        assert!(will.notes.is_empty());
+
+        let failed = native_check_out(&cfg, &h, Some("lldb-dap install failed: x"), true);
+        assert_eq!(failed.value["state"], "install-failed");
+        assert_eq!(failed.value["line"], "lldb-dap install failed: x");
+
+        let ask = NativeConfig {
+            install: InstallMode::Ask,
+            ..NativeConfig::default()
+        };
+        assert_eq!(
+            native_check_out(&ask, &h, None, true).value["state"],
+            "ask-install"
+        );
+
+        let by_hand = native_check_out(&cfg, &host(), None, true);
+        assert_eq!(by_hand.value["state"], "not-installed");
+        assert!(by_hand.value["install"].is_null());
+        assert!(
+            by_hand.value["line"]
+                .as_str()
+                .unwrap()
+                .contains("xcode-select --install"),
+            "{}",
+            by_hand.value
+        );
+
+        let mut off_mode = host();
+        off_mode.devtools_on = false;
+        off_mode.adapter = Some(PathBuf::from("/opt/x/bin/lldb-dap"));
+        let blocked = native_check_out(&cfg, &off_mode, None, true);
+        assert_eq!(blocked.code(), 1);
+        assert_eq!(blocked.value["state"], "blocked");
+        assert_eq!(blocked.value["blocked"], "developer-mode");
+        assert!(blocked.value["adapter"].is_null());
+
+        let off = NativeConfig {
+            mode: NativeMode::Off,
+            ..NativeConfig::default()
+        };
+        let o = native_check_out(&off, &h, None, true);
+        assert_eq!(o.value["state"], "off");
+        assert_eq!(o.code(), 1);
     }
 }

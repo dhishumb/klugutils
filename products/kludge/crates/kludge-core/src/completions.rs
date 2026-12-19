@@ -653,6 +653,7 @@ fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
             "--set",
             "--app",
             "--entry",
+            "--native",
             "--ended",
             "--reason",
             "--relaunch",
@@ -680,14 +681,17 @@ fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
         None => {
             let mut v = vec!["vscode".to_string(), "--project".into(), "--profile".into()];
             v.extend(flags());
+            v.push("--native-check".into());
             v
         }
         Some("vscode") => Vec::new(),
+        Some("--native-check") if rest.len() == 1 => vec!["--json".to_string()],
+        Some("--native-check") => Vec::new(),
         Some(_) => match rest.last().map(String::as_str) {
             Some("--set") => n.debug_sets(),
             Some("--app") => set_apps(),
             Some("--entry") => names().into_iter().map(|a| format!("{a}=")).collect(),
-            Some("--ended") => names(),
+            Some("--native") | Some("--ended") => names(),
             Some("--reason") => vec!["-".to_string()],
             _ => flags(),
         },
@@ -1134,6 +1138,7 @@ mod tests {
             "--set",
             "--app",
             "--entry",
+            "--native",
             "--ended",
             "--reason",
             "--relaunch",
@@ -1142,7 +1147,13 @@ mod tests {
         ];
         let mut first = vec!["vscode", "--project", "--profile"];
         first.extend(all);
+        first.push("--native-check");
         assert_eq!(candidates(&n, false, &w("debug ")), first);
+        assert_eq!(
+            candidates(&n, false, &w("debug --native-check ")),
+            ["--json"]
+        );
+        assert!(candidates(&n, false, &w("debug --native-check --json ")).is_empty());
         assert_eq!(
             candidates(&n, false, &w("debug --project acme ")),
             ["--env", "--apps", "--debug-apps", "--env-policy", "--stop"]

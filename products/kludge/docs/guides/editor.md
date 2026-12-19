@@ -713,3 +713,55 @@ when it is done. Closing the tab or the session does the same.
 debug --project acme` (the same words) takes them back, with their
 output so far, and attaches again. They keep running only while the
 kludge server does.
+
+## Debug the Rust inside a Python app
+
+A Python app that loads a Rust extension (pyo3 / maturin) can be
+debugged on both sides at once: debugpy for the Python and lldb-dap
+attached to the same Python process for the Rust. When Issei (7.4 or
+newer) finds the extension, `kludge debug --project` attaches both by
+itself; in any debug set `<leader> d m` turns the Rust side on and off
+for the front app. The header shows it: `1 api [attached + native]`.
+
+Set breakpoints as usual: one in a `.rs` file (or `.c`, `.cpp`, `.h`)
+goes to lldb-dap and waits until the extension loads, one in a `.py`
+file goes to debugpy. A stop in Rust brings the app forward as
+`[stopped: rust]`, and the stack, variables and step keys are lldb's
+until `F5` continues. While Rust is stopped, Python is paused too, so
+the Python side answers nothing and the console says `python is paused
+while rust is stopped`. `<leader> d h` pauses Python; pressed again
+while the app still runs, it pauses Rust.
+
+When `rustc` is on the session's `PATH`, lldb-dap gets rustc's own
+formatters (as `rust-lldb` does), so a `String` reads as its text and
+a `Vec` as its items rather than raw pointers.
+
+Turning it off (`<leader> d m`), the app ending or the set closing lets
+go of the Rust side first and then of the Python one; neither stops
+the app. `<leader> d q` while stopped in Rust lets lldb-dap go first
+(the app runs on), then stops the apps. If lldb-dap itself goes away, Python debugging carries on and
+the line says `<leader> d m` attaches it again. An extension built
+without debug symbols is named once, with how to rebuild it
+(`maturin develop`, not `--release`).
+
+Kludge looks for lldb-dap in the debug config's `[native] adapter`,
+then on `PATH`, the Command Line Tools / Xcode (`xcrun`, only when a
+developer directory is set), Homebrew's `lldb` and `llvm`, then
+`lldb-vscode` and versioned names such as `lldb-dap-18`. When none is
+there and Homebrew is, the first Rust debug runs `brew install lldb`
+once (about 470 MB download, 1.9 GB on disk with llvm), its output in
+the console; `<leader> d m` while it runs cancels it. A failed or
+cancelled install is not tried again by itself; `<leader> d m` tries
+again. Without Homebrew the line says what to run: `xcode-select
+--install` on macOS, your distribution's `lldb` package on Linux.
+`[native] install = "ask"` waits for `<leader> d m`, `"off"` never
+installs, and `[native] mode = "off"` leaves the Rust side to
+`<leader> d m` alone.
+
+Nothing is attached when it would raise a dialog. Each reason is one
+line naming the fix, and Python debugging carries on in every case:
+macOS developer mode off (`sudo DevToolsSecurity -enable`), a user in
+neither `admin` nor `_developer`, Linux `kernel.yama.ptrace_scope` above
+0, or a python protected by macOS (use one from uv, Homebrew or
+python.org). `kludge debug --native-check` prints the same verdict
+without attaching anything (`--json` for scripts).

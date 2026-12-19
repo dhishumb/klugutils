@@ -14,6 +14,7 @@
 mod ansi;
 mod config;
 mod manager;
+pub mod native;
 mod protocol;
 mod run;
 mod server;
@@ -25,8 +26,8 @@ pub use config::{
     default_trace_path, lang_for_ext, set_default_trace_path,
 };
 pub use manager::{
-    BreakpointSpec, DapEvent, DapManager, DapSession, EvalResult, ExceptionFilter,
-    ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note, is_telemetry,
+    BreakpointSpec, DapEvent, DapManager, DapSession, EndGate, EvalResult, ExceptionFilter,
+    NO_ANSWER, ResolvedBreakpoint, Scope, StackFrame, Thread, Variable, debugpy_note, is_telemetry,
 };
 pub use protocol::StoppedReason;
 pub use run::{RunHandle, RunSpec, run_command};

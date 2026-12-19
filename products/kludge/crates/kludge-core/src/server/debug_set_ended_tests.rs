@@ -48,6 +48,7 @@ fn ended_reaches_the_session_with_the_set_and_only_it() {
             port: closed_port(),
             adapter: kludge_tab_editor::debug_set::AppAdapter::Debugpy,
             entry: None,
+            native: None,
         }],
     };
     a.send(ClientMsg::OpenTab {
@@ -308,6 +309,7 @@ fn open_target(set: &str, app: &str, root: &std::path::Path, port: u16) -> Strin
             port,
             adapter: kludge_tab_editor::debug_set::AppAdapter::Debugpy,
             entry: None,
+            native: None,
         }],
     };
     serde_json::to_string(&open).unwrap()

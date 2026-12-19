@@ -32,7 +32,18 @@ struct Shared {
     closed: usize,
     /// Every `attach` request's arguments, in order.
     attach_args: Vec<serde_json::Value>,
+    /// 8.21: the pid a `process` event names after `attach` (debugpy's
+    /// `systemProcessId`); none sent when `None`.
+    process_pid: Option<u32>,
+    /// 8.21: when its `disconnect` came, on [`DISCONNECTS`] (one order
+    /// across every fake of a test: which debugger let go first).
+    disconnect_seq: Option<u64>,
+    /// 8.21: the last `disconnect`'s arguments.
+    disconnect_args: Option<serde_json::Value>,
 }
+
+/// The order every fake's `disconnect` arrived in.
+static DISCONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Shared {
     fn send(&mut self, mut msg: serde_json::Value) {
@@ -113,6 +124,12 @@ fn serve(shared: &Mutex<Shared>, stream: TcpStream, id: u64) {
             "attach" => {
                 s.attach_args.push(req["arguments"].clone());
                 s.respond(&req, serde_json::json!({}));
+                if let Some(pid) = s.process_pid {
+                    s.event(
+                        "process",
+                        serde_json::json!({"name": "python", "systemProcessId": pid}),
+                    );
+                }
                 s.event("initialized", serde_json::json!({}));
             }
             "setBreakpoints" => {
@@ -153,7 +170,11 @@ fn serve(shared: &Mutex<Shared>, stream: TcpStream, id: u64) {
             }
             // As debugpy: the answer, then the connection stays until the
             // client closes it (8.15: so a test sees kludge close it).
-            "disconnect" => s.respond(&req, serde_json::json!({})),
+            "disconnect" => {
+                s.disconnect_seq = Some(DISCONNECTS.fetch_add(1, Ordering::SeqCst));
+                s.disconnect_args = req.get("arguments").cloned();
+                s.respond(&req, serde_json::json!({}));
+            }
             _ => s.respond(&req, serde_json::json!({})),
         }
     }
@@ -308,6 +329,7 @@ fn at(dir: &Path, app: &str, folder: &str, port: u16) -> DebugAppArg {
         port,
         adapter: AppAdapter::Debugpy,
         entry: None,
+        native: None,
     }
 }
 
@@ -668,3 +690,6 @@ mod output_tests;
 
 #[path = "debug_project_tests.rs"]
 mod project_tests;
+
+#[path = "debug_native_tests.rs"]
+mod native_tests;

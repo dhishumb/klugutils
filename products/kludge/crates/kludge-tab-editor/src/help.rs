@@ -1012,6 +1012,11 @@ pub(crate) const DEBUG_SETS: HelpTable = HelpTable {
             "other stop",
             "Go to the other stopped app, named on the status line (also stopped: <app> at <file>:<line>). An app that stops comes to the front by itself unless the front app is stopped too; a restarted app's debugger attaches again by itself. The set opens on the app's entry file when its launcher names one (--entry), else on the explorer at the app's root: open a file with l / Enter or :e <path>, then F9 sets a breakpoint. With no file open the debug panel fills the body and its console has the keys (f zooms it, Esc gives the keys to the explorer). The console is the front app's output - prints and stderr (debugpy), console.log / console.error (node); <leader> w N shows that app's",
         ),
+        (
+            "<leader> d m",
+            "rust debugger on / off",
+            "A Python app with Rust (pyo3 / maturin) or C code: lldb-dap attached to the same process beside debugpy, or let go (the app and Python debugging carry on). An app Issei marks native gets it by itself. A breakpoint in a .rs / .c / .cpp / .h file goes to lldb-dap (pending until the extension loads), a .py one to debugpy; a stop in Rust brings the app forward with the header [stopped: rust], and the stack, variables and step keys are lldb's until F5 continues - while it is stopped Python is paused too, so the Python side answers nothing. <leader> d h pauses Python; a second press while it still runs pauses Rust. Missing lldb-dap is installed once with brew install lldb (the debug config's [native] install); d m while it installs cancels it. Off cases (macOS developer mode, ptrace_scope, a protected python) are one line naming the fix",
+        ),
     ],
 };
 

@@ -1,0 +1,16 @@
+[package]
+name = "nativedemo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A tiny pyo3 extension for the mixed Python + native debug proof (tests/native-debug)"
+
+[lib]
+name = "nativedemo"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.25", features = ["extension-module"] }
+
+# Standalone: never a member of the kludge workspace above it.
+[workspace]

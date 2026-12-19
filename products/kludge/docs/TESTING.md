@@ -122,3 +122,36 @@ Keep a scenario under ~5 s: a debug build, a fresh store and several at
 once are already in the timeouts (`START` 30 s for a first frame,
 `REACT` 10 s for a key's effect) - those are hang catchers, not the
 assertion.
+
+## Hand-run: Rust inside a Python app (a container only)
+
+The native side of a debug (lldb-dap attached to a Python app's own
+interpreter beside debugpy) is never attached on the host: no test
+starts lldb-dap, `debugserver` or `lldb` against a live process, and
+the unit tests (`kludge-dap` `native_tests`, `kludge-tab-editor`
+`debug_native_tests`) run fake adapters and a stand-in `brew` on a
+scratch `PATH`. The real thing is proved by hand in a throwaway Linux
+container:
+
+```sh
+products/kludge/tests/native-debug/run-in-container.sh             # lldb-dap from apt.llvm.org
+products/kludge/tests/native-debug/run-in-container.sh --lldb debian  # bookworm's lldb-vscode-14
+```
+
+It builds a pyo3 crate with maturin, runs a Python app under debugpy,
+attaches lldb-dap to the same pid and checks: a Python stop, a Rust stop
+with its locals, debugpy answering nothing while Rust is stopped (and
+again after the continue), a detach that leaves the app running.
+Podman with `--cap-add=SYS_PTRACE`, `--rm`; about 3 minutes, network
+inside the container only. `tests/native-debug/README.md` has the
+details. `kludge debug --native-check` is safe anywhere: it reads, never
+attaches (scenario `native`).
+
+`tests/native-debug/real-kludge.sh [--case attach|blocked|install|all]`
+is the same in the real binaries: the debug `kludge` and `issei` built in
+the container, `kludge debug --project` in a terminal and the scenario
+`native_real` (ignored in the normal suite) pressing the keys - the Rust
+and Python breakpoints, the pauses, `<leader> d m`, `<leader> d q` and a
+closed pane while stopped in Rust, and nothing left after (no app
+process, no lldb, the tty restored). Its README lists each step's
+screen.

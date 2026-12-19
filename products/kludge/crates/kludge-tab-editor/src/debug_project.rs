@@ -112,6 +112,10 @@ pub(crate) struct ProjectSession {
     pub(crate) down: bool,
     /// `<leader> d q` asked Issei to stop.
     pub(crate) stopping: bool,
+    /// 8.21: the SIGTERM waits for these (each app's lldb-dap letting go:
+    /// a process lldb holds stopped cannot take a signal or read
+    /// debugpy's goodbye) or `NATIVE_LET_GO` after the `Instant`.
+    pub(crate) stop_after: Option<(std::time::Instant, Vec<std::sync::Arc<kludge_dap::EndGate>>)>,
     /// Issei's end (without `down`) has been said.
     ended_said: bool,
 }
@@ -139,6 +143,7 @@ impl ProjectSession {
             rows_delta: 0,
             down: false,
             stopping: false,
+            stop_after: None,
             ended_said: false,
         }
     }
@@ -192,6 +197,11 @@ pub(crate) fn set_name(name: &str) -> String {
 /// session ends anyway; Issei finishes on its own (it also stops when its
 /// parent goes).
 pub(crate) const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long Issei's SIGTERM waits for every app's lldb-dap to let go
+/// (8.21): its disconnect resumes and detaches a process it holds
+/// stopped, which until then takes no signal and no goodbye.
+pub(crate) const NATIVE_LET_GO: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The debug set a launch opens (8.19.1): a project's is [`set_name`] of
 /// its slug, Pluck's spelling; a profile's is `profile-<name>`, so a
@@ -513,6 +523,14 @@ impl EditorTab {
         let Some(mut p) = self.project.take() else {
             return picked;
         };
+        if let Some((at, gates)) = p.stop_after.as_ref()
+            && (gates.iter().all(|g| g.is_ended()) || at.elapsed() >= NATIVE_LET_GO)
+        {
+            p.stop_after = None;
+            if let Some(l) = p.launch.as_ref() {
+                l.stop();
+            }
+        }
         let (evs, seq, exited) = match p.launch.as_ref() {
             Some(l) => {
                 let g = lock_log(l);
@@ -784,6 +802,7 @@ impl EditorTab {
             port,
             adapter,
             entry,
+            native: r.native.clone(),
         };
         let ours = self
             .debug_set
@@ -903,8 +922,7 @@ impl EditorTab {
             self.set_status(format!("debug {name}: already stopped"), StatusKind::Info);
             return;
         }
-        let sent = p.launch.as_ref().is_some_and(|l| l.stop());
-        p.stopping = true;
+        let sent = self.project_stop_after_native();
         let msg = if sent {
             format!("debug {name}: stopping the apps (issei restores the .env files)...")
         } else {
@@ -976,9 +994,8 @@ impl EditorTab {
         if p.down || !l.handle().is_live() {
             return false;
         }
-        let sent = l.stop();
-        p.stopping = true;
         let name = p.open.name();
+        let sent = self.project_stop_after_native();
         self.set_status(
             format!(
                 "debug {name}: its client went away - stopping the apps (issei restores the .env files); <leader> d l leaves them running"
@@ -1005,8 +1022,40 @@ impl EditorTab {
         if !h.is_live() {
             return;
         }
+        // 8.21: lldb lets go first (the session thread is ending; a
+        // short wait here is the point).
+        let gates = self.native_let_go();
+        let until = std::time::Instant::now() + NATIVE_LET_GO;
+        while !gates.iter().all(|g| g.is_ended()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         h.stop();
         crate::debug_launch::wait_down(&[h], wait);
+    }
+
+    /// The stop of `<leader> d q` and a client gone (8.21): every app's
+    /// lldb-dap lets go first (a process it holds stopped would take
+    /// neither Issei's SIGTERM nor debugpy's goodbye until it does), and
+    /// Issei's SIGTERM follows from `poll_debug_project` once each has
+    /// gone, at most `NATIVE_LET_GO` later; with no native side, at once.
+    /// True when the SIGTERM went now or is on its way.
+    fn project_stop_after_native(&mut self) -> bool {
+        let gates = self.native_let_go();
+        let Some(p) = self.project.as_mut() else {
+            return false;
+        };
+        p.stopping = true;
+        let Some(l) = p.launch.as_ref() else {
+            return false;
+        };
+        if gates.is_empty() {
+            return l.stop();
+        }
+        if p.stop_after.is_some() || !l.handle().is_live() {
+            return false;
+        }
+        p.stop_after = Some((std::time::Instant::now(), gates));
+        true
     }
 
     /// `<leader> d k` (8.20.0): flips the left column between the debug
@@ -1100,7 +1149,8 @@ impl EditorTab {
         let front = self.project_front_id(p);
         for (i, a) in p.apps.iter().enumerate() {
             let word = self.project_app_word(p, a);
-            let label = format!("{} {} [{word}]", i + 1, a.id);
+            let tag = self.project_native_tag(p, a);
+            let label = format!("{} {} [{word}{tag}]", i + 1, a.id);
             let style = if front.as_deref() == Some(a.id.as_str()) && self.debug_set.is_some() {
                 Style::default()
                     .fg(Color::Black)
@@ -1157,14 +1207,26 @@ impl EditorTab {
         if let Some(set) = self.debug_set.as_ref()
             && let Some(i) = set.apps.iter().position(|x| x.cfg.app == a.set_app)
         {
-            let state = if i == set.front {
-                &self.dap_state
-            } else {
-                &set.apps[i].slot.state
-            };
-            return set.apps[i].word(state);
+            if self.native_stopped(i) {
+                return "stopped";
+            }
+            return set.apps[i].word(&self.py_state(i));
         }
         a.word
+    }
+
+    /// 8.21: what the header says of an app's rust debugger after its
+    /// word (`: rust`, ` + native`...); empty while the apps run on or
+    /// are down, or it has none.
+    fn project_native_tag(&self, p: &ProjectSession, a: &ProjApp) -> String {
+        if p.down || matches!(a.word, "failed" | "exited" | "done") {
+            return String::new();
+        }
+        self.debug_set
+            .as_ref()
+            .and_then(|set| set.apps.iter().position(|x| x.cfg.app == a.set_app))
+            .map(|i| self.native_header_tag(i))
+            .unwrap_or_default()
     }
 }
 

@@ -305,3 +305,106 @@ fn terminated_then_terminate_closes_the_socket() {
     assert_eq!(&got[got.len() - 2..], ["disconnect", "EOF"], "{got:?}");
     drop(session);
 }
+
+/// 8.21: `connect://host:port` as the adapter connects to an adapter
+/// already listening (`lldb-dap --connection listen://...`), whatever the
+/// adapter's name; the native events (`process`, `breakpoint`, `module`)
+/// arrive; a request to a program that answers nothing (debugpy while
+/// lldb holds the process stopped) is `NO_ANSWER` once the session's
+/// timeout passed, and the session is still alive for the next one.
+#[test]
+fn connect_scheme_native_events_and_a_request_timeout() {
+    let mut l = attach(None, "lldb-dap");
+    l.adapter_command = Some("connect://127.0.0.1:4711".into());
+    assert_eq!(direct_connect_addr(&l).as_deref(), Some("127.0.0.1:4711"));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    rt.spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = tokio::io::BufReader::new(Box::new(r) as server::DapReader);
+        let mut threads_asked = 0;
+        while let Ok(Some(Message::Request { seq, command, .. })) = server::read_one(&mut r).await {
+            // The first `threads` is never answered: the program is frozen.
+            if command == "threads" {
+                threads_asked += 1;
+                if threads_asked == 1 {
+                    continue;
+                }
+                write_msg(
+                    &mut w,
+                    serde_json::json!({"seq": seq, "type": "response", "request_seq": seq,
+                        "success": true, "command": "threads",
+                        "body": {"threads": [{"id": 1, "name": "main"}]}}),
+                )
+                .await;
+                continue;
+            }
+            write_msg(
+                &mut w,
+                serde_json::json!({"seq": seq, "type": "response", "request_seq": seq,
+                    "success": true, "command": command, "body": {}}),
+            )
+            .await;
+            if command == "attach" {
+                for ev in [
+                    serde_json::json!({"event": "initialized"}),
+                    serde_json::json!({"event": "process",
+                        "body": {"name": "python", "systemProcessId": 4242}}),
+                    serde_json::json!({"event": "breakpoint", "body": {"reason": "changed",
+                        "breakpoint": {"id": 1, "verified": true, "line": 12,
+                        "source": {"path": "/c/src/lib.rs"}}}}),
+                    serde_json::json!({"event": "module", "body": {"reason": "new",
+                        "module": {"id": "1", "name": "nativedemo.so",
+                        "path": "/v/nativedemo.so", "symbolStatus": "Symbols not found."}}}),
+                ] {
+                    let mut ev = ev;
+                    ev["seq"] = 50.into();
+                    ev["type"] = "event".into();
+                    write_msg(&mut w, ev).await;
+                }
+            }
+        }
+    });
+    let dap = DapManager::new(
+        rt.handle().clone(),
+        DebugConfig::parse("trace = false").unwrap(),
+    );
+    let mut l = attach(None, "lldb-dap");
+    l.adapter_command = Some(format!("connect://127.0.0.1:{port}"));
+    let (session, rx) = dap.start(l).unwrap();
+    let (mut pid, mut bp, mut module) = (None, None, None);
+    while pid.is_none() || bp.is_none() || module.is_none() {
+        match next(&rx) {
+            DapEvent::Process { pid: p } => pid = p,
+            DapEvent::BreakpointChanged(b) => bp = Some(b),
+            DapEvent::Module { name, symbols, .. } => module = Some((name, symbols)),
+            _ => {}
+        }
+    }
+    assert_eq!(pid, Some(4242));
+    let bp = bp.unwrap();
+    assert!(bp.verified && bp.line == 12 && bp.file == std::path::Path::new("/c/src/lib.rs"));
+    assert_eq!(module, Some(("nativedemo.so".into(), Some(false))));
+    session.set_request_timeout(Some(Duration::from_millis(300)));
+    let started = std::time::Instant::now();
+    let first = session
+        .threads()
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(first.unwrap_err(), NO_ANSWER);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // Not dead: the next request is answered (another handle of the same
+    // session shares the timeout).
+    let again = dap.current().unwrap();
+    again.set_request_timeout(None);
+    let second = session
+        .threads()
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(second.unwrap().len(), 1);
+}

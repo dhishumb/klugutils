@@ -34,6 +34,10 @@ pub struct DebugConfig {
     pub trace_path: Option<String>,
     #[serde(default)]
     pub launch: Vec<LaunchConfig>,
+    /// 8.21: `[native]` - the native (Rust / C) debugger attached to a
+    /// Python app beside debugpy (`crate::native`).
+    #[serde(default)]
+    pub native: crate::native::NativeConfig,
 }
 
 fn default_trace() -> bool {
@@ -46,6 +50,7 @@ impl Default for DebugConfig {
             trace: default_trace(),
             trace_path: None,
             launch: Vec::new(),
+            native: crate::native::NativeConfig::default(),
         }
     }
 }
@@ -268,6 +273,15 @@ pub const DEFAULT_DEBUG_TOML: &str = r#"# kludge debug launch configurations (th
 # [launch.extra]
 # connect = { host = "localhost", port = 5678 }
 # justMyCode = false
+#
+# Rust (pyo3 / maturin) or C code inside a Python app: lldb-dap attaches
+# to the same process beside debugpy (a breakpoint in a .rs file stops
+# there; <leader> d m turns it on / off for the front app).
+#
+# [native]
+# mode    = "auto"   # auto: attach to an app Issei marks native | off: only <leader> d m
+# install = "auto"   # no lldb-dap found: auto (brew install lldb, once) | ask (<leader> d m installs) | off
+# adapter = ""       # lldb-dap / lldb-vscode / codelldb path, or connect://127.0.0.1:4711; empty: look
 "#;
 
 impl DebugConfig {
@@ -561,7 +575,11 @@ mod tests {
         let start = DEFAULT_DEBUG_TOML
             .find("# [[launch]]\n# name    = \"uvicorn")
             .unwrap();
-        let example: String = DEFAULT_DEBUG_TOML[start..]
+        // Up to the `[native]` part (8.21), which has a test of its own.
+        let end = DEFAULT_DEBUG_TOML
+            .find("#\n# Rust (pyo3")
+            .unwrap_or(DEFAULT_DEBUG_TOML.len());
+        let example: String = DEFAULT_DEBUG_TOML[start..end]
             .lines()
             .map(|l| l.strip_prefix("# ").unwrap_or(l))
             .collect::<Vec<_>>()

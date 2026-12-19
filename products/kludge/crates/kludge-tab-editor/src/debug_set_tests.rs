@@ -301,6 +301,7 @@ pub(crate) fn arg(dir: &Path, app: &str, port: u16) -> DebugAppArg {
         port,
         adapter: AppAdapter::Debugpy,
         entry: None,
+        native: None,
     }
 }
 
