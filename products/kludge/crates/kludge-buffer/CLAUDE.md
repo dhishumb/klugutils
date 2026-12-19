@@ -596,6 +596,23 @@ shared by every session; each view keeps its own `EditorState`, so
   `EditorState` — that's what preserves the cursor and vim mode — then
   clamps the cursor, since the new text may be shorter.
 
+**How long an entry lives** (the memory rule). The store counts the
+views on each path (`open` adds one, `Buffer`'s `Drop` calls
+`DocStore::close`): a **clean** entry goes when its last view closes,
+or after `kludge_idle::MAX_IDLE` (24 h) unused (`DocStore::sweep`, the
+server's hourly `docs` sweep), and clean text is capped at
+`CLEAN_BYTES_CAP` (256 MB; least recently used first, entries with a
+view last; the one being opened never). A **dirty** entry is the user's
+unsaved work: never dropped by any of the three. A version counter
+(`seq`) is never reused, so an entry made again after a drop never
+repeats a version a view has seen. The clock is injectable
+(`DocStore::with_clock`). Tests: `shared::tests::
+{the_sweep_releases_clean_entries_unused_for_a_day_never_dirty_ones,
+the_last_view_closing_releases_a_clean_entry_and_keeps_a_dirty_one,
+the_clean_cap_holds_after_many_opens_and_spares_dirty_text,
+a_recreated_entry_never_repeats_a_version}`, `disk_tests::
+closing_the_last_view_releases_a_clean_entry_and_keeps_unsaved_work`.
+
 Pass `None` for `docs` when the buffer isn't a shared document: scratch
 buffers, host-persisted ones (Notes, commit messages), and the
 explorer's inline preview edit.
@@ -933,6 +950,17 @@ closed folds stay. `handle_event` calls `refresh_folds()` first, so a
 
 Text storage is still edtui's `Vec<Vec<char>>` (4 B per char plus a
 24 B `Vec` header per row) — replacing it is an edtui-level change.
+
+**Undo has a byte budget** (`KLUDGE-PATCH: memory`,
+`vendor/edtui/src/state/undo.rs`): beside the 100-snapshot count, a
+stack holds at most `MAX_BYTES` (64 MB, a snapshot's `chars` + `lens`
+capacity), dropping the oldest first and never the newest (one
+snapshot over the whole budget is kept alone). A new change ends the
+redo history, as in vim: `undo` / `redo` mark the text they left
+(`text_hash`), and a capture or a `redo` that finds other text clears
+redo. Entering insert mode captures with no change, so `u i Esc U`
+still redoes. Tests (edtui): `the_stack_holds_its_count_and_byte_budget_and_keeps_the_newest`,
+`a_new_change_ends_the_redo_history`.
 
 ## JSON text and the read-only viewer (`src/json.rs`, `src/json_view.rs`)
 

@@ -87,10 +87,6 @@ impl Shell {
     /// `cmd-edit [--run]`: edit the command line in `editor.command`.
     pub(super) fn cmd_edit(&mut self, run: bool) {
         let text = self.state.cmdline.trim_start_matches(':').to_string();
-        let command = match self.editor_command("cmd-edit") {
-            Ok(c) => c,
-            Err(e) => return self.error(e),
-        };
         let on_update: crate::process::OnEdit = Arc::new(|s, t| {
             let line = t.trim_end_matches('\n').to_string();
             if s.core.modeman.mode == KeyMode::Command {
@@ -107,11 +103,18 @@ impl Shell {
                 }
             }) as crate::process::OnEditDone
         });
-        if let Err(e) =
-            crate::process::edit_text(command, &text, Some(text.len()), true, on_update, on_done)
-        {
-            self.error(e);
-        }
+        self.with_editor_command("cmd-edit", None, move |s, command| {
+            if let Err(e) = crate::process::edit_text(
+                command,
+                &text,
+                Some(text.len()),
+                true,
+                on_update,
+                on_done,
+            ) {
+                s.error(e);
+            }
+        });
     }
 
     // --- macros ------------------------------------------------------------------------------
@@ -120,7 +123,8 @@ impl Shell {
     pub(super) fn cmd_macro_record(&mut self, register: Option<&str>) {
         if let Some((reg, cmds)) = self.macro_recording.take() {
             let n = cmds.len();
-            self.macros.insert(reg.clone(), cmds);
+            self.macros
+                .insert(std::time::Instant::now(), reg.clone(), cmds);
             return self.info(format!(
                 "Macro '{reg}' recorded ({n} command{})",
                 if n == 1 { "" } else { "s" }
@@ -158,7 +162,11 @@ impl Shell {
     }
 
     pub(super) fn macro_replay(&mut self, register: &str, times: usize) {
-        let Some(cmds) = self.macros.get(register).cloned() else {
+        let Some(cmds) = self
+            .macros
+            .get(std::time::Instant::now(), &register.to_string())
+            .cloned()
+        else {
             return self.error(format!("No macro recorded in '{register}'!"));
         };
         for _ in 0..times.max(1) {

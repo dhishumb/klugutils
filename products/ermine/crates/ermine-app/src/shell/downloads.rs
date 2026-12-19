@@ -206,6 +206,7 @@ impl Shell {
                 i
             }
             None => {
+                prune_downloads(&mut self.downloads, Instant::now());
                 self.downloads.push(Download::new(
                     id,
                     0,
@@ -298,6 +299,7 @@ impl Shell {
         let idx = match self.downloads.iter().position(|d| d.id == u.id) {
             Some(i) => i,
             None => {
+                prune_downloads(&mut self.downloads, Instant::now());
                 self.downloads.push(Download::new(
                     u.id,
                     u.browser,
@@ -403,6 +405,7 @@ impl Shell {
                 }
                 if let Some(dest) = args.value("dest") {
                     self.pending_dests.insert(
+                        Instant::now(),
                         url.clone(),
                         PathBuf::from(crate::process::expand_user(dest)),
                     );
@@ -499,7 +502,7 @@ impl Shell {
                 }
                 let d = self.downloads.remove(i);
                 if let Some(p) = d.chosen_path {
-                    self.pending_dests.insert(d.url.clone(), p);
+                    self.pending_dests.insert(Instant::now(), d.url.clone(), p);
                 }
                 self.start_download(&d.url);
             }
@@ -805,6 +808,42 @@ fn resolve_dest(text: &str, dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// Finished downloads the list keeps at most (the oldest finished go first): the
+/// `download-*` commands number them, and a day of downloading must not grow it without end.
+pub(super) const MAX_FINISHED: usize = 200;
+
+/// The one-day rule for the download list (`ermine_core::aging`), whatever
+/// `downloads.remove_finished` says (its -1 keeps them only up to this): a finished
+/// download leaves the list a day after it finished (its file stays where it is), and
+/// past `MAX_FINISHED` finished ones the oldest leave. Running and waiting downloads
+/// always stay. Whether any left.
+pub(super) fn prune_downloads(list: &mut Vec<Download>, now: Instant) -> bool {
+    let before = list.len();
+    list.retain(|d| {
+        !d.finished()
+            || d.finished_at
+                .is_none_or(|t| !ermine_core::aging::expired(t, now))
+    });
+    let mut finished: Vec<(Instant, usize)> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.finished())
+        .map(|(i, d)| (d.finished_at.unwrap_or(now), i))
+        .collect();
+    if finished.len() > MAX_FINISHED {
+        finished.sort();
+        let mut drop: Vec<usize> = finished[..finished.len() - MAX_FINISHED]
+            .iter()
+            .map(|(_, i)| *i)
+            .collect();
+        drop.sort_unstable();
+        for i in drop.into_iter().rev() {
+            list.remove(i);
+        }
+    }
+    list.len() != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,5 +1024,47 @@ mod tests {
             assert_eq!(mode, 0o700, "{}", d.display());
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The one-day rule: a finished download leaves the list a day after it finished,
+    /// even with `downloads.remove_finished = -1`; a running one stays however old; past
+    /// `MAX_FINISHED` the oldest finished go.
+    #[test]
+    fn finished_downloads_leave_after_a_day_and_the_list_is_bounded() {
+        let t0 = Instant::now();
+        let day = ermine_core::aging::MAX_AGE;
+        let mut list = vec![dl(1), dl(2), dl(3)];
+        finish(&mut list[0], DlState::Done, t0);
+        finish(&mut list[1], DlState::Error("x".into()), t0 + day / 2);
+        // list[2] keeps running.
+        assert!(!prune_downloads(
+            &mut list,
+            t0 + day - Duration::from_secs(1)
+        ));
+        assert!(prune_downloads(&mut list, t0 + day));
+        assert_eq!(list.iter().map(|d| d.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(prune_downloads(&mut list, t0 + 2 * day));
+        assert_eq!(list.iter().map(|d| d.id).collect::<Vec<_>>(), [3]);
+
+        let mut list = vec![dl(0)];
+        for id in 1..=1000u32 {
+            let mut d = dl(id);
+            finish(
+                &mut d,
+                DlState::Done,
+                t0 + Duration::from_secs(u64::from(id)),
+            );
+            prune_downloads(&mut list, t0);
+            list.push(d);
+        }
+        prune_downloads(&mut list, t0);
+        assert_eq!(list.iter().filter(|d| d.finished()).count(), MAX_FINISHED);
+        assert_eq!(list[0].id, 0, "the running download stays");
+        assert_eq!(
+            list[1].id,
+            1001 - MAX_FINISHED as u32,
+            "the oldest finished went"
+        );
+        assert_eq!(list.last().unwrap().id, 1000);
     }
 }

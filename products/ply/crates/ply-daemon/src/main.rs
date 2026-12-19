@@ -338,11 +338,20 @@ async fn main() -> Result<()> {
         handoff::write_status(&format!("ok {}", env!("CARGO_PKG_VERSION")));
     }
 
-    tokio::spawn(async {
+    // The slow sweep (`mux::sweep`) rides this tick rather than a timer
+    // of its own: an idle plyd wakes no more often than it did.
+    let swept = mux.clone();
+    tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        let mut last_sweep = std::time::Instant::now();
         loop {
             tick.tick().await;
             sweep_ai_scratch(AI_SCRATCH_RETENTION);
+            let now = std::time::Instant::now();
+            if now.saturating_duration_since(last_sweep) >= mux::SWEEP_EVERY {
+                last_sweep = now;
+                mux::sweep(&swept, now).await;
+            }
         }
     });
 

@@ -45,7 +45,9 @@ agent-azure = ["dep:kludge-agent-azure-oauth"]
 # Workspace members
 # 7.1: log stamps, the writers' lock and the retention trim.
 kludge-log     = { path = "../kludge-log" }
-kludge-ipc     = { path = "../kludge-ipc" }
+# The memory rule: size bounds + the 24 h age sweep (std only).
+kludge-idle    = { path = "../kludge-idle" }
+kludge-ipc    = { path = "../kludge-ipc" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-lsp     = { path = "../kludge-lsp" }

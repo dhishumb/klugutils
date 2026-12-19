@@ -140,13 +140,17 @@ impl std::error::Error for ModeError {}
 /// The keys a focused text field selects with when Shift is held (`field_keeps`).
 pub const FIELD_SELECTION_KEYS: [Key; 4] = [Key::LEFT, Key::RIGHT, Key::UP, Key::DOWN];
 
+/// Passed presses whose releases are remembered at most (a keyboard has fewer keys).
+const MAX_PENDING_RELEASES: usize = 256;
+
 /// Per-window keyboard mode state.
 pub struct ModeManager {
     pub mode: KeyMode,
     prev_mode: KeyMode,
     parsers: BTreeMap<KeyMode, KeyParser>,
     config: InputConfig,
-    /// Key presses that were passed through, so the matching release passes too.
+    /// Key presses that were passed through, so the matching release passes too (at most
+    /// `MAX_PENDING_RELEASES`).
     release_events_to_pass: HashSet<(u32, String)>,
     events: Vec<ModeEvent>,
     /// When the keyhint sheet opens if no further key arrives (armed by a partial match).
@@ -271,8 +275,7 @@ impl ModeManager {
         if Self::field_keeps(mode, ev, self.editable_focused) {
             // Not even to the parser: the binding must not run, a pending sequence stays.
             if !dry_run {
-                self.release_events_to_pass
-                    .insert((ev.key.0, ev.text.clone()));
+                self.pass_release(ev);
             }
             return false;
         }
@@ -292,8 +295,7 @@ impl ModeManager {
                 || (self.config.forward_unbound_keys == ForwardUnboundKeys::Auto && is_non_alnum))
         };
         if !filter_this && !dry_run {
-            self.release_events_to_pass
-                .insert((ev.key.0, ev.text.clone()));
+            self.pass_release(ev);
         }
         if mode != KeyMode::Insert {
             tracing::debug!(
@@ -398,6 +400,23 @@ impl ModeManager {
     }
 
     /// Handle a key release: passed through only if the matching press was.
+    /// Remember that the release of `ev` passes too. A release that never comes (the
+    /// window lost the focus, Shift let go first) would leave its press here for good:
+    /// past `MAX_PENDING_RELEASES` the set starts over (at worst one release goes the
+    /// other way).
+    fn pass_release(&mut self, ev: &KeyEvent) {
+        if self.release_events_to_pass.len() >= MAX_PENDING_RELEASES {
+            self.release_events_to_pass.clear();
+        }
+        self.release_events_to_pass
+            .insert((ev.key.0, ev.text.clone()));
+    }
+
+    /// Presses whose releases are still expected (`ermine://version`, tests).
+    pub fn pending_releases(&self) -> usize {
+        self.release_events_to_pass.len()
+    }
+
     pub fn handle_keyrelease(&mut self, ev: &KeyEvent) -> bool {
         !self
             .release_events_to_pass
@@ -625,6 +644,19 @@ mod tests {
         cfg.forward_unbound_keys = ForwardUnboundKeys::None;
         let mut mm = ModeManager::new(cfg);
         assert!(mm.handle_keypress(&key_event(Key::LEFT, NONE), false, Instant::now()));
+    }
+
+    /// Passed presses whose releases never come do not pile up.
+    #[test]
+    fn lost_releases_are_bounded() {
+        let mut mm = ModeManager::new(config());
+        for i in 0..5000u32 {
+            let mut ev = key_event(Key::LEFT, Modifiers::CTRL);
+            ev.text = format!("t{i}");
+            mm.handle_keypress(&ev, false, Instant::now());
+        }
+        assert!(mm.pending_releases() <= MAX_PENDING_RELEASES);
+        assert!(mm.pending_releases() > 0);
     }
 
     #[test]

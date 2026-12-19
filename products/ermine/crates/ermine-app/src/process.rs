@@ -142,10 +142,10 @@ pub fn start(spec: Spec) -> Result<u32, String> {
         .name(format!("{what}-{pid}"))
         .spawn(move || {
             let mut out = [String::new(), String::new()];
+            let mut dropped = [false, false];
             let status = read_lines(&mut child, |is_err, line| {
-                let buf = &mut out[usize::from(is_err)];
-                buf.push_str(&line);
-                buf.push('\n');
+                let i = usize::from(is_err);
+                dropped[i] |= push_capped(&mut out[i], &line, OUTPUT_CAP);
                 if report.output_messages {
                     call_on_main(move |s| {
                         if is_err {
@@ -156,7 +156,12 @@ pub fn start(spec: Spec) -> Result<u32, String> {
                     });
                 }
             });
-            let [stdout, stderr] = out;
+            let [mut stdout, mut stderr] = out;
+            for (buf, dropped) in [(&mut stdout, dropped[0]), (&mut stderr, dropped[1])] {
+                if dropped {
+                    buf.insert_str(0, OUTPUT_DROPPED);
+                }
+            }
             let code = status.ok().and_then(|s| s.code());
             tracing::debug!(pid, ?code, "{what} exited");
             call_on_main(move |s| {
@@ -318,6 +323,32 @@ fn exit_fd(pid: u32) -> Option<std::os::fd::OwnedFd> {
         };
         (n >= 0).then_some(kq)
     }
+}
+
+/// What a process prints is kept for `:spawn --output` while it runs, the last this many
+/// bytes per stream: a process that prints without end must not grow Ermine without end.
+const OUTPUT_CAP: usize = 4 << 20;
+/// Put in front of output whose beginning was dropped.
+const OUTPUT_DROPPED: &str = "[earlier output dropped: only the last 4 MiB is kept]\n";
+
+/// Append `line` and a newline to `buf`, keeping at most about `cap` bytes, the newest:
+/// once it is half again over, the oldest whole lines go. Whether anything went.
+fn push_capped(buf: &mut String, line: &str, cap: usize) -> bool {
+    buf.push_str(line);
+    buf.push('\n');
+    if buf.len() <= cap + cap / 2 {
+        return false;
+    }
+    let mut cut = buf.len() - cap;
+    while !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    // At a line start where there is one.
+    if let Some(nl) = buf[cut..].find('\n') {
+        cut += nl + 1;
+    }
+    buf.drain(..cut);
+    true
 }
 
 fn capitalize(s: &str) -> String {
@@ -627,12 +658,179 @@ pub fn editor_env() -> ermine_core::editor::EditorEnv {
             .filter(|v| !v.is_empty())
             .or_else(|| from_login.cloned().flatten())
     };
+    // Ply's panes say TERM_PROGRAM=ghostty (for the image tools) and PLY=1.
+    let term_program = if std::env::var_os("PLY").is_some_and(|v| v == "1") {
+        Some("ply".to_string())
+    } else {
+        std::env::var("TERM_PROGRAM").ok()
+    };
     ermine_core::editor::EditorEnv {
         visual: var("VISUAL", login.map(|l| &l.visual)),
         editor: var("EDITOR", login.map(|l| &l.editor)),
-        term_program: std::env::var("TERM_PROGRAM").ok(),
+        term_program,
         macos: cfg!(target_os = "macos"),
+        ..Default::default()
     }
+}
+
+/// How long one lookup program (`ply ls --json`, `xdg-mime`) may take before it is killed
+/// and its answer counted as unknown.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Resolve the editor (Linux, `editor.command` at its default) with what other programs
+/// know: the Ply session for a terminal editor ([`ply_session`]) and, when the answer is
+/// the last resort `xdg-open`, whether it would open a window ([`xdg_open_problem`]).
+/// Runs those programs, each bounded by [`LOOKUP_LIMIT`]: call it off the main thread.
+pub fn resolve_editor_with_lookups(
+    configured: &[String],
+    mut env: ermine_core::editor::EditorEnv,
+    file: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    use ermine_core::editor::{is_xdg_open, resolve};
+    env.ply_session = ply_session();
+    let resolved = resolve(configured, &env, &which);
+    if let Ok(argv) = &resolved
+        && is_xdg_open(argv)
+    {
+        env.xdg_open_unusable = xdg_open_problem(file);
+        let resolved = resolve(configured, &env, &which);
+        tracing::debug!(?env, ?resolved, "editor");
+        return resolved;
+    }
+    tracing::debug!(?env, ?resolved, "editor");
+    resolved
+}
+
+/// The live Ply session an editor tab opens in (`ermine_core::editor::ply_session` of
+/// `ply ls --json`), only from a plyd that already runs: `ply ls` would start one (and
+/// with it the saved sessions' shells) when none does.
+fn ply_session() -> Option<String> {
+    let ply = which("ply")?;
+    let socket = klug_paths::socket_path(klug_paths::Product::Ply)?;
+    std::os::unix::net::UnixStream::connect(&socket).ok()?;
+    let out = output_within(&ply, &["ls", "--json"], LOOKUP_LIMIT)?;
+    let session = ermine_core::editor::ply_session(&serde_json::from_str(&out).ok()?);
+    tracing::debug!(found = session.is_some(), "ply session for the editor");
+    session
+}
+
+/// Why `xdg-open FILE` would open no window, as `xdg-open`'s generic path finds the
+/// handler: `xdg-mime query filetype` (text/plain without a file), then `xdg-mime query
+/// default`, then that desktop entry in the XDG data directories
+/// (`ermine_core::editor::desktop_entry_problem`). None when it would open one or when
+/// something could not be learnt: xdg-open is then tried, and its exit status shown.
+fn xdg_open_problem(file: Option<&Path>) -> Option<String> {
+    let xdg_mime = which("xdg-mime")?;
+    let first = |out: String| {
+        let line = out.lines().next().unwrap_or("");
+        line.split(';').next().unwrap_or("").trim().to_string()
+    };
+    let mime = file
+        .and_then(|f| {
+            output_within(
+                &xdg_mime,
+                &["query", "filetype", &f.to_string_lossy()],
+                LOOKUP_LIMIT,
+            )
+        })
+        .map(first)
+        .filter(|m| m.contains('/'))
+        .unwrap_or_else(|| "text/plain".into());
+    let desktop = first(output_within(
+        &xdg_mime,
+        &["query", "default", &mime],
+        LOOKUP_LIMIT,
+    )?);
+    if desktop.is_empty() {
+        return Some(format!("no default application for {mime}"));
+    }
+    let text = desktop_entry(&desktop)?;
+    let problem = ermine_core::editor::desktop_entry_problem(&text)?;
+    // Debian's xdg-open runs a terminal entry in `$TERMINAL` or `x-terminal-emulator`
+    // (xdg-utils 1.1.3-4.1, read 2026-12-19); with either installed it may open a window.
+    let terminal_for_it = std::env::var("TERMINAL")
+        .ok()
+        .and_then(|t| t.split_whitespace().next().map(String::from))
+        .and_then(|t| which(&t))
+        .or_else(|| which("x-terminal-emulator"));
+    if problem == "runs in a terminal" && terminal_for_it.is_some() {
+        return None;
+    }
+    Some(format!(
+        "the default application for {mime}, {desktop}, {problem}"
+    ))
+}
+
+/// The text of desktop entry `id` (`vim.desktop`) from `$XDG_DATA_HOME/applications`
+/// and each `$XDG_DATA_DIRS/applications`, the first found.
+fn desktop_entry(id: &str) -> Option<String> {
+    if id.contains('/') {
+        return None;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| format!("{home}/.local/share"));
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::iter::once(data_home.as_str())
+        .chain(data_dirs.split(':'))
+        .filter(|d| !d.is_empty())
+        .find_map(|d| std::fs::read_to_string(Path::new(d).join("applications").join(id)).ok())
+}
+
+/// `program args`' stdout when it exits 0 within `limit` (at most 4 MiB of it); None when
+/// it cannot start, fails, or takes longer (then it is killed). Blocks: call it off the
+/// main thread.
+fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut c = Command::new(program);
+    c.args(args)
+        .env("PATH", editor_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    scrub_env(&mut c);
+    let mut child = c.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Read while it runs, so a big answer never fills the pipe and stalls it.
+    std::thread::Builder::new()
+        .name("lookup-output".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(4 << 20).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+        .ok()?;
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::debug!("{} took over {limit:?}", program_name(program));
+                return None;
+            }
+        }
+    };
+    let out = rx
+        .recv_timeout(
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_millis(200)),
+        )
+        .ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `which`: the full path of an executable on `editor_path()`; a path (with `/`, `~`
@@ -657,6 +855,9 @@ pub fn which(name: &str) -> Option<String> {
 const QUICK_EXIT: Duration = Duration::from_secs(2);
 /// ...until it has not changed for this long.
 const DETACHED_IDLE: Duration = Duration::from_secs(30 * 60);
+/// An editor in a terminal that returns at once (`ply run`, `ermine_core::editor::DONE`)
+/// reports its exit; the watcher waits for that at most this long (the one-day rule).
+const DONE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Open `file` in `editor.command` and report its contents whenever it changes (saved while
 /// the editor runs, or at exit). `on_update` runs on the main thread each time; `on_done`
@@ -674,7 +875,16 @@ pub fn edit_file(
     let Some((cmd, args)) = command.split_first() else {
         return Err("editor.command is empty".into());
     };
-    let args = ermine_core::editor::fill(args, &file.to_string_lossy(), line, column);
+    let mut args = ermine_core::editor::fill(args, &file.to_string_lossy(), line, column);
+    // A terminal that returns at once: the editor's exit status comes in this file.
+    let done = match args.iter().position(|a| a == ermine_core::editor::DONE) {
+        Some(i) => {
+            let path = runtime_dir()?.join(unique_name("editor-done-"));
+            args[i] = path.to_string_lossy().into_owned();
+            Some(path)
+        }
+        None => None,
+    };
     let cmd = expand_user(cmd);
     let started = std::time::Instant::now();
     let mut c = Command::new(&cmd);
@@ -725,8 +935,37 @@ pub fn edit_file(
                     report(&mut last_text);
                 }
             };
-            let ok = matches!(status, Some(s) if s.success());
-            if ok && started.elapsed() < QUICK_EXIT {
+            let mut ok = matches!(status, Some(s) if s.success());
+            // The launcher's own failure (`ply run` refused) is reported below as the
+            // editor's; past it the editor's status comes in the done file.
+            let mut code = status.and_then(|s| s.code());
+            if let Some(done) = done.as_ref().filter(|_| ok) {
+                tracing::debug!("editor runs in a terminal tab; waiting for its exit");
+                let since = std::time::Instant::now();
+                let written = loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    // Written in one `echo`, complete once it ends with its newline; read
+                    // before the file's mtime, so a save just before the exit is seen.
+                    let exited = std::fs::read_to_string(done)
+                        .ok()
+                        .filter(|s| s.ends_with('\n'));
+                    let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+                    if mtime.is_some() && mtime != last_mtime {
+                        last_mtime = mtime;
+                        report(&mut last_text);
+                    }
+                    if let Some(s) = exited {
+                        break s.trim().parse::<i32>().ok();
+                    }
+                    if since.elapsed() > DONE_LIMIT {
+                        tracing::debug!("editor did not report an exit within a day");
+                        break Some(0);
+                    }
+                };
+                let _ = std::fs::remove_file(done);
+                code = written;
+                ok = written == Some(0);
+            } else if ok && started.elapsed() < QUICK_EXIT {
                 tracing::debug!(
                     "editor returned at once; watching {} until {} min without a change",
                     file.display(),
@@ -746,7 +985,6 @@ pub fn edit_file(
             if ok {
                 report(&mut last_text);
             } else {
-                let code = status.and_then(|s| s.code());
                 let detail = stderr
                     .map(|mut e| {
                         let mut buf = String::new();
@@ -875,6 +1113,31 @@ mod tests {
         let pid = start_detached("/bin/sh", &["-c".into(), "exit 0".into()]).unwrap();
         assert!(reaped_within(pid, Duration::from_secs(2)), "sh is a zombie");
         assert!(start_detached("/nonexistent/ermine-test", &[]).is_err());
+    }
+
+    /// The output kept for `:spawn --output` stays under its cap however much is printed,
+    /// with the newest lines; under the cap nothing is dropped.
+    #[test]
+    fn output_is_ring_capped() {
+        let mut buf = String::new();
+        let mut dropped = false;
+        for i in 0..100_000 {
+            dropped |= push_capped(&mut buf, &format!("line {i}"), 1000);
+        }
+        assert!(dropped);
+        assert!(buf.len() <= 1500, "{}", buf.len());
+        assert!(buf.ends_with("line 99999\n"));
+        assert!(buf.starts_with("line "), "cut mid-line: {:?}", &buf[..20]);
+        let mut small = String::new();
+        assert!(!push_capped(&mut small, "a", 1000));
+        assert!(!push_capped(&mut small, "ü", 1000));
+        assert_eq!(small, "a\nü\n");
+        // Multi-byte text is cut at a character boundary.
+        let mut wide = String::new();
+        for _ in 0..1000 {
+            push_capped(&mut wide, "ééééééé", 100);
+        }
+        assert!(wide.len() <= 150);
     }
 
     #[test]

@@ -38,6 +38,10 @@ Requests without `id` are notifications (no reply). The browser sends notificati
 (events, see below) and, once a client registered a command, requests of its own; a
 client reads lines and tells them apart by the presence of `method`.
 
+A client must read what the browser sends: once 64 MiB of replies and events wait for a
+client that does not read, the browser closes its connection, and a request
+line longer than 16 MiB closes it too. Reconnect to go on.
+
 qutebrowser's IPC JSON (`{"args": [...], "target_arg": ..., "protocol_version": 1}`) is
 accepted on the same socket and treated as `instance.open`.
 

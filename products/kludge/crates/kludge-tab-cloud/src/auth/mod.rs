@@ -549,6 +549,8 @@ struct Entry {
     /// [`kludge_storage::cloud_creds_generation`] when it was taken: a
     /// logout since then drops it.
     generation: u64,
+    /// When [`CredCache::get`] last answered with it (the sweep's age).
+    used: SystemTime,
 }
 
 impl Default for CredCache {
@@ -638,11 +640,12 @@ impl CredCache {
         let print = Self::print(env, source);
         let generation = self.generation();
         let mut map = self.entries.lock().await;
-        if let Some(e) = map.get(&env.profile)
+        if let Some(e) = map.get_mut(&env.profile)
             && e.print == print
             && self.current(e, generation)
             && self.fresh(&e.creds)
         {
+            e.used = self.now();
             return Ok(e.creds.clone());
         }
         map.remove(&env.profile);
@@ -661,6 +664,7 @@ impl CredCache {
                         print,
                         creds: c.clone(),
                         generation,
+                        used: now,
                     },
                 );
                 return Ok(c);
@@ -681,9 +685,40 @@ impl CredCache {
                 print,
                 creds: c.clone(),
                 generation,
+                used: now,
             },
         );
         Ok(c)
+    }
+
+    /// Drop the sets in memory that can no longer be used - expired, or
+    /// voided by a logout - and any unused for
+    /// [`kludge_idle::MAX_IDLE`]: a token set is still in the store
+    /// (`cloud/creds`) and static keys come from the profile, so the next
+    /// [`CredCache::get`] finds them again without a login. Run every
+    /// few minutes by the server's sweep; skipped while a refresh holds
+    /// the lock. How many went. (`Creds` holds plain `String`s: nothing
+    /// to zeroize with.)
+    pub fn sweep_expired(&self) -> usize {
+        let now = self.now();
+        let generation = self.generation();
+        let Ok(mut map) = self.entries.try_lock() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|_, e| {
+            let expired = e.creds.expires_at.is_some_and(|at| at <= now);
+            let idle = now
+                .duration_since(e.used)
+                .is_ok_and(|age| age >= kludge_idle::MAX_IDLE);
+            !expired && !idle && self.current(e, generation)
+        });
+        before - map.len()
+    }
+
+    /// Sets held in memory (tests).
+    pub fn held(&self) -> usize {
+        self.entries.try_lock().map(|m| m.len()).unwrap_or(0)
     }
 
     /// The screen-safe state of `profile`'s cached set, if any (never
@@ -916,6 +951,58 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
+    }
+
+    /// The memory rule: the sweep drops expired sets and ones unused
+    /// for a day, keeps one in use, and a dropped set comes back on use.
+    #[test]
+    fn sweep_drops_expired_and_day_unused_sets_and_keeps_a_used_one() {
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let fake = Arc::new(FakeEndpoint {
+            calls: AtomicUsize::new(0),
+            life: Duration::from_secs(3600),
+            now: now.clone(),
+            fail: Mutex::new(false),
+            seen: Mutex::new(Vec::new()),
+        });
+        let clock_now = now.clone();
+        let cache = CredCache::with_clock(Arc::new(move || {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(clock_now.load(Ordering::SeqCst))
+        }))
+        .with_generation(|| 0);
+        let src = AccountLogin::with_exchange(fake.clone());
+        let rt = rt();
+        rt.block_on(cache.get(&env("dev", "pw1"), &src)).unwrap();
+        rt.block_on(cache.get(&env("qa", "pw1"), &src)).unwrap();
+        assert_eq!(cache.sweep_expired(), 0, "both valid and fresh");
+        assert_eq!(cache.held(), 2);
+        // An hour and a bit: both tokens expired - dropped by the sweep,
+        // not left for the next `get`.
+        now.fetch_add(3601, Ordering::SeqCst);
+        assert_eq!(cache.sweep_expired(), 2);
+        assert_eq!(cache.held(), 0);
+
+        // A set that never expires (static keys): kept while used, gone
+        // a day after its last use.
+        let keys = StaticKeys;
+        let st = CloudEnv::new(
+            "st",
+            vec![
+                ("AWS_ACCESS_KEY_ID".into(), "AKIAFAKE".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "fake-secret".into()),
+                ("AWS_REGION".into(), "eu-west-1".into()),
+            ],
+            vec![],
+        );
+        rt.block_on(cache.get(&st, &keys)).unwrap();
+        now.fetch_add(23 * 3600, Ordering::SeqCst);
+        rt.block_on(cache.get(&st, &keys)).unwrap();
+        now.fetch_add(23 * 3600, Ordering::SeqCst);
+        assert_eq!(cache.sweep_expired(), 0, "used 23 h ago");
+        now.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(cache.sweep_expired(), 1, "unused for a day");
+        // It comes back on use.
+        assert!(rt.block_on(cache.get(&st, &keys)).is_ok());
     }
 
     /// Plan test 2 (the cache half): one exchange while the token is

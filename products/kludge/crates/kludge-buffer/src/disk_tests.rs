@@ -279,3 +279,32 @@ fn scratch_buffers_follow_nothing() {
     feed(&mut n, ":e!\n");
     assert_eq!(n.text(), "x");
 }
+
+/// A view closing counts itself out of the shared store: the last view
+/// of a clean file releases its entry, and opening it again shows the
+/// file; a dirty file's entry survives every view closing, and the next
+/// open shows the unsaved text.
+#[test]
+fn closing_the_last_view_releases_a_clean_entry_and_keeps_unsaved_work() {
+    let e = env("close");
+    let docs = crate::shared::new_shared_docs();
+    let (clean, one) = open(&e, "clean.txt", "on disk\n", Some(docs.clone()));
+    let two = Buffer::open(&e.lsp, clean.clone(), Some(docs.clone())).unwrap();
+    drop(one);
+    assert!(
+        docs.lock().unwrap().snapshot(&clean).is_some(),
+        "a view is left"
+    );
+    drop(two);
+    assert!(docs.lock().unwrap().snapshot(&clean).is_none());
+    let again = Buffer::open(&e.lsp, clean.clone(), Some(docs.clone())).unwrap();
+    assert_eq!(again.text(), "on disk\n");
+
+    let (dirty, mut d) = open(&e, "dirty.txt", "a\n", Some(docs.clone()));
+    feed(&mut d, "ix");
+    assert!(d.has_unsaved_changes());
+    drop(d);
+    let back = Buffer::open(&e.lsp, dirty, Some(docs.clone())).unwrap();
+    assert_eq!(back.text(), "xa\n");
+    assert!(back.has_unsaved_changes());
+}

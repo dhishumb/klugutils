@@ -350,6 +350,27 @@ history (`ermine://history`) keeps every page as before. Sessions open the same 
 Ermine restores a session (at startup, `:restart`, an upgrade, `:session-load`) only each
 window's current tab loads, and the others load when you first select them.
 
+### What Ermine keeps for later, and for how long
+
+Ermine is meant to stay open for days, so nothing it keeps in memory grows for as long
+as it runs: each list has a fixed size, and what it keeps only for convenience is let go
+when it was not used for a day (checked at most once an hour, only while something is
+kept). What you typed or set yourself (command lines, marks, macros) stays however old:
+
+- `:undo` brings back tabs closed within the last day (up to `tabs.undo_stack_size`,
+  1000 at most). The command history (Up/Down in the command line) keeps up to
+  `completion.cmd_history_max_items` lines (5000 at most), however old.
+- A finished download leaves the download list a day after it finished (the file stays);
+  the list keeps at most 200 finished ones.
+- Scroll marks (1000 at most; past it the least recently used go) and macros (100 at
+  most) stay until Ermine quits. A "Continue once" on a safety warning lasts a day, then
+  the warning comes again.
+- The history in memory holds the 2,000 pages you visited last, the ones you visit
+  often, and everything from the last day, 20,000 at most. Older pages stay in the history
+  database on disk: `:open` still completes them, they come in a moment after the rest.
+
+Your history, bookmarks, sessions and downloaded files on disk are never touched by this.
+
 ### Why does Ermine show several processes?
 
 Ermine is Chromium inside, and Chromium splits a browser into processes so that a crashed
@@ -557,15 +578,22 @@ The editor is `editor.command`. While it is still qutebrowser's default (gvim), 
 picks one:
 
 1. `$VISUAL`, then `$EDITOR`. A GUI editor gets its wait flag (`code`, `cursor`,
-   `zed` get `--wait`, `subl` and `mate` get `-w`). On macOS a terminal editor (`nvim`,
-   `vim`, `hx`) opens in a new Ghostty window when Ghostty is installed; on Linux a
-   terminal editor needs `editor.command` (below).
+   `zed` get `--wait`, `subl` and `mate` get `-w`). A terminal editor (`nvim`, `vim`,
+   `hx`, `kl`) opens in a terminal: on macOS a new Ghostty window when Ghostty is
+   installed; on Linux a new tab of your Ply session (the one whose window you were in
+   last; Ermine never starts Ply for it), else a new window of `st`, `xterm`,
+   `alacritty` or `kitty`, the first installed. The terminal Ermine was started from
+   comes first.
 2. `gvim`, if installed.
-3. macOS TextEdit (`open -W -n -t`), Linux `xdg-open`.
+3. macOS TextEdit (`open -W -n -t`), Linux `xdg-open`. On Linux Ermine first checks that
+   the file's default application opens a window of its own: one that runs in a terminal
+   (`vim.desktop`) would open nothing.
 
-Started from the Dock, Ermine reads `$VISUAL`, `$EDITOR` and `$PATH` from your login shell.
-To choose yourself, set `editor.command`, for example
-`["kitty", "nvim", "{file}"]`; the command must not return before you close the file.
+When none of these works, the statusbar says what was tried. Started from the Dock,
+Ermine reads `$VISUAL`, `$EDITOR` and `$PATH` from your login shell. To choose yourself,
+set `editor.command`, for example `["kitty", "nvim", "{file}"]`; the command must not
+return before you close the file. If the editor exits with an error, or cannot be
+started, the statusbar says so.
 
 ## Copy and paste
 

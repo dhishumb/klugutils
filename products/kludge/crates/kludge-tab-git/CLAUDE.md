@@ -344,7 +344,11 @@ is the JSON list of viewed paths (one `get` per open). Target ids:
 `worktree:unstaged`, `worktree:staged`, `commit:<sha>`, `pr#<n>`,
 `range:<base>..<head>`, `stash@{n}`, `conflicts`. Loaded on the worker; the tab
 mirrors them in memory (`viewed_mem`) so a reopen doesn't race the
-write it just queued.
+write it just queued. The memo is a `kludge_idle::IdleMap` of at most
+`VIEWED_MEM_CAP` (64) targets, the least recently used dropped first
+(the store has them all); `Tab::shed_idle` (a day without input) empties
+it and the review's diff / highlight caches (`Caches::clear`). Test:
+`the_viewed_memo_is_bounded_and_a_day_idle_empties_the_caches`.
 
 ### Review keys
 

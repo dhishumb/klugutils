@@ -147,6 +147,11 @@ target gets current caps.
   changes no cell but moves or hides the cursor (a `Left` in an input)
   still sends one cells-less frame, once (`sent_cursor`, reset by
   `clear`). The client blits the cursor only while `cursor_visible`.
+- **`frame_queue`** — the session's bounded outbound stream:
+  `channel() -> (FrameSender, FrameReceiver)`, `FrameSink` (what
+  `WireBackend` sends into: a `FrameSender` in the server, a plain
+  `mpsc::Sender<ServerMsg>` in tests), `RepaintHandle` (`take_repaint`,
+  `coalesced`, `queued`). See Gotchas.
 - **`glyphs`** — `GlyphWidths`, the probe's pure halves
   (`build_probe_bytes` / `parse_cpr_replies` / `classify`) and
   `NormalizingBackend`.
@@ -361,6 +366,22 @@ status`'s index line).
 
 - **Sends are best-effort.** A session outlives its client, so frames
   rendered while detached go nowhere. That's the design, not a failure.
+- **The outbound queue is bounded, and a dropped frame costs a full
+  repaint** (`frame_queue`, the memory rule). Frames are cell diffs
+  against the client's mirror, so one cannot simply be dropped. A client
+  that stops reading lets at most `MAX_FRAMES` (64) frames or
+  `MAX_CELLS` (256k) cells queue; past either, the queue removes every
+  queued `Frame` and `Redraw` (all other messages keep their order),
+  sets `repaint`, and drops each further `Frame` until a `Redraw`
+  arrives. The session's `WireFrontend::redraw_requested` sees
+  `take_repaint()` and calls `terminal.clear()`, which sends that
+  `Redraw` (the client clears its screen and mirror) and empties
+  ratatui's previous buffer, so the next draw sends every cell. The
+  client ends on the latest picture, whatever was dropped. Tests:
+  `frame_queue::tests::{under_the_bound_every_message_keeps_its_order,
+  past_the_bound_frames_coalesce_and_the_rest_keeps_its_order,
+  the_cell_bound_holds, a_stalled_client_ends_with_the_last_picture,
+  the_receiver_ends_with_the_sender}`.
 - **After a resize, always force a full repaint.** ratatui diffs against
   its previous buffer; painting new geometry against the old one leaves
   debris on the client's screen. `WireBackend::resize` records the size,

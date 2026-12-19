@@ -16,6 +16,8 @@ kludge-agents  = { path = "../kludge-agents", default-features = false }
 kludge-kg      = { path = "../kludge-kg" }
 # `Tab::config_changed`'s argument, forwarded to the embedded DB view.
 kludge-config  = { path = "../kludge-config" }
+# The memory rule (`IdleMap`): std only, in-repo.
+kludge-idle    = { path = "../kludge-idle" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

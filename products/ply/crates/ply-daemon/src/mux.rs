@@ -145,9 +145,10 @@ fn send_event(events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>, e
 type ChildSlot = Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>;
 
 /// After the daemon's term parsed something: the client's parser answers
-/// queries and renders images; ours just keeps state, so drop those side
-/// channels, and take what the program wants the user told. However many
-/// bells, one: it is the same "come and look".
+/// queries and renders images; ours just keeps state (and skips images as
+/// they arrive: `Term::keep_images`), so drop those side channels, and
+/// take what the program wants the user told. However many bells, one: it
+/// is the same "come and look".
 fn drain_side_channels(t: &mut ply_term::Term) -> (Vec<ply_term::Notice>, bool) {
     let _ = t.take_responses();
     let _ = t.drain_kitty_images();
@@ -553,7 +554,9 @@ impl Pane {
         let writer = pair.master.take_writer().context("take writer")?;
         let reader = pair.master.try_clone_reader().context("clone reader")?;
 
-        let term = Arc::new(std::sync::Mutex::new(ply_term::Term::new(rows, cols)));
+        let mut term = ply_term::Term::new(rows, cols);
+        term.keep_images(false);
+        let term = Arc::new(std::sync::Mutex::new(term));
         // Paint the restored screen in before the reader thread is spawned,
         // so the new shell's first prompt lands on top of the old one
         // rather than racing it.
@@ -619,6 +622,7 @@ impl Pane {
         let reader = master.try_clone_reader().context("clone reader")?;
 
         let mut term = ply_term::Term::new(entry.rows.max(1), entry.cols.max(1));
+        term.keep_images(false);
         term.feed(&entry.screen);
         let _ = term.take_responses();
         let _ = term.drain_kitty_images();
@@ -1456,11 +1460,15 @@ impl Session {
         let Some(wi) = self.window_of(id) else {
             self.panes.remove(&id);
             self.returns.remove(&id);
+            self.pane_names.remove(&id);
             return false;
         };
         if let Some(fi) = self.windows[wi].floating.iter().position(|f| f.pane == id) {
             self.windows[wi].floating.remove(fi);
             self.panes.remove(&id);
+            // Its label goes with it: kept, it was saved and sent in every
+            // layout for the session's whole life.
+            self.pane_names.remove(&id);
             let w = &mut self.windows[wi];
             let next = w
                 .floating
@@ -1473,6 +1481,12 @@ impl Session {
                 w.focused = next;
             }
             self.refocus_clients(id, next);
+            // The tab stays, as below for a tiled pane.
+            if let Some(r) = self.returns.remove(&id)
+                && next != id
+            {
+                self.returns.insert(next, r);
+            }
             return true;
         }
         let closed_in_tree = self.windows[wi].tree.close(id);
@@ -1504,6 +1518,7 @@ impl Session {
             return true;
         }
         self.panes.remove(&id);
+        self.pane_names.remove(&id);
         let w = &mut self.windows[wi];
         let next = leaves(&w.tree).first().copied().unwrap_or(id);
         if w.focused == id {
@@ -1567,6 +1582,20 @@ impl Session {
         !self.deleted && self.panes.values().all(|p| p.has_exited())
     }
 
+    /// `RenamePane`: label a pane of this session, trimmed and cut to
+    /// `PANE_LABEL_MAX` chars; an empty name takes the label away. A
+    /// label for an id that is not one of its panes is not kept: before,
+    /// it was saved and sent in every layout with nothing to show it on,
+    /// for the session's life, and the name had no length limit.
+    pub fn label_pane(&mut self, pane: PaneId, name: &str) {
+        let label = pane_label(name);
+        if label.is_empty() {
+            self.pane_names.remove(&pane);
+        } else if self.panes.contains_key(&pane) {
+            self.pane_names.insert(pane, label.to_string());
+        }
+    }
+
     /// Take a live pane out of this session, keeping it alive, for a move
     /// into another window or session. Unlike `remove_pane` the `Arc` is
     /// handed back rather than dropped, so the PTY and the process on the
@@ -1582,10 +1611,13 @@ impl Session {
             .get(&id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no such pane: {id}"))?;
+        // Before `remove_pane`, which forgets it: the label moves with the
+        // pane.
+        let name = self.pane_names.get(&id).cloned();
         if !self.remove_pane(id) {
             anyhow::bail!("can't move a session's only pane");
         }
-        Ok((pane, self.pane_names.remove(&id)))
+        Ok((pane, name))
     }
 
     /// Would `detach_pane` succeed? Checked up front so a refused move
@@ -2381,15 +2413,21 @@ impl Mux {
     ///   - `Err` if the on-disk delete failed (in-memory removal still happens)
     pub async fn delete(&mut self, name: &str) -> Result<bool> {
         let in_mem_arc = self.sessions.remove(name);
-        // Kill the shells so PTYs close cleanly. Drop the Session afterwards.
+        // Kill the shells so PTYs close cleanly. The supervisor lets go of
+        // the session once they have all exited (`forget_deleted`).
         if let Some(arc) = in_mem_arc.as_ref() {
             let mut sess = arc.lock().await;
             sess.deleted = true;
             // The commands its shells ran are history, not the session's.
             record_history(&self.storage, take_history(&sess));
+            self.notices
+                .clear(&sess.panes.keys().copied().collect::<Vec<_>>());
             for pane in sess.panes.values() {
                 pane.kill();
             }
+            // Windows on it close, as when its last shell exits: they
+            // would otherwise sit on panes that are all about to die.
+            let _ = sess.events_tx.send(SessionEvent::Ended);
         }
         let in_mem = in_mem_arc.is_some();
         let on_disk = self.storage.load_layout(name).ok().flatten().is_some();
@@ -2417,6 +2455,8 @@ impl Mux {
             let mut sess = arc.lock().await;
             sess.deleted = true;
             record_history(&self.storage, take_history(&sess));
+            self.notices
+                .clear(&sess.panes.keys().copied().collect::<Vec<_>>());
             for pane in sess.panes.values() {
                 pane.kill();
             }
@@ -2868,6 +2908,9 @@ async fn supervisor(
                     end_session(&mux, &session_arc, &storage).await;
                     return;
                 }
+                if forget_deleted(&mut s, &notices) {
+                    return;
+                }
                 if !changed {
                     continue;
                 }
@@ -2892,6 +2935,9 @@ async fn supervisor(
                     .collect();
                 let mut changed = false;
                 let any_dead = !dead.is_empty();
+                // Their `PaneExit`s may be among what was missed: their
+                // marks go here instead.
+                notices.clear(&dead);
                 for id in dead {
                     if let Some(p) = s.panes.get(&id) {
                         record_history(&storage, take_pane_history(&s.name, p));
@@ -2904,6 +2950,9 @@ async fn supervisor(
                     end_session(&mux, &session_arc, &storage).await;
                     return;
                 }
+                if forget_deleted(&mut s, &notices) {
+                    return;
+                }
                 if changed {
                     s.apply_layout().await;
                     // Disk first: a client may act on the Layout (or the daemon may
@@ -2914,6 +2963,27 @@ async fn supervisor(
             }
         }
     }
+}
+
+/// A session `delete` / `clear_all` took out of the mux, once every one
+/// of its programs has exited: drop its panes (each one's pty master and
+/// scrollback) and tell the supervisor to return, so the task, its
+/// receiver and its hold on the session go too. `is_spent` is false for a
+/// deleted session and the only tab keeps its last pane (`remove_pane`),
+/// so without this the supervisor waited for good, holding all of it,
+/// once per `ply delete`. A window still attached keeps only the empty
+/// session until it goes. Returns whether the supervisor is done.
+fn forget_deleted(s: &mut Session, notices: &crate::notices::Notices) -> bool {
+    if !s.deleted || !s.panes.values().all(|p| p.has_exited()) {
+        return false;
+    }
+    let ids: Vec<PaneId> = s.panes.keys().copied().collect();
+    notices.clear(&ids);
+    s.panes.clear();
+    s.pane_names.clear();
+    s.returns.clear();
+    tracing::info!(session = %s.name, "deleted session let go");
+    true
 }
 
 /// The last shell of `session` exited, and the caller has marked it
@@ -4065,6 +4135,56 @@ pub async fn inspect_pane(
         windows: windows as u32,
         output_moved: p.seq() != seq,
     })
+}
+
+/// Longest pane label kept, in chars: a label is a tab-strip word, and
+/// each one is saved and sent in every layout for as long as its pane
+/// lives.
+pub const PANE_LABEL_MAX: usize = 256;
+
+/// A label as `Session::label_pane` keeps it: trimmed, and cut to
+/// `PANE_LABEL_MAX` chars on a char boundary.
+fn pane_label(name: &str) -> &str {
+    let t = name.trim();
+    match t.char_indices().nth(PANE_LABEL_MAX) {
+        Some((i, _)) => t[..i].trim_end(),
+        None => t,
+    }
+}
+
+/// How often the slow sweep runs (`sweep`). It rides the daemon's
+/// existing five-minute tick, so it wakes nothing that wasn't awake.
+pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The slow sweep, about hourly: let go of what plyd keeps for
+/// convenience and no longer uses, by its age rule, never the user's
+/// content (screens, scrollback, layouts). Each pane's term
+/// (`Term::sweep`: unfinished images past their time, link targets no
+/// cell points at, empty buffers' room; a pane nothing was printed to
+/// since costs a comparison), the notices' rate-limit stamps past their
+/// limit, and marks of panes that are nowhere any more. `now` is a
+/// parameter so a test can bring its own clock.
+///
+/// In phases, per the lock order: the mux only to copy out the handles,
+/// then one session at a time only to copy out its panes, then one term
+/// lock at a time.
+pub async fn sweep(mux: &Arc<Mutex<Mux>>, now: std::time::Instant) {
+    let (sessions, notices) = {
+        let m = mux.lock().await;
+        (m.snapshot_handles(), m.notices())
+    };
+    let mut live = std::collections::HashSet::new();
+    for (_, s) in sessions {
+        let panes: Vec<Arc<Pane>> = s.lock().await.panes.values().cloned().collect();
+        for p in panes {
+            live.insert(p.id);
+            if let Ok(mut t) = p.term.lock() {
+                t.sweep(now);
+            }
+        }
+    }
+    notices.sweep(now);
+    notices.keep_marks_of(&live);
 }
 
 /// Live panes per session, for `StopDaemon` to refuse on. Sessions only
@@ -6226,5 +6346,282 @@ mod tests {
         for p in [&prog, &sh] {
             p.kill();
         }
+    }
+
+    /// A session with `windows` and nothing running: what `remove_pane`
+    /// works on is the layout and the side maps, not the processes.
+    fn bare_session(windows: Vec<Window>) -> Session {
+        Session {
+            name: "bare".into(),
+            windows,
+            active: 0,
+            panes: HashMap::new(),
+            cols: 80,
+            rows: 24,
+            events_tx: broadcast::channel(16).0,
+            pane_names: HashMap::new(),
+            deleted: false,
+            client_sizes: HashMap::new(),
+            client_focus: HashMap::new(),
+            last_used: 0,
+            layout_pending: false,
+            created_locked: false,
+            returns: HashMap::new(),
+        }
+    }
+
+    fn tab(name: &str, first: u64) -> Window {
+        Window::with_defaults(name.into(), PaneId(first), &ply_config::Layout::default())
+    }
+
+    /// A pane that exits while its tab stays takes its label with it, tiled
+    /// or floating, and a float's "go back here" moves to a pane still in
+    /// the tab, as a tiled pane's does. Before, both labels were kept, saved
+    /// and sent in every layout for the session's life, and the float's
+    /// return entry stayed for good.
+    #[test]
+    fn a_pane_that_exits_takes_its_label_and_return_with_it() {
+        let (a, b, f) = (PaneId(1), PaneId(2), PaneId(3));
+        let mut w = tab("1", 1);
+        assert!(w.tree.split(a, b, SplitDir::Vertical));
+        w.floating.push(FloatPane {
+            pane: f,
+            rect: Rect::new(1, 1, 10, 5),
+        });
+        let mut s = bare_session(vec![w, tab("2", 4)]);
+        for (p, n) in [(a, "a"), (b, "b"), (f, "f"), (PaneId(4), "d")] {
+            s.pane_names.insert(p, n.into());
+        }
+        let back = RunReturn {
+            clients: vec![(7, PaneId(4))],
+            default: PaneId(4),
+        };
+        s.returns.insert(f, back.clone());
+
+        assert!(s.remove_pane(f));
+        assert!(!s.pane_names.contains_key(&f), "the float's label kept");
+        assert_eq!(s.returns.get(&a), Some(&back), "the float's return lost");
+        assert!(!s.returns.contains_key(&f), "the float's return kept");
+
+        assert!(s.remove_pane(b));
+        assert!(
+            !s.pane_names.contains_key(&b),
+            "the tiled pane's label kept"
+        );
+        let left: Vec<&str> = {
+            let mut v: Vec<&str> = s.pane_names.values().map(String::as_str).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(left, ["a", "d"]);
+    }
+
+    /// A label is kept only for a pane of the session, and only so long.
+    #[test]
+    fn a_label_is_kept_only_for_a_pane_and_only_so_long() {
+        let (a, nowhere) = (PaneId(1), PaneId(77));
+        let mut s = bare_session(vec![tab("1", 1)]);
+        let (tx, _rx) = broadcast::channel(4);
+        let p = Arc::new(Pane::spawn_with(a, 24, 80, tx, sleeper()).unwrap());
+        s.panes.insert(a, p.clone());
+
+        s.label_pane(nowhere, "ghost");
+        assert!(s.pane_names.is_empty(), "a label for no pane was kept");
+
+        s.label_pane(a, &format!("  {}  ", "é".repeat(10_000)));
+        let kept = &s.pane_names[&a];
+        assert_eq!(kept.chars().count(), PANE_LABEL_MAX);
+        assert!(kept.chars().all(|c| c == 'é'));
+
+        s.label_pane(a, "   ");
+        assert!(
+            s.pane_names.is_empty(),
+            "an empty name takes the label away"
+        );
+        p.kill();
+    }
+
+    /// Moving a pane takes its label along (`detach_pane`), now that
+    /// `remove_pane` forgets labels: even the last pane of a tab, whose
+    /// label the window's removal used to drop before the move read it.
+    #[tokio::test]
+    async fn a_moved_pane_keeps_its_label() {
+        let (tx, _rx) = broadcast::channel(16);
+        let (a, b) = (PaneId(1), PaneId(2));
+        let mut s = bare_session(vec![tab("1", 1), tab("2", 2)]);
+        for id in [a, b] {
+            let p = Pane::spawn_with(id, 24, 80, tx.clone(), sleeper()).unwrap();
+            s.panes.insert(id, Arc::new(p));
+        }
+        s.pane_names.insert(b, "logs".into());
+        let (pane, name) = s.detach_pane(b).unwrap();
+        assert_eq!(name.as_deref(), Some("logs"));
+        assert!(!s.pane_names.contains_key(&b));
+        pane.kill();
+        for p in s.panes.values() {
+            p.kill();
+        }
+    }
+
+    /// `ply delete` of a live session: its windows are told (`Ended`), its
+    /// marks go, and once its programs have exited nothing holds it any
+    /// more: not its supervisor, not its periodic flush (and so not its
+    /// panes, their pty masters and scrollback). Before, the supervisor
+    /// waited for good on a last pane that never leaves the only tab.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_session_is_let_go_once_its_programs_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let mux = Mux::shared(storage, test_image());
+        let (sess, pane) = {
+            let mut m = mux.lock().await;
+            let sess = m.create_with("doomed", 24, 80, sleeper()).unwrap();
+            let pane = sess.lock().await.focused();
+            m.notices().set_mark(pane, ply_protocol::Mark::Done);
+            (sess, pane)
+        };
+        let mut rx = sess.lock().await.events_tx.subscribe();
+        let held = Arc::downgrade(&sess);
+        drop(sess);
+        assert!(mux.lock().await.delete("doomed").await.unwrap());
+        assert_eq!(mux.lock().await.notices().mark_of(pane), None);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(SessionEvent::Ended) => return true,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await;
+        assert_eq!(ended, Ok(true), "a window on it was never told");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while held.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deleted session is still held"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `clear_all` lets go of every session it cleared, the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleared_sessions_are_let_go_once_their_programs_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let mux = Mux::shared(storage, test_image());
+        let held: Vec<_> = {
+            let mut m = mux.lock().await;
+            ["one", "two"]
+                .into_iter()
+                .map(|n| Arc::downgrade(&m.create_with(n, 24, 80, sleeper()).unwrap()))
+                .collect()
+        };
+        mux.lock().await.clear_all().await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while held.iter().any(|w| w.upgrade().is_some()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a cleared session is still held"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A supervisor that fell behind finds the panes that died meanwhile
+    /// and closes them; their marks go too, since their `PaneExit` may be
+    /// what it missed. Before, a mark missed that way stayed for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lagged_supervisor_clears_the_marks_of_the_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let notices = Arc::new(crate::notices::Notices::pinned(Default::default()));
+        let (tx, rx) = broadcast::channel(1);
+        let (live, dead) = (PaneId(1), PaneId(2));
+        let mut s = bare_session(vec![tab("1", 1), tab("2", 2)]);
+        s.events_tx = tx.clone();
+        let quick = SpawnOpts {
+            argv_override: Some(vec!["/usr/bin/true".into()]),
+            ..Default::default()
+        };
+        s.panes.insert(
+            live,
+            Arc::new(Pane::spawn_with(live, 24, 80, tx.clone(), sleeper()).unwrap()),
+        );
+        let gone = Arc::new(Pane::spawn_with(dead, 24, 80, tx.clone(), quick).unwrap());
+        s.panes.insert(dead, gone.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !gone.has_exited() {
+            assert!(std::time::Instant::now() < deadline, "true never exited");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        notices.set_mark(dead, ply_protocol::Mark::Done);
+        // Push its `PaneExit` out of the one-slot channel: the supervisor
+        // starts lagged.
+        for _ in 0..3 {
+            let _ = tx.send(SessionEvent::Raise);
+        }
+        let sess = Arc::new(Mutex::new(s));
+        tokio::spawn(supervisor(
+            sess.clone(),
+            std::sync::Weak::new(),
+            storage,
+            notices.clone(),
+            rx,
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sess.lock().await.panes.contains_key(&dead) {
+            assert!(std::time::Instant::now() < deadline, "the dead pane stayed");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(notices.mark_of(dead), None, "its mark outlived it");
+        let s = sess.lock().await;
+        for p in s.panes.values() {
+            p.kill();
+        }
+    }
+
+    /// The slow sweep, with its own clock: link targets no cell points at
+    /// any more go from a pane's term, a rate-limit stamp past its limit
+    /// goes, and a mark of a pane that is nowhere goes; what is still in
+    /// use stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_slow_sweep_lets_go_of_what_is_no_longer_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let mux = Arc::new(Mutex::new(
+            Mux::new(storage, test_image())
+                .with_notices(crate::notices::Notices::pinned(Default::default())),
+        ));
+        let sess = mux.lock().await.create_with("s", 4, 20, sleeper()).unwrap();
+        let pane = sess.lock().await.panes.values().next().unwrap().clone();
+        {
+            let mut t = pane.term.lock().unwrap();
+            // Scrollback is the user's, and so are its links: a short one
+            // here, so the 300 links scroll out of it and then off.
+            t.set_max_history(2);
+            for n in 0..300 {
+                t.feed(format!("\x1b]8;;https://x.test/{n}\x1b\\L\x1b]8;;\x1b\\\r\n").as_bytes());
+            }
+            t.feed(b"\x1b[H\x1b[2J");
+            for _ in 0..8 {
+                t.feed(b"\r\n");
+            }
+            assert_eq!(t.link_table().0, 300, "collected before the sweep");
+        }
+        let notices = mux.lock().await.notices();
+        let t0 = std::time::Instant::now();
+        assert!(notices.attention_due(pane.id, t0));
+        notices.set_mark(pane.id, ply_protocol::Mark::Done);
+        notices.set_mark(PaneId(999), ply_protocol::Mark::Done);
+
+        sweep(&mux, t0 + std::time::Duration::from_secs(3600)).await;
+        assert_eq!(pane.term.lock().unwrap().link_table().0, 0, "links kept");
+        assert!(notices.attention_due(pane.id, t0), "the stamp was kept");
+        assert_eq!(notices.mark_of(pane.id), Some(ply_protocol::Mark::Done));
+        assert_eq!(notices.mark_of(PaneId(999)), None, "a nowhere pane's mark");
+        pane.kill();
     }
 }

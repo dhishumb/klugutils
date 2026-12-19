@@ -6,6 +6,21 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.21.1] — 2026-12-19
+
+### Fixed
+
+- **A server that runs for days no longer grows.** Every long-lived in-memory structure now has a size bound, and anything unused for 24 hours is released by an hourly sweep that costs nothing while idle. No user content is lost: only copies that come back by themselves on next use are dropped. Before, each of these grew for the server's whole life.
+  - **The editor's shared documents.** A file's text was kept for the server's life once any session opened it. A clean file now goes when its last view closes, or after 24 hours unused, and clean text is capped at 256 MB (the least recently used goes first). The next open reads the disk again. Unsaved text is never dropped.
+  - **The chat transcript** is capped at 8 MB or 5000 entries. Past the cap, the oldest quarter is saved as a transcript named `auto-<time>` and the chat says so (`chat: N older entries moved to the store to bound memory - !load auto-<time> shows them again`), so nothing is thrown away. A reply that is still streaming is never moved.
+  - **A session that gets no input for 24 hours** sheds once what it can rebuild: the same caches a detach sheds, the Git tab's viewed-marks memo and diff caches, the Notes tab's decoded images, and the Files tab's folder listings (read again from disk on the next key or draw, the cursor on the same name; a folder of 31,000 entries held about 9 MiB). It is not ended, and no text, buffer or cursor changes. The first key starts the clock again.
+  - **Bounded caches:** the editor keeps no git state for a closed buffer, the Git review's viewed-marks memo holds 64 entries and the Notes image cache 8 images. The least recently used is dropped first, and a dropped image decodes again when shown.
+  - **Undo** keeps at most 64 MB of snapshots beside its 100-entry limit. The oldest go first, the most recent always stays. A new change now ends the redo history, as in vim. Before, `U` after a new edit could restore a replaced branch. `u`, then `i` and `Esc` with no change, then `U` still redoes.
+  - **Frames to a client that stops reading** are bounded at 64 frames or 256k cells. Past that, the queued frames are replaced by one full repaint, so the client ends on the latest picture. Messages that are not frames (a shell suspend, a switch, the quit) keep their order. Before, the queue grew for as long as a stalled terminal held the session.
+  - **A WebSocket transcript** keeps 5000 messages or 8 MB, the newest kept, with a `(N older messages dropped)` line.
+  - **Secrets and credentials leave memory within minutes of expiry**, not at the next use: cloud credentials (also after 24 hours unused), Vault tokens, OAuth in-flight slots, idle Valkey connections and stale table lists are swept every 5 minutes.
+  - **A debug session that runs Node workers** (vscode-js-debug) let each closed child connection go at once. Before, a closed child's connection and state stayed until the debug session ended.
+
 ## [8.21.0] — 2026-12-18
 
 ### Added

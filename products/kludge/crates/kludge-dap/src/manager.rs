@@ -1708,6 +1708,9 @@ async fn run_actor(
     let mut active_session_id: SessionId = 0;
     let mut next_session_id: SessionId = 1;
     let mut parked_sessions: HashMap<SessionId, ParkedSession> = HashMap::new();
+    // The active child's connection closed: it is let go when it would
+    // be parked, not kept parked for the session's life.
+    let mut active_closed = false;
     // Every connection's reader, stopped when the actor ends: a reader
     // owns its socket's read half, so the socket closes only then.
     let mut readers = vec![server::spawn_reader(
@@ -1814,7 +1817,8 @@ async fn run_actor(
                         let parked_next =
                             std::mem::replace(&mut next_after_initialize, None);
                         let parked_id = active_session_id;
-                        parked_sessions.insert(
+                        park_or_drop(
+                            &mut parked_sessions,
                             parked_id,
                             ParkedSession {
                                 label: parked_label.clone(),
@@ -1822,7 +1826,10 @@ async fn run_actor(
                                 state: parked_state,
                                 next_after_initialize: parked_next,
                             },
-                        );
+                            std::mem::take(&mut active_closed),
+                            &trace,
+                        )
+                        .await;
                         active_session_id = new_id;
                         trace.log_debug(&format!(
                             "child session {new_id} connected; parked {parked_label} \
@@ -1870,6 +1877,20 @@ async fn run_actor(
                         let _ = event_tx.send(DapEvent::Disconnected);
                         break;
                     }
+                    // A js-debug child's connection closed: its state and
+                    // writer go now (they stayed parked for the session's
+                    // life, one per closed child); the active one goes
+                    // when it would be parked.
+                    if let Some(gone) = parked_sessions.remove(&source_session) {
+                        trace.log_debug(&format!(
+                            "{} (id {source_session}) closed; let go",
+                            gone.label
+                        ));
+                        close_parked(gone).await;
+                    } else if source_session == active_session_id {
+                        active_closed = true;
+                    }
+                    readers.retain(|r| !r.is_finished());
                     continue;
                 };
                 let from_parked = source_session != active_session_id;
@@ -1901,7 +1922,8 @@ async fn run_actor(
                             &mut next_after_initialize,
                             target.next_after_initialize,
                         );
-                        parked_sessions.insert(
+                        park_or_drop(
+                            &mut parked_sessions,
                             active_session_id,
                             ParkedSession {
                                 label: cur_label,
@@ -1909,7 +1931,10 @@ async fn run_actor(
                                 state: parked_state,
                                 next_after_initialize: parked_next,
                             },
-                        );
+                            std::mem::take(&mut active_closed),
+                            &trace,
+                        )
+                        .await;
                         active_session_id = source_session;
                     }
                 }
@@ -2115,6 +2140,33 @@ async fn run_actor(
     if let Some(g) = gates.signals() {
         g.ended();
     }
+}
+
+/// Park `parked` under `id`, or let it go when its connection has
+/// already closed (`closed`).
+async fn park_or_drop(
+    parked_sessions: &mut HashMap<SessionId, ParkedSession>,
+    id: SessionId,
+    parked: ParkedSession,
+    closed: bool,
+    trace: &crate::trace::DapTrace,
+) {
+    if closed {
+        trace.log_debug(&format!("{} (id {id}) closed; let go", parked.label));
+        close_parked(parked).await;
+    } else {
+        parked_sessions.insert(id, parked);
+    }
+}
+
+/// Close a parked session's write half; its pending requests are
+/// dropped with its state (their callers get `dap: dropped`).
+async fn close_parked(mut parked: ParkedSession) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        tokio::io::AsyncWriteExt::shutdown(&mut parked.writer),
+    )
+    .await;
 }
 
 /// How long a session's end waits for the adapter's `disconnect` answer.

@@ -132,6 +132,14 @@ pub struct App {
     shed_after: Option<Duration>,
     /// Times this session shed its caches. Test hook.
     pub(crate) sheds: u64,
+    /// The last input event (a key, a paste, a resize): the memory
+    /// rule's clock. A day without one, attached or not, sheds the
+    /// session deeply once ([`App::tick_idle`]).
+    last_input: Instant,
+    /// The deep shed ran for this idle spell; the next input clears it.
+    idle_shed_done: bool,
+    /// Times this session shed for a day without input. Test hook.
+    pub(crate) idle_sheds: u64,
     /// User keymap from the `keymaps` config document. Looked up only
     /// after every built-in arm in `handle_event` has had a chance — so
     /// kludge defaults always win, the user file just adds aliases.
@@ -447,6 +455,12 @@ pub struct Services {
     /// What the store is, for `kludge server status`: the database file
     /// and its size (`<path> (<n> bytes)`), set by `startup_services`.
     pub store_desc: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
+    /// The memory rule's sweeps over the shared structures (`kludge-idle`):
+    /// the shared documents and the chat transcript hourly, the secrets
+    /// (cloud credentials, Vault tokens, OAuth slots) every few minutes.
+    /// Ticked by [`Services::background_tick`]; registered in
+    /// [`Services::register_sweeps`].
+    pub sweeper: Arc<kludge_idle::Sweeper>,
 }
 
 /// Build the agent registry: every kind that ships in `kludge-agents`
@@ -738,6 +752,49 @@ pub fn spawn_background_ticker_with(
         });
 }
 
+/// The memory rule's jobs over the server's shared structures (each holds
+/// a `Weak`, so a job never keeps what it sweeps alive):
+///
+/// - `docs`: clean shared documents unused for 24 h (dirty ones never);
+/// - `chat`: the transcript's size bound (older entries kept in the
+///   store, never dropped unseen);
+/// - `cloud` (with the Cloud tab): expired credentials, Vault tokens and
+///   listings, idle Valkey connections - every few minutes;
+/// - `oauth` (with the HTTP tab): token slots whose token expired.
+pub(crate) fn register_sweeps(
+    sweeper: &kludge_idle::Sweeper,
+    docs: &kludge_buffer::shared::SharedDocs,
+    chat: &Arc<Mutex<ChatPane>>,
+    #[cfg(feature = "tab-cloud")] cloud: &Arc<kludge_tab_cloud::hub::CloudHub>,
+) {
+    #[cfg(any(feature = "tab-cloud", feature = "tab-http"))]
+    use kludge_idle::SECRET_SWEEP_EVERY;
+    use kludge_idle::SWEEP_EVERY;
+    let weak = Arc::downgrade(docs);
+    sweeper.register("docs", SWEEP_EVERY, move |_| {
+        let docs = weak.upgrade()?;
+        let mut d = docs.lock().unwrap_or_else(|e| e.into_inner());
+        Some(d.sweep())
+    });
+    let weak = Arc::downgrade(chat);
+    sweeper.register("chat", SWEEP_EVERY, move |_| {
+        let chat = weak.upgrade()?;
+        let mut c = chat.lock().unwrap_or_else(|e| e.into_inner());
+        Some(c.sweep_idle())
+    });
+    #[cfg(feature = "tab-cloud")]
+    {
+        let weak = Arc::downgrade(cloud);
+        sweeper.register("cloud", SECRET_SWEEP_EVERY, move |_| {
+            Some(weak.upgrade()?.sweep_expired())
+        });
+    }
+    #[cfg(feature = "tab-http")]
+    sweeper.register("oauth", SECRET_SWEEP_EVERY, |_| {
+        Some(kludge_tab_http::sweep_expired_tokens())
+    });
+}
+
 /// The shared handles a session's search modal needs, with the
 /// session's own `ctx` (agents run where *this* terminal is).
 pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
@@ -810,6 +867,14 @@ impl Services {
         let watch_git = self.config().coder.index.watch_git;
         self.index_upgrade.maybe_start(now, &self.index, watch_git);
         self.reembed.maybe_start(now, &self.reembed_deps);
+        for s in self.sweeper.tick() {
+            if s.released > 0 {
+                eprintln!(
+                    "kludge server: idle sweep: {} released {}",
+                    s.name, s.released
+                );
+            }
+        }
     }
 
     /// Swap the embedder's backend when the config's
@@ -938,8 +1003,17 @@ impl Services {
         // No I/O and no thread: the pool connects on the first job.
         #[cfg(feature = "tab-cloud")]
         let cloud = kludge_tab_cloud::hub::CloudHub::new(kv.clone());
+        let sweeper = Arc::new(kludge_idle::Sweeper::default());
+        register_sweeps(
+            &sweeper,
+            &docs,
+            &chat,
+            #[cfg(feature = "tab-cloud")]
+            &cloud,
+        );
 
         Ok(Self {
+            sweeper,
             #[cfg(feature = "tab-cloud")]
             cloud,
             kv,
@@ -1072,6 +1146,9 @@ impl App {
             shed_done: false,
             shed_after: config.editor.detached_shed(),
             sheds: 0,
+            last_input: Instant::now(),
+            idle_shed_done: false,
+            idle_sheds: 0,
             keymap,
             palette: None,
             embed: embed_client,
@@ -1296,6 +1373,34 @@ impl App {
             self.shed_done = true;
         }
         due
+    }
+
+    /// The memory rule for a session: a day ([`kludge_idle::MAX_IDLE`])
+    /// with no input - attached or detached - sheds once: every built
+    /// tab's [`Tab::shed_caches`] then [`Tab::shed_idle`] (what comes
+    /// back on next use: diff caches, memos, git state), the search
+    /// modal. Text, unsaved work, cursors and open files stay; the
+    /// session itself is never ended. The next input re-arms it.
+    /// Returns whether it shed now.
+    pub(crate) fn tick_idle(&mut self, now: Instant) -> bool {
+        if self.idle_shed_done
+            || now.saturating_duration_since(self.last_input) < kludge_idle::MAX_IDLE
+        {
+            return false;
+        }
+        self.shed_caches();
+        for tab in self.built_mut() {
+            tab.shed_idle();
+        }
+        self.idle_shed_done = true;
+        self.idle_sheds += 1;
+        true
+    }
+
+    /// An input event arrived (`handle_event`): the idle clock restarts.
+    pub(crate) fn note_input(&mut self, now: Instant) {
+        self.last_input = now;
+        self.idle_shed_done = false;
     }
 
     /// The client's connection ended with nobody on this session (8.19.1;
@@ -1793,6 +1898,7 @@ impl App {
         let mut last_draw = Instant::now();
         while !self.quit && !fe.finished() {
             self.tick_attach(fe.attached(), Instant::now());
+            self.tick_idle(Instant::now());
             // 8.19.1: no client can come back on its own (its connection
             // ended, not a switch away): after `client_detached` above.
             if fe.take_client_gone() && !fe.attached() {
@@ -2729,6 +2835,7 @@ impl App {
     /// keeps one clock and one wake-up for both chord owners — the
     /// shell's own `leader_pending` and whatever the active tab reports.
     fn handle_event(&mut self, evt: &Event) {
+        self.note_input(Instant::now());
         self.normalize_focus();
         let before = self.which_key_pending().map(|s| s.level);
         self.handle_event_inner(evt);
@@ -8870,6 +8977,35 @@ mod diet_tests {
         assert_eq!(app.sheds, 2);
     }
 
+    /// The memory rule for a session: a day without input sheds once,
+    /// attached or not (even with `detached_shed_minutes = 0`); the
+    /// text and the open file stay; the next input re-arms it.
+    #[test]
+    fn a_day_without_input_sheds_once_and_keeps_the_text() {
+        let mut config = Config::default();
+        config.editor.detached_shed_minutes = 0;
+        let mut app = app_with_file(test_services_with(config));
+        assert!(span_rows(&mut app) > 0);
+        let t0 = Instant::now();
+        app.note_input(t0);
+        let hour = Duration::from_secs(3600);
+        assert!(!app.tick_idle(t0 + 23 * hour), "under a day");
+        assert_eq!(app.idle_sheds, 0);
+        assert!(app.tick_idle(t0 + 24 * hour), "a day");
+        assert_eq!(app.idle_sheds, 1);
+        assert_eq!(span_rows(&mut app), 0, "caches dropped");
+        assert!(!app.tick_idle(t0 + 48 * hour), "once per idle spell");
+        assert_eq!(app.idle_sheds, 1);
+        // The file is still open with its text; a frame rebuilds.
+        draw(&mut app);
+        assert!(span_rows(&mut app) > 0, "rebuilt on the next frame");
+        // Input re-arms the clock.
+        app.note_input(t0 + 49 * hour);
+        assert!(!app.tick_idle(t0 + 72 * hour));
+        assert!(app.tick_idle(t0 + 73 * hour));
+        assert_eq!(app.idle_sheds, 2);
+    }
+
     #[test]
     fn zero_minutes_never_sheds() {
         let mut config = Config::default();
@@ -9156,6 +9292,130 @@ mod diet_tests {
             m1.saturating_sub(m0) as f64 / 1048576.0,
         );
         drop(app);
+    }
+
+    /// Heap in use (macOS malloc's `size_in_use` over every zone), or 0
+    /// elsewhere. Unlike the resident size, it drops when memory is freed.
+    fn heap_bytes() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            let mut s: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a null zone asks for every zone; `s` is a writable
+            // `malloc_statistics_t`.
+            unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut s) };
+            s.size_in_use as u64
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    const SHED_ENV: &str = "KLUDGE_SHED_MEASURE_CHILD";
+
+    /// What one session holds on the heap with every tab built and an
+    /// 8,000-line file open, after the detach shed and after the day-idle
+    /// shed - measured in a child process so other tests don't count. A
+    /// measurement, run by hand:
+    /// `cargo test -p kludge-core --bin kludge measure_shed_session -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_shed_session() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "app::diet_tests::measure_shed_session_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SHED_ENV, "1")
+            .output()
+            .expect("run the measure child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed:\n{stdout}");
+        for l in stdout
+            .lines()
+            .filter_map(|l| l.find("MEASURE").map(|i| &l[i..]))
+        {
+            eprintln!("{l}");
+        }
+    }
+
+    /// The measurement's child half; a no-op unless the parent launched it.
+    #[test]
+    #[ignore]
+    fn measure_shed_session_child() {
+        if std::env::var_os(SHED_ENV).is_none() {
+            return;
+        }
+        let services = test_services();
+        std::thread::sleep(Duration::from_millis(300));
+        let mib = |b: u64, base: u64| b.saturating_sub(base) as f64 / 1048576.0;
+        let h0 = heap_bytes();
+        let mut app = app_with_file(services.clone());
+        let mut per_tab = vec![format!("editor + its file {:.2}", mib(heap_bytes(), h0))];
+        for i in 0..app.tabs.len() {
+            let before = heap_bytes();
+            app.ensure_built(i);
+            let after = heap_bytes();
+            if after > before + 1024 {
+                per_tab.push(format!(
+                    "{} {:.2}",
+                    app.tabs[i].spec.key,
+                    mib(after, before)
+                ));
+            }
+        }
+        let now = Instant::now();
+        for _ in 0..10 {
+            app.poll_async();
+            app.tick_attach(true, now);
+            snapshot(&mut app, 120, 40);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        app.poll_async();
+        snapshot(&mut app, 120, 40);
+        let h1 = heap_bytes();
+        println!("MEASURE built, MiB: {}", per_tab.join(" | "));
+        app.tick_attach(false, now);
+        app.tick_attach(false, now + Duration::from_secs(3600));
+        let h2 = heap_bytes();
+        assert!(app.tick_idle(now + kludge_idle::MAX_IDLE + Duration::from_secs(1)));
+        let h3 = heap_bytes();
+        drop(app);
+        let h4 = heap_bytes();
+        // A second session: what each one pays once the process-wide
+        // tables (syntaxes, themes) are loaded.
+        let mut second = test_app(services.clone(), crate::search::test_dir("measure-2"));
+        let mut per_tab = Vec::new();
+        for i in 0..second.tabs.len() {
+            let before = heap_bytes();
+            second.ensure_built(i);
+            let after = heap_bytes();
+            if after > before + 1024 {
+                per_tab.push(format!(
+                    "{} {:.2}",
+                    second.tabs[i].spec.key,
+                    mib(after, before)
+                ));
+            }
+        }
+        snapshot(&mut second, 120, 40);
+        println!(
+            "MEASURE a second session, no file, MiB: {} | whole session +{:.2}",
+            per_tab.join(" | "),
+            mib(heap_bytes(), h4)
+        );
+        drop(second);
+        println!(
+            "MEASURE session heap over Services: built +{:.2} MiB | after the detach shed +{:.2} MiB | after the day-idle shed +{:.2} MiB | dropped +{:.2} MiB",
+            mib(h1, h0),
+            mib(h2, h0),
+            mib(h3, h0),
+            mib(h4, h0),
+        );
     }
 }
 

@@ -239,6 +239,7 @@ impl Shell {
             serde_json::json!({}),
             |_s, _r| {},
         );
+        let generation = self.pane_mut(tab_id).map_or(0, |p| p.scripts_gen);
         for script in sources {
             let owner = session.map(str::to_string);
             let mut params = serde_json::json!({
@@ -254,10 +255,18 @@ impl Shell {
                 params,
                 move |s, result| match result {
                     Ok(v) => {
-                        let (Some(id), Some(pane)) = (
-                            v.get("identifier").and_then(|i| i.as_str()),
-                            s.pane_mut(tab_id),
-                        ) else {
+                        let Some(id) = v.get("identifier").and_then(|i| i.as_str()) else {
+                            return;
+                        };
+                        if s.pane_mut(tab_id)
+                            .is_some_and(|p| p.scripts_gen != generation)
+                        {
+                            // A reinstall took the identifiers before this one came: its
+                            // script would run beside the new one, and its id be kept for good.
+                            let id = id.to_string();
+                            return s.remove_scripts_in(tab_id, owner.as_deref(), vec![id]);
+                        }
+                        let Some(pane) = s.pane_mut(tab_id) else {
                             return;
                         };
                         match &owner {
@@ -286,7 +295,10 @@ impl Shell {
         for id in ids {
             let old = self
                 .pane_mut(id)
-                .map(|t| std::mem::take(&mut t.page_scripts))
+                .map(|t| {
+                    t.scripts_gen = t.scripts_gen.wrapping_add(1);
+                    std::mem::take(&mut t.page_scripts)
+                })
                 .unwrap_or_default();
             self.remove_scripts_in(id, None, old);
             for session in self.frame_sessions(id) {

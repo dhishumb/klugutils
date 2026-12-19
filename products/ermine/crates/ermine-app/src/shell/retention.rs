@@ -297,13 +297,45 @@ impl Shell {
         RECORD_FRAMES.store(true, Ordering::Relaxed);
         let open = self.retention_open_sites();
         self.retention.clock.set_open(now_ms(), open);
+        if self.history.has_older() {
+            // The in-memory copy holds only the recent URLs (`history.rs`): the sites come
+            // from the database, on the history worker.
+            self.history.sites(move |urls| {
+                call_on_main(move |s| {
+                    if s.retention.started && s.retention.applied == Some((after, keep.clone())) {
+                        s.retention_seed(
+                            urls.iter().map(|(u, at)| (u.as_str(), *at)),
+                            after,
+                            &keep,
+                        );
+                    }
+                });
+            });
+            return;
+        }
+        let urls: Vec<(String, i64)> = self
+            .history
+            .entries()
+            .map(|e| (e.url.clone(), e.atime))
+            .collect();
+        self.retention_seed(urls.iter().map(|(u, at)| (u.as_str(), *at)), after, &keep);
+    }
+
+    /// The startup sweep's second half: each history site's clock starts at its last visit
+    /// (`urls`: URL and last visit in Unix seconds), then the due sites go.
+    fn retention_seed<'a>(
+        &mut self,
+        urls: impl Iterator<Item = (&'a str, i64)>,
+        after: i64,
+        keep: &Keep,
+    ) {
         let mut seen: HashMap<String, i64> = HashMap::new();
-        for e in self.history.entries() {
-            if let Some(host) = host_of(&e.url)
+        for (url, atime) in urls {
+            if let Some(host) = host_of(url)
                 && !keep.keeps(&host)
             {
                 let at = seen.entry(site_of(&host)).or_insert(i64::MIN);
-                *at = (*at).max(e.atime.saturating_mul(1000));
+                *at = (*at).max(atime.saturating_mul(1000));
             }
         }
         for (site, at) in &seen {
@@ -311,7 +343,7 @@ impl Shell {
         }
         tracing::info!(
             history_sites = seen.len(),
-            pending = self.retention.clock.pending(after, &keep).len(),
+            pending = self.retention.clock.pending(after, keep).len(),
             "retention: on, forgetting sites {} after their last page closed",
             span(after)
         );

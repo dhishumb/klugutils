@@ -39,6 +39,16 @@ DESC_FIXES = [
     ("completion.timestamp_format",
      ", qutebrowser uses both sqlite and Python to format its timestamps.",
      "."),
+    # The one-day rule (`ermine_core::aging`): nothing in memory grows without end.
+    ("completion.cmd_history_max_items",
+     "0: no history / -1: unlimited",
+     "0: no history / -1: up to 5000."),
+    ("downloads.remove_finished",
+     "If set to -1, downloads are never removed.",
+     "If set to -1, a finished download stays in the list for a day; the list keeps at most 200 finished ones whatever the value."),
+    ("tabs.undo_stack_size",
+     "(-1 for no maximum).",
+     "(-1: up to 1000). A closed tab not restored within a day is forgotten."),
 ]
 
 def desc_for(name, desc):

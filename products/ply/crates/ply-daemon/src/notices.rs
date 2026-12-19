@@ -466,6 +466,39 @@ impl Notices {
     pub fn desktop(&self, to: u64, notice: ply_protocol::Notice) {
         let _ = self.tx.send(Push::Desktop { to, notice });
     }
+
+    /// The slow sweep (`mux::sweep`): a pane's rate-limit stamp older than
+    /// its limit says no more than no stamp at all (`due_in`), so it goes.
+    /// A pane that is gone is cleared when it goes (`clear`); this catches
+    /// any that went another way, and keeps both maps to the panes that
+    /// spoke up recently. Marks are not touched: one stays until it is
+    /// seen.
+    pub fn sweep(&self, now: Instant) {
+        for (map, every) in [
+            (&self.last_attention, ATTENTION_EVERY),
+            (&self.last_quiet, QUIET_EVERY),
+        ] {
+            let mut m = lock(map);
+            m.retain(|_, t| now.saturating_duration_since(*t) < every);
+            if m.is_empty() {
+                m.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Forget the marks of panes that are no longer anywhere (`live` is
+    /// every pane of every session): the slow sweep's backstop for a pane
+    /// that left without its exit being seen.
+    pub fn keep_marks_of(&self, live: &std::collections::HashSet<PaneId>) {
+        let gone: Vec<PaneId> = lock(&self.marks)
+            .keys()
+            .filter(|p| !live.contains(p))
+            .copied()
+            .collect();
+        if !gone.is_empty() {
+            self.clear(&gone);
+        }
+    }
 }
 
 /// Whether `pane`'s last entry in `last` is at least `every` ago; if

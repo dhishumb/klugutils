@@ -1090,6 +1090,12 @@ impl<K: Clone + Eq + Hash, V: Clone> Lru<K, V> {
     pub fn len(&self) -> usize {
         self.map.len()
     }
+
+    /// Forget everything (the memory rule's day-idle shed).
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 #[cfg(test)]

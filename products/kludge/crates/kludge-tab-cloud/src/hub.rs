@@ -92,6 +92,20 @@ impl ListCache {
         m.insert(key, (Instant::now(), listed));
     }
 
+    /// Drop the listings past [`LIST_TTL`] (the server's sweep; `get`
+    /// and `put` drop them too, but only when asked). How many went.
+    pub fn sweep(&self) -> usize {
+        self.sweep_at(Instant::now())
+    }
+
+    /// [`ListCache::sweep`] as of `now` (tests).
+    pub fn sweep_at(&self, now: Instant) -> usize {
+        let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let before = m.len();
+        m.retain(|_, (at, _)| now.saturating_duration_since(*at) < LIST_TTL);
+        before - m.len()
+    }
+
     /// Forget every listing of `env`'s profile (`R`).
     pub fn invalidate(&self, env: &CloudEnv) {
         let p = profile_print(env);
@@ -158,6 +172,19 @@ impl CloudHub {
         })
     }
 
+    /// The memory rule's sweep (every few minutes, from the server's
+    /// [`kludge_idle::Sweeper`]): expired or day-unused credentials,
+    /// expired Vault tokens, stale listings, Valkey connections idle past
+    /// [`crate::valkey::POOL_IDLE`]. Nothing here is the user's content:
+    /// each comes back on next use (the store, a login, a new listing, a
+    /// new connection). How many items went.
+    pub fn sweep_expired(&self) -> usize {
+        self.creds.sweep_expired()
+            + self.backends.vault.sweep_expired()
+            + self.backends.lists.sweep()
+            + self.valkey.as_ref().map_or(0, |p| p.sweep_idle())
+    }
+
     /// Over explicit parts (tests: mocks, a fake Valkey pool, a cache
     /// with its own clock / generation).
     pub fn with_parts(creds: Arc<CredCache>, backends: Backends) -> Arc<Self> {
@@ -212,5 +239,30 @@ impl CloudHub {
     /// The pool's idle timeout (status lines, docs).
     pub fn pool_idle(&self) -> Duration {
         valkey::POOL_IDLE
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    /// The memory rule: a listing past its TTL is dropped by the sweep
+    /// (not only when asked again); a fresh one stays.
+    #[test]
+    fn the_sweep_drops_stale_listings_only() {
+        let lists = ListCache::default();
+        let env = CloudEnv::new("dev", vec![], vec![]);
+        lists.put(&env, "eu-west-1", "s3", Listed::Tables(vec![], false));
+        lists.put(
+            &env,
+            "eu-west-1",
+            "ddb",
+            Listed::Tables(vec!["t".into()], false),
+        );
+        assert_eq!(lists.sweep(), 0);
+        assert_eq!(lists.len(), 2);
+        let later = Instant::now() + LIST_TTL + Duration::from_secs(1);
+        assert_eq!(lists.sweep_at(later), 2);
+        assert!(lists.is_empty());
     }
 }

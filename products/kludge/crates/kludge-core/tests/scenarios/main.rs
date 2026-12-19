@@ -15,3 +15,4 @@ mod native_real;
 mod resize;
 mod telemetry;
 mod tty;
+mod undo;

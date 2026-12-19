@@ -322,7 +322,10 @@ pub fn spawn_session(
     // The session's tabs know its id (the Editor's workspace note).
     ctx.set_session_id(id);
     let (input_tx, input_rx) = channel::<SessionInput>();
-    let (frame_tx, frame_rx) = channel::<ServerMsg>();
+    // Bounded: a client that stops reading costs at most
+    // `frame_queue::MAX_FRAMES` frames, then the newest picture wins
+    // (see `kludge_ipc::frame_queue`).
+    let (frame_tx, frame_rx) = kludge_ipc::frame_queue::channel();
     let out: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
     let attached = Arc::new(AtomicBool::new(false));
     let active_tab = Arc::new(Mutex::new(TabSummary::default()));
@@ -350,7 +353,7 @@ pub fn spawn_session(
         std::thread::Builder::new()
             .name(format!("kludge-session-{id}-writer"))
             .spawn(move || {
-                while let Ok(msg) = frame_rx.recv() {
+                while let Some(msg) = frame_rx.recv() {
                     let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(stream) = guard.as_mut() else {
                         continue;
@@ -426,7 +429,7 @@ fn run_session(
     caps: TermCaps,
     services: Arc<Services>,
     input_rx: Receiver<SessionInput>,
-    frame_tx: Sender<ServerMsg>,
+    frame_tx: kludge_ipc::FrameSender,
     attached: Arc<AtomicBool>,
     active_tab: Arc<Mutex<TabSummary>>,
     buffers: Arc<AtomicU32>,
@@ -435,6 +438,7 @@ fn run_session(
 ) -> io::Result<i32> {
     let picker = picker_from_caps(&caps);
     let mut app = App::new_session(services, picker, ctx);
+    let frames = frame_tx.repaint_handle();
     // The glyph widths are view state: this client's terminal, measured
     // at attach. `absorb(Attached)` replaces them on every (re-)attach.
     let backend = NormalizingBackend::new(
@@ -457,6 +461,7 @@ fn run_session(
         next_op_id: 1,
         finished: false,
         redraw_pending: true,
+        frames,
         open_tab: None,
         open_files: None,
         control,
@@ -523,6 +528,9 @@ struct WireFrontend {
     finished: bool,
     /// A full repaint is owed (fresh attach or resize).
     redraw_pending: bool,
+    /// The outbound queue's repaint flag: it dropped frames a client
+    /// did not read, so the next draw must be whole.
+    frames: kludge_ipc::RepaintHandle,
     /// A `ClientMsg::OpenTab` (the tab, its targets) waiting for the app
     /// loop.
     open_tab: Option<(String, Vec<String>)>,
@@ -793,6 +801,12 @@ impl Frontend for WireFrontend {
     }
 
     fn redraw_requested(&mut self) -> bool {
+        // The queue coalesced: reset the diff base (`clear` sends the
+        // `Redraw` the queue waits for) and draw everything.
+        if self.frames.take_repaint() {
+            let _ = self.terminal.clear();
+            self.redraw_pending = true;
+        }
         std::mem::take(&mut self.redraw_pending)
     }
 

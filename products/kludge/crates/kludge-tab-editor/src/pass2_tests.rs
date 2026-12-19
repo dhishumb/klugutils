@@ -397,6 +397,49 @@ fn no_git_means_no_signs_and_no_error() {
     let _ = fs::remove_dir_all(&f.dir);
 }
 
+/// The memory rule: a file's git state lives while a buffer shows it.
+/// Open three, close two: the next index check leaves one entry, and a
+/// late diff for a closed file does not bring its entry back.
+#[test]
+fn closed_buffers_leave_no_git_state() {
+    let mut f = fixture("gitprune", None);
+    let paths: Vec<PathBuf> = (0..3).map(|i| f.dir.join(format!("f{i}.txt"))).collect();
+    for p in &paths {
+        fs::write(p, "x\n").unwrap();
+        f.tab.open_path(p);
+    }
+    let all = paths.clone();
+    assert!(settle(&mut f.tab, |t| all.iter().all(|p| t
+        .git
+        .files
+        .get(p)
+        .is_some_and(|g| g.asked_rev.is_some()))));
+    // A diff for f0 asked again, then f0 and f1 closed before it lands.
+    let i0 = f
+        .tab
+        .buffers
+        .iter()
+        .position(|b| b.path == paths[0])
+        .unwrap();
+    f.tab.git_refresh(i0);
+    ex(&mut f.tab, ":bd");
+    ex(&mut f.tab, ":bd");
+    let left: Vec<PathBuf> = f.tab.buffers.iter().map(|b| b.path.clone()).collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    f.tab.git.last_index_check = None;
+    f.tab.poll();
+    assert_eq!(
+        f.tab.git.files.keys().cloned().collect::<Vec<_>>(),
+        left,
+        "only the open buffer's entry"
+    );
+    // The late answers land on nothing.
+    assert!(settle(&mut f.tab, |t| t.git.worker.idle()));
+    assert_eq!(f.tab.git.files.len(), 1);
+    assert!(f.tab.git.index_seen.len() <= 1);
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
 // ---- 3 + 4. inlay hints, diagnostic text, the float ---------------------------
 
 #[test]

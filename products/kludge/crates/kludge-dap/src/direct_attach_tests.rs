@@ -408,3 +408,112 @@ fn connect_scheme_native_events_and_a_request_timeout() {
         .unwrap();
     assert_eq!(second.unwrap().len(), 1);
 }
+
+/// Answer every request on a js-debug-like connection until its
+/// `attach` / `launch`; then `initialized` and, with `child`, a
+/// `startDebugging` reverse request for one more connection.
+async fn answer_until_attached(
+    r: &mut tokio::io::BufReader<server::DapReader>,
+    w: &mut tokio::net::tcp::OwnedWriteHalf,
+    child: bool,
+) {
+    while let Ok(Some(Message::Request { seq, command, .. })) = server::read_one(r).await {
+        write_msg(
+            w,
+            serde_json::json!({"seq": seq, "type": "response", "request_seq": seq,
+                "success": true, "command": command, "body": {}}),
+        )
+        .await;
+        if command == "attach" || command == "launch" {
+            write_msg(
+                w,
+                serde_json::json!({"seq": 800, "type": "event", "event": "initialized"}),
+            )
+            .await;
+            if child {
+                write_msg(
+                    w,
+                    serde_json::json!({"seq": 900, "type": "request", "command": "startDebugging",
+                        "arguments": {"request": "attach", "configuration": {}}}),
+                )
+                .await;
+            }
+            return;
+        }
+    }
+}
+
+async fn read_to_eof(r: &mut tokio::io::BufReader<server::DapReader>) {
+    while let Ok(Some(_)) = server::read_one(r).await {}
+}
+
+fn split(
+    sock: tokio::net::TcpStream,
+) -> (
+    tokio::io::BufReader<server::DapReader>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let (r, w) = sock.into_split();
+    (
+        tokio::io::BufReader::new(Box::new(r) as server::DapReader),
+        w,
+    )
+}
+
+/// The memory rule: a js-debug child whose connection closed is let go
+/// at once - its parked writer and state used to stay for the session's
+/// life, one per closed child. B (parked under C) closes and kludge
+/// closes its side while the session runs; C closes while active and is
+/// let go when the parent's stop parks it.
+#[test]
+fn a_closed_child_connection_is_let_go_while_the_session_runs() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (seen_tx, seen_rx) = std_mpsc::channel::<&str>();
+    rt.spawn(async move {
+        let (mut ar, mut aw) = split(listener.accept().await.unwrap().0);
+        answer_until_attached(&mut ar, &mut aw, true).await;
+        let (mut br, mut bw) = split(listener.accept().await.unwrap().0);
+        answer_until_attached(&mut br, &mut bw, true).await;
+        let (mut cr, mut cw) = split(listener.accept().await.unwrap().0);
+        answer_until_attached(&mut cr, &mut cw, false).await;
+        // B is parked under C: it closes, kludge closes its side.
+        let _ = bw.shutdown().await;
+        read_to_eof(&mut br).await;
+        let _ = seen_tx.send("b let go");
+        // C, active, closes; the parent's stop parks it - let go too.
+        let _ = cw.shutdown().await;
+        write_msg(
+            &mut aw,
+            serde_json::json!({"seq": 801, "type": "event", "event": "stopped",
+                "body": {"reason": "breakpoint", "threadId": 1}}),
+        )
+        .await;
+        read_to_eof(&mut cr).await;
+        let _ = seen_tx.send("c let go");
+    });
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = std_mpsc::channel();
+    let addr_c = addr.clone();
+    rt.spawn(async move {
+        let io = server::connect_tcp(None, &addr_c).await.unwrap();
+        run_actor(
+            io,
+            attach(None, "js-debug"),
+            Some(addr_c),
+            cmd_rx,
+            event_tx,
+            crate::trace::DapTrace::disabled(),
+            Arc::new(Gates::default()),
+        )
+        .await;
+    });
+    // 60 s catches a hang (the parked writer kept), it is not the assertion.
+    let wait = Duration::from_secs(60);
+    assert_eq!(seen_rx.recv_timeout(wait), Ok("b let go"));
+    assert_eq!(seen_rx.recv_timeout(wait), Ok("c let go"));
+    drop(cmd_tx);
+}

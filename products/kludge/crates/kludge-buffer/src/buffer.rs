@@ -234,6 +234,20 @@ pub fn esc_closes(mode_was_normal: bool, pending: bool, clean: bool) -> EscOutco
     }
 }
 
+/// A view of a shared document closing counts itself out of it
+/// ([`crate::shared::DocStore::close`]): the last view of a clean entry
+/// releases it. `try_lock`: a drop never waits on (or deadlocks with) the
+/// store's lock; a view missed here is released by the hourly sweep.
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(store) = self.docs.as_ref()
+            && let Ok(mut s) = store.try_lock()
+        {
+            s.close(&self.path);
+        }
+    }
+}
+
 impl Buffer {
     /// Open `path` in a fresh buffer, kicking off an LSP `didOpen` if a
     /// language server is registered for the extension. If the file does

@@ -7,6 +7,15 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [7.4.2] — 2026-12-19
+
+### Fixed
+- **Scrolling up the agent chat shows every turn once, in order.** Scrolling past the lines kept in memory could skip a turn or show it in the wrong place where the memory ended and the store began. This happened when the agent's text ran on while it changed files. The text was stored only when the turn ended, after the changes that came below it.
+  - Agent text is now stored as soon as anything comes after it, so the store keeps the order the chat shows.
+  - The chat also opens again in that order. Before, a story picked up again showed the changes above the text they came after.
+  - The point where memory ends and the store begins is now exact. This holds while the agent is still writing, while you are scrolled up and the chat lets more lines go, after the day-idle trim and when the story is picked up again.
+- **The chat says when there is more above it.** While older turns are still in the store, the chat's top line reads `↑ older turns in the store: ↑ or g reads the next page`. Each `g` or scroll past the top reads the next 200 turns. The line goes once the first turn is on screen, and it is never shown when nothing is left.
+
 ## [7.4.1] — 2026-12-19
 
 ### Changed

@@ -69,6 +69,10 @@ pub struct Completion {
     pub typed: String,
     /// Everything before the word being completed (`:open -t ` for `:open -t exa`).
     prefix: String,
+    /// The word being completed, when the menu offers the browsing history for it (not
+    /// empty): what the shell asks the history database for, for URLs older than the
+    /// in-memory copy holds ([`Completion::add_history`]).
+    pub history_partial: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +105,8 @@ impl Completion {
     /// Build the menu for `text`, the command line without its leading `:`.
     pub fn for_text(text: &str, sources: &Sources) -> Self {
         let (prefix, partial, categories) = build(text, sources);
+        let history_partial = (!partial.is_empty() && categories.iter().any(|c| c.name == HISTORY))
+            .then(|| partial.clone());
         let filtered = categories
             .into_iter()
             .map(|c| Category {
@@ -114,6 +120,47 @@ impl Completion {
             selected: None,
             typed: text.to_string(),
             prefix,
+            history_partial,
+        }
+    }
+
+    /// Add history entries found elsewhere (the database, for URLs the in-memory copy no
+    /// longer holds) after those already listed: filtered by the word being completed, a
+    /// URL already listed is skipped. The focused row stays.
+    pub fn add_history(&mut self, extra: &[(String, String)]) {
+        let Some(partial) = self.history_partial.clone() else {
+            return;
+        };
+        let needle = partial.to_lowercase();
+        let listed: std::collections::HashSet<String> = self
+            .categories
+            .iter()
+            .filter(|c| c.name == HISTORY)
+            .flat_map(|c| c.items.iter().map(|i| i.text.clone()))
+            .collect();
+        let mut items: Vec<Item> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (url, title) in extra {
+            if listed.contains(url) || !seen.insert(url.clone()) {
+                continue;
+            }
+            if item_matches(url, title, "", &needle) {
+                items.push(Item {
+                    text: url.clone(),
+                    desc: title.clone(),
+                    extra: String::new(),
+                });
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        match self.categories.iter_mut().find(|c| c.name == HISTORY) {
+            Some(c) => c.items.extend(items),
+            None => self.categories.push(Category {
+                name: HISTORY.into(),
+                items,
+            }),
         }
     }
 
@@ -132,6 +179,7 @@ impl Completion {
             selected: None,
             typed: typed.to_string(),
             prefix: String::new(),
+            history_partial: None,
         }
     }
 
@@ -329,13 +377,9 @@ fn filter(items: Vec<Item>, partial: &str) -> Vec<Item> {
     let mut starts = Vec::new();
     let mut contains = Vec::new();
     for item in items {
-        let text = item.text.to_lowercase();
-        if text.starts_with(&needle) {
+        if item.text.to_lowercase().starts_with(&needle) {
             starts.push(item);
-        } else if text.contains(&needle)
-            || item.desc.to_lowercase().contains(&needle)
-            || item.extra.to_lowercase().contains(&needle)
-        {
+        } else if item_matches(&item.text, &item.desc, &item.extra, &needle) {
             contains.push(item);
         }
     }
@@ -667,9 +711,22 @@ fn import_formats() -> Category {
     }
 }
 
+/// The history category's name.
+const HISTORY: &str = "History";
+
+/// Whether an item matches what is typed (`needle`, lowercased): in its text, its
+/// description or its extra column. The menu's filter, and the shell's for history rows
+/// read from the database.
+pub fn item_matches(text: &str, desc: &str, extra: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || text.to_lowercase().contains(needle)
+        || desc.to_lowercase().contains(needle)
+        || extra.to_lowercase().contains(needle)
+}
+
 fn history(s: &Sources) -> Category {
     Category {
-        name: "History".into(),
+        name: HISTORY.into(),
         items: s
             .history
             .iter()
@@ -743,6 +800,44 @@ mod tests {
             bindings: &[],
             logins: &[],
         }
+    }
+
+    /// History the in-memory copy no longer holds comes from the database and is added
+    /// after what is listed: filtered by the word, without duplicates.
+    #[test]
+    fn older_history_is_added() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let recent = [("https://new.example/rust".to_string(), "New".to_string())];
+        let s = Sources {
+            history: &recent,
+            ..sources(&reg, &cfg, &[])
+        };
+        let mut c = Completion::for_text("open rust", &s);
+        assert_eq!(c.history_partial.as_deref(), Some("rust"));
+        c.add_history(&[
+            ("https://new.example/rust".into(), "New".into()),
+            ("https://old.example/a".into(), "Rust book".into()),
+            ("https://old.example/b".into(), "Other".into()),
+        ]);
+        let history: Vec<&str> = c
+            .categories
+            .iter()
+            .filter(|c| c.name == HISTORY)
+            .flat_map(|c| c.items.iter().map(|i| i.text.as_str()))
+            .collect();
+        assert_eq!(
+            history,
+            ["https://new.example/rust", "https://old.example/a"]
+        );
+        // Nothing typed, or no history in the menu: nothing is asked.
+        assert_eq!(Completion::for_text("open ", &s).history_partial, None);
+        assert_eq!(Completion::for_text("set rust", &s).history_partial, None);
+        // The category appears when only the database had a match.
+        let mut c = Completion::for_text("open zzz", &s);
+        assert!(c.categories.iter().all(|c| c.name != HISTORY));
+        c.add_history(&[("https://old.example/zzz".into(), String::new())]);
+        assert_eq!(c.categories.last().unwrap().items.len(), 1);
     }
 
     #[test]

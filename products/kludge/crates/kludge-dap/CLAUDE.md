@@ -533,6 +533,13 @@ this by:
 1. Responding `{success: true}` on the parent writer.
 2. Opening a fresh TCP connection to the same listen address.
 3. Spawning a reader for the child feeding the existing inbox.
+A child whose connection closes is let go at once (the memory rule):
+parked, it is removed and its write half shut; active, it is let go
+when it would be parked (the next child, or another session's stop).
+Before, each closed child's writer and state stayed parked for the
+session's life. Test: `direct_attach_tests::
+a_closed_child_connection_is_let_go_while_the_session_runs`.
+
 4. Swapping the actor's writer to the child (parent writer is
    RETAINED in `retained_writers`, not dropped — dropping it
    half-closes the parent socket which vscode-js-debug treats as a

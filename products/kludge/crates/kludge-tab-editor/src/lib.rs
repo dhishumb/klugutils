@@ -2553,6 +2553,13 @@ impl Tab for EditorTab {
         }
     }
 
+    /// A day without input: the git state of closed files (the index
+    /// check prunes it too; this covers a tab that stopped polling git).
+    /// Text, undo, cursors and open buffers stay.
+    fn shed_idle(&mut self) {
+        self.prune_git_state();
+    }
+
     /// The pane went away. A debug set keeps every connection (K5: 8.15.0
     /// first let them go here, and debugpy's adapter then exits and no
     /// longer listens, so a client back could never attach again). What

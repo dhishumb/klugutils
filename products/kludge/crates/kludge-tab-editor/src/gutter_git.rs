@@ -486,6 +486,8 @@ fn run(job: GitJob) -> GitResult {
 pub(crate) struct GitWorker {
     tx: Option<Sender<GitJob>>,
     rx: Option<Receiver<GitResult>>,
+    /// Jobs sent and not answered yet.
+    out: usize,
 }
 
 impl GitWorker {
@@ -509,9 +511,17 @@ impl GitWorker {
             self.tx = Some(jtx);
             self.rx = Some(rrx);
         }
-        if let Some(tx) = self.tx.as_ref() {
-            let _ = tx.send(job);
+        if let Some(tx) = self.tx.as_ref()
+            && tx.send(job).is_ok()
+        {
+            self.out += 1;
         }
+    }
+
+    /// Every job sent has been answered (tests).
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        self.out == 0
     }
 
     /// Results that arrived.
@@ -519,7 +529,9 @@ impl GitWorker {
         let Some(rx) = self.rx.as_ref() else {
             return Vec::new();
         };
-        rx.try_iter().collect()
+        let got: Vec<GitResult> = rx.try_iter().collect();
+        self.out = self.out.saturating_sub(got.len());
+        got
     }
 }
 

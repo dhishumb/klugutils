@@ -25,6 +25,7 @@ use ermine_core::hints::WordHinter;
 use hints::Hinting;
 use urlmarks::Urlmarks;
 
+mod aging;
 mod caret;
 mod chrome;
 mod chromium_check;
@@ -99,7 +100,13 @@ struct CompletionCache {
     history: Vec<(String, String)>,
     sessions: Vec<String>,
     bindings: Vec<(String, String, String)>,
+    /// URLs the database had for a word (`History::search_older`): the word, and the rows
+    /// once they came (None while asked).
+    older: Option<(String, Option<HistoryRows>)>,
 }
+
+/// `(url, title)` rows of the browsing history.
+type HistoryRows = Vec<(String, String)>;
 
 /// Counters reported every 5 s (`RUST_LOG=ermine_perf=debug`, read by `tools/perf.py`).
 struct Stats {
@@ -382,6 +389,7 @@ fn after(event_loop: &ActiveEventLoop) {
     }
     let next = with_shell(|s| {
         s.watch_after_loop();
+        s.arm_sweep();
         s.next_wakeup()
     })
     .flatten()
@@ -656,6 +664,9 @@ pub struct Pane {
     devtools: Option<Registration>,
     /// DevTools identifiers of the page scripts (greasemonkey, user stylesheets) installed.
     page_scripts: Vec<String>,
+    /// Bumped by every `reinstall_page_scripts`: an identifier from an earlier install
+    /// that arrives after it is removed at once, not kept (`scripts.rs`).
+    scripts_gen: u32,
     /// The DevTools sessions of its cross-site frames and their page scripts (`frames.rs`).
     frames: Vec<frames::FrameSession>,
     /// Ermine's world in its documents (`world.rs`).
@@ -826,8 +837,9 @@ pub struct Shell {
     last_tab: Option<u64>,
     /// The tabs the focus left, for `tab-focus stack-prev`/`stack-next` (per window).
     focus_stack: ermine_core::focusstack::FocusStack<u64>,
-    /// Closed tabs and panes, most recent last (`undo`).
-    closed_tabs: Vec<SessionTab>,
+    /// Closed tabs and panes, most recent last (`undo`): `tabs.undo_stack_size`, at most
+    /// `UNDO_HARD_CAP`, each for a day (`ermine_core::aging`).
+    closed_tabs: ermine_core::aging::AgedList<SessionTab>,
     /// Panes whose browsers are closing (see `Pane`), until `on_before_close`.
     closing_panes: Vec<Pane>,
     /// `tab-close --prev/--opposite`: select the tab before the closed one instead of after.
@@ -866,8 +878,10 @@ pub struct Shell {
     /// The active text prompt's suggestions filtered by what was typed (`PromptKind::Text`
     /// with `suggest`).
     prompt_completion: Option<Completion>,
-    /// Commands accepted this session, oldest first (`completion-item-focus --history`).
-    cmd_history: Vec<String>,
+    /// Commands accepted this session, oldest first (`completion-item-focus --history`):
+    /// `completion.cmd_history_max_items`, at most `CMD_HISTORY_HARD_CAP`; never let go
+    /// for age (the user typed it, and it is in memory only).
+    cmd_history: ermine_core::aging::AgedList<String>,
     /// Position while browsing `cmd_history` with Up/Down, and the text typed before.
     history_pos: Option<(usize, String)>,
     /// `completion.show = auto`: the menu appears only after the first focus command.
@@ -951,23 +965,28 @@ pub struct Shell {
     /// `downloads.location.remember`: the directory of the last chosen destination.
     download_dir_remembered: Option<std::path::PathBuf>,
     /// `:download --dest` destinations by URL, consumed by `on_before_download`.
-    pending_dests: HashMap<String, std::path::PathBuf>,
+    /// Kept a day at most and 64 at once (`ermine_core::aging`): a download that never
+    /// starts must not leave its entry for good.
+    pending_dests: ermine_core::aging::AgedMap<String, std::path::PathBuf>,
     /// Next `downloads.remove_finished` sweep.
     downloads_cleanup: Option<Instant>,
-    /// The last `:spawn --output` (command line, stdout, stderr) for `ermine://spawn-output`.
-    spawn_output: Option<(String, String, String)>,
+    /// The last `:spawn --output` (last shown, command line, stdout, stderr) for
+    /// `ermine://spawn-output`; released a day after it was last shown.
+    spawn_output: Option<(std::cell::Cell<Instant>, String, String, String)>,
     /// RPC connections by id (`crate::rpc`) and their event subscriptions.
     rpc_conns: HashMap<u64, rpc::RpcConn>,
     /// Message capture stack: `command.run` collects what a command says.
     rpc_capture: Vec<Vec<(String, String)>>,
     /// Scroll marks (`set-mark`/`jump-mark`); global marks keyed by their letter, local
-    /// ones by `url\nkey`.
-    marks: HashMap<String, marks::Mark>,
+    /// ones by `url\nkey`. `MAX_MARKS` at most (the least recently used go); never let go
+    /// for age.
+    marks: ermine_core::aging::AgedMap<String, marks::Mark>,
     /// A mark jump waiting for the page it navigated to.
     pending_mark: Option<(f64, f64)>,
     /// `macro-record` in progress: register and the command lines so far.
     macro_recording: Option<(String, MacroLines)>,
-    macros: HashMap<String, MacroLines>,
+    /// Recorded macros by register: `MAX_MACROS` at most; never let go for age.
+    macros: ermine_core::aging::AgedMap<String, MacroLines>,
     /// Count given to `macro-run` while it waits for the register key.
     macro_pending_count: Option<usize>,
     /// Periodic session autosave (`auto_save.interval`).
@@ -1013,6 +1032,8 @@ pub struct Shell {
     restoring: bool,
     /// The Chromium update alert (`chromium_check.rs`); the shell's, not a window's.
     chromium_check: chromium_check::ChromiumCheck,
+    /// The one-day sweep's clock (`aging.rs`, `ermine_core::aging`).
+    sweep: ermine_core::aging::Sweep,
     /// RPC `search.results`: the hidden results pages (one at a time, plus those closing),
     /// the overviews kept for a late `search.summary`, and the last search's id
     /// (`serp.rs`; the shell's, not a window's).
@@ -1044,7 +1065,7 @@ impl Shell {
             current: 0,
             last_tab: None,
             focus_stack: ermine_core::focusstack::FocusStack::new(10),
-            closed_tabs: Vec::new(),
+            closed_tabs: ermine_core::aging::AgedList::new(UNDO_HARD_CAP),
             closing_panes: Vec::new(),
             select_prev_on_close: false,
             pending_popups: Vec::new(),
@@ -1060,7 +1081,7 @@ impl Shell {
             completion: None,
             completion_cache: None,
             prompt_completion: None,
-            cmd_history: Vec::new(),
+            cmd_history: new_cmd_history(),
             history_pos: None,
             completion_requested: false,
             keyhint_level: None,
@@ -1104,15 +1125,15 @@ impl Shell {
             urlmarks: Urlmarks::load(),
             downloads: Vec::new(),
             download_dir_remembered: None,
-            pending_dests: HashMap::new(),
+            pending_dests: ermine_core::aging::AgedMap::new(64),
             downloads_cleanup: None,
             spawn_output: None,
             rpc_conns: HashMap::new(),
             rpc_capture: Vec::new(),
-            marks: HashMap::new(),
+            marks: new_marks(),
             pending_mark: None,
             macro_recording: None,
-            macros: HashMap::new(),
+            macros: new_macros(),
             macro_pending_count: None,
             last_autosave: Instant::now(),
             autosave_text: String::new(),
@@ -1148,6 +1169,7 @@ impl Shell {
             launch: None,
             rpc_parked: Vec::new(),
             chromium_check: Default::default(),
+            sweep: Default::default(),
             retention: Default::default(),
             safety: Default::default(),
             passwords: Default::default(),
@@ -1205,6 +1227,7 @@ impl Shell {
             self.safety_deadline(),
             self.hidden_deadline(),
             self.watch_deadline(),
+            self.sweep_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1225,6 +1248,7 @@ impl Shell {
         self.retention_tick(now);
         self.safety_tick(now);
         self.hidden_tick(now);
+        self.sweep_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -1341,10 +1365,10 @@ impl Shell {
             UserEvent::Call(call) => (call.0)(self),
             UserEvent::HistoryLoaded(entries) => {
                 tracing::debug!(entries = entries.len(), "history available for completion");
+                // The look-alike targets count every URL's visits, before the in-memory
+                // copy keeps only the recent ones (`history::MAX_IN_MEMORY`).
+                crate::safety::history_loaded(entries.iter().map(|e| (e.url.as_str(), e.visits)));
                 self.history.set_loaded(entries);
-                crate::safety::history_loaded(
-                    self.history.entries().map(|e| (e.url.as_str(), e.visits)),
-                );
                 self.retention_start();
             }
         }
@@ -2234,10 +2258,12 @@ impl Shell {
         true
     }
 
-    /// Keep a closed tab or pane for `undo`: at most `tabs.undo_stack_size` per window.
+    /// Keep a closed tab or pane for `undo`: at most `tabs.undo_stack_size` per window
+    /// (-1: `UNDO_HARD_CAP`), each for a day.
     fn remember_closed(&mut self, tab: SessionTab) {
         let max = self.core.config.get_int("tabs.undo_stack_size");
-        push_bounded(&mut self.closed_tabs, tab, max);
+        self.closed_tabs.set_cap(hard_capped(max, UNDO_HARD_CAP));
+        self.closed_tabs.push(Instant::now(), tab);
     }
 
     /// Hide `pane` (of tab `tab`, by id) and ask CEF to close its browser; it waits in
@@ -2259,6 +2285,8 @@ impl Shell {
             platform::set_child_visible(h.window_handle(), false);
             h.close_browser(1);
         }
+        let mut pane = pane;
+        pane.last_used = Instant::now(); // in `closing_panes`: since when it waits
         self.closing_panes.push(pane);
     }
 
@@ -2302,6 +2330,8 @@ impl Shell {
     /// CEF reported a browser destroyed. Normally it was retired already; a browser that
     /// closed on its own leaves its tab here.
     fn browser_closed(&mut self, id: i32) {
+        // Its question is moot once it is gone (the callback would be kept for good).
+        self.unresponsive.remove(&id);
         if let Some(i) = self.closing_panes.iter().position(|p| p.id == id) {
             self.closing_panes.remove(i);
         } else if self.serp_browser_closed(id) {
@@ -2365,6 +2395,8 @@ impl Shell {
                 platform::set_child_visible(h.window_handle(), false);
             }
             s.page_closed(t, was_tab, &pane);
+            let mut pane = pane;
+            pane.last_used = Instant::now(); // in `closing_panes`: since when it waits
             s.closing_panes.push(pane);
             s.sync_chrome();
             s.request_redraw();
@@ -3068,6 +3100,8 @@ impl Shell {
                 if let Some(host) = browser.host() {
                     host.close_browser(1);
                 }
+                let mut pane = pane;
+                pane.last_used = Instant::now(); // in `closing_panes`: since when it waits
                 o.closing_panes.push(pane);
             }
         }
@@ -3702,13 +3736,19 @@ impl Shell {
                 let text = self.state.cmdline.clone();
                 let rapid = args.flag("rapid");
                 let entry = text.trim_start_matches(':').trim().to_string();
-                // `completion.cmd_history_max_items`: 0 keeps none, -1 keeps all.
+                // `completion.cmd_history_max_items`: 0 keeps none, -1 keeps up to
+                // `CMD_HISTORY_HARD_CAP`.
                 let max = self.core.config.get_int("completion.cmd_history_max_items");
-                if max != 0 && !entry.is_empty() && self.cmd_history.last() != Some(&entry) {
-                    self.cmd_history.push(entry);
-                    if let Ok(max) = usize::try_from(max) {
-                        let extra = self.cmd_history.len().saturating_sub(max);
-                        self.cmd_history.drain(..extra);
+                self.cmd_history
+                    .set_cap(hard_capped(max, CMD_HISTORY_HARD_CAP));
+                if !entry.is_empty() {
+                    let now = Instant::now();
+                    match self.cmd_history.last() {
+                        // Run again: used now.
+                        Some(last) if *last == entry => {
+                            self.cmd_history.touch(self.cmd_history.len() - 1, now)
+                        }
+                        _ => self.cmd_history.push(now, entry),
                     }
                 }
                 if !rapid {
@@ -3926,8 +3966,9 @@ impl Shell {
                         .max(1);
                     if depth > self.closed_tabs.len() {
                         self.error("Nothing to undo!".into());
-                    } else {
-                        let tab = self.closed_tabs.remove(self.closed_tabs.len() - depth);
+                    } else if let Some(tab) =
+                        self.closed_tabs.remove(self.closed_tabs.len() - depth)
+                    {
                         let pos = self.new_tab_index(true);
                         self.open_session_tab(&tab, false, pos);
                     }
@@ -5090,6 +5131,7 @@ impl Shell {
                 history,
                 sessions: session::list(),
                 bindings: self.all_bindings(),
+                older: None,
             });
         }
         let none = CompletionCache::default();
@@ -5113,6 +5155,7 @@ impl Shell {
             logins: &self.passwords.logins,
         };
         let mut completion = Completion::for_text(&text, &sources);
+        self.complete_older_history(&mut completion);
         // `:keys` opened as the drill-down: its topic's keys or the filter's hits.
         if self.keys_sync(&text)
             && let Some(categories) = self.keys_categories()
@@ -5245,7 +5288,7 @@ impl Shell {
         match next {
             Some(i) => {
                 self.history_pos = Some((i, typed));
-                self.state.cmdline = format!(":{}", self.cmd_history[i]);
+                self.state.cmdline = format!(":{}", self.cmd_history.get(i).map_or("", |s| s));
                 tracing::debug!(entry = i, "history {which}");
             }
             None if which == "next" => {
@@ -6373,15 +6416,35 @@ wrap_load_handler! {
     }
 }
 
-/// Push `item` and drop the oldest entries beyond `max` (qutebrowser's undo stack:
-/// -1 = no maximum, 0 = keep nothing).
-fn push_bounded<T>(stack: &mut Vec<T>, item: T, max: i64) {
-    stack.push(item);
-    if let Ok(max) = usize::try_from(max)
-        && stack.len() > max
-    {
-        stack.drain(..stack.len() - max);
-    }
+/// `tabs.undo_stack_size = -1` (qutebrowser: no limit) keeps at most this many closed tabs
+/// per window; a larger value is held to it too.
+pub(crate) const UNDO_HARD_CAP: usize = 1000;
+/// Scroll marks kept at most (local ones accumulate per page); the least recently used go.
+const MAX_MARKS: usize = 1000;
+/// Macros kept at most (one per register key).
+const MAX_MACROS: usize = 100;
+/// `completion.cmd_history_max_items = -1` keeps at most this many command lines.
+const CMD_HISTORY_HARD_CAP: usize = 5000;
+
+/// The command history: what the user typed, in memory only, so bounded but never let go
+/// for age (`ermine_core::aging::AgedList::kept`).
+fn new_cmd_history() -> ermine_core::aging::AgedList<String> {
+    ermine_core::aging::AgedList::kept(CMD_HISTORY_HARD_CAP)
+}
+
+/// Scroll marks: set by the user, in memory only, so bounded but never let go for age.
+fn new_marks() -> ermine_core::aging::AgedMap<String, marks::Mark> {
+    ermine_core::aging::AgedMap::kept(MAX_MARKS)
+}
+
+/// Recorded macros: made by the user, in memory only, so bounded but never let go for age.
+fn new_macros() -> ermine_core::aging::AgedMap<String, MacroLines> {
+    ermine_core::aging::AgedMap::kept(MAX_MACROS)
+}
+
+/// A count setting where -1 means "no limit", held to `hard`.
+fn hard_capped(setting: i64, hard: usize) -> usize {
+    usize::try_from(setting).map_or(hard, |n| n.min(hard))
 }
 
 /// A tab as a session entry: the focused pane's URL and title (what older sessions held),
@@ -7568,23 +7631,82 @@ mod tests {
         }
     }
 
-    /// The undo stack keeps the newest `tabs.undo_stack_size` entries; -1 keeps all.
+    /// What the user typed or set stays however long Ermine runs: a day-old command line,
+    /// mark or macro is still there after the sweep; the bounds still hold.
+    #[test]
+    fn user_made_entries_survive_the_day() {
+        let t0 = Instant::now();
+        let later = t0 + 3 * ermine_core::aging::MAX_AGE;
+        let mut h = new_cmd_history();
+        h.push(t0, "open example.com".to_string());
+        assert_eq!(h.sweep(later), 0);
+        assert_eq!(h.last().map(String::as_str), Some("open example.com"));
+        for i in 0..2 * CMD_HISTORY_HARD_CAP {
+            h.push(t0, i.to_string());
+        }
+        assert_eq!(h.len(), CMD_HISTORY_HARD_CAP);
+
+        let mut m = new_marks();
+        let mark = marks::Mark {
+            url: "https://a.example/".into(),
+            x: 0.0,
+            y: 10.0,
+        };
+        m.insert(t0, "A".to_string(), mark);
+        assert_eq!(m.sweep(later), 0);
+        assert!(m.contains_key(&"A".to_string()));
+        for i in 0..2 * MAX_MARKS {
+            m.insert(
+                t0,
+                format!("u{i}\na"),
+                marks::Mark {
+                    url: String::new(),
+                    x: 0.0,
+                    y: 0.0,
+                },
+            );
+        }
+        assert_eq!(m.len(), MAX_MARKS);
+
+        let mut mac = new_macros();
+        mac.insert(t0, "q".to_string(), Vec::new());
+        assert_eq!(mac.sweep(later), 0);
+        assert!(mac.contains_key(&"q".to_string()));
+        for i in 0..2 * MAX_MACROS {
+            mac.insert(t0, i.to_string(), Vec::new());
+        }
+        assert_eq!(mac.len(), MAX_MACROS);
+    }
+
+    /// The undo stack keeps the newest `tabs.undo_stack_size` entries; -1 keeps up to
+    /// `UNDO_HARD_CAP` (it kept all before the one-day rule), as does a larger value. Each goes
+    /// after a day unused.
     #[test]
     fn undo_stack_is_bounded() {
-        let mut v = Vec::new();
+        let t0 = Instant::now();
+        let push = |v: &mut ermine_core::aging::AgedList<usize>, i, max| {
+            v.set_cap(hard_capped(max, UNDO_HARD_CAP));
+            v.push(t0, i);
+        };
+        let mut v = ermine_core::aging::AgedList::new(UNDO_HARD_CAP);
         for i in 0..5 {
-            push_bounded(&mut v, i, 3);
+            push(&mut v, i, 3);
         }
-        assert_eq!(v, [2, 3, 4]);
-        push_bounded(&mut v, 5, 0);
+        assert_eq!(v.iter().copied().collect::<Vec<_>>(), [2, 3, 4]);
+        push(&mut v, 5, 0);
         assert!(v.is_empty());
-        for i in 0..200 {
-            push_bounded(&mut v, i, -1);
+        for i in 0..5000 {
+            push(&mut v, i, -1);
         }
-        assert_eq!(v.len(), 200);
-        push_bounded(&mut v, 200, 100);
+        assert_eq!(v.len(), UNDO_HARD_CAP);
+        push(&mut v, 5000, 1_000_000);
+        assert_eq!(v.len(), UNDO_HARD_CAP);
+        push(&mut v, 5001, 100);
         assert_eq!(v.len(), 100);
-        assert_eq!((v[0], v[99]), (101, 200));
+        assert_eq!((v.get(0), v.last()), (Some(&4902), Some(&5001)));
+        assert_eq!(v.sweep(t0 + ermine_core::aging::MAX_AGE), 100);
+        assert_eq!(hard_capped(-1, CMD_HISTORY_HARD_CAP), CMD_HISTORY_HARD_CAP);
+        assert_eq!(hard_capped(100, CMD_HISTORY_HARD_CAP), 100);
     }
 
     /// A config that still names what 1.0.0 removed loads: the rest applies, and the

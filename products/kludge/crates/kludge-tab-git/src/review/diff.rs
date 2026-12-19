@@ -45,6 +45,12 @@ impl Caches {
             hl: Mutex::new(Lru::new(CACHE_CAP)),
         }
     }
+
+    /// Drop every cached diff and highlight (rebuilt on next use).
+    pub fn clear(&self) {
+        self.diffs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.hl.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 impl Default for Caches {

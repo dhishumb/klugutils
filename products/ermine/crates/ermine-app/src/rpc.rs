@@ -168,14 +168,25 @@ pub fn send_to(conn: u64, line: String) -> bool {
     true
 }
 
+/// Bytes queued for a client that does not read (answers, and events it subscribed to)
+/// past which its connection is dropped: a stuck client must not grow Ermine without end.
+/// Clients reconnect (the SDKs on their next call, Pluck and ermine-extras by themselves).
+const MAX_OUTPUT: usize = 64 << 20;
+/// The longest line a client may send (a request) before its connection is dropped.
+const MAX_LINE: usize = 16 << 20;
+
 /// One connection, as the I/O thread holds it.
 struct Conn {
     id: u64,
     stream: UnixStream,
-    /// Bytes read that are not a whole line yet.
+    /// Bytes read that are not a whole line yet (at most `max_line`).
     input: Vec<u8>,
-    /// Bytes queued that are not written yet.
+    /// How much of `input` is known to hold no newline.
+    scanned: usize,
+    /// Bytes queued that are not written yet (at most `max_output`).
     output: Vec<u8>,
+    max_output: usize,
+    max_line: usize,
     /// The client has not closed its end: it is in `Queue::live`.
     reading: bool,
     /// Broken (a read or write failed): dropped at once.
@@ -195,6 +206,38 @@ impl Conn {
         crate::shell::call_on_main(move |s| s.rpc_disconnected(id));
     }
 
+    fn new(id: u64, stream: UnixStream) -> Self {
+        Self {
+            id,
+            stream,
+            input: Vec::new(),
+            scanned: 0,
+            output: Vec::new(),
+            max_output: MAX_OUTPUT,
+            max_line: MAX_LINE,
+            reading: true,
+            dead: false,
+        }
+    }
+
+    /// Queue `bytes` for the client; past `max_output` unwritten the connection is dropped.
+    fn queue(&mut self, bytes: &[u8]) {
+        if self.dead {
+            return;
+        }
+        if self.output.len() + bytes.len() > self.max_output {
+            tracing::warn!(
+                conn = self.id,
+                queued = self.output.len(),
+                "rpc client reads nothing; dropping its connection"
+            );
+            self.output = Vec::new();
+            self.dead = true;
+            return;
+        }
+        self.output.extend_from_slice(bytes);
+    }
+
     fn read(&mut self, buf: &mut [u8]) {
         loop {
             match self.stream.read(buf) {
@@ -202,7 +245,13 @@ impl Conn {
                     self.stop_reading();
                     break;
                 }
-                Ok(n) => self.input.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    self.input.extend_from_slice(&buf[..n]);
+                    self.take_lines();
+                    if self.dead {
+                        return;
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => {
@@ -211,17 +260,44 @@ impl Conn {
                 }
             }
         }
-        loop {
-            let line: Vec<u8> = match self.input.iter().position(|&b| b == b'\n') {
-                Some(end) => self.input.drain(..=end).collect(),
-                // The client closed its end after a last line without a newline.
-                None if !self.reading && !self.input.is_empty() => std::mem::take(&mut self.input),
-                None => break,
-            };
-            let text = String::from_utf8_lossy(&line);
-            if let Some(answer) = message(self.id, text.trim()) {
-                self.output.extend_from_slice(answer.as_bytes());
-            }
+        // The client closed its end after a last line without a newline.
+        if !self.reading && !self.input.is_empty() {
+            let line = std::mem::take(&mut self.input);
+            self.scanned = 0;
+            self.handle(&line);
+        }
+    }
+
+    /// Hand on every whole line read so far. What is left is part of a line: past
+    /// `max_line` the connection is dropped (a client that sends no newline must not
+    /// grow Ermine without end). `scanned` keeps a long line from being searched again.
+    fn take_lines(&mut self) {
+        while let Some(end) = self.input[self.scanned..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| i + self.scanned)
+        {
+            let line: Vec<u8> = self.input.drain(..=end).collect();
+            self.scanned = 0;
+            self.handle(&line);
+        }
+        self.scanned = self.input.len();
+        if self.input.len() > self.max_line {
+            tracing::warn!(
+                conn = self.id,
+                bytes = self.input.len(),
+                "rpc client sent a line without end; dropping its connection"
+            );
+            self.input = Vec::new();
+            self.scanned = 0;
+            self.dead = true;
+        }
+    }
+
+    fn handle(&mut self, line: &[u8]) {
+        let text = String::from_utf8_lossy(line);
+        if let Some(answer) = message(self.id, text.trim()) {
+            self.queue(answer.as_bytes());
         }
     }
 
@@ -253,7 +329,7 @@ fn io_loop(listener: UnixListener, mut wake: UnixStream) {
             let mut q = QUEUE.lock().unwrap();
             for (id, line) in q.lines.drain(..) {
                 if let Some(c) = conns.iter_mut().find(|c| c.id == id && !c.dead) {
-                    c.output.extend_from_slice(line.as_bytes());
+                    c.queue(line.as_bytes());
                 }
             }
         }
@@ -354,14 +430,7 @@ fn accept(listener: &UnixListener, conns: &mut Vec<Conn>) {
         QUEUE.lock().unwrap().live.push(id);
         tracing::debug!(conn = id, "rpc client connected");
         crate::shell::call_on_main(move |s| s.rpc_connected(id));
-        conns.push(Conn {
-            id,
-            stream,
-            input: Vec::new(),
-            output: Vec::new(),
-            reading: true,
-            dead: false,
-        });
+        conns.push(Conn::new(id, stream));
     }
 }
 
@@ -482,6 +551,39 @@ mod tests {
             "connection not closed"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A client that reads nothing, or sends a line without end, is dropped past the cap
+    /// instead of growing the queue; under it nothing changes.
+    #[test]
+    fn stuck_client_is_dropped_past_the_cap() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut c = Conn::new(u64::MAX, ours);
+        c.max_output = 1000;
+        c.max_line = 1000;
+        for _ in 0..9 {
+            c.queue(&[b'x'; 100]);
+        }
+        assert!(!c.dead && c.output.len() == 900);
+        c.queue(&[b'x'; 101]);
+        assert!(c.dead && c.output.is_empty(), "the cap held nothing back");
+        // Nothing more is queued for it.
+        c.queue(b"event\n");
+        assert!(c.output.is_empty());
+
+        let (ours, theirs2) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut c = Conn::new(u64::MAX - 1, ours);
+        c.max_line = 1000;
+        let mut buf = vec![0u8; 64 * 1024];
+        (&theirs2).write_all(&[b'y'; 900]).unwrap();
+        c.read(&mut buf);
+        assert!(!c.dead && c.input.len() == 900);
+        (&theirs2).write_all(&[b'y'; 200]).unwrap();
+        c.read(&mut buf);
+        assert!(c.dead && c.input.is_empty());
+        drop(theirs);
     }
 
     #[test]

@@ -6,13 +6,12 @@
 //! those and ship one [`ServerMsg::Frame`] per `flush()`.
 
 use std::convert::Infallible;
-use std::sync::mpsc::Sender;
-
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 
 use crate::cell::WireCell;
+use crate::frame_queue::FrameSink;
 use crate::proto::ServerMsg;
 
 /// Renders a session's frames into [`ServerMsg`]s on a channel.
@@ -32,11 +31,13 @@ pub struct WireBackend {
     /// `Left` in an input, now that inputs use the real cursor - changes
     /// no cell, and must still reach the client.
     sent_cursor: Option<(Position, bool)>,
-    out: Sender<ServerMsg>,
+    /// The session's outbound stream: a bounded [`crate::frame_queue`]
+    /// in the server, a plain channel in tests.
+    out: Box<dyn FrameSink>,
 }
 
 impl WireBackend {
-    pub fn new(cols: u16, rows: u16, out: Sender<ServerMsg>) -> Self {
+    pub fn new(cols: u16, rows: u16, out: impl FrameSink + 'static) -> Self {
         Self {
             size: Size {
                 width: cols,
@@ -46,7 +47,7 @@ impl WireBackend {
             cursor_visible: true,
             pending: Vec::new(),
             sent_cursor: Some((Position::ORIGIN, true)),
-            out,
+            out: Box::new(out),
         }
     }
 
@@ -70,7 +71,7 @@ impl WireBackend {
     /// Best-effort, like every other send here: a detached session has
     /// no client to receive it.
     pub fn send(&self, msg: ServerMsg) {
-        let _ = self.out.send(msg);
+        self.out.send_msg(msg);
     }
 }
 
@@ -110,7 +111,7 @@ impl Backend for WireBackend {
     fn clear(&mut self) -> Result<(), Self::Error> {
         self.pending.clear();
         self.sent_cursor = None;
-        let _ = self.out.send(ServerMsg::Redraw);
+        self.out.send_msg(ServerMsg::Redraw);
         Ok(())
     }
 
@@ -147,7 +148,7 @@ impl Backend for WireBackend {
         }
         self.sent_cursor = Some(cursor);
         let cells = std::mem::take(&mut self.pending);
-        let _ = self.out.send(ServerMsg::Frame {
+        self.out.send_msg(ServerMsg::Frame {
             cells,
             cursor: Some((self.cursor.x, self.cursor.y)),
             cursor_visible: self.cursor_visible,

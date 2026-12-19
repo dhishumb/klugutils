@@ -464,3 +464,44 @@ fn the_lease_renews_or_logs_in_again() {
     let dbg = format!("{t:?}");
     assert!(!dbg.contains("hvs."), "{dbg}");
 }
+
+/// The memory rule: the sweep drops a token whose lease ran out and a
+/// no-expiry one a day old, keeps a live one; a read after logs in
+/// again (the fake Vault).
+#[test]
+fn the_sweep_drops_expired_and_day_old_tokens() {
+    let now = Arc::new(Mutex::new(SystemTime::now()));
+    let n2 = now.clone();
+    let clock: Clock = Arc::new(move || *n2.lock().unwrap());
+    let advance = |s: u64| {
+        let mut n = now.lock().unwrap();
+        *n += Duration::from_secs(s);
+    };
+    let f = vault_fake(VaultState::sample());
+    let hub = VaultHub::with_clock(clock.clone());
+    let env = vault_env("dev", &f.address);
+    let c = VaultConfig::from_env(&env).unwrap().unwrap();
+    let a = access(env);
+    let r = rt();
+    r.block_on(hub.list(&c, &a, "ap000001/")).unwrap();
+    assert_eq!(hub.held(), 1);
+    assert_eq!(hub.sweep_expired(), 0, "the lease is live");
+    let t = Token {
+        secret: "no-expiry".into(),
+        lease: Duration::ZERO,
+        renewable: false,
+        obtained: hub.now(),
+    };
+    r.block_on(hub.tokens.lock()).insert("other".into(), t);
+    // Past the 60 m lease: the leased token goes, the no-expiry one stays.
+    advance(3601);
+    assert_eq!(hub.sweep_expired(), 1);
+    assert_eq!(hub.held(), 1);
+    // A day old: the no-expiry one goes too.
+    advance(24 * 3600);
+    assert_eq!(hub.sweep_expired(), 1);
+    assert_eq!(hub.held(), 0);
+    // A read logs in again.
+    r.block_on(hub.list(&c, &a, "ap000001/")).unwrap();
+    assert_eq!(hub.logins(), 2);
+}
