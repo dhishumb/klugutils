@@ -552,6 +552,8 @@ pub struct SessionView {
     restart_opts: earwig_core::SessionOptions,
     /// An overview event arrived (recordings: the export had one).
     has_overview: bool,
+    /// What earwig sees from inside a program it started.
+    in_process: Option<earwig_core::InProcessStatus>,
 }
 
 impl SessionView {
@@ -623,6 +625,7 @@ impl SessionView {
             restart_opts: earwig_core::SessionOptions::default(),
             has_overview: false,
             app_title: None,
+            in_process: None,
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -779,6 +782,7 @@ impl SessionView {
                     self.logs.push(l)
                 }
                 Event::Tap(t) => self.tap = Some(t),
+                Event::InProcess(s) => self.in_process = Some(s),
                 Event::Overview(_) => {
                     self.has_overview = true;
                     // The process exec'd into another program (`cargo
@@ -1018,12 +1022,32 @@ impl SessionView {
         }
     }
 
+    /// What the gaps are worked out from.
+    fn facts<'a>(
+        &'a self,
+        info: &earwig_core::SessionInfo,
+        live: bool,
+        overview: Option<&'a earwig_core::overview::ProcessOverview>,
+    ) -> crate::lead::Facts<'a> {
+        crate::lead::Facts {
+            live,
+            launched: info.launched,
+            reduced: self.mode == Mode::Reduced,
+            overview,
+            in_process: self.in_process.as_ref(),
+        }
+    }
+
     fn traffic_tab(&mut self, ui: &mut Ui, info: &earwig_core::SessionInfo, live: bool) {
+        let in_process = self.in_process.as_ref().is_some_and(|s| s.traffic.active());
+        if let Some(s) = &self.in_process {
+            crate::lead::in_process_line(ui, s);
+        }
         match self.mode {
             Mode::Full => self.traffic.show(ui, "traffic"),
             // Without capture, the proxy's decrypted flows are the
             // traffic.
-            Mode::Reduced if self.proxy.is_some() => {
+            Mode::Reduced if self.proxy.is_some() && !in_process => {
                 ui.label(
                     RichText::new(
                         "Reduced mode: showing traffic through earwig's HTTPS proxy only \
@@ -1033,10 +1057,36 @@ impl SessionView {
                 );
                 self.traffic.show(ui, "traffic");
             }
+            // Requests are read inside the app: they are the traffic.
+            Mode::Reduced if in_process => {
+                if self.traffic.is_empty() {
+                    placeholder(
+                        ui,
+                        "No requests yet",
+                        "Requests to the app and the plain-HTTP calls it makes show here as \
+                         they happen.",
+                    );
+                } else {
+                    self.traffic.show(ui, "traffic");
+                }
+            }
             Mode::Reduced => {
-                if let Some(a) =
-                    reduced_banner(ui, self.access_rows, self.tap.as_ref(), info.launched, live)
-                {
+                let o = self.overview.latest(&self.session).cloned();
+                let gap = crate::lead::gaps(&self.facts(info, live, o.as_ref()))
+                    .into_iter()
+                    .find(|g| g.kind == crate::lead::GapKind::Requests);
+                let action = match &gap {
+                    // One line and one button, then the other ways.
+                    Some(g) => {
+                        let a = crate::lead::show_gap(ui, g);
+                        let more = more_ways(ui, g.action, self.tap.as_ref(), live, info.launched);
+                        a.or(more)
+                    }
+                    None => {
+                        reduced_banner(ui, self.access_rows, self.tap.as_ref(), info.launched, live)
+                    }
+                };
+                if let Some(a) = action {
                     self.act(a);
                 }
                 ui.add_space(4.0);
@@ -1103,6 +1153,11 @@ impl SessionView {
         match self.tab {
             Tab::Overview => {
                 let reduced = self.mode == Mode::Reduced;
+                let o = self.overview.latest(&self.session).cloned();
+                let lead = crate::lead::show_all(ui, &self.facts(&info, live, o.as_ref()));
+                if let Some(s) = &self.in_process {
+                    crate::lead::in_process_line(ui, s);
+                }
                 if let Some(a) = self.overview.show(
                     ui,
                     &self.session,
@@ -1113,11 +1168,21 @@ impl SessionView {
                 ) {
                     self.act(a);
                 }
+                if let Some(a) = lead {
+                    self.act(a);
+                }
             }
             Tab::Traffic => self.traffic_tab(ui, &info, live),
             Tab::Connections => self.connections.show(ui, "connections"),
             Tab::Logs => self.logs_tab(ui, &info, live),
-            Tab::Profile => self.profile.show(ui, &self.session),
+            Tab::Profile => {
+                let o = self.overview.latest(&self.session).cloned();
+                let f = self.facts(&info, live, o.as_ref());
+                if let Some(a) = crate::lead::show_kind(ui, &f, crate::lead::GapKind::Code) {
+                    self.act(a);
+                }
+                self.profile.show(ui, &self.session)
+            }
             Tab::Aws => {
                 let decrypting = self.proxy.as_ref().is_some_and(|p| p.running);
                 self.aws.show(ui, decrypting)
@@ -1134,6 +1199,41 @@ impl SessionView {
 }
 
 /// `HH:MM` in local time.
+/// The other ways to see requests, small, under a gap's line.
+fn more_ways(
+    ui: &mut Ui,
+    shown: Option<SessionAction>,
+    tap: Option<&TapStatus>,
+    live: bool,
+    launched: bool,
+) -> Option<SessionAction> {
+    let mut action = None;
+    if let Some(t) = tap.filter(|t| t.running) {
+        return crate::actions::tap_running(ui, t, live);
+    }
+    if !live {
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Other ways:").weak());
+        let mut ways = vec![SessionAction::EnableCapture, SessionAction::StartTap];
+        if !launched {
+            ways.push(SessionAction::RestartDecrypting);
+        }
+        for a in ways {
+            if Some(a) != shown
+                && ui
+                    .small_button(crate::lead::button_label(a))
+                    .on_hover_text(crate::lead::button_hover(a))
+                    .clicked()
+            {
+                action = Some(a);
+            }
+        }
+    });
+    action
+}
+
 fn hh_mm(ms: earwig_core::Millis) -> String {
     let t = clock_secs(ms);
     t.get(..5).unwrap_or(&t).to_string()

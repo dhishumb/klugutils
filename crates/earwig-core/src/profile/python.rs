@@ -1,14 +1,37 @@
-//! Python: detection only.
+//! Python: functions and memory from earwig's agent, for Python programs
+//! earwig started (see [`crate::inproc`]).
 //!
-//! `py-spy` would give Python-level function names, but on macOS it needs
-//! root to read another process's memory, and earwig never runs sudo. So
-//! earwig detects Python targets and `py-spy`, reports through
-//! [`crate::capabilities`] why the Python view is not available, and
-//! profiles Python processes with `sample` (interpreter C frames such as
-//! `_PyEval_EvalFrameDefault`, not Python functions). Running `py-spy`
-//! when earwig itself runs as root is not supported yet.
+//! The agent samples every thread's Python stack with
+//! `sys._current_frames()` at an interval (5 ms by default) and sends the
+//! stacks it saw with their counts; [`profile_from_agents`] turns them
+//! into the same [`ProfileSample`] native profiles use (functions,
+//! modules, call tree, flame graph), with each function's
+//! [`CodeOrigin`]: the app's own code, a library from `site-packages`,
+//! the standard library or the runtime. Heap requests start `tracemalloc`
+//! (the first snapshot only covers what was allocated since) and report
+//! the lines holding the most memory with their growth since the previous
+//! snapshot ([`heap_from_agent`]).
+//!
+//! What sampling Python stacks cannot see: time a thread spends inside a
+//! C call (a `sleep`, a socket read, a C extension) counts toward the
+//! Python function that made the call. Known waits (`selectors` select,
+//! `threading` waits, queue gets, an asyncio loop run by a C loop such as
+//! uvloop) are marked waiting so "busy only" hides them.
+//!
+//! A Python process earwig did not start has no agent; it is sampled
+//! natively (interpreter C frames), and [`native_only_warning`] says how
+//! to get Python functions. `py-spy` would read another process's stacks
+//! but needs root on macOS, which earwig never uses.
 
-use crate::model::ProcessInfo;
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::model::{
+    AllocSite, AllocSites, CallNode, CodeOrigin, Frame, Millis, ProcessInfo, ProfileSample,
+    ProfileSource, PyAllocSite, PyHeap,
+};
+use crate::profile::tree::{prune, rollup};
 
 /// What earwig knows about profiling Python here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,22 +69,395 @@ pub fn detect() -> PySpy {
     PySpy { path, root }
 }
 
-/// The warning attached to a native profile of a Python process.
-pub fn native_only_warning(spy: &PySpy) -> String {
-    match &spy.path {
-        Some(p) => format!(
-            "Python process: these are interpreter (C) frames from `sample`. py-spy ({p}) would show Python functions, \
-             but it needs root on macOS and earwig does not run sudo; Python-level profiling is not supported yet."
+/// The warning attached to a native profile of a Python process earwig
+/// did not start: what it shows and exactly how to get Python functions.
+pub fn native_only_warning(_spy: &PySpy) -> String {
+    "Python process not started by earwig: these are interpreter (C) frames from `sample`, not Python functions. \
+     To see Python functions and memory, restart it under earwig (\"Restart under earwig\" on the Overview, or \
+     `earwig restart <pid>`); new programs: `earwig run -- python app.py`."
+        .into()
+}
+
+/// The shortest interval Python stacks are sampled at: the sampling
+/// thread needs the GIL, which a busy thread hands over every 5 ms.
+pub const MIN_INTERVAL_MS: u64 = 5;
+
+/// Does a stack ending in this function mean the thread is waiting
+/// rather than running Python code?
+pub fn waiting_leaf(module: &str, function: &str) -> bool {
+    let f = function;
+    match module {
+        "selectors" => f.ends_with("select"),
+        "threading" => matches!(
+            f,
+            "Condition.wait"
+                | "Condition.wait_for"
+                | "Event.wait"
+                | "Thread.join"
+                | "Thread._wait_for_tstate_lock"
+                | "Semaphore.acquire"
+                | "Barrier.wait"
+                | "_shutdown"
         ),
-        None => "Python process: these are interpreter (C) frames from `sample`; Python-level profiling \
-                 (py-spy) is not supported yet."
-            .into(),
+        "queue" => f.ends_with(".get") || f.ends_with(".put"),
+        "socket" => matches!(f, "socket.accept" | "SocketIO.readinto"),
+        "asyncio.runners" => matches!(f, "run" | "Runner.run"),
+        "asyncio.base_events" => matches!(
+            f,
+            "BaseEventLoop.run_forever" | "BaseEventLoop.run_until_complete"
+        ),
+        "concurrent.futures.thread" => f == "_worker",
+        "subprocess" => {
+            f.starts_with("Popen.wait")
+                || f.starts_with("Popen._wait")
+                || f.starts_with("Popen.communicate")
+        }
+        "multiprocessing.connection" => matches!(
+            f,
+            "wait" | "Connection._recv" | "Connection._recv_bytes" | "Connection.poll"
+        ),
+        "watchfiles.main" => f == "watch",
+        _ => false,
+    }
+}
+
+/// Group label for a frame: `your code`, the package for libraries
+/// (`starlette`), `stdlib`, `runtime`.
+fn package(origin: CodeOrigin, file: &str) -> String {
+    match origin {
+        CodeOrigin::App => "your code".into(),
+        CodeOrigin::Stdlib => "stdlib".into(),
+        CodeOrigin::Runtime => "runtime".into(),
+        CodeOrigin::Library | CodeOrigin::Unknown => {
+            let first = file.split('/').next().unwrap_or(file);
+            first.trim_end_matches(".py").to_string()
+        }
+    }
+}
+
+/// The module name to show: `__main__` becomes the script's name.
+fn module_name(module: &str, file: &str) -> String {
+    if module == "__main__" || module.is_empty() || module == "?" {
+        let f = file.trim_end_matches(".py");
+        if f.is_empty() || f.starts_with('<') {
+            return module.to_string();
+        }
+        return f.trim_start_matches('/').replace('/', ".");
+    }
+    module.to_string()
+}
+
+#[derive(Clone)]
+struct PyFrame {
+    function: String,
+    module: String,
+    namespace: String,
+    source: Option<String>,
+    origin: CodeOrigin,
+    waiting: bool,
+}
+
+fn frames_of(v: &Value) -> Vec<PyFrame> {
+    v.get("frames")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|f| {
+                    let s = |i: usize| f.get(i).and_then(Value::as_str).unwrap_or("").to_string();
+                    let function = match s(0) {
+                        x if x.is_empty() => "?".to_string(),
+                        x => x,
+                    };
+                    let file = s(2);
+                    let origin = CodeOrigin::parse(&s(4));
+                    let line = f
+                        .get(5)
+                        .and_then(Value::as_u64)
+                        .filter(|l| *l > 0)
+                        .or_else(|| f.get(3).and_then(Value::as_u64));
+                    let module = module_name(&s(1), &file);
+                    PyFrame {
+                        waiting: waiting_leaf(&module, &function),
+                        namespace: package(origin, &file),
+                        source: line
+                            .map(|l| format!("{file}:{l}"))
+                            .or_else(|| (!file.is_empty()).then(|| file.clone())),
+                        function,
+                        module,
+                        origin,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A call tree under construction: children found by (module, function).
+#[derive(Default)]
+struct Builder {
+    node: Option<CallNode>,
+    kids: Vec<Builder>,
+    index: HashMap<(String, String), usize>,
+    self_samples: u64,
+}
+
+impl Builder {
+    fn child(&mut self, f: &PyFrame) -> &mut Builder {
+        let key = (f.module.clone(), f.function.clone());
+        let i = match self.index.get(&key) {
+            Some(i) => *i,
+            None => {
+                let mut n = CallNode::leaf(&f.module, &f.function, 0);
+                n.self_samples = 0;
+                n.namespace = Some(f.namespace.clone());
+                n.source = f.source.clone();
+                n.origin = Some(f.origin);
+                n.waiting = f.waiting;
+                self.kids.push(Builder {
+                    node: Some(n),
+                    ..Builder::default()
+                });
+                self.index.insert(key, self.kids.len() - 1);
+                self.kids.len() - 1
+            }
+        };
+        &mut self.kids[i]
+    }
+
+    fn thread(&mut self, name: &str) -> &mut Builder {
+        let key = (String::new(), name.to_string());
+        let i = match self.index.get(&key) {
+            Some(i) => *i,
+            None => {
+                let mut n = CallNode::leaf("", name, 0);
+                n.self_samples = 0;
+                n.thread = true;
+                self.kids.push(Builder {
+                    node: Some(n),
+                    ..Builder::default()
+                });
+                self.index.insert(key, self.kids.len() - 1);
+                self.kids.len() - 1
+            }
+        };
+        &mut self.kids[i]
+    }
+
+    fn finish(self, root_name: &str) -> CallNode {
+        let mut n = self
+            .node
+            .unwrap_or_else(|| CallNode::leaf("", root_name, 0));
+        n.children = self.kids.into_iter().map(|k| k.finish("")).collect();
+        n.children.sort_by_key(|c| std::cmp::Reverse(c.samples));
+        n.self_samples = self.self_samples;
+        n.samples = self.self_samples + n.children.iter().map(|c| c.samples).sum::<u64>();
+        n
+    }
+}
+
+/// One agent's profile reply, with who sent it.
+#[derive(Clone, Debug)]
+pub struct AgentProfile {
+    pub pid: u32,
+    /// `python3.13`.
+    pub process: String,
+    pub reply: Value,
+}
+
+/// Merge the agents' profile replies (one per Python process) into one
+/// window. Threads are named after the thread, plus the pid when several
+/// processes answered.
+pub fn profile_from_agents(
+    replies: &[AgentProfile],
+    ts_ms: Millis,
+) -> Result<ProfileSample, String> {
+    if replies.is_empty() {
+        return Err("no Python process answered".into());
+    }
+    let several = replies.len() > 1;
+    let mut root = Builder::default();
+    let mut elapsed_ms: u64 = 0;
+    let mut interval_sum: u64 = 0;
+    let mut warnings = Vec::new();
+    for r in replies {
+        let v = &r.reply;
+        let frames = frames_of(v);
+        elapsed_ms = elapsed_ms.max(v.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0));
+        interval_sum += v.get("interval_us").and_then(Value::as_u64).unwrap_or(0);
+        for st in v
+            .get("stacks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let thread = st.get(0).and_then(Value::as_str).unwrap_or("thread");
+            let count = st.get(2).and_then(Value::as_u64).unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            let name = if several {
+                format!("{thread} (pid {})", r.pid)
+            } else {
+                thread.to_string()
+            };
+            let mut at = root.thread(&name);
+            let path = st.get(1).and_then(Value::as_array);
+            let mut depth = 0;
+            for i in path.map(Vec::as_slice).unwrap_or_default() {
+                let Some(f) = i.as_u64().and_then(|i| frames.get(i as usize)) else {
+                    continue;
+                };
+                depth += 1;
+                if depth > 400 {
+                    break;
+                }
+                at = at.child(f);
+            }
+            at.self_samples += count;
+        }
+    }
+    let mut tree = root.finish("all threads");
+    let interval_us = (interval_sum / replies.len() as u64).max(1);
+    let r = rollup(&tree, interval_us);
+    prune(&mut tree, r.sample_count / 2000, 4000);
+    if r.sample_count == 0 {
+        warnings.push("no Python stacks were sampled".to_string());
+    }
+    warnings.push(format!(
+        "sampled every {} ms by earwig's agent; time in a C call (a socket read, a C extension) \
+         counts toward the Python function that made it",
+        (interval_us / 1000).max(1)
+    ));
+    let first = &replies[0];
+    Ok(ProfileSample {
+        pid: first.pid,
+        ts_ms,
+        duration_ms: elapsed_ms,
+        interval_us,
+        sample_count: r.sample_count,
+        functions: r.functions,
+        call_tree: Some(tree),
+        id: 0,
+        source: ProfileSource::PythonAgent,
+        process: Some(if several {
+            format!("{} Python processes", replies.len())
+        } else {
+            format!("{} (pid {})", first.process, first.pid)
+        }),
+        threads: r.threads,
+        waiting_samples: r.waiting_samples,
+        missing_symbol_samples: 0,
+        modules: r.modules,
+        images: r.images,
+        warnings,
+        partial: false,
+    })
+}
+
+fn frame_from(v: &Value) -> Frame {
+    let s = |i: usize| v.get(i).and_then(Value::as_str).unwrap_or("").to_string();
+    let file = s(2);
+    let module = module_name(&s(1), &file);
+    let line = v.get(3).and_then(Value::as_u64);
+    Frame {
+        function: s(0),
+        namespace: Some(package(CodeOrigin::parse(&s(4)), &file)),
+        source: line.map(|l| format!("{file}:{l}")),
+        module,
+        missing_symbols: false,
+    }
+}
+
+/// One agent's heap reply as a [`PyHeap`]. `None` when it is not one.
+pub fn heap_from_agent(v: &Value) -> Option<PyHeap> {
+    if v.get("t").and_then(Value::as_str) != Some("heap") {
+        return None;
+    }
+    let u = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let sites = v
+        .get("sites")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|s| {
+                    let st = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let file = st("file");
+                    PyAllocSite {
+                        function: st("function"),
+                        module: module_name(&st("module"), &file),
+                        line: s.get("line").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        origin: Some(CodeOrigin::parse(&st("origin"))),
+                        bytes: s.get("size").and_then(Value::as_u64).unwrap_or(0),
+                        count: s.get("count").and_then(Value::as_u64).unwrap_or(0),
+                        bytes_diff: s.get("size_diff").and_then(Value::as_i64),
+                        count_diff: s.get("count_diff").and_then(Value::as_i64),
+                        stack: s
+                            .get("stack")
+                            .and_then(Value::as_array)
+                            .map(|fs| fs.iter().map(frame_from).collect())
+                            .unwrap_or_default(),
+                        file,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(PyHeap {
+        pid: u("pid") as u32,
+        since_ms: v.get("since_ms").and_then(Value::as_u64),
+        started_now: v
+            .get("started_now")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        traced_bytes: u("traced_bytes"),
+        peak_bytes: u("peak_bytes"),
+        traced_count: u("traced_count"),
+        overhead_bytes: u("overhead_bytes"),
+        sites,
+    })
+}
+
+/// The Python heap's sites as allocation sites, so the Allocation sites
+/// view lists them too.
+pub fn alloc_sites_from_heap(h: &PyHeap, ts_ms: Millis) -> AllocSites {
+    let mut notes = vec![
+        "Python allocations from tracemalloc (earwig's agent), by allocating line; \
+         only memory allocated since tracing started is counted"
+            .to_string(),
+    ];
+    if h.started_now {
+        notes.push(
+            "tracing started with this snapshot: poll again to see what the app allocates".into(),
+        );
+    }
+    AllocSites {
+        id: 0,
+        pid: h.pid,
+        ts_ms,
+        source: ProfileSource::PythonAgent,
+        total_count: h.traced_count,
+        total_bytes: h.traced_bytes,
+        sites: h
+            .sites
+            .iter()
+            .map(|s| AllocSite {
+                function: s.function.clone(),
+                module: s.module.clone(),
+                namespace: Some(package(s.origin.unwrap_or(CodeOrigin::Unknown), &s.file)),
+                source: Some(s.source()),
+                count: s.count,
+                bytes: s.bytes,
+                stack: s.stack.clone(),
+            })
+            .collect(),
+        notes,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn detects_python() {
@@ -78,6 +474,119 @@ mod tests {
             path: Some("/x/py-spy".into()),
             root: false,
         });
-        assert!(w.contains("needs root") && w.contains("not supported yet"));
+        assert!(w.contains("restart it under earwig") && w.contains("earwig restart"));
+    }
+
+    fn reply() -> Value {
+        json!({
+            "t": "profile", "id": 1, "pid": 4242, "elapsed_ms": 1000, "interval_us": 5000,
+            "frames": [
+                ["run", "asyncio.runners", "asyncio/runners.py", 160, "stdlib", 195],
+                ["health", "app.routes.health", "app/routes/health.py", 10, "app", 14],
+                ["fib", "app.services.math", "app/services/math.py", 3, "app", 6],
+                ["Router.__call__", "starlette.routing", "starlette/routing.py", 700, "library", 715],
+                ["<module>", "__main__", "server.py", 1, "app", 50],
+                ["Condition.wait", "threading", "threading.py", 300, "stdlib", 320]
+            ],
+            "stacks": [
+                ["MainThread", [4, 0], 150],
+                ["MainThread", [4, 0, 3, 1, 2], 40],
+                ["MainThread", [4, 0, 3, 1, 2, 2], 10],
+                ["worker", [5], 200]
+            ]
+        })
+    }
+
+    #[test]
+    fn agent_stacks_become_a_profile() {
+        let p = profile_from_agents(
+            &[AgentProfile {
+                pid: 4242,
+                process: "python3.13".into(),
+                reply: reply(),
+            }],
+            7,
+        )
+        .unwrap();
+        assert_eq!(p.source, ProfileSource::PythonAgent);
+        assert_eq!(p.sample_count, 400);
+        assert_eq!(p.interval_us, 5000);
+        assert_eq!(p.threads, 2);
+        // Waiting: the uvloop-style run leaf and the condition wait.
+        assert_eq!(p.waiting_samples, 350);
+        let fib = p.functions.iter().find(|f| f.function == "fib").unwrap();
+        assert_eq!(fib.module, "app.services.math");
+        assert_eq!(fib.origin, Some(CodeOrigin::App));
+        assert_eq!(fib.self_samples, 50);
+        // Recursion counted once toward total.
+        assert_eq!(fib.total_samples, 50);
+        assert_eq!(fib.source.as_deref(), Some("app/services/math.py:6"));
+        let health = p.functions.iter().find(|f| f.function == "health").unwrap();
+        assert_eq!(health.total_samples, 50);
+        assert_eq!(health.self_samples, 0);
+        let main = p
+            .functions
+            .iter()
+            .find(|f| f.function == "<module>")
+            .unwrap();
+        assert_eq!(main.module, "server", "__main__ is named after the script");
+        // Modules by package: your code vs libraries vs stdlib.
+        let yours = p.modules.iter().find(|m| m.name == "your code").unwrap();
+        assert_eq!(yours.self_samples, 50);
+        assert!(p.modules.iter().any(|m| m.name == "starlette"));
+        assert!(p.modules.iter().any(|m| m.name == "stdlib"));
+        let tree = p.call_tree.unwrap();
+        assert_eq!(tree.samples, 400);
+        assert!(tree.children.iter().all(|t| t.thread));
+    }
+
+    #[test]
+    fn several_processes_and_garbage() {
+        let a = AgentProfile {
+            pid: 1,
+            process: "python3".into(),
+            reply: reply(),
+        };
+        let b = AgentProfile {
+            pid: 2,
+            process: "python3".into(),
+            reply: json!({"frames": [[1, 2]], "stacks": [["x", ["a", 99], 3], "junk", ["y"]]}),
+        };
+        let p = profile_from_agents(&[a, b], 0).unwrap();
+        assert!(p.process.unwrap().contains("2 Python processes"));
+        let tree = p.call_tree.unwrap();
+        assert!(
+            tree.children
+                .iter()
+                .any(|t| t.function == "MainThread (pid 1)")
+        );
+        assert_eq!(tree.samples, 403);
+        assert!(profile_from_agents(&[], 0).is_err());
+    }
+
+    #[test]
+    fn heap_reply_becomes_py_heap_and_alloc_sites() {
+        let v = json!({
+            "t": "heap", "pid": 9, "since_ms": 100, "started_now": false,
+            "traced_bytes": 5000, "peak_bytes": 9000, "traced_count": 40, "overhead_bytes": 100,
+            "sites": [{
+                "function": "ItemStore.put", "module": "app.services.item_store",
+                "file": "app/services/item_store.py", "line": 21, "origin": "app",
+                "size": 4096, "count": 10, "size_diff": 2048, "count_diff": 5,
+                "stack": [["<module>", "__main__", "server.py", 50, "app"],
+                          ["ItemStore.put", "app.services.item_store", "app/services/item_store.py", 21, "app"]]
+            }]
+        });
+        let h = heap_from_agent(&v).unwrap();
+        assert_eq!(h.traced_bytes, 5000);
+        let s = &h.sites[0];
+        assert_eq!(s.source(), "app/services/item_store.py:21");
+        assert_eq!((s.bytes_diff, s.count_diff), (Some(2048), Some(5)));
+        assert_eq!(s.origin, Some(CodeOrigin::App));
+        assert_eq!(s.stack[0].module, "server");
+        let a = alloc_sites_from_heap(&h, 1);
+        assert_eq!(a.source, ProfileSource::PythonAgent);
+        assert_eq!(a.sites[0].namespace.as_deref(), Some("your code"));
+        assert!(heap_from_agent(&json!({"t": "profile"})).is_none());
     }
 }

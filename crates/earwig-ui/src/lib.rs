@@ -13,6 +13,7 @@ pub mod actions;
 pub mod aws;
 pub mod badge;
 pub mod console;
+pub mod lead;
 pub mod overview;
 pub mod picker;
 pub mod profile;
@@ -26,6 +27,7 @@ pub use actions::SessionAction;
 pub use aws::{AwsView, aws_table};
 pub use badge::{badge, dot, method_tone, session_tab, status_tone};
 pub use console::ConsoleView;
+pub use lead::{Gap, GapKind};
 pub use overview::OverviewView;
 pub use picker::{ListenerPicker, PickerAction, category_hue, runtime_hue};
 pub use profile::{

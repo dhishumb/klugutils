@@ -41,6 +41,10 @@ fn func_tone(f: &FunctionTime, col: FuncColumn) -> Option<Tone> {
     }
     match col {
         FuncColumn::Function if f.missing_symbols => Some(Tone::Warn),
+        // Python: the app's own functions stand out from libraries.
+        FuncColumn::Function if f.origin == Some(earwig_core::model::CodeOrigin::App) => {
+            Some(Tone::Teal)
+        }
         FuncColumn::SelfPct if f.self_pct() >= 10.0 => Some(Tone::Bad),
         FuncColumn::SelfPct if f.self_pct() >= 2.0 => Some(Tone::Warn),
         _ => None,
@@ -562,6 +566,77 @@ fn heap_chart(ui: &mut Ui, growth: &HeapGrowth) {
     }
 }
 
+/// A Python program's own memory (tracemalloc, from earwig's agent):
+/// totals, then the lines holding the most and what grew since the last
+/// snapshot.
+fn python_heap(ui: &mut Ui, py: &earwig_core::model::PyHeap) {
+    use earwig_core::model::CodeOrigin;
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Python memory").strong());
+        ui.label(format!(
+            "{} live in {} blocks (peak {}), pid {}",
+            human_bytes(py.traced_bytes),
+            py.traced_count,
+            human_bytes(py.peak_bytes),
+            py.pid
+        ));
+        if let Some(since) = py.since_ms {
+            ui.label(RichText::new(format!("traced since {}", clock_secs(since))).weak());
+        }
+    });
+    let mut growing: Vec<_> = py
+        .sites
+        .iter()
+        .filter(|s| s.bytes_diff.is_some_and(|d| d > 0))
+        .collect();
+    growing.sort_by_key(|s| std::cmp::Reverse(s.bytes_diff.unwrap_or(0)));
+    if let Some(top) = growing.first() {
+        ui.colored_label(
+            Tone::Warn.of(ui),
+            format!(
+                "Growing most since the last snapshot: {} ({}) {}",
+                top.function,
+                top.source(),
+                signed_bytes(top.bytes_diff.unwrap_or(0))
+            ),
+        );
+    }
+    egui::Grid::new("py-heap-grid")
+        .striped(true)
+        .num_columns(5)
+        .show(ui, |ui| {
+            for h in ["live", "blocks", "since last", "function", "where"] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            for s in py.sites.iter().take(15) {
+                ui.label(human_bytes(s.bytes));
+                ui.label(s.count.to_string());
+                match s.bytes_diff {
+                    Some(d) if d > 0 => {
+                        ui.colored_label(Tone::Warn.of(ui), signed_bytes(d));
+                    }
+                    Some(d) => {
+                        ui.label(signed_bytes(d));
+                    }
+                    None => {
+                        ui.label(RichText::new("-").weak());
+                    }
+                }
+                let name = RichText::new(&s.function).monospace();
+                if s.origin == Some(CodeOrigin::App) {
+                    ui.label(name.color(Tone::Teal.of(ui)))
+                        .on_hover_text("your code");
+                } else {
+                    ui.label(name);
+                }
+                ui.label(RichText::new(s.source()).weak().monospace());
+                ui.end_row();
+            }
+        });
+}
+
 fn signed_bytes(d: i64) -> String {
     if d < 0 {
         format!("-{}", human_bytes(d.unsigned_abs()))
@@ -926,14 +1001,16 @@ impl ProfileView {
                     if last.footprint_peak.is_some() {
                         ui.label(format!("(peak {})", fmt(last.footprint_peak)));
                     }
-                    ui.separator();
-                    ui.label(format!(
-                        "malloc {} in {} blocks",
-                        fmt(last.malloc_bytes),
-                        last.malloc_count
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "-".into())
-                    ));
+                    if last.malloc_bytes.is_some() {
+                        ui.separator();
+                        ui.label(format!(
+                            "malloc {} in {} blocks",
+                            fmt(last.malloc_bytes),
+                            last.malloc_count
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "-".into())
+                        ));
+                    }
                     if let Some(js) = &last.js_heap {
                         ui.separator();
                         ui.label(format!(
@@ -976,6 +1053,9 @@ impl ProfileView {
                 heap_chart(ui, &self.growth);
                 for n in &last.notes {
                     ui.label(RichText::new(n).weak());
+                }
+                if let Some(py) = &last.python {
+                    python_heap(ui, py);
                 }
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(format!(
@@ -1175,7 +1255,8 @@ impl ProfileView {
             ui.add_space(16.0);
             let text = if live {
                 "No profile yet. Capture samples the process's stacks for a few seconds \
-                 (/usr/bin/sample, or Node's inspector) and shows where time goes."
+                 (Python functions through earwig's agent in programs earwig started, \
+                 Node's inspector, else /usr/bin/sample) and shows where time goes."
             } else {
                 "No profile was recorded in this session."
             };

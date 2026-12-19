@@ -658,6 +658,11 @@ pub struct Flow {
     /// the app's listening address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tapped: bool,
+    /// Read inside the program by earwig's interposer (programs started or
+    /// restarted under earwig; see [`crate::inproc`]): the app's own
+    /// connections on its real ports, no capture or proxy involved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_process: bool,
     /// The AWS API call this flow is, when it is one: service, operation,
     /// region, resources, request id, error, throttling, retry attempt
     /// ([`crate::aws::analyze`], filled in by the session for every flow).
@@ -697,6 +702,7 @@ impl Default for Flow {
             decrypted: false,
             process: None,
             tapped: false,
+            in_process: false,
             aws: None,
         }
     }
@@ -865,6 +871,10 @@ pub enum ProfileSource {
     MallocTools,
     /// Node's inspector protocol (V8 CPU profiler, JS heap usage).
     NodeInspector,
+    /// earwig's Python agent in the program (Python stacks sampled with
+    /// `sys._current_frames`, heap with `tracemalloc`); programs started
+    /// or restarted under earwig.
+    PythonAgent,
     /// A source this version of earwig-core does not know.
     #[serde(other)]
     Unknown,
@@ -876,6 +886,7 @@ impl ProfileSource {
             ProfileSource::Sample => "sample",
             ProfileSource::MallocTools => "heap/vmmap/leaks",
             ProfileSource::NodeInspector => "node inspector",
+            ProfileSource::PythonAgent => "python agent",
             ProfileSource::Unknown => "unknown",
         }
     }
@@ -920,6 +931,49 @@ pub struct FunctionTime {
     /// The image had no symbol for this address.
     #[serde(default)]
     pub missing_symbols: bool,
+    /// Whose code this is, when the profiler knows (Python): the app's
+    /// own, a library, the standard library or the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CodeOrigin>,
+}
+
+/// Whose code a function is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeOrigin {
+    /// The app's own code (its project's files).
+    App,
+    /// An installed package (`site-packages`).
+    Library,
+    /// The language's standard library.
+    Stdlib,
+    /// The interpreter or generated code (`<frozen ...>`, `<string>`).
+    Runtime,
+    #[serde(other)]
+    Unknown,
+}
+
+impl CodeOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            CodeOrigin::App => "your code",
+            CodeOrigin::Library => "library",
+            CodeOrigin::Stdlib => "stdlib",
+            CodeOrigin::Runtime => "runtime",
+            CodeOrigin::Unknown => "unknown",
+        }
+    }
+
+    /// From the agent's word for it.
+    pub fn parse(s: &str) -> CodeOrigin {
+        match s {
+            "app" => CodeOrigin::App,
+            "library" => CodeOrigin::Library,
+            "stdlib" => CodeOrigin::Stdlib,
+            "runtime" => CodeOrigin::Runtime,
+            _ => CodeOrigin::Unknown,
+        }
+    }
 }
 
 impl FunctionTime {
@@ -1012,6 +1066,9 @@ pub struct CallNode {
     pub waiting: bool,
     #[serde(default)]
     pub missing_symbols: bool,
+    /// Whose code this is, when known (see [`FunctionTime::origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CodeOrigin>,
 }
 
 impl CallNode {
@@ -1028,6 +1085,7 @@ impl CallNode {
             thread: false,
             waiting: false,
             missing_symbols: false,
+            origin: None,
         }
     }
 
@@ -1186,9 +1244,66 @@ pub struct HeapSnapshot {
     /// Node only.
     #[serde(default)]
     pub js_heap: Option<JsHeap>,
+    /// Python only (earwig's agent, `tracemalloc`): memory the program's
+    /// Python code allocated since tracing started, by allocating line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<PyHeap>,
     /// What the tools said about the result (no stack logs, ...).
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+/// Python memory from `tracemalloc` (earwig's agent): what Python code
+/// allocated and still holds, by the line that allocated it. Tracing
+/// starts on the first heap request, so allocations from before then are
+/// not counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PyHeap {
+    pub pid: u32,
+    /// When tracing started.
+    pub since_ms: Option<Millis>,
+    /// Tracing started with this snapshot (sites cover only a moment).
+    pub started_now: bool,
+    /// Bytes in live traced blocks.
+    pub traced_bytes: u64,
+    /// Most bytes traced at once since tracing started.
+    pub peak_bytes: u64,
+    pub traced_count: u64,
+    /// Memory tracemalloc itself uses.
+    pub overhead_bytes: u64,
+    /// Most bytes first.
+    pub sites: Vec<PyAllocSite>,
+}
+
+/// One allocating line of Python code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PyAllocSite {
+    /// The function around the line (`Cache.put`, `<module>`).
+    pub function: String,
+    /// Dotted module (`app.services.item_store`).
+    pub module: String,
+    /// Path relative to the project, `site-packages` or the stdlib.
+    pub file: String,
+    pub line: u32,
+    pub origin: Option<CodeOrigin>,
+    pub bytes: u64,
+    pub count: u64,
+    /// Change since the previous snapshot (absent on the first).
+    pub bytes_diff: Option<i64>,
+    pub count_diff: Option<i64>,
+    /// The largest allocation path to this line, outermost caller first.
+    pub stack: Vec<Frame>,
+}
+
+impl PyAllocSite {
+    /// `file:line`.
+    pub fn source(&self) -> String {
+        format!("{}:{}", self.file, self.line)
+    }
 }
 
 /// One stack frame, for allocation and leak stacks.

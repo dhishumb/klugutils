@@ -61,6 +61,7 @@ fn populated_profile() -> ProfileSample {
             sample_count: 1000,
             waiting: false,
             missing_symbols: false,
+            origin: None,
         }],
         call_tree: Some(root),
         id: 11,
@@ -117,6 +118,7 @@ fn populated_heap() -> HeapSnapshot {
             used_bytes: 1 << 20,
             total_bytes: 2 << 20,
         }),
+        python: None,
         notes: vec!["Derived 3 type names".into()],
     }
 }
@@ -275,6 +277,7 @@ fn envelopes() -> Vec<Envelope> {
         decrypted: false,
         tapped: false,
         aws: None,
+        in_process: false,
     };
     let tls_flow = Flow {
         id: 2,
@@ -306,6 +309,7 @@ fn envelopes() -> Vec<Envelope> {
         decrypted: false,
         tapped: false,
         aws: None,
+        in_process: false,
     };
     let grpc_flow = Flow {
         id: 3,

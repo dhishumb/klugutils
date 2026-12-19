@@ -20,7 +20,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::event::{Event, ExitInfo, Notice, ProxyStatus, SCHEMA_VERSION, SessionInfo, TapStatus};
+use crate::event::{
+    Event, ExitInfo, InProcessStatus, Notice, ProxyStatus, SCHEMA_VERSION, SessionInfo, TapStatus,
+};
 use crate::model::{
     AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, Millis, ProfileSample,
 };
@@ -75,6 +77,10 @@ pub struct SessionExport {
     /// the last two minutes before export).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::overview::ResourceSample>,
+    /// What earwig saw from inside the program (launched sessions;
+    /// added within schema 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_process: Option<InProcessStatus>,
 }
 
 impl SessionExport {
@@ -148,6 +154,9 @@ impl SessionExport {
         }
         if let Some(t) = &self.tap {
             out.push(Event::Tap(t.clone()));
+        }
+        if let Some(t) = &self.in_process {
+            out.push(Event::InProcess(t.clone()));
         }
         if let Some(x) = &self.exit {
             out.push(Event::Exited(x.clone()));

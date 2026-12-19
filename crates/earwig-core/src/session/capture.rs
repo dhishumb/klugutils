@@ -118,6 +118,8 @@ impl Attribute for LiveAttr {
 pub(crate) fn apply(hub: &Hub, tracker: &Mutex<Tracker>, outputs: Vec<Output>) {
     for out in outputs {
         match out {
+            // Decoded in-process already (programs earwig started).
+            Output::Flow(f) if hub.is_in_process(f.local, f.remote) => {}
             Output::Flow(f) => hub.emit(Event::Flow(f)),
             Output::DnsName { ip, name } => {
                 let changed = lock(tracker).set_dns_name(ip, &name);

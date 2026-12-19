@@ -1271,6 +1271,7 @@ mod tests {
             sample_count: 200,
             waiting: false,
             missing_symbols: false,
+            origin: None,
         };
         let mut t = TableData::new(10);
         t.upsert(f("a", 5, 100));

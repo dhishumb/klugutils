@@ -246,15 +246,25 @@ fn attach_overview_tap_and_restart_a_server_in_a_terminal() {
     assert!(new.info().launched);
     let body = get(fx.port, "/after-restart");
     assert!(body.contains("hello from /after-restart"), "{body}");
-    // Its output arrives as log records with access fields, and as
-    // Traffic rows marked as coming from the access log.
+    // Its output arrives as log records with access fields. The request
+    // itself is a Traffic row: read in-process (earwig started it), or,
+    // when macOS keeps earwig's interposer out of the interpreter, from
+    // the access log.
     let deadline = Instant::now() + Duration::from_secs(15);
     let (mut access_log, mut access_flow) = (None, None);
     while Instant::now() < deadline && (access_log.is_none() || access_flow.is_none()) {
         if let Ok(env) = rx.recv_timeout(Duration::from_millis(200)) {
             match env.event {
                 Event::Log(l) if l.access.is_some() => access_log = Some(l),
-                Event::Flow(f) if f.kind == FlowKind::AccessLog => access_flow = Some(f),
+                Event::Flow(f)
+                    if f.kind == FlowKind::AccessLog
+                        || (f.in_process
+                            && f.response.is_some()
+                            && f.http.as_ref().and_then(|h| h.path.as_deref())
+                                == Some("/after-restart")) =>
+                {
+                    access_flow = Some(f)
+                }
                 _ => {}
             }
         }
@@ -265,9 +275,9 @@ fn attach_overview_tap_and_restart_a_server_in_a_terminal() {
         (a.method.as_str(), a.path.as_str(), a.status),
         ("GET", "/after-restart", Some(200))
     );
-    let f = access_flow.expect("an access-log flow");
+    let f = access_flow.expect("a request row");
     assert_eq!(f.response.as_ref().unwrap().status, Some(200));
-    assert!(f.note.as_deref().unwrap().contains("access log"));
+    assert!(f.in_process || f.note.as_deref().unwrap().contains("access log"));
     assert!(
         new.notices()
             .iter()

@@ -6,9 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+build = "build.rs"
 
 [features]
-default = []
+default = ["interpose"]
+# The in-process interposer (a small C library built with the system's
+# clang and embedded in the crate) that lets programs earwig starts show
+# their traffic without capture or a proxy (see `inproc`). macOS only;
+# elsewhere, and without the feature, sessions report it unavailable.
+interpose = []
 # Packet capture through libpcap (Traffic tab, SNI and DNS naming, HTTP decode).
 # Leaving it off keeps libpcap out of a consumer's build; the parsers and the
 # rest of the SDK work either way.

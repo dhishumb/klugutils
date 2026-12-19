@@ -84,6 +84,7 @@ mod dns;
 pub mod error;
 pub mod event;
 pub mod export;
+pub mod inproc;
 pub mod inspect;
 pub mod install;
 mod listeners;
@@ -107,10 +108,11 @@ pub use caps::{
 };
 pub use error::{Error, Result};
 pub use event::{
-    Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
-    TapStatus,
+    Envelope, Event, ExitInfo, InProcessStatus, Notice, NoticeLevel, ProbeState, ProbeStatus,
+    ProxyStatus, SCHEMA_VERSION, SessionInfo, TapStatus,
 };
 pub use export::{EXPORT_FORMAT, SessionExport};
+pub use inproc::InProcessOptions;
 pub use inspect::process_overview;
 pub use listeners::{
     AppCategory, AppInfo, AppRuntime, ListenerScanner, ProcessFacts, list_listeners,

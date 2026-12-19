@@ -618,7 +618,7 @@ fn scenes(p: &mut Pass) {
             && has_label(&h, "/Users/dev/source/python/apiserver")
             && has_label(&h, "uv (100100)")
             && has_label(&h, "terminal /dev/ttys012")
-            && has_label(&h, "Its output goes to terminal /dev/ttys012."),
+            && has_text_starting(&h, "Its output goes to terminal /dev/ttys012,"),
     );
     p.check(
         "resources: CPU and memory with history, threads and descriptors",
@@ -640,6 +640,17 @@ fn scenes(p: &mut Pass) {
         has_label(&h, "16 variables")
             && has_label(&h, "Show values")
             && !has_text_containing(&h, "sk-"),
+    );
+    p.check(
+        "the Overview leads with what earwig cannot see, one line each",
+        has_text_starting(
+            &h,
+            "earwig did not start this app, so it cannot read its requests",
+        ) && has_text_starting(&h, "earwig did not start this Python program")
+            && has_label(
+                &h,
+                "restarts the app with the same command, folder and environment",
+            ),
     );
     p.check(
         "the Overview offers restart, tap and enable capture",
@@ -741,14 +752,16 @@ fn scenes(p: &mut Pass) {
         !h.state().sessions()[0].dialog_open() && h.state().sessions()[0].session().is_running(),
     );
 
-    // --- Traffic in reduced mode: the short banner and its three actions.
+    // --- Traffic of an attached app: one line, one action, then the
+    // other ways.
     click_starting(&mut h, "Traffic");
     p.check(
-        "the reduced banner: what is missing, three ways to see more",
+        "Traffic says why in one line and offers a restart, then three other ways",
         has_label(
             &h,
-            "No packet capture: earwig cannot read this app's traffic directly.",
-        ) && has_label(&h, "Enable full capture")
+            "earwig did not start this app, so it cannot read its requests and responses.",
+        ) && has_label(&h, "Restart under earwig")
+            && has_label(&h, "Enable full capture")
             && has_label(&h, "Tap incoming requests")
             && has_label(&h, "Restart under earwig with HTTPS decryption"),
     );
@@ -889,6 +902,155 @@ fn scenes(p: &mut Pass) {
     p.shot(&mut h, "50-tabs-recorded-logs");
     drop(h);
     project_card_scene(p);
+    in_process_scene(p);
+}
+
+const INPROC_PID: u32 = 100_501;
+
+/// A Python app started under earwig: requests read inside it, its Python
+/// functions and memory from earwig's agent.
+fn python_in_process() -> SessionExport {
+    use earwig_core::profile::python::{
+        AgentProfile, alloc_sites_from_heap, heap_from_agent, profile_from_agents,
+    };
+    let mut e = support::empty_session();
+    e.info.process.pid = INPROC_PID;
+    e.info.process.name = "uv".into();
+    e.info.process.command = "uv run server.py".into();
+    e.info.launched = true;
+    e.info.session = format!("{INPROC_PID}-{BASE}");
+    e.in_process = Some(
+        serde_json::from_value(json!({
+            "traffic": {"state": "active", "pids": [INPROC_PID, INPROC_PID + 3],
+                        "detail": "requests captured in-process: earwig's interposer runs in python3 (pid 100504) and 1 other process(es)"},
+            "python": {"state": "active", "pids": [INPROC_PID + 3],
+                       "detail": "Python 3.13.5 (pid 100504): Profile shows its functions and, on request, its memory (tracemalloc)"}
+        }))
+        .unwrap(),
+    );
+    e.flows = support::flows(INPROC_PID + 3, 40, 7)
+        .into_iter()
+        .map(|mut f| {
+            f.in_process = true;
+            f
+        })
+        .collect();
+    let reply = json!({
+        "t": "profile", "id": 1, "pid": INPROC_PID + 3, "elapsed_ms": 5000, "interval_us": 5000,
+        "frames": [
+            ["Runner.run", "asyncio.runners", "asyncio/runners.py", 110, "stdlib", 118],
+            ["health", "app.routes.health", "app/routes/health.py", 10, "app", 14],
+            ["fib", "app.services.math", "app/services/math.py", 3, "app", 6],
+            ["Router.__call__", "starlette.routing", "starlette/routing.py", 700, "library", 715],
+            ["<module>", "__main__", "server.py", 1, "app", 51],
+            ["main", "__main__", "server.py", 40, "app", 47],
+            ["json.dumps", "json", "json/__init__.py", 183, "stdlib", 231],
+            ["Condition.wait", "threading", "threading.py", 300, "stdlib", 320]
+        ],
+        "stacks": [
+            ["MainThread", [4, 5, 0], 600],
+            ["MainThread", [4, 5, 0, 3, 1, 2], 220],
+            ["MainThread", [4, 5, 0, 3, 1, 2, 2], 90],
+            ["MainThread", [4, 5, 0, 3, 1, 6], 40],
+            ["AnyIO worker", [7], 1000]
+        ]
+    });
+    let prof = profile_from_agents(
+        &[AgentProfile {
+            pid: INPROC_PID + 3,
+            process: "python3.13".into(),
+            reply,
+        }],
+        BASE + 30_000,
+    )
+    .unwrap();
+    e.profiles = vec![prof];
+    let heap = |i: u64, grow: u64| {
+        json!({
+            "t": "heap", "pid": INPROC_PID + 3, "since_ms": BASE + 10_000, "started_now": i == 0,
+            "traced_bytes": 2_100_000 + grow, "peak_bytes": 11_100_000, "traced_count": 2844 + i * 100,
+            "overhead_bytes": 90_000,
+            "sites": [
+                {"function": "ItemStore.put", "module": "app.services.item_store",
+                 "file": "app/services/item_store.py", "line": 21, "origin": "app",
+                 "size": 1_800_000 + grow, "count": 57 + i * 40,
+                 "size_diff": if i == 0 { serde_json::Value::Null } else { json!(grow) },
+                 "count_diff": if i == 0 { serde_json::Value::Null } else { json!(40) },
+                 "stack": [["<module>", "__main__", "server.py", 51, "app"],
+                           ["ItemStore.put", "app.services.item_store", "app/services/item_store.py", 21, "app"]]},
+                {"function": "Request.json", "module": "starlette.requests",
+                 "file": "starlette/requests.py", "line": 252, "origin": "library",
+                 "size": 108_400, "count": 1195, "size_diff": 0, "count_diff": 0, "stack": []},
+                {"function": "format_datetime", "module": "email.utils",
+                 "file": "email/utils.py", "line": 275, "origin": "stdlib",
+                 "size": 7_400, "count": 156, "size_diff": 120, "count_diff": 3, "stack": []}
+            ]
+        })
+    };
+    let mut snaps = Vec::new();
+    for (i, grow) in [(0u64, 0u64), (1, 2_500_000), (2, 5_600_000)] {
+        let py = heap_from_agent(&heap(i, grow)).unwrap();
+        let mut s: earwig_core::HeapSnapshot = serde_json::from_value(json!({
+            "pid": INPROC_PID + 3, "ts_ms": BASE + 20_000 + i * 5_000,
+            "physical_footprint": 34_900_000 + grow, "source": "python_agent"
+        }))
+        .unwrap();
+        if i == 2 {
+            e.alloc_sites = Some(alloc_sites_from_heap(&py, s.ts_ms));
+        }
+        s.python = Some(py);
+        snaps.push(s);
+    }
+    e.heap = snaps;
+    e
+}
+
+/// In-process traffic, Python functions and memory; and the Profile tab
+/// of a Python app earwig did not start.
+fn in_process_scene(p: &mut Pass) {
+    let sessions = vec![view(python_in_process()), view(python_app())];
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(demo_listeners()),
+        support::reduced_caps(),
+        sessions,
+        0,
+    ));
+    settle(&mut h);
+    click_starting(&mut h, "Traffic (");
+    p.check(
+        "in-process: Traffic shows requests read inside the app, with no capture banner",
+        has_label(&h, "Requests captured in-process")
+            && !has_label(
+                &h,
+                "earwig did not start this app, so it cannot read its requests and responses.",
+            )
+            && !has_label(&h, "Enable full capture"),
+    );
+    p.shot(&mut h, "52-traffic-in-process");
+    click_starting(&mut h, "Profile");
+    p.check(
+        "Python functions from the agent: the app's own named, with their file",
+        has_label(&h, "fib") && has_label(&h, "health") && has_text_containing(&h, "python agent"),
+    );
+    p.shot(&mut h, "53-profile-python-agent");
+    click(&mut h, "Heap");
+    p.check(
+        "Python memory: totals, the growing line, by line with growth",
+        has_label(&h, "Python memory")
+            && has_text_starting(&h, "Growing most since the last snapshot: ItemStore.put")
+            && has_label(&h, "app/services/item_store.py:21"),
+    );
+    p.shot(&mut h, "54-heap-python");
+    // A Python app earwig did not start: Profile says why, one button.
+    click_starting(&mut h, "python3.13 (");
+    click_starting(&mut h, "Profile");
+    p.check(
+        "Profile of an attached Python app: why, in one line, and Restart under earwig",
+        has_text_starting(&h, "earwig did not start this Python program")
+            && has_label(&h, "Restart under earwig"),
+    );
+    p.shot(&mut h, "55-profile-attached-python");
+    drop(h);
 }
 
 /// A throwaway Python server of this test's own, in a scratch project

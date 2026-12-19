@@ -182,6 +182,11 @@ struct LaunchArgs {
     /// inspector and JavaScript functions can be profiled.
     #[arg(long)]
     node_inspect: bool,
+    /// Do not load earwig's helpers into the program: the interposer
+    /// (requests on the app's own ports, in Traffic) and the Python agent
+    /// (Python functions and memory in Profile). Both are on by default.
+    #[arg(long)]
+    no_in_process: bool,
 }
 
 #[derive(Subcommand)]

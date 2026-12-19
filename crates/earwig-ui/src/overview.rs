@@ -179,44 +179,17 @@ impl OverviewView {
                 ui.label(RichText::new(format!("as of {}", date_time(o.ts_ms))).weak());
             }
         });
-        // Output that cannot be read, and the ways to see more.
-        let unreadable = [&p.stdout, &p.stderr].into_iter().find(|s| {
-            matches!(
-                s.kind,
-                StreamKind::Terminal | StreamKind::Pipe | StreamKind::Null
-            )
-        });
-        if live {
+        // What earwig cannot see, and the fix, lead the tab (see
+        // `crate::lead`, drawn above this); the tap is one more way in.
+        let _ = (launched, reduced);
+        if live && !o.network.listening.is_empty() && !tap.is_some_and(|t| t.running) {
             ui.horizontal_wrapped(|ui| {
-                if !launched && let Some(s) = unreadable {
-                    ui.label(
-                        RichText::new(format!("Its output goes to {}.", s.describe()))
-                            .color(Tone::Warn.of(ui)),
-                    );
-                    if ui
-                        .button("Restart under earwig")
-                        .on_hover_text("to read its output (asks first)")
-                        .clicked()
-                    {
-                        action = Some(SessionAction::Restart);
-                    }
-                }
-                if !o.network.listening.is_empty()
-                    && !tap.is_some_and(|t| t.running)
-                    && ui
-                        .button("Tap incoming requests")
-                        .on_hover_text("see requests to it in full, through a relay on a new port")
-                        .clicked()
+                if ui
+                    .small_button("Tap incoming requests")
+                    .on_hover_text("see requests to it in full, through a relay on a new port")
+                    .clicked()
                 {
                     action = Some(SessionAction::StartTap);
-                }
-                if reduced
-                    && ui
-                        .button("Enable full capture")
-                        .on_hover_text("one-time setup with your administrator password")
-                        .clicked()
-                {
-                    action = Some(SessionAction::EnableCapture);
                 }
             });
         }

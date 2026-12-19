@@ -544,6 +544,47 @@ impl Tracker {
         changed
     }
 
+    /// A connection the interposer saw open inside the process: the row
+    /// it already has (from polling), or a new one. Returns its id and
+    /// the rows to emit. Closed by [`Tracker::capture_update`] with
+    /// [`ConnState::Closed`], like a captured connection.
+    pub(crate) fn inprocess_open(
+        &mut self,
+        pid: u32,
+        local: SocketAddr,
+        remote: SocketAddr,
+        direction: Direction,
+        now: Millis,
+        mut process_name: impl FnMut(u32) -> String,
+    ) -> (u64, Vec<Connection>) {
+        let key = (pid, Protocol::Tcp, local, remote);
+        if let Some(e) = self.open.get_mut(&key) {
+            e.last_capture_ms = Some(now);
+            return (e.conn.id, Vec::new());
+        }
+        if let Some(k) = self.by_tuple.get(&(Protocol::Tcp, local, remote)).copied()
+            && let Some(e) = self.open.get_mut(&k)
+        {
+            e.last_capture_ms = Some(now);
+            return (e.conn.id, Vec::new());
+        }
+        self.recent.remove(&(Protocol::Tcp, local, remote));
+        let name = self.process_name(pid, &mut process_name);
+        let mut c = self.new_connection(key, name, direction, ConnState::Established, now);
+        c.service = classify(&c, self.ranges.as_deref());
+        let id = c.id;
+        self.insert(
+            key,
+            Entry {
+                conn: c.clone(),
+                polled: false,
+                polled_bytes: false,
+                last_capture_ms: Some(now),
+            },
+        );
+        (id, vec![c])
+    }
+
     /// The open connection with these endpoints (as the process sees
     /// them), if polling or capture has seen it.
     #[cfg_attr(not(feature = "proxy"), allow(dead_code))]

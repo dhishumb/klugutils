@@ -387,8 +387,13 @@ impl Session {
         hub.lock().resources = export.resources.clone();
         // Like a live reduced-mode session: access-log lines become
         // request rows (after the overview, which names the app's port).
+        // Requests read in-process are the request rows themselves.
+        let in_process = export
+            .in_process
+            .as_ref()
+            .is_some_and(|s| s.traffic.active());
         hub.access_rows.store(
-            export.info.capabilities.mode != crate::Mode::Full,
+            export.info.capabilities.mode != crate::Mode::Full && !in_process,
             Ordering::Relaxed,
         );
         if let Some(o) = &export.overview {

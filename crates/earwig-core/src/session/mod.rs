@@ -10,6 +10,7 @@
 mod capture;
 mod conns;
 mod hub;
+mod inproc;
 mod logs;
 mod profile;
 #[cfg(feature = "proxy")]
@@ -37,6 +38,7 @@ use crate::event::{
     Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
 };
 use crate::export::{EXPORT_FORMAT, SessionExport};
+use crate::inproc::InProcessOptions;
 use crate::model::{
     AllocSites, Connection, Flow, FunctionTime, HeapSnapshot, LeakReport, LogRecord, LogSource,
     Millis, ProcessInfo, ProfileSample, now_ms,
@@ -61,6 +63,8 @@ struct Network {
     proxy_addr: Option<SocketAddr>,
     #[cfg(feature = "proxy")]
     proxy: Option<proxy::Running>,
+    /// The in-process helpers (launch), and what flushes them.
+    inproc: Option<(Arc<inproc::Late>, Finisher)>,
 }
 
 impl Default for Network {
@@ -70,6 +74,7 @@ impl Default for Network {
             proxy_addr: None,
             #[cfg(feature = "proxy")]
             proxy: None,
+            inproc: None,
         }
     }
 }
@@ -156,6 +161,12 @@ pub struct SessionOptions {
     /// processes cannot be redirected, so for `attach` this only adds a
     /// notice saying so.
     pub proxy: Option<ProxyOptions>,
+    /// Launch only: earwig's helpers inside the program (on by default):
+    /// the interposer, so requests on the app's own ports show in
+    /// Traffic without capture or a proxy, and the Python agent, so
+    /// Profile shows Python functions and memory. See [`crate::inproc`];
+    /// the session reports what works as [`Event::InProcess`].
+    pub in_process: InProcessOptions,
 }
 
 impl Default for SessionOptions {
@@ -175,7 +186,16 @@ impl Default for SessionOptions {
             profile: ProfileOptions::default(),
             reveal_secrets: false,
             proxy: None,
+            in_process: InProcessOptions::default(),
         }
+    }
+}
+
+/// A variable of the environment a launch spec gives the program.
+fn spec_var(spec: &ux::LaunchSpec, k: &str) -> Option<String> {
+    match &spec.env {
+        Some(env) => env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+        None => std::env::var(k).ok(),
     }
 }
 
@@ -255,7 +275,6 @@ impl Session {
         let args = &spec.args;
         let mut cmd = Command::new(program);
         spec.apply(&mut cmd);
-        #[cfg_attr(not(feature = "proxy"), allow(unused_mut))]
         let mut net = Network::default();
         if let Some(p) = &opts.proxy {
             #[cfg(feature = "proxy")]
@@ -276,6 +295,22 @@ impl Session {
                 ));
             }
         }
+        let helpers = inproc::Launch::prepare(
+            &opts.in_process,
+            &spec,
+            opts.reveal_secrets,
+            Arc::new(AwsRanges::embedded()),
+            net.proxy_addr,
+        );
+        inproc::apply_env(&helpers.prepared, &spec, &mut cmd);
+        if opts.in_process.python
+            && helpers.prepared.agent_dir.is_some()
+            && spec_var(&spec, "PYTHONUNBUFFERED").is_none()
+        {
+            // Python block-buffers output to a pipe: lines would arrive
+            // late, in bursts.
+            cmd.env("PYTHONUNBUFFERED", "1");
+        }
         if opts.profile.malloc_stacks {
             cmd.env("MallocStackLogging", "1");
         }
@@ -287,7 +322,7 @@ impl Session {
             node_opts.push_str("--inspect=127.0.0.1:0");
             cmd.env("NODE_OPTIONS", node_opts);
         }
-        let mut child = cmd
+        let spawned = cmd
             .args(args)
             .stdin(if opts.inherit_stdin {
                 Stdio::inherit()
@@ -296,11 +331,17 @@ impl Session {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|source| Error::Spawn {
-                program: program.to_string_lossy().into_owned(),
-                source,
-            })?;
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(source) => {
+                helpers.abandon();
+                return Err(Error::Spawn {
+                    program: program.to_string_lossy().into_owned(),
+                    source,
+                });
+            }
+        };
         let pid = child.id();
         let joined = spec.display.clone();
         let process = platform::process_info(pid)
@@ -317,6 +358,8 @@ impl Session {
                 path: None,
             });
         let s = Session::start(session_info(process, true), &opts, Arc::clone(&net.ids));
+        let late = Arc::clone(&helpers.late);
+        net.inproc = Some((late, helpers.attach(&s.hub)));
 
         let (done_tx, done_rx) = mpsc::channel::<()>();
         for (source, pipe) in [
@@ -352,6 +395,7 @@ impl Session {
                 match hub.try_reap(&mut child) {
                     Ok(Some(st)) => break Some(st),
                     Ok(None) if hub.stopping() => {
+                        hub.kill_launched();
                         let _ = child.kill();
                         break child.wait().ok();
                     }
@@ -413,7 +457,12 @@ impl Session {
             proxy_addr,
             #[cfg(feature = "proxy")]
             proxy,
+            inproc,
         } = net;
+        let inproc: Option<Finisher> = inproc.map(|(late, fin)| {
+            late.set_tracker(Arc::clone(&tracker));
+            fin
+        });
         let capture: Option<Finisher> = if opts.capture && opts.connections && full {
             #[cfg(feature = "pcap")]
             {
@@ -446,7 +495,12 @@ impl Session {
         // Profiling work started at any time must finish before `exited`.
         let h = Arc::clone(&self.hub);
         let finish: Finisher = Box::new(move || {
-            // The proxy first: its last flows may name connections
+            // In-process first: the program wrote its last bytes before
+            // it exited.
+            if let Some(f) = inproc {
+                f();
+            }
+            // The proxy next: its last flows may name connections
             // capture is about to close.
             if let Some(f) = proxy {
                 f();
@@ -833,6 +887,7 @@ impl Session {
             }),
             tap: g.tap.clone(),
             resources: g.resources.clone(),
+            in_process: g.in_process.clone(),
         }
     }
 

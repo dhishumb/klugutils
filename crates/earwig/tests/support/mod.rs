@@ -1590,6 +1590,7 @@ fn export(
         proxy: None,
         overview: None,
         tap: None,
+        in_process: None,
         resources: Vec::new(),
     }
 }

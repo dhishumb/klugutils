@@ -156,6 +156,79 @@ Access-log lines (uvicorn/hypercorn, gunicorn and the common/combined log
 format, werkzeug, morgan, tower_http, actix) are read as client, method,
 path and status.
 
+## Programs started under earwig: seen from inside
+
+For a program earwig starts (`earwig run`, Run a command, or **Restart under
+earwig**), earwig also loads two small helpers into it, with no sudo and no
+setup. So after a restart, the app's requests, output, Python functions and
+memory show without packet capture, a proxy or a password:
+
+- **Requests (the interposer)**: a small library loaded through
+  `DYLD_INSERT_LIBRARIES` sees the program's socket calls (accept,
+  connect, read, write, send, recv and their variants, close, dup2,
+  sendfile). It copies the bytes of HTTP-looking connections (first 4
+  bytes an HTTP method, `PRI ` or `HTTP`) to earwig over a unix datagram
+  socket. Other connections get only their first message each way (enough
+  for a TLS server name). earwig decodes them like captured packets: a
+  request to the app's real port is a Traffic row with method, path,
+  status, headers, body preview and timing, marked `[in-process]`, plus a
+  Connections row with its byte counts. Children and forks are followed;
+  so are `uv run`, `npm` and reloader chains.
+  - It never blocks or slows the program beyond a send. Messages are
+    bounded (60 KB) and non-blocking. When earwig falls behind they are
+    dropped and counted (the Traffic line says how many). It is
+    re-entrancy safe and fork safe, and goes inert when earwig is gone.
+  - Measured with `ab -c 8` against `/health` of a FastAPI app (uvicorn
+    and uvloop), on two runs: about 1,890 requests/s without earwig, 5–8%
+    fewer with in-process capture, and 7–11% fewer while Python
+    profiling runs. For a Node `http` server at about 20k requests/s:
+    about 7% fewer.
+  - macOS ignores it in protected programs (`/usr/bin`, `/bin`,
+    `/System`), in programs started through them (`/bin/sh`,
+    `/usr/bin/env` drop `DYLD_*` for their children), and in hardened-runtime
+    programs without the `allow-dyld-environment-variables` entitlement.
+    earwig predicts this from the program's code signature and says so
+    plainly, pointing to Enable full capture or the tap. A Python started
+    through a shell or `env` restores it by itself: earwig's
+    `sitecustomize` re-executes the interpreter once with the library.
+  - HTTPS stays encrypted: OpenSSL in `uv`'s Python and in Node is linked
+    statically, so `SSL_read`/`SSL_write` cannot be interposed. Only the
+    server name shows (use the HTTPS proxy for contents).
+- **Python (the agent)**: a standard-library-only agent (Python 3.8+) loaded
+  by a `sitecustomize` earwig puts first on `PYTHONPATH`. Any existing
+  `sitecustomize` still runs. It works through `uv run`, virtualenvs and
+  uvicorn's reloader and workers (each process connects). It costs nothing
+  until asked: a blocked thread on a unix socket.
+  - **Capture** in Profile samples every thread's Python stack
+    (`sys._current_frames`, about every 5 ms). Functions are named
+    `Class.method` with `file:line`. Your code (under the project folder)
+    is marked and coloured apart from libraries (site-packages) and the
+    standard library. Known waits (selectors, lock and queue waits, an
+    event loop running in C) are marked waiting. Time inside a C call
+    counts toward the Python function that made it.
+  - The sampler is a thread inside the program, so it needs the GIL to
+    look. Python code that holds the GIL for less than about a millisecond
+    at a time is rarely caught: short request handlers, and C code that
+    holds the GIL, such as uvloop's. For a window the switch interval is
+    shortened (and then restored) to narrow this. Request times are in
+    Traffic; CPU-heavy functions show plainly.
+  - **Snapshot** and **Poll heap** use `tracemalloc`: the Python memory
+    the app holds by allocating line, what grew since the last snapshot,
+    and where it was allocated from. Tracing starts with the first snapshot
+    and stops with Stop polling (it slows allocation while on). A one-off
+    Snapshot traces for 2 s and stops. earwig's own allocations are left
+    out.
+
+`earwig run --no-in-process` (and `restart`) starts a program without
+them. `earwig caps` lists "requests in-process"; the session reports what
+works as an `in_process` event (Traffic and Python each `waiting`,
+`active`, `unavailable` or `off`, with the reason).
+
+When earwig did not start the app, Traffic, Logs and Profile each say why
+in one line and offer the fix: **Restart under earwig**, which restarts the
+app with the same command, folder and environment (Traffic also offers
+Enable full capture and the tap). The Overview leads with the same.
+
 ## Full and reduced mode
 
 Packet capture reads `/dev/bpf*`, which macOS makes root-only. earwig never
@@ -208,9 +281,11 @@ Always (reduced mode, no sudo):
 - **Traffic**: requests from the app's access log when its output is read
   (marked "from access log": method, path, status, size and time when
   logged; no headers or bodies), requests through the tap (below), and the
-  polled connections with their byte counts. A short banner says what is
-  missing and offers the three ways to see more: Enable full capture, Tap
-  incoming requests, Restart under earwig with HTTPS decryption.
+  polled connections with their byte counts. For a program earwig
+  started, the requests themselves (read in-process, above). For an app it
+  did not start, one line says why and offers Restart under earwig, with
+  Enable full capture, Tap incoming requests and Restart under earwig with
+  HTTPS decryption as the other ways.
 
 #### Tap incoming requests
 
@@ -483,9 +558,12 @@ killed when the session stops.
   time to the caller when it has inlined a small function. Without the
   inspector, node is sampled natively (V8/C++ frames) and a note says how
   to get JavaScript.
-- **Python**: py-spy needs root on macOS and earwig never runs sudo, so
-  Python processes are sampled natively (interpreter frames);
-  `earwig caps` says so. Python-level profiling is not supported yet.
+- **Python**: for a Python program earwig started, Capture and the heap
+  buttons use earwig's agent (above): Python functions, your code marked,
+  and `tracemalloc` memory by line with growth. A Python process earwig
+  did not start is sampled natively (interpreter frames; py-spy would
+  need root). Profile says so and offers **Restart under earwig**; for a
+  new program, `earwig run -- python app.py`.
 - **Heap**: `heap` and `vmmap --summary` on an interval (Poll heap,
   `--heap`): footprint, live malloc bytes and blocks, a growth chart and
   trend, live memory by type (Objective-C/Swift/C++ classes; plain malloc
@@ -533,7 +611,16 @@ Three crates:
   `shared_status`, `is_running`, `SharedProxyState`; started with
   `Session::shared_proxy`), the shell code (`proxy::shell::shell_init`),
   the install plan (`install`) and the AWS ranges
-  (`aws_ranges`) are public and do not need the features.
+  (`aws_ranges`) are public and do not need the features. Feature
+  `interpose` (on by default, macOS only) builds the in-process interposer
+  into the library (C, compiled with the system `clang`; `EARWIG_CLANG`
+  overrides). `SessionOptions::in_process` (`InProcessOptions { traffic,
+  python, helpers_dir }`, both on by default) controls what a launch loads.
+  `Event::InProcess(InProcessStatus)` says what works. `inproc` has the
+  helper paths and code-signature checks (`dyld_policy`), the wire format
+  (`inproc::proto`) and the agent's hello (`AgentHello`). New model fields
+  are additive (`Flow::in_process`, `FunctionTime::origin`/`CodeOrigin`,
+  `HeapSnapshot::python`/`PyHeap`, `ProfileSource::PythonAgent`).
 - `earwig-ui`: egui 0.36 widgets drawing core types (`TableView`,
   `ListenerPicker`, `SessionView`, `ProfileView`, `FlameGraph`,
   `flows_table`, `functions_table`, `capture_banner`,
@@ -707,6 +794,13 @@ names the same project and runtime as the card, and the card is marked in
 the colour of the tab's dot.
 `cargo test -p earwig-core --test ux_real` starts a throwaway Python server in a
 pseudo-terminal and attaches, taps, plans a restart and restarts it.
+`cargo test -p earwig-core --test in_process` starts a Python HTTP server and
+a plain Rust `std::net` server under earwig. It sends requests to their
+real ports and checks the decoded flows, connection rows and log lines, and
+for Python the profile (the app's function) and a `tracemalloc` site. It
+prints why and passes when this build has no interposer, no Python 3.8+ is
+found (`EARWIG_TEST_PYTHON` picks one; else `uv python find`, then
+`python3`), or the interpreter is one macOS keeps the interposer from.
 
 Tests use no network and no privileges. The proxy is tested end to end
 in-process against local TLS servers with their own test CA; every CA a

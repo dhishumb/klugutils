@@ -68,6 +68,9 @@ pub(crate) struct Inner {
     pub(crate) resources: Vec<ResourceSample>,
     /// The inbound tap's last status.
     pub(crate) tap: Option<TapStatus>,
+    /// What the interposer and the Python agent report (launched
+    /// sessions).
+    pub(crate) in_process: Option<crate::event::InProcessStatus>,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
 }
@@ -111,6 +114,10 @@ pub(crate) struct Hub {
     /// A demo session ([`super::Session::open_demo`]): runs nothing, and
     /// refuses every action on a process.
     pub(crate) demo: AtomicBool,
+    /// The Python agents' server (launched sessions).
+    pub(crate) agents: Mutex<Option<Arc<crate::inproc::agent::AgentServer>>>,
+    /// Connections decoded in-process, as (local, remote).
+    pub(crate) inproc_tuples: Mutex<HashSet<(SocketAddr, SocketAddr)>>,
 }
 
 impl Hub {
@@ -156,6 +163,7 @@ impl Hub {
                 overview: None,
                 resources: Vec::new(),
                 tap: None,
+                in_process: None,
                 subscribers: Vec::new(),
             }),
             stop: AtomicBool::new(false),
@@ -173,7 +181,27 @@ impl Hub {
             tap_stop: Mutex::new(None),
             reveal: AtomicBool::new(false),
             demo: AtomicBool::new(false),
+            agents: Mutex::new(None),
+            inproc_tuples: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// The Python agents' server, for launched sessions that have one.
+    pub(crate) fn agent_server(&self) -> Option<Arc<crate::inproc::agent::AgentServer>> {
+        self.agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Is this connection (as the process sees it) decoded in-process?
+    /// Then packet capture does not show it again.
+    #[cfg_attr(not(feature = "pcap"), allow(dead_code))]
+    pub(crate) fn is_in_process(&self, local: SocketAddr, remote: SocketAddr) -> bool {
+        self.inproc_tuples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(local, remote))
     }
 
     /// Run `f` when the session stops (now, if it already has).
@@ -321,7 +349,33 @@ impl Hub {
         r
     }
 
+    /// SIGKILL the launched process and its descendants, once. The tree
+    /// is found before the process dies (then they would be reparented
+    /// and unfindable): a launcher such as `uv run` or `npm start` cannot
+    /// pass a SIGKILL on, and its server would keep running and hold the
+    /// port. Under the lock reaping happens under, so the pid is never
+    /// one the system has reused.
+    pub(crate) fn kill_launched(&self) {
+        let mut l = self.launched.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pid) = l.take() else { return };
+        let tree = crate::platform::descendants(pid);
+        // SAFETY: plain syscall; the pid is our unreaped child.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        for d in tree.into_iter().rev() {
+            // SAFETY: plain syscall on a process this session started
+            // (directly or through the launched program).
+            unsafe {
+                libc::kill(d as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
     pub(crate) fn stop(&self) {
+        // Kill a launched program first: the wait thread kills it as soon
+        // as it sees `stopping`.
+        self.kill_launched();
         // Under the hooks' lock, so a hook added concurrently either runs
         // here or sees `stopping` and runs itself.
         let hooks: Vec<_> = {
@@ -331,14 +385,6 @@ impl Hub {
         };
         for f in hooks {
             f();
-        }
-        // Kill a launched process now, not at the wait thread's next poll:
-        // a caller that exits right after `stop` must not leave it running.
-        if let Some(pid) = *self.launched.lock().unwrap_or_else(|e| e.into_inner()) {
-            // SAFETY: plain syscall; the pid is our unreaped child.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
         }
         self.cancel_guards();
         self.stop_oslog();
@@ -434,6 +480,7 @@ impl Hub {
                 g.overview = Some((**o).clone())
             }
             Event::Tap(t) => g.tap = Some(t.clone()),
+            Event::InProcess(t) => g.in_process = Some(t.clone()),
             _ => {}
         }
         let mut subs = std::mem::take(&mut g.subscribers);
@@ -468,6 +515,7 @@ impl Hub {
             replay.push(Event::Overview(Box::new(o.clone())));
         }
         replay.extend(g.tap.iter().cloned().map(Event::Tap));
+        replay.extend(g.in_process.iter().cloned().map(Event::InProcess));
         replay.extend(g.connections.rows().iter().cloned().map(Event::Connection));
         replay.extend(
             g.flows

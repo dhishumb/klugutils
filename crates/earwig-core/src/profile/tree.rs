@@ -375,6 +375,7 @@ struct Acc {
     functions: std::collections::HashSet<String>,
     /// A module-path entry keyed by the image (the symbol has no path).
     by_image: bool,
+    origin: Option<crate::model::CodeOrigin>,
 }
 
 struct Walk<'a> {
@@ -418,6 +419,9 @@ impl<'a> Walk<'a> {
             }
             if f.namespace.is_none() {
                 f.namespace = n.namespace.clone();
+            }
+            if f.origin.is_none() {
+                f.origin = n.origin;
             }
             if let Some(src) = &n.source
                 && f.source.as_ref().is_none_or(|(c, _)| n.samples > *c)
@@ -498,6 +502,7 @@ pub fn rollup(root: &CallNode, us_per_sample: u64) -> Rollup {
             sample_count: total,
             waiting: a.waiting,
             missing_symbols: a.missing,
+            origin: a.origin,
         })
         .collect();
     functions.sort_by(|a, b| {

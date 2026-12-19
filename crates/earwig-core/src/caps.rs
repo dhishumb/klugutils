@@ -46,7 +46,8 @@ pub enum Feature {
     AllocationSites,
     /// JavaScript functions and JS heap of Node processes (inspector).
     NodeProfiling,
-    /// Python functions (py-spy).
+    /// Python functions and memory (earwig's agent, for programs earwig
+    /// starts).
     PythonProfiling,
     /// HTTPS contents through earwig's opt-in local decrypting proxy
     /// (`earwig run --proxy`).
@@ -56,6 +57,9 @@ pub enum Feature {
     Http2Decode,
     /// gRPC calls (service, method, status, messages) on HTTP/2.
     GrpcDecode,
+    /// Requests and responses read inside programs earwig starts (the
+    /// interposer; no capture, no proxy, no root).
+    InProcessTraffic,
     /// A feature this version of earwig-core does not know.
     #[serde(other)]
     Unknown,
@@ -82,6 +86,7 @@ impl Feature {
             Feature::HttpsProxy => "HTTPS decryption proxy",
             Feature::Http2Decode => "HTTP/2 decode",
             Feature::GrpcDecode => "gRPC decode",
+            Feature::InProcessTraffic => "requests in-process",
             Feature::Unknown => "unknown",
         }
     }
@@ -284,30 +289,13 @@ fn profile_features(t: &ProfileTools) -> Vec<FeatureStatus> {
                 .into(),
             None,
         ),
-        match (&t.py_spy, t.root) {
-            (Some(_), true) => status(
-                Feature::PythonProfiling,
-                false,
-                "not supported yet: running py-spy is not implemented; Python processes are sampled natively (interpreter frames)"
-                    .into(),
-                None,
-            ),
-            (Some(p), false) => status(
-                Feature::PythonProfiling,
-                false,
-                format!(
-                    "py-spy found ({p}) but it needs root on macOS and earwig never runs sudo; Python processes are sampled natively (interpreter frames). Not supported yet."
-                ),
-                None,
-            ),
-            (None, _) => status(
-                Feature::PythonProfiling,
-                false,
-                "py-spy not found; Python processes are sampled natively (interpreter frames). Python-level profiling is not supported yet."
-                    .into(),
-                None,
-            ),
-        },
+        status(
+            Feature::PythonProfiling,
+            true,
+            "Python functions (sampled Python stacks) and memory (tracemalloc) for Python programs started or restarted under earwig, through earwig's agent (standard library only, Python 3.8+); a Python process earwig did not start is sampled natively (interpreter frames) until you restart it under earwig"
+                .into(),
+            None,
+        ),
     ]
 }
 
@@ -358,6 +346,23 @@ fn decode_features(capture: bool, proxy: bool) -> Vec<FeatureStatus> {
             fix,
         },
     ]
+}
+
+/// In-process capture (the interposer), when this build has it.
+fn inproc_feature() -> FeatureStatus {
+    let built = crate::inproc::interposer_built();
+    FeatureStatus {
+        feature: Feature::InProcessTraffic,
+        available: built,
+        detail: if built {
+            "for programs started or restarted under earwig: requests and responses on the app's own ports and its plain-HTTP calls, read inside the program (DYLD_INSERT_LIBRARIES); no root. macOS-protected programs (/usr/bin, /bin/sh) and hardened-runtime programs ignore it; HTTPS stays encrypted (use the proxy)".into()
+        } else {
+            "this build has no interposer (cargo feature `interpose`, macOS only)".into()
+        },
+        fix: (!built).then(|| {
+            "build earwig-core with the `interpose` feature (on by default) on macOS".to_string()
+        }),
+    }
 }
 
 /// The capability report for the given tools and capture check.
@@ -443,6 +448,7 @@ pub fn build(
             fix: fix.clone(),
         });
     }
+    features.push(inproc_feature());
     features.extend(decode_features(why.is_none(), cfg!(feature = "proxy")));
     features.extend(profile_features(profile));
 
@@ -625,7 +631,18 @@ mod tests {
             .iter()
             .find(|f| f.feature == Feature::PythonProfiling)
             .unwrap();
-        assert!(!py.available && py.detail.contains("not supported yet"));
+        assert!(
+            py.available && py.detail.contains("under earwig"),
+            "{}",
+            py.detail
+        );
+        let ip = c
+            .features
+            .iter()
+            .find(|f| f.feature == Feature::InProcessTraffic)
+            .unwrap();
+        assert_eq!(ip.available, crate::inproc::interposer_built());
+        assert!(ip.detail.contains("DYLD_INSERT_LIBRARIES") || ip.fix.is_some());
         let none = ProfileTools {
             py_spy: Some("/x/py-spy".into()),
             ..Default::default()
@@ -642,7 +659,7 @@ mod tests {
             .iter()
             .find(|f| f.feature == Feature::PythonProfiling)
             .unwrap();
-        assert!(py.detail.contains("needs root"), "{}", py.detail);
+        assert!(py.detail.contains("restart"), "{}", py.detail);
         // Readable text: no stray runs of spaces from line continuations.
         for f in &c.features {
             assert!(!f.detail.contains("  "), "{:?}", f.detail);

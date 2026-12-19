@@ -304,6 +304,7 @@ fn profiled_session() -> Session {
         proxy: None,
         overview: None,
         tap: None,
+        in_process: None,
         resources: Vec::new(),
     })
 }
@@ -543,6 +544,7 @@ fn traffic_details_show_http2_grpc_and_decryption() {
         proxy: None,
         overview: None,
         tap: None,
+        in_process: None,
         resources: Vec::new(),
     });
     let mut view = SessionView::new(s);

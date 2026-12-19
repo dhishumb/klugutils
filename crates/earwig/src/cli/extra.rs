@@ -11,7 +11,8 @@ use earwig_core::{RestartOptions, RestartPlan, Session, SessionOptions, TapStatu
 use serde_json::json;
 
 use super::{
-    OnSignal, capture_stop_signals, fail, options, print_json, profile_options, pump, write_export,
+    OnSignal, capture_stop_signals, fail, in_process_options, options, print_json, profile_options,
+    pump, write_export,
 };
 use crate::{LaunchArgs, ProfileArgs, StreamOpts};
 
@@ -334,6 +335,36 @@ pub fn human_tap(t: &TapStatus, printed: &mut HashSet<u64>) -> Option<String> {
     None
 }
 
+/// One line when what earwig sees from inside the program changes
+/// (requests captured in-process, the Python agent).
+pub fn human_in_process(
+    s: &earwig_core::InProcessStatus,
+    printed: &mut HashSet<u64>,
+) -> Option<String> {
+    use earwig_core::ProbeState;
+    let mut lines = Vec::new();
+    for (what, p, base) in [
+        ("requests", &s.traffic, 1u64 << 60),
+        ("python", &s.python, 1u64 << 61),
+    ] {
+        let code = match p.state {
+            ProbeState::Active => 1,
+            ProbeState::Unavailable => 2,
+            ProbeState::Off if p.detail.is_some() => 3,
+            _ => continue,
+        };
+        // Once per state, and again when the set of processes changes.
+        let key = base | (code << 40) | p.pids.len() as u64;
+        if printed.insert(key)
+            && let Some(d) = &p.detail
+        {
+            let _ = what;
+            lines.push(format!("earwig: {d}"));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// Starts `--tap` once the app listens (it may not yet, for `run`).
 pub struct Tapper {
     want: Option<u16>,
@@ -496,6 +527,7 @@ pub fn restart(
     };
     let opts = SessionOptions {
         profile: profile_options(p, Some(launch)),
+        in_process: in_process_options(launch),
         ..options(o)
     };
     let session = match watched.restart(&plan, &ropts, opts) {

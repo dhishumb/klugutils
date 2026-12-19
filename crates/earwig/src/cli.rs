@@ -296,6 +296,15 @@ fn profile_options(p: &ProfileArgs, launch: Option<&LaunchArgs>) -> ProfileOptio
     }
 }
 
+/// What earwig loads into a program it starts.
+pub(crate) fn in_process_options(launch: &LaunchArgs) -> earwig_core::InProcessOptions {
+    if launch.no_in_process {
+        earwig_core::InProcessOptions::OFF
+    } else {
+        earwig_core::InProcessOptions::default()
+    }
+}
+
 fn options(o: &StreamOpts) -> SessionOptions {
     SessionOptions {
         connections: !o.no_connections,
@@ -728,6 +737,8 @@ fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
         " [decrypted]"
     } else if f.proxied {
         " [via proxy]"
+    } else if f.in_process {
+        " [in-process]"
     } else {
         ""
     };
@@ -850,6 +861,7 @@ fn human(env: &Envelope, printed: &mut HashSet<u64>) -> Option<String> {
         Event::Flow(f) => human_flow(f, printed),
         Event::Overview(o) => extra::human_overview_event(o, printed),
         Event::Tap(t) => extra::human_tap(t, printed),
+        Event::InProcess(s) => extra::human_in_process(s, printed),
         Event::Notice(n) => Some(format!("earwig: {}", n.message)),
         Event::Proxy(p) if p.running && p.connections == 0 => Some(format!(
             "earwig: HTTPS proxy on {} ({} {}); only programs given its variables are decrypted",
@@ -905,7 +917,7 @@ fn human_profile(p: &ProfileSample, top: usize) -> String {
     }
     for f in busy.iter().take(top) {
         out.push_str(&format!(
-            "\n  {:>5.1}% {:>5.1}% {:>9} {:>9}  {:<60} {}{}",
+            "\n  {:>5.1}% {:>5.1}% {:>9} {:>9}  {:<60} {}{}{}",
             f.self_pct(),
             f.total_pct(),
             human_us(f.self_us),
@@ -916,6 +928,10 @@ fn human_profile(p: &ProfileSample, top: usize) -> String {
                 .as_deref()
                 .map(|s| format!("  {s}"))
                 .unwrap_or_default(),
+            match f.origin {
+                Some(earwig_core::model::CodeOrigin::App) => "  [your code]",
+                _ => "",
+            },
         ));
     }
     // By self time: where the CPU is (total is ~100% for the runtime's
@@ -953,6 +969,18 @@ fn human_heap(h: &HeapSnapshot) -> String {
     );
     if let Some(js) = &h.js_heap {
         s.push_str(&format!(" · JS heap {}", human_bytes(js.used_bytes)));
+    }
+    if let Some(py) = &h.python {
+        s.push_str(&format!(
+            " · Python (tracemalloc, pid {}) {} in {} blocks, peak {}",
+            py.pid,
+            human_bytes(py.traced_bytes),
+            py.traced_count,
+            human_bytes(py.peak_bytes)
+        ));
+    }
+    for n in &h.notes {
+        s.push_str(&format!("\n  note: {n}"));
     }
     s
 }
@@ -1473,6 +1501,7 @@ pub fn run(
     let opts = SessionOptions {
         inherit_stdin: true,
         profile: profile_options(p, Some(launch)),
+        in_process: in_process_options(launch),
         ..options(o)
     };
     let session = match Session::launch_with(command, opts) {

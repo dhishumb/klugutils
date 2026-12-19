@@ -141,6 +141,62 @@ pub enum Event {
     /// The inbound tap's state (see [`crate::Session::start_tap`]); replaces the
     /// previous one.
     Tap(TapStatus),
+    /// What earwig sees from inside a program it started (traffic through
+    /// the interposer, Python functions and memory through the agent; see
+    /// [`crate::inproc`]); replaces the previous one. Launched sessions
+    /// only.
+    InProcess(InProcessStatus),
+}
+
+/// Whether one in-process probe is working (see [`InProcessStatus`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeState {
+    /// Not asked for (attached session, opted out, or not this kind of
+    /// program).
+    #[default]
+    Off,
+    /// Set up; the program has not reported yet.
+    Waiting,
+    /// Working: `pids` report.
+    Active,
+    /// Cannot work for this program; `detail` says why.
+    Unavailable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One in-process probe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ProbeStatus {
+    pub state: ProbeState,
+    /// Processes reporting (the program and its children).
+    pub pids: Vec<u32>,
+    /// One line: what is seen, or why not and what to do.
+    pub detail: Option<String>,
+    /// Traffic only: messages the program dropped because earwig could
+    /// not keep up (their bytes show as gaps).
+    pub dropped: u64,
+}
+
+impl ProbeStatus {
+    pub fn active(&self) -> bool {
+        self.state == ProbeState::Active
+    }
+}
+
+/// What earwig sees from inside a program it started.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct InProcessStatus {
+    /// Requests and responses on the app's own connections, read inside
+    /// the program (`DYLD_INSERT_LIBRARIES`).
+    pub traffic: ProbeStatus,
+    /// Python functions and memory (earwig's agent on `PYTHONPATH`).
+    pub python: ProbeStatus,
 }
 
 /// State of a session's inbound tap: a port on 127.0.0.1 that forwards
@@ -174,7 +230,7 @@ impl TapStatus {
 }
 
 /// Every `type` tag this version knows.
-const KNOWN_TYPES: [&str; 14] = [
+const KNOWN_TYPES: [&str; 15] = [
     "started",
     "connection",
     "log",
@@ -189,6 +245,7 @@ const KNOWN_TYPES: [&str; 14] = [
     "proxy",
     "overview",
     "tap",
+    "in_process",
 ];
 
 /// Deserialize an event, mapping a `type` this version does not know to
@@ -223,6 +280,7 @@ impl Event {
             Event::Proxy(_) => "proxy",
             Event::Overview(_) => "overview",
             Event::Tap(_) => "tap",
+            Event::InProcess(_) => "in_process",
         }
     }
 }

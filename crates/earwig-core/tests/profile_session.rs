@@ -73,6 +73,7 @@ fn populated_export() -> SessionExport {
         proxy: None,
         overview: None,
         tap: None,
+        in_process: None,
         resources: Vec::new(),
     });
     s.export()
@@ -419,6 +420,7 @@ fn reopened_export_reads_aws_calls_and_the_exec_name() {
         proxy: None,
         overview: Some(overview),
         tap: None,
+        in_process: None,
         resources: Vec::new(),
     });
     let info = s.info();

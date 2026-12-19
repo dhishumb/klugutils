@@ -260,6 +260,7 @@ pub fn snapshot_from_reports(
         zones: Vec::new(),
         regions: Vec::new(),
         js_heap: None,
+        python: None,
         notes: Vec::new(),
     };
     if let Some(v) = vmmap {
