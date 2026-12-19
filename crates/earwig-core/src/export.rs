@@ -20,10 +20,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::event::{Event, ExitInfo, Notice, ProxyStatus, SCHEMA_VERSION, SessionInfo};
+use crate::event::{Event, ExitInfo, Notice, ProxyStatus, SCHEMA_VERSION, SessionInfo, TapStatus};
 use crate::model::{
     AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, Millis, ProfileSample,
 };
+use crate::overview::ProcessOverview;
 
 /// The `format` tag of an export file.
 pub const EXPORT_FORMAT: &str = "earwig-session";
@@ -62,6 +63,18 @@ pub struct SessionExport {
     /// (added within schema 1: older files have none).
     #[serde(default)]
     pub proxy: Option<ProxyStatus>,
+    /// The process overview at export time (added within schema 1).
+    /// Environment values are never part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<ProcessOverview>,
+    /// The inbound tap's last status, when one ran (added within
+    /// schema 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<TapStatus>,
+    /// Resource samples for the Overview's charts (about one a second,
+    /// the last two minutes before export).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<crate::overview::ResourceSample>,
 }
 
 impl SessionExport {
@@ -129,6 +142,12 @@ impl SessionExport {
         }
         if let Some(p) = &self.proxy {
             out.push(Event::Proxy(p.clone()));
+        }
+        if let Some(o) = &self.overview {
+            out.push(Event::Overview(Box::new(o.clone())));
+        }
+        if let Some(t) = &self.tap {
+            out.push(Event::Tap(t.clone()));
         }
         if let Some(x) = &self.exit {
             out.push(Event::Exited(x.clone()));

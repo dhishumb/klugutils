@@ -13,8 +13,11 @@ use super::conns::nap;
 use super::hub::Hub;
 use super::{SessionOptions, UnifiedLog};
 use crate::event::{Event, NoticeLevel};
-use crate::logparse::{LineParser, ParsedLine, parse_line, parse_oslog};
-use crate::model::{LogRecord, LogSource, now_ms};
+use crate::logparse::{LineParser, ParsedLine, parse_access, parse_line, parse_oslog};
+use crate::model::{
+    AccessLog, Direction, Flow, FlowKind, HttpMessage, LogRecord, LogSource, Protocol, now_ms,
+};
+use crate::overview::StreamKind;
 use crate::platform;
 
 /// Whether an open file looks like a log the process writes.
@@ -65,6 +68,12 @@ impl LineSink {
 
     fn record(&mut self, hub: &Hub, pid: u32, p: ParsedLine) -> LogRecord {
         let p = self.parser.follow(p);
+        // The unified log is not the app's own output: no access lines.
+        let access = if self.source == LogSource::UnifiedLog {
+            None
+        } else {
+            parse_access(&p.message).or_else(|| parse_access(&p.raw))
+        };
         LogRecord {
             id: hub.next_id(),
             pid,
@@ -76,17 +85,92 @@ impl LineSink {
             fields: p.fields,
             format: p.format,
             raw: p.raw,
+            access,
         }
     }
 
     pub(crate) fn parsed(&mut self, hub: &Hub, pid: u32, p: ParsedLine) {
         let rec = self.record(hub, pid, p);
+        let flow = rec.access.as_ref().and_then(|a| access_flow(hub, &rec, a));
         hub.emit(Event::Log(rec));
+        if let Some(f) = flow {
+            hub.emit(Event::Flow(Box::new(f)));
+        }
     }
 
     pub(crate) fn line(&mut self, hub: &Hub, pid: u32, line: &str) {
         self.parsed(hub, pid, parse_line(line));
     }
+}
+
+/// A Traffic row for an access-log line, when no packet capture runs and
+/// the request did not come through earwig's tap (which shows it in
+/// full already).
+pub(super) fn access_flow(hub: &Hub, rec: &LogRecord, a: &AccessLog) -> Option<Flow> {
+    use std::sync::atomic::Ordering;
+    if !hub.access_rows.load(Ordering::Relaxed) {
+        return None;
+    }
+    let client: Option<std::net::SocketAddr> = a.client.as_deref().and_then(|c| {
+        c.parse().ok().or_else(|| {
+            c.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| std::net::SocketAddr::new(ip, 0))
+        })
+    });
+    if client.is_some_and(|c| hub.is_tap_client(c)) {
+        return None;
+    }
+    // The app's listening address, from the overview (first port).
+    let local = {
+        let g = hub.lock();
+        g.overview
+            .as_ref()
+            .and_then(|o| o.network.listening.first())
+            .and_then(|l| format!("127.0.0.1:{}", l.port).parse().ok())
+    }
+    .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    let remote = client.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+    let end = rec.ts_ms;
+    let start = end.saturating_sub(a.duration_us.unwrap_or(0) / 1000);
+    let request = HttpMessage {
+        is_request: true,
+        method: Some(a.method.clone()),
+        path: Some(a.path.clone()),
+        version: a.version.clone().unwrap_or_default(),
+        ts_ms: start,
+        complete: true,
+        ..HttpMessage::default()
+    };
+    let response = HttpMessage {
+        is_request: false,
+        status: a.status,
+        version: a.version.clone().unwrap_or_default(),
+        body_len: a.bytes,
+        ts_ms: end,
+        complete: true,
+        ..HttpMessage::default()
+    };
+    Some(Flow {
+        id: hub.flow_id(),
+        ts_ms: start,
+        protocol: Protocol::Tcp,
+        local,
+        remote,
+        direction: Direction::Inbound,
+        kind: FlowKind::AccessLog,
+        pid: Some(rec.pid),
+        bytes_out: a.bytes.unwrap_or(0),
+        bytes: a.bytes.unwrap_or(0),
+        end_ms: Some(end),
+        http: Some(request),
+        response: Some(response),
+        note: Some(format!(
+            "from the app's access log ({}): no headers or bodies",
+            a.format
+        )),
+        ..Flow::default()
+    })
 }
 
 /// Follows one file from where it was opened.
@@ -212,7 +296,26 @@ pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
             if opts.include_children {
                 pids.extend(platform::descendants(hub.pid));
             }
-            for (pid, path) in open_log_files(&pids, &mut use_lsof) {
+            let mut found = open_log_files(&pids, &mut use_lsof);
+            // stdout/stderr redirected to a file (`app > out.txt`) are the
+            // app's output whatever the file is called.
+            if !launched {
+                let streams = {
+                    let g = hub.lock();
+                    g.overview
+                        .as_ref()
+                        .map(|o| [o.process.stdout.clone(), o.process.stderr.clone()])
+                };
+                for s in streams.into_iter().flatten() {
+                    if s.kind == StreamKind::File
+                        && let Some(p) = s.path
+                        && !found.iter().any(|(_, f)| *f == p)
+                    {
+                        found.push((hub.pid, p));
+                    }
+                }
+            }
+            for (pid, path) in found {
                 if let Some(t) = tails.get(&path)
                     && !t.rotated()
                 {
@@ -237,18 +340,37 @@ pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
             }
             if !oslog_decided {
                 oslog_decided = true;
+                // Where the app writes decides whether the unified log is
+                // worth following unasked: a program whose output goes to
+                // a terminal, a pipe or a file prints its logs there, and
+                // the unified log would only be system noise passed off
+                // as its output.
+                let [_, out, err] = crate::platform::std_streams(hub.pid);
+                let prints_somewhere = [&out, &err].iter().any(|s| {
+                    matches!(
+                        s.kind,
+                        StreamKind::Terminal
+                            | StreamKind::Pipe
+                            | StreamKind::File
+                            | StreamKind::Socket
+                    )
+                });
                 let start = match opts.unified_log {
                     UnifiedLog::Always => true,
                     UnifiedLog::Never => false,
-                    UnifiedLog::Auto => tails.is_empty() && !launched,
+                    UnifiedLog::Auto => tails.is_empty() && !launched && !prints_somewhere,
                 };
                 if start {
-                    let h = Arc::clone(&hub);
-                    let _ = std::thread::Builder::new()
-                        .name("earwig-oslog".into())
-                        .spawn(move || run_oslog(h));
-                } else if tails.is_empty() && !launched {
-                    hub.notice(NoticeLevel::Info, "no log files open; unified log disabled");
+                    start_oslog(&hub);
+                } else if !launched && tails.is_empty() {
+                    if let Some(why) = output_notice(hub.pid, &out, &err) {
+                        hub.notice(NoticeLevel::Warn, why);
+                    } else {
+                        hub.notice(
+                            NoticeLevel::Info,
+                            "no log files open; the macOS unified log is not followed (turn it on in the Logs tab or with --unified-log always)",
+                        );
+                    }
                 }
             }
         }
@@ -260,6 +382,54 @@ pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
         }
         nap(&hub, READ_EVERY);
     }
+}
+
+/// Why the app's output cannot be read, for a notice; `None` when it can
+/// (or nothing useful can be said).
+fn output_notice(
+    pid: u32,
+    out: &crate::overview::StdStream,
+    err: &crate::overview::StdStream,
+) -> Option<String> {
+    let s = [out, err].into_iter().find(|s| {
+        matches!(
+            s.kind,
+            StreamKind::Terminal | StreamKind::Pipe | StreamKind::Null
+        )
+    })?;
+    Some(match s.kind {
+        StreamKind::Terminal => format!(
+            "this app prints to its terminal ({}); macOS does not let another program read that. Restart it under earwig to see its output (`earwig restart {pid}`, or Restart in the window)",
+            s.path.as_deref().unwrap_or("a tty")
+        ),
+        StreamKind::Pipe => format!(
+            "this app's output goes through a pipe{}; earwig cannot read it there. Restart it under earwig to see its output (`earwig restart {pid}`)",
+            s.peer
+                .as_ref()
+                .map(|p| format!(" to {}", p.label()))
+                .unwrap_or_default()
+        ),
+        _ => format!(
+            "this app discards its output (/dev/null). Restart it under earwig to see it (`earwig restart {pid}`)"
+        ),
+    })
+}
+
+/// Start following the unified log, unless it already runs.
+pub(crate) fn start_oslog(hub: &Arc<Hub>) {
+    if hub
+        .oslog
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+        || hub.stopping()
+    {
+        return;
+    }
+    let h = Arc::clone(hub);
+    let _ = std::thread::Builder::new()
+        .name("earwig-oslog".into())
+        .spawn(move || run_oslog(h));
 }
 
 /// Follow `log stream --process <pid>`.
@@ -288,11 +458,19 @@ fn run_oslog(hub: Arc<Hub>) {
     let Some(stdout) = child.stdout.take() else {
         return;
     };
-    hub.add_helper(child);
+    {
+        let mut slot = hub.oslog.lock().unwrap_or_else(|e| e.into_inner());
+        if hub.stopping() || slot.is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        *slot = Some(child);
+    }
     hub.notice(
         NoticeLevel::Info,
         format!(
-            "no log files open; following the unified log (log stream --process {})",
+            "following the macOS unified log (log stream --process {}): a secondary source, what the app sends to os_log, not its stdout",
             hub.pid
         ),
     );

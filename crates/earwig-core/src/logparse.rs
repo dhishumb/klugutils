@@ -14,6 +14,9 @@
 //!   `note: run with `RUST_BACKTRACE=1` ...` line after it are errors.
 //!
 //! Anything else is kept whole: level unknown, message = the raw line.
+//! Web servers' access-log lines are also read as requests
+//! ([`parse_access`]: uvicorn, gunicorn, werkzeug, morgan, tower-http,
+//! actix, common/combined log format).
 //! [`LineParser`] parses a source's lines in order and gives continuation
 //! lines (indented stack frames, the lines of a panic message) the level
 //! of the line they continue.
@@ -24,6 +27,8 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde_json::{Map, Value};
 
 use crate::model::{Level, LineFormat, Millis};
+
+pub use crate::accesslog::parse_access;
 
 /// A parsed line, before a session gives it an id, pid and source.
 #[derive(Clone, Debug, PartialEq, Eq)]

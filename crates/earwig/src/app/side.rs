@@ -134,12 +134,14 @@ impl EarwigApp {
     }
 
     pub(crate) fn side_panel(&mut self, ui: &mut Ui) {
-        // Running sessions are marked in the list; a click shows them.
+        // Running sessions are marked in the list, in their tab dot's
+        // colour; a click shows them.
+        let visuals = ui.visuals().clone();
         self.picker.set_open_sessions(
             self.sessions
                 .iter()
                 .filter(|s| s.is_running() && s.session().pid() != 0)
-                .map(|s| (s.session().pid(), None)),
+                .map(|s| (s.session().pid(), Some(s.state_tone().0.color(&visuals)))),
         );
         self.shells.tick(&self.sessions, ui.ctx());
         egui::Panel::bottom("side-tools")

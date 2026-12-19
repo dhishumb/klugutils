@@ -14,6 +14,7 @@ mod logs;
 mod profile;
 #[cfg(feature = "proxy")]
 mod proxy;
+mod ux;
 
 use std::ffi::OsStr;
 use std::net::SocketAddr;
@@ -27,6 +28,7 @@ use std::thread;
 use std::time::Duration;
 
 pub use logs::is_log_like;
+pub use ux::{restart_plan_for, restart_process};
 
 use crate::aws_ranges::AwsRanges;
 use crate::caps::{Capabilities, Mode, capabilities};
@@ -209,7 +211,8 @@ impl Session {
             return Err(Error::NoSuchProcess(pid));
         }
         let process = platform::process_info(pid).ok_or(Error::NoSuchProcess(pid))?;
-        let s = Session::start(session_info(process, false), &opts);
+        let net = Network::default();
+        let s = Session::start(session_info(process, false), &opts, Arc::clone(&net.ids));
         if opts.proxy.is_some() {
             s.hub.notice(
                 NoticeLevel::Warn,
@@ -217,7 +220,7 @@ impl Session {
             );
         }
         let profile = opts.profile.clone();
-        s.start_network(opts, false, Network::default());
+        s.start_network(opts, false, net);
         s.start_profile_options(&profile);
         Ok(s)
     }
@@ -230,7 +233,28 @@ impl Session {
 
     pub fn launch_with<S: AsRef<OsStr>>(command: &[S], opts: SessionOptions) -> Result<Session> {
         let (program, args) = command.split_first().ok_or(Error::EmptyCommand)?;
+        Session::launch_spec(
+            ux::LaunchSpec {
+                program: program.as_ref().to_os_string(),
+                args: args.iter().map(|a| a.as_ref().to_os_string()).collect(),
+                display: command
+                    .iter()
+                    .map(|s| s.as_ref().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ..ux::LaunchSpec::default()
+            },
+            opts,
+        )
+    }
+
+    /// Launch with an explicit `argv[0]`, working directory and
+    /// environment (restart).
+    fn launch_spec(spec: ux::LaunchSpec, opts: SessionOptions) -> Result<Session> {
+        let program = &spec.program;
+        let args = &spec.args;
         let mut cmd = Command::new(program);
+        spec.apply(&mut cmd);
         #[cfg_attr(not(feature = "proxy"), allow(unused_mut))]
         let mut net = Network::default();
         if let Some(p) = &opts.proxy {
@@ -274,15 +298,11 @@ impl Session {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|source| Error::Spawn {
-                program: program.as_ref().to_string_lossy().into_owned(),
+                program: program.to_string_lossy().into_owned(),
                 source,
             })?;
         let pid = child.id();
-        let joined = command
-            .iter()
-            .map(|s| s.as_ref().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let joined = spec.display.clone();
         let process = platform::process_info(pid)
             .map(|mut p| {
                 if p.command.is_empty() {
@@ -292,11 +312,11 @@ impl Session {
             })
             .unwrap_or_else(|| ProcessInfo {
                 pid,
-                name: program.as_ref().to_string_lossy().into_owned(),
+                name: program.to_string_lossy().into_owned(),
                 command: joined,
                 path: None,
             });
-        let s = Session::start(session_info(process, true), &opts);
+        let s = Session::start(session_info(process, true), &opts, Arc::clone(&net.ids));
 
         let (done_tx, done_rx) = mpsc::channel::<()>();
         for (source, pipe) in [
@@ -442,14 +462,29 @@ impl Session {
         });
     }
 
-    fn start(info: SessionInfo, opts: &SessionOptions) -> Session {
+    fn start(info: SessionInfo, opts: &SessionOptions, ids: Arc<AtomicU64>) -> Session {
         let launched = info.launched;
-        let hub = Arc::new(Hub::new(
+        let watches = info.process.pid != 0;
+        // Without packet capture, the app's access-log lines become
+        // Traffic rows.
+        let captures = cfg!(feature = "pcap")
+            && opts.capture
+            && opts.connections
+            && info.capabilities.mode == Mode::Full;
+        let hub = Arc::new(Hub::with_ids(
             info,
             opts.max_connections,
             opts.max_flows,
             opts.max_logs,
+            ids,
         ));
+        hub.access_rows
+            .store(!captures, std::sync::atomic::Ordering::Relaxed);
+        hub.reveal
+            .store(opts.reveal_secrets, std::sync::atomic::Ordering::Relaxed);
+        if watches {
+            ux::start_overview(&hub, opts.include_children);
+        }
         if opts.logs {
             let h = Arc::clone(&hub);
             let o = opts.clone();
@@ -562,7 +597,7 @@ impl Session {
     #[cfg(feature = "proxy")]
     fn proxy_only(opts: &ProxyOptions, reveal_secrets: bool, name: &str) -> Result<Session> {
         let ids = Arc::new(AtomicU64::new(1));
-        let run = proxy::Running::start(opts, reveal_secrets, ids, true)?;
+        let run = proxy::Running::start(opts, reveal_secrets, Arc::clone(&ids), true)?;
         let info = session_info(
             ProcessInfo {
                 pid: 0,
@@ -578,6 +613,7 @@ impl Session {
                 logs: false,
                 ..SessionOptions::default()
             },
+            ids,
         );
         let finish = proxy::pump(Arc::clone(&s.hub), None, run);
         // Runs until the session stops; the finisher joins the proxy.
@@ -791,6 +827,12 @@ impl Session {
                 None => g.exited.clone(),
             },
             proxy: g.proxy.clone(),
+            overview: g.overview.clone().map(|mut o| {
+                o.resources = g.resources.last().cloned().or(o.resources);
+                o
+            }),
+            tap: g.tap.clone(),
+            resources: g.resources.clone(),
         }
     }
 
@@ -822,10 +864,14 @@ impl Session {
         ));
         // Stop first: nothing runs, live actions are refused.
         hub.stop();
-        hub.lock().recorded = Some(Recorded {
-            exported_ms: export.exported_ms,
-            exit: export.exit.clone(),
-        });
+        {
+            let mut g = hub.lock();
+            g.recorded = Some(Recorded {
+                exported_ms: export.exported_ms,
+                exit: export.exit.clone(),
+            });
+            g.resources = export.resources.clone();
+        }
         let mut events = export.events();
         if export.exit.is_none() {
             events.push(Event::Exited(ExitInfo {

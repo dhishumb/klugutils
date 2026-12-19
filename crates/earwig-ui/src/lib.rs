@@ -9,6 +9,10 @@
 //! widgets draw is in egui's default fonts (`tests/glyphs.rs` checks), and
 //! colours follow the theme ([`Tone`]).
 
+pub mod actions;
+pub mod badge;
+pub mod console;
+pub mod overview;
 pub mod picker;
 pub mod profile;
 pub mod shell_proxy;
@@ -17,6 +21,10 @@ pub mod table;
 pub mod theme;
 pub mod views;
 
+pub use actions::SessionAction;
+pub use badge::{badge, dot, method_tone, session_tab, status_tone};
+pub use console::ConsoleView;
+pub use overview::OverviewView;
 pub use picker::{ListenerPicker, PickerAction, category_hue, runtime_hue};
 pub use profile::{
     FlameGraph, ProfileTab, ProfileView, alloc_sites_table, functions_table, heap_types_table,
@@ -26,7 +34,7 @@ pub use shell_proxy::{
     ShellProxyAction, ShellProxyPanel, ShellProxyState, shell_proxy_panel, shell_proxy_status,
 };
 pub use side::{SideSection, side_section};
-pub use table::{TableStyle, TableView, one_line};
+pub use table::{BadgeFn, TableStyle, TableView, one_line};
 pub use theme::{Hue, Tone};
 pub use views::{
     SessionView, Tab, capabilities_line, capture_banner, connections_table, expand_tilde,

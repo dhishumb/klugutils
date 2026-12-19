@@ -601,7 +601,7 @@ impl Flow {
                 Some(c) => format!("gRPC {}/{}", c.service, c.method),
                 None => "gRPC".into(),
             },
-            FlowKind::Http | FlowKind::Http2 => match &self.http {
+            FlowKind::Http | FlowKind::Http2 | FlowKind::AccessLog => match &self.http {
                 Some(r) => format!(
                     "{} {}",
                     r.method.as_deref().unwrap_or("?"),
@@ -660,6 +660,22 @@ impl Tabular for Flow {
     fn cell(&self, col: FlowColumn, now_ms: Millis) -> String {
         match col {
             FlowColumn::Time => clock(self.ts_ms),
+            // A request the app logged: no packets, so no byte counts
+            // (only the response size, when logged) and no timing unless
+            // logged.
+            FlowColumn::Kind if self.kind == FlowKind::AccessLog => "from access log".into(),
+            FlowColumn::BytesIn if self.kind == FlowKind::AccessLog => String::new(),
+            FlowColumn::BytesOut if self.kind == FlowKind::AccessLog => self
+                .response
+                .as_ref()
+                .and_then(|r| r.body_len)
+                .map(human_bytes)
+                .unwrap_or_default(),
+            FlowColumn::Duration
+                if self.kind == FlowKind::AccessLog && self.duration_ms(now_ms) == 0 =>
+            {
+                String::new()
+            }
             FlowColumn::Kind => {
                 // Words, not arrows: they read the same in every font and
                 // terminal ("in http", "out tls").
@@ -676,7 +692,9 @@ impl Tabular for Flow {
                 } else {
                     ""
                 };
-                format!("{dir} {}{lock}", self.kind.as_str())
+                // Seen through the inbound tap, not captured.
+                let tap = if self.tapped { " tap" } else { "" };
+                format!("{dir} {}{lock}{tap}", self.kind.as_str())
             }
             FlowColumn::Host => format!("{}:{}", self.host_or_ip(), self.remote.port()),
             FlowColumn::Request => self.summary(),
@@ -1044,6 +1062,7 @@ mod tests {
             fields: BTreeMap::new(),
             format: LineFormat::Text,
             raw: msg.to_string(),
+            access: None,
         }
     }
 

@@ -1,6 +1,8 @@
 //! Shared state of one session: the stored rows, the subscribers, and the
 //! stop flag every worker thread watches.
 
+use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,10 +12,12 @@ use std::time::{Duration, Instant};
 
 use crate::event::{
     Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
+    TapStatus,
 };
 use crate::model::{
     AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, ProfileSample, now_ms,
 };
+use crate::overview::{ProcessOverview, ResourceSample};
 use crate::platform::ToolGuard;
 use crate::table::TableData;
 
@@ -57,6 +61,13 @@ pub(crate) struct Inner {
     pub(crate) recorded: Option<super::Recorded>,
     /// The state file a shared proxy session wrote.
     pub(crate) shared: Option<crate::proxy::shared::SharedProxyState>,
+    /// The latest process overview.
+    pub(crate) overview: Option<ProcessOverview>,
+    /// Resource samples for the charts, oldest first (not emitted one
+    /// by one; the overview carries the latest).
+    pub(crate) resources: Vec<ResourceSample>,
+    /// The inbound tap's last status.
+    pub(crate) tap: Option<TapStatus>,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
 }
@@ -67,8 +78,6 @@ pub(crate) struct Hub {
     inner: Mutex<Inner>,
     stop: AtomicBool,
     next_id: AtomicU64,
-    /// Helper processes (`log stream`) to kill when the session stops.
-    helpers: Mutex<Vec<Child>>,
     /// Set by the thread that saw the launched process end; the poll thread
     /// closes the connections and then emits `exited`, so `exited` is
     /// always the last event about the process.
@@ -85,6 +94,23 @@ pub(crate) struct Hub {
     /// Run once, synchronously, by `stop` (e.g. remove the shared proxy's
     /// state file before `stop` returns).
     stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Flow ids, shared by capture, the proxy, the tap and access-log
+    /// rows so they never collide.
+    pub(crate) flow_ids: Arc<AtomicU64>,
+    /// Turn access-log lines into Traffic rows (no packet capture runs).
+    pub(crate) access_rows: AtomicBool,
+    /// The tap's own connections to the app (their local addresses):
+    /// the app logs these requests too, and the tap already shows them.
+    pub(crate) tap_clients: Mutex<HashSet<SocketAddr>>,
+    /// The unified log follower (`log stream`), while it runs.
+    pub(crate) oslog: Mutex<Option<Child>>,
+    /// Stops the running tap.
+    pub(crate) tap_stop: Mutex<Option<super::Finisher>>,
+    /// The session reveals secrets (environment values, decoded traffic).
+    pub(crate) reveal: AtomicBool,
+    /// A demo session ([`super::Session::open_demo`]): runs nothing, and
+    /// refuses every action on a process.
+    pub(crate) demo: AtomicBool,
 }
 
 impl Hub {
@@ -93,6 +119,22 @@ impl Hub {
         max_connections: usize,
         max_flows: usize,
         max_logs: usize,
+    ) -> Hub {
+        Hub::with_ids(
+            info,
+            max_connections,
+            max_flows,
+            max_logs,
+            Arc::new(AtomicU64::new(1)),
+        )
+    }
+
+    pub(crate) fn with_ids(
+        info: SessionInfo,
+        max_connections: usize,
+        max_flows: usize,
+        max_logs: usize,
+        flow_ids: Arc<AtomicU64>,
     ) -> Hub {
         Hub {
             session: info.session.clone(),
@@ -111,17 +153,26 @@ impl Hub {
                 proxy: None,
                 recorded: None,
                 shared: None,
+                overview: None,
+                resources: Vec::new(),
+                tap: None,
                 subscribers: Vec::new(),
             }),
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
-            helpers: Mutex::new(Vec::new()),
             pending_exit: Mutex::new(None),
             guards: Mutex::new(Vec::new()),
             launched: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             profile: Mutex::new(ProfileCtl::default()),
             stop_hooks: Mutex::new(Vec::new()),
+            flow_ids,
+            access_rows: AtomicBool::new(false),
+            tap_clients: Mutex::new(HashSet::new()),
+            oslog: Mutex::new(None),
+            tap_stop: Mutex::new(None),
+            reveal: AtomicBool::new(false),
+            demo: AtomicBool::new(false),
         }
     }
 
@@ -134,6 +185,35 @@ impl Hub {
             f();
         } else {
             hooks.push(f);
+        }
+    }
+
+    /// A new flow id (shared with capture and the proxy).
+    pub(crate) fn flow_id(&self) -> u64 {
+        self.flow_ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Store a resource sample for the charts.
+    pub(crate) fn push_resources(&self, r: ResourceSample) {
+        let mut g = self.lock();
+        if g.resources.len() >= crate::inspect::HISTORY {
+            g.resources.remove(0);
+        }
+        g.resources.push(r);
+    }
+
+    pub(crate) fn is_tap_client(&self, addr: SocketAddr) -> bool {
+        self.tap_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&addr)
+    }
+
+    /// Stop the unified log follower, if it runs.
+    pub(crate) fn stop_oslog(&self) {
+        if let Some(mut c) = self.oslog.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
 
@@ -261,21 +341,14 @@ impl Hub {
             }
         }
         self.cancel_guards();
-        let mut helpers = self.helpers.lock().unwrap_or_else(|e| e.into_inner());
-        for mut c in helpers.drain(..) {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-
-    pub(crate) fn add_helper(&self, child: Child) {
-        let mut helpers = self.helpers.lock().unwrap_or_else(|e| e.into_inner());
-        if self.stopping() {
-            let mut c = child;
-            let _ = c.kill();
-            let _ = c.wait();
-        } else {
-            helpers.push(child);
+        self.stop_oslog();
+        if let Some(f) = self
+            .tap_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            f();
         }
     }
 
@@ -338,6 +411,8 @@ impl Hub {
             Event::Leaks(l) => g.leaks = Some((**l).clone()),
             Event::AllocSites(a) => g.alloc_sites = Some((**a).clone()),
             Event::Proxy(p) => g.proxy = Some(p.clone()),
+            Event::Overview(o) => g.overview = Some((**o).clone()),
+            Event::Tap(t) => g.tap = Some(t.clone()),
             _ => {}
         }
         let mut subs = std::mem::take(&mut g.subscribers);
@@ -368,6 +443,10 @@ impl Hub {
         let mut replay: Vec<Event> = vec![Event::Started(g.info.clone())];
         replay.extend(g.notices.iter().cloned().map(Event::Notice));
         replay.extend(g.proxy.iter().cloned().map(Event::Proxy));
+        if let Some(o) = &g.overview {
+            replay.push(Event::Overview(Box::new(o.clone())));
+        }
+        replay.extend(g.tap.iter().cloned().map(Event::Tap));
         replay.extend(g.connections.rows().iter().cloned().map(Event::Connection));
         replay.extend(
             g.flows

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use earwig_core::{Session, SessionOptions, capabilities};
+use earwig_core::{AppCategory, Session, SessionOptions, capabilities};
 use earwig_ui::{ListenerPicker, PickerAction, SessionView, Tone, capabilities_line, expand_tilde};
 use egui::{RichText, Ui};
 
@@ -84,7 +84,19 @@ impl EarwigApp {
                     }
                     match Session::attach(pid) {
                         Ok(s) => {
-                            self.sessions.push(SessionView::new(s));
+                            let mut view = SessionView::new(s);
+                            // The tab says what the list says: the project.
+                            if let Some(app) = self
+                                .picker
+                                .listeners()
+                                .iter()
+                                .find(|l| l.pid == pid)
+                                .and_then(|l| l.app.as_ref())
+                                .filter(|a| a.category == AppCategory::Project)
+                            {
+                                view.set_app_title(&app.title);
+                            }
+                            self.sessions.push(view);
                             self.active = self.sessions.len() - 1;
                         }
                         Err(e) => self.error = Some(format!("pid {pid}: {e}")),
@@ -125,7 +137,8 @@ impl EarwigApp {
                 } else if !s.is_running() {
                     label.push_str(" · ended");
                 }
-                if ui.selectable_label(self.active == i, label).clicked() {
+                let (tone, why) = s.state_tone();
+                if earwig_ui::session_tab(ui, self.active == i, &label, tone, why).clicked() {
                     self.active = i;
                 }
                 if ui
@@ -184,7 +197,8 @@ impl eframe::App for EarwigApp {
                 ui.vertical_centered(|ui| {
                     ui.heading("earwig");
                     ui.label(
-                        "Click an app on the left to watch its traffic, connections and logs,",
+                        "Click an app on the left to see what it is and watch its traffic, \
+                         connections and logs,",
                     );
                     ui.label("or run a command under earwig to capture its output too.");
                     ui.add_space(16.0);

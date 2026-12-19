@@ -19,7 +19,24 @@ pub enum Tone {
     Bad,
     /// De-emphasised (closed, DEBUG, waiting).
     Muted,
+    /// Accent hues for categories that are neither good nor bad (HTTP
+    /// methods, directions, kinds of service, runtimes).
+    Purple,
+    Teal,
+    Pink,
 }
+
+/// Every tone, for tests and legends.
+pub const ALL_TONES: [Tone; 8] = [
+    Tone::Good,
+    Tone::Info,
+    Tone::Warn,
+    Tone::Bad,
+    Tone::Muted,
+    Tone::Purple,
+    Tone::Teal,
+    Tone::Pink,
+];
 
 impl Tone {
     /// The colour on the theme's normal background.
@@ -37,6 +54,19 @@ impl Tone {
         self.color(ui.visuals())
     }
 
+    /// A badge's or chip's background: the tone faintly over `under`
+    /// (the panel, a stripe, or a selected row's highlight), as strongly
+    /// as its text still reads on it. Text on it uses [`Tone::color`]
+    /// (or [`Tone::color_selected`] on a selected row).
+    pub fn badge_fill(self, visuals: &Visuals, under: Color32) -> Color32 {
+        let text = if under == visuals.selection.bg_fill {
+            self.color_selected(visuals)
+        } else {
+            self.color(visuals)
+        };
+        tint(under, self.color(visuals), text, visuals.dark_mode)
+    }
+
     fn shade(self, dark: bool, selected: bool) -> Color32 {
         let rgb = Color32::from_rgb;
         match (dark, selected, self) {
@@ -46,24 +76,36 @@ impl Tone {
             (true, false, Tone::Warn) => rgb(230, 160, 60),
             (true, false, Tone::Bad) => rgb(235, 95, 85),
             (true, false, Tone::Muted) => rgb(140, 140, 140),
+            (true, false, Tone::Purple) => rgb(190, 150, 245),
+            (true, false, Tone::Teal) => rgb(80, 200, 190),
+            (true, false, Tone::Pink) => rgb(240, 135, 195),
             // Dark theme, selected row (dark blue): lighter still.
             (true, true, Tone::Good) => rgb(160, 230, 160),
             (true, true, Tone::Info) => rgb(175, 210, 255),
             (true, true, Tone::Warn) => rgb(255, 200, 110),
             (true, true, Tone::Bad) => rgb(255, 150, 140),
             (true, true, Tone::Muted) => rgb(190, 190, 190),
+            (true, true, Tone::Purple) => rgb(225, 205, 255),
+            (true, true, Tone::Teal) => rgb(160, 240, 230),
+            (true, true, Tone::Pink) => rgb(255, 190, 225),
             // Light theme, white background: dark shades (contrast >= 5:1).
             (false, false, Tone::Good) => rgb(20, 120, 45),
             (false, false, Tone::Info) => rgb(25, 95, 185),
-            (false, false, Tone::Warn) => rgb(165, 90, 0),
+            (false, false, Tone::Warn) => rgb(150, 82, 0),
             (false, false, Tone::Bad) => rgb(190, 30, 30),
             (false, false, Tone::Muted) => rgb(105, 105, 105),
+            (false, false, Tone::Purple) => rgb(120, 55, 180),
+            (false, false, Tone::Teal) => rgb(0, 115, 110),
+            (false, false, Tone::Pink) => rgb(170, 35, 105),
             // Light theme, selected row (light blue): darker still.
             (false, true, Tone::Good) => rgb(10, 85, 30),
             (false, true, Tone::Info) => rgb(10, 55, 135),
             (false, true, Tone::Warn) => rgb(115, 60, 0),
             (false, true, Tone::Bad) => rgb(145, 10, 10),
             (false, true, Tone::Muted) => rgb(60, 60, 60),
+            (false, true, Tone::Purple) => rgb(75, 20, 125),
+            (false, true, Tone::Teal) => rgb(0, 75, 70),
+            (false, true, Tone::Pink) => rgb(120, 10, 70),
         }
     }
 }
@@ -96,13 +138,12 @@ fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// The panel tinted with `text`, as strongly as text in that colour still
-/// reads on it (4.5:1, WCAG AA).
-fn chip_fill(visuals: &Visuals, text: Color32) -> Color32 {
-    let bg = visuals.panel_fill;
-    let mut t: f32 = if visuals.dark_mode { 0.2 } else { 0.14 };
+/// `under` tinted with `tone`, as strongly as `text` still reads on it
+/// (4.5:1, WCAG AA), but never more than a faint tint.
+fn tint(under: Color32, tone: Color32, text: Color32, dark: bool) -> Color32 {
+    let mut t: f32 = if dark { 0.16 } else { 0.12 };
     loop {
-        let fill = mix(bg, text, t);
+        let fill = mix(under, tone, t);
         if t <= 0.04 || contrast_ratio(text, fill) >= 4.6 {
             return fill;
         }
@@ -111,10 +152,11 @@ fn chip_fill(visuals: &Visuals, text: Color32) -> Color32 {
 }
 
 impl Tone {
-    /// A faint background in this tone for a chip or highlighted row,
-    /// under text drawn in [`Tone::color`].
+    /// A faint background in this tone for a chip or highlighted row on
+    /// the panel, under text drawn in [`Tone::color`] (the same tint as
+    /// [`Tone::badge_fill`] over the panel).
     pub fn fill(self, visuals: &Visuals) -> Color32 {
-        chip_fill(visuals, self.color(visuals))
+        self.badge_fill(visuals, visuals.panel_fill)
     }
 
     /// [`Tone::fill`] for `ui`'s theme.
@@ -123,91 +165,16 @@ impl Tone {
     }
 }
 
-/// A small categorical palette (runtime badges, group accents): colours
-/// that only need to differ from each other, each readable on the panel
-/// and on its own [`Hue::fill`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Hue {
-    Blue,
-    Green,
-    Amber,
-    Red,
-    Purple,
-    Teal,
-    Pink,
-    Gray,
-}
-
-impl Hue {
-    pub const ALL: [Hue; 8] = [
-        Hue::Blue,
-        Hue::Green,
-        Hue::Amber,
-        Hue::Red,
-        Hue::Purple,
-        Hue::Teal,
-        Hue::Pink,
-        Hue::Gray,
-    ];
-
-    /// Text colour on the theme's panel.
-    pub fn color(self, visuals: &Visuals) -> Color32 {
-        let rgb = Color32::from_rgb;
-        match (visuals.dark_mode, self) {
-            (true, Hue::Blue) => rgb(125, 175, 245),
-            (true, Hue::Green) => rgb(115, 200, 125),
-            (true, Hue::Amber) => rgb(230, 170, 75),
-            (true, Hue::Red) => rgb(240, 125, 115),
-            (true, Hue::Purple) => rgb(190, 155, 245),
-            (true, Hue::Teal) => rgb(95, 200, 195),
-            (true, Hue::Pink) => rgb(240, 135, 190),
-            (true, Hue::Gray) => rgb(165, 165, 165),
-            (false, Hue::Blue) => rgb(25, 90, 180),
-            (false, Hue::Green) => rgb(20, 112, 45),
-            (false, Hue::Amber) => rgb(145, 80, 0),
-            (false, Hue::Red) => rgb(175, 35, 35),
-            (false, Hue::Purple) => rgb(110, 60, 180),
-            (false, Hue::Teal) => rgb(0, 105, 105),
-            (false, Hue::Pink) => rgb(165, 35, 105),
-            (false, Hue::Gray) => rgb(90, 90, 90),
-        }
-    }
-
-    /// A faint background for a badge in this hue.
-    pub fn fill(self, visuals: &Visuals) -> Color32 {
-        chip_fill(visuals, self.color(visuals))
-    }
-
-    /// [`Hue::color`] for `ui`'s theme.
-    pub fn of(self, ui: &Ui) -> Color32 {
-        self.color(ui.visuals())
-    }
-
-    /// [`Hue::fill`] for `ui`'s theme.
-    pub fn fill_of(self, ui: &Ui) -> Color32 {
-        self.fill(ui.visuals())
-    }
-}
+/// The categorical colours (runtime badges, group accents) are the
+/// tones: one palette for meaning and for categories.
+pub type Hue = Tone;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn luminance(c: Color32) -> f32 {
-        let lin = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.039_28 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-
     fn contrast(a: Color32, b: Color32) -> f32 {
-        let (x, y) = (luminance(a), luminance(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        contrast_ratio(a, b)
     }
 
     #[test]
@@ -227,7 +194,7 @@ mod tests {
                 over(bg.b(), f.b()),
             );
             let sel = visuals.selection.bg_fill;
-            for t in [Tone::Good, Tone::Info, Tone::Warn, Tone::Bad, Tone::Muted] {
+            for t in ALL_TONES {
                 let c = t.color(&visuals);
                 // WCAG AA for normal text is 4.5; muted text may be a little
                 // fainter on purpose.
@@ -246,6 +213,17 @@ mod tests {
                     visuals.dark_mode,
                     contrast(s, sel)
                 );
+                // Badges: the text on its tinted background, on the panel,
+                // a stripe, and a selected row.
+                for (under, text, min) in [(bg, c, min), (stripe, c, min * 0.9), (sel, s, 3.0)] {
+                    let fill = t.badge_fill(&visuals, under);
+                    assert!(
+                        contrast(text, fill) >= min,
+                        "{t:?} dark={} badge {text:?} on {fill:?}: {:.2}",
+                        visuals.dark_mode,
+                        contrast(text, fill)
+                    );
+                }
             }
         }
     }
@@ -256,14 +234,9 @@ mod tests {
     fn chips_and_badges_contrast() {
         for visuals in [Visuals::dark(), Visuals::light()] {
             let bg = visuals.panel_fill;
-            let pairs = Hue::ALL
+            let pairs = ALL_TONES
                 .iter()
-                .map(|h| (format!("{h:?}"), h.color(&visuals), h.fill(&visuals)))
-                .chain(
-                    [Tone::Good, Tone::Info, Tone::Warn, Tone::Bad]
-                        .iter()
-                        .map(|t| (format!("{t:?}"), t.color(&visuals), t.fill(&visuals))),
-                );
+                .map(|t| (format!("{t:?}"), t.color(&visuals), t.fill(&visuals)));
             for (name, text, fill) in pairs {
                 assert!(
                     contrast(text, fill) >= 4.5 && contrast(text, bg) >= 4.5,

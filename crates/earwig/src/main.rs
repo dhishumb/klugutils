@@ -62,6 +62,11 @@ struct StreamOpts {
     /// `[redacted, N chars]`.
     #[arg(long)]
     reveal_secrets: bool,
+    /// Relay incoming requests: listen on 127.0.0.1:PORT (default: a free
+    /// port) and forward to the app's own port, decoding each request in
+    /// full. Only requests sent to the tap's address are seen; no sudo.
+    #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "0")]
+    tap: Option<u16>,
     #[command(flatten)]
     proxy: ProxyArgs,
 }
@@ -183,6 +188,37 @@ enum Cmd {
     /// What can be observed on this machine (full or reduced mode), and
     /// how to get what is missing.
     Caps,
+    /// What a running process is: executable, arguments, working
+    /// directory, where its output goes, resources, listening ports,
+    /// runtime, project and git state, environment names.
+    Info {
+        pid: u32,
+        /// Also print environment values (secret-looking ones redacted).
+        #[arg(long)]
+        env: bool,
+        /// With --env: show secret values too.
+        #[arg(long, requires = "env")]
+        reveal_secrets: bool,
+    },
+    /// Stop a running program and start it again under earwig (same
+    /// executable, arguments, working directory and environment) so its
+    /// output is read; then stream like `run`. Shows what will happen and
+    /// asks first. Only your own processes.
+    Restart {
+        pid: u32,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+        /// Only show what would happen.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        opts: StreamOpts,
+        #[command(flatten)]
+        profile: ProfileArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
+    },
     /// Let your user capture packets without sudo from now on. The only
     /// command that needs sudo: it creates the access_bpf group, adds you,
     /// and installs a launchd job that makes /dev/bpf* readable by that
@@ -336,6 +372,19 @@ fn main() {
         Some(Cmd::Open { file }) => app::run(Some(file)),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),
+        Some(Cmd::Info {
+            pid,
+            env,
+            reveal_secrets,
+        }) => cli::info(pid, env, reveal_secrets, cli.json),
+        Some(Cmd::Restart {
+            pid,
+            yes,
+            dry_run,
+            opts,
+            profile,
+            launch,
+        }) => cli::restart(pid, yes, dry_run, &opts, &profile, &launch, cli.json),
         Some(Cmd::Install {
             dry_run,
             status,

@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 
 use crate::parse::NettopSocket;
 
-pub(crate) mod app_facts;
-
 pub const NETTOP: &str = "/usr/bin/nettop";
 pub const LOG: &str = "/usr/bin/log";
 pub const LSOF: &str = "/usr/sbin/lsof";
@@ -211,3 +209,40 @@ pub use macos::*;
 mod other;
 #[cfg(not(target_os = "macos"))]
 pub use other::*;
+
+// Process details for the Overview tab, `earwig info` and restart.
+#[cfg(target_os = "macos")]
+mod proc_macos;
+#[cfg(target_os = "macos")]
+pub use proc_macos::*;
+#[cfg(not(target_os = "macos"))]
+mod proc_other;
+#[cfg(not(target_os = "macos"))]
+pub use proc_other::*;
+
+/// Resource figures of one process at one moment (see
+/// [`resources`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RawResources {
+    /// User + system CPU time, nanoseconds.
+    pub cpu_ns: u64,
+    pub resident_bytes: Option<u64>,
+    pub footprint_bytes: Option<u64>,
+    pub threads: Option<u32>,
+    pub open_files: Option<u32>,
+    pub sockets: Option<u32>,
+}
+
+/// Owner, state and job of a process (see [`proc_status`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcStatus {
+    pub uid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    /// Controlling terminal device (0: none).
+    pub tty_dev: u32,
+    /// `running`, `sleeping`, `stopped`, `zombie`, `idle`.
+    pub state: String,
+    pub started_ms: u64,
+    pub name: String,
+}

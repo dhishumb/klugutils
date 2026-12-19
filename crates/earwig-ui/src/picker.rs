@@ -47,22 +47,13 @@ pub enum PickerAction {
 
 /// The badge colour of a runtime.
 pub fn runtime_hue(r: AppRuntime) -> Hue {
-    match r {
-        AppRuntime::Python | AppRuntime::Perl => Hue::Blue,
-        AppRuntime::Node => Hue::Green,
-        AppRuntime::Rust => Hue::Amber,
-        AppRuntime::Go | AppRuntime::Deno => Hue::Teal,
-        AppRuntime::Java | AppRuntime::Erlang => Hue::Red,
-        AppRuntime::Ruby => Hue::Pink,
-        AppRuntime::Bun | AppRuntime::Php | AppRuntime::Dotnet => Hue::Purple,
-        _ => Hue::Gray,
-    }
+    crate::badge::runtime_tone(r)
 }
 
 /// The badge text of a runtime.
 fn runtime_badge(r: AppRuntime) -> &'static str {
     match r {
-        AppRuntime::Native => "binary",
+        AppRuntime::Native | AppRuntime::Unknown => "binary",
         AppRuntime::Dotnet => ".net",
         r => r.as_str(),
     }
@@ -71,10 +62,10 @@ fn runtime_badge(r: AppRuntime) -> &'static str {
 /// The accent of a group's heading.
 pub fn category_hue(c: AppCategory) -> Hue {
     match c {
-        AppCategory::Project => Hue::Green,
-        AppCategory::Tool => Hue::Purple,
-        AppCategory::App => Hue::Teal,
-        _ => Hue::Gray,
+        AppCategory::Project => Tone::Good,
+        AppCategory::Tool => Tone::Purple,
+        AppCategory::App => Tone::Teal,
+        _ => Tone::Muted,
     }
 }
 
@@ -231,6 +222,12 @@ impl ListenerPicker {
     /// are marked; clicking one should show that session.
     pub fn set_open_sessions(&mut self, open: impl IntoIterator<Item = (u32, Option<Color32>)>) {
         self.open = open.into_iter().collect();
+    }
+
+    /// Whether `pid`'s card is marked as having an open session, and the
+    /// colour its marker was given (`None`: the default green).
+    pub fn open_marker(&self, pid: u32) -> Option<Option<Color32>> {
+        self.open.get(&pid).copied()
     }
 
     /// The run box's "Decrypt HTTPS" option: launch the command through

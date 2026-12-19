@@ -401,6 +401,42 @@ pub struct LogRecord {
     pub format: LineFormat,
     /// The line as read, with terminal colour codes removed.
     pub raw: String,
+    /// The line is a web server's access-log entry (uvicorn, gunicorn,
+    /// werkzeug, morgan, tower-http, actix, common/combined log format):
+    /// the request it describes. Added within schema 1; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessLog>,
+}
+
+/// One request as a web server's access log describes it (see
+/// [`crate::logparse::parse_access`]). No headers or bodies: only what the
+/// line says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct AccessLog {
+    /// Client address as the server saw it (`127.0.0.1:53012`, or an IP).
+    pub client: Option<String>,
+    pub method: String,
+    /// Path and query as logged.
+    pub path: String,
+    /// `HTTP/1.1`, when logged.
+    pub version: Option<String>,
+    pub status: Option<u16>,
+    /// Response size in bytes, when logged.
+    pub bytes: Option<u64>,
+    /// Time the server took, when logged.
+    pub duration_us: Option<u64>,
+    /// Which format matched: `uvicorn`, `gunicorn`, `werkzeug`, `morgan`,
+    /// `tower_http`, `actix`, `clf` (common/combined log format).
+    pub format: String,
+}
+
+impl AccessLog {
+    /// `GET /items` (method and path).
+    pub fn request(&self) -> String {
+        format!("{} {}", self.method, self.path)
+    }
 }
 
 impl LogRecord {
@@ -499,6 +535,10 @@ pub enum FlowKind {
     /// One gRPC call (an HTTP/2 stream with `content-type:
     /// application/grpc*`); `grpc` holds the call.
     Grpc,
+    /// A request the app's own access log described (no packet capture):
+    /// method, path, status and client only, no headers or bodies.
+    /// `http` and `response` carry what the line said.
+    AccessLog,
     /// A kind this version of earwig-core does not know.
     #[serde(other)]
     Unknown,
@@ -514,13 +554,18 @@ impl FlowKind {
             FlowKind::Socket => "socket",
             FlowKind::Http2 => "HTTP/2",
             FlowKind::Grpc => "gRPC",
+            FlowKind::AccessLog => "log",
             FlowKind::Unknown => "?",
         }
     }
 
-    /// An HTTP exchange of any version (HTTP/1.x, HTTP/2, gRPC).
+    /// An HTTP exchange of any version (HTTP/1.x, HTTP/2, gRPC), decoded
+    /// or described by an access log.
     pub fn is_http(self) -> bool {
-        matches!(self, FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc)
+        matches!(
+            self,
+            FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc | FlowKind::AccessLog
+        )
     }
 }
 
@@ -606,6 +651,11 @@ pub struct Flow {
     /// clients are arbitrary programs (`curl`, `git`, ...).
     #[serde(default)]
     pub process: Option<String>,
+    /// Seen through earwig's inbound tap (a local port that forwards to
+    /// the app's; see [`crate::Session::start_tap`]): `remote` is the client, `local`
+    /// the app's listening address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tapped: bool,
 }
 
 impl Default for Flow {
@@ -639,6 +689,7 @@ impl Default for Flow {
             proxied: false,
             decrypted: false,
             process: None,
+            tapped: false,
         }
     }
 }

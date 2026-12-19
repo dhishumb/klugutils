@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Millis;
+use crate::overview::{PROJECT_MARKERS, RuntimeKind};
 
 /// Which group a listener belongs in.
 #[derive(
@@ -69,55 +70,22 @@ impl AppCategory {
     }
 }
 
-/// The language or runtime a process runs on, as far as earwig can tell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum AppRuntime {
-    Python,
-    Node,
-    Bun,
-    Deno,
-    Ruby,
-    Java,
-    Go,
-    Rust,
-    Php,
-    Dotnet,
-    Erlang,
-    Perl,
-    /// A compiled program of unknown language.
-    #[default]
-    Native,
-}
+/// The language or runtime a process runs on: the same type as the
+/// Overview's [`RuntimeKind`], so the list and the Overview cannot
+/// disagree. Classification never leaves it `Unknown`: a program it
+/// cannot place is `Native`.
+pub type AppRuntime = RuntimeKind;
 
-impl AppRuntime {
-    /// Short lowercase name for a badge: `python`, `node`, `rust`, ...
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AppRuntime::Python => "python",
-            AppRuntime::Node => "node",
-            AppRuntime::Bun => "bun",
-            AppRuntime::Deno => "deno",
-            AppRuntime::Ruby => "ruby",
-            AppRuntime::Java => "java",
-            AppRuntime::Go => "go",
-            AppRuntime::Rust => "rust",
-            AppRuntime::Php => "php",
-            AppRuntime::Dotnet => "dotnet",
-            AppRuntime::Erlang => "erlang",
-            AppRuntime::Perl => "perl",
-            AppRuntime::Native => "native",
-        }
-    }
-
-    /// Runs a script (whose path says more than the interpreter's).
-    fn is_interpreter(self) -> bool {
-        !matches!(
-            self,
-            AppRuntime::Go | AppRuntime::Rust | AppRuntime::Native | AppRuntime::Dotnet
-        )
-    }
+/// Runs a script (whose path says more than the interpreter's).
+fn is_interpreter(r: AppRuntime) -> bool {
+    !matches!(
+        r,
+        AppRuntime::Go
+            | AppRuntime::Rust
+            | AppRuntime::Native
+            | AppRuntime::Dotnet
+            | AppRuntime::Unknown
+    )
 }
 
 /// What earwig knows about the app behind a listener. Filled in by
@@ -168,26 +136,6 @@ pub struct ProcessFacts<'a> {
     /// The user's home directory; projects are looked for under it.
     pub home: Option<&'a str>,
 }
-
-/// Files and directories whose presence makes a directory a project.
-const MARKERS: &[&str] = &[
-    ".git",
-    "Cargo.toml",
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "requirements.txt",
-    "Pipfile",
-    "go.mod",
-    "Gemfile",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "deno.json",
-    "composer.json",
-    "mix.exs",
-    "Package.swift",
-];
 
 /// Executable names (lowercase) of developer tools and services. A
 /// process with one of these names is a tool even when started in a
@@ -373,6 +321,18 @@ impl AppInfo {
     /// path exists (used to find project markers; give `Path::exists` for
     /// the real file system).
     pub fn classify(facts: &ProcessFacts<'_>, exists: &dyn Fn(&Path) -> bool) -> AppInfo {
+        AppInfo::classify_with(facts, exists, &|_: &Path| None)
+    }
+
+    /// [`AppInfo::classify`], with `probe` telling a compiled program's
+    /// runtime from its executable (Go build info, Rust's standard
+    /// library) when its name, location and project do not. It is asked
+    /// only for your projects and developer tools.
+    pub fn classify_with(
+        facts: &ProcessFacts<'_>,
+        exists: &dyn Fn(&Path) -> bool,
+        probe: &dyn Fn(&Path) -> Option<AppRuntime>,
+    ) -> AppInfo {
         let argv = split_command(facts.command, facts.exe);
         let exe = facts
             .exe
@@ -387,7 +347,7 @@ impl AppInfo {
         let runtime0 = runtime_of(facts.name, &base, exe.as_deref());
         let home = facts.home.map(Path::new);
         let cwd = facts.cwd.map(Path::new);
-        let script = if runtime0.is_interpreter() {
+        let script = if is_interpreter(runtime0) {
             script_arg(runtime0, &argv)
         } else {
             None
@@ -405,7 +365,7 @@ impl AppInfo {
             .as_ref()
             .map(|r| basename(&r.to_string_lossy()).to_string());
         let bundle = exe.as_deref().and_then(bundle_name);
-        let interpreter = runtime0.is_interpreter();
+        let interpreter = is_interpreter(runtime0);
         let lower = base.to_lowercase();
         let name_lower = facts.name.to_lowercase();
         let is_tool = TOOL_NAMES.contains(&lower.as_str())
@@ -438,7 +398,16 @@ impl AppInfo {
             && (exe.is_none() || exe_under(exe.as_deref(), root.as_deref()));
         let runtime = match runtime0 {
             AppRuntime::Native => {
-                native_runtime(exe.as_deref(), root.as_deref().filter(|_| own), exists)
+                match native_runtime(exe.as_deref(), root.as_deref().filter(|_| own), exists) {
+                    AppRuntime::Native
+                        if matches!(category, AppCategory::Project | AppCategory::Tool) =>
+                    {
+                        exe.as_deref()
+                            .and_then(|e| probe(Path::new(e)))
+                            .unwrap_or(AppRuntime::Native)
+                    }
+                    r => r,
+                }
             }
             r => r,
         };
@@ -503,8 +472,9 @@ fn split_command(command: &str, exe: Option<&str>) -> Vec<String> {
     command.split_whitespace().map(str::to_string).collect()
 }
 
-/// The runtime from the process and executable names.
-fn runtime_of(name: &str, base: &str, exe: Option<&str>) -> AppRuntime {
+/// The runtime from the process and executable names (and a few
+/// telling paths); `Native` when they name none.
+pub(crate) fn runtime_of(name: &str, base: &str, exe: Option<&str>) -> AppRuntime {
     let candidates = [base.to_lowercase(), name.to_lowercase()];
     for n in &candidates {
         let n = n.as_str();
@@ -655,7 +625,7 @@ fn label_of(runtime: AppRuntime, argv: &[String], base: &str, script: Option<&st
         let i = argv.iter().position(|a| a == needle)?;
         argv.get(i + 1).filter(|a| !a.starts_with('-'))
     };
-    if runtime.is_interpreter() {
+    if is_interpreter(runtime) {
         let Some(script) = script else {
             return String::new();
         };
@@ -745,65 +715,110 @@ fn absolute(p: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Whether `dir` may be a project: strictly inside the home folder and
-/// not in a hidden directory or `~/Library` / `~/Applications` (where
-/// installed tools live). Without a known home, anything outside the
-/// system's own directories.
+/// Whether `dir` may be a project: inside the home folder (see
+/// [`home_place`]), or outside it anywhere but the system's own
+/// directories (scratch projects in `/tmp` and the per-user temporary
+/// folder count; `/usr`, `/opt`, `/Library`, ... do not).
 fn project_place(dir: &Path, home: Option<&Path>) -> bool {
-    match home {
-        Some(h) => {
-            let Ok(rel) = dir.strip_prefix(h) else {
-                return false;
-            };
-            let mut comps = rel.components().peekable();
-            if comps.peek().is_none() {
-                return false;
-            }
-            let first = rel
-                .components()
-                .next()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if matches!(first.as_str(), "Library" | "Applications") {
-                return false;
-            }
-            !rel.components()
-                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-        }
-        None => {
-            let s = dir.to_string_lossy();
-            ![
-                "/System",
-                "/usr",
-                "/opt",
-                "/Library",
-                "/Applications",
-                "/private",
-                "/bin",
-                "/sbin",
-            ]
-            .iter()
-            .any(|p| s.starts_with(p))
-                && dir != Path::new("/")
-        }
+    if let Some(h) = home
+        && dir.starts_with(h)
+    {
+        return home_place(dir, h);
     }
+    let hidden = dir
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    if hidden || dir.parent().is_none() {
+        return false;
+    }
+    let s = dir.to_string_lossy();
+    let scratch = [
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+    ];
+    if scratch.iter().any(|p| s.starts_with(p)) {
+        return true;
+    }
+    let system = [
+        "/System",
+        "/usr",
+        "/opt",
+        "/Library",
+        "/Applications",
+        "/private",
+        "/var",
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/cores",
+        "/dev",
+    ];
+    !system.iter().any(|p| dir.starts_with(p)) && dir != Path::new("/Users")
 }
 
-/// The nearest directory at or above `start` that holds a project marker.
+/// Whether `dir`, in the home folder `home`, may be a project: strictly
+/// inside it and not in a hidden directory or `~/Library` /
+/// `~/Applications` (where installed tools live).
+fn home_place(dir: &Path, home: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(home) else {
+        return false;
+    };
+    let mut comps = rel.components().peekable();
+    if comps.peek().is_none() {
+        return false;
+    }
+    let first = rel
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if matches!(first.as_str(), "Library" | "Applications") {
+        return false;
+    }
+    !rel.components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+}
+
+/// The nearest directory at or above `start` holding a project marker
+/// ([`PROJECT_MARKERS`]), with the markers it holds. `stop` (the home
+/// folder) and `/` are never a project; the search ends there.
+pub(crate) fn nearest_marked(
+    start: &Path,
+    stop: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<(PathBuf, Vec<String>)> {
+    for dir in start.ancestors().take(32) {
+        if stop.is_some_and(|h| dir == h) || dir.parent().is_none() {
+            return None;
+        }
+        let markers = markers_at(dir, exists);
+        if !markers.is_empty() {
+            return Some((dir.to_path_buf(), markers));
+        }
+    }
+    None
+}
+
+/// The project markers `dir` holds.
+pub(crate) fn markers_at(dir: &Path, exists: &dyn Fn(&Path) -> bool) -> Vec<String> {
+    PROJECT_MARKERS
+        .iter()
+        .filter(|m| exists(&dir.join(m)))
+        .map(|m| m.to_string())
+        .collect()
+}
+
+/// The nearest marked directory at or above `start`, when it may be a
+/// project ([`project_place`]).
 fn marked_ancestor(
     start: &Path,
     home: Option<&Path>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    for dir in start.ancestors().take(16) {
-        if home.is_some_and(|h| dir == h) || dir.parent().is_none() {
-            return None;
-        }
-        if MARKERS.iter().any(|m| exists(&dir.join(m))) {
-            return project_place(dir, home).then(|| dir.to_path_buf());
-        }
-    }
-    None
+    let (dir, _) = nearest_marked(start, home, exists)?;
+    project_place(&dir, home).then_some(dir)
 }
 
 /// The project directory of a binary built under `<root>/target/`.
@@ -832,7 +847,7 @@ fn find_project(
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let mut starts: Vec<PathBuf> = Vec::new();
-    if runtime.is_interpreter() {
+    if is_interpreter(runtime) {
         if let Some(s) = script.filter(|s| !s.starts_with("-m ") && !s.starts_with("-jar "))
             && let Some(p) = absolute(s, cwd)
         {
@@ -868,10 +883,9 @@ fn find_project(
     }
     // Interpreters: an unmarked directory in the home folder still names
     // the app (`~/scratch/api` running `python server.py`).
-    if runtime.is_interpreter()
+    if is_interpreter(runtime)
         && let Some(c) = cwd
-        && project_place(c, home)
-        && home.is_some()
+        && home.is_some_and(|h| home_place(c, h))
     {
         return Some(c.to_path_buf());
     }
@@ -914,6 +928,62 @@ mod tests {
             },
             exists,
         )
+    }
+
+    #[test]
+    fn scratch_projects_outside_home_and_probed_binaries() {
+        // A server in a scratch folder (outside the home folder) is a
+        // project; installed places are not.
+        let tmp = fs(&[
+            "/private/tmp/demo/pyproject.toml",
+            "/opt/acme/pyproject.toml",
+        ]);
+        let a = classify(
+            "python3.13",
+            "/usr/bin/python3 server.py",
+            Some("/usr/bin/python3"),
+            Some("/private/tmp/demo"),
+            &tmp,
+        );
+        assert_eq!(
+            (a.category, a.title.as_str(), a.runtime),
+            (AppCategory::Project, "demo", AppRuntime::Python)
+        );
+        let b = classify(
+            "python3.13",
+            "/usr/bin/python3 server.py",
+            Some("/usr/bin/python3"),
+            Some("/opt/acme"),
+            &tmp,
+        );
+        assert_ne!(b.category, AppCategory::Project);
+        // A compiled program the path does not place: the probe decides,
+        // for projects and tools only.
+        let probe = |p: &Path| (p == Path::new("/usr/local/bin/api")).then_some(AppRuntime::Go);
+        let facts = ProcessFacts {
+            name: "api",
+            command: "/usr/local/bin/api serve",
+            exe: Some("/usr/local/bin/api"),
+            cwd: Some("/Users/dev/src/shop"),
+            home: Some(HOME),
+        };
+        let shop = fs(&["/Users/dev/src/shop/.git"]);
+        assert_eq!(
+            AppInfo::classify_with(&facts, &shop, &probe).runtime,
+            AppRuntime::Go
+        );
+        assert_eq!(AppInfo::classify(&facts, &shop).runtime, AppRuntime::Native);
+        let sys = ProcessFacts {
+            name: "rapportd",
+            command: "/usr/libexec/rapportd",
+            exe: Some("/usr/libexec/rapportd"),
+            ..facts
+        };
+        let never = |_: &Path| -> Option<AppRuntime> { panic!("system programs are not probed") };
+        assert_eq!(
+            AppInfo::classify_with(&sys, &shop, &never).category,
+            AppCategory::System
+        );
     }
 
     fn machine() -> impl Fn(&Path) -> bool {

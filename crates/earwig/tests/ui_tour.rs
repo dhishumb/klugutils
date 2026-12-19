@@ -663,6 +663,12 @@ fn shell_proxy_scenes(p: &mut Pass) {
         "shells: the proxy tab has a Process column for its clients",
         has_label(&h, "Process"),
     );
+    p.check(
+        "shells: the proxy session watches no process, so it has no Overview tab",
+        !has_label(&h, "Overview")
+            && has_label_starting(&h, "Traffic")
+            && h.state().sessions()[0].tab == earwig_ui::Tab::Traffic,
+    );
     p.shot(&mut h, "33-shells-running");
     click(&mut h, "Shell proxy");
     p.check(
@@ -1078,7 +1084,7 @@ fn session_scenes(p: &mut Pass) {
         "reduced-mode Traffic shows the capture banner",
         has_label(
             &h,
-            "Reduced mode: byte counts from socket polling only, no packet contents.",
+            "No packet capture: earwig cannot read this app's traffic directly.",
         ),
     );
     p.check(

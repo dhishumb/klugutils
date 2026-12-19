@@ -34,6 +34,11 @@ pub struct TableStyle<T: Tabular> {
     pub streaming: bool,
 }
 
+/// Which cells start with a badge: its tone and how many bytes of the
+/// cell's text it holds (`usize::MAX`: all of it). The rest of the text
+/// follows in the cell's colour.
+pub type BadgeFn<T> = fn(&T, <T as Tabular>::Column) -> Option<(Tone, usize)>;
+
 /// Table state: rows, query, paused buffer, selection.
 pub struct TableView<T: Tabular> {
     data: TableData<T>,
@@ -60,6 +65,7 @@ pub struct TableView<T: Tabular> {
     recorded: bool,
     /// Available width the column widths were fitted to.
     fitted_to: Option<f32>,
+    badge: Option<BadgeFn<T>>,
 }
 
 /// Rebuild at most this often while rows stream in.
@@ -106,7 +112,15 @@ impl<T: Tabular> TableView<T> {
             cleared_count: 0,
             recorded: false,
             fitted_to: None,
+            badge: None,
         }
+    }
+
+    /// Draw the start of some cells as badges (HTTP methods, status
+    /// codes, log levels); see [`BadgeFn`].
+    pub fn with_badges(mut self, f: BadgeFn<T>) -> Self {
+        self.badge = Some(f);
+        self
     }
 
     /// Add or update a row. While paused, rows wait until resume. A row
@@ -400,6 +414,7 @@ impl<T: Tabular> TableView<T> {
                         let view = &self.view;
                         let selected = self.selected;
                         let color = self.style.color;
+                        let badge = self.badge;
                         body.rows(ROW_H, view.len(), |mut row| {
                             let r = &rows[view[row.index()]];
                             let id = r.row_id();
@@ -408,15 +423,43 @@ impl<T: Tabular> TableView<T> {
                             for &i in &shown {
                                 let c = all[i];
                                 row.col(|ui| {
-                                    let mut rt = RichText::new(one_line(&r.cell(c, now)));
-                                    if let Some(tone) = color(r, c) {
-                                        rt = rt.color(if is_sel {
-                                            tone.color_selected(&visuals)
-                                        } else {
-                                            tone.color(&visuals)
-                                        });
+                                    let text = one_line(&r.cell(c, now));
+                                    let paint = |t: &str| {
+                                        let mut rt = RichText::new(t);
+                                        if let Some(tone) = color(r, c) {
+                                            rt = rt.color(if is_sel {
+                                                tone.color_selected(&visuals)
+                                            } else {
+                                                tone.color(&visuals)
+                                            });
+                                        }
+                                        rt
+                                    };
+                                    match badge.and_then(|b| b(r, c)) {
+                                        Some((tone, n)) if !text.is_empty() => {
+                                            // One label (its text stays whole for
+                                            // search and accessibility); the badge is
+                                            // a tinted background behind its start.
+                                            let job = crate::badge::badge_job(
+                                                ui,
+                                                &text,
+                                                n,
+                                                tone,
+                                                color(r, c),
+                                                is_sel,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(job).truncate().selectable(false),
+                                            );
+                                        }
+                                        _ => {
+                                            ui.add(
+                                                egui::Label::new(paint(&text))
+                                                    .truncate()
+                                                    .selectable(false),
+                                            );
+                                        }
                                     }
-                                    ui.add(egui::Label::new(rt).truncate().selectable(false));
                                 });
                             }
                             if row.response().clicked() {
