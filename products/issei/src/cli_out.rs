@@ -66,6 +66,10 @@ pub fn project_json(db: &Db, p: &Project) -> Value {
                 crate::detect::deps::sync_of(&p.root, a, cfg.launch_path_value().as_deref())
                     .as_ref(),
             );
+            // 7.4.0: the Rust extension (pyo3 / maturin) the app's
+            // Python loads, read from its venv and folders under its
+            // *native debug* setting, or null (`launch::native`).
+            v["native"] = native_json(crate::launch::native::of_app(a, &p.root).as_ref());
             v
         }).collect::<Vec<_>>(),
         // 7.1.0: the make targets of the project's root Makefile
@@ -92,6 +96,13 @@ pub fn make_json(m: Option<&crate::detect::make::Makefile>) -> Value {
         }),
         None => Value::Null,
     }
+}
+
+/// `{"crates","modules","symbols","by"}` of an app's Rust extension, or
+/// null.
+pub fn native_json(n: Option<&crate::launch::native::Native>) -> Value {
+    n.map(crate::launch::native::Native::json)
+        .unwrap_or(Value::Null)
 }
 
 /// `{"tool","argv","cwd","by"}` of an app's sync command, or null.
@@ -150,6 +161,8 @@ fn app_json(db: &Db, a: &App, setting: crate::model::EnvPolicy) -> Value {
         "venv_activate": a.venv_activate,
         // 6.0.0: the launch configuration whose debug setup it took.
         "debug_from": a.debug_from,
+        // 7.4.0: `auto`, `on` or `off`.
+        "native_debug": a.native_debug.as_str(),
     })
 }
 
@@ -521,6 +534,36 @@ pub fn venv_json(v: Option<&crate::launch::venv::Venv>) -> Value {
     }
 }
 
+/// The text launch's line for a debugpy app's Rust extension: `  rust:
+/// python pid <n>, lldb attaches with "issei: <app> native (<env>)"
+/// (crate <path>, symbols <s>)`.
+fn native_line(config: &str, n: &crate::launch::native::DebugNative) -> String {
+    let pid = n
+        .python_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "not found".into());
+    let native = match config.rsplit_once(" (") {
+        Some((a, env)) => format!("{a} native ({env}"),
+        None => format!("{config} native"),
+    };
+    let crates: Vec<String> = n
+        .native
+        .crates
+        .iter()
+        .map(|c| c.display().to_string())
+        .collect();
+    let what = if crates.is_empty() {
+        "no Rust extension found".to_string()
+    } else {
+        format!(
+            "crate {}, symbols {}",
+            crates.join(", "),
+            n.native.symbols.as_str()
+        )
+    };
+    format!("  rust: python pid {pid}, lldb attaches with \"{native}\" ({what})")
+}
+
 /// One run event as one line of the `launch --json` stream. `type` is
 /// `planned`, `env`, `pre`, `spawned`, `output`, `up` (one app is
 /// ready), `done` (a task finished with 0), `exited`, `fail`,
@@ -538,6 +581,7 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
             launch_json,
             config,
             entry,
+            native,
         } => {
             let mut v = json!({
                 "type": "debug_ready",
@@ -553,6 +597,11 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
             // 6.0.0: the program's entry file, only when known.
             if let Some(e) = entry {
                 v["entry"] = json!(e);
+            }
+            // 7.4.0: a debugpy app's Rust extension and the Python pid
+            // (null when not found), only when it has one.
+            if let Some(n) = native {
+                v["native"] = n.json();
             }
             v
         }
@@ -713,6 +762,7 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             root,
             cwd,
             entry: _,
+            native,
         } => {
             // Then, for an editor you attach from: the project's own
             // attach config on that port, and one to paste (5.0.0).
@@ -734,6 +784,11 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             for l in crate::debug::attach::lines(root, &t) {
                 s.push('\n');
                 s.push_str(&l);
+            }
+            // 7.4.0: the Rust side, for lldb.
+            if let Some(n) = native {
+                s.push('\n');
+                s.push_str(&native_line(config, n));
             }
             s
         }
@@ -934,6 +989,7 @@ mod tests {
                 launch_json: Some("/r/.vscode/launch.json".into()),
                 config: "issei: web (local)".into(),
                 entry: None,
+                native: None,
             },
             RunEvent::DebugFailed {
                 app_id: "web".into(),
@@ -995,12 +1051,58 @@ mod tests {
             launch_json: None,
             config: "issei: web (local)".into(),
             entry: Some("/r/web/server.py".into()),
+            native: None,
         };
         assert_eq!(run_event_json(&with_entry)["entry"], "/r/web/server.py");
         assert_eq!(
             run_event_json(&with_entry).as_object().unwrap().len(),
             run_event_json(&evs[10]).as_object().unwrap().len() + 1,
             "one field added, none renamed"
+        );
+        // 7.4.0: a debugpy app's Rust extension, appended.
+        let native = |python_pid| {
+            RunEvent::DebugReady {
+            app_id: "web".into(),
+            adapter: crate::model::DebugKind::Debugpy,
+            port: Some(5678),
+            pid: 7,
+            root: "/r".into(),
+            cwd: "/r/web".into(),
+            launch_json: Some("/r/.vscode/launch.json".into()),
+            config: "issei: web (local)".into(),
+            entry: None,
+            native: Some(crate::launch::native::DebugNative {
+                python_pid,
+                native: crate::launch::native::Native {
+                    crates: vec!["/r/nativedemo".into()],
+                    modules: vec!["/r/web/.venv/lib/python3.12/site-packages/nativedemo/nativedemo.cpython-312-darwin.so".into()],
+                    symbols: crate::launch::native::Symbols::Yes,
+                    by: crate::launch::native::NativeBy::Venv,
+                },
+            }),
+        }
+        };
+        let mut want = run_event_json(&evs[10]);
+        want["native"] = json!({"python_pid": 4242, "crates": ["/r/nativedemo"],
+            "modules": ["/r/web/.venv/lib/python3.12/site-packages/nativedemo/nativedemo.cpython-312-darwin.so"],
+            "symbols": "yes", "by": "venv"});
+        assert_eq!(
+            run_event_json(&native(Some(4242))),
+            want,
+            "the rest unchanged"
+        );
+        assert_eq!(
+            run_event_json(&native(None))["native"]["python_pid"],
+            Value::Null
+        );
+        let text = run_event_text(&native(Some(4242)), false);
+        assert!(
+            text.starts_with(&run_event_text(&evs[10], false)),
+            "the lines before kept:\n{text}"
+        );
+        assert!(
+            text.ends_with("\n  rust: python pid 4242, lldb attaches with \"issei: web native (local)\" (crate /r/nativedemo, symbols yes)"),
+            "{text}"
         );
         assert_eq!(
             run_event_text(&evs[10], false),

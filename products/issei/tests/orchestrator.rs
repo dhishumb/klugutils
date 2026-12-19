@@ -79,6 +79,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         debug_wait: false,
         secret_keys: Vec::new(),
         entry: None,
+        native: None,
     }
 }
 

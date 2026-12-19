@@ -49,11 +49,12 @@ pub(crate) enum Field {
     EnvPolicy,
     Venv,
     VenvActivate,
+    NativeDebug,
 }
 
 /// Every editable field; `PromptId::AppField(i)` indexes this. The
 /// first [`APP_FIELDS`] are the app, the rest its debugger.
-pub(crate) const FIELDS: [Field; 19] = [
+pub(crate) const FIELDS: [Field; 20] = [
     Field::Name,
     Field::Dir,
     Field::Kind,
@@ -69,6 +70,7 @@ pub(crate) const FIELDS: [Field; 19] = [
     Field::EnvPolicy,
     Field::Venv,
     Field::VenvActivate,
+    Field::NativeDebug,
     Field::Debug,
     Field::DebugPre,
     Field::DebugKind,
@@ -76,7 +78,7 @@ pub(crate) const FIELDS: [Field; 19] = [
 ];
 
 /// Where the debugger group of [`FIELDS`] starts.
-pub(crate) const APP_FIELDS: usize = 15;
+pub(crate) const APP_FIELDS: usize = 16;
 
 impl Field {
     pub(crate) fn label(self) -> &'static str {
@@ -100,6 +102,7 @@ impl Field {
             Field::EnvPolicy => "env policy",
             Field::Venv => "venv",
             Field::VenvActivate => "venv activate",
+            Field::NativeDebug => "native debug",
         }
     }
 
@@ -131,6 +134,7 @@ impl Field {
                 other => other.to_string(),
             },
             Field::VenvActivate => a.venv_activate.to_string(),
+            Field::NativeDebug => a.native_debug.to_string(),
         }
     }
 
@@ -182,6 +186,7 @@ impl Field {
             }
             Field::Venv => a.venv = v.parse().unwrap_or_default(),
             Field::VenvActivate => a.venv_activate = matches!(v, "true" | "yes" | "1" | "on"),
+            Field::NativeDebug => a.native_debug = v.parse()?,
         }
         Ok(())
     }
@@ -204,6 +209,9 @@ impl Field {
             }
             Field::VenvActivate => {
                 "true: run through the venv's bin/activate; false: only when it has no pyvenv.cfg"
+            }
+            Field::NativeDebug => {
+                "auto | on | off: lldb on the Python process beside debugpy, for a Rust extension (auto: when one is found)"
             }
             _ => "",
         }
@@ -351,6 +359,14 @@ impl ProjectView {
                 });
                 return KeyOutcome::Consumed;
             }
+            // auto → on → off → auto.
+            Field::NativeDebug => {
+                self.update_app(|a| {
+                    a.native_debug = a.native_debug.next();
+                    Ok(())
+                });
+                return KeyOutcome::Consumed;
+            }
             _ => {}
         }
         let Some(app) = self.ws.borrow().app().cloned() else {
@@ -374,7 +390,7 @@ const FIELD_ROWS: &[Key] = &[
     k(
         "Enter, e",
         "edit",
-        "edit the field (on / off and role flip)",
+        "edit the field (on / off and role flip, native debug cycles)",
     ),
     k("Space", "on/off", "turn the app on or off"),
     k(

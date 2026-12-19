@@ -426,6 +426,191 @@ fn list_json_gives_each_apps_sync_command_or_null() {
     assert!(app("mixed-mono", Some("locust"))["sync"].is_null(), "{v}");
 }
 
+/// 7.4.0: an app's *native debug* setting (`app set --native-debug
+/// auto|on|off`, stored, a usage error for anything else) and what it
+/// finds: `list --json` and `app set --json` give `native_debug` and
+/// `native` (the pyo3 crate a maturin editable install in the app's
+/// venv points at, or null), `app set` prints one line for it. Read
+/// only: nothing is written into the project.
+#[test]
+fn native_debug_is_stored_and_list_json_names_the_rust_extension() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap().join("acme");
+    let put = |rel: &str, text: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    for app in ["api", "worker"] {
+        put(
+            &format!("{app}/pyproject.toml"),
+            &format!(
+                "[project]\nname = \"{app}\"\nversion = \"0.1.0\"\n\n[tool.issei]\nrun = [\"python\", \"serve.py\"]\n"
+            ),
+        );
+        put(&format!("{app}/serve.py"), "print('hi')\n");
+        put(&format!("{app}/.venv/pyvenv.cfg"), "home = /usr/bin\n");
+        put(&format!("{app}/.venv/bin/python"), "");
+        put(
+            &format!("{app}/.venv/lib/python3.12/site-packages/idna-3.7.dist-info/RECORD"),
+            "idna/__init__.py,,\n",
+        );
+    }
+    // A sibling crate outside the apps' folders, installed into api's
+    // venv by `maturin develop`.
+    let krate = work.path().canonicalize().unwrap().join("nativedemo");
+    std::fs::create_dir_all(&krate).unwrap();
+    std::fs::write(
+        krate.join("Cargo.toml"),
+        "[package]\nname = \"nativedemo\"\n\n[dependencies]\npyo3 = \"0.22\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        krate.join("pyproject.toml"),
+        "[build-system]\nbuild-backend = \"maturin\"\n",
+    )
+    .unwrap();
+    let sp = "api/.venv/lib/python3.12/site-packages";
+    put(
+        &format!("{sp}/nativedemo-0.1.0.dist-info/direct_url.json"),
+        &format!(
+            "{{\"url\": \"file://{}\", \"dir_info\": {{\"editable\": true}}}}",
+            krate.display()
+        ),
+    );
+    put(
+        &format!("{sp}/nativedemo-0.1.0.dist-info/RECORD"),
+        "nativedemo/nativedemo.cpython-312-darwin.so,sha256=x,3\n",
+    );
+    put(
+        &format!("{sp}/nativedemo/nativedemo.cpython-312-darwin.so"),
+        "so!",
+    );
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei().arg("add").arg(&root).assert().success();
+    let before = std::process::Command::new("find")
+        .arg(&root)
+        .output()
+        .unwrap()
+        .stdout;
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let app = |v: &serde_json::Value, id: &str| {
+        v[0]["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap_or_else(|| panic!("{id}: {v}"))
+            .clone()
+    };
+    let module = root.join(format!("{sp}/nativedemo/nativedemo.cpython-312-darwin.so"));
+    assert_eq!(app(&v, "api")["native_debug"], "auto");
+    assert_eq!(
+        app(&v, "api")["native"],
+        json!({"crates": [krate], "modules": [module],
+               "symbols": "unknown", "by": "venv"})
+    );
+    assert_eq!(app(&v, "worker")["native_debug"], "auto");
+    assert!(app(&v, "worker")["native"].is_null(), "{v}");
+
+    // The printed line.
+    let text = |args: &[&str]| {
+        String::from_utf8_lossy(&issei().args(args).assert().success().get_output().stdout)
+            .to_string()
+    };
+    let out = text(&["app", "set", "acme", "api"]);
+    assert!(
+        out.lines().any(|l| l
+            == format!(
+                "acme/api: native debug auto: pyo3 crate at {}, symbols: unknown",
+                krate.display()
+            )),
+        "{out}"
+    );
+    let out = text(&["app", "set", "acme", "worker"]);
+    assert!(
+        out.lines()
+            .any(|l| l == "acme/worker: native debug auto: no Rust extension found"),
+        "{out}"
+    );
+
+    // Stored: off, then on, round trip through the store.
+    let off = json_of(
+        &issei()
+            .args([
+                "app",
+                "set",
+                "acme",
+                "api",
+                "--native-debug",
+                "off",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(off["native_debug"], "off");
+    assert!(off["native"].is_null(), "{off}");
+    assert!(
+        text(&["app", "set", "acme", "api"])
+            .lines()
+            .any(|l| l == "acme/api: native debug off")
+    );
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    assert_eq!(app(&v, "api")["native_debug"], "off");
+    assert!(app(&v, "api")["native"].is_null());
+    let on = json_of(
+        &issei()
+            .args([
+                "app",
+                "set",
+                "acme",
+                "worker",
+                "--native-debug",
+                "on",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(on["native_debug"], "on");
+    assert_eq!(
+        on["native"],
+        json!({"crates": [], "modules": [], "symbols": "unknown", "by": "setting"})
+    );
+    assert!(
+        text(&["app", "set", "acme", "worker"]).lines().any(|l| l
+            == "acme/worker: native debug on: no Rust extension found (a native debugger still attaches)")
+    );
+    issei()
+        .args(["app", "set", "acme", "api", "--native-debug", "auto"])
+        .assert()
+        .success();
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    assert_eq!(app(&v, "api")["native"]["by"], "venv");
+    // Anything else: a usage error, nothing stored.
+    let bad = issei()
+        .args(["app", "set", "acme", "api", "--native-debug", "lldb"])
+        .assert()
+        .failure();
+    assert_eq!(bad.get_output().status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.get_output().stderr)
+            .contains("--native-debug lldb: auto, on or off")
+    );
+    let after = std::process::Command::new("find")
+        .arg(&root)
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(before, after, "nothing written into the project");
+}
+
 /// 7.1.0: `list --json` gives each project's root Makefile and its
 /// targets (`make`: `{file, cwd, targets: [{name, desc, phony}]}`, read
 /// statically, never by running make), or null when the root has none.
@@ -1256,7 +1441,8 @@ fn launch_env_policy_merges_the_project_s_own_env_file() {
                            "env_policy_effective": "issei-wins",
                            "venv": "auto", "venv_activate": false,
                            "run": [env!("CARGO_BIN_EXE_issei"), "fake", "listen", "{port}"],
-                           "debug": []})
+                           "debug": [],
+                           "native_debug": "auto", "native": null})
     );
     let v = json_of(&issei().args(["list", "--json"]).assert().success());
     assert_eq!(v[0]["apps"][0]["env_policy"], "issei-wins", "{v}");

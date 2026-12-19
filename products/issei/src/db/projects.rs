@@ -60,13 +60,20 @@ fn app_from_row(r: &Row<'_>) -> rusqlite::Result<App> {
             .unwrap_or_default(),
         venv_activate: r.get::<_, i64>("venv_activate")? != 0,
         debug_from: r.get("debug_from")?,
+        // NULL (or anything this issei does not know) = auto.
+        native_debug: r
+            .get::<_, Option<String>>("native_debug")?
+            .as_deref()
+            .unwrap_or("")
+            .parse()
+            .unwrap_or_default(),
     })
 }
 
 const APP_COLS: &str =
     "id, app_id, name, dir, kind, role, enabled, sample, env_target, port_key, default_port,
     run_json, test_json, debug_json, debug_pre_json, debug_kind, debug_program, required_json,
-    env_policy, venv, venv_activate, debug_from";
+    env_policy, venv, venv_activate, debug_from, native_debug";
 
 impl Db {
     /// A slug for `root` that no stored project uses: the directory name,
@@ -137,7 +144,7 @@ impl Db {
             "UPDATE apps SET name=?2, dir=?3, kind=?4, role=?5, enabled=?6, sample=?7, env_target=?8,
              port_key=?9, default_port=?10, run_json=?11, test_json=?12, debug_json=?13,
              debug_pre_json=?14, debug_kind=?15, debug_program=?16, required_json=?17,
-             env_policy=?18, venv=?19, venv_activate=?20, debug_from=?21
+             env_policy=?18, venv=?19, venv_activate=?20, debug_from=?21, native_debug=?22
              WHERE id = ?1",
             params![
                 id,
@@ -161,6 +168,7 @@ impl Db {
                 venv_text(&a.venv),
                 a.venv_activate as i64,
                 a.debug_from,
+                native_text(a.native_debug),
             ],
         )?;
         Ok(())
@@ -350,8 +358,9 @@ fn insert_app(
     conn.execute(
         "INSERT INTO apps (project_id, app_id, name, dir, kind, role, enabled, sample, env_target,
             port_key, default_port, run_json, test_json, debug_json, debug_pre_json, debug_kind,
-            debug_program, required_json, position, env_policy, venv, venv_activate, debug_from)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            debug_program, required_json, position, env_policy, venv, venv_activate, debug_from,
+            native_debug)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             project_id,
             a.app_id,
@@ -376,11 +385,17 @@ fn insert_app(
             venv_text(&a.venv),
             a.venv_activate as i64,
             a.debug_from,
+            native_text(a.native_debug),
         ],
     )
     .with_context(|| format!("insert app {}", a.app_id))?;
     a.id = Some(conn.last_insert_rowid());
     Ok(())
+}
+
+/// The native debug setting's column: NULL for the default (`auto`).
+fn native_text(n: crate::model::NativeDebug) -> Option<&'static str> {
+    (n != crate::model::NativeDebug::Auto).then(|| n.as_str())
 }
 
 /// The venv setting's column: NULL for the default.

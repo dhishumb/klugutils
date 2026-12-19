@@ -451,6 +451,58 @@ impl Acme {
         acme
     }
 
+    /// The fixture with a Rust extension (7.4.0): a pyo3 crate folder
+    /// inside the project (`nativedemo/`: a `Cargo.toml` naming pyo3, a
+    /// `pyproject.toml` building with maturin), installed editable into
+    /// api's venv as `maturin develop` leaves it (a dist-info with
+    /// `direct_url.json` pointing at the crate and a `RECORD` naming the
+    /// built module, a module of a few bytes); worker stays plain.
+    /// Onboarded.
+    pub fn with_native(h: &Home) -> Acme {
+        let acme = Acme::files_only(h, Behaves::Serves, Behaves::Serves);
+        let krate = acme.root.join("nativedemo");
+        h.s.write(
+            "home/work/acme/nativedemo/Cargo.toml",
+            "[package]\nname = \"nativedemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [lib]\nname = \"nativedemo\"\ncrate-type = [\"cdylib\"]\n\n\
+             [dependencies]\npyo3 = { version = \"0.22\", features = [\"extension-module\"] }\n",
+        );
+        h.s.write(
+            "home/work/acme/nativedemo/pyproject.toml",
+            "[build-system]\nrequires = [\"maturin>=1.5,<2.0\"]\nbuild-backend = \"maturin\"\n\n\
+             [project]\nname = \"nativedemo\"\nrequires-python = \">=3.12\"\n",
+        );
+        h.s.write(
+            "home/work/acme/nativedemo/src/lib.rs",
+            "// the pyo3 module (never built here)\n",
+        );
+        let sp = "home/work/acme/api/.venv/lib/python3.12/site-packages";
+        h.s.write(
+            &format!("{sp}/nativedemo-0.1.0.dist-info/direct_url.json"),
+            &format!(
+                "{{\"url\": \"file://{}\", \"dir_info\": {{\"editable\": true}}}}",
+                krate.display()
+            ),
+        );
+        h.s.write(
+            &format!("{sp}/nativedemo-0.1.0.dist-info/RECORD"),
+            "nativedemo/__init__.py,sha256=abc,10\n\
+             nativedemo/nativedemo.cpython-312-darwin.so,sha256=def,8\n\
+             nativedemo-0.1.0.dist-info/RECORD,,\n",
+        );
+        h.s.write(&format!("{sp}/nativedemo/__init__.py"), "");
+        h.s.write(
+            &format!("{sp}/nativedemo/nativedemo.cpython-312-darwin.so"),
+            "not elf",
+        );
+        h.s.write(
+            "home/work/acme/worker/.venv/lib/python3.12/site-packages/idna-3.7.dist-info/RECORD",
+            "idna/__init__.py,sha256=x,1\n",
+        );
+        acme.onboard(h);
+        acme
+    }
+
     /// `issei onboard` it, as the user does: its gitops folder, its
     /// `.env` for the secrets, no GitHub.
     #[track_caller]

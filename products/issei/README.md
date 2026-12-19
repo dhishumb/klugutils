@@ -214,6 +214,7 @@ issei app set payments api --env-policy issei-wins   # that app's policy from no
 issei app set payments api --venv ../.venv           # the Python venv its commands run in (off | auto = look for one)
 issei app set payments api --run 'python server.py' --debug ''   # its run command; an empty debug = derive one from run
 issei app set payments worker --role service        # it keeps running (a task: runs to its end, waited for in a profile)
+issei app set payments api --native-debug off      # no lldb beside debugpy for its Rust extension (auto: when one is found; on: always)
 issei app fold --all --dry-run                   # launch.json twins of an app (the same program) a store from before 6.0.0 has; without --dry-run: folded, a copy kept first
 issei app fold payments --from debug-api --into api   # fold one by hand (app ids): its debug setup to api, its profiles rewritten
 issei launch widget-api --env xq1 --mode debug   # a gitops project's real env name (issei list --json: envs)
@@ -268,7 +269,14 @@ not there) is not in it. `debug_ready` comes once a debugged app's debugger is l
 (`app`, `adapter`, `port`, `pid`, `root`, `cwd`, `launch_json`, `config`
 = the launch.json entry to pick; 6.0.0: `entry`, the file the program
 starts from, when issei can find it: its script, or its module's file,
-`src/` layouts included); `profile list --json` marks the
+`src/` layouts included; 7.4.0: `native`, only for a debugpy app with a
+Rust extension, `{python_pid, crates, modules, symbols, by}`: the pid of
+the Python interpreter itself (not `pid`, which leads the group and is
+`uv` under `uv run`; null when it was not found), the pyo3 crate
+folders, the built modules, `yes` / `no` / `unknown` debug symbols and
+`venv` / `app` / `setting` for what found it); `list --json` gives
+each app its `native_debug` (`auto` / `on` / `off`) and `native` (the
+same without `python_pid`, or null), as `app set --json` does; `profile list --json` marks the
 profiles issei made with `"default": true`, and its `env` is the env's
 real name (6.0.0: `xq1`, not `dev`). `list --json` gives each project
 its `envs` (6.0.0): the env names a launch takes, in the order the TUI
@@ -368,7 +376,10 @@ on a project row for one already stored) first shows a new project's
 **apps**: the detected apps, and under them, in a group headed
 `found in .vscode/launch.json` (or the file they came from: an app
 folder's `.vscode/launch.json`, a `*.code-workspace` at the root), the
-project's own VS Code debug configs. Each one issei can run (`python` /
+project's own VS Code debug configs. A Rust extension crate (pyo3 /
+maturin) in a folder of the project is not offered as an app: it is
+built into another app's venv (`maturin develop`), and a note names it;
+give it `[project.scripts]` or `[tool.issei]` to make it one. Each one issei can run (`python` /
 `debugpy`, `node` / `pwa-node`, `lldb` / `codelldb` with a program or a
 `cargo` build) shows its command and is checked, unless a detected app
 already sits in its folder; Space ticks it, `v` makes it a service or a
@@ -697,6 +708,34 @@ require("dap.ext.vscode").load_launchjs(nil, {
   lldb = { "rust" },
 })
 ```
+
+**Python with a Rust extension** (7.4.0). A Python app that loads a
+pyo3 / maturin extension can be debugged on both sides at once:
+debugpy for the Python, lldb attached to the same Python process for
+the Rust. Issei finds the extension from the files alone, nothing
+built or run: in the app's venv, a package installed from a crate
+folder (`maturin develop`, `uv pip install -e`, `uv sync` of a
+workspace member: its `direct_url.json` names the folder) or a `.pth`
+pointing into one; else the app's folder or the project root being the
+crate. A crate is a folder whose `Cargo.toml` has `pyo3` in its
+dependencies, or whose `pyproject.toml` builds with `build-backend =
+"maturin"`. For such an app a debug run's `launch.json` keeps its
+debugpy entry and adds `issei: <app> native (<env>)` (lldb, `attach`
+to the Python pid, `sourceLanguages: rust`; the editor's process
+picker until the pid is known, then the file is written again with
+it) and the compound `issei: <app> python + rust (<env>)` that starts
+both; `issei: all` includes it. The `debug_ready` event carries the
+same as `native` (above). `issei app set <slug> <app>` prints what it
+found (`native debug auto: pyo3 crate at …, symbols: yes`), and says
+when the extension was built without debug symbols (a release build:
+run `maturin develop` without `--release`, or set `[profile.release]
+debug = true`). The app's *native debug* setting (`issei app set …
+--native-debug auto|on|off`, the projects page's `native debug` field,
+`[tool.issei] native_debug` in its pyproject): `auto` when one is
+found, `on` always (an lldb entry even with nothing found), `off`
+never. Not done: issei does not build the extension, check that the
+built module is the one the venv imports, or attach lldb itself (your
+editor or Kludge does, from the entry).
 
 **VS Code.** Once a debugged app's debugger listens, issei has the
 configuration VS Code attaches with, with absolute paths so it works

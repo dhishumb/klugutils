@@ -275,6 +275,14 @@ pub fn detect(root: &Path, path: &Path) -> anyhow::Result<Option<(App, Vec<Strin
     {
         app.venv_activate = true;
     }
+    // `native_debug = "auto" | "on" | "off"` (7.4.0).
+    if let Some(n) = tool
+        .and_then(|t| t.get("native_debug"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+    {
+        app.native_debug = n;
+    }
 
     if !dir.join("uv.lock").exists() {
         notes.push(format!(

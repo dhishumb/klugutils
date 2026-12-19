@@ -202,6 +202,61 @@ pub struct App {
     /// not a second app). `None` = its own debug command.
     #[serde(default)]
     pub debug_from: Option<String>,
+    /// Whether a debug launch also offers a native debugger (lldb) on
+    /// the Python process, for a Rust extension it loads (pyo3 /
+    /// maturin): `auto` when one is found (`launch::native`), `on`
+    /// always, `off` never (7.4.0).
+    #[serde(default)]
+    pub native_debug: NativeDebug,
+}
+
+/// The app's *native debug* setting (see [`App::native_debug`]). Text
+/// form `auto` / `on` / `off`; stored NULL for `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeDebug {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl NativeDebug {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeDebug::Auto => "auto",
+            NativeDebug::On => "on",
+            NativeDebug::Off => "off",
+        }
+    }
+
+    /// The next one in `auto → on → off → auto` (the projects page's
+    /// Enter).
+    pub fn next(self) -> Self {
+        match self {
+            NativeDebug::Auto => NativeDebug::On,
+            NativeDebug::On => NativeDebug::Off,
+            NativeDebug::Off => NativeDebug::Auto,
+        }
+    }
+}
+
+impl fmt::Display for NativeDebug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NativeDebug {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "" | "auto" => Ok(NativeDebug::Auto),
+            "on" => Ok(NativeDebug::On),
+            "off" => Ok(NativeDebug::Off),
+            other => Err(format!("{other}: auto, on or off")),
+        }
+    }
 }
 
 /// How an app's Python venv is chosen: by looking (the default: `.venv`,
@@ -274,6 +329,7 @@ impl App {
             venv: VenvSetting::Auto,
             venv_activate: false,
             debug_from: None,
+            native_debug: NativeDebug::Auto,
         }
     }
 }

@@ -291,6 +291,7 @@ impl RunArea {
             crate::debug::launch_json::write(
                 &plan,
                 &HashMap::new(),
+                &HashMap::new(),
                 ws.db.root(),
                 cfg.rust_launch_fallback,
             )

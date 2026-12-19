@@ -103,6 +103,10 @@ pub enum RunEvent {
         /// The file the program starts in, when known (6.0.0): what an
         /// editor opens first.
         entry: Option<PathBuf>,
+        /// A debugpy app that loads a Rust extension (7.4.0): the
+        /// extension and the Python interpreter's pid, for a native
+        /// debugger (lldb) to attach to beside debugpy.
+        native: Option<super::native::DebugNative>,
     },
     /// The debugger did not listen within the ready timeout, or the app
     /// exited first; a `Failed` with the same reason (and the teardown)
@@ -190,8 +194,9 @@ enum Internal {
     Ready(String),
     Timeout(String),
     Exited(String, Option<i32>, Option<i32>),
-    /// The app's debugger listens.
-    DebugReady(String),
+    /// The app's debugger listens; the Python interpreter's pid, when
+    /// the app has a Rust extension and it was found.
+    DebugReady(String, Option<u32>),
     /// The app's debugger did not listen; why.
     DebugTimeout(String, String),
     /// A task of an ordered run looks long-running (its port listens,
@@ -233,6 +238,10 @@ struct Running {
     /// The roots whose launch.json holds this run's entries.
     launch_json: HashSet<PathBuf>,
     launch_json_sent: bool,
+    /// The Python interpreter's pid of each debugpy app with a Rust
+    /// extension, once its debugger listens: `debug_ready`'s
+    /// `native.python_pid` and the lldb entry's `pid`.
+    native_pids: HashMap<String, u32>,
     /// Cleared at teardown: the probes of this run stop.
     live: Arc<AtomicBool>,
 }
@@ -344,13 +353,22 @@ fn handle(
             });
             Some(("readiness timeout".into(), vec![app_id]))
         }
-        Internal::DebugReady(app_id) => {
+        Internal::DebugReady(app_id, python_pid) => {
             if !r.debug_pending.contains(&app_id) || r.proc_exited(&app_id) {
                 return None;
             }
             r.debug_pending.remove(&app_id);
+            if let Some(p) = python_pid {
+                r.native_pids.insert(app_id.clone(), p);
+            }
             let a = r.app(&app_id).cloned();
             if let Some(a) = &a {
+                // The lldb entry's pid is known only now: launch.json
+                // once more, before the event that names it (so a
+                // reader of the file on `debug_ready` sees the pid).
+                if a.native.is_some() {
+                    write_launch_json(r, emit);
+                }
                 emit(debug_ready(r, a));
             }
             check_all_ready(r, emit);
@@ -533,6 +551,10 @@ fn debug_ready(r: &Running, a: &AppLaunch) -> RunEvent {
             .then(|| a.root.join(".vscode/launch.json")),
         config: crate::debug::launch_json::config_name(&a.app_id, r.plan.env_name()),
         entry: a.entry.clone(),
+        native: a.native.clone().map(|native| super::native::DebugNative {
+            python_pid: r.native_pids.get(&a.app_id).copied(),
+            native,
+        }),
     }
 }
 
@@ -646,6 +668,7 @@ async fn start(
         promoted: HashSet::new(),
         launch_json: HashSet::new(),
         launch_json_sent: false,
+        native_pids: HashMap::new(),
         live: Arc::new(AtomicBool::new(true)),
     };
 
@@ -939,6 +962,7 @@ fn spawn_one(
             }
             (DebugKind::Debugpy, Some(port)) => {
                 let interval = interval.max(Duration::from_millis(200));
+                let native = a.native.is_some();
                 tokio::spawn(async move {
                     let start = tokio::time::Instant::now();
                     loop {
@@ -947,7 +971,15 @@ fn spawn_one(
                         }
                         match ports::debugpy_listening(port, pid).await {
                             Ok(true) => {
-                                let _ = tx.send(Internal::DebugReady(id));
+                                // `pid` leads the group: `uv`, or a
+                                // shell until its exec; lldb wants the
+                                // interpreter itself.
+                                let python = if native {
+                                    super::native::find_python_pid(pid).await
+                                } else {
+                                    None
+                                };
+                                let _ = tx.send(Internal::DebugReady(id, python));
                                 return;
                             }
                             Ok(false) => {}
@@ -977,7 +1009,7 @@ fn spawn_one(
                         if ports::inspector_answers(port, interval.max(Duration::from_millis(200)))
                             .await
                         {
-                            let _ = tx.send(Internal::DebugReady(id));
+                            let _ = tx.send(Internal::DebugReady(id, None));
                             return;
                         }
                         if start.elapsed() >= ready_timeout {
@@ -1006,10 +1038,24 @@ fn after_spawn(r: &mut Running, ids: &[String], emit: &(dyn Fn(RunEvent) + Sync)
     if debugged.is_empty() {
         return;
     }
+    write_launch_json(r, emit);
+    for a in debugged {
+        if a.adapter() == Some(DebugKind::Lldb) && r.debug_pending.remove(&a.app_id) {
+            emit(debug_ready(r, &a));
+        }
+    }
+    check_all_ready(r, emit);
+}
+
+/// Write the run's launch.json entries with the pids known so far (the
+/// groups', and the Python interpreters' of apps with a Rust
+/// extension); `launch_json` the first time.
+fn write_launch_json(r: &mut Running, emit: &(dyn Fn(RunEvent) + Sync)) {
     let pids: HashMap<String, u32> = r.procs.iter().map(|(k, v)| (k.clone(), v.pid)).collect();
     match crate::debug::launch_json::write(
         &r.plan,
         &pids,
+        &r.native_pids,
         &r.store_root,
         r.cfg.rust_launch_fallback,
     ) {
@@ -1030,12 +1076,6 @@ fn after_spawn(r: &mut Running, ids: &[String], emit: &(dyn Fn(RunEvent) + Sync)
             line: format!("launch.json: {e}"),
         }),
     }
-    for a in debugged {
-        if a.adapter() == Some(DebugKind::Lldb) && r.debug_pending.remove(&a.app_id) {
-            emit(debug_ready(r, &a));
-        }
-    }
-    check_all_ready(r, emit);
 }
 
 async fn run_pre(

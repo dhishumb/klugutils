@@ -263,7 +263,7 @@ fn a_v15_store_folds_its_twins_once_on_its_first_open() {
     {
         let db = Db::open(&w.home).unwrap();
         db.conn()
-            .execute_batch("ALTER TABLE apps DROP COLUMN debug_from; PRAGMA user_version = 15;")
+            .execute_batch("ALTER TABLE apps DROP COLUMN native_debug; ALTER TABLE apps DROP COLUMN debug_from; PRAGMA user_version = 15;")
             .unwrap();
     }
     let db = Db::open(&w.home).unwrap();

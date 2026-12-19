@@ -105,6 +105,13 @@ pub fn scan(root: &Path, cfg: &Config) -> anyhow::Result<Draft> {
         }
     }
     for p in &markers.pyproject {
+        if let Some(dir) = extension_crate(&root, p) {
+            draft.notes.push(format!(
+                "{}: a Rust extension (pyo3 / maturin) built into an app's venv, not an app of its own",
+                rel(&root, &dir).display()
+            ));
+            continue;
+        }
         match python::detect(&root, p) {
             Ok(Some((app, notes))) => {
                 draft.apps.push(app);
@@ -173,6 +180,31 @@ fn walk(dir: &Path, depth: usize, m: &mut Markers) {
 }
 
 /// `path` relative to `root`, `.` for the root itself.
+/// 7.4.0: the folder of `pyproject`, when it is a Rust extension crate
+/// (pyo3 / maturin, `launch::native::crate_of`) below the project's root
+/// that names nothing to run (no `[project.scripts]`, no `[tool.issei]`):
+/// it is built into another app's venv (`maturin develop`), not started.
+/// Before, it became a task app with no venv of its own, and the launch
+/// refused the whole project in pre-flight (seen in the Kludge check's
+/// real run: `nativedemo: python app: no venv found`). A crate at the
+/// root stays an app (the project may be the crate).
+fn extension_crate(root: &Path, pyproject: &Path) -> Option<PathBuf> {
+    let dir = pyproject.parent()?;
+    if dir == root {
+        return None;
+    }
+    crate::launch::native::crate_of(dir)?;
+    let text = std::fs::read_to_string(pyproject).ok()?;
+    let doc = text.parse::<toml::Table>().ok()?;
+    let scripts = doc
+        .get("project")
+        .and_then(|p| p.get("scripts"))
+        .and_then(toml::Value::as_table)
+        .is_some_and(|s| !s.is_empty());
+    let issei = doc.get("tool").and_then(|t| t.get("issei")).is_some();
+    (!scripts && !issei).then(|| dir.to_path_buf())
+}
+
 pub fn rel(root: &Path, path: &Path) -> PathBuf {
     match path.strip_prefix(root) {
         Ok(r) if r.as_os_str().is_empty() => PathBuf::from("."),
@@ -861,5 +893,68 @@ mod tests {
         std::fs::write(tmp.path().join("node_modules/x/package.json"), "{}").unwrap();
         let d = scan(tmp.path(), &Config::default()).unwrap();
         assert!(d.apps.is_empty());
+    }
+
+    /// 7.4.0, from the Kludge check's real run: a pyo3 / maturin crate in
+    /// a folder of the project (built into `api`'s venv by `maturin
+    /// develop`) is not an app - it had no venv, and the launch refused
+    /// the whole project. One note names it. With `[project.scripts]` or
+    /// `[tool.issei]`, or at the project's root, it is still an app.
+    #[test]
+    fn a_rust_extension_crate_in_a_folder_is_not_an_app() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let write = |p: &str, s: &str| {
+            let p = r.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        write(
+            "api/pyproject.toml",
+            "[project]\nname = \"api\"\ndependencies = [\"fastapi\"]\n",
+        );
+        write("api/api/main.py", "app = FastAPI()\n");
+        const PY: &str = "[build-system]\nrequires = [\"maturin>=1,<2\"]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"nativedemo\"\n";
+        write("nativedemo/pyproject.toml", PY);
+        write(
+            "nativedemo/Cargo.toml",
+            "[package]\nname = \"nativedemo\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\npyo3 = \"0.22\"\n",
+        );
+        let d = scan(r, &Config::default()).unwrap();
+        let ids: Vec<&str> = d.apps.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, ["api"], "{:?}", d.notes);
+        assert!(
+            d.notes.iter().any(|n| n
+                == "nativedemo: a Rust extension (pyo3 / maturin) built into an app's venv, not an app of its own"),
+            "{:?}",
+            d.notes
+        );
+        // Something to run: an app again.
+        write(
+            "nativedemo/pyproject.toml",
+            &format!("{PY}\n[project.scripts]\nnd = \"nativedemo:main\"\n"),
+        );
+        let d = scan(r, &Config::default()).unwrap();
+        assert!(d.apps.iter().any(|a| a.app_id == "nativedemo"));
+        write(
+            "nativedemo/pyproject.toml",
+            &format!("{PY}\n[tool.issei]\n"),
+        );
+        let d = scan(r, &Config::default()).unwrap();
+        assert!(d.apps.iter().any(|a| a.app_id == "nativedemo"));
+        // The crate at the root: the project may be the crate.
+        let t2 = tempfile::tempdir().unwrap();
+        std::fs::write(t2.path().join("pyproject.toml"), PY).unwrap();
+        std::fs::write(
+            t2.path().join("Cargo.toml"),
+            "[package]\nname = \"nativedemo\"\n\n[dependencies]\npyo3 = \"0.22\"\n",
+        )
+        .unwrap();
+        let d = scan(t2.path(), &Config::default()).unwrap();
+        assert!(
+            d.apps.iter().any(|a| a.app_id == "nativedemo"),
+            "{:?}",
+            d.notes
+        );
     }
 }

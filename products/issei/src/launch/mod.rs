@@ -12,6 +12,8 @@
 //! - [`venv`]: the Python venv an app's commands run in.
 //! - [`shellenv`]: the user's login shell's environment, the base every
 //!   app's own values go over.
+//! - [`native`]: whether a Python app loads a Rust extension (pyo3 /
+//!   maturin), for a native debugger beside debugpy; the Python pid.
 //! - [`debugcmd`]: the plan-time rewrites of an app's commands (`uv
 //!   run --no-sync`, debugpy's flags, a debug command derived from a
 //!   Python run command, `--debug-wait`).
@@ -19,6 +21,7 @@
 pub mod child;
 pub mod debugcmd;
 pub mod envwrite;
+pub mod native;
 pub mod orchestrator;
 pub mod plan;
 pub mod ports;

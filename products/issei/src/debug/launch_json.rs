@@ -6,6 +6,13 @@
 //! The file is merged, JSONC-tolerant (comments and trailing commas in
 //! the existing file are accepted; comments are not preserved).
 //! nvim-dap reads the same file through `dap.ext.vscode.load_launchjs`.
+//!
+//! A debugpy app with a Rust extension (7.4.0, `launch::native`) keeps
+//! its debugpy entry and gets an lldb `attach` entry for its Python
+//! process, `issei: <app> native (<env>)` (`pid` the editor's process
+//! picker until the Python pid is known at `debug_ready`, when the file
+//! is written again), and a compound `issei: <app> python + rust
+//! (<env>)` starting both.
 
 use std::{
     collections::HashMap,
@@ -31,16 +38,36 @@ pub fn config_name(app_id: &str, env: impl std::fmt::Display) -> String {
     format!("{PREFIX}{app_id} ({env})")
 }
 
+/// The name of a debugpy app's native (lldb) entry: `issei: <app>
+/// native (<env>)`.
+pub fn native_config_name(app_id: &str, env: impl std::fmt::Display) -> String {
+    format!("{PREFIX}{app_id} native ({env})")
+}
+
+/// The name of the compound starting a debugpy app's two debuggers:
+/// `issei: <app> python + rust (<env>)`.
+pub fn native_compound_name(app_id: &str, env: impl std::fmt::Display) -> String {
+    format!("{PREFIX}{app_id} python + rust ({env})")
+}
+
 /// Whether a configuration or compound name is issei's.
 pub(crate) fn ours(name: &str) -> bool {
     name.starts_with(PREFIX) || name.starts_with(OLD_PREFIX)
 }
 
-/// The configurations and compound for `plan` (apps that run in debug
-/// mode with a debug kind only).
-pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallback: bool) -> Value {
+/// The configurations and compounds for `plan` (apps that run in debug
+/// mode with a debug kind only). `pids`: each app's process group (an
+/// lldb app's pid); `native_pids`: the Python interpreter of a debugpy
+/// app with a Rust extension, once known.
+pub fn render(
+    plan: &LaunchPlan,
+    pids: &HashMap<String, u32>,
+    native_pids: &HashMap<String, u32>,
+    rust_launch_fallback: bool,
+) -> Value {
     let mut configs = Vec::new();
     let mut names = Vec::new();
+    let mut compounds = Vec::new();
     for a in &plan.apps {
         if a.mode != crate::model::Mode::Debug {
             continue;
@@ -115,15 +142,39 @@ pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallba
             }
             DebugKind::None => continue,
         };
-        names.push(n);
+        names.push(n.clone());
         configs.push(cfg);
+        // The Python process's Rust side: lldb attaches to the
+        // interpreter (the editor asks for the pid until it is known).
+        if a.debug_kind == DebugKind::Debugpy && a.native.is_some() {
+            let native = native_config_name(&a.app_id, plan.env_name());
+            let pid = native_pids
+                .get(&a.app_id)
+                .map(|p| json!(p))
+                .unwrap_or_else(|| json!("${command:pickProcess}"));
+            configs.push(json!({
+                "type": "lldb",
+                "request": "attach",
+                "name": native,
+                "pid": pid,
+                "sourceLanguages": ["rust"],
+            }));
+            compounds.push(json!({
+                "name": native_compound_name(&a.app_id, plan.env_name()),
+                "configurations": [n, native],
+            }));
+            names.push(native);
+        }
     }
     let mut out = json!({ "version": "0.2.0", "configurations": configs });
     if names.len() > 1 {
-        out["compounds"] = json!([{
+        compounds.push(json!({
             "name": format!("{PREFIX}all ({})", plan.env_name()),
             "configurations": names,
-        }]);
+        }));
+    }
+    if !compounds.is_empty() {
+        out["compounds"] = Value::Array(compounds);
     }
     out
 }
@@ -172,6 +223,7 @@ pub fn merge_into(existing: Option<&str>, generated: &Value) -> Result<String, S
 pub fn write(
     plan: &LaunchPlan,
     pids: &HashMap<String, u32>,
+    native_pids: &HashMap<String, u32>,
     store_root: &Path,
     rust_launch_fallback: bool,
 ) -> anyhow::Result<PathBuf> {
@@ -198,7 +250,7 @@ pub fn write(
             ordered: plan.ordered,
             db_env: plan.db_env.clone(),
         };
-        let generated = render(&sub, pids, rust_launch_fallback);
+        let generated = render(&sub, pids, native_pids, rust_launch_fallback);
         let dir = root.join(".vscode");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("launch.json");
@@ -356,6 +408,7 @@ mod tests {
             debug_wait: false,
             secret_keys: Vec::new(),
             entry: None,
+            native: None,
         }
     }
 
@@ -380,7 +433,7 @@ mod tests {
     #[test]
     fn renders_three_kinds_and_a_compound() {
         let pids: HashMap<String, u32> = [("gw".to_string(), 4242u32)].into_iter().collect();
-        let v = render(&plan(), &pids, false);
+        let v = render(&plan(), &pids, &HashMap::new(), false);
         let configs = v["configurations"].as_array().unwrap();
         assert_eq!(configs.len(), 3, "the None-kind app is skipped");
         assert_eq!(configs[0]["type"], "node");
@@ -395,7 +448,7 @@ mod tests {
         assert_eq!(compound["name"], "issei: all (local)");
         assert_eq!(compound["configurations"].as_array().unwrap().len(), 3);
         // Fallback adds a launch config carrying env.
-        let v = render(&plan(), &pids, true);
+        let v = render(&plan(), &pids, &HashMap::new(), true);
         let configs = v["configurations"].as_array().unwrap();
         assert_eq!(configs.len(), 4);
         assert!(
@@ -408,7 +461,7 @@ mod tests {
         let mut xq1 = plan();
         xq1.env = EnvName::Dev;
         xq1.db_env = Some("xq1".into());
-        let v = render(&xq1, &pids, false);
+        let v = render(&xq1, &pids, &HashMap::new(), false);
         assert_eq!(v["configurations"][1]["name"], "issei: worker (xq1)");
         assert_eq!(v["compounds"][0]["name"], "issei: all (xq1)");
     }
@@ -429,7 +482,7 @@ mod tests {
         // Both issei's old `pr: ` entries and its `issei: ` ones are
         // replaced; a name that merely starts with `pr` is not ours.
         let pids = HashMap::new();
-        let generated = render(&plan(), &pids, false);
+        let generated = render(&plan(), &pids, &HashMap::new(), false);
         let merged = merge_into(Some(existing), &generated).unwrap();
         let v: Value = serde_json::from_str(&merged).unwrap();
         let names: Vec<&str> = v["configurations"]
@@ -471,6 +524,133 @@ mod tests {
         );
     }
 
+    /// A debugpy app with a Rust extension.
+    fn native_plan() -> LaunchPlan {
+        let mut api = app("api", "api", DebugKind::Debugpy, Some(5678));
+        api.native = Some(crate::launch::native::Native {
+            crates: vec![PathBuf::from("/repo/nativedemo")],
+            modules: vec![],
+            symbols: crate::launch::native::Symbols::Yes,
+            by: crate::launch::native::NativeBy::Venv,
+        });
+        LaunchPlan {
+            apps: vec![api, app("worker", "worker", DebugKind::Debugpy, Some(5679))],
+            ..plan()
+        }
+    }
+
+    #[test]
+    fn a_debugpy_app_with_a_rust_extension_gets_an_lldb_entry_and_a_compound() {
+        let none = HashMap::new();
+        let v = render(&native_plan(), &none, &none, false);
+        let configs = v["configurations"].as_array().unwrap();
+        let names: Vec<&str> = configs
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "issei: api (local)",
+                "issei: api native (local)",
+                "issei: worker (local)"
+            ]
+        );
+        // The debugpy entry exactly as without one.
+        let plain = render(&plan(), &none, &none, false);
+        assert_eq!(configs[0]["type"], "debugpy");
+        assert_eq!(
+            configs[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+            plain["configurations"][1]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+        // Before the Python pid is known, the editor asks for one.
+        assert_eq!(
+            configs[1],
+            json!({"type": "lldb", "request": "attach", "name": "issei: api native (local)",
+                   "pid": "${command:pickProcess}", "sourceLanguages": ["rust"]})
+        );
+        let compounds = v["compounds"].as_array().unwrap();
+        assert_eq!(
+            compounds[0],
+            json!({"name": "issei: api python + rust (local)",
+                   "configurations": ["issei: api (local)", "issei: api native (local)"]})
+        );
+        // `all` is everything this run debugs, the native entry too.
+        assert_eq!(compounds[1]["name"], "issei: all (local)");
+        assert_eq!(
+            compounds[1]["configurations"],
+            json!([
+                "issei: api (local)",
+                "issei: api native (local)",
+                "issei: worker (local)"
+            ])
+        );
+        // Once known, the pid (the Python interpreter's, not the group's).
+        let groups: HashMap<String, u32> = [("api".to_string(), 100u32)].into_iter().collect();
+        let py: HashMap<String, u32> = [("api".to_string(), 101u32)].into_iter().collect();
+        let v = render(&native_plan(), &groups, &py, false);
+        assert_eq!(v["configurations"][1]["pid"], 101);
+        // Without one: no native entry, no per-app compound.
+        let v = render(&plan(), &groups, &py, false);
+        assert!(!v.to_string().contains("native"), "{v}");
+    }
+
+    #[test]
+    fn merge_keeps_the_team_s_own_entries_beside_the_native_ones() {
+        let existing = r#"{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "Attach to Rust", "type": "lldb", "request": "attach", "pid": "${command:pickProcess}" },
+    { "name": "issei: api native (local)", "type": "lldb", "request": "attach", "pid": 1 }
+  ],
+  "compounds": [ { "name": "Ours", "configurations": ["Attach to Rust"] },
+                 { "name": "issei: api python + rust (local)", "configurations": [] } ]
+}"#;
+        let py: HashMap<String, u32> = [("api".to_string(), 4242u32)].into_iter().collect();
+        let generated = render(&native_plan(), &HashMap::new(), &py, false);
+        let v: Value =
+            serde_json::from_str(&merge_into(Some(existing), &generated).unwrap()).unwrap();
+        let names: Vec<&str> = v["configurations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Attach to Rust",
+                "issei: api (local)",
+                "issei: api native (local)",
+                "issei: worker (local)"
+            ]
+        );
+        assert_eq!(v["configurations"][2]["pid"], 4242);
+        let compounds: Vec<&str> = v["compounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            compounds,
+            [
+                "Ours",
+                "issei: api python + rust (local)",
+                "issei: all (local)"
+            ]
+        );
+        // `issei debug attach-config` reads the store's copy: the native
+        // entry is not an app of its own.
+        let targets = crate::debug::attach::targets_from_copy(&generated, Path::new("/repo"));
+        let apps: Vec<&str> = targets.iter().map(|t| t.app_id.as_str()).collect();
+        assert_eq!(apps, ["api", "worker"]);
+    }
+
     #[test]
     fn write_merges_in_place_and_copies_to_store() {
         let repo = tempfile::tempdir().unwrap();
@@ -482,13 +662,13 @@ mod tests {
             a.root = repo.path().to_path_buf();
         }
         let pids = HashMap::new();
-        let path = write(&p, &pids, store.path(), false).unwrap();
+        let path = write(&p, &pids, &pids, store.path(), false).unwrap();
         assert_eq!(path, repo.path().join(".vscode/launch.json"));
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["configurations"].as_array().unwrap().len(), 3);
         assert!(store.path().join("launch/p.json").exists());
         // Second write replaces, not duplicates.
-        write(&p, &pids, store.path(), false).unwrap();
+        write(&p, &pids, &pids, store.path(), false).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["configurations"].as_array().unwrap().len(), 3);
         // A mixed run: only the debugged apps get entries.
@@ -497,7 +677,7 @@ mod tests {
                 a.mode = Mode::Run;
             }
         }
-        write(&p, &pids, store.path(), false).unwrap();
+        write(&p, &pids, &pids, store.path(), false).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let names: Vec<&str> = v["configurations"]
             .as_array()

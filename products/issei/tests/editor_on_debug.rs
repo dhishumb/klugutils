@@ -102,6 +102,7 @@ fn launch(slug: &str, id: &str, root: &Path, kind: DebugKind, port: u16) -> AppL
         debug_wait: false,
         secret_keys: Vec::new(),
         entry: None,
+        native: None,
     }
 }
 
@@ -171,6 +172,7 @@ fn ready(r: &mut Rig, a: &AppLaunch, pid: u32) {
         launch_json: None,
         config: format!("issei: {} (local)", a.app_id),
         entry: None,
+        native: None,
     }));
 }
 

@@ -128,6 +128,10 @@ pub fn targets_from_copy(copy: &Value, root: &Path) -> Vec<Target> {
                 ),
             ),
             "node" => (DebugKind::Node, port(c.get("port")), 0, folder(s("cwd"))),
+            // 7.4.0: a debugpy app's native entry (`issei: <app> native
+            // (<env>)`, no program) is that app's second debugger, not
+            // an app of its own.
+            "lldb" if app_id.ends_with(" native") && c.get("program").is_none() => continue,
             "lldb" => (
                 DebugKind::Lldb,
                 None,

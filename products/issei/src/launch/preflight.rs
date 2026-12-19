@@ -269,6 +269,7 @@ mod tests {
             debug_wait: false,
             secret_keys: Vec::new(),
             entry: None,
+            native: None,
         }
     }
 

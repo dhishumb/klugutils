@@ -300,13 +300,18 @@ impl RunState {
                 pid,
                 root,
                 cwd,
+                native,
                 ..
             } => {
-                self.push_log(
-                    app_id,
-                    tracing::Level::INFO,
-                    debug_line(*adapter, *port, *pid),
-                );
+                let mut said = debug_line(*adapter, *port, *pid);
+                // 7.4.0: the Python pid lldb attaches to.
+                if let Some(n) = native {
+                    match n.python_pid {
+                        Some(p) => said.push_str(&format!(", rust: python pid {p}")),
+                        None => said.push_str(", rust: python pid not found"),
+                    }
+                }
+                self.push_log(app_id, tracing::Level::INFO, said);
                 let mut line = None;
                 if let Some(a) = self.app_mut(app_id) {
                     a.debug_at = Some((root.clone(), cwd.clone()));

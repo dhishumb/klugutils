@@ -94,6 +94,11 @@ pub struct AppLaunch {
     /// its command names one that is there: `debug_ready`'s `entry`, what
     /// Kludge opens first (6.0.0).
     pub entry: Option<PathBuf>,
+    /// In debug mode under debugpy, the Rust extension the program
+    /// loads (7.4.0, [`super::native`], under the app's *native debug*
+    /// setting): its `debug_ready` names it with the Python pid, and
+    /// launch.json gets an lldb entry for that pid. `None` otherwise.
+    pub native: Option<super::native::Native>,
 }
 
 impl AppLaunch {
@@ -780,6 +785,19 @@ fn build_app(
         })
         .flatten();
 
+    // A debugpy app that loads a Rust extension (or whose setting is
+    // `on`): read once here, from the files only.
+    let native = (mode == Mode::Debug && debug_kind == DebugKind::Debugpy)
+        .then(|| {
+            super::native::with_setting(
+                app.native_debug,
+                venv.as_ref().map(|v| v.path.as_path()),
+                &app_dir,
+                &project.root,
+            )
+        })
+        .flatten();
+
     let ready = match (role, port) {
         (AppRole::Service, Some(p)) => ReadyCheck::Tcp(p),
         (AppRole::Service, None) => ReadyCheck::Tcp(0),
@@ -849,6 +867,7 @@ fn build_app(
         debug_wait: debug_wait && matches!(debug_kind, DebugKind::Debugpy | DebugKind::Node),
         secret_keys,
         entry,
+        native,
     })
 }
 

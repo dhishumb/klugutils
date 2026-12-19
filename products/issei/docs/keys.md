@@ -109,7 +109,7 @@ The same rows as `?` in the TUI and `issei keys`. The status bar shows the keys 
 
 | Keys | |
 |---|---|
-| `Enter, e` | edit the field (on / off and role flip) |
+| `Enter, e` | edit the field (on / off and role flip, native debug cycles) |
 | `Space` | turn the app on or off |
 | `r` | re-sync the app's keys from its sample file |
 | `h, Left, Esc` | back to the project's page |

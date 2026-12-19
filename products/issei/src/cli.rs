@@ -2174,6 +2174,12 @@ pub enum AppCmd {
         /// pyvenv.cfg (the default).
         #[arg(long, value_name = "on|off")]
         venv_activate: Option<String>,
+        /// A debug launch of a Python app that loads a Rust extension
+        /// (pyo3 / maturin): `auto` (the default) offers a native
+        /// debugger (lldb) on its Python process when one is found in
+        /// its venv or folders, `on` always, `off` never.
+        #[arg(long, value_name = "auto|on|off")]
+        native_debug: Option<String>,
         /// The run command, one shell-style line (`'python server.py
         /// --port {port}'`; quotes group, no shell runs it).
         #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
@@ -2183,7 +2189,7 @@ pub enum AppCmd {
         /// from a Python run command.
         #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
         debug: Option<String>,
-        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate","run","debug"}`
+        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate","run","debug","native_debug","native"}`
         /// (the role: `issei list --json`).
         #[arg(long)]
         json: bool,
@@ -2287,6 +2293,7 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
             env_policy,
             venv,
             venv_activate,
+            native_debug,
             run,
             debug,
             json,
@@ -2302,6 +2309,14 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 Some("on" | "true" | "yes" | "1") => Some(true),
                 Some("off" | "false" | "no" | "0") => Some(false),
                 Some(v) => cli_out::usage(&format!("--venv-activate {v}: on or off")),
+            };
+            let native_debug = match native_debug.as_deref().map(str::trim) {
+                None => None,
+                Some(v @ ("auto" | "on" | "off")) => Some(
+                    v.parse::<crate::model::NativeDebug>()
+                        .expect("one of the three"),
+                ),
+                Some(v) => cli_out::usage(&format!("--native-debug {v}: auto, on or off")),
             };
             let role = match role.as_deref().map(str::trim) {
                 None => None,
@@ -2345,6 +2360,10 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 a.venv_activate = on;
                 changed = true;
             }
+            if let Some(n) = native_debug {
+                a.native_debug = n;
+                changed = true;
+            }
             if let Some(r) = run {
                 a.run = r;
                 changed = true;
@@ -2362,6 +2381,7 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
             }
             let cfg = Config::load(&db)?;
             let effective = a.env_policy.unwrap_or_else(|| cfg.env_policy_value());
+            let native = crate::launch::native::of_app(&a, &project.root);
             if json {
                 print_json(&serde_json::json!({
                     "project": slug,
@@ -2372,6 +2392,8 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                     "venv_activate": a.venv_activate,
                     "run": a.run,
                     "debug": a.debug,
+                    "native_debug": a.native_debug.as_str(),
+                    "native": cli_out::native_json(native.as_ref()),
                 }));
             } else {
                 println!("{slug}/{app}: role {}", a.role);
@@ -2395,6 +2417,13 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                     );
                 } else {
                     println!("{slug}/{app}: debug {}", shell_join(&a.debug));
+                }
+                for l in crate::launch::native::lines(
+                    &format!("{slug}/{app}"),
+                    a.native_debug,
+                    native.as_ref(),
+                ) {
+                    println!("{l}");
                 }
             }
             Ok(())

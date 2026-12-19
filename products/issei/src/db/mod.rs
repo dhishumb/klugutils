@@ -39,7 +39,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 16;
+pub const SCHEMA_VERSION: i32 = 17;
 
 /// The schema whose migration folds a store's twin apps (`crate::fold`).
 const FOLD_SCHEMA: i32 = 16;
@@ -385,6 +385,12 @@ CREATE TABLE project_key_marks (
     // (`crate::fold`, it reads each project's launch configs).
     r#"
 ALTER TABLE apps ADD COLUMN debug_from TEXT;
+"#,
+    // v17: the app's *native debug* setting (`auto` / `on` / `off`;
+    // NULL = auto): a debug launch of a Python app that loads a Rust
+    // extension also offers lldb on the Python process.
+    r#"
+ALTER TABLE apps ADD COLUMN native_debug TEXT;
 "#,
 ];
 
@@ -939,6 +945,9 @@ pub(crate) mod tests {
     /// What v16 added, dropped (winding a store back to v15).
     pub(crate) const UNDO_V16: &str = "ALTER TABLE apps DROP COLUMN debug_from;";
 
+    /// What v17 added, dropped (winding a store back to v16).
+    pub(crate) const UNDO_V17: &str = "ALTER TABLE apps DROP COLUMN native_debug;";
+
     #[test]
     fn now_is_rfc3339_utc_to_the_second() {
         let n = now();
@@ -1164,7 +1173,7 @@ pub(crate) mod tests {
             .execute_batch(&format!(
                 "ALTER TABLE apps DROP COLUMN env_policy; ALTER TABLE apps DROP COLUMN venv;
                  ALTER TABLE apps DROP COLUMN venv_activate;
-                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V16} {UNDO_V15} {UNDO_V12} PRAGMA user_version = 8;"
+                 ALTER TABLE profiles DROP COLUMN is_default; {UNDO_V17} {UNDO_V16} {UNDO_V15} {UNDO_V12} PRAGMA user_version = 8;"
             ))
             .unwrap();
         let want = table_counts(db.conn()).unwrap();
