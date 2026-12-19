@@ -143,6 +143,9 @@ impl<T: Tabular> TableView<T> {
     pub fn show(&mut self, ui: &mut Ui, id_salt: &str) {
         self.toolbar(ui);
         ui.separator();
+        // A new sort starts at the top (a followed table sits at the bottom).
+        let resorted = self.query.sort.is_some()
+            && (self.built_query.as_ref()).is_some_and(|q| q.sort != self.query.sort);
         self.rebuild(false);
 
         let details_h = if self.selected.is_some() {
@@ -164,6 +167,9 @@ impl<T: Tabular> TableView<T> {
                 .max_scroll_height(avail)
                 .min_scrolled_height(avail.min(200.0))
                 .stick_to_bottom(self.follow && self.query.sort.is_none());
+            if resorted {
+                tb = tb.vertical_scroll_offset(0.0);
+            }
             for (i, _) in cols.iter().enumerate() {
                 let col = if i + 1 == cols.len() {
                     Column::remainder().clip(true)

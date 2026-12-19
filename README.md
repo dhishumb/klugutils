@@ -438,6 +438,9 @@ cargo check -p earwig-core --features pcap,proxy
 RUSTDOCFLAGS="-D warnings" cargo doc -p earwig-core -p earwig-ui --no-deps
 ```
 
+Screenshot tour: `cargo test -p earwig --test ui_tour -- --nocapture` drives the real window headlessly
+(fixed data, clicks and typing checked) and writes PNGs of every screen to `target/ui-tour/`.
+
 Tests use no network and no privileges. The proxy is tested end to end
 in-process against local TLS servers with their own test CA; every CA a
 test creates lives in a temporary directory that is removed. Capture is tested by writing pcap

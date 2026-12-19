@@ -218,3 +218,6 @@ pub fn run(open: Option<String>) -> i32 {
         }
     }
 }
+
+#[doc(hidden)]
+pub mod tour;
