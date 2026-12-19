@@ -473,7 +473,7 @@ pub const KEYS: &[Binding] = &[
     ),
     row(
         &["Shift+Enter"],
-        "a Run row: debug it",
+        "a Run row: debug it (python + rust for an app with a Rust extension)",
         Place::In(topic::ISSEI),
     ),
     // 3.52.0: Enter runs a make target in the panel; this, in Ply.

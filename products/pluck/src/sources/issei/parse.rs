@@ -298,6 +298,65 @@ pub struct App {
     /// knows none (or is older). Pluck runs it in a Ply tab.
     #[serde(default)]
     pub sync: Option<Sync>,
+    /// Issei 7.4.0: its *native debug* setting, `auto`, `on` or `off`;
+    /// None before.
+    #[serde(default)]
+    pub native_debug: Option<String>,
+    /// Issei 7.4.0: the Rust (pyo3 / maturin) extension its Python loads,
+    /// debugged with it (lldb-dap on the same process); None for a plain
+    /// app, an older Issei, or a value of another shape (read loosely, so
+    /// it never loses the listing).
+    #[serde(default, deserialize_with = "loose_native")]
+    pub native: Option<Native>,
+}
+
+/// `list --json`'s `native` of an app (Issei 7.4.0): the crates and
+/// modules found, whether their symbols are there (`yes` / `no` /
+/// `unknown`), and what decided it (`venv` / `app` / `setting`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Native {
+    #[serde(default)]
+    pub crates: Vec<String>,
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub symbols: String,
+    #[serde(default)]
+    pub by: String,
+}
+
+impl Native {
+    /// `pyo3 crate shop_core (symbols yes, by venv)`, for the detail.
+    pub fn words(&self) -> String {
+        let what = match (self.crates.as_slice(), self.modules.as_slice()) {
+            ([], []) => "a Rust extension".to_string(),
+            ([], m) => format!("module {}", m.join(", ")),
+            (c, _) => format!(
+                "crate{} {}",
+                if c.len() == 1 { "" } else { "s" },
+                c.join(", ")
+            ),
+        };
+        let mut why = Vec::new();
+        if !self.symbols.is_empty() {
+            why.push(format!("symbols {}", self.symbols));
+        }
+        if !self.by.is_empty() {
+            why.push(format!("by {}", self.by));
+        }
+        if why.is_empty() {
+            what
+        } else {
+            format!("{what} ({})", why.join(", "))
+        }
+    }
+}
+
+/// `native` as an object, else None (null, absent, another shape).
+pub fn loose_native<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Native>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.filter(Value::is_object)
+        .and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// `list --json`'s `sync` of an app (Issei 6.1.0): `argv` run in `cwd`;
@@ -444,7 +503,17 @@ impl App {
                 project.slug, self.id
             ));
         }
+        // Issei 7.4.0: a Python app with a Rust extension.
+        if let Some(n) = &self.native {
+            t.push_str(&format!("rust        {}\n", n.words()));
+        }
         t
+    }
+
+    /// Issei 7.4.0: its Python loads a Rust extension that a debug
+    /// attaches to as well (`native` non-null).
+    pub fn is_native(&self) -> bool {
+        self.native.is_some()
     }
 }
 

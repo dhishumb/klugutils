@@ -119,6 +119,7 @@ pub mod debug;
 pub mod editor;
 pub mod inply;
 pub mod launch;
+pub mod native;
 pub mod parse;
 pub mod restore;
 pub mod token;
@@ -898,6 +899,23 @@ pub struct IsseiSource {
     pub(crate) kludge: Option<(PathBuf, Arc<dyn Runner>)>,
     kludge_version: Arc<Mutex<debug::Known>>,
     kludge_asking: Arc<AtomicBool>,
+    /// 3.56.0: `kludge debug --native-check --json`, asked once per run
+    /// (`native::IsseiSource::ask_native`), and how long it may take.
+    native_check: Arc<Mutex<native::Answer>>,
+    native_asking: Arc<AtomicBool>,
+    pub(crate) native_timeout: Duration,
+    /// When the check (and the editor) was last asked: a not-ready answer
+    /// is asked again when the source opens, at most once per
+    /// `native::REASK_EVERY` (3.56.0).
+    native_asked_at: Option<Instant>,
+    /// Issei's editor and whether its CodeLLDB is there, asked once per
+    /// run when a native app is listed and the route may be the editor's
+    /// (`native::IsseiSource::ask_native`).
+    native_editor: Arc<Mutex<Option<native::EditorAnswer>>>,
+    native_editor_asking: Arc<AtomicBool>,
+    /// Where the editors' extension folders are looked for (`$HOME`;
+    /// tests set a scratch folder).
+    pub(crate) native_home: Option<PathBuf>,
     /// Config `debug_apps`: the apps debugged, by Run row key.
     debug_sel: BTreeMap<String, Vec<String>>,
     /// Config `debug_editor` (3.47.0): `auto`, `kludge` or `editor`
@@ -1759,6 +1777,13 @@ impl IsseiSource {
             kludge: None,
             kludge_version: Arc::new(Mutex::new(None)),
             kludge_asking: Arc::new(AtomicBool::new(false)),
+            native_check: Arc::new(Mutex::new(None)),
+            native_asking: Arc::new(AtomicBool::new(false)),
+            native_timeout: native::CHECK_TIMEOUT,
+            native_asked_at: None,
+            native_editor: Arc::new(Mutex::new(None)),
+            native_editor_asking: Arc::new(AtomicBool::new(false)),
+            native_home: std::env::var_os("HOME").map(PathBuf::from),
             debug_sel: BTreeMap::new(),
             debug_editor: "auto".into(),
             chooser: None,
@@ -2600,7 +2625,8 @@ impl IsseiSource {
                 ..
             } => self.env.hint(slug, &parse::part(env, app), key),
             item @ (Item::RunProject { .. } | Item::RunProfile { .. }) => {
-                self.launch_hint(item, &node.hint)
+                // 3.56.0: `· debug python + rust` for a native app.
+                self.native_hint(n, self.launch_hint(item, &node.hint))
             }
             Item::Setting { key, .. } => self
                 .setting_errors
@@ -2746,6 +2772,25 @@ impl IsseiSource {
         if self.nodes[n].item == Item::Stories {
             let mine = self.mine_rows(n, None);
             self.before_help(&mut rows, mine);
+        }
+        // 3.56.0: what the Rust side of a native app still needs, one dim
+        // line under its Run row, and at the end of its debug chooser.
+        if self.nodes[n].item == Item::Run {
+            let mut i = 0;
+            while i < rows.len() {
+                if let Row::Node { id, dim: false, .. } = &rows[i]
+                    && let Some(line) = self.native_line(*id as usize)
+                {
+                    rows.insert(i + 1, Self::info(&line, INFO_ID));
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+        if let Item::DebugApps { row } = self.nodes[n].item
+            && let Some(line) = self.native_line(row)
+        {
+            rows.push(Self::info(&line, INFO_ID));
         }
         // The sessions a Ply before 2.7.0 lists: typed into, as before.
         if matches!(self.nodes[n].item, Item::Sessions { .. })
@@ -5594,6 +5639,9 @@ impl Source for IsseiSource {
         self.ply_probe.age(FRESH);
         // Shown again at Stories: your Jira issues are fetched again.
         self.mine.want = true;
+        // 3.56.0: a Rust side not ready is asked again (an install made
+        // since clears the line without a restart).
+        self.native_reask(Instant::now());
     }
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
@@ -5601,6 +5649,8 @@ impl Source for IsseiSource {
         self.ask_version(wake);
         // Kludge's version, once per run (Shift+Enter's gate, 3.25.0).
         self.ask_kludge(wake);
+        // 3.56.0: what the Rust side of a native app needs, once per run.
+        self.ask_native(wake);
         self.ply_probe.ask(self.ply.clone(), TOOL.log, wake);
         self.poll_ply(wake);
         let mut n = 0;

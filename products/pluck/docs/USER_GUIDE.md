@@ -2314,6 +2314,57 @@ Issei. No split, no `--keep`: the tab closes when Kludge exits.
 - **A profile named like a project** has its own tab (`debug - shop
   (profile)`) and, in Kludge 8.19.1, its own set (`profile-shop`).
 
+**Python and Rust together** (3.56.0, unreleased; needs Kludge 8.21.0
+and Issei 7.4.0). Some Python apps load a Rust extension built with
+pyo3 / maturin. Issei finds it (in the app's venv, or because the app
+folder is the crate) or you turn it on with `issei app set <project>
+<app> --native-debug on`. A Debug from Pluck then debugs both sides:
+debugpy for the Python and lldb-dap attached to the same Python
+process for the Rust. Kludge does the attaching in its one tab; Pluck
+only says what will happen:
+
+- **The Run row** ends with `· debug python + rust` (for example `1 app
+  · env policy replace · debug python + rust`) when one of its debugged
+  apps is such an app.
+- **The chooser** tags that app `debug python + rust` instead of
+  `debug`. Set it to `run` with `Space` and the row loses the words.
+- **One dim line under the row** (and at the end of the chooser) says
+  what the Rust side still needs, in Kludge's words. Pluck asks `kludge
+  debug --native-check --json` once per Pluck run, on a thread, 10 s at
+  most. That call only reads; it installs nothing and attaches to
+  nothing. Examples:
+  - `rust debugging: lldb-dap will be installed on first debug (brew
+    install lldb)`. The debug still works, and the first one installs
+    lldb-dap.
+  - ``rust debugging is off: run `sudo DevToolsSecurity -enable` once
+    (macOS asks before a debugger may attach)``.
+
+  When the Rust side is ready there is no line. When the check fails or
+  Kludge is missing there is no line either, and nothing else changes.
+  A line that is not "ready" is asked again when you open Projects (at
+  most every 30 s), so after you install lldb-dap or enable developer
+  mode it goes away by itself.
+- **`Shift+Enter`'s footer** repeats the line after `starting in Ply…`.
+- **An older Kludge or Issei** leaves the row as it was. The footer on
+  `Shift+Enter` names the version needed: `debug - shop: starting in
+  Ply… · Kludge 8.21.0 debugs the Rust side too (this is 8.20.1)`, or
+  `… · the Rust side needs Issei 7.4.0 (this is 7.3.0)`. The Python
+  side is debugged as before.
+- **With `debug_editor` set to `editor`** (VS Code or another editor),
+  the row and the chooser stay as they were. Issei's launch.json holds
+  a compound configuration for such an app, and the attach details name
+  it: `Python and Rust together: run "issei: api python + rust (local)"
+  in VS Code`. When that editor is VS Code (or Cursor, VSCodium,
+  Windsurf), the dim line is about CodeLLDB instead of lldb-dap: ``rust
+  debugging in VS Code: install the CodeLLDB extension
+  (vadimcn.vscode-lldb), then start `issei: <app> python + rust` in Run
+  and Debug``, and none once the extension is installed. Another editor
+  gets no line.
+- **The two-pane route** (Kludge in a pane beside the app) attaches the
+  Rust side as well with Kludge 8.21.0.
+- **An app's detail** (Projects › the project › the app) has a `rust`
+  line: `rust        crate shop_core (symbols yes, by venv)`.
+
 **Where a Debug lands** (3.48.0). With Kludge or any terminal editor,
 everything is in the one Ply session `issei` (3.49.0, beside the Run
 tabs): one tab per thing you debug, named `debug - <project>` or
@@ -2931,7 +2982,7 @@ hotkeys (this table is generated from the help and checked by a test).
 | `Ctrl+g/k` | Running in Ply: go to its pane / stop it |
 | `Ctrl+t` | a Run row: test it |
 | `Ctrl+p` | a Run row: a one-off env policy for the next launch |
-| `Shift+Enter` | a Run row: debug it |
+| `Shift+Enter` | a Run row: debug it (python + rust for an app with a Rust extension) |
 | `Shift+Enter` | a make row: run it in a Ply tab (a terminal, for input) instead of the panel |
 | `Left/Right` | a Run row, nothing typed: its env |
 | `Space` | the debug chooser: debug or run the app |

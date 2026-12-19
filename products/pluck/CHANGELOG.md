@@ -2,6 +2,66 @@
 
 ## [Unreleased]
 
+## [3.56.0] — 2026-12-18
+
+Proposed as 3.56.0 (a feature). Needs Kludge 8.21.0 and Issei 7.4.0 for
+the new part; with older ones nothing changes.
+
+### Added
+
+- **Python and Rust together in a Debug.** A Python app that loads a
+  Rust extension (pyo3 / maturin; Issei 7.4.0 finds it, or `issei app set
+  <project> <app> --native-debug on`) is debugged on both sides through
+  Kludge 8.21.0: debugpy for the Python, lldb-dap on the same process for
+  the Rust. In Projects › Run:
+  - the row ends with `· debug python + rust`, and the debug chooser tags
+    the app `debug python + rust`;
+  - one dim line under the row says what the Rust side still needs, in
+    Kludge's words, for example `rust debugging: lldb-dap will be
+    installed on first debug (brew install lldb)` or ``rust debugging is
+    off: run `sudo DevToolsSecurity -enable` once …``. Nothing when it is
+    ready. Pluck asks `kludge debug --native-check --json` once per run,
+    on a thread, 10 s at most; it only reads and installs nothing. A
+    failed check or a missing Kludge gives no line and changes nothing
+    else;
+  - `Shift+Enter`'s footer repeats the line after `starting in Ply…`.
+- **An older Kludge or Issei** leaves the row as it was, and
+  `Shift+Enter`'s footer names the version needed: `… · Kludge 8.21.0
+  debugs the Rust side too (this is 8.20.1)` or `… · the Rust side needs
+  Issei 7.4.0 (this is 7.3.0)`.
+- **The VS Code route** is unchanged. For such an app the attach details
+  also name the compound Issei writes to launch.json: `Python and Rust
+  together: run "issei: api python + rust (local)" in VS Code`.
+- **An app's detail** has a `rust` line (`crate shop_core (symbols yes,
+  by venv)`).
+- **The two-pane route attaches the Rust side too.** With Kludge 8.21.0,
+  the `kludge debug --set` route (and its relaunch) passes `--native
+  <app>=<crate>` for each crate Issei names, so the row's `python + rust`
+  holds there as well; an older Kludge never gets the flag.
+- **The line follows the editor that will debug.** When VS Code (or
+  Cursor, VSCodium, Windsurf) is Issei's editor and the debug goes
+  through it (`debug_editor` not `kludge`), the line names CodeLLDB
+  instead of lldb-dap - ``rust debugging in VS Code: install the CodeLLDB
+  extension (vadimcn.vscode-lldb), then start `issei: <app> python +
+  rust` in Run and Debug`` - and says nothing once the extension's folder
+  is in the editor's extensions (one folder read; nothing is run).
+  Another editor gets no line.
+- **A line that is not `ready` is asked again** each time Projects is
+  opened, on the same thread and cap, at most once every 30 s: install
+  lldb-dap or enable developer mode, open Projects again, and the line
+  goes without restarting Pluck.
+
+### Tests
+
+- `native::tests` and `native_tests` (the parse, the row, the chooser,
+  the line for every state, the version gate, the footer, a real
+  stand-in `kludge` process on each exit code and a timeout), and two
+  scenarios (`scenarios::native`): the row and the line with the real
+  issei, and an older Kludge that keeps the row and is never asked.
+  The way and CodeLLDB line, the re-ask, and the `--native` argv on the
+  `--set` route and its relaunch (with and without a new enough Kludge)
+  each have a test.
+
 ## [3.55.1] — 2026-12-18
 
 ### Fixed

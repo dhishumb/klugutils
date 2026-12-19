@@ -2012,6 +2012,73 @@ each:
       `a_kept_kludge_in_the_users_session_is_reused_there`. Live:
       `live_front_session_on_a_headless_ply` (ignored; stand-in windows
       attached to a scratch plyd by a client the caller runs).
+
+    **Python + Rust** (3.56.0, unreleased; `issei/native.rs`, tests in
+    `issei/native_tests.rs` and `scenarios/native.rs`). Issei 7.4.0
+    gives a Python app with a pyo3 / maturin extension a non-null
+    `native` in `list --json` (`parse::App::native`, a `Native` of
+    crates, modules, symbols and `by`; `native_debug` the setting) and
+    in `debug_ready` (`debug::Ready::native`, a `ReadyNative` with
+    `python_pid`). Both are read loosely: absent, null or another shape
+    is None and never loses the listing or the event. Kludge 8.21.0's
+    `debug --project` attaches lldb-dap to that Python itself, so the
+    one-tab route sends nothing new. The two-pane `--set` route does:
+    `Job::kludge_native` (Kludge >= `KLUDGE_NATIVE`, read in
+    `debug_start`) makes `kludge_args` and `relaunch_args(.., native)`
+    append `native_args(ready)` - `--native <app>=<crate>` per crate of a
+    `Ready::native`, a bare `--native <app>` when Issei names none; an
+    older Kludge never gets the flag (it would refuse the whole `--set`).
+    - The way (`native::Way`, `native_way()`): `way(debug_editor,
+      Issei's editor)` - `Kludge` (config `kludge`, or Issei's editor
+      empty, unreadable or Kludge), `Vscode(name)` for a VS Code-family
+      editor (`code`, `code-insiders`, `codium` / `vscodium`, `cursor`,
+      `windsurf`), `Other`, `Unknown` until Issei's `settings get
+      editor-command` is read (one call on the check's thread,
+      `EditorAnswer { command, codelldb }`). On `Vscode` the line is
+      `vscode_line(name, codelldb)`: CodeLLDB (`vadimcn.vscode-lldb`)
+      named while no `vadimcn.vscode-lldb-*` folder is in that editor's
+      extensions (`codelldb_installed`, one `read_dir`, nothing run);
+      `Other` no line.
+    - Asked again (`native_reask`, from `on_open`): a check answer that
+      is not `ready` (or none), or a VS Code way with CodeLLDB missing,
+      is dropped and asked again on the same thread and cap, at most
+      once per `REASK_EVERY` (30 s); a ready one is kept for the run.
+    - `native::versions(kludge, issei)`: `KLUDGE_NATIVE` 8.21.0 and
+      `ISSEI_NATIVE` 7.4.0, worded like `one_tab_versions`.
+      `native_route()` is those plus config `debug_editor` not
+      `editor`.
+    - `native_apps(n)`: Run row `n`'s debugged (`debug_on`) debugpy
+      apps that are native. `native_hint` adds `· debug python + rust`
+      to the row's hint (after `launch_hint`); `native_tag` makes a
+      chooser row `debug python + rust` (`debug_tag`).
+    - `ask_native(wake)`, from `visit` beside `ask_kludge`: once per
+      run, only on the route and with a native app listed, `kludge
+      debug --native-check --json` on a thread (`native::ask` through
+      `cli::answer`: stdout whatever the exit; exit 0 or 1 is read,
+      anything else, a timeout (`CHECK_TIMEOUT` 10 s) or output that is
+      not the JSON is `Some(None)`, no line). Stored in
+      `native_check: Arc<Mutex<native::Answer>>`.
+    - `native::line(check)`: None when ready; `will-install` always
+      reads `… will be installed on first debug (<install>)`; else
+      Kludge's `line`. `level_rows` puts it as a dim info row under the
+      Run row (the Run level) and last in the chooser (`native_line`).
+    - `debug_start`'s footer: `starting(…) · <native_footer>`, which is
+      the line on the route, or `native::versions`' reason when the row
+      has a native app and Kludge or Issei is older (the row unchanged).
+    - The editor route: `EditorJob::env` (the launch's env) and
+      `editor::native_line` add `Python and Rust together: run "issei:
+      <app> python + rust (<env>)" in <editor>` to the attach detail of
+      a ready native app. Issei writes that compound to launch.json;
+      Pluck still picks no configuration name itself.
+    - Tests: `native::tests` (versions, every state's line, a real
+      stand-in process on exit 0 / 1 / 2 / 3 and a timeout), the
+      source over a fake Kludge (`native_tests`, with
+      `vs_code_as_isseis_editor_names_codelldb_not_lldb_dap`,
+      `the_way_follows_debug_editor_and_isseis_editor`,
+      `a_not_ready_answer_is_asked_again_when_the_source_opens`),
+      `debug::tests::a_native_app_gets_native_on_the_set_route_when_kludge_takes_it`,
+      and two scenarios
+      with the real issei behind a wrapper that reports 7.4.0.
 44. **Browser as a jump list, pull requests (3.28.0, `browser.rs`,
     `github.rs`).** The top's children are fixed indices (`TOP_PRS` 0,
     `TOP_MARKS` 1), not row positions: the jump rows before them vary.

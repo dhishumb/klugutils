@@ -8153,3 +8153,6 @@ fn no_sync_dependencies_group_without_issei_s_commands() {
         texts(&rows)
     );
 }
+
+#[path = "native_tests.rs"]
+mod native_tests;

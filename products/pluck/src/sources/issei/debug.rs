@@ -564,6 +564,11 @@ pub struct Job {
     /// Kludge is `KLUDGE_ENTRY` or later (3.48.0): `--entry` goes with
     /// `--app`, and a running set is told an app ended (`--ended`).
     pub kludge_new: bool,
+    /// Kludge is `native::KLUDGE_NATIVE` or later (3.56.0): an app whose
+    /// `debug_ready` has a `native` object gets `--native <app>[=<crate
+    /// dir>]` on the two-pane `--set` route too, so its Rust side is
+    /// attached there as on the one-tab route.
+    pub kludge_native: bool,
     /// Ply is `ply::TAB_TITLE` or later (3.48.0): a new debug tab is
     /// named `debug - <name>` (`--tab-title`), not `Tab N`.
     pub tab_named: bool,
@@ -771,6 +776,20 @@ pub struct Ready {
     /// Issei 6.0.0's optional `entry`: the absolute path of the file the
     /// debugged program starts in (Kludge 8.15.0 opens it, `--entry`).
     pub entry: Option<String>,
+    /// Issei 7.4.0's optional `native`: the app's Rust extension, debugged
+    /// with it (Kludge 8.21.0 attaches lldb-dap to `python_pid`). None: a
+    /// plain app, an older Issei, or a value of another shape.
+    pub native: Option<ReadyNative>,
+}
+
+/// `debug_ready.native` (Issei 7.4.0), the fields Pluck reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ReadyNative {
+    /// The Python process lldb-dap attaches to (null until Issei knows it).
+    #[serde(default)]
+    pub python_pid: Option<u32>,
+    #[serde(default)]
+    pub crates: Vec<String>,
 }
 
 impl Ready {
@@ -807,6 +826,32 @@ pub fn kludge_args(job: &Job, side: Side, ready: &[Ready]) -> Vec<String> {
         for r in ready {
             if let Some(e) = r.entry.as_ref().filter(|e| !e.trim().is_empty()) {
                 a.extend(["--entry".into(), format!("{}={e}", set_name(&r.app))]);
+            }
+        }
+    }
+    if job.kludge_native {
+        a.extend(native_args(ready));
+    }
+    a
+}
+
+/// `--native <app>` (no crate known) or one `--native <app>=<crate dir>`
+/// per crate, for each ready app whose `debug_ready` has a `native`
+/// object (Kludge 8.21.0's `--set` attaches lldb-dap beside debugpy for
+/// it). Only app names and folders.
+pub fn native_args(ready: &[Ready]) -> Vec<String> {
+    let mut a = Vec::new();
+    for r in ready {
+        let Some(n) = r.native.as_ref() else {
+            continue;
+        };
+        let app = set_name(&r.app);
+        let crates: Vec<&String> = n.crates.iter().filter(|c| !c.trim().is_empty()).collect();
+        if crates.is_empty() {
+            a.extend(["--native".into(), app]);
+        } else {
+            for c in crates {
+                a.extend(["--native".into(), format!("{app}={c}")]);
             }
         }
     }
@@ -940,7 +985,7 @@ pub fn ended_reason(reason: &str) -> String {
 /// 8.15.0): the set's running session attaches to the new run (its
 /// ports, its entry files). Only apps, folders, ports, adapters and
 /// files: never a value, never a reason.
-pub fn relaunch_args(name: &str, ready: &[Ready]) -> Vec<String> {
+pub fn relaunch_args(name: &str, ready: &[Ready], native: bool) -> Vec<String> {
     let mut a: Vec<String> = ["debug", "--set", &set_name(name), "--relaunch"]
         .iter()
         .map(|s| s.to_string())
@@ -952,6 +997,9 @@ pub fn relaunch_args(name: &str, ready: &[Ready]) -> Vec<String> {
         if let Some(e) = r.entry.as_ref().filter(|e| !e.trim().is_empty()) {
             a.extend(["--entry".into(), format!("{}={e}", set_name(&r.app))]);
         }
+    }
+    if native {
+        a.extend(native_args(ready));
     }
     a
 }
@@ -1731,6 +1779,10 @@ pub fn event(line: &str) -> Option<Event> {
         /// Issei 6.0.0's `debug_ready.entry`.
         #[serde(default)]
         entry: Option<String>,
+        /// Issei 7.4.0's `debug_ready.native`; read loosely, so a value
+        /// of another shape never loses the `debug_ready` itself.
+        #[serde(default)]
+        native: Option<serde_json::Value>,
         /// Issei 4.2.0's `fail.tail`; read loosely, so a `tail` of
         /// another shape never loses the `fail` itself.
         #[serde(default)]
@@ -1764,6 +1816,10 @@ pub fn event(line: &str) -> Option<Event> {
                     port,
                     adapter: r.adapter.unwrap_or_default(),
                     entry: r.entry.filter(|e| !e.trim().is_empty()),
+                    native: r
+                        .native
+                        .filter(serde_json::Value::is_object)
+                        .and_then(|v| serde_json::from_value(v).ok()),
                 }),
                 None => Event::NoPort(app),
             }
@@ -2241,7 +2297,7 @@ impl Tail<'_> {
         let ktitle = kludge_title(&self.job.name);
         let set = set_name(&self.job.name);
         let (code, got) = r.run_in(
-            &relaunch_args(&self.job.name, ready),
+            &relaunch_args(&self.job.name, ready, self.job.kludge_native),
             None,
             ENDED_TIMEOUT,
             None,
@@ -3330,13 +3386,13 @@ pub type Known = Option<Option<(u32, u32, u32)>>;
 pub const CHECKING: &str = "checking Issei's, Kludge's and Ply's versions; press Shift+Enter again";
 
 /// `x.y.z`.
-fn dotted(v: (u32, u32, u32)) -> String {
+pub(super) fn dotted(v: (u32, u32, u32)) -> String {
     format!("{}.{}.{}", v.0, v.1, v.2)
 }
 
 /// A version's words for what Shift+Enter says: `(this is 2.2.1)`, `(not
 /// installed)`.
-fn have(v: Option<(u32, u32, u32)>) -> String {
+pub(super) fn have(v: Option<(u32, u32, u32)>) -> String {
     match v {
         Some(v) => format!("this is {}", dotted(v)),
         None => "not installed".into(),
@@ -3378,6 +3434,11 @@ impl super::IsseiSource {
         self.kludge_version
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Kludge's version as asked (`ask_kludge`).
+    pub(super) fn kludge_known(&self) -> Known {
+        *self.lock_kv()
     }
 
     /// Shift+Enter's gate (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0): Ok, or
@@ -3560,7 +3621,9 @@ impl super::IsseiSource {
         Some(format!("{app}: {now}"))
     }
 
-    /// A chooser row's tag: `debug`, `run`, `run (no debugger)`.
+    /// A chooser row's tag: `debug`, `run`, `run (no debugger)`; 3.56.0:
+    /// `debug python + rust` for a native app on that route
+    /// (`native_tag`).
     pub(super) fn debug_tag(&self, n: usize) -> String {
         let Item::DebugApp { row, app, adapter } = &self.nodes[n].item else {
             return String::new();
@@ -3570,7 +3633,7 @@ impl super::IsseiSource {
         }
         let apps = self.debug_apps_of(*row);
         if self.debug_on(*row, &apps).contains(app) {
-            "debug".into()
+            self.native_tag(*row, app, adapter.as_deref())
         } else {
             "run".into()
         }
@@ -3658,6 +3721,8 @@ impl super::IsseiSource {
             return DebugGo::Wait;
         };
         let kludge_new = matches!(*self.lock_kv(), Some(Some(v)) if v >= KLUDGE_ENTRY);
+        let kludge_native =
+            matches!(*self.lock_kv(), Some(Some(v)) if v >= super::native::KLUDGE_NATIVE);
         let Some(launch) = self.launch_item(n, false) else {
             return DebugGo::Wait;
         };
@@ -3703,6 +3768,10 @@ impl super::IsseiSource {
                 (self.profile_name(name), a)
             }
             _ => return DebugGo::Wait,
+        };
+        let launch_env = match &launch {
+            Item::Launch { env, .. } | Item::Profile { env, .. } => env.clone(),
+            _ => String::new(),
         };
         if !twins.is_empty() {
             // Only the apps kept: `--mode debug` would start a twin too.
@@ -3802,6 +3871,7 @@ impl super::IsseiSource {
             events,
             by_hand,
             kludge_new,
+            kludge_native,
             tab_named: matches!(ply_v, Some(Some(v)) if v >= ply::TAB_TITLE),
             debugged: debugged_ids,
         };
@@ -3811,7 +3881,12 @@ impl super::IsseiSource {
         // 3.54.0: below Ply 3.29.0 the tab opens in session `issei` (a
         // window of its own), and the footer says why.
         let front = front_ok(ply_v);
-        self.status.push(starting(&title, &front));
+        // 3.56.0: a native app's Rust side: what it still needs, or the
+        // version the python + rust route needs.
+        self.status.push(match self.native_footer(n) {
+            Some(more) => format!("{} · {more}", starting(&title, &front)),
+            None => starting(&title, &front),
+        });
         let front = front.is_ok();
         let (tx, epoch, alive, quiet, wake) = (
             self.tx.clone(),
@@ -3855,6 +3930,7 @@ impl super::IsseiSource {
                             issei: issei_r.clone(),
                             single,
                             roots,
+                            env: launch_env,
                             open: std::sync::Arc::new(move |argv: &[String], root: &Path| {
                                 editor::spawn(argv, root, &path)
                             }),
@@ -4140,6 +4216,7 @@ mod tests {
             port: 5678,
             adapter: "debugpy".into(),
             entry: None,
+            native: None,
         };
         assert_eq!(r.spec(), "shop-api=/a:b/api:5678:debugpy");
     }
@@ -4170,6 +4247,7 @@ mod tests {
                 "cd /Users/me/src/demo-shop && /x/issei launch demo-shop --env local --mode debug"
                     .into(),
             kludge_new: false,
+            kludge_native: false,
             tab_named: false,
             debugged: vec!["api".into()],
         }
@@ -4308,6 +4386,7 @@ mod tests {
             port: 9229,
             adapter: "node".into(),
             entry: None,
+            native: None,
         };
         // 3.52.0, the user's "they should be panes": Kludge left of the
         // Issei pane the tab's `ply run` named, 65 %, in that tab.
@@ -5200,6 +5279,7 @@ mod tests {
         let j = Job {
             events,
             kludge_new: true,
+            kludge_native: false,
             ..job()
         };
         run_routed(
@@ -5250,6 +5330,7 @@ mod tests {
         assert!(!old.contains(&"--entry".to_string()), "{old:?}");
         let j = Job {
             kludge_new: true,
+            kludge_native: false,
             ..job()
         };
         let new = kludge_args(&j, Side::Beside(1), &[r, w]);
@@ -5269,6 +5350,58 @@ mod tests {
                 "shop-api=/r/api/src/server.py"
             ]
         );
+    }
+
+    /// 3.56.0: on the two-pane `--set` route an app with Issei 7.4's
+    /// `native` object gets `--native` (Kludge 8.21.0 attaches lldb-dap
+    /// beside debugpy for it, as `--project` does), one per crate or bare
+    /// when Issei names none; the relaunch the same; an older Kludge
+    /// never gets the flag (it would refuse the whole `--set`).
+    #[test]
+    fn a_native_app_gets_native_on_the_set_route_when_kludge_takes_it() {
+        let line = r#"{"type":"debug_ready","app":"shop/api","adapter":"debugpy","port":5678,"cwd":"/r/api","native":{"python_pid":42,"crates":["/r/ext","/r/ext2"]}}"#;
+        let Some(Event::Ready(r)) = event(line) else {
+            panic!("a ready app")
+        };
+        let bare = r#"{"type":"debug_ready","app":"jobs","adapter":"debugpy","port":5679,"cwd":"/r/jobs","native":{"python_pid":null,"crates":[]}}"#;
+        let Some(Event::Ready(b)) = event(bare) else {
+            panic!("a ready app")
+        };
+        let plain =
+            r#"{"type":"debug_ready","app":"web","adapter":"node","port":9229,"cwd":"/r/web"}"#;
+        let Some(Event::Ready(w)) = event(plain) else {
+            panic!("a ready app")
+        };
+        let ready = [r, b, w];
+        let tail = |a: Vec<String>| {
+            let at = a.iter().position(|x| x == "--native").unwrap_or(a.len());
+            a[at..].to_vec()
+        };
+        let old = kludge_args(
+            &Job {
+                kludge_new: true,
+                ..job()
+            },
+            Side::Beside(1),
+            &ready,
+        );
+        assert!(!old.contains(&"--native".to_string()), "{old:?}");
+        let j = Job {
+            kludge_new: true,
+            kludge_native: true,
+            ..job()
+        };
+        let want = [
+            "--native",
+            "shop-api=/r/ext",
+            "--native",
+            "shop-api=/r/ext2",
+            "--native",
+            "jobs",
+        ];
+        assert_eq!(tail(kludge_args(&j, Side::Beside(1), &ready)), want);
+        assert_eq!(tail(relaunch_args("demo shop", &ready, true)), want);
+        assert!(!relaunch_args("demo shop", &ready, false).contains(&"--native".to_string()));
     }
 
     /// The reason goes on stdin: one line, ANSI gone, cut.
@@ -5481,6 +5614,7 @@ mod tests {
         let j = Job {
             events,
             kludge_new: new,
+            kludge_native: false,
             ..job()
         };
         let said = std::sync::Mutex::new(Vec::new());
@@ -5712,6 +5846,7 @@ mod tests {
         };
         let j = Job {
             kludge_new: true,
+            kludge_native: false,
             ..job()
         };
         let p = back(KLUDGE_PANE, "kludge");
@@ -6467,6 +6602,7 @@ mod tests {
             issei: std::sync::Arc::new(EndedKludge::default()),
             single: Some("demo-shop".into()),
             roots,
+            env: "local".into(),
             open: std::sync::Arc::new(|_: &[String], _: &Path| Err("not in a test".into())),
         }))
     }
@@ -6846,6 +6982,7 @@ mod tests {
         let j = Job {
             events,
             kludge_new: new,
+            kludge_native: false,
             ..job()
         };
         let said = std::sync::Mutex::new(Vec::new());
@@ -7981,6 +8118,7 @@ mod tests {
                 issei: Arc::new(EndedKludge::default()),
                 single: Some(slug.into()),
                 roots,
+                env: "local".into(),
                 open: Arc::new(move |argv: &[String], at: &Path| {
                     o.lock().unwrap().push((argv.to_vec(), at.to_path_buf()));
                     Ok(())
@@ -8015,6 +8153,7 @@ mod tests {
                 events,
                 by_hand: by_hand(&root, &issei_ev),
                 kludge_new: true,
+                kludge_native: false,
                 tab_named: true,
                 debugged: Vec::new(),
             }
@@ -8624,6 +8763,7 @@ mod tests {
             events: dir.join("unused-events.jsonl"),
             by_hand: String::new(),
             kludge_new: true,
+            kludge_native: false,
             tab_named: true,
             debugged: Vec::new(),
         };
@@ -8950,6 +9090,7 @@ mod tests {
             events: dir.join("unused-events.jsonl"),
             by_hand: String::new(),
             kludge_new: true,
+            kludge_native: false,
             tab_named: true,
             debugged: Vec::new(),
         };

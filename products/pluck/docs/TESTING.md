@@ -113,7 +113,7 @@ No fixed sleeps: wait on what the screen, `ply ls` or a file says.
 ## Adding one
 
 1. Pick the file by area (`make.rs`, `tabs.rs`, `folders.rs`,
-   `basics.rs`) or start one (`mod <name>;` in `src/scenarios/mod.rs`).
+   `native.rs`, `basics.rs`) or start one (`mod <name>;` in `src/scenarios/mod.rs`).
 2. Name it for the behaviour it protects, and say in its doc comment
    which report or release it protects.
 3. Build the world (`sc.repo`, `sc.shop`, `sc.start_ply`, stand-ins),

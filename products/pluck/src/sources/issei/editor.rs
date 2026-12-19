@@ -447,6 +447,9 @@ pub struct EditorJob {
     pub single: Option<String>,
     /// Each project's root, by slug (where the editor opens).
     pub roots: BTreeMap<String, PathBuf>,
+    /// The env the launch runs in (3.56.0: Issei names its launch.json
+    /// entries by it, `issei: <app> python + rust (<env>)`).
+    pub env: String,
     /// Start `argv` detached in a folder (`spawn`, or a test's).
     pub open: Opener,
 }
@@ -533,6 +536,21 @@ pub fn pretty(c: &serde_json::Value) -> String {
 /// `api` of `shop/api`, as Issei's attach-config names an app.
 fn bare(app: &str) -> &str {
     app.rsplit_once('/').map_or(app, |(_, a)| a)
+}
+
+/// 3.56.0: a native app's detail line (Issei 7.4.0's `debug_ready.native`):
+/// the compound Issei wrote to the project's launch.json, which attaches
+/// debugpy and lldb together, `issei: <app> python + rust (<env>)`; empty
+/// for a plain app. Pluck names it, never picks or writes a config.
+pub fn native_line(r: &Ready, env: &str, editor: &str) -> String {
+    if r.native.is_none() {
+        return String::new();
+    }
+    let env = if env.is_empty() { "local" } else { env };
+    format!(
+        "  Python and Rust together: run \"issei: {} python + rust ({env})\" in {editor}\n",
+        bare(&r.app)
+    )
 }
 
 /// The owner's words (module docs): for the `ready` apps, with what
@@ -637,6 +655,7 @@ pub fn tell(
                     }
                     (None, None) => d.push_str("  Issei has no attach configuration for it\n"),
                 }
+                d.push_str(&native_line(r, &job.env, &name));
             }
             (None, Some(Err(e))) => {
                 d.push_str(&format!(" (in {})\n", r.cwd));
@@ -646,6 +665,9 @@ pub fn tell(
                 }
             }
             (None, _) => d.push_str(&format!(" (in {})\n", r.cwd)),
+        }
+        if one.is_none() {
+            d.push_str(&native_line(r, &job.env, &name));
         }
     }
     for (slug, line) in &unasked {

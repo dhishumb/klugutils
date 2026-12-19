@@ -17,5 +17,6 @@ pub mod common;
 mod basics;
 mod folders;
 mod make;
+mod native;
 mod tabs;
 mod window;
