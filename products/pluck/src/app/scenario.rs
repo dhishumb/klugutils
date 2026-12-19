@@ -179,6 +179,23 @@ impl Panel {
         self.frame()
     }
 
+    /// Unreleased (`app::keep`): the panel's clock `d` from now, as the
+    /// alarm wakes it (`App::logic`, then a frame to read it back): the
+    /// hourly sweep when due, the values gone `VALUES_HOLD` after a hide.
+    pub fn later(&mut self, d: Duration) -> &Screen {
+        self.app.tick(Instant::now() + d);
+        self.frame()
+    }
+
+    /// Issei's arena: nodes alive, ids made, freed ids read.
+    pub fn issei_arena(&self) -> (usize, usize, u64) {
+        self.app
+            .registry
+            .issei
+            .as_ref()
+            .map_or((0, 0, 0), |i| i.arena())
+    }
+
     /// The last frame's screen.
     pub fn screen(&self) -> &Screen {
         &self.screen

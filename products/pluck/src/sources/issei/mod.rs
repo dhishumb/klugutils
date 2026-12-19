@@ -118,6 +118,7 @@
 pub mod debug;
 pub mod editor;
 pub mod inply;
+mod keep;
 pub mod launch;
 pub mod native;
 pub mod parse;
@@ -134,6 +135,7 @@ use std::time::{Duration, Instant};
 use super::browser::{jira_key, jira_person};
 use super::cli::{self, Armed, Bin, Runner, Tool};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
+use super::sweep::{Arena, InUse};
 use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command;
@@ -221,6 +223,8 @@ fn home_dir() -> Option<PathBuf> {
 /// loaded again finds its rows' runs).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
+    /// What a freed node's id reads as (Unreleased, `Node::gone`).
+    Gone,
     Top,
     Projects,
     Project {
@@ -581,6 +585,19 @@ struct Node {
     kids: Kids,
 }
 
+impl Node {
+    /// What a freed node's id reads as (`sweep::Arena`): a leaf that does
+    /// nothing.
+    fn gone() -> Node {
+        Node {
+            text: String::new(),
+            hint: String::new(),
+            item: Item::Gone,
+            kids: Kids::Leaf,
+        }
+    }
+}
+
 enum DetailState {
     Loading,
     Ready(String),
@@ -825,7 +842,9 @@ pub struct AppEnv {
 pub struct IsseiSource {
     runner: Arc<dyn Runner>,
     bin: PathBuf,
-    nodes: Vec<Node>,
+    /// Unreleased: freed once nothing reaches them (`keep`); an id is
+    /// never handed out twice (`sweep::Arena`).
+    nodes: Arena<Node>,
     details: HashMap<u64, DetailState>,
     /// What `list` said last (an app's details, a project's apps).
     projects: Vec<Project>,
@@ -956,6 +975,10 @@ pub struct IsseiSource {
     epoch: u64,
     tx: Sender<Done>,
     rx: Receiver<Done>,
+    /// Unreleased (`sweep`): when the source was last opened or shown,
+    /// and the arena's size after its last compaction.
+    used: Instant,
+    compacted: usize,
 }
 
 /// Your open Jira issues at Stories (3.33.0): `story find @me --json`,
@@ -1741,7 +1764,7 @@ impl IsseiSource {
         let mut k = IsseiSource {
             runner,
             bin,
-            nodes: Vec::new(),
+            nodes: Arena::new(Node::gone()),
             details: HashMap::new(),
             projects: Vec::new(),
             lint_tally: None,
@@ -1803,6 +1826,8 @@ impl IsseiSource {
             epoch: 0,
             tx,
             rx,
+            used: Instant::now(),
+            compacted: 0,
         };
         let top = top(&k.bin.to_string_lossy());
         k.insert(top);
@@ -1855,8 +1880,7 @@ impl IsseiSource {
     }
 
     fn insert(&mut self, b: Built) -> usize {
-        let id = self.nodes.len();
-        self.nodes.push(Node {
+        let id = self.nodes.push(Node {
             text: b.text,
             hint: b.hint,
             item: b.item,
@@ -1926,7 +1950,7 @@ impl IsseiSource {
     /// Drop the levels loaded longer ago than `older` (an open of the
     /// source); details go too. The version is asked again then.
     fn reset(&mut self, older: Duration) {
-        for n in &mut self.nodes {
+        for (_, n) in self.nodes.iter_mut() {
             if let Kids::Lazy(load) = &mut n.kids {
                 let stale = match &*load {
                     Load::Ready { at, .. } => at.elapsed() > older,
@@ -2231,7 +2255,7 @@ impl IsseiSource {
                         Ok(st) => st.line(),
                         Err(e) => e.clone(),
                     };
-                    for node in &mut self.nodes {
+                    for (_, node) in self.nodes.iter_mut() {
                         if node.item == Item::TokenStatus {
                             node.text.clone_from(&line);
                         }
@@ -2311,7 +2335,11 @@ impl IsseiSource {
     }
 
     fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
-        if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading)) {
+        // A level freed while it loaded (`compact`) takes nothing.
+        if !matches!(
+            self.nodes.get(n).map(|n| &n.kids),
+            Some(Kids::Lazy(Load::Loading))
+        ) {
             return;
         }
         let load = match r {
@@ -2576,7 +2604,7 @@ impl IsseiSource {
             return None;
         }
         let n = (id & !RUN_ID) as usize;
-        (n < self.nodes.len()).then_some(n)
+        self.nodes.contains(n).then_some(n)
     }
 
     fn node_of(&self, id: u64) -> Option<&Node> {
@@ -5486,7 +5514,7 @@ impl Source for IsseiSource {
                 source: SourceId::Issei,
                 id,
                 ..
-            } if (*id as usize) < self.nodes.len() => self.activate_node(*id as usize),
+            } if self.nodes.contains(*id as usize) => self.activate_node(*id as usize),
             _ => Action::Nothing,
         }
     }
@@ -5635,6 +5663,7 @@ impl Source for IsseiSource {
 
     fn on_open(&mut self) {
         self.receive();
+        self.used = Instant::now();
         self.reset(FRESH);
         self.ply_probe.age(FRESH);
         // Shown again at Stories: your Jira issues are fetched again.
@@ -5646,6 +5675,7 @@ impl Source for IsseiSource {
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
+        self.used = Instant::now();
         self.ask_version(wake);
         // Kludge's version, once per run (Shift+Enter's gate, 3.25.0).
         self.ask_kludge(wake);
@@ -5800,6 +5830,18 @@ impl Source for IsseiSource {
         self.unreveal();
         self.edit = None;
         self.work_edit = None;
+    }
+
+    fn sweep(&mut self, now: Instant, held: &InUse) {
+        self.sweep_at(now, held);
+    }
+
+    fn compact(&mut self, held: &InUse) {
+        self.compact_if_grown(held);
+    }
+
+    fn forget_values(&mut self) {
+        self.forget_env();
     }
 
     fn on_tuck(&mut self) {

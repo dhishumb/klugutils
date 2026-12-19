@@ -2372,3 +2372,53 @@ fn slash_on_the_list_searches_inside_the_highlighted_repository() {
     e.visit(&[], q, &wake());
     assert_eq!(texts(&e.rows_at(&[], 0, q)), [format!("({LIST_NONE})")]);
 }
+
+/// Unreleased: "we should not be holding on for things more than a day"
+/// (the user). A repository's tree stays while the panel holds it or for
+/// a day after it loaded; then it goes, with the targets nothing names
+/// any more and GitHub's answers past their 10 minutes, also while the
+/// panel stays hidden. A target opened again loads again.
+#[cfg(unix)]
+#[test]
+fn repos_trees_and_targets_go_a_day_on_unless_held() {
+    use crate::sources::sweep::{InUse, UNUSED};
+    let (mut r, t, gh, _) = axum("repos-sweep");
+    let shown = texts(&r.rows_at(&[t], 0, ""));
+    // Targets each row of a long list named once, never opened.
+    for i in 0..100 {
+        r.intern(Target::top("someone", &format!("repo-{i}")));
+    }
+    assert_eq!(r.targets.borrow().len(), 101);
+    let held = InUse {
+        paths: vec![vec![t]],
+        ..InUse::default()
+    };
+    // An hour on, the tree shown stays; the unnamed targets go; GitHub's
+    // answers are past their freshness.
+    let hour = Instant::now() + Duration::from_secs(3600);
+    Source::sweep(&mut r, hour, &held);
+    assert_eq!(r.targets.borrow().len(), 1);
+    assert!(r.opened.contains_key(&t));
+    assert!(r.trees.is_empty() && r.repos.is_empty(), "past 10 minutes");
+    assert_eq!(texts(&r.rows_at(&[t], 0, "")), shown);
+    // A day on, still held: it stays.
+    let day = Instant::now() + UNUSED + Duration::from_secs(60);
+    Source::sweep(&mut r, day, &held);
+    assert_eq!(texts(&r.rows_at(&[t], 0, "")), shown);
+    // A day on, nothing held: the tree and its target go.
+    Source::sweep(&mut r, day, &InUse::default());
+    assert!(r.opened.is_empty());
+    assert_eq!(r.targets.borrow().len(), 0);
+    let gone = texts(&r.rows_at(&[t], 0, ""));
+    assert!(
+        gone.len() <= 1 && gone != shown,
+        "the old index names nothing: {gone:?}"
+    );
+    // Opened again: a new index, loaded again.
+    let calls = gh.calls().len();
+    let t2 = r.intern(Target::top("tokio-rs", "axum"));
+    assert_ne!(t2, t);
+    settle(&mut r, &[t2]);
+    assert_eq!(texts(&r.rows_at(&[t2], 0, "")), shown);
+    assert!(gh.calls().len() > calls);
+}

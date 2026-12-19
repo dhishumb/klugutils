@@ -63,6 +63,7 @@ use self::run::{Job, Run, Step};
 use super::browser::{self, Where};
 use super::cli::{Armed, Runner};
 use super::kludge::code::Preview;
+use super::sweep::{self, InUse};
 use super::{Action, Detail, Hits, Source, SourceId, Span, Tone, Waker};
 use crate::app::Row;
 
@@ -336,6 +337,8 @@ pub struct FoldersSource {
     /// The last run of each repository, by its top (the list's order
     /// changes when it is read again).
     runs: HashMap<PathBuf, Run>,
+    /// Unreleased (`sweep`): when Folders was last opened or shown.
+    used: std::time::Instant,
     diffs: HashMap<(usize, String), Load<String>>,
     stamp: u64,
     typing: Option<Typing>,
@@ -403,6 +406,7 @@ impl FoldersSource {
             states: Vec::new(),
             repos: HashMap::new(),
             runs: HashMap::new(),
+            used: std::time::Instant::now(),
             diffs: HashMap::new(),
             stamp: 0,
             typing: None,
@@ -2061,6 +2065,7 @@ impl Source for FoldersSource {
         v
     }
     fn on_open(&mut self) {
+        self.used = std::time::Instant::now();
         // Read the tabs again on each open (a level inside keeps its
         // folder: only the top reloads, `visit`).
         if !matches!(self.list, Load::Loading) {
@@ -2068,6 +2073,7 @@ impl Source for FoldersSource {
         }
     }
     fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
+        self.used = std::time::Instant::now();
         self.take_done(wake);
         match path.first() {
             None => {
@@ -2135,6 +2141,28 @@ impl Source for FoldersSource {
     fn on_hide(&mut self) {
         self.typing = None;
         self.armed.clear();
+    }
+
+    /// Unreleased (`sweep`): each repository's last run, a day after it
+    /// started (32 at most); after a day unused with nothing held, the
+    /// list, its git states and diffs (read again on the next open, as
+    /// each open does).
+    fn sweep(&mut self, now: std::time::Instant, held: &InUse) {
+        let keep_all = !held.is_empty();
+        sweep::prune_runs(
+            &mut self.runs,
+            now,
+            |r| r.since,
+            |_, r| keep_all || r.running(),
+        );
+        if sweep::stale(self.used, now) && held.is_empty() && !matches!(self.list, Load::Loading) {
+            self.epoch += 1;
+            self.list = Load::Idle;
+            self.repos.clear();
+            self.diffs.clear();
+            self.states.clear();
+            self.stamp += 1;
+        }
     }
     fn take_handoff(&mut self) -> bool {
         std::mem::take(&mut self.handoff)

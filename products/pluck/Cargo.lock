@@ -2702,7 +2702,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluck"
-version = "3.56.0"
+version = "3.56.1"
 dependencies = [
  "age",
  "apple-native-keyring-store",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "ply-protocol"
-version = "3.29.1"
+version = "3.29.3"
 dependencies = [
  "postcard",
  "serde",

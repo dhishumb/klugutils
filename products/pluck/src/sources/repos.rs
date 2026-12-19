@@ -150,6 +150,7 @@ use super::github::{
     self, Cache, CodeFound, CodeHit, Content, Entry, Found, Gh, GhError, Kind, Link, RepoInfo,
 };
 use super::kludge::code::Preview;
+use super::sweep::{self, InUse};
 use super::{Action, Body, CodeView, Detail, Hits, Source, SourceId, Span, Tone, Waker};
 use crate::app::Row;
 
@@ -1572,7 +1573,12 @@ pub struct ReposSource {
     list: Pause,
     list_went: bool,
     from_list: Option<usize>,
-    targets: RefCell<Vec<Target>>,
+    /// Unreleased: by child index, handed out in order and never again,
+    /// so a path into a target the sweep dropped only misses.
+    targets: RefCell<sweep::IdMap<Target>>,
+    target_next: std::cell::Cell<usize>,
+    /// Unreleased (`sweep`): when Repos was last opened or shown.
+    used: Instant,
     opened: HashMap<usize, Opened>,
     repos: Cache<RepoInfo>,
     trees: Cache<Arc<Tree>>,
@@ -1661,7 +1667,9 @@ impl ReposSource {
             list: Pause::new(),
             list_went: false,
             from_list: None,
-            targets: RefCell::new(Vec::new()),
+            targets: RefCell::new(sweep::IdMap::default()),
+            target_next: std::cell::Cell::new(0),
+            used: Instant::now(),
             opened: HashMap::new(),
             repos: Cache::new(github::REPO_FRESH),
             trees: Cache::new(github::REPO_FRESH),
@@ -1732,17 +1740,61 @@ impl ReposSource {
     /// The child index of `t` (interned: the same target, the same index).
     pub fn intern(&self, t: Target) -> usize {
         let mut v = self.targets.borrow_mut();
-        match v.iter().position(|x| *x == t) {
-            Some(i) => i,
-            None => {
-                v.push(t);
-                v.len() - 1
-            }
+        if let Some((&i, _)) = v.iter().find(|(_, x)| **x == t) {
+            return i;
         }
+        let i = self.target_next.get();
+        self.target_next.set(i + 1);
+        v.insert(i, t);
+        i
     }
 
     fn target(&self, t: usize) -> Option<Target> {
-        self.targets.borrow().get(t).cloned()
+        self.targets.borrow().get(&t).cloned()
+    }
+
+    /// Unreleased (`sweep`): GitHub's answers past their freshness go;
+    /// a repository's tree goes a day after it loaded unless the panel
+    /// holds it; when Repos was not used for a day, previews, the last
+    /// searches and why fetches failed go too. Then only the targets
+    /// something still names stay interned.
+    fn sweep_at(&mut self, now: Instant, held: &InUse) {
+        self.repos.prune(now);
+        self.trees.prune(now);
+        let busy: HashSet<usize> = self
+            .from_list
+            .into_iter()
+            .chain(self.jump.as_ref().map(|j| j.0))
+            .chain(self.fetch.as_ref().map(|f| f.t))
+            .chain(self.code.as_ref().map(|c| c.t))
+            .collect();
+        let in_use = |t: usize| held.holds_top(t) || busy.contains(&t);
+        self.opened.retain(|&t, o| {
+            in_use(t)
+                || match &o.stage {
+                    Stage::Busy => true,
+                    Stage::Ready { at, .. } => !sweep::stale(*at, now),
+                    Stage::Idle | Stage::Failed { .. } => false,
+                }
+        });
+        if sweep::stale(self.used, now) && held.is_empty() {
+            self.previews.clear();
+            self.fetch_failed.clear();
+            self.found = None;
+            if self.fetch.is_none() {
+                self.code = None;
+            }
+        }
+        let opened = &self.opened;
+        let failed = &self.fetch_failed;
+        self.targets
+            .borrow_mut()
+            .retain(|&t, _| in_use(t) || opened.contains_key(&t) || failed.contains_key(&t));
+        if self.targets.borrow().capacity() > 64 {
+            self.targets.borrow_mut().shrink_to_fit();
+        }
+        self.memo.replace(None);
+        self.version += 1;
     }
 
     /// The target typed text names: a link on the host, or `owner/repo`.
@@ -4000,6 +4052,7 @@ impl Source for ReposSource {
     fn on_open(&mut self) {
         self.receive();
         let now = Instant::now();
+        self.used = now;
         for o in self.opened.values_mut() {
             let stale = match &o.stage {
                 Stage::Ready { at, .. } => now.saturating_duration_since(*at) >= github::REPO_FRESH,
@@ -4017,6 +4070,7 @@ impl Source for ReposSource {
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
+        self.used = Instant::now();
         // Unreleased: a fetch's rows are built again as it moves (each
         // 256 KB, and once it unpacks).
         if let Some(f) = &self.fetch {
@@ -4235,6 +4289,10 @@ impl Source for ReposSource {
     fn on_hide(&mut self) {
         self.top.stop();
         self.code_pause.stop();
+    }
+
+    fn sweep(&mut self, now: Instant, held: &InUse) {
+        self.sweep_at(now, held);
     }
 
     fn copy_detail(&mut self, id: u64, wake: &Waker) -> Option<String> {

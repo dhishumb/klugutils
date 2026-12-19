@@ -58,6 +58,7 @@ pub mod passwords;
 pub mod processes;
 pub mod repos;
 pub mod root;
+pub mod sweep;
 pub mod tatami;
 
 use std::sync::atomic::AtomicBool;
@@ -573,6 +574,21 @@ pub trait Source {
     fn enter_at(&mut self, _start: root::Start) -> bool {
         false
     }
+
+    // ── what is kept, and for how long (Unreleased, `sweep`) ──
+
+    /// The hourly sweep (`sweep::EVERY`), also while the panel is hidden:
+    /// drop what was not used for `sweep::UNUSED` at `now`, cap finished
+    /// runs, free nodes nothing reaches. Never what `held` names, a run
+    /// still running or the user's content.
+    fn sweep(&mut self, _now: std::time::Instant, _held: &sweep::InUse) {}
+    /// Free the nodes nothing reaches (when the source opens, past
+    /// `sweep::COMPACT_SLACK`); `held` as for `sweep`.
+    fn compact(&mut self, _held: &sweep::InUse) {}
+    /// The panel has been hidden for `sweep::VALUES_HOLD`: values a
+    /// listing showed (a profile's, a project's env) go, and their
+    /// levels list again when next shown.
+    fn forget_values(&mut self) {}
 }
 
 /// A level whose rows can be code hits, shown in the preview pane under

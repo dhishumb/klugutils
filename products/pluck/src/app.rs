@@ -51,6 +51,7 @@ mod folders;
 mod frames;
 mod help;
 mod jsonui;
+mod keep;
 mod preview;
 mod repos;
 mod rows;
@@ -1113,18 +1114,28 @@ pub struct PluckApp {
     /// at a time: a list of large screenshots must not decode all at once).
     thumb_req: Sender<(u64, Kind)>,
     thumb_rx: Receiver<(u64, Option<egui::ColorImage>)>,
+
+    /// Unreleased (`keep`): when every source was last swept, when the
+    /// panel last hid and whether the values have gone since, and the
+    /// alarm that wakes a hidden panel for both (None in tests).
+    swept_at: Instant,
+    hidden_at: Option<Instant>,
+    values_forgotten: bool,
+    alarm: Option<Sender<Instant>>,
 }
 
 impl PluckApp {
     pub fn new(ctx: &egui::Context, rx: Receiver<Event>) -> Self {
         // Plyterm sessions an earlier run left behind (their window closed).
         terminal::reap_in_background();
-        PluckApp::with_registry(
+        let mut app = PluckApp::with_registry(
             ctx,
             rx,
             Registry::new(),
             platform::accessibility_trusted(false),
-        )
+        );
+        app.alarm = keep::alarm(ctx.clone());
+        app
     }
 
     /// `new` on these sources (the scenarios: every tool in their scratch
@@ -1290,6 +1301,10 @@ impl PluckApp {
             thumbs: HashMap::new(),
             thumb_req,
             thumb_rx,
+            swept_at: Instant::now(),
+            hidden_at: None,
+            values_forgotten: false,
+            alarm: None,
         }
     }
 
@@ -1380,6 +1395,10 @@ impl PluckApp {
             thumbs: HashMap::new(),
             thumb_req,
             thumb_rx,
+            swept_at: Instant::now(),
+            hidden_at: None,
+            values_forgotten: false,
+            alarm: None,
         }
     }
 
@@ -1951,12 +1970,14 @@ impl PluckApp {
             c.reset();
             terminal::reap_in_background();
         }
-        // A tree source drops what it loaded long ago.
+        // A tree source drops what it loaded long ago, and (Unreleased)
+        // frees the nodes nothing reaches any more.
         if let Some(id) = opened
             && let Some(s) = self.registry.get_mut(id)
             && s.is_tree()
         {
             s.on_open();
+            self.compact_opened(id);
         }
     }
 
@@ -3913,6 +3934,9 @@ impl PluckApp {
         }
         self.cancel_menu();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if self.visible {
+            self.hidden_now(Instant::now());
+        }
         self.visible = false;
         VISIBLE.store(false, Ordering::Release);
         self.shown_at = None;
@@ -3966,6 +3990,7 @@ impl PluckApp {
         }
         say!("panel tucked away (its view kept)");
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.hidden_now(Instant::now());
         self.visible = false;
         VISIBLE.store(false, Ordering::Release);
         self.shown_at = None;
@@ -8555,6 +8580,12 @@ fn decode_thumb(kind: &Kind) -> Option<egui::ColorImage> {
 }
 
 impl eframe::App for PluckApp {
+    /// Unreleased: every wake, a hidden window's included (eframe runs
+    /// this alone then: no pass, nothing painted): the sweep when due.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(Instant::now());
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Transparent: the rounded panel below is the only thing drawn.
         [0.0, 0.0, 0.0, 0.0]
@@ -17221,5 +17252,68 @@ mod tests {
         assert_eq!(app.rows().len(), 1);
         let title = app.detail_content().map(|d| d.title).unwrap_or_default();
         assert!(title.contains("key-69995"), "{title:?}");
+    }
+
+    // ───────── Unreleased: nothing held more than a day (`keep`) ─────────
+
+    /// The hourly sweep a day on, the panel showing Kludge's notes with a
+    /// row highlighted: the rows and the highlight stay. The clipboard's
+    /// history and pins and the notes are never the sweep's. Hidden, the
+    /// next sweep lets Kludge's level go (it lists again when shown), and
+    /// `VALUES_HOLD` after the hide the values go, each once.
+    #[test]
+    fn the_sweep_keeps_what_shows_and_never_touches_the_users_content() {
+        use crate::sources::kludge::tests::texts as ktexts;
+        use crate::sources::sweep::{self, UNUSED, VALUES_HOLD};
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.clipboard = ClipboardSource::new(Snapshot {
+            items: vec![
+                text_item(1, "ssh -t megabox"),
+                Item {
+                    pinned: true,
+                    ..text_item(2, "Hello world")
+                },
+            ],
+            secrets: Vec::new(),
+        });
+        reg.kludge = Some(fake().0);
+        let mut app = PluckApp::for_test(reg);
+        let content = |app: &PluckApp| {
+            let rows = |s: &dyn Source| {
+                (0..s.sections().len().max(1))
+                    .flat_map(|i| s.rows(i, ""))
+                    .map(|r| format!("{r:?}"))
+                    .collect::<Vec<_>>()
+            };
+            (rows(&app.registry.clipboard), rows(&app.registry.notes))
+        };
+        let mine = content(&app);
+        open_level(&mut app, &ctx, &[2]);
+        for _ in 0..3 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+            );
+        }
+        let shown = texts(&app);
+        let at = app.selected;
+        let day = Instant::now() + UNUSED + Duration::from_secs(60);
+        app.tick(day);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app), shown);
+        assert_eq!(app.selected, at);
+        assert_eq!(content(&app), mine, "history, pins and notes untouched");
+        // Hidden: an hour later, Kludge's levels go.
+        app.hide(&ctx);
+        let hid = app.hidden_at.expect("the hide is timed");
+        app.tick(day + sweep::EVERY);
+        let k = app.registry.kludge.as_ref().unwrap();
+        assert_eq!(ktexts(&k.rows_at(&[2], 0, "")), ["(loading…)"]);
+        assert_eq!(content(&app), mine);
+        app.tick(hid + VALUES_HOLD);
+        assert!(app.values_forgotten, "values go VALUES_HOLD after the hide");
+        assert_eq!(content(&app), mine);
     }
 }

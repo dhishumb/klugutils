@@ -335,7 +335,8 @@ fn run_daemon() {
 /// threads, so it must not touch UI state directly.
 ///
 /// A hidden eframe window never runs a frame (see
-/// `platform::present_window`), so anything that must work while hidden
+/// `platform::present_window`; only `App::logic`, which handles no
+/// events: Unreleased, the sweep, `app::keep`), so anything that must work while hidden
 /// is done here, and anything that opens the panel first makes the
 /// window visible natively (centred, sized for the rows it will show) so
 /// that the repaint we ask for actually happens.

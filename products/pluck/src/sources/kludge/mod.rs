@@ -164,6 +164,7 @@
 
 pub mod code;
 pub mod doctor;
+mod keep;
 pub(crate) mod parse;
 mod run;
 
@@ -180,6 +181,7 @@ use super::cli::{self, Armed, Bin, Tool, log_line, looks_secret, verb_of};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
 use super::http::{files, form};
 use super::root::Start;
+use super::sweep::{Arena, InUse};
 use super::{Action, Body, CodeView, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output};
@@ -559,6 +561,8 @@ impl QueryKind {
 /// loaded again finds its rows' runs).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
+    /// What a freed node's id reads as (Unreleased, `Node::gone`).
+    Gone,
     Top,
     ProfileMenu,
     /// Use Kludge's own `[profiles] active` (config `kludge_profile` empty).
@@ -945,6 +949,19 @@ pub(in crate::sources) struct Node {
     pub(in crate::sources) kids: Kids,
 }
 
+impl Node {
+    /// What a freed node's id reads as (`sweep::Arena`): a leaf that does
+    /// nothing.
+    fn gone() -> Node {
+        Node {
+            text: String::new(),
+            hint: String::new(),
+            item: Item::Gone,
+            kids: Kids::Leaf,
+        }
+    }
+}
+
 /// A query level's state.
 pub(in crate::sources) struct QueryState {
     /// What was typed, and when it last changed (the debounce).
@@ -1303,7 +1320,9 @@ pub struct KludgeSource {
     pub(in crate::sources) bin: PathBuf,
     /// Kludge's menu or HTTP's (3.18.0).
     pub(in crate::sources) menu: Menu,
-    pub(in crate::sources) nodes: Vec<Node>,
+    /// Unreleased: freed once nothing reaches them (`compact`); an id is
+    /// never handed out twice (`sweep::Arena`).
+    pub(in crate::sources) nodes: Arena<Node>,
     /// The node the panel's paths start from (3.22.0): the top (0), or
     /// where the main menu's entry opened Kludge (`enter_at`).
     pub(in crate::sources) base: usize,
@@ -1455,6 +1474,10 @@ pub struct KludgeSource {
     /// a fake in tests.
     pub(crate) copier: Copier,
     pub debounce_scale: f32,
+    /// Unreleased (`sweep`): when the source was last opened or shown,
+    /// and the arena's size after its last compaction.
+    pub(in crate::sources) used: Instant,
+    pub(in crate::sources) compacted: usize,
 }
 
 fn top(bin: &str) -> Built {
@@ -1986,7 +2009,7 @@ impl KludgeSource {
             runner,
             bin,
             menu,
-            nodes: Vec::new(),
+            nodes: Arena::new(Node::gone()),
             base: 0,
             start: None,
             profile: String::new(),
@@ -2059,6 +2082,8 @@ impl KludgeSource {
             flows: HashMap::new(),
             copier: Arc::new(|t: &str| crate::paste::copy_text(t, true)),
             debounce_scale: 1.0,
+            used: Instant::now(),
+            compacted: 0,
         };
         let top = match menu {
             Menu::Kludge => top(&k.bin.to_string_lossy()),
@@ -2075,8 +2100,7 @@ impl KludgeSource {
 
     pub(in crate::sources) fn insert(&mut self, b: Built) -> usize {
         self.stamp += 1;
-        let id = self.nodes.len();
-        self.nodes.push(Node {
+        let id = self.nodes.push(Node {
             text: b.text,
             hint: b.hint,
             item: b.item,
@@ -2265,7 +2289,7 @@ impl KludgeSource {
     /// answers go too.
     pub(in crate::sources) fn reset(&mut self, older: Option<Duration>) {
         self.stamp += 1;
-        for n in &mut self.nodes {
+        for (_, n) in self.nodes.iter_mut() {
             if let Kids::Lazy(load) = &mut n.kids {
                 let stale = match (&*load, older) {
                     (Load::Ready { at, .. }, Some(age)) => at.elapsed() > age,
@@ -2804,7 +2828,11 @@ impl KludgeSource {
     }
 
     pub(in crate::sources) fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
-        if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading)) {
+        // A level freed while it loaded (`compact`) takes nothing.
+        if !matches!(
+            self.nodes.get(n).map(|n| &n.kids),
+            Some(Kids::Lazy(Load::Loading))
+        ) {
             return;
         }
         // Asked for before the change that made it stale: once more.
@@ -4229,7 +4257,7 @@ impl KludgeSource {
             return None;
         }
         let n = (id & !RUN_ID) as usize;
-        (n < self.nodes.len()).then_some(n)
+        self.nodes.contains(n).then_some(n)
     }
 
     pub(in crate::sources) fn node_of(&self, id: u64) -> Option<&Node> {
@@ -5906,7 +5934,7 @@ impl Source for KludgeSource {
                 }
             }
             None if id & ERROR_ID != 0 => Action::Detail(id),
-            None if (id as usize) < self.nodes.len() => self.activate_node(id as usize),
+            None if self.nodes.contains(id as usize) => self.activate_node(id as usize),
             None => Action::Nothing,
         }
     }
@@ -6165,11 +6193,13 @@ impl Source for KludgeSource {
 
     fn on_open(&mut self) {
         self.receive();
+        self.used = Instant::now();
         self.reset(Some(FRESH));
     }
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
+        self.used = Instant::now();
         // The top level (and Cloud, 3.22.0) names the profile: list them
         // once.
         if (self.base == 0 || self.start == Some(Start::Cloud))
@@ -6502,6 +6532,18 @@ impl Source for KludgeSource {
             }
             _ => None,
         }
+    }
+
+    fn sweep(&mut self, now: Instant, held: &InUse) {
+        self.sweep_at(now, held);
+    }
+
+    fn compact(&mut self, held: &InUse) {
+        self.compact_if_grown(held);
+    }
+
+    fn forget_values(&mut self) {
+        self.forget_env();
     }
 
     /// Revealed profile values and an edit do not outlive the panel.

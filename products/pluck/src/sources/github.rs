@@ -1957,6 +1957,18 @@ impl<T: Clone> Cache<T> {
         self.map.insert(key, (at, v));
     }
 
+    /// Unreleased (`sweep`): what is past `fresh` at `now` goes (`put`
+    /// did this only when something new came in).
+    pub fn prune(&mut self, now: Instant) {
+        self.map
+            .retain(|_, (t, _)| now.saturating_duration_since(*t) < self.fresh);
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Forget `key` (Ctrl+r).
     pub fn drop_key(&mut self, key: &str) {
         self.map.remove(key);

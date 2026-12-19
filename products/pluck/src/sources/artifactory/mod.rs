@@ -467,6 +467,35 @@ impl ArtifactorySource {
         }
     }
 
+    /// Unreleased (`sweep`): while the panel holds nothing of Artifactory,
+    /// a listing a day old goes, and the names and numbers it handed out
+    /// are those of the listing kept (none without one), with the
+    /// restores' outcomes of its versions. Held, nothing changes: a path
+    /// into a package keeps naming it.
+    fn sweep_at(&mut self, now: Instant, held: &super::sweep::InUse) {
+        if !held.is_empty() {
+            return;
+        }
+        if let Load::Ready { at, .. } = &self.listing
+            && super::sweep::stale(*at, now)
+        {
+            self.listing = Load::Idle;
+        }
+        self.order.clear();
+        self.keys.clear();
+        self.ids.clear();
+        self.held.clear();
+        let packages = match &self.listing {
+            Load::Ready { packages, .. } => packages.clone(),
+            _ => Vec::new(),
+        };
+        self.number(&packages);
+        let ids = &self.ids;
+        let restoring = self.restoring.clone();
+        self.outcomes
+            .retain(|k, _| ids.contains_key(k) || restoring.as_ref() == Some(k));
+    }
+
     /// Give each package a child index and each version a number.
     fn number(&mut self, packages: &[Package]) {
         for p in packages {
@@ -1244,6 +1273,10 @@ impl Source for ArtifactorySource {
                 })
             }
         }
+    }
+
+    fn sweep(&mut self, now: Instant, held: &super::sweep::InUse) {
+        self.sweep_at(now, held);
     }
 
     fn on_open(&mut self) {

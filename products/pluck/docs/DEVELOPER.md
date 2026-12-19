@@ -529,6 +529,50 @@ reads the item again without a dialog, since its cdhash was allowed.
   don't have it are treated as legacy plaintext-JSON and silently migrated
   on first load (the next `save_*` call rewrites them encrypted).
 
+### Nothing held more than a day (Unreleased, `sources/sweep.rs`)
+
+"We should not be holding on for things more than a day" (the user).
+What a source keeps for convenience has a size bound and an age rule;
+the user's content (clipboard history, pins, notes, secrets) is never
+swept.
+
+- **The sweep.** `app::keep::alarm` is a thread that asks for a repaint
+  once an hour (`sweep::EVERY`) and once `VALUES_HOLD` after each hide.
+  A hidden eframe window then runs `App::logic` alone (no egui pass,
+  nothing painted); `PluckApp::logic` calls `tick`, which runs
+  `Source::sweep(now, held)` on every source once an hour, shown or
+  hidden. `now` is passed in: tests call `tick` with their own clock.
+- **What is held** (`PluckApp::held`, an `InUse` per source): the rows
+  shown and each row's level below, the open detail, and, while tucked
+  or set aside, that view's level, rows and detail. A hidden panel that
+  is not tucked holds nothing (the next show starts anew).
+- **The arenas.** Kludge's, HTTP's and Issei's nodes are a
+  `sweep::Arena`: ids handed out in order and never again, freed nodes
+  removed from a map. A freed id only misses (`get` is None; indexing
+  reads an inert `Item::Gone` leaf and counts a miss), so no stale id
+  can name another row. `compact` (`kludge::keep`, `issei::keep`) marks
+  what the tree, the source's own fields and `held` reach, follows each
+  node's kids, the ids its item names and the maps kept under it
+  (queries' answers, DB pages, narrowed S3 listings, an answer's
+  sources), then frees the rest and drops every map entry kept under a
+  freed node in the same step. It runs at each sweep, and when a tree
+  source opens once the arena grew by `COMPACT_SLACK` (512).
+- **Age rules.** Unused for `UNUSED` (24 h) with nothing held: Kludge's
+  and Issei's levels, details, query answers, DB pages, S3 listings,
+  tokens' expiry notes, presets and flow counts; Folders' list, git
+  states and diffs; a Repos tree a day after it loaded (unless held),
+  previews and searches; Artifactory's listing, with its names and
+  numbers rebuilt from the listing kept. Finished runs (Kludge, HTTP,
+  Issei, Folders) go a day after they started and past `MAX_RUNS` (32),
+  the oldest first; one running, viewed or held stays. GitHub's cached
+  answers past their 10 minutes go at each sweep. Footer lines nobody
+  took are kept to the last 20.
+- **Values** (`Source::forget_values`): `VALUES_HOLD` (5 min) after the
+  panel hid, Kludge's profile values and Issei's project env values go
+  and their levels list again when next shown. Revealed values already
+  go on hide and tuck.
+- No setting: the bounds are fixed.
+
 ### The panel's bands
 
 The panel draws three fixed bands — the 38 pt header (search field,

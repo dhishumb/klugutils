@@ -8156,3 +8156,96 @@ fn no_sync_dependencies_group_without_issei_s_commands() {
 
 #[path = "native_tests.rs"]
 mod native_tests;
+
+// ── Unreleased: nothing held more than a day (`keep`, `sources::sweep`) ──
+
+/// Each open past `FRESH` lists Env's levels again, a node per row; the
+/// open's compaction keeps the arena at what the tree reaches plus
+/// `COMPACT_SLACK` (it grew by every listing before, ~3,000 nodes here).
+#[test]
+fn reloads_leave_the_issei_arena_at_a_fixed_size() {
+    use crate::sources::sweep::{COMPACT_SLACK, InUse};
+    let (mut k, _f) = fake();
+    let first = {
+        env_keys(&mut k, 0);
+        k.nodes.len()
+    };
+    for i in 0..150 {
+        // An open a minute on (`on_open`'s `reset` past `FRESH`), the
+        // panel's compaction, then Env's keys listed again.
+        k.reset(Duration::ZERO);
+        Source::compact(&mut k, &InUse::default());
+        let p = env_keys(&mut k, 0);
+        assert_eq!(
+            texts(&k.rows_at(&p, 0, "")),
+            ["PORT", "GREETING", "API_TOKEN", "ORIGINAL_ENV"]
+        );
+        assert!(
+            k.nodes.len() <= first + COMPACT_SLACK,
+            "open {i}: {} nodes alive (first {first})",
+            k.nodes.len()
+        );
+    }
+    assert!(
+        k.nodes.made() > first + 2 * COMPACT_SLACK,
+        "listed each time"
+    );
+    assert_eq!(k.nodes.misses(), 0, "no freed node was read");
+}
+
+/// A sweep a day on keeps the level and rows the panel shows and its
+/// open detail; with nothing held it drops every level, detail and
+/// finished run, and the levels list again when shown.
+#[test]
+fn an_issei_sweep_keeps_what_is_held_and_releases_the_rest() {
+    use crate::sources::sweep::{InUse, UNUSED};
+    let (mut k, _f) = fake();
+    let apps = level(&mut k, &[0, 0]);
+    let Action::Detail(id) = k.activate(&apps[0]) else {
+        panic!("Enter shows the app")
+    };
+    let shown = detail_text(&mut k, id);
+    // Listed again behind the panel: the rows shown are the old ones.
+    Source::reload(&mut k, &[0]);
+    level(&mut k, &[0, 0]);
+    let mut held = InUse {
+        paths: vec![vec![0, 0]],
+        ..InUse::default()
+    };
+    held.ids.extend(apps.iter().map(id_of));
+    held.ids.insert(id);
+    k.open_detail(id, &waker());
+    detail_text(&mut k, id);
+    let later = Instant::now() + UNUSED + Duration::from_secs(60);
+    let before = k.nodes.len();
+    Source::sweep(&mut k, later, &held);
+    assert!(k.nodes.len() < before, "{} of {before}", k.nodes.len());
+    assert_eq!(
+        k.node_of(id).map(|n| n.text.clone()),
+        Some(texts(&apps)[0].clone())
+    );
+    // An app's detail is built from its node and the listing.
+    assert_eq!(detail_text(&mut k, id), shown, "the open detail stays");
+    Source::sweep(&mut k, later, &InUse::default());
+    assert!(k.details.is_empty());
+    assert!(loading(&k, &[0]) || k.rows_at(&[0], 0, "").is_empty());
+    assert_eq!(k.nodes.misses(), 0);
+    assert_eq!(texts(&level(&mut k, &[0, 0])), texts(&apps));
+}
+
+/// A project's values go once the panel has been hidden `VALUES_HOLD`
+/// (`forget_values`); Env lists them again when shown.
+#[test]
+fn issei_values_are_forgotten_and_listed_again() {
+    let (mut k, _f) = fake();
+    let p = env_keys(&mut k, 0);
+    assert!(k.env.has("demo-shop"));
+    Source::forget_values(&mut k);
+    assert!(!k.env.has("demo-shop"));
+    let p2 = env_keys(&mut k, 0);
+    assert_eq!(p, p2);
+    assert_eq!(
+        k.rows_at(&p, 0, "").iter().map(hint_of).collect::<Vec<_>>(),
+        ["4517", "hello", "••••••••", "keep-me"]
+    );
+}

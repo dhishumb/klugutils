@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+## [3.56.1] — 2026-12-19
+
+### Fixed
+
+- **Nothing is held for more than a day.** "We should not be holding
+  on for things more than a day" (the user). Pluck runs for weeks with
+  the panel hidden, and what it kept for convenience only went when a
+  source was next opened, or never:
+  - Kludge's, HTTP's and Issei's trees kept a node for every row of
+    every listing, search answer and run row ever made (each open a
+    minute after the last listed its levels again). Nodes nothing
+    reaches now go when the source opens and once an hour; a freed row's
+    id is never given to another row.
+  - Once an hour, also while the panel is hidden (no frame is drawn):
+    finished runs go a day after they started, and 32 at most are kept
+    per source, the oldest going first; a run still running or shown
+    stays. A source not used for a day lets go of its levels, details,
+    query answers, DB pages and S3 listings (Kludge, HTTP, Issei), its
+    list, git states and diffs (Folders), its trees, previews and
+    searches (Repos; a tree also a day after it loaded) and its listing
+    (Artifactory). GitHub answers past their 10 minutes go too.
+  - A profile's or a project's env values go 5 minutes after the panel
+    hid (they listed in clear text) and list again when shown.
+  - What the panel shows, the open detail, and a view tucked away are
+    never swept. Clipboard history, pins, notes and secrets are not
+    touched. No new setting: the bounds are fixed.
+
+### Tests
+
+- `sweep::tests`, `kludge::keep::tests`, Issei's
+  `reloads_leave_the_issei_arena_at_a_fixed_size`,
+  `an_issei_sweep_keeps_what_is_held_and_releases_the_rest` and
+  `issei_values_are_forgotten_and_listed_again`, Repos'
+  `repos_trees_and_targets_go_a_day_on_unless_held`, the panel's
+  `the_sweep_keeps_what_shows_and_never_touches_the_users_content`, and
+  two scenarios (`scenarios::keep`): the hourly sweep frees old
+  listings with the rows, highlight and Enter unchanged; a tucked view
+  survives a day, a hidden panel lets go and lists again.
+
 ## [3.56.0] — 2026-12-18
 
 Proposed as 3.56.0 (a feature). Needs Kludge 8.21.0 and Issei 7.4.0 for
