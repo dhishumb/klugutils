@@ -1583,7 +1583,9 @@ preset = "zellij"
 
     #[test]
     fn option_space_is_a_setting_not_a_chord() {
-        let dir = tempfile_dir().join("option-space");
+        // Its own folder: `tempfile_dir()` is shared, and the test that
+        // removes it took this one's file with it.
+        let dir = std::env::temp_dir().join(format!("ply-cfg-optspace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "[keys]\noption_space = \"escape\"\n").unwrap();
