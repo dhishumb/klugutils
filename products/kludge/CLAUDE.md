@@ -142,6 +142,7 @@ kludge-profiles/         # the pure profile model: EnvProfile (http + env parts)
 kludge-ipc/              # server<->client wire protocol + WireBackend (cell-diff streaming)
 kludge-storage/          # KvStore + VectorStore + TextSearch traits, SqliteStore (sqlite-vec, FTS5), the key, the recovery blob
 kludge-log/              # log lines: the stamp, the writers' lock, the one-hour retention trim (std only)
+kludge-idle/             # the memory rule's parts: a last-used stamp (IdleMap), the hourly Sweeper, an injectable Clock (std only)
 kludge-scenario/         # dev-only: the scenario harness (a pty + vt100 screen, scratch homes, a fake Issei / debug adapter); docs/TESTING.md
 vendor/sqlite-vec/       # sqlite-vec 0.1.10-alpha.4 (MIT), vendored: the published package misses two C files
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
@@ -949,6 +950,20 @@ them, generalised. Check these before claiming daemon code works.
   in a big server. Resolve the program on the child's `PATH` first
   (kludge-tab-editor `gutter_git::git_program`) for anything spawned
   while the user types or scrolls.
+- **Nothing is held for more than a day** (the memory rule). Every
+  long-lived in-memory structure in the server gets a size bound and an
+  age rule: unused for `kludge_idle::MAX_IDLE` (24 h) it is released by
+  a sweep (`Services::sweeper`, registered in `register_sweeps`, run
+  from `background_tick`: hourly, secrets every 5 minutes; an idle
+  server pays one `Instant` comparison per tick). The rule never loses
+  the user's content: drop an in-memory copy only when it comes back by
+  itself on next use (a clean document from disk, a decoded image, a
+  diff); otherwise keep it, or move it to the store (the chat
+  transcript's `auto-<time>` rows). A session with no input for a day
+  runs `shed_caches` then `Tab::shed_idle` once (`App::tick_idle`). A
+  new map keyed by something the user opens is a `kludge_idle::IdleMap`
+  with a cap, or says in its doc comment why it is bounded otherwise.
+  Tests take a `Clock::manual` and move it; never sleep a day.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

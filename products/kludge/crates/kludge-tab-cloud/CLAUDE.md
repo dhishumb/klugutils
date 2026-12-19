@@ -209,6 +209,20 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   polls after it voids `auto_after` and the memory entry and starts a
   second login (`a_short_token_does_not_loop_the_login` flaked that way
   under full-workspace load).
+- **The memory rule's sweep** (`CloudHub::sweep_expired`, the server's
+  5-minute `cloud` job): an expired credential set, or one unused for
+  24 hours, or one a logout made stale (`CredCache::sweep_expired`;
+  `try_lock`, a lookup in progress skips the round); Vault tokens whose
+  lease ran out, or a lease-less one older than 24 hours
+  (`VaultHub::sweep_expired`); Valkey pool entries idle past `POOL_IDLE`
+  and not in use (`RealValkey::sweep_idle`: the socket closes, the next
+  call connects again); table lists past `LIST_TTL` (`ListCache::sweep`).
+  Before, each went only when the same key was looked up again.
+  Secrets are plain `String`s (no zeroize in the tree): a swept value is
+  freed, not wiped. Tests: `auth::tests::sweep_drops_expired_and_day_unused_sets_and_keeps_a_used_one`,
+  `vault::tests::the_sweep_drops_expired_and_day_old_tokens`,
+  `valkey::..::the_sweep_closes_an_idle_pool_entry_and_the_next_call_reconnects`,
+  `hub::tests::the_sweep_drops_stale_listings_only`.
 - **`CredCache`** (per session, `Arc` shared with the workers; the tab's
   and `kludge cloud check`'s are `with_store(CredStore)`): two levels.
   Keyed by profile + `CredCache::print` = `name:fingerprint`

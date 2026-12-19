@@ -17,6 +17,8 @@ kludge-config  = { path = "../kludge-config" }
 # `kludge_buffer::json_view` (+ `json`: pretty printer, path lookups).
 # In-repo; already in every build via kludge-core.
 kludge-buffer  = { path = "../kludge-buffer" }
+# The memory rule's constants (`MAX_IDLE`): std only, in-repo.
+kludge-idle    = { path = "../kludge-idle" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

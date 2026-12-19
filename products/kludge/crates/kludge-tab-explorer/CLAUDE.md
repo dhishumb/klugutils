@@ -55,7 +55,14 @@ path changed; a moved parent stamp re-reads the parent pane; a moved
 preview stamp (a file, or a directory preview's directory) runs
 `reload_preview`, which keeps the viewer's cursor / top / column
 clamped to the new text (markdown: rendered or raw, the same source
-line). Held - stamps left old, so the first check after catches up -
+line). **A day unused** (`Tab::shed_idle`, the memory rule) drops
+`all`, `entries` and `parent_entries` (about 300 bytes per entry: 9 MiB
+for a 31,000-entry parent) and keeps the cursor's name in
+`listing_shed`; `restore_listing`, first in `poll`, `render` and
+`handle_event`, reads both again and puts the cursor back on that name.
+Marks, filter and sort stay; it skips while `edit`, `bulk` or a `prompt`
+is open. Test: `shed_tests::a_day_idle_shed_drops_the_listings_and_they_come_back`.
+Held - stamps left old, so the first check after catches up -
 while `edit`, `bulk` or a `prompt` is open; the preview alone waits
 while the focused viewer is mid-key or selecting (`preview_held`). A
 shed preview is left to the next render. `R` is `refresh` =

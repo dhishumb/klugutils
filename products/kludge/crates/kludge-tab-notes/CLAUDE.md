@@ -458,8 +458,11 @@ parses the body into `Text` / `ImageRef` segments via
 sub-rect inside the detail pane. Images claim a fixed 10-row block
 plus a one-line caption (alt · WxH · KB). Decoded
 `StatefulProtocol`s are cached on the tab in
-`image_cache: HashMap<id, StatefulProtocol>` so we don't re-decode
-every frame. The `Picker` is shared with the Explorer tab via a
+`image_cache: kludge_idle::IdleMap<id, StatefulProtocol>` so we don't
+re-decode every frame - at most `IMAGE_CACHE_CAP` (8) images, the least
+recently drawn dropped first (`cached_image` decodes on a miss); emptied
+by `shed_caches` (a detach, a day idle). Test:
+`the_image_cache_is_bounded_and_shed_images_decode_again`. The `Picker` is shared with the Explorer tab via a
 clone at `App::new` time.
 
 To reposition an image, the user enters edit mode (`e`) and moves

@@ -12,6 +12,7 @@ use super::*;
 use crate::gutter_git::{self, GitJob, GitResult, GitWorker, Hunk, Sign};
 use kludge_tab_api::{OneShotAgent, OneShotMsg};
 use std::sync::mpsc::Receiver;
+use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Debounce between the last edit and the git diff.
@@ -409,7 +410,10 @@ impl EditorTab {
                     thread,
                 } => {
                     self.git.last_diff_thread = Some(thread);
-                    let f = self.git.files.entry(path.clone()).or_default();
+                    // The buffer closed meanwhile: its entry went with it.
+                    let Some(f) = self.git.files.get_mut(&path) else {
+                        continue;
+                    };
                     // A newer diff is on its way: skip the stale one.
                     if f.asked_rev.is_some_and(|r| r != rev) {
                         continue;
@@ -494,7 +498,9 @@ impl EditorTab {
             .is_none_or(|t| now.duration_since(t) >= INDEX_CHECK)
         {
             self.git.last_index_check = Some(now);
+            self.prune_git_state();
             let mut stale: Vec<usize> = Vec::new();
+            let mut indexes: HashSet<PathBuf> = HashSet::new();
             for (i, b) in self.buffers.iter().enumerate() {
                 if !self.git_wanted(b) {
                     continue;
@@ -504,10 +510,13 @@ impl EditorTab {
                 };
                 let m = std::fs::metadata(&index).and_then(|m| m.modified()).ok();
                 let seen = self.git.index_seen.insert(index.clone(), m);
+                indexes.insert(index);
                 if seen.is_some_and(|s| s != m) {
                     stale.push(i);
                 }
             }
+            // A repo no open buffer is in: its mtime goes too.
+            self.git.index_seen.retain(|k, _| indexes.contains(k));
             for i in stale {
                 self.git_refresh(i);
             }
@@ -538,6 +547,25 @@ impl EditorTab {
             }
         }
         changed
+    }
+
+    /// The memory rule: a file's git state lives while a buffer shows
+    /// it. Closed buffers' entries go (once a second, with the index
+    /// check, and from [`Tab::shed_idle`]); a reopen asks for a new diff.
+    /// How many went.
+    pub(crate) fn prune_git_state(&mut self) -> usize {
+        let open: HashSet<&Path> = self.buffers.iter().map(|b| b.path.as_path()).collect();
+        let before = self.git.files.len();
+        self.git.files.retain(|p, _| open.contains(p.as_path()));
+        if self
+            .git
+            .blame_at
+            .as_ref()
+            .is_some_and(|(p, _)| !open.contains(p.as_path()))
+        {
+            self.git.blame_at = None;
+        }
+        before - self.git.files.len()
     }
 
     /// The signs to draw for `path`.

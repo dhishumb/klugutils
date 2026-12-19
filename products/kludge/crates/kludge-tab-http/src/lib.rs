@@ -160,6 +160,12 @@ pub use headless::entries_headless;
 pub use providers::{ProviderSaved, providers_generation, store_provider_entry};
 pub use request_edit::{AuthOverride, EditableAuth, EditableHeader, EditableRequest, RequestEdit};
 pub use oauth::{Pruned, prune_expired};
+
+/// The server's sweep: drop the in-memory OAuth token slots whose token
+/// expired (or that hold none) and that no send holds; how many went.
+pub fn sweep_expired_tokens() -> usize {
+    oauth::sweep_in_flight(now_secs())
+}
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
 use profiles::{ProfFocus, ProfIo, SideView};
 use tree::{TreeState, TreeTarget};
@@ -1564,7 +1570,12 @@ struct WsSession {
     /// URL we connected to (or are connecting to). Frozen at spawn.
     url: String,
     status: WsStatus,
+    /// The transcript, bounded by `WsSession::push`.
     messages: Vec<WsMessage>,
+    /// Bytes of text in `messages`.
+    bytes: usize,
+    /// Messages dropped from the front so far.
+    dropped: usize,
     /// Outbound sender — push a `String` and the writer task forwards
     /// it as a Text frame. `None` once the writer has shut down.
     outbound_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -1590,6 +1601,56 @@ enum WsMessage {
     System(String),
     Sent(String),
     Received(String),
+}
+
+impl WsMessage {
+    fn text(&self) -> &str {
+        match self {
+            WsMessage::System(t) | WsMessage::Sent(t) | WsMessage::Received(t) => t,
+        }
+    }
+}
+
+/// Messages a WebSocket transcript keeps ...
+const WS_MAX_MESSAGES: usize = 5_000;
+/// ... and bytes of their text. Past either the oldest quarter goes,
+/// marked; the pane draws only the newest rows that fit anyway.
+const WS_MAX_BYTES: usize = 8 << 20;
+
+impl WsSession {
+    /// Add `m` to the transcript, keeping it inside its bounds.
+    fn push(&mut self, m: WsMessage) {
+        self.bytes += m.text().len();
+        self.messages.push(m);
+        if self.messages.len() <= WS_MAX_MESSAGES && self.bytes <= WS_MAX_BYTES {
+            return;
+        }
+        let keep_n = WS_MAX_MESSAGES * 3 / 4;
+        let keep_b = WS_MAX_BYTES * 3 / 4;
+        let (mut n, mut b, mut from) = (0, 0, self.messages.len());
+        while from > 0 && n < keep_n {
+            let len = self.messages[from - 1].text().len();
+            if b + len > keep_b && n > 0 {
+                break;
+            }
+            b += len;
+            n += 1;
+            from -= 1;
+        }
+        if from == 0 {
+            // One message over the whole budget: the newest is kept.
+            return;
+        }
+        // The first row is the last cut's marker, not a message.
+        let marker = usize::from(self.dropped > 0);
+        self.dropped += from - marker;
+        self.messages.drain(..from);
+        self.messages.insert(
+            0,
+            WsMessage::System(format!("({} older messages dropped)", self.dropped)),
+        );
+        self.bytes = self.messages.iter().map(|m| m.text().len()).sum();
+    }
 }
 
 #[derive(Debug)]
@@ -4847,6 +4908,8 @@ impl HttpTab {
             url,
             status: WsStatus::Connecting,
             messages: vec![WsMessage::System("connecting...".into())],
+            bytes: "connecting...".len(),
+            dropped: 0,
             outbound_tx: Some(outbound_tx),
             rx: server_rx,
             input: String::new(),
@@ -4872,7 +4935,7 @@ impl HttpTab {
                         WsStatus::Closed(detail) => format!("closed ({detail})"),
                         WsStatus::Error(e) => format!("error: {e}"),
                     };
-                    session.messages.push(WsMessage::System(label));
+                    session.push(WsMessage::System(label));
                     // On close / error the writer is going away;
                     // drop the outbound sender so the user can't
                     // queue more sends against a dead socket.
@@ -4883,7 +4946,7 @@ impl HttpTab {
                 }
                 Ok(WsServerMsg::Inbound(text)) => {
                     changed = true;
-                    session.messages.push(WsMessage::Received(text));
+                    session.push(WsMessage::Received(text));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -4903,17 +4966,13 @@ impl HttpTab {
         }
         if let Some(tx) = session.outbound_tx.as_ref() {
             if tx.send(text.clone()).is_ok() {
-                session.messages.push(WsMessage::Sent(text));
+                session.push(WsMessage::Sent(text));
             } else {
-                session.messages.push(WsMessage::System(
-                    "send failed: writer task gone".into(),
-                ));
+                session.push(WsMessage::System("send failed: writer task gone".into()));
                 session.outbound_tx = None;
             }
         } else {
-            session.messages.push(WsMessage::System(
-                "send refused: socket not open".into(),
-            ));
+            session.push(WsMessage::System("send refused: socket not open".into()));
         }
     }
 
@@ -11061,5 +11120,51 @@ mod chat_context_mask_tests {
             crate::headless::chat_masked_header("Set-Cookie", "sid=ck-fake-8; Path=/"),
             "********"
         );
+    }
+}
+
+#[cfg(test)]
+mod ws_bound_tests {
+    use super::*;
+
+    fn session() -> WsSession {
+        let (_tx, rx) = mpsc::channel();
+        WsSession {
+            url: "ws://x".into(),
+            status: WsStatus::Open,
+            messages: Vec::new(),
+            bytes: 0,
+            dropped: 0,
+            outbound_tx: None,
+            rx,
+            input: String::new(),
+            editing: false,
+        }
+    }
+
+    /// The memory rule: a long-lived socket's transcript stays inside
+    /// its count and byte bounds, the newest messages kept and the cut
+    /// marked; one message over the whole budget is still kept.
+    #[test]
+    fn the_transcript_is_bounded_and_keeps_the_newest() {
+        let mut s = session();
+        for i in 0..20_000 {
+            s.push(WsMessage::Received(format!("m{i}")));
+        }
+        assert!(s.messages.len() <= WS_MAX_MESSAGES + 1);
+        assert_eq!(s.messages.last().unwrap().text(), "m19999");
+        assert!(s.messages[0].text().ends_with("older messages dropped)"));
+        assert_eq!(s.dropped + s.messages.len() - 1, 20_000);
+        let big = "x".repeat(1 << 20);
+        for _ in 0..20 {
+            s.push(WsMessage::Received(big.clone()));
+        }
+        assert!(s.bytes <= WS_MAX_BYTES, "{}", s.bytes);
+        let huge = "y".repeat(WS_MAX_BYTES + 1);
+        s.push(WsMessage::Received(huge));
+        assert_eq!(s.messages.last().unwrap().text().len(), WS_MAX_BYTES + 1);
+        s.push(WsMessage::Sent("after".into()));
+        assert_eq!(s.messages.last().unwrap().text(), "after");
+        assert!(s.bytes <= WS_MAX_BYTES);
     }
 }

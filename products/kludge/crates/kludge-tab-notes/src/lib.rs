@@ -270,9 +270,10 @@ pub struct NotesTab {
     picker: ratatui_image::picker::Picker,
     /// Decoded image cache keyed by attachment id. The decode cost
     /// (image::ImageReader → DynamicImage) is one-shot on first
-    /// render; switching notes invalidates entries that don't appear
-    /// on the new note so we don't grow unbounded.
-    image_cache: HashMap<String, ratatui_image::protocol::StatefulProtocol>,
+    /// render. At most [`IMAGE_CACHE_CAP`] images, the least recently
+    /// drawn going first; emptied by `shed_caches` (a detach, a day
+    /// without input). A dropped image is decoded again on its next draw.
+    image_cache: kludge_idle::IdleMap<String, ratatui_image::protocol::StatefulProtocol>,
 
     /// The DB browser, embedded as the tab's second view (`Notes | DB`
     /// across the top, `H` / `L` switch). Handed in by the shell
@@ -418,7 +419,7 @@ impl NotesTab {
             rx,
             pending_action: None,
             picker,
-            image_cache: HashMap::new(),
+            image_cache: kludge_idle::IdleMap::new(IMAGE_CACHE_CAP),
             db: None,
             view: NotesView::Notes,
             db_seen: false,
@@ -1921,13 +1922,7 @@ impl NotesTab {
                         width: area.width,
                         height: 1,
                     };
-                    let id_key = id.clone();
-                    if !self.image_cache.contains_key(&id_key) {
-                        if let Some(proto) = self.decode_attachment(&id_key) {
-                            self.image_cache.insert(id_key.clone(), proto);
-                        }
-                    }
-                    if let Some(proto) = self.image_cache.get_mut(&id_key) {
+                    if let Some(proto) = self.cached_image(id) {
                         frame.render_stateful_widget(StatefulImage::default(), img_area, proto);
                     } else {
                         let p = Paragraph::new(Span::styled(
@@ -1966,6 +1961,16 @@ impl NotesTab {
     /// Decode a stored image into a `StatefulProtocol` via the
     /// tab's `Picker`. Returns None when the row is missing from
     /// the KV table or the bytes don't decode.
+    /// The decoded image for attachment `id`: from the bounded cache,
+    /// else decoded now and cached.
+    fn cached_image(&mut self, id: &str) -> Option<&mut ratatui_image::protocol::StatefulProtocol> {
+        if !self.image_cache.contains_key(id) {
+            let proto = self.decode_attachment(id)?;
+            self.image_cache.insert(id.to_string(), proto);
+        }
+        self.image_cache.get_mut(id)
+    }
+
     fn decode_attachment(&self, id: &str) -> Option<ratatui_image::protocol::StatefulProtocol> {
         let bytes = self.kv.get(IMAGES_TABLE, id.as_bytes()).ok().flatten()?;
         let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
@@ -2771,6 +2776,9 @@ impl NotesTab {
         frame.render_widget(Paragraph::new(line), area);
     }
 }
+
+/// Decoded attachment images a Notes tab keeps (each a full bitmap).
+const IMAGE_CACHE_CAP: usize = 8;
 
 impl Tab for NotesTab {
     fn name(&self) -> &str {

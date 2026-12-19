@@ -2293,6 +2293,46 @@ landing here) calls `Tab::activated` on the tab in front, as `activate`
 does for every tab switch: Git re-reads its status. Tests: `diet_tests::detached_sessions_shed_once_and_rebuild_on_reattach`,
 `zero_minutes_never_sheds`.
 
+**A day without input** (the memory rule, attached or not):
+`App::tick_idle(now)` runs beside `tick_attach`; once
+`kludge_idle::MAX_IDLE` (24 h) has passed since the last input
+(`note_input`, from `handle_event`) it calls `shed_caches` and then
+`Tab::shed_idle` on every built tab, **once per idle spell** (the next
+input re-arms it). The session is never ended; nothing the user would
+notice changes. Test: `a_day_without_input_sheds_once_and_keeps_the_text`.
+What a shed session still holds: `measure_shed_session` (`#[ignore]`,
+macOS heap in use, a child process; every tab built, an 8,000-line file
+open, cwd under a 31,000-entry `$TMPDIR`): built +13.9 MiB, after the
+detach shed +13.5, after the day-idle shed +4.3, dropped +2.6 (the
+process-wide tables the first session loaded).
+
+**The sweeper.** `Services::sweeper` (`kludge_idle::Sweeper`) holds the
+server-wide jobs `register_sweeps` adds: `docs` (`DocStore::sweep`) and
+`chat` (the transcript bound) hourly, `cloud` (`CloudHub::sweep_expired`:
+cloud credentials, Vault tokens, the Valkey pool, the table lists) and
+`oauth` (`kludge_tab_http::sweep_expired_tokens`: the in-flight refresh
+slots) every 5 minutes.
+`Services::background_tick` runs `sweeper.tick()`: one `Instant`
+comparison per job when nothing is due. A job holds a `Weak` of its
+structure, so it ends with it.
+
+**The chat transcript is bounded** (`ChatPane::bound_transcript`, from
+the `chat` sweep and before each turn): past `TRANSCRIPT_BYTES_CAP` (8 MB)
+or `TRANSCRIPT_ENTRIES_CAP` (5000) the oldest entries down to three
+quarters are saved to `chat/transcripts` as `auto-<secs>` (`!load` shows
+them again; the chat says `chat: N older entries moved to the store to
+bound memory - !load <name> shows them again`); a streaming reply and
+everything after it stay; a store that will not take them leaves the
+transcript as it was. Tests: `the_bound_holds_and_the_older_entries_come_back_from_the_store`,
+`inside_the_bound_nothing_moves_and_a_streaming_turn_stays`.
+
+**Frames to the client are bounded** (`kludge_ipc::frame_queue`): the
+session's writer reads a bounded queue; a client that stops reading
+costs at most 64 frames / 256k cells, then the queue keeps only the
+non-frame messages and raises a repaint, which `WireFrontend::
+redraw_requested` answers with `terminal.clear()` (the `Redraw`) and a
+full draw. See kludge-ipc's Gotchas.
+
 ## Threads
 
 Every std thread kludge starts is named `kludge-*`: `kludge-tokio`

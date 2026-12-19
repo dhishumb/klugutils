@@ -8,6 +8,8 @@ license = "MIT"
 [dependencies]
 kludge-lsp = { path = "../kludge-lsp" }
 kludge-tab-api = { path = "../kludge-tab-api" }
+# The shared document store's age rule and clock (std only).
+kludge-idle = { path = "../kludge-idle" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

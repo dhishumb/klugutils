@@ -467,6 +467,28 @@ impl VaultHub {
         self.renewals.load(Ordering::Relaxed)
     }
 
+    /// Drop every token whose lease ran out (a renewal can no longer
+    /// work), and a token with no expiry once it is a day old - the next
+    /// read logs in again, as after a restart. Run every few minutes by
+    /// the server's sweep. Skipped while a login holds the map. How many
+    /// went. (The token is a plain `String`: nothing to zeroize with.)
+    pub fn sweep_expired(&self) -> usize {
+        let now = self.now();
+        let Ok(mut map) = self.tokens.try_lock() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|_, t| {
+            if t.lease.is_zero() {
+                now.duration_since(t.obtained)
+                    .map_or(true, |age| age < kludge_idle::MAX_IDLE)
+            } else {
+                t.alive_at(now)
+            }
+        });
+        before - map.len()
+    }
+
     /// Tokens held (tests).
     pub fn held(&self) -> usize {
         self.tokens.try_lock().map(|m| m.len()).unwrap_or(0)

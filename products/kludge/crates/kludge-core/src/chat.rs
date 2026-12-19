@@ -1732,6 +1732,8 @@ impl ChatPane {
         } else {
             (text, false)
         };
+        // Each turn starts inside the transcript's size bound.
+        self.sweep_idle();
         self.transcript.push(Entry::User(text.clone()));
 
         let attach_ctx = if self.config.chat.attach_active_tab {
@@ -2730,6 +2732,86 @@ impl ChatPane {
                 body: res.body,
             });
         }
+    }
+
+    /// The shared transcript's size bound ([`TRANSCRIPT_BYTES_CAP`],
+    /// [`TRANSCRIPT_ENTRIES_CAP`]): run before every turn and by the
+    /// server's hourly sweep. The conversation is not persisted, so
+    /// nothing is thrown away: past the bound the oldest finished
+    /// entries are saved to the store as a transcript (`chat/transcripts`,
+    /// `auto-<unix secs>`, what `!save` writes) and a line at the top says
+    /// `!load <name>` shows them again. A store that will not take them
+    /// keeps them in memory. Returns how many entries moved.
+    pub(crate) fn sweep_idle(&mut self) -> usize {
+        self.bound_transcript(TRANSCRIPT_BYTES_CAP, TRANSCRIPT_ENTRIES_CAP)
+    }
+
+    fn bound_transcript(&mut self, cap_bytes: usize, cap_entries: usize) -> usize {
+        let total: usize = self.transcript.iter().map(entry_bytes).sum();
+        if total <= cap_bytes && self.transcript.len() <= cap_entries {
+            return 0;
+        }
+        // Down to three quarters, so the next turns don't move again.
+        let (want_bytes, want_entries) = (cap_bytes / 4 * 3, cap_entries / 4 * 3);
+        let (mut left_bytes, mut left_entries) = (total, self.transcript.len());
+        let mut k = 0;
+        for e in self.transcript.iter() {
+            if left_bytes <= want_bytes && left_entries <= want_entries {
+                break;
+            }
+            // A turn still streaming stays, with everything after it.
+            if matches!(
+                e,
+                Entry::Assistant {
+                    streaming: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+            left_bytes -= entry_bytes(e);
+            left_entries -= 1;
+            k += 1;
+        }
+        if k == 0 {
+            return 0;
+        }
+        let mut name = format!("auto-{}", now_secs());
+        let mut n = 1;
+        while matches!(self.kv.get(TREE_TRANSCRIPTS, name.as_bytes()), Ok(Some(_))) {
+            n += 1;
+            name = format!("auto-{}-{n}", now_secs());
+        }
+        let saved = SavedTranscript {
+            name: name.clone(),
+            saved_at: now_secs(),
+            entries: self.transcript[..k]
+                .iter()
+                .filter_map(saved_entry_from)
+                .collect(),
+        };
+        let written = serde_json::to_vec(&saved)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                self.kv
+                    .put(TREE_TRANSCRIPTS, name.as_bytes(), &b)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            eprintln!(
+                "kludge server: chat: the transcript is past its bound and the store refused the older part ({e}); kept in memory"
+            );
+            return 0;
+        }
+        let _ = self.kv.flush();
+        self.transcript.drain(..k);
+        self.transcript.insert(
+            0,
+            Entry::System(format!(
+                "chat: {k} older entries moved to the store to bound memory - !load {name} shows them again"
+            )),
+        );
+        k
     }
 
     fn cmd_save(&mut self, rest: &[&str]) {
@@ -5752,6 +5834,21 @@ enum SavedEntry {
     Error(String),
 }
 
+/// The most entry text the shared transcript keeps in memory (each
+/// session's view lays it out again, so this is held once per view too).
+pub(crate) const TRANSCRIPT_BYTES_CAP: usize = 8 * 1024 * 1024;
+
+/// The most entries the shared transcript keeps in memory.
+pub(crate) const TRANSCRIPT_ENTRIES_CAP: usize = 5000;
+
+/// The text an entry holds, for the transcript's bound.
+fn entry_bytes(e: &Entry) -> usize {
+    match e {
+        Entry::User(s) | Entry::System(s) | Entry::Error(s) => s.len(),
+        Entry::Assistant { agent, body, .. } => agent.len() + body.len(),
+    }
+}
+
 fn saved_entry_from(e: &Entry) -> Option<SavedEntry> {
     match e {
         Entry::User(s) => Some(SavedEntry::User(s.clone())),
@@ -7494,5 +7591,84 @@ mod index_news_tests {
         assert!(pane.index_news(&mut a), "the end is news");
         assert!(!pane.index_news(&mut a), "once");
         assert!(pane.index_news(&mut b), "to every view");
+    }
+}
+
+#[cfg(test)]
+mod transcript_bound_tests {
+    use super::*;
+
+    /// The size bound holds after many turns, and nothing is lost: what
+    /// left memory is a stored transcript `!load` brings back, named by
+    /// the line at the top; a turn still streaming stays.
+    #[test]
+    fn the_bound_holds_and_the_older_entries_come_back_from_the_store() {
+        let s = crate::app::test_support::test_services();
+        let mut pane = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+        pane.transcript.clear();
+        for i in 0..200 {
+            pane.push_exchange_for_test(&format!("question {i}"), "echo", &"x".repeat(1000));
+            pane.bound_transcript(50_000, 1000);
+        }
+        let bytes: usize = pane.transcript.iter().map(entry_bytes).sum();
+        assert!(bytes <= 50_000 + 2_100, "{bytes}");
+        assert!(pane.transcript_contains("question 199"));
+        let first_q = |p: &ChatPane| {
+            p.transcript
+                .iter()
+                .any(|e| matches!(e, Entry::User(t) if t == "question 0"))
+        };
+        assert!(!first_q(&pane), "the oldest left memory");
+        // The first archive holds the first question.
+        let first = pane
+            .transcript
+            .iter()
+            .find_map(|e| match e {
+                Entry::System(t) if t.starts_with("chat: ") => t
+                    .split("!load ")
+                    .nth(1)
+                    .map(|n| n.split(' ').next().unwrap().to_string()),
+                _ => None,
+            })
+            .expect("the line naming the archive");
+        let mut names: Vec<String> =
+            s.kv.iter_keys(TREE_TRANSCRIPTS, 0, usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|k| String::from_utf8_lossy(&k).to_string())
+                .collect();
+        names.sort();
+        assert!(names.contains(&first));
+        let mut stored = 0;
+        for n in &names {
+            pane.cmd_load(&[n.as_str()]);
+            stored += 1;
+        }
+        assert!(stored >= 1);
+        assert!(first_q(&pane), "loaded back from the store");
+    }
+
+    /// A transcript inside the bound is left alone, and a streaming turn
+    /// is never moved (nor anything after it).
+    #[test]
+    fn inside_the_bound_nothing_moves_and_a_streaming_turn_stays() {
+        let s = crate::app::test_support::test_services();
+        let mut pane = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+        pane.transcript.clear();
+        pane.push_exchange_for_test("small", "echo", "answer");
+        assert_eq!(pane.bound_transcript(50_000, 1000), 0);
+        pane.transcript.clear();
+        pane.transcript.push(Entry::Assistant {
+            agent: "echo".into(),
+            body: "y".repeat(100_000),
+            streaming: true,
+            plan: None,
+            turn_id: 1,
+            broadcast_role: None,
+            usage: None,
+        });
+        pane.push_exchange_for_test("after", "echo", "z");
+        assert_eq!(pane.bound_transcript(50_000, 1000), 0);
+        assert_eq!(pane.transcript.len(), 3);
     }
 }

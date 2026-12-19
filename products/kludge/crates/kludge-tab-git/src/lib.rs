@@ -229,8 +229,11 @@ pub struct GitTab {
     /// Diff + highlight caches shared with the worker (64-entry LRUs).
     review_caches: Arc<review::Caches>,
     /// Viewed marks already loaded this session, by (repo, target id),
-    /// so a reopen doesn't race the KV write it just queued.
-    viewed_mem: HashMap<(PathBuf, String), HashSet<String>>,
+    /// so a reopen doesn't race the KV write it just queued. A memo of
+    /// `git/review/viewed`: at most [`VIEWED_MEM_CAP`] reviews, the least
+    /// recently opened going first, and emptied after a day without
+    /// input ([`Tab::shed_idle`]); the store has every mark.
+    viewed_mem: kludge_idle::IdleMap<(PathBuf, String), HashSet<String>>,
     /// Viewed-mark persistence (`git/review/viewed`).
     kv: Arc<dyn KvStore>,
     /// Action for the shell (`o` in the review -> `OpenAt`).
@@ -789,7 +792,7 @@ impl GitTab {
             review_token: 0,
             review_split: false,
             review_caches: Arc::new(review::Caches::new()),
-            viewed_mem: HashMap::new(),
+            viewed_mem: kludge_idle::IdleMap::new(VIEWED_MEM_CAP),
             kv,
             pending_action: None,
             pr_pane: PrPane::default(),
@@ -4616,6 +4619,9 @@ fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
     ))
 }
 
+/// Reviews whose viewed marks a session keeps in memory.
+const VIEWED_MEM_CAP: usize = 64;
+
 impl Tab for GitTab {
     fn claims_digit_key(&self, _c: char) -> bool {
         // The Preview is a vim viewer: digits are counts there.
@@ -4682,6 +4688,14 @@ impl Tab for GitTab {
     /// session's list (not the config) when it isn't configured.
     fn follow_root(&mut self, root: &std::path::Path) {
         self.follow_repo_of(root);
+    }
+
+    /// A day without input: the viewed-mark memo (the store keeps the
+    /// marks) and the review's diff / highlight caches (rebuilt on next
+    /// use). An open review, its marks and drafts stay.
+    fn shed_idle(&mut self) {
+        self.viewed_mem.clear();
+        self.review_caches.clear();
     }
 
     /// Brought forward: re-read the status (a file saved in the Editor
@@ -9835,6 +9849,40 @@ mod follow_root_tests {
 
     fn selected(t: &GitTab) -> Option<PathBuf> {
         t.current_repo().map(|r| r.path.clone())
+    }
+
+    /// The memory rule: the viewed-mark memo holds at most
+    /// `VIEWED_MEM_CAP` reviews (the newest kept), and a day without
+    /// input empties it and the diff / highlight caches.
+    #[test]
+    fn the_viewed_memo_is_bounded_and_a_day_idle_empties_the_caches() {
+        let mut t = tab(&[]);
+        for i in 0..200 {
+            let marks: HashSet<String> = [format!("f{i}.rs")].into();
+            t.viewed_mem
+                .insert((PathBuf::from("/r"), format!("commit:{i}")), marks);
+        }
+        assert_eq!(t.viewed_mem.len(), VIEWED_MEM_CAP);
+        assert!(
+            t.viewed_mem
+                .peek(&(PathBuf::from("/r"), "commit:199".into()))
+                .is_some(),
+            "the newest stays"
+        );
+        assert!(
+            t.viewed_mem
+                .peek(&(PathBuf::from("/r"), "commit:0".into()))
+                .is_none()
+        );
+        t.review_caches.hl.lock().unwrap().put(
+            crate::review::model::BlobKey::Empty,
+            Arc::new(Default::default()),
+        );
+        assert_eq!(t.review_caches.hl.lock().unwrap().len(), 1);
+        t.shed_idle();
+        assert!(t.viewed_mem.is_empty());
+        assert_eq!(t.review_caches.hl.lock().unwrap().len(), 0);
+        assert_eq!(t.review_caches.diffs.lock().unwrap().len(), 0);
     }
 
     #[test]

@@ -138,6 +138,10 @@ pub struct ExplorerTab {
     /// The last disk check (`poll`, at most once per `DISK_CHECK`; tests
     /// reset it to `None`).
     disk_check_at: Option<Instant>,
+    /// The listings were dropped by a day-idle shed (`Tab::shed_idle`):
+    /// the name the cursor was on. The next poll, render or key re-reads
+    /// them from disk and puts the cursor back on it.
+    listing_shed: Option<Option<String>>,
     /// `cwd` and its parent as the listings last read them.
     cwd_stamp: Stamp,
     parent_stamp: Stamp,
@@ -495,6 +499,7 @@ impl ExplorerTab {
             launch: None,
             viewer_running: None,
             disk_check_at: None,
+            listing_shed: None,
             cwd_stamp: None,
             parent_stamp: None,
             preview_stamp: None,
@@ -640,6 +645,17 @@ impl ExplorerTab {
             self.cursor = self.entries.len().saturating_sub(1);
         }
         self.marked.retain(|p| p.exists());
+    }
+
+    /// After a day-idle shed: read the listings again, the cursor on the
+    /// name it was on (else where it was, clamped). Whether it did.
+    fn restore_listing(&mut self) -> bool {
+        let Some(keep) = self.listing_shed.take() else {
+            return false;
+        };
+        self.reread_listing();
+        self.select_name(keep.as_deref());
+        true
     }
 
     /// The parent pane: `cwd`'s parent listed, `cwd` selected in it.
@@ -1767,7 +1783,26 @@ impl Tab for ExplorerTab {
         }
     }
 
+    /// A day unused: drop the listings too (one row per entry of `cwd`
+    /// and its parent - a big folder's are megabytes); they come back
+    /// from disk on the next poll, render or key, the cursor on its name.
+    /// Marks, the filter, the sort and the cursor stay. Not while an
+    /// inline edit, a bulk rename or a prompt works on them.
+    fn shed_idle(&mut self) {
+        if self.edit.is_some() || self.bulk.is_some() || self.prompt.is_some() {
+            return;
+        }
+        if self.listing_shed.is_none() {
+            self.listing_shed = Some(self.cursor_name());
+        }
+        self.all = Vec::new();
+        self.entries = Vec::new();
+        self.parent_entries = Vec::new();
+        self.parent_selected = None;
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect) {
+        self.restore_listing();
         if std::mem::take(&mut self.preview_shed) {
             self.update_preview();
         }
@@ -1899,7 +1934,7 @@ impl Tab for ExplorerTab {
     /// Keep the inline edit on the shared document: adopt another
     /// session's edits (and its dirty flag) without waiting for a key.
     fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.restore_listing();
         if let Some(r) = self.launch.as_ref().and_then(Launch::poll) {
             self.launch = None;
             self.status = Some(match r {
@@ -2001,6 +2036,7 @@ impl Tab for ExplorerTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
+        self.restore_listing();
         if let Some(edit) = self.edit.as_mut() {
             // Decide on current shared state: another session's unsaved
             // work in this file must make `:q` / `Esc` refuse here too.
@@ -3157,6 +3193,63 @@ mod shed_tests {
         assert!(matches!(tab.preview, Preview::Empty));
         assert_eq!(draw(&mut tab), before, "reloaded on the next render");
         assert!(matches!(tab.preview, Preview::Text(_)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A day unused drops both listings (the memory rule); the next
+    /// render reads them again and draws the same frame, the cursor on
+    /// its name though a new file moved it, the mark kept; a key after
+    /// a second shed acts on the listing read back, not an empty one.
+    #[test]
+    fn a_day_idle_shed_drops_the_listings_and_they_come_back() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("kludge-explorer-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        for f in ["b.txt", "c.txt", "d.txt", "e.txt"] {
+            fs::write(sub.join(f), "x\n").unwrap();
+        }
+        fs::create_dir_all(dir.join("other")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lsp = Arc::new(LspManager::new(rt.handle().clone()));
+        let ctx = SessionCtx::new(sub.clone(), "sh".into());
+        let mut tab = ExplorerTab::new(Picker::halfblocks(), lsp, ctx, new_shared_docs());
+        let key = |tab: &mut ExplorerTab, c: char| {
+            tab.handle_event(&Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        };
+        let draw = |tab: &mut ExplorerTab| {
+            let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            term.draw(|f| tab.render(f, f.area())).unwrap();
+            term.backend().buffer().clone()
+        };
+        key(&mut tab, 'j');
+        key(&mut tab, 'm');
+        assert_eq!(tab.current_path(), Some(sub.join("d.txt")));
+        let before = draw(&mut tab);
+        let parent_rows = tab.parent_entries.len();
+        assert!(parent_rows >= 2, "sub and other");
+
+        tab.shed_idle();
+        assert!(tab.all.is_empty() && tab.entries.is_empty() && tab.parent_entries.is_empty());
+        assert_eq!(draw(&mut tab), before, "read back on the next render");
+        assert_eq!(tab.parent_entries.len(), parent_rows);
+        assert!(tab.marked.contains(&sub.join("c.txt")), "the mark stays");
+
+        fs::write(sub.join("a.txt"), "x\n").unwrap();
+        tab.shed_idle();
+        assert!(tab.entries.is_empty());
+        key(&mut tab, 'k');
+        assert_eq!(
+            tab.current_path(),
+            Some(sub.join("c.txt")),
+            "the key moved from d.txt, found by name past the new a.txt"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

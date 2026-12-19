@@ -1310,20 +1310,38 @@ impl RealValkey {
         )
     }
 
+    /// In use, or used within [`POOL_IDLE`] of `now`.
+    fn keep(e: &Arc<Entry>, now: Instant) -> bool {
+        Arc::strong_count(e) > 1
+            || e.used
+                .lock()
+                .unwrap_or_else(|x| x.into_inner())
+                .is_none_or(|t| now.saturating_duration_since(t) < POOL_IDLE)
+    }
+
+    /// Close the connections idle past [`POOL_IDLE`] (an entry not in
+    /// use) without waiting for the next lookup - the server's sweep, so
+    /// an idle server holds no socket (nor the credentials' fingerprint)
+    /// for long. The next call connects again. How many entries went.
+    pub fn sweep_idle(&self) -> usize {
+        self.sweep_idle_at(Instant::now())
+    }
+
+    /// [`RealValkey::sweep_idle`] as of `now` (tests move it).
+    pub fn sweep_idle_at(&self, now: Instant) -> usize {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let before = pool.len();
+        pool.retain(|_, e| Self::keep(e, now));
+        before - pool.len()
+    }
+
     /// The entry for `print` (made on first use); entries idle past
     /// [`POOL_IDLE`] and not in use are swept first. The pool lock is
     /// never held across an await.
     fn entry(&self, print: &str) -> Arc<Entry> {
         let now = Instant::now();
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        pool.retain(|k, e| {
-            k == print
-                || Arc::strong_count(e) > 1
-                || e.used
-                    .lock()
-                    .unwrap_or_else(|x| x.into_inner())
-                    .is_none_or(|t| now.duration_since(t) < POOL_IDLE)
-        });
+        pool.retain(|k, e| k == print || Self::keep(e, now));
         let e = pool.entry(print.to_string()).or_default().clone();
         *e.used.lock().unwrap_or_else(|x| x.into_inner()) = Some(now);
         e
@@ -3053,6 +3071,26 @@ mod pipeline_tests {
             k.insert(format!("row:{i:03}"), (Val::Str(format!("v{i}")), 60));
         }
         k
+    }
+
+    /// The memory rule: an entry idle past POOL_IDLE is closed by the
+    /// sweep, not on the next lookup; a later call connects again.
+    #[test]
+    fn the_sweep_closes_an_idle_pool_entry_and_the_next_call_reconnects() {
+        rt().block_on(async {
+            let f = fake::serve_with(keys(2), Duration::ZERO).await;
+            let a = access(f.port);
+            let kv = RealValkey::default();
+            kv.command(&a, &[b"PING"]).await.unwrap();
+            assert_eq!(kv.entries(), 1);
+            assert_eq!(kv.sweep_idle(), 0, "just used");
+            let later = Instant::now() + POOL_IDLE + Duration::from_secs(1);
+            assert_eq!(kv.sweep_idle_at(later), 1);
+            assert_eq!(kv.entries(), 0);
+            let before = kv.connects();
+            kv.command(&a, &[b"PING"]).await.unwrap();
+            assert_eq!(kv.connects(), before + 1, "a new connection");
+        });
     }
 
     /// One write, N replies in order: the fake answered one batch.

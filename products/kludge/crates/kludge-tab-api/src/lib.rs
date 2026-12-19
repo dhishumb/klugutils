@@ -617,6 +617,14 @@ pub trait Tab {
     /// cursors, open files, closed folds) must stay. Default: no-op.
     fn shed_caches(&mut self) {}
 
+    /// The memory rule's deeper shed: the session has had no input for a
+    /// day (attached or not). After [`Tab::shed_caches`], drop every
+    /// in-memory structure that comes back by itself on next use (a diff
+    /// cache, a viewed-mark memo, a file's git state) - never the user's
+    /// content (text, unsaved work, cursors, open files). Called once per
+    /// idle spell; the next input re-arms it. Default: no-op.
+    fn shed_idle(&mut self) {}
+
     /// The session's client left: its terminal or pane closed, or it
     /// moved to another session with the switcher (the session stays,
     /// detached). A client may come back (`--attach`, a switch back), so

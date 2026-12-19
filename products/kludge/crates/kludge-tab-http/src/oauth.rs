@@ -635,6 +635,46 @@ type Slot = Arc<tokio::sync::Mutex<Option<Refreshed>>>;
 static IN_FLIGHT: LazyLock<Mutex<HashMap<String, Slot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Drop every in-flight slot nobody holds whose token is no longer
+/// usable (`Refreshed::still_good` false) or that holds none - the memo
+/// a send's refresh leaves, kept in memory only. Called every few minutes
+/// by the server's sweep, so an expired access / refresh token does not
+/// stay until the next send. A held slot (a fetch in progress) is left.
+/// Returns how many went. (The token strings are plain `String`s: there
+/// is no zeroize in this crate's types to apply.)
+pub(crate) fn sweep_in_flight(now: i64) -> usize {
+    let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let before = map.len();
+    map.retain(|_, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        match slot.try_lock() {
+            Ok(g) => g.as_ref().is_some_and(|r| r.still_good(now)),
+            Err(_) => true,
+        }
+    });
+    before - map.len()
+}
+
+/// Slots held (tests).
+#[cfg(test)]
+pub(crate) fn in_flight_has(key: &str) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(key)
+}
+
+/// Tests: put a slot holding `r` under `key`.
+#[cfg(test)]
+pub(crate) fn in_flight_put(key: &str, r: Option<Refreshed>) {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string(), Arc::new(tokio::sync::Mutex::new(r)));
+}
+
 /// The `grant_type=...` form for `grant` (`None`: it can't run unasked).
 fn grant_form(
     o: &OAuth2State,
@@ -1400,6 +1440,49 @@ impl HttpTab {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The sweep drops an expired or empty slot nobody holds, keeps a
+    /// good one and a held one. Keys are this test's own (the map is
+    /// process-wide; other tests' keys are never asserted on).
+    #[test]
+    fn the_sweep_drops_expired_in_flight_slots_and_keeps_good_or_held_ones() {
+        let r = |expires_at: i64| Refreshed {
+            access_token: "at".into(),
+            refresh_token: String::new(),
+            expires_at,
+            fetched_at: 1,
+            token_key: String::new(),
+        };
+        let now = 10_000;
+        in_flight_put("sweep-test:expired", Some(r(now - 1)));
+        in_flight_put("sweep-test:empty", None);
+        in_flight_put("sweep-test:good", Some(r(now + 3600)));
+        in_flight_put("sweep-test:held", Some(r(now - 1)));
+        let held = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("sweep-test:held")
+            .cloned()
+            .unwrap();
+        let guard = held.try_lock().unwrap();
+        sweep_in_flight(now);
+        assert!(!in_flight_has("sweep-test:expired"));
+        assert!(!in_flight_has("sweep-test:empty"));
+        assert!(in_flight_has("sweep-test:good"));
+        assert!(in_flight_has("sweep-test:held"), "a send holds it");
+        drop(guard);
+        drop(held);
+        sweep_in_flight(now);
+        assert!(!in_flight_has("sweep-test:held"));
+        forget_test_key("sweep-test:good");
+    }
+
+    fn forget_test_key(k: &str) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(k);
+    }
 
     /// A refreshed token's `Debug` (a log line, a panic) shows neither
     /// token nor the cache key.

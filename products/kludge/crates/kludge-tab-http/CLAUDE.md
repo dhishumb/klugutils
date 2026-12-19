@@ -424,6 +424,13 @@ level (not inside a slot): hitting Send while a WS is open closes
 the current one and starts a new one against whatever URL is
 typed.
 
+The transcript is bounded (the memory rule; `WsSession::push`, every
+add goes through it): past `WS_MAX_MESSAGES` (5000) or `WS_MAX_BYTES`
+(8 MB of text) the oldest are dropped down to three quarters and the
+first row reads `(N older messages dropped)`; the newest is always kept,
+even one message over the whole budget. Test:
+`ws_bound_tests::the_transcript_is_bounded_and_keeps_the_newest`.
+
 Out of v2 scope: binary frame composition, ping/pong UI,
 per-message-deflate negotiation, reconnect-on-drop.
 
@@ -816,7 +823,11 @@ re-run, refresh-token can't, authorization code returns an error (the
 send goes on with the old token). A process-wide map of per-config
 `tokio::sync::Mutex<Option<Refreshed>>` (key: `manual_cache_key`, the
 cache's) keeps one refresh in flight: a waiter takes the token the
-first got when it differs from its own and is still good. The result
+first got when it differs from its own and is still good. A slot nobody
+holds whose token is gone or expired is removed by the server's
+5-minute `oauth` sweep (`sweep_expired_tokens` -> `oauth::sweep_in_flight`;
+it used to stay until the next refresh of that config). Test:
+`oauth::tests::the_sweep_drops_expired_in_flight_slots_and_keeps_good_or_held_ones`. The result
 rides `SendMsg::Done::oauth` with the `AuthSrc` (`Request`, `Folder`,
 `Collection`; `inherit::auth_origin`), and `apply_oauth_result` puts it
 there - the live request (a clean tab also saves it into the stored

@@ -1,0 +1,9 @@
+[package]
+name = "kludge-idle"
+version.workspace = true
+edition = "2024"
+description = "The long-running server's memory rule: a size bound and a 24-hour age rule for what it keeps, swept by one slow timer with an injectable clock"
+license = "MIT"
+
+# No dependencies: std only.
+[dependencies]

@@ -425,6 +425,12 @@ tab crates don't have to learn the whole app shell to compile.
   the Editor (every buffer's `Buffer::shed_caches`) and Files (preview,
   reloaded on the next render) implement it. Never drop state the user
   would notice — text, cursors, open files, closed folds.
+- **`Tab::shed_idle()`** — the memory rule's deeper shed: the session
+  had no input for 24 hours (`App::tick_idle`, after `shed_caches`, once
+  per idle spell). Drop what comes back by itself on next use: the Git
+  tab's viewed-marks memo and review diff caches, the editor's git state
+  for closed buffers. Default no-op; the same never-drop list as
+  `shed_caches`.
 - **`overlay`** — opaque popup backgrounds. `overlay::clear(frame,
   area)` renders `Clear` and then fills `area` with the `[ui]
   overlay_background` colour when one is set (the default is `"none"`

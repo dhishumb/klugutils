@@ -1214,3 +1214,32 @@ fn a_save_with_a_failing_embedder_keeps_the_editor_and_the_text() {
     press(&mut f.tab, KeyCode::Esc);
     assert!(matches!(f.tab.mode, Mode::Editing(_)));
 }
+
+/// The memory rule: the decoded-image cache holds at most
+/// `IMAGE_CACHE_CAP` images (the newest kept) however many a note shows,
+/// `shed_caches` (a detach, a day without input) empties it, and a
+/// dropped image decodes again on its next draw.
+#[test]
+fn the_image_cache_is_bounded_and_shed_images_decode_again() {
+    let mut f = fx(&[]);
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    for i in 0..20 {
+        f.tab
+            .kv
+            .put(crate::IMAGES_TABLE, format!("img{i}").as_bytes(), &png)
+            .unwrap();
+        assert!(f.tab.cached_image(&format!("img{i}")).is_some());
+    }
+    assert_eq!(f.tab.image_cache.len(), crate::IMAGE_CACHE_CAP);
+    assert!(f.tab.image_cache.peek(&"img19".to_string()).is_some());
+    assert!(f.tab.image_cache.peek(&"img0".to_string()).is_none());
+    f.tab.shed_caches();
+    assert!(f.tab.image_cache.is_empty());
+    assert!(
+        f.tab.cached_image("img0").is_some(),
+        "decoded again from the store"
+    );
+}

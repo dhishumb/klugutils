@@ -13,6 +13,8 @@ kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }
+# The memory rule (`IdleMap`): std only, in-repo.
+kludge-idle    = { path = "../kludge-idle" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"
