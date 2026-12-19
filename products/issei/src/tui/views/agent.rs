@@ -79,19 +79,25 @@ pub struct AgentView {
 
 /// Turns read back from the store per page.
 const OLDER_PAGE: usize = 200;
+/// The chat's top line while older turns are still in the store.
+const MORE_ABOVE: &str = "↑ older turns in the store: ↑ or g reads the next page";
 
 /// The transcript above what the chat keeps in memory, read a page at
-/// a time as the chat is scrolled up to it.
+/// a time as the chat is scrolled up to it. `lines` are exactly the
+/// stored turns from `floor` up to (not including) `base`, and `base`
+/// follows the chat's own floor, so the two meet with no turn missing
+/// or shown twice.
 #[derive(Default)]
 struct Older {
     story: Option<i64>,
     lines: Vec<ChatLine>,
-    /// The oldest turn read (the next page is before it).
+    /// The first turn of `lines` (the next page is before it); `None`
+    /// until a page was read.
     floor: Option<i64>,
-    /// The chat's own floor when the first page was read: when the chat
-    /// lets more lines go, the turns in between are read too.
+    /// Where `lines` end: the chat's floor when they were last brought
+    /// level with it.
     base: Option<i64>,
-    /// Nothing older in the store.
+    /// Nothing older in the store than `floor`.
     done: bool,
 }
 
@@ -265,32 +271,55 @@ impl AgentView {
             };
         }
         let Some(story) = story else { return };
-        if !older.lines.is_empty()
-            && let (Some(from), Some(to)) = (older.base, base)
-            && to > from
-        {
-            let gap = db.turns_between(story, from, to).unwrap_or_default();
-            older.lines.extend(turn_lines(gap, tools));
-            older.base = Some(to);
+        // Level with the chat's floor: the turns it let go since are
+        // read; a floor that moved back (a new session on the story)
+        // takes back what it holds again.
+        match (older.base, base) {
+            (Some(from), Some(to)) if to > from => {
+                let gap = db.turns_between(story, from, to).unwrap_or_default();
+                older.lines.extend(turn_lines(gap, tools));
+                older.base = Some(to);
+            }
+            (Some(from), Some(to)) if to < from => {
+                older.lines.retain(|l| l.turn.is_some_and(|t| t < to));
+                older.floor = older.floor.map(|f| f.min(to));
+                older.base = Some(to);
+            }
+            // The chat holds everything again: nothing is above it.
+            (Some(_), None) => {
+                *older = Older {
+                    story: Some(story),
+                    ..Older::default()
+                }
+            }
+            _ => {}
         }
+        // Nothing stored before the chat: nothing to read.
+        let Some(base) = base else { return };
         if !want || older.done {
             return;
         }
-        let Some(floor) = older.floor.or(base) else {
-            older.done = true;
-            return;
-        };
-        let page = db
-            .turns_before(story, floor, OLDER_PAGE)
+        let floor = older.floor.unwrap_or(base);
+        // One more than a page: whether anything is left above is known,
+        // not guessed from a full page.
+        let mut page = db
+            .turns_before(story, floor, OLDER_PAGE + 1)
             .unwrap_or_default();
-        older.done = page.len() < OLDER_PAGE;
-        if let Some(first) = page.first() {
-            older.floor = Some(first.id);
+        older.done = page.len() <= OLDER_PAGE;
+        if !older.done {
+            page.remove(0);
         }
-        older.base = older.base.or(base);
+        older.floor = Some(page.first().map_or(floor, |t| t.id));
+        older.base = older.base.or(Some(base));
         let mut lines = turn_lines(page, tools);
         lines.append(&mut older.lines);
         older.lines = lines;
+    }
+
+    /// Older turns are known to be left in the store above what is
+    /// shown (said on the chat's top line).
+    fn more_above(&self, base: Option<i64>) -> bool {
+        base.is_some() && self.older.floor.is_some() && !self.older.done
     }
 
     fn send(&mut self) {
@@ -466,9 +495,17 @@ impl AgentView {
                 self.scroll_back == 0,
                 want,
             );
-            let lines = self.chat_lines(self.older.lines.iter().chain(chat), width, theme);
+            let mut lines = Vec::new();
+            if self.more_above(base) {
+                lines.push(Line::from(Span::styled(
+                    MORE_ABOVE,
+                    Style::default().fg(theme.muted),
+                )));
+                lines.push(Line::from(""));
+            }
+            lines.extend(self.chat_lines(self.older.lines.iter().chain(chat), width, theme));
             let max_back = lines.len().saturating_sub(h);
-            if self.scroll_back > max_back && !want && !self.older.done {
+            if self.scroll_back > max_back && !want && base.is_some() && !self.older.done {
                 want = true;
                 continue;
             }
@@ -1003,7 +1040,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::{db::Db, model::Story, tui::EventBus, tui::workspace::Workspace};
+    use crate::{
+        db::Db, model::Story, tui::EventBus, tui::workspace::Workspace, work::session::AgentState,
+    };
 
     /// The transcript this view read from the store goes after a day
     /// undrawn, and is read again (whole) when it is drawn.
@@ -1034,5 +1073,264 @@ mod tests {
         assert!(v.history.is_empty() && v.history_for.is_none());
         v.load_history();
         assert_eq!(v.history.len(), 10, "read again when drawn");
+    }
+
+    /// One agent turn as the agent sends it: text, two files written
+    /// (one change line in the chat, two stored turns), more text, and
+    /// the end of the turn unless `open`.
+    fn turn(st: &mut AgentState, db: &Db, k: usize, open: bool) {
+        use crate::work::acp::AgentEvent;
+        st.said(db, &format!("you {k}"));
+        st.apply(db, &AgentEvent::Text(format!("looking {k}")));
+        st.apply(db, &AgentEvent::FileWritten(format!("/r/a{k}.rs").into()));
+        st.apply(db, &AgentEvent::FileWritten(format!("/r/b{k}.rs").into()));
+        st.apply(db, &AgentEvent::Text(format!("done {k}")));
+        if !open {
+            st.apply(
+                db,
+                &AgentEvent::TurnDone {
+                    stop_reason: "end_turn".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                },
+            );
+        }
+    }
+
+    /// Everything the chat shows, from its top, as stored turns: a change
+    /// line stands for one turn per line of it; a line still streaming
+    /// (not stored yet) is left out.
+    fn shown(v: &AgentView) -> Vec<(TurnRole, String)> {
+        let ws = v.ws.borrow();
+        let chat = &ws.agent_for_selected().unwrap().chat;
+        v.older
+            .lines
+            .iter()
+            .chain(chat)
+            .filter(|l| !l.streaming)
+            .flat_map(|l| match l.role {
+                TurnRole::Tool => l
+                    .text
+                    .lines()
+                    .map(|t| (l.role, t.to_string()))
+                    .collect::<Vec<_>>(),
+                _ => vec![(l.role, l.text.clone())],
+            })
+            .collect()
+    }
+
+    fn stored(v: &AgentView, sid: i64) -> Vec<(TurnRole, String)> {
+        let ws = v.ws.borrow();
+        let turns = ws.db.list_turns(sid).unwrap();
+        turns.into_iter().map(|t| (t.role, t.body)).collect()
+    }
+
+    /// What is shown is what is stored, or the first place it is not.
+    #[track_caller]
+    fn same(v: &AgentView, sid: i64) {
+        let (a, b) = (shown(v), stored(v, sid));
+        if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
+            let w =
+                |x: &[(TurnRole, String)]| x[i.saturating_sub(2)..(i + 3).min(x.len())].to_vec();
+            panic!(
+                "shown {} turns, stored {}; first difference at {i}:\n shown  {:?}\n stored {:?}",
+                a.len(),
+                b.len(),
+                w(&a),
+                w(&b)
+            );
+        }
+    }
+
+    fn draw(v: &mut AgentView) -> Vec<String> {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (w, h) = (80u16, 30u16);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| v.render_chat(f, f.area(), &Theme::default()))
+            .unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    /// `g` until the top of the whole transcript is on screen; the
+    /// number of presses.
+    fn to_top(v: &mut AgentView) -> usize {
+        let g = KeyEvent::new(KeyCode::Char('g'), crossterm::event::KeyModifiers::NONE);
+        for presses in 1..100 {
+            v.on_key(g);
+            let screen = draw(v);
+            // Not at the real top: the top row says that more is coming
+            // (a missing line here shows as a missing turn in `same`).
+            if !screen[1].contains(MORE_ABOVE) {
+                return presses;
+            }
+            // And it is true: there is a turn above the first shown.
+            let ws = v.ws.borrow();
+            let (story, floor) = (v.older.story.unwrap(), v.older.floor.unwrap());
+            assert!(!ws.db.turns_before(story, floor, 1).unwrap().is_empty());
+        }
+        panic!("never reached the top");
+    }
+
+    /// Scrolled from the bottom to the very top, the chat shows every
+    /// stored turn once, in the store's order - whatever the chat let go
+    /// and when: while scrolled up, while the agent's text streams
+    /// between the changes it makes, and after the day-idle trim.
+    #[test]
+    fn scrolled_to_the_top_the_chat_shows_every_stored_turn_once_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut s = Story::new("LONG-2");
+        db.insert_story(&mut s).unwrap();
+        let sid = s.id.unwrap();
+        let ws = Workspace::with_db(db).unwrap().shared();
+        ws.borrow_mut().reload().unwrap();
+        ws.borrow_mut().agent = Some(AgentState::new(sid, Vec::new()));
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = AgentView::new(ws.clone(), bus.sender());
+        let run = |ws: &Shared, from: usize, to: usize, open_last: bool| {
+            let mut w = ws.borrow_mut();
+            let crate::tui::workspace::Workspace { agent, db, .. } = &mut *w;
+            let st = agent.as_mut().unwrap();
+            for k in from..to {
+                turn(st, db, k, open_last && k + 1 == to);
+            }
+        };
+        // Long enough for the chat to let lines go (4 lines a turn).
+        run(&ws, 0, 200, false);
+        draw(&mut v);
+        let top = to_top(&mut v);
+        same(&v, sid);
+        assert!(top > 1, "the first press cannot hold it all");
+        // Scrolled up a little, more turns arrive and the chat lets more
+        // go; the last one still streaming.
+        v.on_key(KeyEvent::new(
+            KeyCode::Char('G'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        draw(&mut v);
+        v.on_key(KeyEvent::new(
+            KeyCode::Up,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        draw(&mut v);
+        run(&ws, 200, 330, true);
+        draw(&mut v);
+        to_top(&mut v);
+        same(&v, sid);
+        // The turn ends; a day later the chat keeps 50 lines.
+        {
+            let mut w = ws.borrow_mut();
+            let crate::tui::workspace::Workspace { agent, db, .. } = &mut *w;
+            let st = agent.as_mut().unwrap();
+            st.apply(
+                db,
+                &crate::work::acp::AgentEvent::TurnDone {
+                    stop_reason: "end_turn".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                },
+            );
+            let later = Instant::now() + Duration::from_secs(25 * 3600);
+            assert!(st.sweep(later));
+            assert_eq!(st.chat.len(), crate::work::session::IDLE_CHAT);
+        }
+        draw(&mut v);
+        to_top(&mut v);
+        same(&v, sid);
+        // Still scrolled up, the story is picked up again: a new session
+        // holds the last page, more than the trimmed one did.
+        {
+            let mut w = ws.borrow_mut();
+            let history = w.db.recent_turns(sid, CHAT_CAP).unwrap();
+            w.agent = Some(AgentState::new(sid, history));
+        }
+        draw(&mut v);
+        same(&v, sid);
+        to_top(&mut v);
+        same(&v, sid);
+        // From the bottom again: the same.
+        v.on_key(KeyEvent::new(
+            KeyCode::Char('G'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        draw(&mut v);
+        to_top(&mut v);
+        same(&v, sid);
+    }
+
+    /// A page read says exactly whether anything is left above it, also
+    /// when what is left is a whole number of pages.
+    #[test]
+    fn the_last_full_page_is_known_to_be_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut s = Story::new("PAGES-1");
+        db.insert_story(&mut s).unwrap();
+        let sid = s.id.unwrap();
+        let ids: Vec<i64> = (0..2 * OLDER_PAGE + 5)
+            .map(|i| db.add_turn(sid, TurnRole::User, &format!("t{i}")).unwrap())
+            .collect();
+        let base = Some(ids[2 * OLDER_PAGE]);
+        let mut older = Older::default();
+        AgentView::older_lines(&mut older, &db, Some(sid), base, true, false, true);
+        assert!(!older.done && older.lines.len() == OLDER_PAGE);
+        AgentView::older_lines(&mut older, &db, Some(sid), base, true, false, true);
+        assert_eq!(older.lines.len(), 2 * OLDER_PAGE);
+        assert!(older.done, "two whole pages were all there was");
+        assert_eq!(older.lines[0].text, "t0");
+    }
+
+    /// A short chat scrolled to its top (nothing older to read) and kept
+    /// there while it grows past what it keeps: the lines it lets go
+    /// are shown above it, none lost - a new story's chat, and one
+    /// picked up with a few turns.
+    #[test]
+    fn a_short_chat_scrolled_up_while_it_grows_loses_no_turn() {
+        for picked_up in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(dir.path()).unwrap();
+            let mut s = Story::new("GROW-1");
+            db.insert_story(&mut s).unwrap();
+            let sid = s.id.unwrap();
+            let history = if picked_up {
+                for i in 0..3 {
+                    db.add_turn(sid, TurnRole::User, &format!("before {i}"))
+                        .unwrap();
+                }
+                db.list_turns(sid).unwrap()
+            } else {
+                Vec::new()
+            };
+            let ws = Workspace::with_db(db).unwrap().shared();
+            ws.borrow_mut().reload().unwrap();
+            ws.borrow_mut().agent = Some(AgentState::new(sid, history));
+            let bus: EventBus<Msg> = EventBus::new();
+            let mut v = AgentView::new(ws.clone(), bus.sender());
+            // More than a screen, less than the chat lets go.
+            {
+                let mut w = ws.borrow_mut();
+                let crate::tui::workspace::Workspace { agent, db, .. } = &mut *w;
+                for k in 0..10 {
+                    turn(agent.as_mut().unwrap(), db, k, false);
+                }
+            }
+            draw(&mut v);
+            to_top(&mut v);
+            assert!(v.scroll_back > 0, "scrolled up");
+            same(&v, sid);
+            {
+                let mut w = ws.borrow_mut();
+                let crate::tui::workspace::Workspace { agent, db, .. } = &mut *w;
+                for k in 10..200 {
+                    turn(agent.as_mut().unwrap(), db, k, false);
+                }
+            }
+            draw(&mut v);
+            to_top(&mut v);
+            same(&v, sid);
+        }
     }
 }

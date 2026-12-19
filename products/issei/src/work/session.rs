@@ -26,6 +26,9 @@ pub struct ChatLine {
     /// The stored turn it shows (the first, for merged change lines);
     /// `None` until it is stored.
     pub turn: Option<i64>,
+    /// The last stored turn it shows: `turn` but for a change line that
+    /// several changes were merged into (consecutive turns).
+    pub last: Option<i64>,
 }
 
 impl ChatLine {
@@ -35,6 +38,7 @@ impl ChatLine {
             text,
             streaming: false,
             turn,
+            last: turn,
         }
     }
 }
@@ -163,8 +167,10 @@ pub struct AgentState {
     tools: HashMap<String, usize>,
     tool_titles: HashMap<String, String>,
     /// `Some(id)`: the stored turns before `id` are not in `chat` (the
-    /// view reads them from the store when scrolled to); `None`: the
-    /// chat holds the whole transcript.
+    /// view reads them from the store when scrolled to) and every one
+    /// from `id` on is, in the store's order; `None`: the chat holds the
+    /// whole transcript. Exact because the chat is in the store's order:
+    /// a line is stored before any line after it ([`AgentState::settle`]).
     pub earlier: Option<i64>,
     /// The last time the session was used (an event, a line sent).
     used: crate::sweep::Stamp,
@@ -225,16 +231,34 @@ impl AgentState {
         if drop == 0 {
             return;
         }
+        let gone = self.chat[..drop].iter().filter_map(|l| l.last).max();
         self.chat.drain(..drop);
-        // Everything stored before the oldest line still here; nothing
-        // stored here at all: the whole transcript is before.
-        self.earlier = Some(
-            self.chat
-                .iter()
-                .filter_map(|l| l.turn)
-                .min()
-                .unwrap_or(i64::MAX),
-        );
+        // The first turn still here; none stored here yet: the one after
+        // the last that went (the next to be stored is no lower).
+        if let Some(e) = self
+            .chat
+            .iter()
+            .find_map(|l| l.turn)
+            .or(gone.map(|g| g + 1))
+        {
+            self.earlier = Some(e);
+        }
+    }
+
+    /// An agent line still streaming at the end of the chat is stored
+    /// now, before the line that comes after it: nothing more is added
+    /// to it once another line follows (more text starts a new line), and
+    /// the store keeps the chat's order - what the view's paging relies
+    /// on. Called before anything else is stored.
+    fn settle(&mut self, db: &Db) {
+        if let Some(l) = self.chat.last_mut()
+            && l.role == TurnRole::Agent
+            && l.streaming
+        {
+            l.streaming = false;
+            l.turn = db.add_turn(self.story_id, TurnRole::Agent, &l.text).ok();
+            l.last = l.turn;
+        }
     }
 
     /// A chat line, the oldest going past [`CHAT_CAP`].
@@ -299,6 +323,7 @@ impl AgentState {
     /// The developer's line, in the chat and the store (no agent yet).
     pub fn said(&mut self, db: &Db, text: &str) {
         self.used.touch(std::time::Instant::now());
+        self.settle(db);
         let turn = db.add_turn(self.story_id, TurnRole::User, text).ok();
         self.push_chat(ChatLine::new(TurnRole::User, text.to_string(), turn));
     }
@@ -313,33 +338,28 @@ impl AgentState {
     /// A line from issei itself, in the chat and the store.
     pub fn system(&mut self, db: &Db, text: impl Into<String>) {
         let text = text.into();
+        self.settle(db);
         let turn = db.add_turn(self.story_id, TurnRole::System, &text).ok();
         self.push_chat(ChatLine::new(TurnRole::System, text, turn));
     }
 
-    /// The turn is over: every agent line still streaming is final and
-    /// goes to the store (a change line may sit after the last one).
+    /// The turn is over: the agent line still streaming (only the last
+    /// line can be) is final and goes to the store.
     fn finish_streaming(&mut self, db: &Db) {
-        let story_id = self.story_id;
-        for l in self
-            .chat
-            .iter_mut()
-            .filter(|l| l.role == TurnRole::Agent && l.streaming)
-        {
-            l.streaming = false;
-            l.turn = db.add_turn(story_id, TurnRole::Agent, &l.text).ok();
-        }
+        self.settle(db);
         self.trim_chat(CHAT_CAP);
     }
 
     /// A change the agent made, as one chat line (merged into the
     /// previous change line while the agent's text has not moved on).
     fn change(&mut self, db: &Db, text: String) {
+        self.settle(db);
         let turn = db.add_turn(self.story_id, TurnRole::Tool, &text).ok();
         match self.chat.last_mut() {
             Some(l) if l.role == TurnRole::Tool => {
                 l.text.push('\n');
                 l.text.push_str(&text);
+                l.last = turn.or(l.last);
             }
             _ => self.push_chat(ChatLine::new(TurnRole::Tool, text, turn)),
         }
@@ -381,6 +401,7 @@ impl AgentState {
         }
         let h = h.clone();
         self.used.touch(std::time::Instant::now());
+        self.settle(db);
         let turn = db.add_turn(self.story_id, TurnRole::User, text).ok();
         self.push_chat(ChatLine::new(
             TurnRole::User,
@@ -700,19 +721,21 @@ mod tests {
         assert!(n.unwrap().contains("finished"));
         assert!(!st.busy && !st.chat[0].streaming);
         let turns = db.list_turns(id).unwrap();
+        // Stored in the order shown: the text, then the change after it
+        // (the text was stored when the change came).
         assert_eq!(turns.len(), 2, "{turns:?}");
-        assert_eq!(turns[0].role, TurnRole::Tool);
-        assert_eq!(turns[1].body, "Hello");
+        assert_eq!(turns[0].body, "Hello");
+        assert_eq!(turns[1].role, TurnRole::Tool);
         assert_eq!((st.input_tokens, st.output_tokens), (3, 4));
 
         // The change is a chat line too (what happened, in the
-        // conversation), and reopening loads both.
+        // conversation), and reopening loads both, in the same order.
         assert_eq!(st.chat[1].role, TurnRole::Tool);
         assert_eq!(st.chat[1].text, "± a.rs (+2 −1)");
         let again = AgentState::new(id, db.list_turns(id).unwrap());
         assert_eq!(again.chat.len(), 2);
-        assert_eq!(again.chat[0].role, TurnRole::Tool);
-        assert_eq!(again.chat[1].role, TurnRole::Agent);
+        assert_eq!(again.chat[0].role, TurnRole::Agent);
+        assert_eq!(again.chat[1].role, TurnRole::Tool);
     }
 
     fn tool_call(id: &str, title: &str) -> AgentEvent {
@@ -812,17 +835,20 @@ mod tests {
         assert!(bytes <= CHAT_BYTES, "{bytes}");
     }
 
-    /// A line still streaming is never trimmed before it is stored.
+    /// A line still streaming is never trimmed before it is stored, and
+    /// it is stored before whatever comes after it: the store keeps the
+    /// chat's order, and the chat's floor (`earlier`) is exact.
     #[test]
-    fn a_streaming_line_is_kept_until_it_is_stored() {
+    fn a_streaming_line_is_kept_until_it_is_stored_in_its_place() {
         let (_d, db, id) = db_with_story();
         let mut st = AgentState::new(id, Vec::new());
-        st.apply(&db, &AgentEvent::Text("the answer".into()));
         for i in 0..CHAT_CAP * 2 {
-            st.change(&db, format!("change {i}"));
             st.system(&db, format!("line {i}"));
+            st.apply(&db, &AgentEvent::Text(format!("text {i}")));
+            assert!(st.chat.last().unwrap().streaming, "the newest line stays");
+            st.change(&db, format!("change {i}"));
         }
-        assert!(st.chat[0].streaming && st.chat[0].text == "the answer");
+        st.apply(&db, &AgentEvent::Text("the answer".into()));
         st.apply(
             &db,
             &AgentEvent::TurnDone {
@@ -833,7 +859,45 @@ mod tests {
         );
         assert!(st.chat.len() <= CHAT_CAP);
         let turns = db.list_turns(id).unwrap();
-        assert!(turns.iter().any(|t| t.body == "the answer"));
+        let bodies: Vec<&str> = turns.iter().map(|t| t.body.as_str()).collect();
+        assert_eq!(&bodies[..3], ["line 0", "text 0", "change 0"]);
+        assert_eq!(bodies.last(), Some(&"the answer"));
+        // What the chat holds is the store from `earlier` on, line for
+        // line.
+        let from = st.earlier.unwrap();
+        let tail: Vec<&str> = turns
+            .iter()
+            .filter(|t| t.id >= from)
+            .map(|t| t.body.as_str())
+            .collect();
+        let chat: Vec<&str> = st.chat.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(tail, chat);
+    }
+
+    /// Big lines can push out every stored line and leave only the one
+    /// still streaming: the floor is then where that one will be stored,
+    /// so the lines after it are not taken for older ones.
+    #[test]
+    fn the_floor_stays_exact_when_only_an_unstored_line_is_left() {
+        let (_d, db, id) = db_with_story();
+        let mut st = AgentState::new(id, Vec::new());
+        for i in 0..6 {
+            st.system(&db, format!("{i}{}", "s".repeat(200 * 1024)));
+        }
+        st.apply(&db, &AgentEvent::Text("a".repeat(900 * 1024)));
+        assert_eq!(st.chat.len(), 1, "only the streaming line is left");
+        st.system(&db, "after");
+        let from = st.earlier.unwrap();
+        let tail: Vec<String> = db
+            .list_turns(id)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.id >= from)
+            .map(|t| t.body)
+            .collect();
+        let chat: Vec<String> = st.chat.iter().map(|l| l.text.clone()).collect();
+        assert_eq!(tail.len(), chat.len());
+        assert!(tail == chat, "the chat is not the store from its floor on");
     }
 
     /// The age rule with a moved clock: a session unused for a day keeps
