@@ -1,0 +1,693 @@
+//! Sorting, filtering and searching rows: the logic behind both the
+//! session's query methods and the UI's tables, kept free of UI types.
+//!
+//! Filter syntax (per column, case-insensitive):
+//! - `text`: the cell contains `text`
+//! - `!text`: the cell does not contain `text`
+//! - `>N`, `>=N`, `<N`, `<=N`, `=N`: numeric comparison against the
+//!   column's sort value (bytes, port, duration in ms, level rank)
+//!
+//! Search: every whitespace-separated term must appear somewhere in the
+//! row's search text.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::hash::Hash;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Connection, LogRecord, Millis};
+
+/// A value to sort a column by.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SortKey {
+    Num(i64),
+    Text(String),
+    /// No value: sorts after everything else in either direction.
+    Missing,
+}
+
+impl SortKey {
+    fn num(&self) -> Option<i64> {
+        match self {
+            SortKey::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+fn cmp_keys(a: &SortKey, b: &SortKey) -> Ordering {
+    match (a, b) {
+        (SortKey::Num(x), SortKey::Num(y)) => x.cmp(y),
+        (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
+        (SortKey::Num(_), SortKey::Text(_)) => Ordering::Less,
+        (SortKey::Text(_), SortKey::Num(_)) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDir {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl SortDir {
+    pub fn flip(self) -> SortDir {
+        match self {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        }
+    }
+}
+
+/// Something that can be shown as a table row.
+pub trait Tabular: Clone {
+    type Column: Copy + Eq + Hash + Debug + Send + Sync + 'static;
+
+    /// All columns, in display order.
+    fn columns() -> &'static [Self::Column];
+    fn column_title(col: Self::Column) -> &'static str;
+    /// Stable identity, used to replace a row when an update arrives.
+    fn row_id(&self) -> u64;
+    /// Display text of a cell. `now_ms` is for columns that depend on the
+    /// time (durations of open connections).
+    fn cell(&self, col: Self::Column, now_ms: Millis) -> String;
+    fn sort_key(&self, col: Self::Column, now_ms: Millis) -> SortKey;
+    /// Text the free-text search looks in. Defaults to every cell.
+    fn search_text(&self, now_ms: Millis) -> String {
+        Self::columns()
+            .iter()
+            .map(|c| self.cell(*c, now_ms))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Sort, per-column filters and search over a [`Tabular`] type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Query<C> {
+    pub sort: Option<(C, SortDir)>,
+    pub filters: Vec<(C, String)>,
+    pub search: String,
+}
+
+impl<C> Default for Query<C> {
+    fn default() -> Self {
+        Query {
+            sort: None,
+            filters: Vec::new(),
+            search: String::new(),
+        }
+    }
+}
+
+impl<C: Copy + Eq> Query<C> {
+    pub fn sorted(mut self, col: C, dir: SortDir) -> Self {
+        self.sort = Some((col, dir));
+        self
+    }
+
+    pub fn filter(mut self, col: C, text: impl Into<String>) -> Self {
+        self.set_filter(col, text);
+        self
+    }
+
+    pub fn search(mut self, text: impl Into<String>) -> Self {
+        self.search = text.into();
+        self
+    }
+
+    /// Set (or, with empty text, remove) the filter on one column.
+    pub fn set_filter(&mut self, col: C, text: impl Into<String>) {
+        let text = text.into();
+        self.filters.retain(|(c, _)| *c != col);
+        if !text.trim().is_empty() {
+            self.filters.push((col, text));
+        }
+    }
+
+    /// Header click: sort by `col` ascending, or flip if already sorted by it.
+    pub fn toggle_sort(&mut self, col: C) {
+        self.sort = match self.sort {
+            Some((c, dir)) if c == col => Some((c, dir.flip())),
+            _ => Some((col, SortDir::Asc)),
+        };
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty() && self.search.trim().is_empty()
+    }
+}
+
+enum Matcher {
+    Contains(String),
+    NotContains(String),
+    Cmp(Ordering, bool, i64),
+}
+
+fn matcher(text: &str) -> Matcher {
+    let t = text.trim();
+    let num = |s: &str| s.trim().parse::<i64>().ok();
+    if let Some(n) = t.strip_prefix(">=").and_then(num) {
+        return Matcher::Cmp(Ordering::Greater, true, n);
+    }
+    if let Some(n) = t.strip_prefix("<=").and_then(num) {
+        return Matcher::Cmp(Ordering::Less, true, n);
+    }
+    if let Some(n) = t.strip_prefix('>').and_then(num) {
+        return Matcher::Cmp(Ordering::Greater, false, n);
+    }
+    if let Some(n) = t.strip_prefix('<').and_then(num) {
+        return Matcher::Cmp(Ordering::Less, false, n);
+    }
+    if let Some(n) = t.strip_prefix('=').and_then(num) {
+        return Matcher::Cmp(Ordering::Equal, true, n);
+    }
+    if let Some(rest) = t.strip_prefix('!') {
+        return Matcher::NotContains(rest.to_lowercase());
+    }
+    Matcher::Contains(t.to_lowercase())
+}
+
+impl Matcher {
+    fn test<T: Tabular>(&self, row: &T, col: T::Column, now_ms: Millis) -> bool {
+        match self {
+            Matcher::Contains(s) => row.cell(col, now_ms).to_lowercase().contains(s),
+            Matcher::NotContains(s) => !row.cell(col, now_ms).to_lowercase().contains(s),
+            Matcher::Cmp(ord, or_equal, n) => match row.sort_key(col, now_ms).num() {
+                Some(v) => {
+                    let o = v.cmp(n);
+                    o == *ord || (*or_equal && o == Ordering::Equal)
+                }
+                None => false,
+            },
+        }
+    }
+}
+
+/// Indices of `rows` that pass `query`, in query order. Rows that compare
+/// equal keep their original (arrival) order.
+pub fn select<T: Tabular>(rows: &[T], query: &Query<T::Column>, now_ms: Millis) -> Vec<usize> {
+    let matchers: Vec<(T::Column, Matcher)> = query
+        .filters
+        .iter()
+        .map(|(c, t)| (*c, matcher(t)))
+        .collect();
+    let terms: Vec<String> = query
+        .search
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    let mut idx: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matchers.iter().all(|(c, m)| m.test(*r, *c, now_ms)))
+        .filter(|(_, r)| {
+            if terms.is_empty() {
+                return true;
+            }
+            let hay = r.search_text(now_ms).to_lowercase();
+            terms.iter().all(|t| hay.contains(t.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let Some((col, dir)) = query.sort {
+        let keys: HashMap<usize, SortKey> = idx
+            .iter()
+            .map(|&i| (i, rows[i].sort_key(col, now_ms)))
+            .collect();
+        idx.sort_by(|a, b| {
+            let (ka, kb) = (&keys[a], &keys[b]);
+            match (ka, kb) {
+                (SortKey::Missing, SortKey::Missing) => Ordering::Equal,
+                (SortKey::Missing, _) => Ordering::Greater,
+                (_, SortKey::Missing) => Ordering::Less,
+                _ => match dir {
+                    SortDir::Asc => cmp_keys(ka, kb),
+                    SortDir::Desc => cmp_keys(kb, ka),
+                },
+            }
+        });
+    }
+    idx
+}
+
+/// Rows keyed by [`Tabular::row_id`], in arrival order, capped in size.
+#[derive(Clone, Debug)]
+pub struct TableData<T: Tabular> {
+    rows: Vec<T>,
+    index: HashMap<u64, usize>,
+    cap: usize,
+    version: u64,
+    layout: u64,
+}
+
+impl<T: Tabular> TableData<T> {
+    /// Keep at most `cap` rows; the oldest are dropped first.
+    pub fn new(cap: usize) -> Self {
+        TableData {
+            rows: Vec::new(),
+            index: HashMap::new(),
+            cap: cap.max(1),
+            version: 0,
+            layout: 0,
+        }
+    }
+
+    /// Insert a row, or replace the row with the same id. Returns true when
+    /// the row is new.
+    pub fn upsert(&mut self, row: T) -> bool {
+        self.version += 1;
+        let id = row.row_id();
+        if let Some(&i) = self.index.get(&id) {
+            self.rows[i] = row;
+            return false;
+        }
+        self.index.insert(id, self.rows.len());
+        self.rows.push(row);
+        if self.rows.len() > self.cap {
+            let drop = (self.cap / 10).max(1).min(self.rows.len());
+            self.rows.drain(..drop);
+            self.layout += 1;
+            self.index = self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.row_id(), i))
+                .collect();
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.version += 1;
+        self.layout += 1;
+        self.rows.clear();
+        self.index.clear();
+    }
+
+    pub fn rows(&self) -> &[T] {
+        &self.rows
+    }
+
+    pub fn get(&self, id: u64) -> Option<&T> {
+        self.index.get(&id).map(|&i| &self.rows[i])
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Changes on every upsert and clear; lets a view skip recomputing.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Changes when row indices shift (clear, or the oldest rows dropped
+    /// at the cap). Indices from [`TableData::select`] are only valid for
+    /// the layout they were computed under.
+    pub fn layout(&self) -> u64 {
+        self.layout
+    }
+
+    /// Indices of matching rows, in query order.
+    pub fn select(&self, query: &Query<T::Column>, now_ms: Millis) -> Vec<usize> {
+        select(&self.rows, query, now_ms)
+    }
+
+    /// Matching rows, cloned, in query order.
+    pub fn query(&self, query: &Query<T::Column>, now_ms: Millis) -> Vec<T> {
+        self.select(query, now_ms)
+            .into_iter()
+            .map(|i| self.rows[i].clone())
+            .collect()
+    }
+}
+
+/// Columns of the Connections table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnColumn {
+    Time,
+    Host,
+    Port,
+    Protocol,
+    Service,
+    State,
+    BytesIn,
+    BytesOut,
+    Duration,
+}
+
+/// Columns of the Logs table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogColumn {
+    Time,
+    Level,
+    Source,
+    Message,
+}
+
+/// `HH:MM:SS.mmm` in local time.
+pub fn clock(ms: Millis) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms as i64).single() {
+        Some(t) => t.format("%H:%M:%S%.3f").to_string(),
+        None => String::new(),
+    }
+}
+
+/// `1.2 KB`, `3.4 MB`.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// `850ms`, `12.3s`, `4m05s`, `2h03m`.
+pub fn human_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else if ms < 3_600_000 {
+        format!("{}m{:02}s", ms / 60_000, (ms / 1000) % 60)
+    } else {
+        format!("{}h{:02}m", ms / 3_600_000, (ms / 60_000) % 60)
+    }
+}
+
+fn opt_num(v: Option<u64>) -> SortKey {
+    v.map(|n| SortKey::Num(n as i64))
+        .unwrap_or(SortKey::Missing)
+}
+
+impl Tabular for Connection {
+    type Column = ConnColumn;
+
+    fn columns() -> &'static [ConnColumn] {
+        use ConnColumn::*;
+        &[
+            Time, Host, Port, Protocol, Service, State, BytesIn, BytesOut, Duration,
+        ]
+    }
+
+    fn column_title(col: ConnColumn) -> &'static str {
+        match col {
+            ConnColumn::Time => "Time",
+            ConnColumn::Host => "Host",
+            ConnColumn::Port => "Port",
+            ConnColumn::Protocol => "Proto",
+            ConnColumn::Service => "Service",
+            ConnColumn::State => "State",
+            ConnColumn::BytesIn => "Bytes in",
+            ConnColumn::BytesOut => "Bytes out",
+            ConnColumn::Duration => "Duration",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id
+    }
+
+    fn cell(&self, col: ConnColumn, now_ms: Millis) -> String {
+        match col {
+            ConnColumn::Time => clock(self.first_seen_ms),
+            ConnColumn::Host => match &self.host {
+                Some(h) => format!("{h} ({})", self.remote.ip()),
+                None => self.remote.ip().to_string(),
+            },
+            ConnColumn::Port => self.service_port().to_string(),
+            ConnColumn::Protocol => self.protocol.as_str().to_string(),
+            ConnColumn::Service => self.service.as_ref().map(|s| s.label()).unwrap_or_default(),
+            ConnColumn::State => self.state.as_str().to_string(),
+            ConnColumn::BytesIn => self.bytes_in.map(human_bytes).unwrap_or_default(),
+            ConnColumn::BytesOut => self.bytes_out.map(human_bytes).unwrap_or_default(),
+            ConnColumn::Duration => human_duration(self.duration_ms(now_ms)),
+        }
+    }
+
+    fn sort_key(&self, col: ConnColumn, now_ms: Millis) -> SortKey {
+        match col {
+            ConnColumn::Time => SortKey::Num(self.first_seen_ms as i64),
+            ConnColumn::Port => SortKey::Num(i64::from(self.service_port())),
+            ConnColumn::BytesIn => opt_num(self.bytes_in),
+            ConnColumn::BytesOut => opt_num(self.bytes_out),
+            ConnColumn::Duration => SortKey::Num(self.duration_ms(now_ms) as i64),
+            ConnColumn::Service if self.service.is_none() => SortKey::Missing,
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+
+    fn search_text(&self, now_ms: Millis) -> String {
+        format!(
+            "{} {} {} {}",
+            Self::columns()
+                .iter()
+                .map(|c| self.cell(*c, now_ms))
+                .collect::<Vec<_>>()
+                .join(" "),
+            self.local,
+            self.process,
+            match self.direction {
+                crate::model::Direction::Inbound => "inbound",
+                crate::model::Direction::Outbound => "outbound",
+            }
+        )
+    }
+}
+
+impl Tabular for LogRecord {
+    type Column = LogColumn;
+
+    fn columns() -> &'static [LogColumn] {
+        &[
+            LogColumn::Time,
+            LogColumn::Level,
+            LogColumn::Source,
+            LogColumn::Message,
+        ]
+    }
+
+    fn column_title(col: LogColumn) -> &'static str {
+        match col {
+            LogColumn::Time => "Time",
+            LogColumn::Level => "Level",
+            LogColumn::Source => "Source",
+            LogColumn::Message => "Message",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        self.id
+    }
+
+    fn cell(&self, col: LogColumn, _now_ms: Millis) -> String {
+        match col {
+            LogColumn::Time => clock(self.ts_ms),
+            LogColumn::Level => self.level.as_str().to_string(),
+            LogColumn::Source => self.source_label(),
+            LogColumn::Message => self.message.clone(),
+        }
+    }
+
+    fn sort_key(&self, col: LogColumn, now_ms: Millis) -> SortKey {
+        match col {
+            // Ties (same millisecond) keep arrival order: the sort is stable.
+            LogColumn::Time => SortKey::Num(self.ts_ms as i64),
+            LogColumn::Level => SortKey::Num(self.level as i64),
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+
+    fn search_text(&self, _now_ms: Millis) -> String {
+        let mut s = format!(
+            "{} {} {} {}",
+            self.level.as_str(),
+            self.source_label(),
+            self.source.short(),
+            self.raw
+        );
+        for (k, v) in &self.fields {
+            s.push(' ');
+            s.push_str(k);
+            s.push('=');
+            s.push_str(v);
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+    use std::collections::BTreeMap;
+
+    fn log(id: u64, ts: u64, level: Level, target: &str, msg: &str) -> LogRecord {
+        LogRecord {
+            id,
+            pid: 1,
+            ts_ms: ts,
+            level,
+            source: LogSource::Stdout,
+            target: (!target.is_empty()).then(|| target.to_string()),
+            message: msg.to_string(),
+            fields: BTreeMap::new(),
+            format: LineFormat::Text,
+            raw: msg.to_string(),
+        }
+    }
+
+    fn conn(
+        id: u64,
+        port: u16,
+        bytes_in: Option<u64>,
+        first: u64,
+        closed: Option<u64>,
+    ) -> Connection {
+        Connection {
+            id,
+            pid: 1,
+            process: "app".into(),
+            protocol: Protocol::Tcp,
+            local: "127.0.0.1:50000".parse().unwrap(),
+            remote: format!("10.0.0.{id}:{port}").parse().unwrap(),
+            host: None,
+            service: crate::services::port_service(port, Protocol::Tcp),
+            state: ConnState::Established,
+            direction: Direction::Outbound,
+            bytes_in,
+            bytes_out: Some(0),
+            first_seen_ms: first,
+            last_seen_ms: first,
+            closed_ms: closed,
+        }
+    }
+
+    fn sample_logs() -> TableData<LogRecord> {
+        let mut t = TableData::new(100);
+        t.upsert(log(1, 300, Level::Info, "web", "GET / 200"));
+        t.upsert(log(2, 100, Level::Error, "db", "connection refused"));
+        t.upsert(log(3, 200, Level::Warn, "web", "slow request"));
+        t.upsert(log(4, 200, Level::Debug, "", "tick"));
+        t
+    }
+
+    fn ids(t: &TableData<LogRecord>, q: &Query<LogColumn>) -> Vec<u64> {
+        t.query(q, 0).iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn sorts_by_level_severity_and_time() {
+        let t = sample_logs();
+        assert_eq!(ids(&t, &Query::default()), vec![1, 2, 3, 4]);
+        let q = Query::default().sorted(LogColumn::Level, SortDir::Desc);
+        assert_eq!(ids(&t, &q), vec![2, 3, 1, 4]);
+        // Stable: rows 3 and 4 share ts 200 and keep arrival order.
+        let q = Query::default().sorted(LogColumn::Time, SortDir::Asc);
+        assert_eq!(ids(&t, &q), vec![2, 3, 4, 1]);
+        let q = Query::default().sorted(LogColumn::Source, SortDir::Asc);
+        assert_eq!(ids(&t, &q), vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn filters_and_search() {
+        let t = sample_logs();
+        let q = Query::default().filter(LogColumn::Source, "WEB");
+        assert_eq!(ids(&t, &q), vec![1, 3]);
+        let q = Query::default().filter(LogColumn::Source, "!web");
+        assert_eq!(ids(&t, &q), vec![2, 4]);
+        // level rank: Warn and above
+        let q = Query::default().filter(LogColumn::Level, format!(">={}", Level::Warn as i64));
+        assert_eq!(ids(&t, &q), vec![2, 3]);
+        let q = Query::default().search("refused DB");
+        assert_eq!(ids(&t, &q), vec![2]);
+        let q = Query::default().search("web slow");
+        assert_eq!(ids(&t, &q), vec![3]);
+        // clearing a filter with empty text
+        let mut q = Query::default().filter(LogColumn::Source, "web");
+        q.set_filter(LogColumn::Source, "");
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn toggle_sort_flips() {
+        let mut q: Query<LogColumn> = Query::default();
+        q.toggle_sort(LogColumn::Time);
+        assert_eq!(q.sort, Some((LogColumn::Time, SortDir::Asc)));
+        q.toggle_sort(LogColumn::Time);
+        assert_eq!(q.sort, Some((LogColumn::Time, SortDir::Desc)));
+        q.toggle_sort(LogColumn::Level);
+        assert_eq!(q.sort, Some((LogColumn::Level, SortDir::Asc)));
+    }
+
+    #[test]
+    fn connections_numeric_columns_and_missing_values() {
+        let mut t = TableData::new(100);
+        t.upsert(conn(1, 5432, Some(500), 1000, None));
+        t.upsert(conn(2, 443, None, 2000, Some(2500)));
+        t.upsert(conn(3, 6379, Some(10), 3000, None));
+        let q = Query::default().sorted(ConnColumn::BytesIn, SortDir::Desc);
+        let got: Vec<u64> = t.query(&q, 4000).iter().map(|c| c.id).collect();
+        // Missing byte counts sort last in either direction.
+        assert_eq!(got, vec![1, 3, 2]);
+        let q = Query::default().sorted(ConnColumn::BytesIn, SortDir::Asc);
+        let got: Vec<u64> = t.query(&q, 4000).iter().map(|c| c.id).collect();
+        assert_eq!(got, vec![3, 1, 2]);
+        // Duration: open ones run to `now`, closed ones stop.
+        let q = Query::default().sorted(ConnColumn::Duration, SortDir::Asc);
+        let got: Vec<u64> = t.query(&q, 4000).iter().map(|c| c.id).collect();
+        assert_eq!(got, vec![2, 3, 1]);
+        let q = Query::default().filter(ConnColumn::Port, ">1000");
+        let got: Vec<u64> = t.query(&q, 4000).iter().map(|c| c.id).collect();
+        assert_eq!(got, vec![1, 3]);
+        let q = Query::default().filter(ConnColumn::Service, "redis");
+        assert_eq!(t.query(&q, 4000).len(), 1);
+    }
+
+    #[test]
+    fn upsert_replaces_and_cap_evicts_oldest() {
+        let mut t = TableData::new(10);
+        for i in 0..10 {
+            t.upsert(log(i, i, Level::Info, "", "x"));
+        }
+        assert!(!t.upsert(log(5, 5, Level::Error, "", "changed")));
+        assert_eq!(t.get(5).unwrap().level, Level::Error);
+        assert!(t.upsert(log(10, 10, Level::Info, "", "x")));
+        assert_eq!(t.len(), 10);
+        assert!(t.get(0).is_none());
+        assert_eq!(t.get(10).unwrap().id, 10);
+        assert_eq!(t.get(5).unwrap().message, "changed");
+        assert_eq!(t.layout(), 1, "eviction shifts indices");
+        let v = t.version();
+        t.clear();
+        assert!(t.is_empty() && t.version() > v && t.layout() == 2);
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_duration(850), "850ms");
+        assert_eq!(human_duration(65_000), "1m05s");
+    }
+}

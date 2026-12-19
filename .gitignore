@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.DS_Store
+# never committed: env files, keys, captures
+.env
+.env.*
+*.pem
+*.key
+*.pcap
+*.pcapng
+# agent worktrees
+/.claude/worktrees/

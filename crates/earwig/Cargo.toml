@@ -1,0 +1,21 @@
+[package]
+name = "earwig"
+description = "Watch a local app's connections and logs: GUI and CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "earwig"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+earwig-core.workspace = true
+earwig-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+libc = "0.2.191"
+serde_json.workspace = true

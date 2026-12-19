@@ -1,0 +1,167 @@
+//! The window: listening processes on the left, one tab per session.
+
+use std::time::Duration;
+
+use earwig_core::{Session, SessionOptions, capabilities};
+use earwig_ui::{ListenerPicker, PickerAction, SessionView, capabilities_line};
+use egui::{RichText, Ui};
+
+const TITLE: &str = "earwig";
+
+struct EarwigApp {
+    picker: ListenerPicker,
+    sessions: Vec<SessionView>,
+    active: usize,
+    error: Option<String>,
+    caps: earwig_core::Capabilities,
+}
+
+impl EarwigApp {
+    fn new(ctx: &egui::Context) -> Self {
+        EarwigApp {
+            picker: ListenerPicker::new(ctx, Duration::from_secs(2)),
+            sessions: Vec::new(),
+            active: 0,
+            error: None,
+            caps: capabilities(),
+        }
+    }
+
+    fn handle(&mut self, action: PickerAction) {
+        self.error = None;
+        match action {
+            PickerAction::Open(pids) => {
+                for pid in pids {
+                    if let Some(i) = self
+                        .sessions
+                        .iter()
+                        .position(|s| s.session().pid() == pid && s.is_running())
+                    {
+                        self.active = i;
+                        continue;
+                    }
+                    match Session::attach(pid) {
+                        Ok(s) => {
+                            self.sessions.push(SessionView::new(s));
+                            self.active = self.sessions.len() - 1;
+                        }
+                        Err(e) => self.error = Some(format!("pid {pid}: {e}")),
+                    }
+                }
+            }
+            PickerAction::Launch(cmd) => {
+                // Through the shell so quoting, pipes and env assignments
+                // work; a simple command is exec'd in place by sh.
+                let argv = ["/bin/sh".to_string(), "-c".to_string(), cmd.clone()];
+                match Session::launch_with(&argv, SessionOptions::default()) {
+                    Ok(s) => {
+                        self.sessions.push(SessionView::new(s));
+                        self.active = self.sessions.len() - 1;
+                    }
+                    Err(e) => self.error = Some(format!("{cmd}: {e}")),
+                }
+            }
+        }
+    }
+
+    fn session_tabs(&mut self, ui: &mut Ui) {
+        let mut close = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, s) in self.sessions.iter().enumerate() {
+                let mut label = s.title().to_string();
+                if !s.is_running() {
+                    label.push_str(" · ended");
+                }
+                if ui.selectable_label(self.active == i, label).clicked() {
+                    self.active = i;
+                }
+                if ui
+                    .small_button("x")
+                    .on_hover_text("close (kills a process started here)")
+                    .clicked()
+                {
+                    close = Some(i);
+                }
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(i) = close {
+            self.sessions.remove(i);
+            if self.active >= self.sessions.len() {
+                self.active = self.sessions.len().saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl eframe::App for EarwigApp {
+    fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        egui::Panel::left("listeners")
+            .resizable(true)
+            .default_size(340.0)
+            .show(root, |ui| {
+                if let Some(a) = self.picker.show(ui) {
+                    self.handle(a);
+                }
+            });
+        egui::CentralPanel::default().show(root, |ui| {
+            if let Some(e) = &self.error {
+                ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
+            }
+            // Keep background sessions' channels drained.
+            for (i, s) in self.sessions.iter_mut().enumerate() {
+                if i != self.active {
+                    s.pump();
+                }
+            }
+            if self.sessions.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading("earwig");
+                    ui.label("Pick one or more listening processes on the left and press Open,");
+                    ui.label("or run a command under earwig to capture its output too.");
+                    ui.add_space(8.0);
+                    capabilities_line(ui, &self.caps);
+                    ui.label(
+                        RichText::new("Hover the line above for what each mode can see.")
+                            .weak()
+                            .small(),
+                    );
+                });
+                return;
+            }
+            self.session_tabs(ui);
+            ui.separator();
+            if let Some(s) = self.sessions.get_mut(self.active) {
+                s.show(ui);
+            }
+        });
+        if !self.sessions.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
+pub fn run() -> i32 {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_app_id("earwig")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([720.0, 420.0]);
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    match eframe::run_native(
+        TITLE,
+        options,
+        Box::new(|cc| Ok(Box::new(EarwigApp::new(&cc.egui_ctx)))),
+    ) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("earwig: window failed: {e}");
+            1
+        }
+    }
+}

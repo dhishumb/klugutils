@@ -1,0 +1,465 @@
+//! Ready-made views: the listener picker and a session's tabs.
+
+use std::collections::BTreeSet;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use earwig_core::table::{clock, human_bytes};
+use earwig_core::{
+    Capabilities, ConnColumn, ConnState, Connection, Envelope, Event, Level, Listener, LogColumn,
+    LogRecord, Mode, Notice, NoticeLevel, Session, list_listeners,
+};
+use egui::{Color32, RichText, TextEdit, Ui};
+
+use crate::table::{TableStyle, TableView};
+
+const RED: Color32 = Color32::from_rgb(230, 90, 80);
+const ORANGE: Color32 = Color32::from_rgb(230, 160, 60);
+const GREEN: Color32 = Color32::from_rgb(110, 190, 110);
+const BLUE: Color32 = Color32::from_rgb(110, 160, 230);
+const GREY: Color32 = Color32::from_rgb(140, 140, 140);
+
+/// Colour for a log level.
+pub fn level_color(level: Level) -> Option<Color32> {
+    match level {
+        Level::Fatal | Level::Error => Some(RED),
+        Level::Warn => Some(ORANGE),
+        Level::Info | Level::Notice => Some(GREEN),
+        Level::Debug | Level::Trace => Some(GREY),
+        Level::Unknown => None,
+    }
+}
+
+fn conn_color(c: &Connection, col: ConnColumn) -> Option<Color32> {
+    match col {
+        ConnColumn::State => match c.state {
+            ConnState::Established | ConnState::Open => Some(GREEN),
+            ConnState::Closed | ConnState::TimeWait => Some(GREY),
+            ConnState::CloseWait | ConnState::FinWait1 | ConnState::FinWait2 => Some(ORANGE),
+            _ => None,
+        },
+        ConnColumn::Service => c
+            .service
+            .as_ref()
+            .filter(|s| s.category == earwig_core::ServiceCategory::Aws)
+            .map(|_| ORANGE),
+        _ if c.state == ConnState::Closed => Some(GREY),
+        _ => None,
+    }
+}
+
+fn conn_details(c: &Connection) -> String {
+    format!(
+        "{} {} → {}  ({:?}, pid {} {})\nhost: {}\nservice: {}\nstate: {}\nbytes in: {}  bytes out: {}\nfirst seen {}  last seen {}{}",
+        c.protocol.as_str(),
+        c.local,
+        c.remote,
+        c.direction,
+        c.pid,
+        c.process,
+        c.host.as_deref().unwrap_or("(no reverse DNS name)"),
+        c.service
+            .as_ref()
+            .map(|s| s.label())
+            .unwrap_or_else(|| "-".into()),
+        c.state.as_str(),
+        c.bytes_in.map(human_bytes).unwrap_or_else(|| "-".into()),
+        c.bytes_out.map(human_bytes).unwrap_or_else(|| "-".into()),
+        clock(c.first_seen_ms),
+        clock(c.last_seen_ms),
+        c.closed_ms
+            .map(|t| format!("  closed {}", clock(t)))
+            .unwrap_or_default(),
+    )
+}
+
+fn log_details(l: &LogRecord) -> String {
+    let mut s = format!(
+        "{} {} [{}] via {} ({:?})\n{}",
+        clock(l.ts_ms),
+        l.level.as_str(),
+        l.target.as_deref().unwrap_or("-"),
+        l.source.short(),
+        l.format,
+        l.raw
+    );
+    for (k, v) in &l.fields {
+        s.push_str(&format!("\n  {k} = {v}"));
+    }
+    s
+}
+
+/// A connections table with earwig's default columns and colours.
+pub fn connections_table() -> TableView<Connection> {
+    TableView::new(
+        10_000,
+        TableStyle {
+            widths: vec![95.0, 260.0, 55.0, 50.0, 170.0, 95.0, 80.0, 80.0, 70.0],
+            color: conn_color,
+            details: conn_details,
+            noun: "connections",
+        },
+    )
+}
+
+/// A logs table with earwig's default columns and colours.
+pub fn logs_table() -> TableView<LogRecord> {
+    TableView::new(
+        50_000,
+        TableStyle {
+            widths: vec![95.0, 60.0, 170.0],
+            color: |l: &LogRecord, c| match c {
+                LogColumn::Level => level_color(l.level),
+                LogColumn::Message if l.level >= Level::Error => Some(RED),
+                _ => None,
+            },
+            details: log_details,
+            noun: "log lines",
+        },
+    )
+}
+
+/// Placeholder for a tab whose feature arrives in a later phase.
+pub fn placeholder(ui: &mut Ui, title: &str, body: &str) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.heading(title);
+        ui.add_space(8.0);
+        ui.label(RichText::new(body).weak());
+    });
+}
+
+/// One line saying which mode is active and what is missing; the full
+/// list on hover.
+pub fn capabilities_line(ui: &mut Ui, caps: &Capabilities) {
+    let color = match caps.mode {
+        Mode::Full => GREEN,
+        Mode::Reduced => ORANGE,
+    };
+    let mut details = String::new();
+    for f in &caps.features {
+        details.push_str(&format!(
+            "{} {}: {}\n",
+            if f.available { "✔" } else { "✘" },
+            f.feature.label(),
+            f.detail
+        ));
+    }
+    ui.label(RichText::new(&caps.summary).color(color).small())
+        .on_hover_text(details.trim_end());
+}
+
+/// What the user asked the picker to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickerAction {
+    /// Open a session for each of these pids.
+    Open(Vec<u32>),
+    /// Launch this command under earwig.
+    Launch(String),
+}
+
+/// The list of listening processes, refreshed in the background, with
+/// multi-selection by pid.
+pub struct ListenerPicker {
+    listeners: Vec<Listener>,
+    error: Option<String>,
+    rx: Receiver<Result<Vec<Listener>, String>>,
+    selected: BTreeSet<u32>,
+    filter: String,
+    command: String,
+    updated: Option<Instant>,
+}
+
+impl ListenerPicker {
+    /// Starts a thread that lists listeners every `every` and repaints
+    /// `ctx`. The thread ends when the picker is dropped.
+    pub fn new(ctx: &egui::Context, every: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("earwig-listeners".into())
+            .spawn(move || {
+                loop {
+                    let r = list_listeners().map_err(|e| e.to_string());
+                    if tx.send(r).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                    thread::sleep(every);
+                }
+            });
+        ListenerPicker {
+            listeners: Vec::new(),
+            error: None,
+            rx,
+            selected: BTreeSet::new(),
+            filter: String::new(),
+            command: String::new(),
+            updated: None,
+        }
+    }
+
+    pub fn listeners(&self) -> &[Listener] {
+        &self.listeners
+    }
+
+    pub fn selected(&self) -> &BTreeSet<u32> {
+        &self.selected
+    }
+
+    fn drain(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(Ok(l)) => {
+                    self.listeners = l;
+                    self.error = None;
+                    self.updated = Some(Instant::now());
+                    let alive: BTreeSet<u32> = self.listeners.iter().map(|l| l.pid).collect();
+                    self.selected.retain(|p| alive.contains(p));
+                }
+                Ok(Err(e)) => self.error = Some(e),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) -> Option<PickerAction> {
+        self.drain();
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.heading("Listening");
+            if let Some(t) = self.updated {
+                ui.label(
+                    RichText::new(format!("updated {}s ago", t.elapsed().as_secs()))
+                        .weak()
+                        .small(),
+                );
+            }
+        });
+        ui.add(
+            TextEdit::singleline(&mut self.filter)
+                .hint_text("filter by port, name, command")
+                .desired_width(f32::INFINITY),
+        );
+        if let Some(e) = &self.error {
+            ui.colored_label(RED, e);
+        }
+        let f = self.filter.to_lowercase();
+        let rows: Vec<&Listener> = self
+            .listeners
+            .iter()
+            .filter(|l| {
+                f.is_empty()
+                    || l.port.to_string().contains(&f)
+                    || l.name.to_lowercase().contains(&f)
+                    || l.command.to_lowercase().contains(&f)
+                    || l.pid.to_string() == f
+            })
+            .collect();
+        let bottom = 110.0;
+        egui::ScrollArea::vertical()
+            .id_salt("listeners")
+            .max_height((ui.available_height() - bottom).max(100.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(RichText::new("No listening processes found yet.").weak());
+                }
+                for l in rows {
+                    let mut on = self.selected.contains(&l.pid);
+                    let label = format!(":{}  {}  (pid {})", l.port, l.name, l.pid);
+                    let r = ui.checkbox(&mut on, label);
+                    let r = r.on_hover_text(format!(
+                        "{}\nbound on {}",
+                        if l.command.is_empty() {
+                            "(command line not readable)"
+                        } else {
+                            &l.command
+                        },
+                        l.addresses
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    if r.changed() {
+                        if on {
+                            self.selected.insert(l.pid);
+                        } else {
+                            self.selected.remove(&l.pid);
+                        }
+                    }
+                    if r.double_clicked() {
+                        action = Some(PickerAction::Open(vec![l.pid]));
+                    }
+                    if !l.command.is_empty() {
+                        ui.label(RichText::new(&l.command).weak().small());
+                    }
+                }
+            });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let n = self.selected.len();
+            if ui
+                .add_enabled(n > 0, egui::Button::new(format!("Open {n} selected")))
+                .clicked()
+            {
+                action = Some(PickerAction::Open(self.selected.iter().copied().collect()));
+            }
+            if ui.add_enabled(n > 0, egui::Button::new("Clear")).clicked() {
+                self.selected.clear();
+            }
+        });
+        ui.label(RichText::new("Run a command under earwig (captures stdout/stderr):").small());
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                TextEdit::singleline(&mut self.command)
+                    .hint_text("e.g. cargo run --bin server")
+                    .desired_width(ui.available_width() - 50.0),
+            );
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Run").clicked() || enter) && !self.command.trim().is_empty() {
+                action = Some(PickerAction::Launch(self.command.trim().to_string()));
+            }
+        });
+        action
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Traffic,
+    Connections,
+    Logs,
+    Profile,
+}
+
+/// One session's tabs: Traffic, Connections, Logs, Profile.
+pub struct SessionView {
+    session: Session,
+    events: Receiver<Envelope>,
+    pub tab: Tab,
+    connections: TableView<Connection>,
+    logs: TableView<LogRecord>,
+    notices: Vec<Notice>,
+    title: String,
+    exited: Option<String>,
+}
+
+impl SessionView {
+    pub fn new(session: Session) -> Self {
+        let events = session.subscribe();
+        let info = session.info();
+        SessionView {
+            title: format!("{} ({})", info.process.name, info.process.pid),
+            session,
+            events,
+            tab: Tab::Connections,
+            connections: connections_table(),
+            logs: logs_table(),
+            notices: Vec::new(),
+            exited: None,
+        }
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.exited.is_none()
+    }
+
+    /// Move pending events into the tables. Call every frame.
+    pub fn pump(&mut self) {
+        // Bounded per frame so a flood of log lines cannot stall the UI.
+        for _ in 0..20_000 {
+            let Ok(env) = self.events.try_recv() else {
+                break;
+            };
+            match env.event {
+                Event::Connection(c) => self.connections.push(c),
+                Event::Log(l) => self.logs.push(l),
+                Event::Notice(n) => {
+                    if self.notices.len() > 50 {
+                        self.notices.remove(0);
+                    }
+                    self.notices.push(n);
+                }
+                Event::Exited(x) => {
+                    self.exited = Some(match (x.code, x.signal) {
+                        (Some(c), _) => format!("exited with code {c}"),
+                        (None, Some(s)) => format!("killed by signal {s}"),
+                        _ => "process exited".into(),
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        self.pump();
+        let info = self.session.info();
+        ui.horizontal(|ui| {
+            ui.strong(&self.title);
+            ui.label(RichText::new(&info.process.command).weak().small());
+        });
+        ui.horizontal(|ui| {
+            capabilities_line(ui, &info.capabilities);
+            if let Some(x) = &self.exited {
+                ui.colored_label(ORANGE, x);
+            }
+            if let Some(n) = self.notices.last() {
+                let c = match n.level {
+                    NoticeLevel::Info => BLUE,
+                    NoticeLevel::Warn => ORANGE,
+                    NoticeLevel::Error => RED,
+                };
+                let all = self
+                    .notices
+                    .iter()
+                    .map(|n| n.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.label(RichText::new(&n.message).color(c).small())
+                    .on_hover_text(all);
+            }
+        });
+        ui.horizontal(|ui| {
+            for (t, name) in [
+                (Tab::Traffic, "Traffic".to_string()),
+                (
+                    Tab::Connections,
+                    format!("Connections ({})", self.connections.len()),
+                ),
+                (Tab::Logs, format!("Logs ({})", self.logs.len())),
+                (Tab::Profile, "Profile".to_string()),
+            ] {
+                ui.selectable_value(&mut self.tab, t, name);
+            }
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Traffic => placeholder(
+                ui,
+                "Traffic",
+                "Live flows with plaintext HTTP/1.x decoded arrive in a later phase.\n\
+                 They need packet capture: `earwig install` (one-time sudo) plus a build with the `pcap` feature.\n\
+                 Until then, the Connections tab shows every socket with byte counts.",
+            ),
+            Tab::Connections => self.connections.show(ui, "connections"),
+            Tab::Logs => self.logs.show(ui, "logs"),
+            Tab::Profile => placeholder(
+                ui,
+                "Profile",
+                "Per-function time (sampling), call tree, flame graph and heap growth arrive in a later phase.",
+            ),
+        }
+    }
+}
