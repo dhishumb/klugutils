@@ -107,8 +107,15 @@ struct State {
     title: String,
     /// OSC 7: the shell's working directory, when shell integration is on.
     cwd: Option<String>,
-    /// OSC 8 hyperlink targets; cells reference them by index.
-    links: Vec<String>,
+    /// OSC 8 hyperlink targets; cells reference them by index. Bounded
+    /// and collected (`link_id`, `gc_links`).
+    links: crate::links::Links,
+    /// `revision` at the last `Term::sweep`: a term nothing was printed to
+    /// since is not looked at again.
+    swept_rev: u64,
+    /// The OSC being dispatched was cut short by the parser
+    /// (`ApcScanner::osc_truncated`, copied in before every byte fed).
+    osc_truncated: bool,
     /// Absolute index of primary-screen row 0 (rows that ever scrolled into
     /// history count up from 0). Lets prompt marks survive scrolling.
     abs_base: u64,
@@ -198,8 +205,16 @@ struct State {
     pub pending_kitty_images: Vec<KittyImage>,
     /// In-flight Kitty transmissions, keyed by image id. We accumulate
     /// `m=1` chunks here; on `m=0` we move the assembled bytes into
-    /// `pending_kitty_images` and drop the entry.
+    /// `pending_kitty_images` and drop the entry. Bounded in bytes, and a
+    /// transfer left unfinished is dropped (`KITTY_PENDING_TTL`).
     kitty_pending: std::collections::HashMap<u32, PendingTransmission>,
+    /// Ids of transfers dropped for size: their later chunks are ignored
+    /// up to the final one, rather than assembled into half an image.
+    kitty_dropped: Vec<u32>,
+    /// Off in the daemon, whose term never shows an image: graphics
+    /// sequences are then skipped as they arrive, payload and all
+    /// (`Term::keep_images`).
+    keep_images: bool,
 }
 
 /// A row that scrolled off the top: its cells and whether it was soft-
@@ -560,6 +575,17 @@ fn rewrap_rows(
                 && line[end].flags.contains(Flags::WIDE_CONTINUATION)
             {
                 end -= 1;
+            }
+            if end == idx {
+                // A wide char at the start of a row one column wide: it
+                // fits nowhere. A blank stands in for it. Moving the
+                // break back again here (no progress) looped for ever,
+                // a row more each time, until memory ran out: a split
+                // squeezed to one column with CJK or an emoji in its
+                // scrollback took plyd down with every shell in it.
+                chunks.push(vec![Cell::blank(); ncols.max(1)]);
+                idx = (idx + 2).min(line.len());
+                continue;
             }
             let mut chunk: Vec<Cell> = line[idx..end].to_vec();
             if end < line.len() {
@@ -980,6 +1006,16 @@ struct ApcScanner {
     /// Bytes collected inside the current APC sequence (everything between
     /// the opening `_` and the closing terminator, exclusive).
     buf: Vec<u8>,
+    /// The rest of the current APC is skipped, not collected: it grew past
+    /// `APC_MAX`, or images are off (`skip_apc`).
+    dropping: bool,
+    /// Skip every APC (a term that never shows images).
+    skip_apc: bool,
+    /// Bytes of the OSC under way that vte keeps (`ApcState::InOsc`).
+    osc_stored: usize,
+    /// The last OSC to end held more than vte keeps (`VTE_OSC_RAW`):
+    /// vte dispatches it cut short, so it can't be taken at its word.
+    osc_truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -996,6 +1032,9 @@ enum ApcState {
     /// `\`, the APC ends. Anything else aborts (silently — malformed
     /// APCs are common from buggy emitters).
     InApcSawEsc,
+    /// After `ESC ]`: an OSC, passed through to vte as ever, only counted
+    /// (`VTE_OSC_RAW`). Ends where vte's does: BEL, CAN, SUB or ESC.
+    InOsc,
 }
 
 /// Kitty graphics protocol image format. `Png` carries PNG-encoded bytes
@@ -1068,8 +1107,10 @@ pub struct KittyImage {
 
 /// In-flight transmission state for an image-id. Each `m=1` APC appends
 /// to the buffer; the `m=0` APC finalises and emits a `KittyImage`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct PendingTransmission {
+    /// When the last chunk arrived (`KITTY_PENDING_TTL`).
+    touched: std::time::Instant,
     payload: Vec<u8>,
     format: KittyFormat,
     action: u8,
@@ -1085,6 +1126,75 @@ struct PendingTransmission {
     image_number: u32,
 }
 
+impl PendingTransmission {
+    fn new(touched: std::time::Instant) -> Self {
+        Self {
+            touched,
+            payload: Vec::new(),
+            format: KittyFormat::default(),
+            action: 0,
+            raw_width: 0,
+            raw_height: 0,
+            cells_w: 0,
+            cells_h: 0,
+            z_index: 0,
+            delete_spec: 0,
+            offset_x: 0,
+            offset_y: 0,
+            placement_id: 0,
+            image_number: 0,
+        }
+    }
+}
+
+/// Most bytes one APC may carry; past it the rest of it is skipped. A
+/// Kitty image sent in one piece is the large case (chunked ones send
+/// 4 KiB at a time).
+const APC_MAX: usize = 64 * 1024 * 1024;
+/// Most bytes one Kitty transfer may assemble to; a larger one is dropped
+/// whole, never shown cut short.
+const KITTY_TRANSFER_MAX: usize = 64 * 1024 * 1024;
+/// Most bytes of unfinished Kitty transfers a term holds at once.
+const KITTY_PENDING_MAX: usize = 128 * 1024 * 1024;
+/// An unfinished Kitty transfer nothing has been added to for this long
+/// is dropped: its program died or gave up.
+const KITTY_PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Most ids of dropped transfers remembered (`State::kitty_dropped`).
+const KITTY_DROPPED_MAX: usize = 64;
+/// vte's `MAX_OSC_RAW`: the bytes of one OSC it keeps (its default
+/// `no_std` build keeps them in a fixed buffer, so an OSC costs no more
+/// than this however long it is). Past it the rest is dropped without a
+/// word and the sequence is dispatched cut short: `ApcScanner` counts the
+/// same bytes to know when that happened.
+const VTE_OSC_RAW: usize = 1024;
+/// vte's `MAX_OSC_PARAMS`: past its 16th parameter it drops the `;`
+/// separators, so a sequence that long can't be read back as sent.
+const VTE_MAX_OSC_PARAMS: usize = 16;
+
+/// The target of `OSC 8 ; params ; uri`, exactly as printed. The parser
+/// splits at every `;`, and a target may contain them, so the pieces are
+/// joined back; `None` for an empty target (the link ends), and for one
+/// that can't be read back exactly: not UTF-8, longer than a link may be,
+/// or past the parser's parameter limit.
+fn osc8_target(params: &[&[u8]]) -> Option<String> {
+    if params.len() < 3 || params.len() >= VTE_MAX_OSC_PARAMS {
+        return None;
+    }
+    let parts = &params[2..];
+    let len = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len() - 1;
+    if len == 0 || len > crate::links::LINK_URI_MAX {
+        return None;
+    }
+    let mut uri = Vec::with_capacity(len);
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            uri.push(b';');
+        }
+        uri.extend_from_slice(p);
+    }
+    String::from_utf8(uri).ok()
+}
+
 impl ApcScanner {
     /// Feed one byte through the APC filter, releasing zero, one, or two
     /// bytes downstream to vte via the `forward` callback. Inside an APC
@@ -1092,6 +1202,11 @@ impl ApcScanner {
     /// release happens when we'd held an ESC speculatively and it turned
     /// out NOT to be the start of an APC — we have to flush the buffered
     /// ESC and the current byte to vte in order.
+    ///
+    /// Also counts the bytes of each OSC on its way to vte that vte keeps,
+    /// and says at its end whether vte had to drop some
+    /// (`osc_truncated`), so the term never acts on a target vte cut
+    /// short.
     fn step(&mut self, b: u8, mut forward: impl FnMut(u8)) {
         match self.state {
             ApcState::Idle => {
@@ -1106,6 +1221,7 @@ impl ApcScanner {
                     // APC start — drop both bytes from the vte stream.
                     self.state = ApcState::InApc;
                     self.buf.clear();
+                    self.dropping = self.skip_apc;
                 } else {
                     // False alarm — flush the buffered ESC and the current
                     // byte to vte so it can dispatch this as a regular ESC
@@ -1115,10 +1231,35 @@ impl ApcScanner {
                         self.state = ApcState::SawEsc;
                     } else {
                         forward(b);
-                        self.state = ApcState::Idle;
+                        if b == b']' {
+                            self.state = ApcState::InOsc;
+                            self.osc_stored = 0;
+                        } else {
+                            self.state = ApcState::Idle;
+                        }
                     }
                 }
             }
+            ApcState::InOsc => match b {
+                // vte dispatches it on the ESC (released with the next
+                // byte); what follows is decided as after any ESC.
+                0x1b => {
+                    self.osc_truncated = self.osc_stored > VTE_OSC_RAW;
+                    self.state = ApcState::SawEsc;
+                }
+                0x07 | 0x18 | 0x1a => {
+                    self.osc_truncated = self.osc_stored > VTE_OSC_RAW;
+                    forward(b);
+                    self.state = ApcState::Idle;
+                }
+                _ => {
+                    // vte keeps 0x20..=0xff but the `;` that split it.
+                    if b >= 0x20 && b != b';' {
+                        self.osc_stored += 1;
+                    }
+                    forward(b);
+                }
+            },
             ApcState::InApc => {
                 if b == 0x1b {
                     self.state = ApcState::InApcSawEsc;
@@ -1126,7 +1267,7 @@ impl ApcScanner {
                     // Single-byte ST terminator.
                     self.state = ApcState::Idle;
                 } else {
-                    self.buf.push(b);
+                    self.put(b);
                 }
             }
             ApcState::InApcSawEsc => {
@@ -1137,18 +1278,33 @@ impl ApcScanner {
                     // Malformed — the ESC was part of the payload after
                     // all. Push the ESC into the buffer, treat current
                     // byte as next.
-                    self.buf.push(0x1b);
+                    self.put(0x1b);
                     if b == 0x9c {
                         self.state = ApcState::Idle;
                     } else if b == 0x1b {
                         self.state = ApcState::InApcSawEsc;
                     } else {
-                        self.buf.push(b);
+                        self.put(b);
                         self.state = ApcState::InApc;
                     }
                 }
             }
         }
+    }
+
+    /// One byte of an APC's body: collected, unless it is being skipped.
+    /// Past `APC_MAX` the rest of it is skipped and what was collected let
+    /// go: it can only have been an image too large to keep.
+    fn put(&mut self, b: u8) {
+        if self.dropping {
+            return;
+        }
+        if self.buf.len() >= APC_MAX {
+            self.dropping = true;
+            self.buf = Vec::new();
+            return;
+        }
+        self.buf.push(b);
     }
 
     /// If the previous `step` just completed an APC, take ownership of the
@@ -1199,7 +1355,9 @@ impl Term {
                 default_cursor_style: CursorStyle::default(),
                 title: String::new(),
                 cwd: None,
-                links: Vec::new(),
+                links: Default::default(),
+                swept_rev: 0,
+                osc_truncated: false,
                 abs_base: 0,
                 marks: Vec::new(),
                 last_exit: None,
@@ -1226,6 +1384,8 @@ impl Term {
                 apc: ApcScanner::default(),
                 pending_kitty_images: Vec::new(),
                 kitty_pending: std::collections::HashMap::new(),
+                kitty_dropped: Vec::new(),
+                keep_images: true,
             },
         }
     }
@@ -1593,6 +1753,8 @@ impl Term {
                     released_len += 1;
                 }
             });
+            // Read by `osc_dispatch`, which these bytes may set off.
+            self.state.osc_truncated = self.state.apc.osc_truncated;
             for &pb in &released[..released_len] {
                 self.parser.advance(&mut self.state, pb);
             }
@@ -2063,7 +2225,7 @@ impl Term {
     /// Hyperlink under a viewport cell (OSC 8).
     pub fn link_at(&self, row: u16, col: u16) -> Option<&str> {
         let idx = self.cell(row, col)?.link?;
-        self.state.links.get(idx as usize).map(|s| s.as_str())
+        self.state.links.get(idx)
     }
 
     /// Scroll the viewport so the previous (`dir < 0`) or next (`dir > 0`)
@@ -2314,6 +2476,54 @@ impl Term {
         std::mem::take(&mut self.state.pending_kitty_images)
     }
 
+    /// Whether this term collects Kitty images (on by default). The
+    /// daemon's terms never show one and drain them unread, so they turn
+    /// it off and skip every graphics sequence as it arrives instead of
+    /// holding a copy of each image until its last chunk. Nothing else a
+    /// term keeps depends on them.
+    pub fn keep_images(&mut self, keep: bool) {
+        self.state.keep_images = keep;
+        self.state.apc.skip_apc = !keep;
+        if !keep {
+            self.state.kitty_pending = Default::default();
+            self.state.kitty_dropped = Vec::new();
+        }
+    }
+
+    /// The slow sweep (a long-running owner calls it about hourly, with
+    /// the time, so a test can bring its own): let go of what is kept for
+    /// convenience and no longer used. Kitty transfers left unfinished
+    /// past `KITTY_PENDING_TTL`, link targets no cell points at any more,
+    /// and the room a past burst left in buffers now empty. Never the
+    /// screen or the scrollback. A term nothing was printed to since the
+    /// last sweep costs a comparison.
+    pub fn sweep(&mut self, now: std::time::Instant) {
+        let st = &mut self.state;
+        st.drop_stale_kitty(now);
+        if st.revision == st.swept_rev {
+            return;
+        }
+        st.swept_rev = st.revision;
+        if !st.links.is_empty() {
+            st.gc_links();
+        }
+        if st.pending_response.is_empty() {
+            st.pending_response = Vec::new();
+        }
+        if st.pending_kitty_images.is_empty() {
+            st.pending_kitty_images = Vec::new();
+        }
+        if st.apc.buf.is_empty() {
+            st.apc.buf = Vec::new();
+        }
+    }
+
+    /// Link targets held, and their bytes: what the table's bounds are
+    /// about, for tests.
+    pub fn link_table(&self) -> (usize, usize) {
+        (self.state.links.len(), self.state.links.bytes())
+    }
+
     /// How many rows of history are available to scroll into.
     pub fn scrollback_len(&self) -> u16 {
         // Saturate to u16::MAX; in practice DEFAULT_SCROLLBACK_ROWS fits.
@@ -2531,7 +2741,33 @@ impl State {
             });
             return;
         }
-        let entry = self.kitty_pending.entry(id).or_default();
+        let now = std::time::Instant::now();
+        self.drop_stale_kitty(now);
+        // A transfer already dropped for size: skip its chunks, and
+        // forget it at its last one.
+        if let Some(i) = self.kitty_dropped.iter().position(|d| *d == id) {
+            if more == 0 {
+                self.kitty_dropped.swap_remove(i);
+            }
+            return;
+        }
+        let held: usize = self.kitty_pending.values().map(|p| p.payload.len()).sum();
+        let mine = self.kitty_pending.get(&id).map_or(0, |p| p.payload.len());
+        if mine + chunk.len() > KITTY_TRANSFER_MAX || held + chunk.len() > KITTY_PENDING_MAX {
+            self.kitty_pending.remove(&id);
+            if more != 0 {
+                if self.kitty_dropped.len() >= KITTY_DROPPED_MAX {
+                    self.kitty_dropped.remove(0);
+                }
+                self.kitty_dropped.push(id);
+            }
+            return;
+        }
+        let entry = self
+            .kitty_pending
+            .entry(id)
+            .or_insert_with(|| PendingTransmission::new(now));
+        entry.touched = now;
         entry.payload.extend_from_slice(&chunk);
         // Header fields can repeat across chunks; the *first* chunk is
         // authoritative (the spec recommends only setting them there).
@@ -2614,6 +2850,71 @@ impl State {
             "\x1b_G;OK\x1b\\".to_string()
         };
         self.pending_response.extend_from_slice(resp.as_bytes());
+    }
+
+    /// The link table's index for `uri`, held from now on; `None` when it
+    /// can't be (too long, or the table is full even after a collection).
+    fn link_id(&mut self, uri: &str) -> Option<u32> {
+        if let Some(id) = self.links.find(uri) {
+            return Some(id);
+        }
+        if uri.len() > crate::links::LINK_URI_MAX {
+            return None;
+        }
+        if self.links.wants_gc(uri) {
+            self.gc_links();
+        }
+        self.links.push(uri)
+    }
+
+    /// Drop every link target no cell or cursor points at any more, and
+    /// renumber the rest in every place that holds an index, in one step:
+    /// the screen, the saved primary screen, the scrollback and the three
+    /// cursors. Anything else holding an index would be left pointing at
+    /// another target, so there is nothing else.
+    fn gc_links(&mut self) {
+        let mut used = vec![false; self.links.len()];
+        let mut mark = |l: &mut Option<u32>| {
+            if let Some(u) = l.and_then(|i| used.get_mut(i as usize)) {
+                *u = true;
+            }
+        };
+        self.for_each_link(&mut mark);
+        let map = self.links.compact(&used);
+        // An index the table never had (none should exist) is dropped too,
+        // never kept to land on whatever takes its number.
+        self.for_each_link(&mut |l| {
+            if let Some(i) = *l {
+                *l = map.get(i as usize).copied().flatten();
+            }
+        });
+    }
+
+    /// Every place a hyperlink index is held.
+    fn for_each_link(&mut self, f: &mut impl FnMut(&mut Option<u32>)) {
+        self.grid.links_mut().for_each(&mut *f);
+        if let Some(g) = self.saved_primary.as_mut() {
+            g.links_mut().for_each(&mut *f);
+        }
+        for row in self.history.iter_mut() {
+            row.cells.iter_mut().for_each(|c| f(&mut c.link));
+        }
+        f(&mut self.cursor.link);
+        f(&mut self.saved_cursor.link);
+        if let Some(c) = self.saved_primary_cursor.as_mut() {
+            f(&mut c.link);
+        }
+    }
+
+    /// Drop Kitty transfers nothing has been added to for
+    /// `KITTY_PENDING_TTL`: a program that died mid-image never sends the
+    /// last chunk.
+    fn drop_stale_kitty(&mut self, now: std::time::Instant) {
+        self.kitty_pending
+            .retain(|_, p| now.saturating_duration_since(p.touched) < KITTY_PENDING_TTL);
+        if self.kitty_pending.is_empty() {
+            self.kitty_pending.shrink_to_fit();
+        }
     }
 
     /// Clamp the cursor onto the screen, ending a pending wrap: what a
@@ -3901,6 +4202,14 @@ impl Perform for State {
                 // the full screen, so a replica kept the stale one.
                 self.scroll_top = 0;
                 self.scroll_bottom = self.rows.saturating_sub(1);
+                // The links only the cleared screens pointed at go; the
+                // scrollback outlives a reset, and its links with it.
+                // So do unfinished images.
+                if !self.links.is_empty() {
+                    self.gc_links();
+                }
+                self.kitty_pending.clear();
+                self.kitty_dropped.clear();
             }
             _ => {}
         }
@@ -3923,7 +4232,11 @@ impl Perform for State {
             return;
         }
         // OSC 7: `file://host/path` — the shell's cwd (shell integration).
+        // One the parser cut short names some other directory: ignored.
         if code == b"7" {
+            if self.osc_truncated {
+                return;
+            }
             if let Ok(s) = std::str::from_utf8(params[1]) {
                 let path = s
                     .strip_prefix("file://")
@@ -3934,21 +4247,13 @@ impl Perform for State {
             return;
         }
         // OSC 8: `params ; uri` starts a hyperlink; an empty uri ends it.
+        // A target that can't be held exactly as printed (not UTF-8, cut
+        // short by the parser, too long, the table full) prints as plain
+        // text: a click must never open anything but what was printed.
         if code == b"8" {
-            let uri = params.get(2).copied().unwrap_or(b"");
-            self.cursor.link = if uri.is_empty() {
-                None
-            } else {
-                let uri = String::from_utf8_lossy(uri).into_owned();
-                let idx = match self.links.iter().position(|u| *u == uri) {
-                    Some(i) => i,
-                    None => {
-                        self.links.push(uri);
-                        self.links.len() - 1
-                    }
-                };
-                Some(idx as u32)
-            };
+            self.cursor.link = osc8_target(params)
+                .filter(|_| !self.osc_truncated)
+                .and_then(|uri| self.link_id(&uri));
             return;
         }
         // OSC 133: semantic prompt marks (A / B / C / D;exit).
@@ -4094,6 +4399,10 @@ mod xterm_tests;
 #[cfg(test)]
 #[path = "term_marked_csi_tests.rs"]
 mod marked_csi_tests;
+
+#[cfg(test)]
+#[path = "term_bounds_tests.rs"]
+mod bounds_tests;
 
 #[cfg(test)]
 mod tests {

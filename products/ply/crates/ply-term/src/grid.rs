@@ -69,6 +69,14 @@ impl Grid {
         &self.cells[start.min(end)..end]
     }
 
+    /// Every cell's hyperlink index, for the link table's collection
+    /// (`Term`'s `gc_links`). Renumbering an index changes no row's
+    /// content (each cell still names the same target), so no revision
+    /// moves.
+    pub(crate) fn links_mut(&mut self) -> impl Iterator<Item = &mut Option<u32>> {
+        self.cells.iter_mut().map(|c| &mut c.link)
+    }
+
     /// Revision of `row`: changes every time the row's content changes.
     pub fn row_rev(&self, row: u16) -> u64 {
         self.revs.get(row as usize).copied().unwrap_or(0)

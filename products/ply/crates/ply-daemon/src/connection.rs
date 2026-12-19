@@ -756,12 +756,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     let storage = mux.lock().await.storage();
                     let (snap, sess_name) = {
                         let mut sess = s.lock().await;
-                        let trimmed = name.trim();
-                        if trimmed.is_empty() {
-                            sess.pane_names.remove(&pane);
-                        } else {
-                            sess.pane_names.insert(pane, trimmed.to_string());
-                        }
+                        sess.label_pane(pane, &name);
                         (
                             (!sess.layout_pending).then(|| sess.snapshot()),
                             sess.name.clone(),
@@ -1127,7 +1122,15 @@ async fn pump_events(
             Ok(SessionEvent::Layout) => {
                 // The broadcast carries the session default; each client
                 // gets the layout from its own point of view instead.
-                let snap = session.lock().await.snapshot_for(conn_id);
+                let snap = {
+                    let s = session.lock().await;
+                    // A pane gone from the session (exited, closed, moved
+                    // away) has no more events here to drop. Ids are never
+                    // reused, and one that comes back is re-floored by its
+                    // `PaneAdopted`.
+                    prune_floor(&mut floor, &s.panes);
+                    s.snapshot_for(conn_id)
+                };
                 if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
                     break;
                 }
@@ -1244,6 +1247,12 @@ async fn send_replays(
         floor.insert(d.pane, d.seq);
     }
     Ok(floor)
+}
+
+/// Forget the floor of every pane no longer in the session, so a window
+/// attached for weeks doesn't keep one entry per pane that ever ran.
+fn prune_floor<V>(floor: &mut HashMap<PaneId, u64>, panes: &HashMap<PaneId, V>) {
+    floor.retain(|p, _| panes.contains_key(p));
 }
 
 /// Whether an event at `seq` is already part of the last dump this client
@@ -1476,6 +1485,20 @@ fn store_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window attached for weeks keeps a replay floor only for the
+    /// panes still in its session: each layout prunes the rest. Before,
+    /// one entry stayed per pane that ever ran while it was attached.
+    #[test]
+    fn the_replay_floor_keeps_only_the_sessions_panes() {
+        let mut floor: HashMap<PaneId, u64> = (1..=1000).map(|n| (PaneId(n), n)).collect();
+        let panes: HashMap<PaneId, ()> = [(PaneId(3), ()), (PaneId(2000), ())].into();
+        prune_floor(&mut floor, &panes);
+        assert_eq!(floor, HashMap::from([(PaneId(3), 3)]));
+        // And what stays still filters as before.
+        assert!(already_replayed(&floor, PaneId(3), 3));
+        assert!(!already_replayed(&floor, PaneId(3), 4));
+    }
 
     #[test]
     fn a_window_from_before_the_swap_is_served_not_stepped_aside_for() {

@@ -9,6 +9,7 @@ mod cell;
 mod color;
 mod cursor;
 mod grid;
+mod links;
 mod mode;
 mod term;
 

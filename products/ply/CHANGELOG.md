@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.29.4] — 2026-12-19
+
+### Fixed
+
+- **A pane squeezed to one column with a wide character in it no longer takes plyd down with every shell.** Resizing a pane to a single column when its screen or scrollback held a CJK character or an emoji sent the re-wrap into a loop that added an empty row each time round, until memory ran out (35 GB before macOS killed it, in a test). plyd re-wraps every pane it holds on a resize, so one narrow split with an emoji anywhere in its history was enough; the window, which re-wraps its own copy, went the same way. A wide character that fits in no row now stands as a blank in that one-column view and comes back when the pane widens.
+- **`ply delete` of a live session lets go of it.** Its programs were ended, but plyd kept the session itself until it next restarted: every pane's pty, its 10,000 rows of scrollback and its notices, for each session ever deleted, and a window attached to it was never told and sat on dead panes. The window now hears that the session is gone, and once its programs have exited nothing of it is kept. The same for the sessions "clear all sessions" ends.
+- **plyd no longer keeps what it has no use for while it runs for weeks.** A pane that exited left its label behind (saved and sent with every layout for the session's life), as did a float's "go back here"; a label could be set for a pane that doesn't exist, and at any length (now 256 characters); a window attached for weeks kept a note for every pane that ever ran; and a mark ("done", "needs you") on a pane whose exit plyd fell behind on stayed for good. Each now goes with its pane.
+- **What a program prints can no longer make plyd hold memory without bound.** Hyperlinks (`OSC 8`): every target printed was kept for the pane's life, so a program printing many distinct links (a log with a URL per line) grew plyd without end. Targets no cell shows any more are now let go, and the table is capped (16,384 targets, 4 MB); a link past the cap prints as plain text, and a cell never points at a different link than the one printed. A link target vte cut short (over 1 KB, or with 13 or more `;` in it) is not taken as a link at all, where before the cut-short address was opened; the same for a working-directory report. Images: plyd doesn't draw them, so it now skips them as they arrive instead of assembling each one; in the window, an image whose last chunk never comes is dropped after five minutes, one transfer is capped at 64 MB and all of them at 128 MB, and an escape sequence over 64 MB is skipped rather than held.
+- **Once an hour plyd lets go of what it hasn't used**, riding the timer it already had, so an idle plyd wakes no more often: link targets nothing points at any more, images left unfinished, the notices' rate-limit stamps past their limit, and the marks of panes that are gone. Your scrollback and layouts are not touched.
+
 ## [3.29.3] — 2026-12-19
 
 ### Fixed

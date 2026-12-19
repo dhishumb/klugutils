@@ -255,7 +255,7 @@ impl Ply {
                 "`ply {}` without --no-window would open a window: {args:?}",
                 args[0]
             ),
-            Some("ls" | "close-pane" | "daemon" | "send" | "inspect") => {}
+            Some("ls" | "close-pane" | "daemon" | "send" | "inspect" | "delete") => {}
             other => panic!("`ply {other:?}` is not a command a scenario may run: {args:?}"),
         }
         let out = self.s.run(&self.ply, args, None, CLI_CAP);
@@ -442,6 +442,48 @@ fn link_or_copy(src: &Path, dst: &Path) {
     if std::fs::hard_link(src, dst).is_err() {
         std::fs::copy(src, dst).unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
         scratch::set_mode(dst, 0o755);
+    }
+}
+
+/// How many pty masters process `pid` holds open: each pane plyd keeps
+/// costs some (its master, and the reader's and writer's copies), so this
+/// is how a scenario sees a pane's terminal actually let go. From
+/// `/proc` on Linux and `lsof` on macOS; only ever pointed at a scratch
+/// plyd.
+pub fn pty_masters(pid: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        std::fs::read_link(e.path()).is_ok_and(|t| {
+                            t.as_os_str() == "/dev/ptmx" || t.starts_with("/dev/pts/ptmx")
+                        })
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("/usr/sbin/lsof")
+            .args([
+                "-n",
+                "-P",
+                "-a",
+                "-p",
+                &pid.to_string(),
+                "-d",
+                "0-65535",
+                "-Fn",
+            ])
+            .output()
+            .expect("run lsof");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| *l == "n/dev/ptmx")
+            .count()
     }
 }
 

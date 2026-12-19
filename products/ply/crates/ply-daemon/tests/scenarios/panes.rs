@@ -192,6 +192,59 @@ fn a_sessions_last_command_ending_ends_the_session() {
     p.finish();
 }
 
+/// `ply delete` of a live session lets go of everything it held:
+/// its programs end, a window on it is told (`SessionDeleted`, it closes)
+/// and plyd closes every one of its terminals, even while that window is
+/// still connected. Before, the session's supervisor waited forever for
+/// the last pane to leave, holding the session and with it that pane's
+/// pty master and its whole scrollback: one per delete, for plyd's life.
+/// Another session's terminals are untouched.
+#[test]
+fn deleting_a_live_session_closes_all_of_its_terminals() {
+    let p = Ply::started("delete_frees");
+    let linger = p.linger();
+    p.run("kept", &["--new"], &[&linger]);
+    let plyd = p.daemon_pid();
+    let base = pty_masters(plyd);
+    assert!(base > 0, "the kept session's pane holds no pty master?");
+
+    let first = p.run("gone", &["--new"], &[&linger]);
+    let second = p.run("gone", &["--split", "right"], &[&linger]);
+    p.run("gone", &[], &[&linger]);
+    let w = Window::attach(&p, "gone", 100, 30);
+    w.wait("both splits in the front tab", REACT, |h| {
+        h.tabs()
+            .iter()
+            .any(|t| t.contains(&first) && t.contains(&second))
+            .then_some(())
+    });
+    let with_gone = pty_masters(plyd);
+    assert!(
+        with_gone > base,
+        "gone's three panes: {with_gone} masters vs {base}"
+    );
+
+    p.ok(&["delete", "gone"]);
+    // The window is still connected: what plyd frees must not wait for it.
+    let freed = poll_until(REACT, || pty_masters(plyd) == base);
+    assert!(
+        freed,
+        "plyd still holds {} pty masters after the delete, {base} before the session",
+        pty_masters(plyd)
+    );
+    w.wait("the session deleted", REACT, |h| {
+        h.deleted.contains(&"gone".to_string()).then_some(())
+    });
+    let ls = p.ls();
+    assert!(session(&ls, "gone").is_none(), "{ls}");
+    assert!(
+        session(&ls, "kept").is_some_and(|s| s["live"] == true),
+        "{ls}"
+    );
+    drop(w);
+    p.finish();
+}
+
 /// A tab with synchronized input types into every pane, but a mouse or
 /// focus report belongs to the one pane that asked for it (3.29.2): a
 /// shell beside a mouse-reporting program printed every mouse move as
