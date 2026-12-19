@@ -16,6 +16,7 @@ pub enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Feature {
     /// Sockets of the process, polled (no privileges needed).
     Connections,
@@ -39,6 +40,17 @@ pub enum Feature {
     Profiling,
     /// Heap summary and growth.
     Heap,
+    /// Leaked memory (`leaks`, on demand).
+    Leaks,
+    /// Allocation call sites (MallocStackLogging + `malloc_history`).
+    AllocationSites,
+    /// JavaScript functions and JS heap of Node processes (inspector).
+    NodeProfiling,
+    /// Python functions (py-spy).
+    PythonProfiling,
+    /// A feature this version of earwig-core does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Feature {
@@ -55,6 +67,11 @@ impl Feature {
             Feature::HttpDecode => "HTTP decode",
             Feature::Profiling => "profiling",
             Feature::Heap => "heap analysis",
+            Feature::Leaks => "leak check",
+            Feature::AllocationSites => "allocation sites",
+            Feature::NodeProfiling => "Node (JS) profiling",
+            Feature::PythonProfiling => "Python profiling",
+            Feature::Unknown => "unknown",
         }
     }
 }
@@ -155,6 +172,36 @@ impl CaptureCheck {
     }
 }
 
+/// Which profiling tools this machine has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileTools {
+    pub sample: bool,
+    pub heap: bool,
+    pub vmmap: bool,
+    pub leaks: bool,
+    pub malloc_history: bool,
+    /// `py-spy` on `PATH`.
+    pub py_spy: Option<String>,
+    /// earwig runs as root.
+    pub root: bool,
+}
+
+impl ProfileTools {
+    pub fn detect() -> ProfileTools {
+        use crate::platform::{HEAP, LEAKS, MALLOC_HISTORY, SAMPLE, VMMAP};
+        let spy = crate::profile::python::detect();
+        ProfileTools {
+            sample: tool(SAMPLE),
+            heap: tool(HEAP),
+            vmmap: tool(VMMAP),
+            leaks: tool(LEAKS),
+            malloc_history: tool(MALLOC_HISTORY),
+            py_spy: spy.path,
+            root: spy.root,
+        }
+    }
+}
+
 /// Detect what can be observed. Cheap: checks for tools and devices
 /// (plus `dscl` and `launchctl` when packet capture is not available, to
 /// say why).
@@ -163,11 +210,103 @@ pub fn capabilities() -> Capabilities {
         tool(crate::platform::NETTOP),
         tool(crate::platform::LOG),
         &CaptureCheck::detect(),
+        &ProfileTools::detect(),
     )
 }
 
+const MACOS_TOOLS_FIX: &str = "these tools ship with macOS in /usr/bin; profiling is macOS-only";
+
+fn profile_features(t: &ProfileTools) -> Vec<FeatureStatus> {
+    let status = |feature, available: bool, detail: String, fix: Option<String>| FeatureStatus {
+        feature,
+        available,
+        detail,
+        fix: if available { None } else { fix },
+    };
+    vec![
+        status(
+            Feature::Profiling,
+            t.sample,
+            if t.sample {
+                "sampled with /usr/bin/sample: stack snapshots every 1 ms (statistics, not exact tracing); processes you own, best with debug info or a dSYM"
+                    .into()
+            } else {
+                format!("{} not found", crate::platform::SAMPLE)
+            },
+            Some(MACOS_TOOLS_FIX.into()),
+        ),
+        status(
+            Feature::Heap,
+            t.heap || t.vmmap,
+            if t.heap || t.vmmap {
+                "heap and vmmap --summary polled while heap polling is on (each poll pauses the target briefly)".into()
+            } else {
+                format!("{} and {} not found", crate::platform::HEAP, crate::platform::VMMAP)
+            },
+            Some(MACOS_TOOLS_FIX.into()),
+        ),
+        status(
+            Feature::Leaks,
+            t.leaks,
+            if t.leaks {
+                "leaks, on demand; allocation stacks when the process runs with MallocStackLogging".into()
+            } else {
+                format!("{} not found", crate::platform::LEAKS)
+            },
+            Some(MACOS_TOOLS_FIX.into()),
+        ),
+        status(
+            Feature::AllocationSites,
+            t.malloc_history,
+            if t.malloc_history {
+                "malloc_history call trees, for processes started with `earwig run --malloc-stacks` (MallocStackLogging, which slows the process)"
+                    .into()
+            } else {
+                format!("{} not found", crate::platform::MALLOC_HISTORY)
+            },
+            Some(MACOS_TOOLS_FIX.into()),
+        ),
+        status(
+            Feature::NodeProfiling,
+            true,
+            "JavaScript CPU profile and JS heap over the inspector protocol, when node runs with --inspect (`earwig run --node-inspect` adds it); otherwise node is sampled natively"
+                .into(),
+            None,
+        ),
+        match (&t.py_spy, t.root) {
+            (Some(_), true) => status(
+                Feature::PythonProfiling,
+                false,
+                "not supported yet: running py-spy is not implemented; Python processes are sampled natively (interpreter frames)"
+                    .into(),
+                None,
+            ),
+            (Some(p), false) => status(
+                Feature::PythonProfiling,
+                false,
+                format!(
+                    "py-spy found ({p}) but it needs root on macOS and earwig never runs sudo; Python processes are sampled natively (interpreter frames). Not supported yet."
+                ),
+                None,
+            ),
+            (None, _) => status(
+                Feature::PythonProfiling,
+                false,
+                "py-spy not found; Python processes are sampled natively (interpreter frames). Python-level profiling is not supported yet."
+                    .into(),
+                None,
+            ),
+        },
+    ]
+}
+
 /// The capability report for the given tools and capture check.
-pub fn build(nettop: bool, log: bool, capture: &CaptureCheck) -> Capabilities {
+pub fn build(
+    nettop: bool,
+    log: bool,
+    capture: &CaptureCheck,
+    profile: &ProfileTools,
+) -> Capabilities {
     let ok = |feature, detail: &str| FeatureStatus {
         feature,
         available: true,
@@ -244,23 +383,18 @@ pub fn build(nettop: bool, log: bool, capture: &CaptureCheck) -> Capabilities {
             fix: fix.clone(),
         });
     }
-    for f in [Feature::Profiling, Feature::Heap] {
-        features.push(FeatureStatus {
-            feature: f,
-            available: false,
-            detail: "arrives in a later phase".into(),
-            fix: None,
-        });
-    }
+    features.extend(profile_features(profile));
 
     let mode = if why.is_none() {
         Mode::Full
     } else {
         Mode::Reduced
     };
+    // The mode is about packet capture; other features say their own fix.
+    let capture_features = [Feature::PacketCapture, Feature::TlsSni, Feature::HttpDecode];
     let missing: Vec<&str> = features
         .iter()
-        .filter(|s| !s.available && s.fix.is_some())
+        .filter(|s| !s.available && s.fix.is_some() && capture_features.contains(&s.feature))
         .map(|s| s.feature.label())
         .collect();
     let summary = match (mode, &fix) {
@@ -289,6 +423,22 @@ mod tests {
             probe,
             install: facts.as_ref().map(assess),
         }
+    }
+
+    fn tools() -> ProfileTools {
+        ProfileTools {
+            sample: true,
+            heap: true,
+            vmmap: true,
+            leaks: true,
+            malloc_history: true,
+            py_spy: None,
+            root: false,
+        }
+    }
+
+    fn build(nettop: bool, log: bool, capture: &CaptureCheck) -> Capabilities {
+        super::build(nettop, log, capture, &tools())
     }
 
     fn pc(c: &Capabilities) -> &FeatureStatus {
@@ -362,6 +512,48 @@ mod tests {
             fix.contains("--features pcap") && fix.contains("earwig install"),
             "{fix}"
         );
+    }
+
+    #[test]
+    fn profiling_features_say_why_and_how() {
+        let check = check(true, BpfProbe::Readable("/dev/bpf0".into()), None);
+        let c = build(true, true, &check);
+        assert!(
+            c.has(Feature::Profiling) && c.has(Feature::Heap) && c.has(Feature::AllocationSites)
+        );
+        assert!(c.has(Feature::NodeProfiling));
+        let py = c
+            .features
+            .iter()
+            .find(|f| f.feature == Feature::PythonProfiling)
+            .unwrap();
+        assert!(!py.available && py.detail.contains("not supported yet"));
+        let none = ProfileTools {
+            py_spy: Some("/x/py-spy".into()),
+            ..Default::default()
+        };
+        let c = super::build(true, true, &check, &none);
+        let prof = c
+            .features
+            .iter()
+            .find(|f| f.feature == Feature::Profiling)
+            .unwrap();
+        assert!(!prof.available && prof.fix.is_some());
+        let py = c
+            .features
+            .iter()
+            .find(|f| f.feature == Feature::PythonProfiling)
+            .unwrap();
+        assert!(py.detail.contains("needs root"), "{}", py.detail);
+        // Readable text: no stray runs of spaces from line continuations.
+        for f in &c.features {
+            assert!(!f.detail.contains("  "), "{:?}", f.detail);
+        }
+        // Profiling problems do not change the capture mode line.
+        assert_eq!(c.summary, "full mode: packet capture on");
+        // Features from a newer producer still parse.
+        let f: Feature = serde_json::from_str("\"gpu_profiling\"").unwrap();
+        assert_eq!(f, Feature::Unknown);
     }
 
     #[test]

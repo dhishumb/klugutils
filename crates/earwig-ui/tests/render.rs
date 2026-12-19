@@ -10,7 +10,8 @@ use earwig_core::{
     services,
 };
 use earwig_ui::{
-    ListenerPicker, SessionView, Tab, connections_table, flow_details, flows_table, logs_table,
+    ListenerPicker, ProfileTab, SessionView, Tab, connections_table, flow_details, flows_table,
+    logs_table,
 };
 
 fn frames(ctx: &egui::Context, n: usize, mut f: impl FnMut(&mut egui::Ui)) {
@@ -26,6 +27,24 @@ fn frames(ctx: &egui::Context, n: usize, mut f: impl FnMut(&mut egui::Ui)) {
             egui::CentralPanel::default().show(ui, |ui| f(ui));
         });
         // No renderer here: drop the font texture uploads on purpose.
+        out.textures_delta.clear();
+    }
+}
+
+/// Frames with the pointer at `pos` (hover tooltips, hit testing).
+fn frames_at(ctx: &egui::Context, n: usize, pos: egui::Pos2, mut f: impl FnMut(&mut egui::Ui)) {
+    for _ in 0..n {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| f(ui));
+        });
         out.textures_delta.clear();
     }
 }
@@ -218,6 +237,133 @@ fn session_view_draws_every_tab_for_a_launched_process() {
         frames(&ctx, 2, |ui| view.show(ui));
     }
     assert_eq!(view.session().log_count(), 2);
+}
+
+const FIX: &str = "../earwig-core/tests/fixtures/profile";
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!("{}/{FIX}/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// A finished session with a real profile, heap series, leaks and
+/// allocation sites, as an export reopened.
+fn profiled_session() -> Session {
+    use earwig_core::profile::{heap, node, sample};
+    let mut native =
+        sample::profile_from_sample(&fixture("sample_rust.txt"), 81189, 1000, 10, 2000).unwrap();
+    native.id = 1;
+    let cpu: serde_json::Value = serde_json::from_str(&fixture("node_cpuprofile.json")).unwrap();
+    let mut js = node::profile_from_cpuprofile(&cpu, 81189, 20).unwrap();
+    js.id = 2;
+    let heap_report = heap::parse_heap(&fixture("heap_msl.txt"));
+    let vmmap = heap::parse_vmmap(&fixture("vmmap_summary.txt"));
+    let snaps = (0..20u64)
+        .map(|i| {
+            let mut h =
+                heap::snapshot_from_reports(81189, 1000 * i, Some(&heap_report), Some(&vmmap));
+            h.malloc_bytes = h.malloc_bytes.map(|b| b + i * 1_000_000);
+            h.id = 10 + i;
+            h
+        })
+        .collect();
+    Session::open_export(earwig_core::SessionExport {
+        format: earwig_core::EXPORT_FORMAT.into(),
+        schema: earwig_core::SCHEMA_VERSION,
+        exported_ms: 1,
+        info: earwig_core::SessionInfo {
+            session: "s".into(),
+            process: earwig_core::ProcessInfo {
+                pid: 81189,
+                name: "profile_target".into(),
+                command: "profile_target".into(),
+                path: None,
+            },
+            launched: true,
+            capabilities: earwig_core::capabilities(),
+            earwig_version: "0.1.0".into(),
+        },
+        connections: vec![],
+        flows: vec![],
+        logs: vec![log(1, Level::Info, "hello")],
+        notices: vec![],
+        profiles: vec![native, js],
+        heap: snaps,
+        leaks: Some(heap::parse_leaks(&fixture("leaks_msl.txt"), 81189, 30)),
+        alloc_sites: Some(
+            heap::alloc_sites_from_malloc_history(
+                &fixture("malloc_history_calltree.txt"),
+                81189,
+                31,
+            )
+            .unwrap(),
+        ),
+        exit: None,
+    })
+}
+
+#[test]
+fn profile_tab_draws_every_view_with_real_data() {
+    let ctx = egui::Context::default();
+    let mut view = SessionView::new(profiled_session());
+    view.tab = Tab::Profile;
+    frames(&ctx, 2, |ui| view.show(ui));
+    assert_eq!(view.profile().profile_count(), 2);
+    assert_eq!(view.profile().heap_count(), 20);
+    // The latest window (the Node one) is shown.
+    assert_eq!(
+        view.profile().current().unwrap().source,
+        earwig_core::ProfileSource::NodeInspector
+    );
+    assert!(!view.is_running());
+    for tab in [
+        ProfileTab::Functions,
+        ProfileTab::Modules,
+        ProfileTab::CallTree,
+        ProfileTab::Flame,
+        ProfileTab::Heap,
+    ] {
+        view.profile_mut().tab = tab;
+        frames(&ctx, 2, |ui| view.show(ui));
+        // Hover over the body: flame boxes, chart and rows draw tooltips.
+        for y in [200.0, 260.0, 320.0] {
+            frames_at(&ctx, 1, egui::pos2(300.0, y), |ui| view.show(ui));
+        }
+    }
+    // Export from the view and reopen.
+    let path = std::env::temp_dir().join(format!("earwig-ui-export-{}.json", std::process::id()));
+    view.export_to(path.to_str().unwrap()).unwrap();
+    let again = Session::load(&path).unwrap();
+    assert_eq!(again.profiles().len(), 2);
+    assert_eq!(again.heap_snapshots().len(), 20);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn flame_graph_handles_empty_and_deep_trees() {
+    use earwig_core::CallNode;
+    let ctx = egui::Context::default();
+    let mut flame = earwig_ui::FlameGraph::default();
+    let empty = CallNode::leaf("", "all threads", 0);
+    frames(&ctx, 1, |ui| flame.show(ui, &empty, 1));
+    // 300 levels deep, plus a wide fan-out of tiny children.
+    let mut deep = CallNode::leaf("app", "leaf", 10);
+    for i in 0..300 {
+        let mut parent = CallNode::leaf("app", &format!("f{i}"), 10);
+        parent.self_samples = 0;
+        parent.children = vec![deep];
+        deep = parent;
+    }
+    let mut root = CallNode::leaf("", "all threads", 10_010);
+    root.self_samples = 0;
+    root.children = (0..10_000)
+        .map(|i| CallNode::leaf("lib", &format!("tiny{i}"), 1))
+        .collect();
+    root.children.insert(0, deep);
+    frames(&ctx, 2, |ui| flame.show(ui, &root, 2));
+    flame.hide_waiting = true;
+    frames_at(&ctx, 2, egui::pos2(10.0, 40.0), |ui| {
+        flame.show(ui, &root, 2)
+    });
 }
 
 #[test]

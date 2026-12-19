@@ -1,0 +1,60 @@
+Process:         profile_target [81189]
+Path:            /Users/USER/*/profile_target
+Load Address:    0x1044b8000
+Identifier:      profile_target
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  launchd [1]
+Target Type:     live task
+
+Date/Time:       2026-12-18 20:19:17.420 -0500
+Launch Time:     2026-12-18 20:18:35.249 -0500
+OS Version:      macOS 27.0 (26A428)
+Report Version:  7
+Analysis Tool:   /usr/bin/leaks
+
+Physical footprint:         38.0M
+Physical footprint (peak):  38.0M
+Idle exit:                  untracked
+----
+
+leaks Report Version: 4.0
+Process 81189: 1364 nodes malloced for 37430 KB
+Process 81189: 581 leaks for 148736 total leaked bytes.
+
+    581 (145K) << TOTAL >>
+      1 (256 bytes) ROOT LEAK: 0x104e06250 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06350 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06450 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06550 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06710 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06810 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06910 [256]
+      1 (256 bytes) ROOT LEAK: 0x104e06a10 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000000 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000100 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000200 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000300 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000400 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000500 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000600 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000700 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000800 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000900 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000a00 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000b00 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000c00 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000d00 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000e00 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1000f00 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001000 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001100 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001200 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001300 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001400 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001500 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001600 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001700 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001800 [256]
+      1 (256 bytes) ROOT LEAK: 0x7cf1001900 [256]

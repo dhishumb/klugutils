@@ -16,7 +16,10 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::caps::Capabilities;
-use crate::model::{Connection, Flow, HeapSnapshot, LogRecord, Millis, ProcessInfo, ProfileSample};
+use crate::model::{
+    AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, Millis, ProcessInfo,
+    ProfileSample,
+};
 
 /// Version of the JSON event schema. Bumped on any breaking change.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -63,6 +66,7 @@ pub struct ExitInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Event {
     Started(SessionInfo),
     /// New or changed connection; upsert by `id`.
@@ -72,19 +76,27 @@ pub enum Event {
     /// mode only); upsert by `id`. Boxed: flows are large and rarer than
     /// log lines.
     Flow(Box<Flow>),
-    /// Sampling profile window (later phase).
-    ProfileSample(ProfileSample),
-    /// Heap measurement (later phase).
-    HeapSnapshot(HeapSnapshot),
+    /// One sampling window (per-function and per-module time, call
+    /// tree); upsert by `id`. Emitted while profiling is on (see
+    /// [`crate::Session::start_profile`]).
+    ProfileSample(Box<ProfileSample>),
+    /// One heap measurement, emitted while heap polling is on; a series
+    /// of them charts growth.
+    HeapSnapshot(Box<HeapSnapshot>),
     Notice(Notice),
     Exited(ExitInfo),
     /// An event type this version of earwig-core does not know (from a
     /// newer producer). Its data is dropped.
     Unknown,
+    /// Result of a `leaks` check (on demand); replaces the previous one.
+    Leaks(Box<LeakReport>),
+    /// Allocation call sites of live memory; replaces the previous one.
+    /// Needs MallocStackLogging (`earwig run --malloc-stacks`).
+    AllocSites(Box<AllocSites>),
 }
 
 /// Every `type` tag this version knows.
-const KNOWN_TYPES: [&str; 9] = [
+const KNOWN_TYPES: [&str; 11] = [
     "started",
     "connection",
     "log",
@@ -94,6 +106,8 @@ const KNOWN_TYPES: [&str; 9] = [
     "notice",
     "exited",
     "unknown",
+    "leaks",
+    "alloc_sites",
 ];
 
 /// Deserialize an event, mapping a `type` this version does not know to
@@ -123,6 +137,8 @@ impl Event {
             Event::Notice(_) => "notice",
             Event::Exited(_) => "exited",
             Event::Unknown => "unknown",
+            Event::Leaks(_) => "leaks",
+            Event::AllocSites(_) => "alloc_sites",
         }
     }
 }

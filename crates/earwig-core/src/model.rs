@@ -590,10 +590,47 @@ impl Flow {
     }
 }
 
+/// Where a profile, heap or allocation measurement came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSource {
+    /// macOS `/usr/bin/sample`: snapshots of every thread's stack.
+    #[default]
+    Sample,
+    /// macOS `heap`, `vmmap`, `leaks` and `malloc_history`.
+    MallocTools,
+    /// Node's inspector protocol (V8 CPU profiler, JS heap usage).
+    NodeInspector,
+    /// A source this version of earwig-core does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProfileSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileSource::Sample => "sample",
+            ProfileSource::MallocTools => "heap/vmmap/leaks",
+            ProfileSource::NodeInspector => "node inspector",
+            ProfileSource::Unknown => "unknown",
+        }
+    }
+}
+
 /// Time attributed to one function over a sampling window.
+///
+/// Sampled, not traced: `self_samples` counts the stack snapshots that had
+/// this function on top, `total_samples` those that had it anywhere on the
+/// stack (recursion counted once). The `_us` times are estimates, samples
+/// times the sampling interval; functions shorter than the interval can
+/// be missed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionTime {
+    /// Binary image the code is in (`myapp`, `libsystem_kernel.dylib`), or
+    /// the script for interpreted code.
     pub module: String,
+    /// Demangled function name (`myapp::db::query`, `malloc`). `???`
+    /// with an offset when the image has no symbols.
     pub function: String,
     /// Samples where this function was on top of the stack.
     pub self_samples: u64,
@@ -601,55 +638,381 @@ pub struct FunctionTime {
     pub total_samples: u64,
     pub self_us: u64,
     pub total_us: u64,
+    /// The language-level module path from the symbol (`myapp::db` for
+    /// Rust, the namespace or class for C++), when it has one.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// `file:line` of the most sampled line, when debug info has it.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Samples in the whole window (all threads): the denominator for
+    /// percentages.
+    #[serde(default)]
+    pub sample_count: u64,
+    /// The thread was blocked in the kernel here (sleep, wait, accept,
+    /// read...) rather than running.
+    #[serde(default)]
+    pub waiting: bool,
+    /// The image had no symbol for this address.
+    #[serde(default)]
+    pub missing_symbols: bool,
 }
 
-/// A node of a sampled call tree.
+impl FunctionTime {
+    /// Self time as a percentage of all samples.
+    pub fn self_pct(&self) -> f64 {
+        pct(self.self_samples, self.sample_count)
+    }
+
+    /// Total time as a percentage of all samples.
+    pub fn total_pct(&self) -> f64 {
+        pct(self.total_samples, self.sample_count)
+    }
+}
+
+/// `part` as a percentage of `whole` (0 when `whole` is 0).
+pub fn pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+/// What a [`ModuleTime`] groups by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleKind {
+    /// A binary image: the executable or a library.
+    #[default]
+    Image,
+    /// A module path from symbols (`myapp::db`), or the image when a
+    /// symbol has no path.
+    Namespace,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Sampled time rolled up per module.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleTime {
+    pub name: String,
+    #[serde(default)]
+    pub kind: ModuleKind,
+    /// Samples with this module's code on top of the stack.
+    pub self_samples: u64,
+    /// Samples with this module anywhere on the stack.
+    pub total_samples: u64,
+    pub self_us: u64,
+    pub total_us: u64,
+    /// Distinct functions sampled in it.
+    #[serde(default)]
+    pub functions: u64,
+    #[serde(default)]
+    pub sample_count: u64,
+}
+
+impl ModuleTime {
+    pub fn self_pct(&self) -> f64 {
+        pct(self.self_samples, self.sample_count)
+    }
+
+    pub fn total_pct(&self) -> f64 {
+        pct(self.total_samples, self.sample_count)
+    }
+}
+
+/// A node of a sampled call tree. The root is synthetic ("all threads"),
+/// its children are threads (`thread: true`), and below them are frames,
+/// callers above callees. Same-function siblings are merged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallNode {
     pub module: String,
     pub function: String,
+    /// Samples with this frame on the stack at this position.
     pub samples: u64,
     #[serde(default)]
     pub children: Vec<CallNode>,
+    /// Samples with this frame on top (`samples` minus the children's,
+    /// before small children were pruned).
+    #[serde(default)]
+    pub self_samples: u64,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// A thread root rather than a frame.
+    #[serde(default)]
+    pub thread: bool,
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default)]
+    pub missing_symbols: bool,
 }
 
-/// The result of one sampling window. Not emitted yet.
+impl CallNode {
+    /// A frame or thread node with no children.
+    pub fn leaf(module: &str, function: &str, samples: u64) -> CallNode {
+        CallNode {
+            module: module.to_string(),
+            function: function.to_string(),
+            samples,
+            children: Vec::new(),
+            self_samples: samples,
+            namespace: None,
+            source: None,
+            thread: false,
+            waiting: false,
+            missing_symbols: false,
+        }
+    }
+
+    /// Number of nodes in this subtree.
+    pub fn node_count(&self) -> usize {
+        1 + self
+            .children
+            .iter()
+            .map(CallNode::node_count)
+            .sum::<usize>()
+    }
+}
+
+/// One sampling window: per-function and per-module time, the call tree.
+///
+/// These are statistics from stack snapshots taken every `interval_us`,
+/// not a trace: times are `samples × interval_us` estimates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSample {
     pub pid: u32,
     pub ts_ms: Millis,
+    /// Length of the window.
     pub duration_ms: u64,
+    /// Time between samples (requested, or measured for Node).
     pub interval_us: u64,
+    /// Samples over all threads (each thread is sampled each interval).
     pub sample_count: u64,
+    /// Every sampled function, most self time first.
     #[serde(default)]
     pub functions: Vec<FunctionTime>,
     #[serde(default)]
     pub call_tree: Option<CallNode>,
+    /// Stable within a session; upsert by it.
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub source: ProfileSource,
+    /// Process name.
+    #[serde(default)]
+    pub process: Option<String>,
+    #[serde(default)]
+    pub threads: u32,
+    /// Samples where the thread was blocked in the kernel rather than
+    /// running (see [`FunctionTime::waiting`]).
+    #[serde(default)]
+    pub waiting_samples: u64,
+    /// Samples whose top frame had no symbol.
+    #[serde(default)]
+    pub missing_symbol_samples: u64,
+    /// Time per module path (`myapp::db`), most self time first.
+    #[serde(default)]
+    pub modules: Vec<ModuleTime>,
+    /// Time per binary image, most self time first.
+    #[serde(default)]
+    pub images: Vec<ModuleTime>,
+    /// Problems with the result: missing symbols, the process ended
+    /// early, an adapter that could not be used.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The window ended early (the process exited).
+    #[serde(default)]
+    pub partial: bool,
 }
 
-/// Live heap by type.
+impl ProfileSample {
+    /// Samples where a thread was running.
+    pub fn busy_samples(&self) -> u64 {
+        self.sample_count.saturating_sub(self.waiting_samples)
+    }
+}
+
+/// Live heap by type (`heap`'s class names; without MallocStackLogging
+/// most Rust and C allocations are one `non-object` row).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeapTypeStat {
     pub name: String,
+    /// Binary that defines the type.
     #[serde(default)]
     pub module: Option<String>,
     pub count: u64,
     pub bytes: u64,
+    /// `C`, `ObjC`, `C++`, `Swift`, ... as `heap` reports it.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
-/// One heap measurement. Not emitted yet.
+/// Live allocations of one malloc size class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeClass {
+    pub size: u64,
+    pub count: u64,
+}
+
+/// One malloc zone, from `vmmap --summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MallocZone {
+    pub name: String,
+    pub virtual_bytes: u64,
+    pub resident_bytes: u64,
+    pub dirty_bytes: u64,
+    pub allocations: u64,
+    pub allocated_bytes: u64,
+    /// Fragmentation, percent.
+    #[serde(default)]
+    pub frag_percent: u32,
+}
+
+/// One kind of virtual memory region, from `vmmap --summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmRegion {
+    pub name: String,
+    pub virtual_bytes: u64,
+    pub resident_bytes: u64,
+    pub dirty_bytes: u64,
+    pub regions: u64,
+}
+
+/// The JavaScript heap of a Node process (inspector `Runtime.getHeapUsage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsHeap {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// One heap measurement; a series of them charts growth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeapSnapshot {
     pub pid: u32,
     pub ts_ms: Millis,
+    /// Memory the OS charges to the process (dirty + compressed +
+    /// swapped), as Activity Monitor shows it.
     #[serde(default)]
     pub physical_footprint: Option<u64>,
+    /// Bytes in live malloc blocks.
     #[serde(default)]
     pub malloc_bytes: Option<u64>,
+    /// Live malloc blocks.
+    #[serde(default)]
+    pub malloc_count: Option<u64>,
+    /// Live heap by type, most bytes first.
+    #[serde(default)]
+    pub by_type: Vec<HeapTypeStat>,
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub source: ProfileSource,
+    #[serde(default)]
+    pub footprint_peak: Option<u64>,
+    /// Live blocks per malloc size class, largest size first.
+    #[serde(default)]
+    pub size_classes: Vec<SizeClass>,
+    #[serde(default)]
+    pub zones: Vec<MallocZone>,
+    #[serde(default)]
+    pub regions: Vec<VmRegion>,
+    /// Node only.
+    #[serde(default)]
+    pub js_heap: Option<JsHeap>,
+    /// What the tools said about the result (no stack logs, ...).
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// One stack frame, for allocation and leak stacks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    pub function: String,
+    pub module: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub missing_symbols: bool,
+}
+
+/// Leaked blocks of one type and size, from `leaks`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakGroup {
+    /// Type `leaks` names (`malloc`, `malloc in myapp::f`, a class).
+    pub name: String,
+    /// Block size.
+    pub size: u64,
+    pub count: u64,
+    pub bytes: u64,
+    /// Where the blocks were allocated, outermost caller first (needs
+    /// MallocStackLogging).
+    #[serde(default)]
+    pub stack: Vec<Frame>,
+}
+
+/// The result of one `leaks` run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakReport {
+    #[serde(default)]
+    pub id: u64,
+    pub pid: u32,
+    pub ts_ms: Millis,
+    pub leak_count: u64,
+    pub leaked_bytes: u64,
     #[serde(default)]
     pub malloc_count: Option<u64>,
     #[serde(default)]
-    pub by_type: Vec<HeapTypeStat>,
+    pub malloc_bytes: Option<u64>,
+    /// Most bytes first.
+    #[serde(default)]
+    pub groups: Vec<LeakGroup>,
+    /// Allocation stacks were available (MallocStackLogging).
+    #[serde(default)]
+    pub has_stacks: bool,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Live allocations attributed to the code that made them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocSite {
+    /// The first frame above the allocator (`myapp::cache::insert`),
+    /// skipping malloc and Rust's `alloc`/`core` internals.
+    pub function: String,
+    pub module: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Live blocks allocated here.
+    pub count: u64,
+    pub bytes: u64,
+    /// The heaviest path to this site, outermost caller first.
+    #[serde(default)]
+    pub stack: Vec<Frame>,
+}
+
+/// Allocation call sites of live memory (`malloc_history -callTree`,
+/// needs MallocStackLogging in the target).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocSites {
+    #[serde(default)]
+    pub id: u64,
+    pub pid: u32,
+    pub ts_ms: Millis,
+    #[serde(default)]
+    pub source: ProfileSource,
+    pub total_count: u64,
+    pub total_bytes: u64,
+    /// Most bytes first.
+    pub sites: Vec<AllocSite>,
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// Current time in milliseconds since the Unix epoch.

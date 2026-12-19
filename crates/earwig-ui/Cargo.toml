@@ -12,3 +12,6 @@ earwig-core.workspace = true
 egui.workspace = true
 # TableBuilder only; no image loaders.
 egui_extras = { version = "0.36", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true

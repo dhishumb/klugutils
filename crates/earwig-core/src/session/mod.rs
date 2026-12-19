@@ -1,14 +1,17 @@
 //! A session watches one process: its connections, traffic (with packet
-//! capture) and logs, as an event stream plus queryable state.
+//! capture), logs and, on request, its profile and heap, as an event
+//! stream plus queryable state.
 //!
 //! Each session owns its threads and state; any number can run at once.
-//! Dropping a session stops its threads and kills any process it launched.
+//! Dropping a session stops its threads, kills any helper tool it runs
+//! (`sample`, `heap`, ...) and any process it launched.
 
 #[cfg(feature = "pcap")]
 mod capture;
 mod conns;
 mod hub;
 mod logs;
+mod profile;
 
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
@@ -22,15 +25,55 @@ pub use logs::is_log_like;
 use crate::aws_ranges::AwsRanges;
 use crate::caps::{Capabilities, Mode, capabilities};
 use crate::error::{Error, Result};
-use crate::event::{Envelope, ExitInfo, Notice, SessionInfo};
-use crate::model::{Connection, Flow, LogRecord, LogSource, ProcessInfo, now_ms};
+use crate::event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
+use crate::export::{EXPORT_FORMAT, SessionExport};
+use crate::model::{
+    AllocSites, Connection, Flow, FunctionTime, HeapSnapshot, LeakReport, LogRecord, LogSource,
+    ProcessInfo, ProfileSample, now_ms,
+};
 use crate::platform;
-use crate::table::{ConnColumn, FlowColumn, LogColumn, Query};
+use crate::profile::{HeapGrowth, ProfileRequest, heap_growth};
+use crate::table::{ConnColumn, FlowColumn, FuncColumn, LogColumn, Query, TableData};
 use conns::Tracker;
 use hub::Hub;
 
-/// Work to finish (flush packet capture) before `exited` is emitted.
+/// Work to finish (flush packet capture, let a profile window end)
+/// before `exited` is emitted.
 pub(crate) type Finisher = Box<dyn FnOnce() + Send>;
+
+/// How long a running profile window may take to finish once the process
+/// has exited (`sample` still symbolicates).
+const FINISH_PROFILE: Duration = Duration::from_secs(20);
+
+/// Profiling to start with the session. All off by default: the tools
+/// pause the target briefly, and MallocStackLogging slows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileOptions {
+    /// Start sampling right away (set `repeat` for continuous windows).
+    pub sample: Option<ProfileRequest>,
+    /// Poll the heap this often from the start (at least 1 s; see
+    /// [`crate::profile::DEFAULT_HEAP_EVERY`]).
+    pub heap_every: Option<Duration>,
+    /// Launch only: start the program with `MallocStackLogging=1`, so
+    /// allocation sites and leak stacks are known (slows the program).
+    /// With heap polling, allocation sites refresh on each poll.
+    pub malloc_stacks: bool,
+    /// Launch only: add `--inspect=127.0.0.1:0` to `NODE_OPTIONS`, so
+    /// node processes open their inspector on a free port and the Node
+    /// adapter can profile JavaScript.
+    pub node_inspect: bool,
+}
+
+/// What profiling work a session is doing now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileStatus {
+    pub sampling: bool,
+    pub heap_polling: bool,
+    pub leak_check: bool,
+    pub alloc_sites: bool,
+    /// The process was started with MallocStackLogging.
+    pub malloc_stacks: bool,
+}
 
 /// When to follow the macOS unified log (`log stream --process`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +110,8 @@ pub struct SessionOptions {
     /// For `launch`: give the child this process's stdin (for an
     /// interactive `earwig run`). Otherwise stdin is `/dev/null`.
     pub inherit_stdin: bool,
+    /// Profiling to start with the session (off by default).
+    pub profile: ProfileOptions,
 }
 
 impl Default for SessionOptions {
@@ -83,6 +128,7 @@ impl Default for SessionOptions {
             max_flows: 20_000,
             max_logs: 50_000,
             inherit_stdin: false,
+            profile: ProfileOptions::default(),
         }
     }
 }
@@ -120,7 +166,9 @@ impl Session {
         }
         let process = platform::process_info(pid).ok_or(Error::NoSuchProcess(pid))?;
         let s = Session::start(session_info(process, false), &opts);
+        let profile = opts.profile.clone();
         s.start_network(opts, false);
+        s.start_profile_options(&profile);
         Ok(s)
     }
 
@@ -132,7 +180,19 @@ impl Session {
 
     pub fn launch_with<S: AsRef<OsStr>>(command: &[S], opts: SessionOptions) -> Result<Session> {
         let (program, args) = command.split_first().ok_or(Error::EmptyCommand)?;
-        let mut child = Command::new(program)
+        let mut cmd = Command::new(program);
+        if opts.profile.malloc_stacks {
+            cmd.env("MallocStackLogging", "1");
+        }
+        if opts.profile.node_inspect {
+            let mut node_opts = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            if !node_opts.is_empty() {
+                node_opts.push(' ');
+            }
+            node_opts.push_str("--inspect=127.0.0.1:0");
+            cmd.env("NODE_OPTIONS", node_opts);
+        }
+        let mut child = cmd
             .args(args)
             .stdin(if opts.inherit_stdin {
                 Stdio::inherit()
@@ -194,10 +254,11 @@ impl Session {
         }
         drop(done_tx);
 
+        s.hub.set_launched(pid);
         let hub = Arc::clone(&s.hub);
         spawn_named("earwig-wait", move || {
             let status = loop {
-                match child.try_wait() {
+                match hub.try_reap(&mut child) {
                     Ok(Some(st)) => break Some(st),
                     Ok(None) if hub.stopping() => {
                         let _ = child.kill();
@@ -221,8 +282,33 @@ impl Session {
             });
         });
 
+        s.hub.profile_ctl().node_inspect = opts.profile.node_inspect;
+        if opts.profile.malloc_stacks {
+            s.hub.profile_ctl().malloc_stacks = true;
+            s.hub.notice(
+                NoticeLevel::Info,
+                "started with MallocStackLogging: allocation sites and leak stacks are recorded (the program runs slower)",
+            );
+        }
+        let profile = opts.profile.clone();
         s.start_network(opts, true);
+        s.start_profile_options(&profile);
         Ok(s)
+    }
+
+    fn start_profile_options(&self, p: &ProfileOptions) {
+        if let Some(req) = &p.sample
+            && let Err(e) = self.start_profile(req.clone())
+        {
+            self.hub
+                .notice(NoticeLevel::Warn, format!("profiling not started: {e}"));
+        }
+        if let Some(every) = p.heap_every
+            && let Err(e) = self.start_heap_polling(every)
+        {
+            self.hub
+                .notice(NoticeLevel::Warn, format!("heap polling not started: {e}"));
+        }
     }
 
     /// Socket polling, plus packet capture in full mode.
@@ -243,9 +329,17 @@ impl Session {
         } else {
             None
         };
+        // Profiling work started at any time must finish before `exited`.
+        let h = Arc::clone(&self.hub);
+        let finish: Finisher = Box::new(move || {
+            if let Some(f) = finish {
+                f();
+            }
+            h.finish_workers(FINISH_PROFILE);
+        });
         let hub = Arc::clone(&self.hub);
         spawn_named("earwig-poll", move || {
-            conns::run(hub, opts, launched, tracker, finish)
+            conns::run(hub, opts, launched, tracker, Some(finish))
         });
     }
 
@@ -347,10 +441,167 @@ impl Session {
         !self.hub.stopping() && !self.hub.exited()
     }
 
-    /// Stop watching. Kills a launched process. Idempotent; also done on
-    /// drop.
+    /// Stop watching. Kills a launched process and any running helper
+    /// tool. Idempotent; also done on drop.
     pub fn stop(&self) {
         self.hub.stop();
+    }
+
+    // ---- Profiling -------------------------------------------------------
+
+    fn unavailable(e: String) -> Error {
+        Error::Unavailable(e)
+    }
+
+    /// Start profiling: one window of `req.duration` (or windows until
+    /// [`Session::stop_profile`] with `req.repeat`). Each window is
+    /// emitted as [`Event::ProfileSample`]. Replaces profiling already
+    /// running. Sampled, not traced; see [`crate::profile`].
+    pub fn start_profile(&self, req: ProfileRequest) -> Result<()> {
+        profile::start_sampling(&self.hub, req).map_err(Self::unavailable)
+    }
+
+    /// Stop profiling; a window in progress is dropped.
+    pub fn stop_profile(&self) {
+        profile::stop_sampling(&self.hub);
+    }
+
+    /// Take heap snapshots every `every` (at least 1 s; each pauses the
+    /// target briefly), emitted as [`Event::HeapSnapshot`]. With
+    /// MallocStackLogging, allocation sites refresh on each poll too.
+    pub fn start_heap_polling(&self, every: Duration) -> Result<()> {
+        profile::start_heap(&self.hub, every).map_err(Self::unavailable)
+    }
+
+    pub fn stop_heap_polling(&self) {
+        profile::stop_heap(&self.hub);
+    }
+
+    /// One heap snapshot, now (emitted when ready).
+    pub fn snapshot_heap(&self) -> Result<()> {
+        profile::snapshot_heap(&self.hub).map_err(Self::unavailable)
+    }
+
+    /// Run `leaks` once; the result is emitted as [`Event::Leaks`].
+    pub fn check_leaks(&self) -> Result<()> {
+        profile::check_leaks(&self.hub).map_err(Self::unavailable)
+    }
+
+    /// Collect allocation sites of live memory once ([`Event::AllocSites`]).
+    /// Needs MallocStackLogging (launch with
+    /// [`ProfileOptions::malloc_stacks`]); otherwise a notice says so.
+    pub fn collect_alloc_sites(&self) -> Result<()> {
+        profile::collect_alloc_sites(&self.hub).map_err(Self::unavailable)
+    }
+
+    pub fn profile_status(&self) -> ProfileStatus {
+        let c = self.hub.profile_ctl();
+        ProfileStatus {
+            sampling: c.sampler.is_some(),
+            heap_polling: c.heap.is_some(),
+            leak_check: c.leaks_running,
+            alloc_sites: c.alloc_running,
+            malloc_stacks: c.malloc_stacks,
+        }
+    }
+
+    /// Profiling windows so far, oldest first (the last 50).
+    pub fn profiles(&self) -> Vec<ProfileSample> {
+        self.hub.lock().profiles.clone()
+    }
+
+    pub fn latest_profile(&self) -> Option<ProfileSample> {
+        self.hub.lock().profiles.last().cloned()
+    }
+
+    /// Functions of the latest profile matching `query`, sorted as it asks.
+    pub fn functions(&self, query: &Query<FuncColumn>) -> Vec<FunctionTime> {
+        let Some(p) = self.latest_profile() else {
+            return Vec::new();
+        };
+        let mut t = TableData::new(p.functions.len().max(1));
+        for f in p.functions {
+            t.upsert(f);
+        }
+        t.query(query, now_ms())
+    }
+
+    /// Heap snapshots so far, oldest first.
+    pub fn heap_snapshots(&self) -> Vec<HeapSnapshot> {
+        self.hub.lock().heap.clone()
+    }
+
+    /// How the heap changed over the snapshots so far.
+    pub fn heap_growth(&self) -> HeapGrowth {
+        heap_growth(&self.hub.lock().heap)
+    }
+
+    /// The last leak check.
+    pub fn leaks(&self) -> Option<LeakReport> {
+        self.hub.lock().leaks.clone()
+    }
+
+    /// The last allocation sites.
+    pub fn alloc_sites(&self) -> Option<AllocSites> {
+        self.hub.lock().alloc_sites.clone()
+    }
+
+    // ---- Export ----------------------------------------------------------
+
+    /// Everything stored about this session, for one JSON file.
+    pub fn export(&self) -> SessionExport {
+        let g = self.hub.lock();
+        SessionExport {
+            format: EXPORT_FORMAT.to_string(),
+            schema: SCHEMA_VERSION,
+            exported_ms: now_ms(),
+            info: g.info.clone(),
+            connections: g.connections.rows().to_vec(),
+            flows: g.flows.rows().to_vec(),
+            logs: g.logs.rows().to_vec(),
+            notices: g.notices.clone(),
+            profiles: g.profiles.clone(),
+            heap: g.heap.clone(),
+            leaks: g.leaks.clone(),
+            alloc_sites: g.alloc_sites.clone(),
+            exit: g.exited.clone(),
+        }
+    }
+
+    /// Write [`Session::export`] to `path`.
+    pub fn export_to(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.export().save(path)
+    }
+
+    /// Reopen an export: a session that runs nothing, whose queries and
+    /// [`Session::subscribe`] give the exported data. Profiling and other
+    /// live actions return [`Error::Unavailable`].
+    pub fn open_export(export: SessionExport) -> Session {
+        let opts = SessionOptions::default();
+        let hub = Arc::new(Hub::new(
+            export.info.clone(),
+            opts.max_connections.max(export.connections.len()),
+            opts.max_flows.max(export.flows.len()),
+            opts.max_logs.max(export.logs.len()),
+        ));
+        // Stop first: nothing runs, live actions are refused.
+        hub.stop();
+        let mut events = export.events();
+        if export.exit.is_none() {
+            events.push(Event::Exited(ExitInfo {
+                code: None,
+                signal: None,
+            }));
+        }
+        for e in events {
+            hub.emit(e);
+        }
+        Session { hub }
+    }
+
+    /// Load an export file and reopen it ([`Session::open_export`]).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Session> {
+        Ok(Session::open_export(SessionExport::load(path)?))
     }
 }
 

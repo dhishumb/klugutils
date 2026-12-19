@@ -1,6 +1,7 @@
 use std::fmt;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// No process with this pid, or it is not visible to this user.
     NoSuchProcess(u32),
@@ -14,6 +15,11 @@ pub enum Error {
     /// The operating system refused or the platform is unsupported.
     Platform(String),
     Io(std::io::Error),
+    /// Not possible for this session now (the process has exited, or the
+    /// session was loaded from an export).
+    Unavailable(String),
+    /// A file is not a valid earwig export (or is from a newer schema).
+    Format(String),
 }
 
 impl fmt::Display for Error {
@@ -24,6 +30,8 @@ impl fmt::Display for Error {
             Error::Spawn { program, source } => write!(f, "could not start {program}: {source}"),
             Error::Platform(m) => write!(f, "{m}"),
             Error::Io(e) => write!(f, "{e}"),
+            Error::Unavailable(m) => write!(f, "{m}"),
+            Error::Format(m) => write!(f, "{m}"),
         }
     }
 }

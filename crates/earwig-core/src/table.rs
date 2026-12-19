@@ -17,7 +17,10 @@ use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Connection, Flow, FlowKind, LogRecord, Millis};
+use crate::model::{
+    AllocSite, Connection, Flow, FlowKind, FunctionTime, HeapTypeStat, LogRecord, Millis,
+    ModuleTime,
+};
 
 /// A value to sort a column by.
 #[derive(Clone, Debug, PartialEq)]
@@ -372,6 +375,53 @@ pub enum LogColumn {
     Message,
 }
 
+/// Columns of the profile's function table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuncColumn {
+    Function,
+    Module,
+    SelfTime,
+    SelfPct,
+    TotalTime,
+    TotalPct,
+}
+
+/// Columns of the profile's module rollup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleColumn {
+    Module,
+    Functions,
+    SelfTime,
+    SelfPct,
+    TotalTime,
+    TotalPct,
+}
+
+/// Columns of the live heap by type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeapTypeColumn {
+    Type,
+    Kind,
+    Binary,
+    Count,
+    Bytes,
+    Average,
+}
+
+/// Columns of the allocation sites table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocColumn {
+    Function,
+    Module,
+    Source,
+    Count,
+    Bytes,
+}
+
 /// `HH:MM:SS.mmm` in local time.
 pub fn clock(ms: Millis) -> String {
     use chrono::{Local, TimeZone};
@@ -408,6 +458,35 @@ pub fn human_duration(ms: u64) -> String {
     } else {
         format!("{}h{:02}m", ms / 3_600_000, (ms / 60_000) % 60)
     }
+}
+
+/// `450µs`, `12.3ms`, `1.25s`: an estimated (sampled) time.
+pub fn human_us(us: u64) -> String {
+    if us < 1000 {
+        format!("{us}µs")
+    } else if us < 100_000 {
+        format!("{:.1}ms", us as f64 / 1000.0)
+    } else if us < 1_000_000 {
+        format!("{}ms", us / 1000)
+    } else {
+        format!("{:.2}s", us as f64 / 1_000_000.0)
+    }
+}
+
+fn pct_cell(p: f64) -> String {
+    if p >= 10.0 {
+        format!("{p:.0}%")
+    } else {
+        format!("{p:.1}%")
+    }
+}
+
+/// A stable row id from text (rows without a numeric id).
+fn text_id(parts: &[&str]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
 }
 
 fn opt_num(v: Option<u64>) -> SortKey {
@@ -681,6 +760,205 @@ impl Tabular for LogRecord {
     }
 }
 
+impl Tabular for FunctionTime {
+    type Column = FuncColumn;
+
+    fn columns() -> &'static [FuncColumn] {
+        use FuncColumn::*;
+        &[Function, Module, SelfTime, SelfPct, TotalTime, TotalPct]
+    }
+
+    fn column_title(col: FuncColumn) -> &'static str {
+        match col {
+            FuncColumn::Function => "Function",
+            FuncColumn::Module => "Module",
+            FuncColumn::SelfTime => "Self",
+            FuncColumn::SelfPct => "Self %",
+            FuncColumn::TotalTime => "Total",
+            FuncColumn::TotalPct => "Total %",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        text_id(&[&self.module, &self.function])
+    }
+
+    fn cell(&self, col: FuncColumn, _now_ms: Millis) -> String {
+        match col {
+            FuncColumn::Function => {
+                let mut f = self.function.clone();
+                if self.waiting {
+                    f.push_str("  (waiting)");
+                }
+                f
+            }
+            FuncColumn::Module => self
+                .namespace
+                .clone()
+                .unwrap_or_else(|| self.module.clone()),
+            FuncColumn::SelfTime => human_us(self.self_us),
+            FuncColumn::SelfPct => pct_cell(self.self_pct()),
+            FuncColumn::TotalTime => human_us(self.total_us),
+            FuncColumn::TotalPct => pct_cell(self.total_pct()),
+        }
+    }
+
+    fn sort_key(&self, col: FuncColumn, now_ms: Millis) -> SortKey {
+        match col {
+            FuncColumn::SelfTime | FuncColumn::SelfPct => SortKey::Num(self.self_samples as i64),
+            FuncColumn::TotalTime | FuncColumn::TotalPct => SortKey::Num(self.total_samples as i64),
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+
+    fn search_text(&self, _now_ms: Millis) -> String {
+        format!(
+            "{} {} {} {}{}",
+            self.function,
+            self.module,
+            self.namespace.as_deref().unwrap_or(""),
+            self.source.as_deref().unwrap_or(""),
+            if self.waiting { " waiting" } else { "" }
+        )
+    }
+}
+
+impl Tabular for ModuleTime {
+    type Column = ModuleColumn;
+
+    fn columns() -> &'static [ModuleColumn] {
+        use ModuleColumn::*;
+        &[Module, Functions, SelfTime, SelfPct, TotalTime, TotalPct]
+    }
+
+    fn column_title(col: ModuleColumn) -> &'static str {
+        match col {
+            ModuleColumn::Module => "Module",
+            ModuleColumn::Functions => "Functions",
+            ModuleColumn::SelfTime => "Self",
+            ModuleColumn::SelfPct => "Self %",
+            ModuleColumn::TotalTime => "Total",
+            ModuleColumn::TotalPct => "Total %",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        text_id(&[&self.name, &format!("{:?}", self.kind)])
+    }
+
+    fn cell(&self, col: ModuleColumn, _now_ms: Millis) -> String {
+        match col {
+            ModuleColumn::Module => self.name.clone(),
+            ModuleColumn::Functions => self.functions.to_string(),
+            ModuleColumn::SelfTime => human_us(self.self_us),
+            ModuleColumn::SelfPct => pct_cell(self.self_pct()),
+            ModuleColumn::TotalTime => human_us(self.total_us),
+            ModuleColumn::TotalPct => pct_cell(self.total_pct()),
+        }
+    }
+
+    fn sort_key(&self, col: ModuleColumn, now_ms: Millis) -> SortKey {
+        match col {
+            ModuleColumn::Functions => SortKey::Num(self.functions as i64),
+            ModuleColumn::SelfTime | ModuleColumn::SelfPct => {
+                SortKey::Num(self.self_samples as i64)
+            }
+            ModuleColumn::TotalTime | ModuleColumn::TotalPct => {
+                SortKey::Num(self.total_samples as i64)
+            }
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+}
+
+impl Tabular for HeapTypeStat {
+    type Column = HeapTypeColumn;
+
+    fn columns() -> &'static [HeapTypeColumn] {
+        use HeapTypeColumn::*;
+        &[Type, Kind, Binary, Count, Bytes, Average]
+    }
+
+    fn column_title(col: HeapTypeColumn) -> &'static str {
+        match col {
+            HeapTypeColumn::Type => "Type",
+            HeapTypeColumn::Kind => "Kind",
+            HeapTypeColumn::Binary => "Binary",
+            HeapTypeColumn::Count => "Count",
+            HeapTypeColumn::Bytes => "Bytes",
+            HeapTypeColumn::Average => "Avg",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        text_id(&[&self.name, self.module.as_deref().unwrap_or("")])
+    }
+
+    fn cell(&self, col: HeapTypeColumn, _now_ms: Millis) -> String {
+        match col {
+            HeapTypeColumn::Type => self.name.clone(),
+            HeapTypeColumn::Kind => self.kind.clone().unwrap_or_default(),
+            HeapTypeColumn::Binary => self.module.clone().unwrap_or_default(),
+            HeapTypeColumn::Count => self.count.to_string(),
+            HeapTypeColumn::Bytes => human_bytes(self.bytes),
+            HeapTypeColumn::Average => human_bytes(self.bytes / self.count.max(1)),
+        }
+    }
+
+    fn sort_key(&self, col: HeapTypeColumn, now_ms: Millis) -> SortKey {
+        match col {
+            HeapTypeColumn::Count => SortKey::Num(self.count as i64),
+            HeapTypeColumn::Bytes => SortKey::Num(self.bytes as i64),
+            HeapTypeColumn::Average => SortKey::Num((self.bytes / self.count.max(1)) as i64),
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+}
+
+impl Tabular for AllocSite {
+    type Column = AllocColumn;
+
+    fn columns() -> &'static [AllocColumn] {
+        use AllocColumn::*;
+        &[Function, Module, Source, Count, Bytes]
+    }
+
+    fn column_title(col: AllocColumn) -> &'static str {
+        match col {
+            AllocColumn::Function => "Allocated in",
+            AllocColumn::Module => "Module",
+            AllocColumn::Source => "Line",
+            AllocColumn::Count => "Live blocks",
+            AllocColumn::Bytes => "Live bytes",
+        }
+    }
+
+    fn row_id(&self) -> u64 {
+        text_id(&[&self.module, &self.function])
+    }
+
+    fn cell(&self, col: AllocColumn, _now_ms: Millis) -> String {
+        match col {
+            AllocColumn::Function => self.function.clone(),
+            AllocColumn::Module => self
+                .namespace
+                .clone()
+                .unwrap_or_else(|| self.module.clone()),
+            AllocColumn::Source => self.source.clone().unwrap_or_default(),
+            AllocColumn::Count => self.count.to_string(),
+            AllocColumn::Bytes => human_bytes(self.bytes),
+        }
+    }
+
+    fn sort_key(&self, col: AllocColumn, now_ms: Millis) -> SortKey {
+        match col {
+            AllocColumn::Count => SortKey::Num(self.count as i64),
+            AllocColumn::Bytes => SortKey::Num(self.bytes as i64),
+            other => SortKey::Text(self.cell(other, now_ms).to_lowercase()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,7 +1108,44 @@ mod tests {
     }
 
     #[test]
+    fn profile_rows_sort_by_samples() {
+        let f = |name: &str, s: u64, t: u64| FunctionTime {
+            module: "app".into(),
+            function: name.into(),
+            self_samples: s,
+            total_samples: t,
+            self_us: s * 1000,
+            total_us: t * 1000,
+            namespace: Some("app::m".into()),
+            source: None,
+            sample_count: 200,
+            waiting: false,
+            missing_symbols: false,
+        };
+        let mut t = TableData::new(10);
+        t.upsert(f("a", 5, 100));
+        t.upsert(f("b", 50, 60));
+        t.upsert(f("c", 1, 1));
+        let q = Query::default().sorted(FuncColumn::SelfTime, SortDir::Desc);
+        let got: Vec<String> = t.query(&q, 0).into_iter().map(|r| r.function).collect();
+        assert_eq!(got, ["b", "a", "c"]);
+        let q = Query::default().sorted(FuncColumn::TotalPct, SortDir::Desc);
+        assert_eq!(t.query(&q, 0)[0].function, "a");
+        assert_eq!(t.rows()[1].cell(FuncColumn::SelfPct, 0), "25%");
+        assert_eq!(t.rows()[0].cell(FuncColumn::SelfPct, 0), "2.5%");
+        assert_eq!(t.rows()[0].cell(FuncColumn::Module, 0), "app::m");
+        // Same function again replaces the row.
+        assert!(!t.upsert(f("a", 6, 101)));
+        let q = Query::default().filter(FuncColumn::SelfTime, ">10");
+        assert_eq!(t.query(&q, 0).len(), 1);
+    }
+
+    #[test]
     fn formatting() {
+        assert_eq!(human_us(450), "450µs");
+        assert_eq!(human_us(12_345), "12.3ms");
+        assert_eq!(human_us(321_000), "321ms");
+        assert_eq!(human_us(1_250_000), "1.25s");
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KB");
         assert_eq!(human_duration(850), "850ms");

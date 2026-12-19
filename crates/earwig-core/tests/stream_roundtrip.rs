@@ -5,6 +5,164 @@ use std::collections::BTreeMap;
 
 use earwig_core::*;
 
+fn frame(f: &str) -> Frame {
+    Frame {
+        function: f.into(),
+        module: "server".into(),
+        namespace: Some("server::cache".into()),
+        source: Some("cache.rs:42".into()),
+        missing_symbols: false,
+    }
+}
+
+fn populated_profile() -> ProfileSample {
+    let mut handle = CallNode::leaf("server", "server::http::handle", 900);
+    handle.namespace = Some("server::http".into());
+    handle.source = Some("http.rs:10".into());
+    handle.self_samples = 890;
+    handle.children = vec![CallNode::leaf(
+        "libsystem_kernel.dylib",
+        "__semwait_signal",
+        10,
+    )];
+    handle.children[0].waiting = true;
+    let mut thread = CallNode::leaf("", "Thread_1 main", 1000);
+    thread.thread = true;
+    thread.self_samples = 100;
+    thread.children = vec![handle];
+    let mut root = CallNode::leaf("", "all threads", 1000);
+    root.self_samples = 0;
+    root.children = vec![thread];
+    let module = |name: &str, kind| ModuleTime {
+        name: name.into(),
+        kind,
+        self_samples: 890,
+        total_samples: 900,
+        self_us: 890_000,
+        total_us: 900_000,
+        functions: 1,
+        sample_count: 1000,
+    };
+    ProfileSample {
+        pid: 4242,
+        ts_ms: 2,
+        duration_ms: 1000,
+        interval_us: 1000,
+        sample_count: 1000,
+        functions: vec![FunctionTime {
+            module: "server".into(),
+            function: "server::http::handle".into(),
+            self_samples: 890,
+            total_samples: 900,
+            self_us: 890_000,
+            total_us: 900_000,
+            namespace: Some("server::http".into()),
+            source: Some("http.rs:10".into()),
+            sample_count: 1000,
+            waiting: false,
+            missing_symbols: false,
+        }],
+        call_tree: Some(root),
+        id: 11,
+        source: ProfileSource::Sample,
+        process: Some("server".into()),
+        threads: 1,
+        waiting_samples: 10,
+        missing_symbol_samples: 0,
+        modules: vec![module("server::http", ModuleKind::Namespace)],
+        images: vec![module("server", ModuleKind::Image)],
+        warnings: vec!["example warning".into()],
+        partial: true,
+    }
+}
+
+fn populated_heap() -> HeapSnapshot {
+    HeapSnapshot {
+        pid: 4242,
+        ts_ms: 3,
+        physical_footprint: Some(10 << 20),
+        malloc_bytes: Some(4 << 20),
+        malloc_count: Some(1234),
+        by_type: vec![HeapTypeStat {
+            name: "malloc in server::cache::insert".into(),
+            module: Some("server".into()),
+            count: 10,
+            bytes: 640,
+            kind: Some("C".into()),
+        }],
+        id: 12,
+        source: ProfileSource::MallocTools,
+        footprint_peak: Some(11 << 20),
+        size_classes: vec![SizeClass {
+            size: 64,
+            count: 10,
+        }],
+        zones: vec![MallocZone {
+            name: "DefaultMallocZone_0x1".into(),
+            virtual_bytes: 1 << 20,
+            resident_bytes: 1 << 19,
+            dirty_bytes: 1 << 19,
+            allocations: 1234,
+            allocated_bytes: 4 << 20,
+            frag_percent: 3,
+        }],
+        regions: vec![VmRegion {
+            name: "Malloc Small".into(),
+            virtual_bytes: 8 << 20,
+            resident_bytes: 4 << 20,
+            dirty_bytes: 4 << 20,
+            regions: 2,
+        }],
+        js_heap: Some(JsHeap {
+            used_bytes: 1 << 20,
+            total_bytes: 2 << 20,
+        }),
+        notes: vec!["Derived 3 type names".into()],
+    }
+}
+
+fn populated_leaks() -> LeakReport {
+    LeakReport {
+        id: 13,
+        pid: 4242,
+        ts_ms: 4,
+        leak_count: 2,
+        leaked_bytes: 512,
+        malloc_count: Some(100),
+        malloc_bytes: Some(1 << 20),
+        groups: vec![LeakGroup {
+            name: "malloc".into(),
+            size: 256,
+            count: 2,
+            bytes: 512,
+            stack: vec![frame("main"), frame("server::cache::leak")],
+        }],
+        has_stacks: true,
+        notes: vec!["Process 4242 is not debuggable".into()],
+    }
+}
+
+fn populated_alloc_sites() -> AllocSites {
+    AllocSites {
+        id: 14,
+        pid: 4242,
+        ts_ms: 5,
+        source: ProfileSource::MallocTools,
+        total_count: 111,
+        total_bytes: 9 << 20,
+        sites: vec![AllocSite {
+            function: "server::cache::insert".into(),
+            module: "server".into(),
+            namespace: Some("server::cache".into()),
+            source: Some("cache.rs:42".into()),
+            count: 111,
+            bytes: 9 << 20,
+            stack: vec![frame("main"), frame("server::cache::insert")],
+        }],
+        notes: vec![],
+    }
+}
+
 fn envelopes() -> Vec<Envelope> {
     let caps = capabilities();
     let process = ProcessInfo {
@@ -128,40 +286,8 @@ fn envelopes() -> Vec<Envelope> {
         alpn: vec!["h2".into(), "http/1.1".into()],
         note: Some("example note".into()),
     };
-    let profile = ProfileSample {
-        pid: 4242,
-        ts_ms: 2,
-        duration_ms: 1000,
-        interval_us: 1000,
-        sample_count: 1000,
-        functions: vec![FunctionTime {
-            module: "server".into(),
-            function: "handle".into(),
-            self_samples: 10,
-            total_samples: 900,
-            self_us: 10_000,
-            total_us: 900_000,
-        }],
-        call_tree: Some(CallNode {
-            module: "server".into(),
-            function: "main".into(),
-            samples: 1000,
-            children: vec![],
-        }),
-    };
-    let heap = HeapSnapshot {
-        pid: 4242,
-        ts_ms: 3,
-        physical_footprint: Some(10 << 20),
-        malloc_bytes: Some(4 << 20),
-        malloc_count: Some(1234),
-        by_type: vec![HeapTypeStat {
-            name: "String".into(),
-            module: None,
-            count: 10,
-            bytes: 640,
-        }],
-    };
+    let profile = populated_profile();
+    let heap = populated_heap();
     let events = vec![
         Event::Started(SessionInfo {
             session: "4242-1".into(),
@@ -174,8 +300,10 @@ fn envelopes() -> Vec<Envelope> {
         Event::Log(log),
         Event::Flow(Box::new(http_flow)),
         Event::Flow(Box::new(tls_flow)),
-        Event::ProfileSample(profile),
-        Event::HeapSnapshot(heap),
+        Event::ProfileSample(Box::new(profile)),
+        Event::HeapSnapshot(Box::new(heap)),
+        Event::Leaks(Box::new(populated_leaks())),
+        Event::AllocSites(Box::new(populated_alloc_sites())),
         Event::Notice(Notice {
             level: NoticeLevel::Info,
             message: "tailing /var/log/server.log".into(),
@@ -252,6 +380,28 @@ fn flows_from_an_older_producer_still_parse() {
     assert_eq!(f.kind, FlowKind::Tcp);
     assert_eq!((f.bytes_in, f.end_ms, f.response), (0, None, None));
     assert!(!f.http.unwrap().complete);
+}
+
+#[test]
+fn profile_events_from_an_older_producer_still_parse() {
+    // ProfileSample and HeapSnapshot as phase 1 defined them.
+    let line = r#"{"schema":1,"session":"s","seq":0,"pid":1,"ts_ms":0,"event":{"type":"profile_sample","data":{"pid":1,"ts_ms":0,"duration_ms":1000,"interval_us":1000,"sample_count":10,"functions":[{"module":"m","function":"f","self_samples":1,"total_samples":2,"self_us":1000,"total_us":2000}],"call_tree":{"module":"m","function":"f","samples":10}}}}"#;
+    let Event::ProfileSample(p) = Envelope::from_json_line(line).unwrap().event else {
+        panic!("not a profile")
+    };
+    assert_eq!((p.id, p.source, p.threads), (0, ProfileSource::Sample, 0));
+    assert!(p.functions[0].namespace.is_none() && p.modules.is_empty());
+    let line = r#"{"schema":1,"session":"s","seq":0,"pid":1,"ts_ms":0,"event":{"type":"heap_snapshot","data":{"pid":1,"ts_ms":0,"malloc_bytes":5}}}"#;
+    let Event::HeapSnapshot(h) = Envelope::from_json_line(line).unwrap().event else {
+        panic!("not a heap snapshot")
+    };
+    assert_eq!((h.malloc_bytes, h.js_heap), (Some(5), None));
+    // A source from a newer producer.
+    let line = r#"{"schema":1,"session":"s","seq":0,"pid":1,"ts_ms":0,"event":{"type":"heap_snapshot","data":{"pid":1,"ts_ms":0,"source":"jvm_agent"}}}"#;
+    let Event::HeapSnapshot(h) = Envelope::from_json_line(line).unwrap().event else {
+        panic!("not a heap snapshot")
+    };
+    assert_eq!(h.source, ProfileSource::Unknown);
 }
 
 #[test]

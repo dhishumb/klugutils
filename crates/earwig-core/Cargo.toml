@@ -22,6 +22,7 @@ libc = "0.2.191"
 libproc = "0.15.0"
 netstat2 = "0.11.2"
 pcap = { version = "2.5.0", optional = true }
+rustc-demangle = "0.1.28"
 serde.workspace = true
 serde_json.workspace = true
 

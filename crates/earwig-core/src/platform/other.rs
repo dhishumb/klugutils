@@ -76,3 +76,28 @@ pub fn install_facts(user: Option<&str>) -> crate::install::InstallFacts {
         ..Default::default()
     }
 }
+
+pub fn sample_report(
+    _pid: u32,
+    _secs: u32,
+    _interval_ms: u32,
+    _guard: &super::ToolGuard,
+) -> Result<String, String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn vmmap_summary(_pid: u32, _guard: &super::ToolGuard) -> Result<String, String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn heap_report(_pid: u32, _guard: &super::ToolGuard) -> Result<String, String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn leaks_report(_pid: u32, _guard: &super::ToolGuard) -> Result<String, String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn malloc_history_tree(_pid: u32, _guard: &super::ToolGuard) -> Result<String, String> {
+    Err(UNSUPPORTED.into())
+}

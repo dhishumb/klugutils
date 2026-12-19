@@ -1,4 +1,5 @@
-//! earwig: watch a local app's connections and logs.
+//! earwig: watch a local app's connections, traffic, logs, CPU profile
+//! and heap.
 //!
 //! `earwig` with no command opens the window; the subcommands are the
 //! scriptable surface (every one takes `--json`), and `earwig stream` is
@@ -13,7 +14,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "earwig",
     version,
-    about = "Watch a local app's connections, traffic and logs",
+    about = "Watch a local app's connections, traffic, logs, CPU profile and heap",
     after_help = "With no command, opens the window."
 )]
 struct Cli {
@@ -58,6 +59,65 @@ struct StreamOpts {
     poll_ms: u64,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum RuntimeArg {
+    /// Node's inspector when the target is node with it open, else sample.
+    Auto,
+    /// /usr/bin/sample: native frames.
+    Native,
+    /// Node's inspector only.
+    Node,
+}
+
+impl RuntimeArg {
+    fn runtime(self) -> earwig_core::Runtime {
+        match self {
+            RuntimeArg::Auto => earwig_core::Runtime::Auto,
+            RuntimeArg::Native => earwig_core::Runtime::Native,
+            RuntimeArg::Node => earwig_core::Runtime::Node,
+        }
+    }
+}
+
+/// Profiling while streaming (off by default: the tools pause the target
+/// briefly).
+#[derive(clap::Args, Clone)]
+struct ProfileArgs {
+    /// Sample the process's stacks continuously, one profile event per
+    /// window (see `--profile-secs`).
+    #[arg(long)]
+    profile: bool,
+    /// Length of each profiling window.
+    #[arg(long, default_value_t = 5, value_name = "SECS", requires = "profile")]
+    profile_secs: u64,
+    /// Which profiler to use.
+    #[arg(long, value_enum, default_value = "auto")]
+    runtime: RuntimeArg,
+    /// Poll the heap (heap + vmmap --summary), one heap_snapshot event per poll.
+    #[arg(long)]
+    heap: bool,
+    /// Seconds between heap polls (at least 1).
+    #[arg(long, default_value_t = 10.0, value_name = "SECS", requires = "heap")]
+    heap_every: f64,
+    /// When done, write the whole session to this JSON file (see
+    /// `earwig export`).
+    #[arg(long, value_name = "FILE")]
+    export: Option<std::path::PathBuf>,
+}
+
+/// Launch-only profiling setup.
+#[derive(clap::Args, Clone)]
+struct LaunchArgs {
+    /// Start the program with MallocStackLogging=1 so allocation sites and
+    /// leak stacks are recorded (slows the program).
+    #[arg(long)]
+    malloc_stacks: bool,
+    /// Add --inspect=127.0.0.1:0 to NODE_OPTIONS so node opens its
+    /// inspector and JavaScript functions can be profiled.
+    #[arg(long)]
+    node_inspect: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Open the window (the default).
@@ -96,22 +156,81 @@ enum Cmd {
         pid: u32,
         #[command(flatten)]
         opts: StreamOpts,
+        #[command(flatten)]
+        profile: ProfileArgs,
     },
     /// Start a command under earwig, capturing its stdout/stderr as parsed
     /// log lines. Exits with the command's exit code.
     Run {
         #[command(flatten)]
         opts: StreamOpts,
+        #[command(flatten)]
+        profile: ProfileArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
         /// The command and its arguments (after `--`).
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Profile a running process: where its time goes (sampled stacks:
+    /// per function, per module, call tree), and optionally its heap,
+    /// leaks and allocation sites.
+    Profile {
+        pid: u32,
+        /// Sampling window in seconds.
+        #[arg(long = "for", default_value_t = 3, value_name = "SECS")]
+        duration: u64,
+        /// Time between samples in milliseconds.
+        #[arg(long, default_value_t = 1, value_name = "MS")]
+        interval_ms: u64,
+        /// Which profiler to use.
+        #[arg(long, value_enum, default_value = "auto")]
+        runtime: RuntimeArg,
+        /// Do not sample stacks (with --heap, --leaks or --alloc-sites).
+        #[arg(long)]
+        no_sample: bool,
+        /// Take heap snapshots during the window and report growth.
+        #[arg(long)]
+        heap: bool,
+        /// Seconds between heap snapshots.
+        #[arg(long, default_value_t = 1.0, value_name = "SECS")]
+        heap_every: f64,
+        /// Check for leaked memory afterwards (`leaks`).
+        #[arg(long)]
+        leaks: bool,
+        /// Report allocation sites of live memory (needs a process started
+        /// with `earwig run --malloc-stacks` or MallocStackLogging=1).
+        #[arg(long)]
+        alloc_sites: bool,
+        /// Functions to list (human output).
+        #[arg(long, default_value_t = 15, value_name = "N")]
+        top: usize,
+        /// Leave the call tree out of the JSON.
+        #[arg(long)]
+        no_tree: bool,
+    },
+    /// Follow a process for a while and write everything (connections,
+    /// traffic, logs, profiles, heap) to one JSON file that `earwig open`
+    /// and the window's Open reload.
+    Export {
+        pid: u32,
+        #[command(flatten)]
+        opts: StreamOpts,
+        #[command(flatten)]
+        profile: ProfileArgs,
+        /// Where to write (default: earwig-<name>-<pid>-<time>.json here).
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Open the window with an exported session.
+    Open { file: String },
 }
 
 fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
-        None | Some(Cmd::Gui) => app::run(),
+        None | Some(Cmd::Gui) => app::run(None),
+        Some(Cmd::Open { file }) => app::run(Some(file)),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),
         Some(Cmd::Install {
@@ -120,8 +239,47 @@ fn main() {
             user,
         }) => cli::install(dry_run, status, user.as_deref(), cli.json),
         Some(Cmd::Uninstall { dry_run }) => cli::uninstall(dry_run, cli.json),
-        Some(Cmd::Stream { pid, opts }) => cli::stream(pid, &opts, cli.json),
-        Some(Cmd::Run { opts, command }) => cli::run(&command, &opts, cli.json),
+        Some(Cmd::Stream { pid, opts, profile }) => cli::stream(pid, &opts, &profile, cli.json),
+        Some(Cmd::Run {
+            opts,
+            profile,
+            launch,
+            command,
+        }) => cli::run(&command, &opts, &profile, &launch, cli.json),
+        Some(Cmd::Profile {
+            pid,
+            duration,
+            interval_ms,
+            runtime,
+            no_sample,
+            heap,
+            heap_every,
+            leaks,
+            alloc_sites,
+            top,
+            no_tree,
+        }) => cli::profile(
+            pid,
+            &cli::ProfileCmd {
+                duration,
+                interval_ms,
+                runtime: runtime.runtime(),
+                sample: !no_sample,
+                heap,
+                heap_every,
+                leaks,
+                alloc_sites,
+                top,
+                tree: !no_tree,
+            },
+            cli.json,
+        ),
+        Some(Cmd::Export {
+            pid,
+            opts,
+            profile,
+            output,
+        }) => cli::export(pid, &opts, &profile, output, cli.json),
     };
     std::process::exit(code);
 }

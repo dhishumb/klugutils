@@ -1,9 +1,10 @@
 //! # earwig-core
 //!
 //! The earwig SDK: find processes listening on local ports, attach to one
-//! (or launch one), and get its connections and logs as an event stream
-//! and as sortable, filterable tables. No UI, no async runtime, no global
-//! state: each [`Session`] owns its threads, and several can run at once.
+//! (or launch one), and get its connections, traffic, logs, CPU profile
+//! and heap as an event stream and as sortable, filterable tables. No UI,
+//! no async runtime, no global state: each [`Session`] owns its threads
+//! (and any helper tool it runs), and several can run at once.
 //!
 //! ```no_run
 //! use earwig_core::{list_listeners, Session, Event, Query, LogColumn, SortDir};
@@ -24,6 +25,34 @@
 //! # Ok::<(), earwig_core::Error>(())
 //! ```
 //!
+//! Profiling is on demand ([`Session::start_profile`],
+//! [`Session::start_heap_polling`], [`Session::check_leaks`],
+//! [`Session::collect_alloc_sites`]) and arrives as
+//! [`Event::ProfileSample`], [`Event::HeapSnapshot`], [`Event::Leaks`] and
+//! [`Event::AllocSites`]; [`profile`] explains what is measured and how
+//! (sampling, not tracing). A whole session saves to one file with
+//! [`Session::export_to`] and reopens with [`Session::load`] ([`export`]).
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use earwig_core::{FuncColumn, ProfileRequest, Query, Session, SortDir};
+//!
+//! let session = Session::attach(4242)?;
+//! session.start_profile(ProfileRequest {
+//!     duration: Duration::from_secs(3),
+//!     ..Default::default()
+//! })?;
+//! std::thread::sleep(Duration::from_secs(8)); // or wait for Event::ProfileSample
+//! for f in session
+//!     .functions(&Query::default().sorted(FuncColumn::SelfTime, SortDir::Desc))
+//!     .iter()
+//!     .take(10)
+//! {
+//!     println!("{:5.1}% {} ({:?})", f.self_pct(), f.function, f.namespace);
+//! }
+//! # Ok::<(), earwig_core::Error>(())
+//! ```
+//!
 //! The same events serialize as the newline-delimited JSON that
 //! `earwig stream <pid>` prints; see [`event`] for the schema.
 //!
@@ -41,6 +70,7 @@ mod capture;
 mod dns;
 pub mod error;
 pub mod event;
+pub mod export;
 pub mod install;
 mod listeners;
 pub mod logparse;
@@ -48,14 +78,24 @@ pub mod model;
 pub mod net;
 pub mod parse;
 pub mod platform;
+pub mod profile;
 pub mod services;
 mod session;
 pub mod table;
 
-pub use caps::{Capabilities, CaptureCheck, Feature, FeatureStatus, Mode, capabilities};
+pub use caps::{
+    Capabilities, CaptureCheck, Feature, FeatureStatus, Mode, ProfileTools, capabilities,
+};
 pub use error::{Error, Result};
 pub use event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
+pub use export::{EXPORT_FORMAT, SessionExport};
 pub use listeners::list_listeners;
 pub use model::*;
-pub use session::{Session, SessionOptions, UnifiedLog, is_log_like};
-pub use table::{ConnColumn, FlowColumn, LogColumn, Query, SortDir, SortKey, TableData, Tabular};
+pub use profile::{ProfileRequest, Runtime};
+pub use session::{
+    ProfileOptions, ProfileStatus, Session, SessionOptions, UnifiedLog, is_log_like,
+};
+pub use table::{
+    AllocColumn, ConnColumn, FlowColumn, FuncColumn, HeapTypeColumn, LogColumn, ModuleColumn,
+    Query, SortDir, SortKey, TableData, Tabular,
+};

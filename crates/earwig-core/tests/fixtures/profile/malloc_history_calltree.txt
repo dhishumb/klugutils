@@ -1,0 +1,240 @@
+malloc_history Report Version:  2.0
+Process:         profile_target [81784]
+Path:            /Users/USER/*/profile_target
+Load Address:    0x102428000
+Identifier:      profile_target
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  launchd [1]
+Target Type:     live task
+
+Date/Time:       2026-12-18 20:19:30.397 -0500
+Launch Time:     2026-12-18 20:19:21.893 -0500
+OS Version:      macOS 27.0 (26A428)
+Report Version:  7
+Analysis Tool:   /usr/bin/malloc_history
+
+Physical footprint:         11.6M
+Physical footprint (peak):  11.6M
+Idle exit:                  untracked
+----
+
+Stack logging was dynamically enabled in target process after it was launched so no backtraces are available for earlier allocations.
+Stack logging was enabled for 8.0 seconds, which is 94.1% of the process's total lifetime of 8.5 seconds.
+
+Malloc blocks with no stack:    195   total size: 617K
+
+Call graph:
+    243 (8.79M) << TOTAL >>
+      240 (8.79M) start  (in dyld) + 6688  [0x180517e80]
+      + 240 (8.79M) main  (in profile_target) + 36  [0x10242f4a8]
+      +   240 (8.79M) _RINvNtCsi4LIHK2nfKK_3std2rt10lang_startuECs8h4AymoQutA_14profile_target  (in profile_target) + 60  [0x102428a9c]  rt.rs:205
+      +     236 (8.79M) _RNvNtCsi4LIHK2nfKK_3std2rt19lang_start_internal  (in profile_target) + 952  [0x102449ba4]
+      +     ! 236 (8.79M) _RNCINvNtCsi4LIHK2nfKK_3std2rt10lang_startuE0Cs8h4AymoQutA_14profile_target  (in profile_target) + 16  [0x102428ab8]  rt.rs:206
+      +     !   236 (8.79M) _RINvNtNtCsi4LIHK2nfKK_3std3sys9backtrace28___rust_begin_short_backtraceFEuuECs8h4AymoQutA_14profile_target  (in profile_target) + 16  [0x102429aec]  backtrace.rs:166
+      +     !     236 (8.79M) _RNvYFEuINtNtNtCsjSAAZcmtVt9_4core3ops8function6FnOnceuE9call_onceCs8h4AymoQutA_14profile_target  (in profile_target) + 16  [0x10242b8d0]  function.rs:250
+      +     !       111 (8.67M) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 908  [0x10242f308]  profile_target.rs:74
+      +     !       : 111 (8.67M) _RNvNtCs8h4AymoQutA_14profile_target4work11grow_buffer  (in profile_target) + 44  [0x10242ca68]  profile_target.rs:34
+      +     !       :   111 (8.67M) _RNvMNtCs6eGy9mWPo3p_5alloc3vecINtB2_3VechE13with_capacityCs8h4AymoQutA_14profile_target  (in profile_target) + 32  [0x10242dd40]  mod.rs:532
+      +     !       :     111 (8.67M) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner16with_capacity_inCs8h4AymoQutA_14profile_target  (in profile_target) + 48  [0x1024290f0]  mod.rs:453
+      +     !       :       111 (8.67M) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli  (in profile_target) + 152  [0x102457adc]
+      +     !       :         111 (8.67M) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       1 (80.0K) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 608  [0x10242f1dc]  profile_target.rs:66
+      +     !       : 1 (80.0K) _RINvNtCs6eGy9mWPo3p_5alloc3vec9from_elemhECs8h4AymoQutA_14profile_target  (in profile_target) + 12  [0x10242dcd0]  mod.rs:3735
+      +     !       :   1 (80.0K) _RINvXs1_NtNtCs6eGy9mWPo3p_5alloc3vec14spec_from_elemhNtB6_12SpecFromElem9from_elemNtNtBa_5alloc6GlobalECs8h4AymoQutA_14profile_target  (in profile_target) + 100  [0x102429be8]  spec_from_elem.rs:54
+      +     !       :     1 (80.0K) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner16with_capacity_inCs8h4AymoQutA_14profile_target  (in profile_target) + 48  [0x1024290f0]  mod.rs:453
+      +     !       :       1 (80.0K) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli  (in profile_target) + 152  [0x102457adc]
+      +     !       :         1 (80.0K) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       111 (34.7K) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 856  [0x10242f2d4]  profile_target.rs:76
+      +     !       : 111 (34.7K) _RNvNtCs8h4AymoQutA_14profile_target4work9leak_some  (in profile_target) + 28  [0x10242cbcc]  profile_target.rs:42
+      +     !       :   111 (34.7K) _RINvNtCs6eGy9mWPo3p_5alloc3vec9from_elemhECs8h4AymoQutA_14profile_target  (in profile_target) + 12  [0x10242dcd0]  mod.rs:3735
+      +     !       :     111 (34.7K) _RINvXs1_NtNtCs6eGy9mWPo3p_5alloc3vec14spec_from_elemhNtB6_12SpecFromElem9from_elemNtNtBa_5alloc6GlobalECs8h4AymoQutA_14profile_target  (in profile_target) + 100  [0x102429be8]  spec_from_elem.rs:54
+      +     !       :       111 (34.7K) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner16with_capacity_inCs8h4AymoQutA_14profile_target  (in profile_target) + 48  [0x1024290f0]  mod.rs:453
+      +     !       :         111 (34.7K) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli  (in profile_target) + 152  [0x102457adc]
+      +     !       :           111 (34.7K) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       1 (3.50K) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 940  [0x10242f328]  profile_target.rs:74
+      +     !       : 1 (3.50K) _RNvMsG_NtCs6eGy9mWPo3p_5alloc3vecINtB5_3VecIBw_hEE4pushCs8h4AymoQutA_14profile_target  (in profile_target) + 12  [0x10242df28]  mod.rs:963
+      +     !       :   1 (3.50K) _RNvMsG_NtCs6eGy9mWPo3p_5alloc3vecINtB5_3VecIBw_hEE8push_mutCs8h4AymoQutA_14profile_target  (in profile_target) + 80  [0x10242df80]  mod.rs:1000
+      +     !       :     1 (3.50K) _RNvMs7_NtCs6eGy9mWPo3p_5alloc7raw_vecINtB5_6RawVecINtNtB7_3vec3VechEE8grow_oneCs8h4AymoQutA_14profile_target  (in profile_target) + 44  [0x10242908c]  mod.rs:198
+      +     !       :       1 (3.50K) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner14grow_amortizedCsjuB2z1tOIVV_5gimli  (in profile_target) + 108  [0x102457a14]
+      +     !       :         1 (3.50K) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsjuB2z1tOIVV_5gimli  (in profile_target) + 144  [0x10246abc0]
+      +     !       :           1 (3.50K) _realloc  (in libsystem_malloc.dylib) + 456  [0x180715358]
+      +     !       :             1 (3.50K) _malloc_zone_realloc  (in libsystem_malloc.dylib) + 148  [0x180714b2c]
+      +     !       2 (1.33K) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 488  [0x10242f164]  profile_target.rs:56
+      +     !       : 1 (1.25K) _RNvNtNtCsi4LIHK2nfKK_3std2io5stdio6__print  (in profile_target) + 124  [0x10244adb0]
+      +     !       : | 1 (1.25K) _RINvMNtNtCsi4LIHK2nfKK_3std4sync9once_lockINtB3_8OnceLockINtNtB5_14reentrant_lock13ReentrantLockINtNtCsjSAAZcmtVt9_4core4cell7RefCellINtNtNtNtCs6eGy9mWPo3p_5alloc2io8buffered10linewriter10LineWriterNtNtNtB7_2io5stdio9StdoutRawEEEE10initializeNCINvB2_11get_or_initNCNvB3c_6stdout0E0zEB7_  (in profile_target) + 84  [0x1024665c4]
+      +     !       : |   1 (1.25K) _RNvMNtNtNtNtCsi4LIHK2nfKK_3std3sys4sync4once5queueNtB2_4Once4call  (in profile_target) + 300  [0x102469bd0]
+      +     !       : |     1 (1.25K) _RNCINvMs0_NtNtCsi4LIHK2nfKK_3std4sync4onceNtB8_4Once15call_once_forceNCINvMNtBa_9once_lockINtB1b_8OnceLockINtNtBa_14reentrant_lock13ReentrantLockINtNtCsjSAAZcmtVt9_4core4cell7RefCellINtNtNtNtCs6eGy9mWPo3p_5alloc2io8buffered10linewriter10LineWriterNtNtNtBc_2io5stdio9StdoutRawEEEE10initializeNCINvB1a_11get_or_initNCNvB3Z_6stdout0E0zE0E0Bc_  (in profile_target) + 44  [0x10243a00c]
+      +     !       : |       1 (1.25K) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       : 1 (80 bytes) _RNvNtNtCsi4LIHK2nfKK_3std2io5stdio6__print  (in profile_target) + 100  [0x10244ad98]
+      +     !       :   1 (80 bytes) _RNvXse_NtNtCsi4LIHK2nfKK_3std2io5stdioRNtB5_6StdoutNtNtNtCsjSAAZcmtVt9_4core2io5write5Write9write_fmt  (in profile_target) + 32  [0x102452538]
+      +     !       :     1 (80 bytes) _RNvMs9_NtNtCsi4LIHK2nfKK_3std2io5stdioNtB5_6Stdout4lock  (in profile_target) + 216  [0x102441cdc]
+      +     !       :       1 (80 bytes) _RINvMNtNtNtCsi4LIHK2nfKK_3std3sys4sync8once_boxINtB3_7OnceBoxNtNtNtNtNtB7_3pal4unix4sync5mutex5MutexE10initializeNCNvMNtNtB5_5mutex7pthreadNtB1S_5Mutex3get0EB9_  (in profile_target) + 76  [0x1024691a4]
+      +     !       :         1 (80 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       6 (544 bytes) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 508  [0x10242f178]  profile_target.rs:57
+      +     !       : 6 (544 bytes) _RINvNtNtCsi4LIHK2nfKK_3std6thread9functions5spawnNCNvCs8h4AymoQutA_14profile_target4mains1_0uEBP_  (in profile_target) + 92  [0x10242a00c]  functions.rs:131
+      +     !       :   6 (544 bytes) _RINvMNtNtCsi4LIHK2nfKK_3std6thread7builderNtB3_7Builder15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEB1c_  (in profile_target) + 72  [0x10242d5a0]  builder.rs:261
+      +     !       :     2 (240 bytes) _RINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEB10_  (in profile_target) + 232  [0x10242bd8c]  lifecycle.rs:53
+      +     !       :     | 2 (240 bytes) _RNvNtNtCsi4LIHK2nfKK_3std6thread9spawnhook15run_spawn_hooks  (in profile_target) + 124  [0x10244b414]
+      +     !       :     |   1 (160 bytes) _RNvNtNtNtNtCsi4LIHK2nfKK_3std3sys12thread_local11destructors4list8register  (in profile_target) + 120  [0x10244e4e4]
+      +     !       :     |   + 1 (160 bytes) dyld::ThreadLocalVariables::addTermFunc(void (*)(void*), void*)  (in libdyld.dylib) + 72  [0x1804c787c]
+      +     !       :     |   +   1 (160 bytes) _malloc_type_malloc_outlined  (in libsystem_malloc.dylib) + 96  [0x1806f3dd0]
+      +     !       :     |   +     1 (160 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       :     |   1 (80 bytes) _RNvNtNtNtNtCsi4LIHK2nfKK_3std3sys12thread_local11destructors4list8register  (in profile_target) + 200  [0x10244e534]
+      +     !       :     |     1 (80 bytes) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecINtB5_11RawVecInnerNtNtCsi4LIHK2nfKK_3std5alloc6SystemE14grow_amortizedBW_  (in profile_target) + 68  [0x10246a440]
+      +     !       :     |       1 (80 bytes) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecINtB5_11RawVecInnerNtNtCsi4LIHK2nfKK_3std5alloc6SystemE11finish_growBW_  (in profile_target) + 88  [0x10246a3dc]
+      +     !       :     |         1 (80 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       :     2 (176 bytes) _RINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEB10_  (in profile_target) + 192  [0x10242bd64]  lifecycle.rs:48
+      +     !       :     | 1 (96 bytes) _RNvMs_NtNtCsi4LIHK2nfKK_3std6thread6threadNtB4_6Thread3new  (in profile_target) + 220  [0x102442268]
+      +     !       :     | + 1 (96 bytes) dispatch_semaphore_create  (in libdispatch.dylib) + 40  [0x18072e99c]
+      +     !       :     | +   1 (96 bytes) _os_object_alloc_realized  (in libdispatch.dylib) + 32  [0x18072d85c]
+      +     !       :     | +     1 (96 bytes) class_createInstance  (in libobjc.A.dylib) + 76  [0x18046b3b4]
+      +     !       :     | +       1 (96 bytes) _malloc_type_calloc_outlined  (in libsystem_malloc.dylib) + 88  [0x1806f3e38]
+      +     !       :     | +         1 (96 bytes) _malloc_zone_calloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 132  [0x180714820]
+      +     !       :     | 1 (80 bytes) _RNvMs_NtNtCsi4LIHK2nfKK_3std6thread6threadNtB4_6Thread3new  (in profile_target) + 108  [0x1024421f8]
+      +     !       :     |   1 (80 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       :     1 (64 bytes) _RINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEB10_  (in profile_target) + 440  [0x10242be5c]  lifecycle.rs:57
+      +     !       :     | 1 (64 bytes) _RNvNtCs6eGy9mWPo3p_5alloc5boxed14box_new_uninitCs8h4AymoQutA_14profile_target  (in profile_target) + 32  [0x10242d51c]  boxed.rs:258
+      +     !       :     |   1 (64 bytes) _RNvMs0_NtCs6eGy9mWPo3p_5alloc5allocNtB5_6Global18alloc_impl_runtimeCs8h4AymoQutA_14profile_target  (in profile_target) + 104  [0x10242e368]  alloc.rs:335
+      +     !       :     |     1 (64 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       :     1 (64 bytes) _RINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEB10_  (in profile_target) + 772  [0x10242bfa8]  lifecycle.rs:92
+      +     !       :       1 (64 bytes) _RNvNtCs6eGy9mWPo3p_5alloc5boxed14box_new_uninitCs8h4AymoQutA_14profile_target  (in profile_target) + 32  [0x10242d51c]  boxed.rs:258
+      +     !       :         1 (64 bytes) _RNvMs0_NtCs6eGy9mWPo3p_5alloc5allocNtB5_6Global18alloc_impl_runtimeCs8h4AymoQutA_14profile_target  (in profile_target) + 104  [0x10242e368]  alloc.rs:335
+      +     !       :           1 (64 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       3 (112 bytes) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 40  [0x10242efa4]  profile_target.rs:48
+      +     !       : 3 (112 bytes) _RNvNtCsi4LIHK2nfKK_3std3env7args_os  (in profile_target) + 208  [0x10244a0a0]
+      +     !       :   3 (112 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     !       1 (112 bytes) _RNvCs8h4AymoQutA_14profile_target4main  (in profile_target) + 56  [0x10242efb4]  profile_target.rs:48
+      +     !         1 (112 bytes) _RINvYNtNtCsi4LIHK2nfKK_3std3env4ArgsNtNtNtNtCsjSAAZcmtVt9_4core4iter6traits8iterator8Iterator7collectINtNtCs6eGy9mWPo3p_5alloc3vec3VecNtNtB1G_6string6StringEECs8h4AymoQutA_14profile_target  (in profile_target) + 12  [0x10242d4e0]  iterator.rs:2100
+      +     !           1 (112 bytes) _RINvXsf_NtCs6eGy9mWPo3p_5alloc3vecINtB6_3VecNtNtB8_6string6StringEINtNtNtNtCsjSAAZcmtVt9_4core4iter6traits7collect12FromIteratorBG_E9from_iterNtNtCsi4LIHK2nfKK_3std3env4ArgsECs8h4AymoQutA_14profile_target  (in profile_target) + 40  [0x10242dd00]  mod.rs:3958
+      +     !             1 (112 bytes) _RNvXNtNtCs6eGy9mWPo3p_5alloc3vec14spec_from_iterINtB4_3VecNtNtB6_6string6StringEINtB2_12SpecFromIterBU_NtNtCsi4LIHK2nfKK_3std3env4ArgsE9from_iterCs8h4AymoQutA_14profile_target  (in profile_target) + 12  [0x10242e0dc]  spec_from_iter.rs:33
+      +     !               1 (112 bytes) _RNvXNtNtCs6eGy9mWPo3p_5alloc3vec21spec_from_iter_nestedINtB4_3VecNtNtB6_6string6StringEINtB2_18SpecFromIterNestedB11_NtNtCsi4LIHK2nfKK_3std3env4ArgsE9from_iterCs8h4AymoQutA_14profile_target  (in profile_target) + 252  [0x10242e1e0]  spec_from_iter_nested.rs:30
+      +     !                 1 (112 bytes) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner16with_capacity_inCs8h4AymoQutA_14profile_target  (in profile_target) + 48  [0x1024290f0]  mod.rs:453
+      +     !                   1 (112 bytes) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli  (in profile_target) + 152  [0x102457adc]
+      +     !                     1 (112 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     3 (736 bytes) _RNvNtCsi4LIHK2nfKK_3std2rt19lang_start_internal  (in profile_target) + 748  [0x102449ad8]
+      +     ! 1 (640 bytes) _RNvNtNtNtNtNtCsi4LIHK2nfKK_3std3sys3pal4unix14stack_overflow11thread_info16set_current_info  (in profile_target) + 744  [0x10244ea68]
+      +     ! : 1 (640 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     ! 1 (80 bytes) _RNvNtNtNtNtNtCsi4LIHK2nfKK_3std3sys3pal4unix14stack_overflow11thread_info16set_current_info  (in profile_target) + 908  [0x10244eb0c]
+      +     ! : 1 (80 bytes) _RINvMNtNtNtCsi4LIHK2nfKK_3std3sys4sync8once_boxINtB3_7OnceBoxNtNtNtNtNtB7_3pal4unix4sync5mutex5MutexE10initializeNCNvMNtNtB5_5mutex7pthreadNtB1S_5Mutex3get0EB9_  (in profile_target) + 76  [0x1024691a4]
+      +     ! :   1 (80 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     ! 1 (16 bytes) _RNvNtNtNtNtNtCsi4LIHK2nfKK_3std3sys3pal4unix14stack_overflow11thread_info16set_current_info  (in profile_target) + 264  [0x10244e888]
+      +     !   1 (16 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      +     1 (112 bytes) _RNvNtCsi4LIHK2nfKK_3std2rt19lang_start_internal  (in profile_target) + 64  [0x10244982c]
+      +       1 (112 bytes) _tlv_get_addr  (in libdyld.dylib) + 104  [0x1804c6eb0]
+      +         1 (112 bytes) dyld::ThreadLocalVariables::instantiateVariable(dyld::ThreadLocalVariables::Thunk const&)  (in libdyld.dylib) + 56  [0x1804c7af8]
+      +           1 (112 bytes) _malloc_type_malloc_outlined  (in libsystem_malloc.dylib) + 96  [0x1806f3dd0]
+      +             1 (112 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+      3 (352 bytes) thread_start  (in libsystem_pthread.dylib) + 8  [0x1808e8cec]
+        3 (352 bytes) _pthread_start  (in libsystem_pthread.dylib) + 136  [0x1808edd00]
+          1 (160 bytes) _RNvNvMs0_NtNtNtCsi4LIHK2nfKK_3std3sys6thread4unixNtB7_6Thread3new12thread_start  (in profile_target) + 188  [0x10244f93c]
+          ! 1 (160 bytes) dyld::ThreadLocalVariables::addTermFunc(void (*)(void*), void*)  (in libdyld.dylib) + 72  [0x1804c787c]
+          !   1 (160 bytes) _malloc_type_malloc_outlined  (in libsystem_malloc.dylib) + 96  [0x1806f3dd0]
+          !     1 (160 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+          1 (112 bytes) _RNvNvMs0_NtNtNtCsi4LIHK2nfKK_3std3sys6thread4unixNtB7_6Thread3new12thread_start  (in profile_target) + 56  [0x10244f8b8]
+          ! 1 (112 bytes) _tlv_get_addr  (in libdyld.dylib) + 104  [0x1804c6eb0]
+          !   1 (112 bytes) dyld::ThreadLocalVariables::instantiateVariable(dyld::ThreadLocalVariables::Thunk const&)  (in libdyld.dylib) + 56  [0x1804c7af8]
+          !     1 (112 bytes) _malloc_type_malloc_outlined  (in libsystem_malloc.dylib) + 96  [0x1806f3dd0]
+          !       1 (112 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+          1 (80 bytes) _RNvNvMs0_NtNtNtCsi4LIHK2nfKK_3std3sys6thread4unixNtB7_6Thread3new12thread_start  (in profile_target) + 452  [0x10244fa44]
+            1 (80 bytes) _RNSNvYNCINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_0INtNtNtCsjSAAZcmtVt9_4core3ops8function6FnOnceuE9call_once6vtableB17_  (in profile_target) + 16  [0x10242b01c]  function.rs:250
+              1 (80 bytes) _RNCINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_0B12_  (in profile_target) + 144  [0x10242c3b8]  lifecycle.rs:68
+                1 (80 bytes) __rust_try  (in profile_target) + 32  [0x10242c710]
+                  1 (80 bytes) _RINvNvNtCsi4LIHK2nfKK_3std9panicking12catch_unwind7do_callINtNtNtCsjSAAZcmtVt9_4core5panic11unwind_safe16AssertUnwindSafeNCNCINvNtNtB6_6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_00EuEB2L_  (in profile_target) + 44  [0x1024296ac]  panicking.rs:573
+                    1 (80 bytes) _RNvXsn_NtNtCsjSAAZcmtVt9_4core5panic11unwind_safeINtB5_16AssertUnwindSafeNCNCINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_00EINtNtNtB9_3ops8function6FnOnceuE9call_onceB2e_  (in profile_target) + 44  [0x102429b5c]  unwind_safe.rs:275
+                      1 (80 bytes) _RNCNCINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_00B14_  (in profile_target) + 52  [0x10242c5f4]  lifecycle.rs:69
+                        1 (80 bytes) _RINvNtNtCsi4LIHK2nfKK_3std3sys9backtrace28___rust_begin_short_backtraceNCNCNCINvNtNtB6_6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_000uEB1Z_  (in profile_target) + 16  [0x102429b08]  backtrace.rs:166
+                          1 (80 bytes) _RNCNCNCINvNtNtCsi4LIHK2nfKK_3std6thread9lifecycle15spawn_uncheckedNCNvCs8h4AymoQutA_14profile_target4mains1_0uEs_000B16_  (in profile_target) + 40  [0x10242c678]  lifecycle.rs:69
+                            1 (80 bytes) _RNvMs_NtNtCsi4LIHK2nfKK_3std6thread9spawnhookNtB4_15ChildSpawnHooks15inherit_and_run  (in profile_target) + 332  [0x102442498]
+                              1 (80 bytes) _RNvNtNtNtNtCsi4LIHK2nfKK_3std3sys12thread_local11destructors4list8register  (in profile_target) + 200  [0x10244e534]
+                                1 (80 bytes) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecINtB5_11RawVecInnerNtNtCsi4LIHK2nfKK_3std5alloc6SystemE14grow_amortizedBW_  (in profile_target) + 68  [0x10246a440]
+                                  1 (80 bytes) _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecINtB5_11RawVecInnerNtNtCsi4LIHK2nfKK_3std5alloc6SystemE11finish_growBW_  (in profile_target) + 88  [0x10246a3dc]
+                                    1 (80 bytes) _malloc_zone_malloc_instrumented_or_legacy  (in libsystem_malloc.dylib) + 152  [0x180714630]
+
+Total number in stack -- this line is here to get the correct format for importing with the Sampler instrument in Instruments.app
+
+Binary Images:
+       0x102428000 -        0x102480b97 +profile_target (0) <7CD69D1F-5F0D-3D8B-8BCA-1379A17964AA> /Users/*/profile_target
+       0x180464000 -        0x1804b35f7  libobjc.A.dylib (973.1) <C0680DF6-9900-3C29-A071-95A031686EF8> /usr/lib/libobjc.A.dylib
+       0x1804b4000 -        0x1804be23f  libsharedcache.dylib (0) <117C1ED6-AE11-3D9E-B05B-844F35395552> /usr/lib/libsharedcache.dylib
+       0x1804bf000 -        0x1804e5d3b  libdyld.dylib (27062) <62863BCA-DD60-3D32-A9DB-89099BA6F3D7> /usr/lib/system/libdyld.dylib
+       0x1804e6000 -        0x1805a56e3  dyld (1.0.0 - 27062) <D341DDCB-7969-3A9C-8E03-0CF4751398A9> /usr/lib/dyld
+       0x1805a6000 -        0x1805a901f  libsystem_blocks.dylib (98.1) <6F304731-D95D-3501-B4AD-F2934F7F2446> /usr/lib/system/libsystem_blocks.dylib
+       0x1805aa000 -        0x1805ff0df  libxpc.dylib (3298.1.1) <0791121F-B5FC-3F84-BF04-115E86D2D882> /usr/lib/system/libxpc.dylib
+       0x180600000 -        0x18061fc13  libsystem_trace.dylib (1966.1.1) <B48A8E3E-A12A-3342-8321-428B555E965E> /usr/lib/system/libsystem_trace.dylib
+       0x180620000 -        0x1806d4f27  libcorecrypto.dylib (2109.0.22) <807AA6C9-5D8A-3CA5-B4CE-FACE5296EF6A> /usr/lib/system/libcorecrypto.dylib
+       0x1806d5000 -        0x18072ac5f  libsystem_malloc.dylib (886.0.8) <2339CB57-FE5A-3154-A206-A76059C749EB> /usr/lib/system/libsystem_malloc.dylib
+       0x18072b000 -        0x18077119f  libdispatch.dylib (1605.0.2) <022BF08F-0B3A-3225-9E65-16D1553CE90D> /usr/lib/system/libdispatch.dylib
+       0x180772000 -        0x180774d2b  libsystem_featureflags.dylib (108) <20C1CAB2-1F13-3426-8146-9CAE9FF2A33D> /usr/lib/system/libsystem_featureflags.dylib
+       0x180775000 -        0x1807f7ca3  libsystem_c.dylib (1786.0.3) <FBA7B23E-AA60-3A90-9AA4-A7A2E0AD63EE> /usr/lib/system/libsystem_c.dylib
+       0x1807f8000 -        0x18088d033  libc++.1.dylib (2200.27) <1E9BA4AA-B5DA-3CF3-80AC-4B880049573F> /usr/lib/libc++.1.dylib
+       0x18088e000 -        0x1808a7eff  libc++abi.dylib (2200.27) <A21743EE-6E1C-3E74-97EA-7AF793DE4BDF> /usr/lib/libc++abi.dylib
+       0x1808a8000 -        0x1808e69ab  libsystem_kernel.dylib (13432.1.9) <F63BF418-8F75-34A4-AAF1-8CAF2B9B6A05> /usr/lib/system/libsystem_kernel.dylib
+       0x1808e7000 -        0x1808f391b  libsystem_pthread.dylib (553.0.1) <5A1828C3-CBC2-3B85-BD07-C8ED10021A41> /usr/lib/system/libsystem_pthread.dylib
+       0x1808f4000 -        0x1808fd4f3  libsystem_platform.dylib (402.0.1.0.1) <080E4444-A0FB-3913-9756-4E470015F32F> /usr/lib/system/libsystem_platform.dylib
+       0x1808fe000 -        0x18092c903  libsystem_info.dylib (603) <BC387AEB-1CEF-3513-92D7-D7F913596711> /usr/lib/system/libsystem_info.dylib
+       0x184a56000 -        0x184a5fb13  libsystem_darwin.dylib (1786.0.3) <4E66C888-993C-3E6A-A8DA-A949C01C5B67> /usr/lib/system/libsystem_darwin.dylib
+       0x184eb0000 -        0x184ec1b8b  libsystem_notify.dylib (368) <58FD36D8-37A7-311C-80F2-8E64DD8710CF> /usr/lib/system/libsystem_notify.dylib
+       0x18700d000 -        0x187027d93  libsystem_networkextension.dylib (2340.1.2) <22E1D190-486F-324F-ABA4-F36AB841BFE9> /usr/lib/system/libsystem_networkextension.dylib
+       0x1870b5000 -        0x1870cc247  libsystem_asl.dylib (409) <B4D449B7-A821-3A9A-8019-E917B291F10A> /usr/lib/system/libsystem_asl.dylib
+       0x188060000 -        0x188060f2f  libobjcMsgSend.dylib (973.1) <41179EDE-DC97-3BBE-8848-6400D12C1436> /usr/lib/objc/libobjcMsgSend.dylib
+       0x1891ac000 -        0x1891b3edf  libsystem_symptoms.dylib (2394.0.4) <60EE7884-9F4E-3184-A6AC-FA40A7A0297D> /usr/lib/system/libsystem_symptoms.dylib
+       0x18d544000 -        0x18d57eaeb  libsystem_containermanager.dylib (833.0.8.0.1) <08A57205-555D-3792-8931-9D5B585AF326> /usr/lib/system/libsystem_containermanager.dylib
+       0x18eb97000 -        0x18eb9b317  libsystem_configuration.dylib (1446) <F3EB66A7-7A24-3AE5-B6E8-9A37BB00F119> /usr/lib/system/libsystem_configuration.dylib
+       0x18eb9c000 -        0x18eba2e03  libsystem_sandbox.dylib (3051.0.52) <1E892B56-092E-3832-BDE3-DCE356D7A4FA> /usr/lib/system/libsystem_sandbox.dylib
+       0x190060000 -        0x190060f2f  libobjcMsgSend1.dylib (973.1) <B40D9B2A-E1EE-37ED-8004-711A1F263DE1> /usr/lib/objc/libobjcMsgSend1.dylib
+       0x190780000 -        0x190782f93  libquarantine.dylib (217.0.4) <7FD4AE22-86EF-382B-83F5-ADF9336C1160> /usr/lib/system/libquarantine.dylib
+       0x190e92000 -        0x190e981e7  libsystem_coreservices.dylib (203) <57248E07-11A5-3857-918E-4A3A63B69FE8> /usr/lib/system/libsystem_coreservices.dylib
+       0x19145a000 -        0x191497b27  libsystem_m.dylib (3326.0.1) <A3FB340F-3ED5-30F4-8B64-9D5860F64D35> /usr/lib/system/libsystem_m.dylib
+       0x191499000 -        0x19149c4f7  libmacho.dylib (27062) <50DEADEC-3E99-3519-AFC3-4A3FEB3F14C3> /usr/lib/system/libmacho.dylib
+       0x1914b6000 -        0x1914c2707  libcommonCrypto.dylib (600041) <41C99F45-C5E6-39DB-B1F2-A1BEA9D242A4> /usr/lib/system/libcommonCrypto.dylib
+       0x1914c3000 -        0x1914ccc87  libunwind.dylib (2200.5) <3070AB81-B082-39E8-8A00-EF88DDE9AC47> /usr/lib/system/libunwind.dylib
+       0x1914d4000 -        0x1914de7eb  libcopyfile.dylib (260.0.3) <72D95AF9-BF5E-3A84-81A6-BCC5BDB99857> /usr/lib/system/libcopyfile.dylib
+       0x1914df000 -        0x1914e28bf  libcompiler_rt.dylib (103.4) <DFB5CE7F-A36E-36AA-BECE-1392D3D43607> /usr/lib/system/libcompiler_rt.dylib
+       0x1914e3000 -        0x1914e8077  libsystem_collections.dylib (1786.0.3) <1E8022D4-5A37-3A7A-8936-603E6FA88358> /usr/lib/system/libsystem_collections.dylib
+       0x1914e9000 -        0x1914ebf1f  libsystem_secinit.dylib (182) <DE037464-4C5D-3E96-A33F-2A4557CC6A20> /usr/lib/system/libsystem_secinit.dylib
+       0x1914ec000 -        0x1914ee97f  libremovefile.dylib (96) <E6E6DFCF-6B2C-3F30-A59D-816CAB1190CE> /usr/lib/system/libremovefile.dylib
+       0x1914ef000 -        0x1914efe27  libkeymgr.dylib (31) <5EC997EF-3ADA-360B-9FCD-5F940C83FA4E> /usr/lib/system/libkeymgr.dylib
+       0x1914f0000 -        0x1914f8af7  libsystem_dnssd.dylib (3111.0.5.0.1) <DE22096F-1E5B-3D6E-8164-771582DD6391> /usr/lib/system/libsystem_dnssd.dylib
+       0x1914f9000 -        0x1914fdf1b  libcache.dylib (95) <80BAE197-E285-3F6E-A1EE-B77FE37D7E5D> /usr/lib/system/libcache.dylib
+       0x1914fe000 -        0x1914ff8f3  libSystem.B.dylib (1359) <4FDC9AA6-B344-37FE-B8C6-A4C94A038F57> /usr/lib/libSystem.B.dylib
+       0x198060000 -        0x198060f2f  libobjcMsgSend2.dylib (973.1) <BD27A84B-C9AE-3282-BBEA-3B6119837B5A> /usr/lib/objc/libobjcMsgSend2.dylib
+       0x1a0060000 -        0x1a0060f2f  libobjcMsgSend3.dylib (973.1) <C0860D68-DDFC-3BD7-8B06-DB0645CBBED4> /usr/lib/objc/libobjcMsgSend3.dylib
+       0x1a8060000 -        0x1a8060f2f  libobjcMsgSend4.dylib (973.1) <A6153BF5-622B-3B01-81B6-F64A365EF613> /usr/lib/objc/libobjcMsgSend4.dylib
+       0x1b0060000 -        0x1b0060f2f  libobjcMsgSend5.dylib (973.1) <3913A71C-B29A-3AEA-820B-BEC40AC1861A> /usr/lib/objc/libobjcMsgSend5.dylib
+       0x1b13e3000 -        0x1b13ef437  com.apple.MallocStackLogging (1.0 - 65000) <FF92B432-827A-36CD-A3CB-7BAAA6581179> /System/Library/PrivateFrameworks/MallocStackLogging.framework/Versions/A/MallocStackLogging
+       0x1b8060000 -        0x1b8060f2f  libobjcMsgSend6.dylib (973.1) <9BC523A3-E167-3F6C-8CAE-0F3EBA671791> /usr/lib/objc/libobjcMsgSend6.dylib
+       0x1c0060000 -        0x1c0060f2f  libobjcMsgSend7.dylib (973.1) <248B7BCE-5B4C-34C7-A340-43D5228628C5> /usr/lib/objc/libobjcMsgSend7.dylib
+       0x1c8060000 -        0x1c8060f2f  libobjcMsgSend8.dylib (973.1) <3E041BAD-A8E8-3069-B741-78CD1A45B176> /usr/lib/objc/libobjcMsgSend8.dylib
+       0x1d0060000 -        0x1d0060f2f  libobjcMsgSend9.dylib (973.1) <34A67969-21A0-39D6-BB81-8FDA5A2409DB> /usr/lib/objc/libobjcMsgSend9.dylib
+       0x1d8060000 -        0x1d8060f2f  libobjcMsgSend10.dylib (973.1) <678186C0-8EAD-3B35-8CBB-00285B41E4A0> /usr/lib/objc/libobjcMsgSend10.dylib
+       0x1e0060000 -        0x1e0060f2f  libobjcMsgSend11.dylib (973.1) <E05CB08C-E956-36FA-8967-AE8E346A8D2C> /usr/lib/objc/libobjcMsgSend11.dylib
+       0x208060000 -        0x208060f2f  libobjcMsgSend12.dylib (973.1) <10AB03AA-FF1F-3FDC-9DFB-BFC40042C501> /usr/lib/objc/libobjcMsgSend12.dylib
+       0x210060000 -        0x210060f2f  libobjcMsgSend13.dylib (973.1) <ABF53427-FA6F-3D0D-8F9D-7AD795CA5C92> /usr/lib/objc/libobjcMsgSend13.dylib
+       0x218060000 -        0x218060f2f  libobjcMsgSend14.dylib (973.1) <9A844C46-A6DA-34D4-8EBF-2AD775C30684> /usr/lib/objc/libobjcMsgSend14.dylib
+       0x220060000 -        0x220060f2f  libobjcMsgSend15.dylib (973.1) <7C995666-2B2D-3284-AA0A-EBF7C922838E> /usr/lib/objc/libobjcMsgSend15.dylib
+       0x228060000 -        0x228060f2f  libobjcMsgSend16.dylib (973.1) <B6C0E14B-53AE-3E22-9ED5-1729C49F46F2> /usr/lib/objc/libobjcMsgSend16.dylib
+       0x230060000 -        0x230060f2f  libobjcMsgSend17.dylib (973.1) <07B4CF85-251B-301B-832B-20B315A59E19> /usr/lib/objc/libobjcMsgSend17.dylib
+       0x238060000 -        0x238060f2f  libobjcMsgSend18.dylib (973.1) <43E575B7-04DB-3999-A633-1A3B638BA6E3> /usr/lib/objc/libobjcMsgSend18.dylib
+       0x240060000 -        0x240060f2f  libobjcMsgSend19.dylib (973.1) <736F4D85-76F7-3B28-8D87-C07E8F7A0EF4> /usr/lib/objc/libobjcMsgSend19.dylib
+       0x248060000 -        0x248060f2f  libobjcMsgSend20.dylib (973.1) <74E67C8B-6BCA-3184-A18E-A97F370052C6> /usr/lib/objc/libobjcMsgSend20.dylib
+       0x250060000 -        0x250060f2f  libobjcMsgSend21.dylib (973.1) <CC0D732F-98E7-3888-9E15-70984DA2FB04> /usr/lib/objc/libobjcMsgSend21.dylib
+       0x258060000 -        0x258060f2f  libobjcMsgSend22.dylib (973.1) <85A60286-5DE3-32BA-B18C-2A498B065C88> /usr/lib/objc/libobjcMsgSend22.dylib
+       0x260060000 -        0x260060f2f  libobjcMsgSend23.dylib (973.1) <5452A0D2-6B19-39BE-ADDD-80B7BCDE3A98> /usr/lib/objc/libobjcMsgSend23.dylib
+       0x268060000 -        0x268060f2f  libobjcMsgSend24.dylib (973.1) <94BBF2D6-722B-350D-8557-4D25A8E8D53A> /usr/lib/objc/libobjcMsgSend24.dylib
+       0x270060000 -        0x270060f2f  libobjcMsgSend25.dylib (973.1) <35481387-5A8E-3AE4-86A6-94CEB3CC8726> /usr/lib/objc/libobjcMsgSend25.dylib
+       0x288060000 -        0x288060f2f  libobjcMsgSend26.dylib (973.1) <9E0C8664-E7F4-39D1-AAFC-BD92B255E4E8> /usr/lib/objc/libobjcMsgSend26.dylib
+       0x290060000 -        0x290060f2f  libobjcMsgSend27.dylib (973.1) <FD424935-55A9-3650-955A-EED3441A1D19> /usr/lib/objc/libobjcMsgSend27.dylib
+       0x298060000 -        0x298060f2f  libobjcMsgSend28.dylib (973.1) <09BA7B97-7DF7-3C7F-932A-B6847662FC49> /usr/lib/objc/libobjcMsgSend28.dylib
+       0x2a0060000 -        0x2a0060f2f  libobjcMsgSend29.dylib (973.1) <36D5BA3F-2139-30B0-8558-556764BE9813> /usr/lib/objc/libobjcMsgSend29.dylib
+       0x2a8060000 -        0x2a8060f2f  libobjcMsgSend30.dylib (973.1) <9F05564A-9D12-372C-98FC-E9F0E6BE4F04> /usr/lib/objc/libobjcMsgSend30.dylib
+       0x2acd7a000 -        0x2acd80fe5  libRosetta.dylib (385) <E359944B-D230-33F9-A04E-0C3B17C3326E> /usr/lib/libRosetta.dylib
+       0x2ad769000 -        0x2ad76c75b  libsystem_darwindirectory.dylib (129.0.1) <61264923-2AA5-3658-B8C4-550C71E9D4B3> /usr/lib/system/libsystem_darwindirectory.dylib
+       0x2ad76d000 -        0x2ad777d9b  libsystem_eligibility.dylib (446.1.3) <EDDE8E9C-A2CF-3931-BBB3-321CB852EB30> /usr/lib/system/libsystem_eligibility.dylib
+       0x2ad778000 -        0x2ad78142b  libsystem_sanitizers.dylib (32) <7138ED99-7AA0-34EA-B35B-20EF6ADB1EED> /usr/lib/system/libsystem_sanitizers.dylib
+       0x2ad782000 -        0x2ad782a13  libsystem_trial.dylib (511) <6AE48824-EC44-3A8C-B501-BE57DBE892E7> /usr/lib/system/libsystem_trial.dylib
+       0x2b0060000 -        0x2b0060f2f  libobjcMsgSend31.dylib (973.1) <0985E20F-78C3-3466-A2B2-DBB95F7104A3> /usr/lib/objc/libobjcMsgSend31.dylib
+       0x2b8060000 -        0x2b8060f2f  libobjcMsgSend32.dylib (973.1) <0D309D58-D576-3E5D-AD4B-6D55AB491702> /usr/lib/objc/libobjcMsgSend32.dylib
+       0x2c0060000 -        0x2c0060f2f  libobjcMsgSend33.dylib (973.1) <346E0484-48FA-369B-8A64-93B5F5341CFE> /usr/lib/objc/libobjcMsgSend33.dylib
+       0x2c8060000 -        0x2c8060f2f  libobjcMsgSend34.dylib (973.1) <6A31F809-BCBE-3E01-A367-E91FDACCE324> /usr/lib/objc/libobjcMsgSend34.dylib

@@ -13,6 +13,7 @@ use earwig_core::{
 };
 use egui::{Color32, RichText, TextEdit, Ui};
 
+use crate::profile::ProfileView;
 use crate::table::{TableStyle, TableView};
 
 const RED: Color32 = Color32::from_rgb(230, 90, 80);
@@ -274,7 +275,7 @@ pub fn logs_table() -> TableView<LogRecord> {
     )
 }
 
-/// Placeholder for a tab whose feature arrives in a later phase.
+/// A centred title and explanation, for an empty view.
 pub fn placeholder(ui: &mut Ui, title: &str, body: &str) {
     ui.add_space(24.0);
     ui.vertical_centered(|ui| {
@@ -534,6 +535,9 @@ pub struct SessionView {
     notices: Vec<Notice>,
     title: String,
     exited: Option<String>,
+    profile: ProfileView,
+    export_path: String,
+    export_status: Option<(bool, String)>,
 }
 
 impl SessionView {
@@ -556,7 +560,25 @@ impl SessionView {
             logs: logs_table(),
             notices: Vec::new(),
             exited: None,
+            profile: ProfileView::new(),
+            export_path: default_export_path(&session_file_name(&info)),
+            export_status: None,
         }
+    }
+
+    /// The Profile tab's state (profiles, heap, leaks received so far).
+    pub fn profile(&self) -> &ProfileView {
+        &self.profile
+    }
+
+    pub fn profile_mut(&mut self) -> &mut ProfileView {
+        &mut self.profile
+    }
+
+    /// Write the session to `path` as one JSON file (see
+    /// `earwig_core::SessionExport`).
+    pub fn export_to(&self, path: &str) -> earwig_core::Result<()> {
+        self.session.export_to(path)
     }
 
     pub fn session(&self) -> &Session {
@@ -593,6 +615,10 @@ impl SessionView {
                     }
                     self.notices.push(n);
                 }
+                Event::ProfileSample(p) => self.profile.add_profile(*p),
+                Event::HeapSnapshot(h) => self.profile.add_heap(*h),
+                Event::Leaks(l) => self.profile.set_leaks(*l),
+                Event::AllocSites(a) => self.profile.set_alloc_sites(*a),
                 Event::Exited(x) => {
                     self.exited = Some(match (x.code, x.signal) {
                         (Some(c), _) => format!("exited with code {c}"),
@@ -611,6 +637,30 @@ impl SessionView {
         ui.horizontal(|ui| {
             ui.strong(&self.title);
             ui.label(RichText::new(&info.process.command).weak().small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Export")
+                    .on_hover_text(
+                        "write connections, traffic, logs, profiles and heap to one JSON file \
+                         (reopen it with Open in the side panel, or `earwig open FILE`)",
+                    )
+                    .clicked()
+                {
+                    let path = self.export_path.trim().to_string();
+                    self.export_status = Some(match self.session.export_to(&path) {
+                        Ok(()) => (true, format!("saved {path}")),
+                        Err(e) => (false, format!("export failed: {e}")),
+                    });
+                }
+                ui.add(
+                    TextEdit::singleline(&mut self.export_path)
+                        .desired_width(280.0)
+                        .hint_text("export file"),
+                );
+                if let Some((ok, msg)) = &self.export_status {
+                    ui.colored_label(if *ok { GREEN } else { RED }, msg);
+                }
+            });
         });
         ui.horizontal(|ui| {
             capabilities_line(ui, &info.capabilities);
@@ -647,7 +697,13 @@ impl SessionView {
                     format!("Connections ({})", self.connections.len()),
                 ),
                 (Tab::Logs, format!("Logs ({})", self.logs.len())),
-                (Tab::Profile, "Profile".to_string()),
+                (
+                    Tab::Profile,
+                    match self.profile.profile_count() {
+                        0 => "Profile".to_string(),
+                        n => format!("Profile ({n})"),
+                    },
+                ),
             ] {
                 ui.selectable_value(&mut self.tab, t, name);
             }
@@ -664,11 +720,33 @@ impl SessionView {
             },
             Tab::Connections => self.connections.show(ui, "connections"),
             Tab::Logs => self.logs.show(ui, "logs"),
-            Tab::Profile => placeholder(
-                ui,
-                "Profile",
-                "Per-function time (sampling), call tree, flame graph and heap growth arrive in a later phase.",
-            ),
+            Tab::Profile => self.profile.show(ui, &self.session),
         }
     }
+}
+
+fn session_file_name(info: &earwig_core::SessionInfo) -> String {
+    let name: String = info
+        .process
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("earwig-{name}-{}.json", info.process.pid)
+}
+
+/// `~/Downloads/<name>` when there is one, else the current directory.
+fn default_export_path(name: &str) -> String {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|h| h.join("Downloads"))
+        .filter(|d| d.is_dir())
+        .map(|d| d.join(name).to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string())
 }

@@ -4,13 +4,37 @@
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
-use crate::model::{Connection, Flow, LogRecord, now_ms};
+use crate::model::{
+    AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, ProfileSample, now_ms,
+};
+use crate::platform::ToolGuard;
 use crate::table::TableData;
 
 const MAX_NOTICES: usize = 200;
+/// Profiles kept (each has a call tree): the oldest are dropped first.
+pub(crate) const MAX_PROFILES: usize = 50;
+/// Heap snapshots kept: hours at the default poll interval.
+pub(crate) const MAX_HEAP: usize = 1000;
+
+/// What profiling work is running.
+#[derive(Default)]
+pub(crate) struct ProfileCtl {
+    /// Cancelling it stops sampling.
+    pub(crate) sampler: Option<Arc<ToolGuard>>,
+    /// Cancelling it stops heap polling.
+    pub(crate) heap: Option<Arc<ToolGuard>>,
+    pub(crate) leaks_running: bool,
+    pub(crate) alloc_running: bool,
+    /// Launched with MallocStackLogging.
+    pub(crate) malloc_stacks: bool,
+    /// Launched with `--inspect=127.0.0.1:0` in NODE_OPTIONS.
+    pub(crate) node_inspect: bool,
+}
 
 pub(crate) struct Inner {
     pub(crate) info: SessionInfo,
@@ -19,6 +43,12 @@ pub(crate) struct Inner {
     pub(crate) logs: TableData<LogRecord>,
     pub(crate) notices: Vec<Notice>,
     pub(crate) exited: Option<ExitInfo>,
+    /// Profiling windows, oldest first.
+    pub(crate) profiles: Vec<ProfileSample>,
+    /// Heap snapshots, oldest first.
+    pub(crate) heap: Vec<HeapSnapshot>,
+    pub(crate) leaks: Option<LeakReport>,
+    pub(crate) alloc_sites: Option<AllocSites>,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
 }
@@ -35,6 +65,15 @@ pub(crate) struct Hub {
     /// closes the connections and then emits `exited`, so `exited` is
     /// always the last event about the process.
     pending_exit: Mutex<Option<ExitInfo>>,
+    /// Guards of running tools (`sample`, `heap`, ...); cancelled on stop.
+    /// Weak: a guard goes away with the work that holds it.
+    guards: Mutex<Vec<Weak<ToolGuard>>>,
+    /// The launched process while it is unreaped. Reaping happens only
+    /// under this lock, so `stop` never signals a reused pid.
+    launched: Mutex<Option<u32>>,
+    /// Profiling threads, joined (with a timeout) before `exited`.
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) profile: Mutex<ProfileCtl>,
 }
 
 impl Hub {
@@ -54,12 +93,74 @@ impl Hub {
                 logs: TableData::new(max_logs),
                 notices: Vec::new(),
                 exited: None,
+                profiles: Vec::new(),
+                heap: Vec::new(),
+                leaks: None,
+                alloc_sites: None,
                 subscribers: Vec::new(),
             }),
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             helpers: Mutex::new(Vec::new()),
             pending_exit: Mutex::new(None),
+            guards: Mutex::new(Vec::new()),
+            launched: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            profile: Mutex::new(ProfileCtl::default()),
+        }
+    }
+
+    pub(crate) fn profile_ctl(&self) -> MutexGuard<'_, ProfileCtl> {
+        self.profile.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new tool guard, cancelled when the session stops.
+    pub(crate) fn new_guard(&self) -> Arc<ToolGuard> {
+        let g = Arc::new(ToolGuard::new());
+        let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+        guards.retain(|g| g.strong_count() > 0);
+        if self.stopping() {
+            g.cancel();
+        }
+        guards.push(Arc::downgrade(&g));
+        g
+    }
+
+    /// Run `f` on a named thread that `finish_workers` waits for.
+    pub(crate) fn spawn_worker(&self, name: &str, f: impl FnOnce() + Send + 'static) {
+        if let Ok(h) = std::thread::Builder::new().name(name.into()).spawn(f) {
+            let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            w.retain(|h| !h.is_finished());
+            w.push(h);
+        }
+    }
+
+    /// Before `exited`: stop heap polling, let a running profile window
+    /// finish and be emitted (up to `timeout`), then cancel what is left.
+    pub(crate) fn finish_workers(&self, timeout: Duration) {
+        if let Some(g) = self.profile_ctl().heap.take() {
+            g.cancel();
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let busy = {
+                let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                w.retain(|h| !h.is_finished());
+                !w.is_empty()
+            };
+            if !busy || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.cancel_guards();
+    }
+
+    fn cancel_guards(&self) {
+        for g in self.guards.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if let Some(g) = g.upgrade() {
+                g.cancel();
+            }
         }
     }
 
@@ -95,8 +196,35 @@ impl Hub {
         self.stop.load(Ordering::Acquire)
     }
 
+    /// Record the launched process (killed by `stop`).
+    pub(crate) fn set_launched(&self, pid: u32) {
+        *self.launched.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+    }
+
+    /// `child.try_wait()`, reaping under the lock `stop` kills under.
+    pub(crate) fn try_reap(
+        &self,
+        child: &mut Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut l = self.launched.lock().unwrap_or_else(|e| e.into_inner());
+        let r = child.try_wait();
+        if !matches!(r, Ok(None)) {
+            *l = None;
+        }
+        r
+    }
+
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        // Kill a launched process now, not at the wait thread's next poll:
+        // a caller that exits right after `stop` must not leave it running.
+        if let Some(pid) = *self.launched.lock().unwrap_or_else(|e| e.into_inner()) {
+            // SAFETY: plain syscall; the pid is our unreaped child.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        self.cancel_guards();
         let mut helpers = self.helpers.lock().unwrap_or_else(|e| e.into_inner());
         for mut c in helpers.drain(..) {
             let _ = c.kill();
@@ -156,6 +284,23 @@ impl Hub {
             Event::Exited(e) => {
                 g.exited = Some(e.clone());
             }
+            Event::ProfileSample(p) => match g.profiles.iter().position(|x| x.id == p.id) {
+                Some(i) => g.profiles[i] = (**p).clone(),
+                None => {
+                    if g.profiles.len() >= MAX_PROFILES {
+                        g.profiles.remove(0);
+                    }
+                    g.profiles.push((**p).clone());
+                }
+            },
+            Event::HeapSnapshot(h) => {
+                if g.heap.len() >= MAX_HEAP {
+                    g.heap.remove(0);
+                }
+                g.heap.push((**h).clone());
+            }
+            Event::Leaks(l) => g.leaks = Some((**l).clone()),
+            Event::AllocSites(a) => g.alloc_sites = Some((**a).clone()),
             _ => {}
         }
         let mut subs = std::mem::take(&mut g.subscribers);
@@ -175,8 +320,9 @@ impl Hub {
     }
 
     /// A receiver that first gets the current state (`started`, notices,
-    /// every stored connection, flow and log line, `exited` if the process has
-    /// ended), then live events. Holding the lock while replaying means no
+    /// every stored connection, flow and log line, profiles, heap
+    /// snapshots, the last leak check and allocation sites, `exited` if
+    /// the process has ended), then live events. Holding the lock while replaying means no
     /// event is missed or duplicated.
     pub(crate) fn subscribe(&self) -> Receiver<Envelope> {
         let (tx, rx) = mpsc::channel();
@@ -192,6 +338,24 @@ impl Hub {
                 .map(|f| Event::Flow(Box::new(f))),
         );
         replay.extend(g.logs.rows().iter().cloned().map(Event::Log));
+        replay.extend(
+            g.profiles
+                .iter()
+                .cloned()
+                .map(|p| Event::ProfileSample(Box::new(p))),
+        );
+        replay.extend(
+            g.heap
+                .iter()
+                .cloned()
+                .map(|h| Event::HeapSnapshot(Box::new(h))),
+        );
+        if let Some(l) = &g.leaks {
+            replay.push(Event::Leaks(Box::new(l.clone())));
+        }
+        if let Some(a) = &g.alloc_sites {
+            replay.push(Event::AllocSites(Box::new(a.clone())));
+        }
         if let Some(e) = &g.exited {
             replay.push(Event::Exited(e.clone()));
         }

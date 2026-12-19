@@ -1,0 +1,48 @@
+Process:         profile_target [81189]
+Path:            /Users/USER/*/profile_target
+Load Address:    0x1044b8000
+Identifier:      profile_target
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  launchd [1]
+Target Type:     live task
+
+Date/Time:       2026-12-18 20:19:13.926 -0500
+Launch Time:     2026-12-18 20:18:35.249 -0500
+OS Version:      macOS 27.0 (26A428)
+Report Version:  7
+Analysis Tool:   /usr/bin/heap
+
+Physical footprint:         35.3M
+Physical footprint (peak):  35.3M
+Idle exit:                  untracked
+----
+
+Process 81189: 2 zones
+
+All zones: 1280 nodes malloced - Sizes: 64KB[540] 24KB[1] 1.5KB[1] 1KB[2] 768[1] 640[2] 256[539] 128[3] 112[2] 96[3] 80[4] 64[12] 48[18] 32[77] 16[75] 
+
+Found:  68 ObjC classes
+Type names for non-objects could be derived from allocation backtraces if the process used MallocStackLogging
+
+-----------------------------------------------------------------------
+All zones: 1280 nodes (35564144 bytes)
+
+   COUNT      BYTES       AVG   CLASS_NAME                                        TYPE    BINARY
+   =====      =====       ===   ==========                                        ====    ======
+    1116   35558624   31862.6   non-object                                                
+      68       2176      32.0   Metaclass.data (metaclass_rw_v2_t)                C       libobjc.A.dylib
+      68       1088      16.0   Class.data (class_rw_v2_t)                        C       libobjc.A.dylib
+       6        928     154.7   xpc_string_t (Storage)                            C       libxpc.dylib
+       6        320      53.3   xpc_dictionary_t (Storage)                        C       libxpc.dylib
+       6        288      48.0   xpc_string_t                                      ObjC    libxpc.dylib
+       2        192      96.0   xpc_dictionary_t                                  ObjC    libxpc.dylib
+       2        128      64.0   pthread_mutex_t                                   C       libpthread.dylib
+       1        128     128.0   dispatch_queue_t (serial)                         ObjC    libdispatch.dylib
+       1         80      80.0   dispatch_semaphore_t                              ObjC    libdispatch.dylib
+       1         64      64.0   xpc_pipe_t                                        ObjC    libxpc.dylib
+       1         48      48.0   Class.data.extended (class_rw_ext_t)              C       libobjc.A.dylib
+       1         48      48.0   xpc_array_t                                       ObjC    libxpc.dylib
+       1         32      32.0   Class.methodCache._buckets (bucket_t)             C       libobjc.A.dylib
+

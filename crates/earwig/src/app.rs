@@ -1,4 +1,5 @@
 //! The window: listening processes on the left, one tab per session.
+//! Exported sessions open as tabs too.
 
 use std::time::Duration;
 
@@ -14,17 +15,58 @@ struct EarwigApp {
     active: usize,
     error: Option<String>,
     caps: earwig_core::Capabilities,
+    open_path: String,
 }
 
 impl EarwigApp {
-    fn new(ctx: &egui::Context) -> Self {
-        EarwigApp {
+    fn new(ctx: &egui::Context, open: Option<String>) -> Self {
+        let mut app = EarwigApp {
             picker: ListenerPicker::new(ctx, Duration::from_secs(2)),
             sessions: Vec::new(),
             active: 0,
             error: None,
             caps: capabilities(),
+            open_path: open.clone().unwrap_or_default(),
+        };
+        if let Some(p) = open {
+            app.open_export(&p);
         }
+        app
+    }
+
+    /// Reopen an exported session as a (finished) tab.
+    fn open_export(&mut self, path: &str) {
+        match Session::load(path) {
+            Ok(s) => {
+                let mut view = SessionView::new(s);
+                // Recorded profiling is the usual reason to open one.
+                if !view.session().profiles().is_empty()
+                    || !view.session().heap_snapshots().is_empty()
+                {
+                    view.tab = earwig_ui::Tab::Profile;
+                }
+                self.sessions.push(view);
+                self.active = self.sessions.len() - 1;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{path}: {e}")),
+        }
+    }
+
+    fn open_panel(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Open an exported session").strong());
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.open_path)
+                    .hint_text("path to earwig-….json")
+                    .desired_width(ui.available_width() - 60.0),
+            );
+            if ui.button("Open").clicked() {
+                let p = self.open_path.trim().to_string();
+                self.open_export(&p);
+            }
+        });
+        ui.separator();
     }
 
     fn handle(&mut self, action: PickerAction) {
@@ -101,6 +143,7 @@ impl eframe::App for EarwigApp {
             .resizable(true)
             .default_size(340.0)
             .show(root, |ui| {
+                self.open_panel(ui);
                 if let Some(a) = self.picker.show(ui) {
                     self.handle(a);
                 }
@@ -143,7 +186,8 @@ impl eframe::App for EarwigApp {
     }
 }
 
-pub fn run() -> i32 {
+/// Open the window, optionally with an exported session already open.
+pub fn run(open: Option<String>) -> i32 {
     let viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("earwig")
@@ -156,7 +200,7 @@ pub fn run() -> i32 {
     match eframe::run_native(
         TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(EarwigApp::new(&cc.egui_ctx)))),
+        Box::new(move |cc| Ok(Box::new(EarwigApp::new(&cc.egui_ctx, open)))),
     ) {
         Ok(()) => 0,
         Err(e) => {

@@ -4,6 +4,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use libproc::bsd_info::BSDInfo;
 use libproc::file_info::{ListFDs, PIDFDInfo, PIDFDInfoFlavor, ProcFDType, pidfdinfo};
@@ -12,7 +13,10 @@ use libproc::proc_pid::{listpidinfo, pidinfo, pidpath};
 use libproc::processes::{ProcFilter, pids_by_type};
 use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, get_sockets_info};
 
-use super::{BpfProbe, LSOF, ListenSocket, NETTOP, OpenFile, Sockets};
+use super::{
+    BpfProbe, HEAP, LEAKS, LSOF, ListenSocket, MALLOC_HISTORY, NETTOP, OpenFile, SAMPLE, Sockets,
+    ToolGuard, ToolOutput, VMMAP, run_tool,
+};
 use crate::model::{ConnState, ProcessInfo, Protocol};
 use crate::parse::{self, NettopSocket};
 
@@ -608,6 +612,128 @@ fn unmap(ip: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     }
+}
+
+// ---- Profiling tools ----------------------------------------------------
+//
+// All of these work without root on processes this user owns (and not on
+// hardened or system processes). `sample`, `heap`, `vmmap` and `leaks`
+// suspend the target briefly while they read its memory.
+
+/// A tool's complaint, else its exit status.
+fn tool_error(name: &str, out: &ToolOutput) -> String {
+    let msg = out
+        .stderr
+        .lines()
+        .chain(out.stdout.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    // "sample[123]: sample cannot examine process ..." → drop the prefix.
+    let msg = match msg.split_once("]: ") {
+        Some((head, rest)) if head.starts_with(name) => rest,
+        _ => msg,
+    };
+    match out.code {
+        Some(c) if msg.is_empty() => format!("{name} exited with {c}"),
+        _ if msg.is_empty() => format!("{name} was killed"),
+        _ => msg.to_string(),
+    }
+}
+
+/// Run `sample` for `secs` seconds every `interval_ms` and return its
+/// report (the call graph text).
+pub fn sample_report(
+    pid: u32,
+    secs: u32,
+    interval_ms: u32,
+    guard: &ToolGuard,
+) -> Result<String, String> {
+    let path = std::env::temp_dir().join(format!(
+        "earwig-sample-{pid}-{}-{}.txt",
+        std::process::id(),
+        crate::model::now_ms()
+    ));
+    let secs = secs.max(1);
+    let out = run_tool(
+        Command::new(SAMPLE)
+            .args([
+                pid.to_string().as_str(),
+                secs.to_string().as_str(),
+                interval_ms.max(1).to_string().as_str(),
+                "-mayDie",
+                "-file",
+            ])
+            .arg(&path),
+        // Symbolication of a large app can take a while after sampling.
+        Duration::from_secs(u64::from(secs) + 120),
+        guard,
+    );
+    let text = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    let out = out?;
+    match text {
+        Ok(t) if !t.trim().is_empty() => Ok(t),
+        _ => Err(tool_error("sample", &out)),
+    }
+}
+
+fn tool_text(
+    name: &str,
+    cmd: &mut Command,
+    ok_codes: &[i32],
+    guard: &ToolGuard,
+) -> Result<String, String> {
+    let out = run_tool(cmd, Duration::from_secs(120), guard)?;
+    let ok = out.code.is_some_and(|c| ok_codes.contains(&c));
+    if ok && !out.stdout.trim().is_empty() {
+        let mut text = out.stdout;
+        // Keep the tool's caveats ("not debuggable", "no stack logs") with
+        // the report; the parsers turn them into notes.
+        if !out.stderr.trim().is_empty() {
+            text.push_str("\n[stderr]\n");
+            text.push_str(&out.stderr);
+        }
+        Ok(text)
+    } else {
+        Err(tool_error(name, &out))
+    }
+}
+
+/// `vmmap --summary <pid>`.
+pub fn vmmap_summary(pid: u32, guard: &ToolGuard) -> Result<String, String> {
+    tool_text(
+        "vmmap",
+        Command::new(VMMAP).args(["--summary", &pid.to_string()]),
+        &[0],
+        guard,
+    )
+}
+
+/// `heap <pid>`: live malloc blocks by type and size class.
+pub fn heap_report(pid: u32, guard: &ToolGuard) -> Result<String, String> {
+    tool_text("heap", Command::new(HEAP).arg(pid.to_string()), &[0], guard)
+}
+
+/// `leaks <pid>` (exit code 1 means "leaks found").
+pub fn leaks_report(pid: u32, guard: &ToolGuard) -> Result<String, String> {
+    tool_text(
+        "leaks",
+        Command::new(LEAKS).arg(pid.to_string()),
+        &[0, 1],
+        guard,
+    )
+}
+
+/// `malloc_history <pid> -callTree`: allocation stacks of live blocks.
+/// Fails unless the process runs with MallocStackLogging.
+pub fn malloc_history_tree(pid: u32, guard: &ToolGuard) -> Result<String, String> {
+    tool_text(
+        "malloc_history",
+        Command::new(MALLOC_HISTORY).args([&pid.to_string(), "-callTree"]),
+        &[0],
+        guard,
+    )
 }
 
 #[cfg(test)]
